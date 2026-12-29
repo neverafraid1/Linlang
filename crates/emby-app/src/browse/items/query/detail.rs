@@ -96,10 +96,15 @@ pub async fn get_user_item(
             ));
         }
         MediaResourceKind::Genre => {
+            let row = emby_catalog::taxonomy::visible_genre_by_id(
+                state.catalog_access(),
+                user_id,
+                resource_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
             let genre =
-                emby_catalog::taxonomy::genre_detail_item_by_id(pool, server_id, resource_id, true)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                emby_catalog::taxonomy::genre_detail_item(pool, server_id, row, true).await?;
             return crate::browse::encode(genre);
         }
     };
@@ -144,7 +149,7 @@ pub async fn get_user_item(
             || async {
                 let downloads_allowed = access.can_download;
                 let payload = if requested_fields.is_none()
-                    && supports_shared_item_detail_cache(&row.r#type)
+                    && supports_shared_item_detail_cache(&row.r#type, detail.policy)
                 {
                     let mut payload = item_detail_payload(&detail, cache_epoch, row).await?;
                     attach_user_data_to_detail_payload(

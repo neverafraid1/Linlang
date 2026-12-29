@@ -55,15 +55,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     sync::RwLock,
 };
 use tokio_util::io::ReaderStream;
 
-// Keep an unexpectedly noisy server from allocating one unbounded WebSocket
-// message every polling interval. Remaining bytes are delivered on the next
-// tick, preserving the log stream without competing with playback for memory.
-const MAX_STREAMED_LOG_BATCH_BYTES: u64 = 256 * 1024;
 const WAKE_ON_LAN_INFO_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -364,7 +360,7 @@ async fn ping() -> impl IntoResponse {
     )
 }
 
-/// GET /System/Logs/Query — 符合 openapi.json QueryResult_LogFile
+/// GET /System/ActivityLog/Entries
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct ActivityLogQuery {

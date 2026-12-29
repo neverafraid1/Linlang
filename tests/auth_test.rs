@@ -171,12 +171,19 @@ async fn login_for_session_lock_test(
         .await
         .unwrap()
         .unwrap();
-    let session = emby_db::repo::sessions::login_tx(&tx, &user, device, None, None, None, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let session = emby_db::repo::sessions::login_tx(
+        &tx,
+        &user,
+        emby_db::repo::sessions::SessionDevice {
+            id: device,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
     tx.commit().await.unwrap();
-    (session.session_id, session.token)
+    (session.row.id, session.token)
 }
 
 #[tokio::test]
@@ -324,12 +331,10 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
     )
     .await
     .unwrap();
-    let _ = emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
+    let _ = emby_db::repo::users::update_policy(
         &pool,
         user_id,
         &serde_json::json!({ "IsDisabled": true }),
-        true,
-        None,
     )
     .await
     .unwrap();
@@ -346,9 +351,13 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_none()
     );
 
-    emby_db::repo::devices::delete_with_sessions(&pool, &device_id)
-        .await
-        .unwrap();
+    emby_db::repo::devices::change(
+        &pool,
+        &device_id,
+        emby_db::repo::devices::DeviceChange::Delete,
+    )
+    .await
+    .unwrap();
 
     // Attach a user image and verify user deletion cleans the user_images row.
     emby_db::repo::images::upsert_user_image(
@@ -533,6 +542,28 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         .unwrap();
     assert_eq!(disabled_login.status(), 403);
 
+    // Malformed replacement policies must not turn a disabled user back on.
+    for invalid in [
+        serde_json::json!([]),
+        serde_json::json!({"IsDisabled": "false"}),
+        serde_json::json!({"EnableAllFolders": 1}),
+        serde_json::json!({"EnableAllDevices": null}),
+        serde_json::json!({"EnabledDevices": ["phone", 1]}),
+    ] {
+        let response = app
+            .post_auth(&format!("/Users/{alice_id}/Policy"), &admin_token)
+            .json(&invalid)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{invalid}");
+        let stored = emby_db::repo::users::get_by_id(&pool, alice_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_disabled);
+        assert_eq!(stored.policy["IsDisabled"], true);
+    }
     // Partial policy update omits IsDisabled (default false in effective_user_policy).
     let reenable_resp = app
         .post(&format!("/Users/{alice_id}/Policy"))
@@ -588,6 +619,7 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         "Unauthenticated POST /Users/{{id}}/Authenticate must be public and succeed"
     );
     let id_login_body: serde_json::Value = id_login_resp.json().await.unwrap();
+    assert_current_login_dates(&pool, alice_id, &id_login_body).await;
     assert!(
         id_login_body["AccessToken"]
             .as_str()
@@ -666,6 +698,24 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         200,
         "User-bound API key from allowed device must succeed"
     );
+
+    let keys: serde_json::Value = app
+        .get_auth("/Auth/Keys?Limit=5000", &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bound_key = keys["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["AccessToken"] == bob_api_key)
+        .unwrap();
+    assert_eq!(bound_key["UserId"], bob_id.simple().to_string());
 
     // Mark bob_banned_dev disabled in devices table; even though bob_api_key is now cached,
     // a request presenting bob_banned_dev MUST be rejected with 403.
@@ -766,6 +816,28 @@ async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
         .await
         .unwrap();
     let (token, sid) = app.authenticate(name, device).await;
+    // A device can authenticate again mid-playback without re-sending its
+    // client metadata or capabilities. The existing session remains active.
+    let guest = emby_db::repo::users::get_by_name(pool, "sole_admin")
+        .await
+        .unwrap()
+        .unwrap();
+    for path in [
+        "/Sessions/Capabilities?PlayableMediaTypes=Video&SupportedCommands=Pause&SupportsMediaControl=true",
+        &format!("/Sessions/{sid}/Users/{}", guest.id),
+    ] {
+        assert_eq!(
+            app.post_auth(path, &token).send().await.unwrap().status(),
+            204
+        );
+    }
+    let library = crate::common::insert_test_library(pool, "Relogin", "movies").await;
+    let mut movie = crate::common::empty_media_insert("Relogin".into(), "Movie", library);
+    movie.path = Some("/media/relogin.mkv".into());
+    let item_id = emby_db::repo::items::insert(pool, &movie).await.unwrap();
+    emby_db::repo::sessions::update_now_playing(pool, &sid, Some(item_id), Some(12345))
+        .await
+        .unwrap();
     let second: serde_json::Value = app
         .post(&by_id)
         .header("X-Emby-Device-Id", device)
@@ -780,6 +852,28 @@ async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
         .unwrap();
     assert_eq!(second["AccessToken"], token);
     assert_eq!(second["SessionInfo"]["Id"], sid);
+    let info = &second["SessionInfo"];
+    assert_eq!(info["DeviceName"], "Test");
+    assert_eq!(info["Client"], "IntegrationTest");
+    assert_eq!(info["PlayableMediaTypes"][0], "Video");
+    assert_eq!(info["SupportedCommands"][0], "Pause");
+    assert_eq!(info["SupportsRemoteControl"], true);
+    assert_eq!(info["AdditionalUsers"][0]["UserName"], guest.name);
+    assert_eq!(info["NowPlayingItem"]["Name"], "Relogin");
+    assert_eq!(info["PlayState"]["PositionTicks"], 12345);
+    assert!(info.get("AccessToken").is_none());
+    assert!(info.get("LinlangSessionState").is_none());
+    let active: serde_json::Value = app
+        .get_auth(&format!("/Sessions?Id={sid}"), &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info, &active[0]);
     let events: Vec<String> =
         sqlx::query_scalar("SELECT type FROM activity_log WHERE user_id = $1 ORDER BY id")
             .bind(uid)
@@ -842,16 +936,20 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 .unwrap();
             assert_eq!(status_before["NeedsInitialAdmin"], true);
 
-            let setup_resp = app
-                .post("/Setup/InitialAdmin")
+            let initial = || app.post("/Setup/InitialAdmin")
                 .json(&serde_json::json!({
                     "Username": "sole_admin",
                     "Password": "StrongPassword123!"
                 }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(setup_resp.status(), 204);
+                .send();
+            let (left, right) = tokio::join!(initial(), initial());
+            let mut statuses = [left.unwrap().status().as_u16(), right.unwrap().status().as_u16()];
+            statuses.sort();
+            assert_eq!(statuses, [204, 409]);
+            let status_after: serde_json::Value = app.get("/Setup/Status").send().await.unwrap()
+                .json().await.unwrap();
+            assert_eq!(status_after["NeedsInitialAdmin"], false);
+            assert_eq!(emby_db::repo::users::get_all(&pool).await.unwrap().len(), 1);
 
             let duplicate_setup = app
                 .post("/Setup/InitialAdmin")
@@ -863,8 +961,6 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 .await
                 .unwrap();
             assert_eq!(duplicate_setup.status(), 409);
-
-            assert_login_audits_atomic(&app, &pool).await;
 
             // Authenticate sole_admin
             let login: serde_json::Value = app
@@ -886,6 +982,8 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
             let admin_token = login["AccessToken"].as_str().unwrap().to_string();
             let admin_id = login["User"]["Id"].as_str().unwrap().to_string();
 
+            assert_user_directory(&app, &pool, &admin_token).await;
+            assert_login_audits_atomic(&app, &pool).await;
             // Create a non-admin member and an unbound admin API key
             let member: serde_json::Value = app
                 .post("/Users/New")
@@ -1068,7 +1166,7 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
             let pin_key = "forgot_password_pin";
             emby_db::repo::settings::set(&pool, pin_key, "single-use").await.unwrap();
             let failed_reset = emby_db::repo::users::redeem_password_reset_pin_state(&pool, |_| {
-                Ok::<_, emby_db::DbError>(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(vec![removed_id]))
+                Ok::<_, emby_db::DbError>(emby_db::repo::users::PasswordResetRedeemDecision::ClearPassword(removed_id))
             }).await;
             assert!(failed_reset.is_err());
             assert_eq!(emby_db::repo::settings::get(&pool, pin_key).await.unwrap().as_deref(), Some("single-use"));
@@ -1083,7 +1181,7 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 200
             );
             assert!(app.state.session_cache.cached_session(&removed_token).await.is_some());
-            assert_password_reset_ownership(&app,&pool).await;
+            assert_password_reset_ownership(&app,&pool,&api_key).await;
             sqlx::query(
                 "ALTER TABLE activity_log ADD CONSTRAINT fail_delete_audit \
                  CHECK (type <> 'user.deleted') NOT VALID",
@@ -1288,6 +1386,7 @@ async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_del
         "new users created via /Linlang/Users must default EnableContentDownloading to false"
     );
 
+    assert_account_name_conflicts(&app, &pool, &admin_token, user_uuid, &unique_name).await;
     // Empty password login must be rejected immediately (zero empty-password window).
     let empty_pw_login = app
         .post("/Users/AuthenticateByName")
@@ -1365,7 +1464,7 @@ async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_del
 
 // The surrounding test supplies a database dedicated to this app. Its rollback
 // probe has left an invalid PIN record which must never be silently replaced.
-async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool) {
+async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool, admin: &str) {
     use emby_db::repo::settings;
     use serde_json::{Value, json};
     let key = "forgot_password_pin";
@@ -1414,4 +1513,218 @@ async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool) {
     );
     assert!(!file.try_exists().unwrap());
     assert!(settings::get(pool, key).await.unwrap().is_none());
+
+    let change = |id, fields: Value| {
+        app.post_auth(&format!("/Users/{id}/Password"), admin)
+            .json(&fields)
+            .send()
+    };
+    assert_eq!(issue("reset-first").await.unwrap().status(), 200);
+    let record = settings::get(pool, key).await.unwrap().unwrap();
+    let first_pin = serde_json::from_str::<Value>(&record).unwrap()["Pin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    assert_eq!(
+        change(second, json!({"NewPw":"other account"}))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        settings::get(pool, key).await.unwrap().as_deref(),
+        Some(record.as_str())
+    );
+    assert!(file.try_exists().unwrap());
+    assert_eq!(
+        change(first, json!({"NewPassword":"updated"}))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(settings::get(pool, key).await.unwrap().is_none());
+    assert!(!file.try_exists().unwrap());
+    assert_eq!(
+        redeem(&first_pin)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["Success"],
+        false
+    );
+    let before = emby_db::repo::users::get_by_id(pool, first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!before.password_hash.is_empty());
+    for invalid in [
+        json!({}),
+        json!({"NewPw": null}),
+        json!({"ResetPassword": false}),
+    ] {
+        assert_eq!(change(first, invalid).await.unwrap().status(), 400);
+    }
+    let after = emby_db::repo::users::get_by_id(pool, first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.password_hash, before.password_hash);
+    assert_eq!(
+        change(first, json!({"NewPw":""})).await.unwrap().status(),
+        204
+    );
+    assert!(
+        emby_db::repo::users::get_by_id(pool, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .is_empty()
+    );
+
+    assert_eq!(issue("reset-second").await.unwrap().status(), 200);
+    assert_eq!(
+        app.delete_auth(&format!("/Users/{second}"), admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(!file.try_exists().unwrap());
+    assert!(settings::get(pool, key).await.unwrap().is_none());
+}
+
+async fn assert_account_name_conflicts(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    token: &str,
+    uid: uuid::Uuid,
+    name: &str,
+) {
+    let other = format!("other_{name}");
+    let create = |path, name: String| {
+        app.post_auth(path, token)
+            .json(&serde_json::json!({"Name": name}))
+            .send()
+    };
+    let (a, b) = tokio::join!(
+        create("/Users/New", other.clone()),
+        create("/Linlang/Users", other.to_uppercase()),
+    );
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 400]);
+    let before = emby_db::repo::users::get_by_id(pool, uid)
+        .await
+        .unwrap()
+        .unwrap();
+    let rejected = app
+        .post_auth(&format!("/Users/{uid}"), token)
+        .json(&serde_json::json!({"Name": other, "Configuration": {"SubtitleMode": "None"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 400);
+    let after = emby_db::repo::users::get_by_id(pool, uid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.name, name);
+    assert_eq!(after.configuration, before.configuration);
+    let saved = emby_db::repo::users::get_by_name(pool, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    emby_db::repo::users::delete(pool, saved.id).await.unwrap();
+}
+
+async fn assert_user_directory(app: &TestApp, pool: &sqlx::PgPool, token: &str) {
+    use emby_db::repo::users;
+    use serde_json::{Value, json};
+    let mut ids = Vec::new();
+    for (name, policy) in [
+        ("AMY", json!({})),
+        ("alex", json!({})),
+        ("Bill", json!({"IsHidden":true})),
+        ("Cathy", json!({"IsDisabled":true})),
+    ] {
+        ids.push(
+            users::insert(pool, name, "", &policy, &json!({}))
+                .await
+                .unwrap(),
+        );
+    }
+    let read = async |path: &str| {
+        app.get_auth(path, token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let page = read(
+        "/Users/Query?IsDisabled=false&IsHidden=false&StartIndex=1&Limit=1&SortOrder=Descending",
+    )
+    .await;
+    assert_eq!(page["TotalRecordCount"], 3);
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Items"][0]["Name"], "AMY");
+    assert_eq!(page["Items"][0]["Prefix"], "A");
+    let empty = read("/Users/Query?IsHidden=true&StartIndex=5&Limit=1").await;
+    assert_eq!(empty["TotalRecordCount"], 1);
+    assert_eq!(empty["Items"], json!([]));
+    let count = read("/Users/Query?NameStartsWithOrGreater=b&Limit=0").await;
+    assert_eq!(count["TotalRecordCount"], 3);
+    assert_eq!(count["Items"], json!([]));
+    let prefixes =
+        read("/Users/Prefixes?IsDisabled=false&IsHidden=false&StartIndex=1&Limit=1").await;
+    assert_eq!(
+        prefixes,
+        json!([{"Name":"A","Id":"A"},{"Name":"S","Id":"S"}])
+    );
+    let public = read("/Users/Public").await;
+    assert!(
+        public
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u.get("Policy").is_none() && u["Name"] != "Bill" && u["Name"] != "Cathy")
+    );
+    for id in ids {
+        users::delete(pool, id).await.unwrap();
+    }
+}
+
+async fn assert_current_login_dates(pool: &sqlx::PgPool, id: uuid::Uuid, body: &serde_json::Value) {
+    let row = emby_db::repo::users::get_by_id(pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let user = &body["User"];
+    for (field, stored) in [
+        ("LastLoginDate", row.last_login_at),
+        ("LastActivityDate", row.last_activity_at),
+    ] {
+        let current = chrono::DateTime::parse_from_rfc3339(user[field].as_str().unwrap()).unwrap();
+        assert_eq!(
+            current,
+            stored.unwrap(),
+            "{field} must come from this login"
+        );
+    }
 }

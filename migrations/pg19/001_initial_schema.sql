@@ -33,6 +33,7 @@ BEGIN
 END;
 $$;
 
+-- TV labels are searched on their visible owner through tv_folder_scope.
 CREATE FUNCTION public.default_media_entity_search_text() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -43,8 +44,6 @@ BEGIN
             NULLIF(BTRIM(NEW.name), ''),
             NULLIF(BTRIM(NEW.original_title), ''),
             NULLIF(BTRIM(NEW.sort_name), ''),
-            NULLIF(BTRIM(NEW.extra_data ->> 'SeriesName'), ''),
-            NULLIF(BTRIM(NEW.extra_data ->> 'SeasonName'), ''),
             NULLIF(BTRIM(NEW.extra_data ->> 'ParsedName'), '')
         ));
     END IF;
@@ -63,21 +62,23 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION public.linlang_extract_media_source_run_time_ticks(sources jsonb) RETURNS bigint
-    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
-    AS $$
-    SELECT CASE
-        WHEN jsonb_typeof(sources) <> 'array' OR jsonb_array_length(sources) = 0 THEN NULL
-        WHEN pg_input_is_valid(NULLIF(BTRIM(sources->0->>'RunTimeTicks'), ''), 'bigint')
-        THEN NULLIF(BTRIM(sources->0->>'RunTimeTicks'), '')::bigint
-        WHEN jsonb_array_length(sources) = 1 THEN NULL
-        ELSE (
-            SELECT NULLIF(BTRIM(source.value->>'RunTimeTicks'), '')::bigint
-            FROM jsonb_array_elements(sources) AS source(value)
-            WHERE pg_input_is_valid(NULLIF(BTRIM(source.value->>'RunTimeTicks'), ''), 'bigint')
-            LIMIT 1
-        )
-    END;
+CREATE FUNCTION public.linlang_extract_media_source_run_time_ticks(sources jsonb)
+RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT ticks FROM (
+        SELECT CASE WHEN pg_input_is_valid(source->>'RunTimeTicks', 'bigint')
+                    THEN (source->>'RunTimeTicks')::bigint END AS ticks
+          FROM jsonb_array_elements(sources) AS source
+    ) durations WHERE ticks > 0 LIMIT 1
+$$;
+
+CREATE FUNCTION public.set_version_runtime() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.run_time_ticks := COALESCE(
+        public.linlang_extract_media_source_run_time_ticks(NEW.media_sources),
+        CASE WHEN NEW.run_time_ticks > 0 THEN NEW.run_time_ticks END
+    );
+    RETURN NEW;
+END;
 $$;
 
 CREATE FUNCTION public.linlang_normalized_text_array(value jsonb) RETURNS jsonb
@@ -269,7 +270,10 @@ CREATE TABLE public.emby_import_job_libraries (
     name text NOT NULL,
     collection_type text NOT NULL,
     state text DEFAULT 'Pending'::text NOT NULL,
-    error text
+    error text,
+    CONSTRAINT emby_import_job_libraries_state_check CHECK (
+        state IN ('Pending', 'Running', 'Completed', 'Failed', 'Cancelled')
+    )
 );
 
 CREATE TABLE public.emby_import_jobs (
@@ -291,7 +295,24 @@ CREATE TABLE public.emby_import_jobs (
     started_at timestamp with time zone,
     completed_at timestamp with time zone,
     summary_json jsonb DEFAULT '{}'::jsonb NOT NULL,
-    CONSTRAINT emby_import_jobs_check CHECK (((processed >= 0) AND (total >= 0) AND (imported >= 0) AND (skipped >= 0) AND (failed >= 0)))
+    CONSTRAINT emby_import_jobs_check CHECK (((processed >= 0) AND (total >= 0) AND (imported >= 0) AND (skipped >= 0) AND (failed >= 0))),
+    CONSTRAINT emby_import_jobs_scope_check CHECK (
+        scope IN ('Full', 'LibrariesAndUsers', 'Libraries', 'UsersAndData', 'Users')
+    ),
+    CONSTRAINT emby_import_jobs_state_check CHECK (
+        state IN ('Queued', 'Running', 'Completed', 'Failed', 'Cancelled')
+    ),
+    CONSTRAINT emby_import_jobs_started_at_check CHECK (
+        CASE
+            WHEN state = 'Queued' THEN started_at IS NULL
+            WHEN state IN ('Running', 'Completed') THEN started_at IS NOT NULL
+            ELSE true
+        END
+    ),
+    CONSTRAINT emby_import_jobs_completed_at_check CHECK (
+        (state IN ('Completed', 'Failed', 'Cancelled')) = (completed_at IS NOT NULL)
+    ),
+    CONSTRAINT emby_import_jobs_summary_check CHECK (jsonb_typeof(summary_json) = 'object')
 );
 
 CREATE TABLE public.external_list_items (
@@ -443,7 +464,11 @@ CREATE TABLE public.media_entities (
     CONSTRAINT media_entities_check CHECK ((browse_parent_id <> id)),
     CONSTRAINT media_entities_community_rating_bounds CHECK (((community_rating IS NULL) OR (((community_rating)::text <> 'NaN'::text) AND (community_rating >= (0)::double precision) AND (community_rating <= (10)::double precision)))),
     CONSTRAINT media_entities_scrape_status_check CHECK ((scrape_status = ANY (ARRAY['ok'::text, 'no_match'::text, 'failed'::text]))),
-    CONSTRAINT tv_direction CHECK ((((tv_parent_id IS NULL) AND (tv_parent_type IS NULL)) OR ((tv_parent_id IS NOT NULL) AND (tv_parent_type IS NOT NULL) AND (((type = 'Season'::text) AND (tv_parent_type = 'Series'::text)) OR ((type = 'Episode'::text) AND (tv_parent_type = ANY (ARRAY['Series'::text, 'Season'::text])))))))
+    CONSTRAINT tv_direction CHECK ((((tv_parent_id IS NULL) AND (tv_parent_type IS NULL)) OR ((tv_parent_id IS NOT NULL) AND (tv_parent_type IS NOT NULL) AND (((type = 'Season'::text) AND (tv_parent_type = 'Series'::text)) OR ((type = 'Episode'::text) AND (tv_parent_type = ANY (ARRAY['Series'::text, 'Season'::text]))))))),
+    CONSTRAINT media_entities_locked_fields_strings CHECK (
+        jsonb_typeof(locked_fields) = 'array'
+        AND NOT (locked_fields @? 'strict $[*] ? (@.type() != "string")')
+    )
 )
 WITH (autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='100', autovacuum_analyze_scale_factor='0.01', autovacuum_analyze_threshold='100');
 
@@ -505,7 +530,8 @@ CREATE TABLE public.media_versions (
     intro_end_ticks bigint,
     credits_start_ticks bigint,
     has_subtitles boolean GENERATED ALWAYS AS ((media_streams @> '[{"Type": "Subtitle"}]'::jsonb)) STORED NOT NULL,
-    media_source_run_time_ticks bigint GENERATED ALWAYS AS (public.linlang_extract_media_source_run_time_ticks(media_sources)) STORED,
+    content_revision bigint NOT NULL DEFAULT 0,
+    CONSTRAINT media_versions_content_revision_check CHECK (content_revision >= 0),
     CONSTRAINT media_versions_check CHECK (((jsonb_typeof(media_streams) = 'array'::text) AND (jsonb_typeof(media_sources) = 'array'::text))),
     CONSTRAINT media_versions_path_check CHECK (((path IS NULL) OR (btrim(path) <> ''::text))),
     CONSTRAINT media_versions_path_or_synthetic_check CHECK ((is_synthetic OR (path IS NOT NULL)))
@@ -527,7 +553,11 @@ CREATE TABLE public.metadata_scrape_queue (
     last_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT metadata_scrape_queue_attempts_check CHECK ((attempts >= 0))
+    CONSTRAINT metadata_scrape_queue_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT metadata_scrape_queue_image_paths_strings CHECK (
+        jsonb_typeof(image_paths) = 'array'
+        AND NOT (image_paths @? 'strict $[*] ? (@.type() != "string")')
+    )
 );
 
 CREATE TABLE public.people (
@@ -612,7 +642,7 @@ CREATE TABLE public.playlist_items (
     playlist_id bigint NOT NULL,
     content_id bigint NOT NULL,
     sort_order integer DEFAULT 0 NOT NULL,
-    entry_id bigint NOT NULL
+    entry_id bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL
 );
 
 CREATE TABLE public.playlists (
@@ -623,6 +653,7 @@ CREATE TABLE public.playlists (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     source_server_id text,
     source_item_id text,
+    date_modified timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT playlists_check CHECK (((source_server_id IS NULL) = (source_item_id IS NULL)))
 );
 
@@ -648,13 +679,16 @@ CREATE TABLE public.scheduled_tasks (
     current_progress real,
     last_execution_result jsonb,
     triggers jsonb DEFAULT '[]'::jsonb NOT NULL,
-    key text DEFAULT ''::text NOT NULL,
+    key text NOT NULL,
     is_hidden boolean DEFAULT false NOT NULL,
     started_at timestamp with time zone,
     next_run_at timestamp with time zone,
     CONSTRAINT scheduled_tasks_check CHECK (((state = 'Idle'::text) = (started_at IS NULL))),
     CONSTRAINT scheduled_tasks_current_progress_check CHECK (((current_progress >= (0)::double precision) AND (current_progress <= (100)::double precision))),
-    CONSTRAINT scheduled_tasks_state_check CHECK ((state = ANY (ARRAY['Idle'::text, 'Running'::text, 'Cancelling'::text])))
+    CONSTRAINT scheduled_tasks_state_check CHECK ((state = ANY (ARRAY['Idle'::text, 'Running'::text, 'Cancelling'::text]))),
+    CONSTRAINT scheduled_tasks_key_unique UNIQUE (key),
+    CONSTRAINT scheduled_tasks_key_not_blank CHECK (btrim(key) <> ''),
+    CONSTRAINT scheduled_tasks_triggers_array CHECK (jsonb_typeof(triggers) = 'array')
 );
 
 CREATE TABLE public.scrobble_excluded_libraries (
@@ -689,7 +723,8 @@ CREATE TABLE public.sessions (
     now_playing_position_ticks bigint,
     is_active boolean DEFAULT true NOT NULL,
     capabilities jsonb DEFAULT '{}'::jsonb NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    api_key_id bigint
 );
 
 CREATE TABLE public.smart_collections (
@@ -749,6 +784,8 @@ CREATE TABLE public.user_item_data (
     rating real,
     hide_from_resume boolean DEFAULT false NOT NULL,
     playback_position_updated_at timestamp with time zone,
+    resume_version_id bigint,
+    CONSTRAINT resume_version_has_position CHECK (resume_version_id IS NULL OR (playback_position_ticks > 0 AND NOT played)),
     CONSTRAINT user_item_data_check CHECK (((play_count >= 0) AND (playback_position_ticks >= 0)))
 )
 WITH (autovacuum_vacuum_scale_factor='0.01', autovacuum_vacuum_threshold='500', autovacuum_analyze_scale_factor='0.005', autovacuum_analyze_threshold='500');
@@ -834,13 +871,28 @@ CREATE TABLE public.users (
     password_hash text NOT NULL,
     policy jsonb DEFAULT '{}'::jsonb NOT NULL,
     configuration jsonb DEFAULT '{}'::jsonb NOT NULL,
-    is_disabled boolean DEFAULT false NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     last_login_at timestamp with time zone,
     last_activity_at timestamp with time zone,
     source_server_id text,
     source_user_id text,
-    CONSTRAINT users_check CHECK (((source_server_id IS NULL) = (source_user_id IS NULL)))
+    is_disabled boolean GENERATED ALWAYS AS (COALESCE(policy->'IsDisabled' = 'true'::jsonb, false)) STORED NOT NULL,
+    CONSTRAINT users_check CHECK (((source_server_id IS NULL) = (source_user_id IS NULL))),
+    CONSTRAINT users_configuration_shape CHECK (
+        jsonb_typeof(configuration) = 'object'
+        AND jsonb_typeof(configuration->'TypedSettings') = 'object'
+        AND jsonb_typeof(configuration->'DisplayPreferences') = 'object'
+    ),
+    CONSTRAINT users_policy_shape CHECK (
+        jsonb_typeof(policy) = 'object'
+        AND jsonb_typeof(policy->'IsAdministrator') = 'boolean'
+        AND jsonb_typeof(policy->'IsDisabled') = 'boolean'
+        AND jsonb_typeof(policy->'IsHidden') = 'boolean'
+        AND jsonb_typeof(policy->'EnableAllDevices') = 'boolean'
+        AND jsonb_typeof(policy->'EnableAllFolders') = 'boolean'
+        AND jsonb_typeof(policy->'EnabledDevices') = 'array'
+        AND NOT ((policy->'EnabledDevices') @? 'strict $[*] ? (@.type() != "string")')
+    )
 );
 
 ALTER TABLE public.activity_log ALTER COLUMN id SET DEFAULT nextval('public.activity_log_id_seq'::regclass);
@@ -1103,6 +1155,8 @@ CREATE INDEX idx_sessions_active ON public.sessions USING btree (last_activity_d
 
 CREATE INDEX idx_sessions_active_user_device_activity ON public.sessions USING btree (user_id, device_id, last_activity_date DESC) WHERE (is_active = true);
 
+CREATE INDEX idx_sessions_api_key ON public.sessions (api_key_id) WHERE api_key_id IS NOT NULL;
+
 CREATE INDEX idx_sessions_device ON public.sessions USING btree (device_id);
 
 CREATE INDEX idx_sessions_user ON public.sessions USING btree (user_id);
@@ -1118,6 +1172,8 @@ CREATE INDEX idx_user_item_data_favorite ON public.user_item_data USING btree (u
 CREATE INDEX idx_user_item_data_last_played ON public.user_item_data USING btree (user_id, last_played_date DESC) WHERE (last_played_date IS NOT NULL);
 
 CREATE INDEX idx_user_item_data_played ON public.user_item_data USING btree (user_id, content_id) WHERE (played = true);
+
+CREATE INDEX idx_user_item_data_resume_version ON public.user_item_data (resume_version_id) WHERE resume_version_id IS NOT NULL;
 
 CREATE INDEX idx_user_item_data_resume_page ON public.user_item_data USING btree (user_id, last_played_date DESC, content_id) WHERE ((playback_position_ticks > 0) AND (played = false) AND (hide_from_resume = false) AND (last_played_date IS NOT NULL));
 
@@ -1140,6 +1196,14 @@ CREATE UNIQUE INDEX images_library_slot ON public.images USING btree (library_id
 CREATE INDEX images_path_idx ON public.images USING btree (path);
 
 CREATE INDEX list_sources_library_idx ON public.external_list_sources USING btree (library_id);
+
+-- The owner FK already validates primary_version_id. Look up only TV folders.
+CREATE INDEX media_entities_tv_folder_idx ON public.media_entities (primary_version_id)
+    WHERE type IN ('Series', 'Season') AND primary_version_id IS NOT NULL;
+
+-- tv_direction prevents movies and shows from having a TV parent.
+CREATE INDEX media_entities_root_idx ON public.media_entities (library_id, type)
+    INCLUDE (browse_parent_id) WHERE tv_parent_id IS NULL AND primary_version_id IS NOT NULL;
 
 CREATE INDEX media_entities_browse_idx ON public.media_entities USING btree (browse_parent_id) WHERE (browse_parent_id IS NOT NULL);
 
@@ -1242,7 +1306,20 @@ CREATE UNIQUE INDEX users_source_identity_unique ON public.users USING btree (so
 CREATE STATISTICS public.media_entities_library_type_stats ON library_id, type FROM public.media_entities;
 
 -- 触发器
-CREATE TRIGGER "00_media_versions_sync_primary_version_trigger" AFTER INSERT OR DELETE OR UPDATE OF entity_id, run_time_ticks, id ON public.media_versions FOR EACH ROW EXECUTE FUNCTION public.sync_media_entity_primary_version();
+CREATE TRIGGER media_versions_set_runtime
+    BEFORE INSERT OR UPDATE OF media_sources, run_time_ticks ON public.media_versions
+    FOR EACH ROW EXECUTE FUNCTION public.set_version_runtime();
+
+-- A BEFORE trigger may supply the duration on a source-only write. Only a
+-- change in eligibility or ownership needs to run the existing election.
+CREATE TRIGGER "00_media_versions_sync_primary_version_trigger"
+    AFTER INSERT OR DELETE ON public.media_versions
+    FOR EACH ROW EXECUTE FUNCTION public.sync_media_entity_primary_version();
+CREATE TRIGGER "00_media_versions_reselect_primary_version"
+    AFTER UPDATE ON public.media_versions
+    FOR EACH ROW WHEN (OLD.entity_id <> NEW.entity_id OR OLD.id <> NEW.id
+                     OR (OLD.run_time_ticks IS NULL) <> (NEW.run_time_ticks IS NULL))
+    EXECUTE FUNCTION public.sync_media_entity_primary_version();
 
 CREATE TRIGGER collections_default_search_text_trigger BEFORE INSERT ON public.collections FOR EACH ROW EXECUTE FUNCTION public.default_collection_search_text();
 
@@ -1374,6 +1451,9 @@ ALTER TABLE public.session_access_tokens
     ADD CONSTRAINT session_access_tokens_session_id_fkey FOREIGN KEY (session_id) REFERENCES public.sessions(id) ON DELETE CASCADE;
 
 ALTER TABLE public.sessions
+    ADD CONSTRAINT sessions_api_key_id_fkey FOREIGN KEY (api_key_id) REFERENCES public.api_keys(id) ON DELETE CASCADE;
+
+ALTER TABLE public.sessions
     ADD CONSTRAINT sessions_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 ALTER TABLE public.smart_collections
@@ -1390,6 +1470,9 @@ ALTER TABLE public.user_images
 
 ALTER TABLE public.user_item_data
     ADD CONSTRAINT user_item_data_content_id_fkey FOREIGN KEY (content_id) REFERENCES public.content_identities(id) ON DELETE RESTRICT;
+
+ALTER TABLE public.user_item_data
+    ADD CONSTRAINT user_item_data_resume_version_id_fkey FOREIGN KEY (resume_version_id) REFERENCES public.media_versions(id) ON DELETE SET NULL;
 
 ALTER TABLE public.user_item_data
     ADD CONSTRAINT user_item_data_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
@@ -1437,6 +1520,8 @@ SELECT p.*,
                 FROM public.person_provider_ids b WHERE b.person_id = p.id), '{}'::jsonb) AS provider_ids
 FROM public.people p;
 
+-- The view already joins both TV parents for their IDs. Read their current
+-- names from the same snapshot. Only unlinked files need imported labels.
 CREATE VIEW public.catalog_entries AS
 SELECT e.*,
     series.id AS series_entity_id,
@@ -1457,9 +1542,27 @@ SELECT e.*,
                       'Type', c.person_type, 'Role', NULLIF(c.role, ''), 'SortOrder', c.sort_order,
                       'PrimaryImageTag', p.primary_image_tag, 'ImageUrl', p.image_url, 'ProviderIds', p.provider_ids)) ORDER BY c.ordinal)
                 FROM public.person_credits c JOIN public.person_profiles p ON p.id = c.person_id
-               WHERE c.entity_id = e.id), '[]'::jsonb) AS people
+               WHERE c.entity_id = e.id), '[]'::jsonb) AS people,
+    CASE WHEN e.type IN ('Episode', 'Season') THEN
+        COALESCE(series.name, NULLIF(e.extra_data->>'SeriesName', '')) END AS series_name,
+    CASE WHEN e.type = 'Episode' THEN
+        COALESCE(season.name, NULLIF(e.extra_data->>'SeasonName', '')) END AS season_name
 FROM public.media_entities e
 LEFT JOIN public.media_entities season ON season.id = e.tv_parent_id AND e.tv_parent_type = 'Season'
 LEFT JOIN public.media_entities series ON series.id = CASE e.tv_parent_type
     WHEN 'Season' THEN season.tv_parent_id WHEN 'Series' THEN e.tv_parent_id END
 LEFT JOIN public.media_entities browse ON browse.id = e.browse_parent_id;
+
+-- Map the public primary version of a show or season to the indexed parents
+-- of its children. Episodes may belong directly to the show or to a season.
+CREATE VIEW public.tv_folder_scope AS
+SELECT folder.primary_version_id AS folder_id, folder.type AS folder_type,
+       folder.library_id, folder.content_id, parent.id AS parent_entity_id
+FROM public.media_entities folder
+CROSS JOIN LATERAL (
+    SELECT folder.id
+    UNION ALL
+    SELECT season.id FROM public.media_entities season
+    WHERE folder.type = 'Series' AND season.tv_parent_id = folder.id AND season.type = 'Season'
+) parent
+WHERE folder.type IN ('Series', 'Season') AND folder.primary_version_id IS NOT NULL;

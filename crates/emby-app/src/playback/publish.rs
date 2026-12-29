@@ -18,6 +18,12 @@ impl PlaybackService {
         let mut observation = None;
         match action {
             Action::Start { position } => {
+                runtime.started_version = input
+                    .report
+                    .play_session_id
+                    .as_ref()
+                    .map(|_| runtime.resolved_item_id);
+                runtime.clock.reset();
                 runtime.clock.start(position, paused.unwrap_or(false), at);
                 webhook = Some((Kind::Start, position, false));
                 observation = Some(PlaybackChange::Started {
@@ -48,6 +54,7 @@ impl PlaybackService {
                             session_id: auth.session_id.clone(),
                             user_id: runtime.user_id,
                             item_id: runtime.item_id,
+                            version_id: runtime.resolved_item_id,
                             position_ticks: pos,
                             run_time_ticks: runtime.run_time_ticks,
                             played_to_completion: input.report.played_to_completion,
@@ -121,11 +128,6 @@ impl PlaybackService {
                 changed = true;
             }
         }
-        let instance = if matches!(action, Action::Stop { .. }) {
-            &runtime.play_session_id
-        } else {
-            &input.report.play_session_id
-        };
         if let Some((kind, position_ticks, played_to_completion)) = webhook {
             self.events.emit_webhook(WebhookEvent::Playback {
                 kind,
@@ -136,8 +138,8 @@ impl PlaybackService {
                 device_id: auth.device_id.clone(),
                 position_ticks,
                 played_to_completion,
-                play_session_id: instance.clone(),
-                media_source_id: input.report.media_source_id.clone(),
+                play_session_id: runtime.play_session_id.clone(),
+                media_source_id: runtime.media_source_id.clone(),
             });
         }
         if let Some(user_id) = runtime.playback_user() {
@@ -153,7 +155,7 @@ impl PlaybackService {
                     change,
                 });
             }
-            self.report_event(auth, input, &mut runtime, user_id);
+            self.report_event(auth, input, &mut runtime, user_id, paused);
         }
         if !matches!(action, Action::Stop { .. }) {
             self.playback.activate(id, runtime);
@@ -169,6 +171,7 @@ impl PlaybackService {
         input: PlaybackReport,
         runtime: &mut PlaybackRuntimeSnapshot,
         user_id: Uuid,
+        paused: Option<bool>,
     ) {
         let PlaybackReport {
             kind,
@@ -178,23 +181,23 @@ impl PlaybackService {
             ..
         } = input;
         let item_id = runtime.resolved_item_id;
+        let play_session_id = runtime.play_session_id.clone();
         let play_method = || {
             resolve_reporting_play_method(
                 self,
                 report.play_method.as_ref(),
-                report.play_session_id.as_deref(),
+                play_session_id.as_deref(),
                 &auth.device_id,
                 Some(item_id),
             )
         };
         let event = match kind {
             PlaybackReportKind::Start => {
-                let reported_paused = effective_is_paused(&report);
                 let play_method = play_method();
                 runtime.reported_heartbeat = Some(ReportedHeartbeat {
                     item_id,
-                    play_session_id: report.play_session_id.clone(),
-                    paused: Some(reported_paused.unwrap_or(false)),
+                    play_session_id: play_session_id.clone(),
+                    paused: Some(runtime.clock.paused()),
                     method: play_method.clone(),
                 });
                 PlaybackReportingEvent::Start {
@@ -202,9 +205,9 @@ impl PlaybackService {
                     user_id,
                     logical_item_id: runtime.item_id,
                     item_id,
-                    play_session_id: report.play_session_id.clone(),
+                    play_session_id,
                     play_method,
-                    is_paused: reported_paused,
+                    is_paused: paused,
                     client_name: auth.client_name.clone(),
                     device_id: auth.device_id.clone(),
                     device_name: client.device_name,
@@ -214,14 +217,14 @@ impl PlaybackService {
             }
             PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
                 let (delta_paused, delta_play_method) =
-                    next_progress_heartbeat_deltas(runtime, &report, play_method());
+                    next_progress_heartbeat_deltas(runtime, paused, play_method());
                 PlaybackReportingEvent::Progress {
                     session_id: auth.session_id.clone(),
                     user_id,
                     logical_item_id: Some(runtime.item_id),
                     item_id: Some(item_id),
                     first_occurred_at: occurred_at,
-                    play_session_id: report.play_session_id.clone(),
+                    play_session_id,
                     play_method: delta_play_method,
                     is_paused: delta_paused,
                     client_name: auth.client_name.clone(),
@@ -235,8 +238,8 @@ impl PlaybackService {
                 session_id: auth.session_id.clone(),
                 user_id,
                 logical_item_id: Some(runtime.item_id),
-                item_id: Some(runtime.resolved_item_id),
-                play_session_id: runtime.play_session_id.clone(),
+                item_id: Some(item_id),
+                play_session_id,
                 occurred_at,
             },
         };
@@ -268,20 +271,19 @@ pub(super) fn compute_heartbeat_deltas(
 
 pub(super) fn next_progress_heartbeat_deltas(
     runtime: &mut PlaybackRuntimeSnapshot,
-    report: &PlaybackProgressInfo,
+    paused: Option<bool>,
     method: Option<String>,
 ) -> (Option<bool>, Option<String>) {
-    let paused = effective_is_paused(report);
     if let Some(last) = &mut runtime.reported_heartbeat
         && last.item_id == runtime.resolved_item_id
-        && last.play_session_id == report.play_session_id
+        && last.play_session_id == runtime.play_session_id
     {
         return compute_heartbeat_deltas(&mut last.paused, &mut last.method, paused, method);
     }
     runtime.reported_heartbeat = Some(ReportedHeartbeat {
         item_id: runtime.resolved_item_id,
-        play_session_id: report.play_session_id.clone(),
-        paused: Some(paused.unwrap_or(false)),
+        play_session_id: runtime.play_session_id.clone(),
+        paused: Some(paused.unwrap_or(runtime.clock.paused())),
         method: method.clone(),
     });
     (paused, method)

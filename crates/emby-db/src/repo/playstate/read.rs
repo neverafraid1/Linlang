@@ -159,23 +159,24 @@ pub async fn get_for_user_and_ids(
         .map_err(orm_err)?;
     Ok(rows
         .into_iter()
-        .map(|VersionData { version_id, data }| {
-            (
-                version_id,
-                UserItemDataRow {
-                    user_id: data.user_id,
-                    content_id: data.content_id,
-                    playback_position_ticks: data.playback_position_ticks,
-                    play_count: data.play_count,
-                    is_favorite: data.is_favorite,
-                    played: data.played,
-                    last_played_date: data.last_played_date.map(|date| date.with_timezone(&Utc)),
-                    rating: data.rating,
-                    hide_from_resume: data.hide_from_resume,
-                },
-            )
-        })
+        .map(|VersionData { version_id, data }| (version_id, data.into()))
         .collect())
+}
+
+impl From<user_item_data::Model> for UserItemDataRow {
+    fn from(data: user_item_data::Model) -> Self {
+        Self {
+            user_id: data.user_id,
+            content_id: data.content_id,
+            playback_position_ticks: data.playback_position_ticks,
+            play_count: data.play_count,
+            is_favorite: data.is_favorite,
+            played: data.played,
+            last_played_date: data.last_played_date.map(|date| date.with_timezone(&Utc)),
+            rating: data.rating,
+            hide_from_resume: data.hide_from_resume,
+        }
+    }
 }
 
 // The page and count must both imply idx_user_item_data_resume_page even
@@ -252,8 +253,12 @@ pub async fn get_resume_item_page_projected(
                       ) AS ord
                  FROM user_item_data
                  JOIN LATERAL (
-                     SELECT candidate.id AS entity_id, candidate.primary_version_id AS version_id
+                     SELECT candidate.id AS entity_id,
+                            COALESCE(preferred.id, candidate.primary_version_id) AS version_id
                        FROM catalog_entries candidate
+                       LEFT JOIN media_versions preferred
+                         ON preferred.id = user_item_data.resume_version_id
+                        AND preferred.entity_id = candidate.id
                       WHERE candidate.content_id = user_item_data.content_id
                         AND candidate.primary_version_id IS NOT NULL
                         AND candidate.library_id = ANY($2)
@@ -261,7 +266,7 @@ pub async fn get_resume_item_page_projected(
                              OR candidate.series_id = $3 OR candidate.season_id = $3)
                         AND ($4::text[] IS NULL OR LOWER(candidate.type) = ANY($4))
                         AND {policy_filter}
-                      ORDER BY candidate.date_created ASC, candidate.id ASC
+                      ORDER BY (preferred.id IS NOT NULL) DESC, candidate.date_created ASC, candidate.id ASC
                       LIMIT 1
                  ) resolved ON TRUE
                 WHERE user_item_data.user_id = $1 AND {RESUME_DATA_FILTER_SQL}

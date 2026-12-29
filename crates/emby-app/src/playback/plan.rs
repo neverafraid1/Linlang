@@ -62,6 +62,42 @@ impl PlaybackService {
     }
 }
 
+/// A retry may carry a pause, seek or track change. Reuse the ordinary
+/// heartbeat path without treating the same opening position as a new seek.
+pub(super) fn normalize_start(
+    runtime: &PlaybackRuntimeSnapshot,
+    report: &mut PlaybackProgressInfo,
+    legacy: bool,
+) -> PlaybackReportKind {
+    if is_repeated_start(runtime, report) {
+        if report.position_ticks
+            == runtime
+                .clock
+                .positions(None, runtime.item_id, None)
+                .effective
+        {
+            report.position_ticks = None;
+        }
+        return PlaybackReportKind::Progress;
+    }
+    if !legacy {
+        report.position_ticks.get_or_insert(0);
+    }
+    PlaybackReportKind::Start
+}
+
+fn is_repeated_start(runtime: &PlaybackRuntimeSnapshot, report: &PlaybackProgressInfo) -> bool {
+    let (Some(file), Some(previous), Some(id)) = (
+        runtime.started_version,
+        runtime.play_session_id.as_deref(),
+        report.play_session_id.as_deref(),
+    ) else {
+        return false;
+    };
+    !id.trim().is_empty()
+        && same_playback_start(file, Some(previous), runtime.resolved_item_id, Some(id))
+}
+
 fn progress(
     positions: HeartbeatPositions,
     runtime: &PlaybackRuntimeSnapshot,
@@ -83,12 +119,16 @@ fn progress(
     // The batch writer requires sessions.user_id to match the playback user.
     // Delegated reports must persist directly, just like legacy reports.
     let direct = legacy || (pos > 0 && runtime.user_id != caller);
+    // Publish the paused position with the same UPDATE that changes IsPaused.
+    // Repeated heartbeats in an unchanged player state remain deferred.
+    let pause_changed = positions.effective.is_some()
+        && effective_is_paused(report).is_some_and(|paused| paused != runtime.clock.paused());
 
     Action::Progress {
         positions,
         starting,
         completed,
-        replace: active && (direct || starting),
+        replace: active && (direct || starting || pause_changed),
         store: active && (completed || (direct && positions.reported.is_some())),
     }
 }
@@ -146,15 +186,19 @@ impl Action {
     }
 
     pub(super) fn replaces_progress(self) -> bool {
-        matches!(
-            self,
-            Self::Start { .. }
-                | Self::Progress { replace: true, .. }
-                | Self::Progress {
-                    completed: true,
-                    ..
-                }
-        )
+        match self {
+            Self::Start { .. } => true,
+            Self::Stop { .. } => false,
+            // A pause without a position displays the previous observation.
+            // Keep that observation queued for the resume writer.
+            Self::Progress {
+                positions,
+                starting,
+                replace,
+                completed,
+                ..
+            } => starting || completed || (replace && positions.reported.is_some()),
+        }
     }
 
     pub(super) fn history(
@@ -185,6 +229,7 @@ impl Action {
         };
         Some(HistoryWrite::Progress {
             user_id,
+            version_id: runtime.resolved_item_id,
             position: position.unwrap_or(0),
             duration: runtime.run_time_ticks,
             completed: input.report.played_to_completion,
@@ -212,6 +257,101 @@ impl Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_publishes_position_without_dropping_an_omitted_seek() {
+        let mut runtime = PlaybackRuntimeSnapshot::default();
+        let paused = PlaybackProgressInfo {
+            is_paused: Some(true),
+            ..Default::default()
+        };
+        let now = DateTime::UNIX_EPOCH;
+        runtime.clock.start(Some(120), false, now);
+        for ticks in [None, Some(0), Some(200)] {
+            let positions = runtime.clock.positions(ticks, 1, None);
+            let action = progress(positions, &runtime, &paused, false, false, runtime.user_id);
+            assert!(action.writes());
+            assert_eq!(action.replaces_progress(), ticks.is_some());
+        }
+        let positions = runtime.clock.positions(Some(200), 1, None);
+        assert_eq!(
+            runtime.clock.progress(positions, Some(true), now),
+            Some(PauseTransition::Paused)
+        );
+        assert!(!progress(positions, &runtime, &paused, false, false, runtime.user_id).writes());
+    }
+
+    #[test]
+    fn repeated_start_forwards_pause_without_completing_from_the_opening_seek() {
+        let mut runtime = PlaybackRuntimeSnapshot {
+            started_version: Some(17),
+            resolved_item_id: 17,
+            play_session_id: Some("active".into()),
+            run_time_ticks: Some(24_000_000_000),
+            ..Default::default()
+        };
+        let mut report = PlaybackProgressInfo {
+            play_session_id: runtime.play_session_id.clone(),
+            position_ticks: Some(23_000_000_000),
+            is_paused: Some(true),
+            ..Default::default()
+        };
+        runtime
+            .clock
+            .start(report.position_ticks, false, DateTime::UNIX_EPOCH);
+        assert_eq!(
+            normalize_start(&runtime, &mut report, false),
+            PlaybackReportKind::Progress
+        );
+        let positions = runtime.clock.positions(report.position_ticks, 17, None);
+        assert_eq!(positions.reported, None);
+        assert_eq!(positions.effective, Some(23_000_000_000));
+        assert!(matches!(
+            progress(positions, &runtime, &report, false, false, runtime.user_id),
+            Action::Progress {
+                completed: false,
+                replace: true,
+                store: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            runtime.clock.progress(
+                positions,
+                effective_is_paused(&report),
+                DateTime::UNIX_EPOCH
+            ),
+            Some(PauseTransition::Paused)
+        );
+        report.position_ticks = Some(1_000_000_000);
+        assert_eq!(
+            normalize_start(&runtime, &mut report, false),
+            PlaybackReportKind::Progress
+        );
+        assert_eq!(report.position_ticks, Some(1_000_000_000));
+    }
+
+    #[test]
+    fn only_an_explicit_repeat_of_a_recorded_file_is_the_same_start() {
+        let mut runtime = PlaybackRuntimeSnapshot {
+            resolved_item_id: 17,
+            play_session_id: Some("active".into()),
+            ..Default::default()
+        };
+        let report = |id: Option<&str>| PlaybackProgressInfo {
+            play_session_id: id.map(str::to_owned),
+            ..Default::default()
+        };
+        // A progress-only session may receive its first Start later.
+        assert!(!is_repeated_start(&runtime, &report(Some("active"))));
+        runtime.started_version = Some(17);
+        assert!(is_repeated_start(&runtime, &report(Some("active"))));
+        for id in [None, Some(""), Some("new")] {
+            assert!(!is_repeated_start(&runtime, &report(id)));
+        }
+        runtime.resolved_item_id = 18;
+        assert!(!is_repeated_start(&runtime, &report(Some("active"))));
+    }
 
     #[test]
     fn ordinary_ticks_are_deferred_but_delegation_restart_and_completion_are_durable() {

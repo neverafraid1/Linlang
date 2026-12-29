@@ -2,8 +2,6 @@ use super::*;
 use crate::library_helpers::validate_library_paths;
 
 async fn fail_library_early(
-    state: &MigrationService,
-    job_id: Uuid,
     source_library: &SourceLibrary,
     progress_message: String,
     db_reason: &str,
@@ -13,15 +11,14 @@ async fn fail_library_early(
     reporter
         .progress
         .record_library_failure("library", source_library, detail_error);
-    reporter.progress.summary.libraries.failed += 1;
     reporter.progress.processed += 1;
     reporter.progress.set_message(progress_message);
-    if let Err(record_error) =
-        import_jobs::mark_library_failed(&state.db, job_id, &source_library.id, db_reason).await
+    if reporter
+        .record_library_outcome(source_library, Some(db_reason))
+        .await
     {
-        tracing::warn!(%job_id, library = %source_library.name, %record_error, "Cannot record failed Emby import library status");
+        reporter.report_progress(true).await;
     }
-    reporter.report_progress(true).await;
 }
 
 struct MediaItemInfo {
@@ -199,10 +196,8 @@ impl MediaTarget<'_> {
 }
 
 async fn resolve_media_target_paths(
-    state: &MigrationService,
     source_library: &SourceLibrary,
     mappings: &[PathMapping],
-    job_id: Uuid,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<Vec<String>> {
     let target_paths: Vec<String> = source_library
@@ -217,8 +212,6 @@ async fn resolve_media_target_paths(
         );
         let reason = "源媒体库未配置路径";
         fail_library_early(
-            state,
-            job_id,
             source_library,
             format!("跳过媒体库 {}：{reason}", source_library.name),
             reason,
@@ -235,8 +228,6 @@ async fn resolve_media_target_paths(
             "Emby import target path validation failed"
         );
         fail_library_early(
-            state,
-            job_id,
             source_library,
             format!("跳过媒体库 {}：{}", source_library.name, error),
             "Linlang 目标路径无效或不可访问",
@@ -254,15 +245,9 @@ async fn prepare_media_target<'a>(
     source_library: &SourceLibrary,
     source_server_id: &'a str,
     mappings: &'a [PathMapping],
-    job_id: Uuid,
     source_library_targets: &mut HashMap<String, i64>,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<MediaTarget<'a>> {
-    if let Err(error) =
-        import_jobs::mark_library_running(&state.db, job_id, &source_library.id).await
-    {
-        tracing::error!(%job_id, library = %source_library.name, %error, "Cannot mark Emby import library as running");
-    }
     reporter.progress.enter_phase(
         "library",
         Some(&source_library.name),
@@ -271,8 +256,7 @@ async fn prepare_media_target<'a>(
     );
     reporter.report_progress(true).await;
 
-    let target_paths =
-        resolve_media_target_paths(state, source_library, mappings, job_id, reporter).await?;
+    let target_paths = resolve_media_target_paths(source_library, mappings, reporter).await?;
 
     let final_options = imported_library_options(source_library, &target_paths, source_server_id);
     let (library_id, guard) = match upsert_imported_library(
@@ -288,8 +272,6 @@ async fn prepare_media_target<'a>(
         Err(error) => {
             tracing::warn!(library = %source_library.name, %error, "Emby import could not create target library");
             fail_library_early(
-                state,
-                job_id,
                 source_library,
                 format!("媒体库 {} 创建失败：{}", source_library.name, error),
                 "无法创建或更新媒体库",
@@ -385,8 +367,10 @@ impl MediaLibraryProgress<'_> {
         reporter: &mut ProgressReporter<'_>,
     ) {
         self.artwork.close_inputs();
-        while let Some(Some((item, result))) = until_cancelled(cancel_rx, self.artwork.recv()).await
-        {
+        while let Some((item, result)) = self.artwork.recv().await {
+            if is_cancelled(cancel_rx) {
+                continue;
+            }
             self.record_artwork(&mut reporter.progress, &item, &result);
             let done = self.budget.processed_items();
             let total = self.budget.budgeted_items();
@@ -480,10 +464,18 @@ impl MediaLibraryProgress<'_> {
                 format_people_progress(&self.library.name, global_before, pass_total),
             );
             reporter.report_progress(true).await;
-            let prepare = prepare_people(reporter.state, source, missing, self.server_id, people);
-            let Some(people_result) = until_cancelled(cancel_rx, prepare).await else {
+            let people_result = prepare_people(
+                reporter.state,
+                source,
+                missing,
+                self.server_id,
+                people,
+                cancel_rx,
+            )
+            .await;
+            if is_cancelled(cancel_rx) {
                 return;
-            };
+            }
             if let Err(error) = people_result {
                 reporter
                     .progress
@@ -539,7 +531,7 @@ async fn import_media_page_item(
         ),
     );
 
-    let import_outcome = target
+    match target
         .import_item(
             &source_item,
             &info,
@@ -548,8 +540,8 @@ async fn import_media_page_item(
             &import_cache.people,
             &mut reporter.pending_hierarchy,
         )
-        .await;
-    match import_outcome {
+        .await
+    {
         Ok(Some(write)) => {
             if let Some(source_id) = string_field(&source_item, "Id") {
                 import_cache
@@ -734,14 +726,12 @@ pub(super) async fn import_media_library(
         source,
         source_server_id,
         mappings,
-        job_id,
     } = context;
     let Some(mut target) = prepare_media_target(
         state,
         source_library,
         source_server_id,
         mappings,
-        job_id,
         source_library_targets,
         reporter,
     )
@@ -753,6 +743,7 @@ pub(super) async fn import_media_library(
     let artwork_state = state.clone();
     let artwork_source = source.clone();
     let artwork_images = Arc::clone(&import_cache.imported_images);
+    let artwork_cancellation = cancel_rx.clone();
     let artwork = BoundedStreamPipeline::spawn(
         IMPORT_IMAGE_CONCURRENCY,
         ARTWORK_PIPELINE_BUFFER,
@@ -760,6 +751,7 @@ pub(super) async fn import_media_library(
             let state = artwork_state.clone();
             let source = artwork_source.clone();
             let imported_images = Arc::clone(&artwork_images);
+            let cancel_rx = artwork_cancellation.clone();
             async move {
                 let result = import_artwork(
                     &state,
@@ -768,6 +760,7 @@ pub(super) async fn import_media_library(
                     "Entity",
                     entity_id,
                     &imported_images,
+                    cancel_rx,
                 )
                 .await;
                 (info, result)
@@ -787,10 +780,6 @@ pub(super) async fn import_media_library(
         progress
             .prefetch_hierarchy(source, &mut target.context, cancel_rx, reporter)
             .await;
-        if is_cancelled(cancel_rx) {
-            progress.artwork.abort();
-            return;
-        }
     }
 
     let mut pages = spawn_source_page_stream(
@@ -837,11 +826,15 @@ pub(super) async fn import_media_library(
     }
 
     progress.drain_artwork(cancel_rx, reporter).await;
+    if let Err(error) = progress.artwork.join().await {
+        progress.failed = true;
+        reporter
+            .progress
+            .record_library_failure("artwork", source_library, &error);
+    }
     if is_cancelled(cancel_rx) {
-        progress.artwork.abort();
         return;
     }
-    progress.artwork.join().await;
 
     progress.budget.finish(&mut reporter.progress);
     finish_media_library(
@@ -934,7 +927,7 @@ mod tests {
             &AppError::ValidationError("invalid metadata".into()),
         );
         media.artwork.send((item, 42, info)).await;
-        media.artwork.join().await;
+        media.artwork.join().await.unwrap();
         media.collect_artwork(&mut progress);
 
         assert!(media.failed);

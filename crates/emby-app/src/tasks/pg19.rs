@@ -189,8 +189,8 @@ async fn prune_fails_on_corrupt_retention_and_skips_disabled_retention() -> anyh
 #[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
 async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> anyhow::Result<()> {
     use crate::cover_generator::{
-        COVER_GENERATOR_SETTING_KEY, CoverGeneratorConfig, CoverTargetKind, TargetDescriptor,
-        TargetSource, apply_rendered_cover, load_config, update_config,
+        COVER_GENERATOR_SETTING_KEY, CoverAction, CoverGeneratorConfig, CoverTargetKind,
+        TargetDescriptor, TargetSource, apply_rendered_cover, load_config, update_config,
     };
     use emby_cover_render::RenderedCover;
     use emby_db::{models::LibraryRow, repo::settings};
@@ -245,7 +245,8 @@ async fn corrupt_cover_settings_block_patches_and_rendered_tag_writeback() -> an
             height: 1,
             palette_hex: String::new(),
         };
-        let result = apply_rendered_cover(&state, &descriptor, rendered, None).await;
+        let result =
+            apply_rendered_cover(&state, &descriptor, rendered, CoverAction::Generate(None)).await;
         assert!(
             matches!(result, Err(AppError::InternalError(msg)) if msg.contains("cover generator"))
         );

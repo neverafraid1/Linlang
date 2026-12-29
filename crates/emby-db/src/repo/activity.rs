@@ -3,11 +3,9 @@
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveValue::{NotSet, Set},
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
-    prelude::DateTimeWithTimeZone,
-    sea_query::{OnConflict, Query},
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement, prelude::DateTimeWithTimeZone,
+    sea_query::Query,
 };
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -15,13 +13,7 @@ use uuid::Uuid;
 
 pub use crate::pool::LockFreeMaintenanceOp;
 use crate::{
-    entities::activity_log::{
-        ActiveModel as ActivityActiveModel, Column as ActCol, Entity as ActivityLog,
-        Model as ActivityModel,
-    },
-    entities::activity_log_user_ids::{
-        ActiveModel as UserMapActiveModel, Column as UserMapCol, Entity as ActivityLogUserIds,
-    },
+    entities::activity_log::{Column as ActCol, Entity as ActivityLog, Model as ActivityModel},
     models::ActivityLogRow,
     orm::{fetch_optional, orm_db, orm_err},
     pool::execute_lock_free_maintenance,
@@ -43,34 +35,6 @@ fn model_to_row(m: ActivityModel) -> ActivityLogRow {
     }
 }
 
-async fn resolve_activity_user_id(db: &impl ConnectionTrait, uid: Uuid) -> DbResult<Option<i64>> {
-    if let Some(existing) = ActivityLogUserIds::find_by_id(uid)
-        .one(db)
-        .await
-        .map_err(orm_err)?
-    {
-        return Ok(Some(existing.activity_user_id));
-    }
-    ActivityLogUserIds::insert(UserMapActiveModel {
-        user_id: Set(uid),
-        activity_user_id: NotSet,
-    })
-    .on_conflict(
-        OnConflict::column(UserMapCol::UserId)
-            .do_nothing()
-            .to_owned(),
-    )
-    .exec_without_returning(db)
-    .await
-    .map_err(orm_err)?;
-
-    let resolved = ActivityLogUserIds::find_by_id(uid)
-        .one(db)
-        .await
-        .map_err(orm_err)?;
-    Ok(resolved.map(|r| r.activity_user_id))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn insert(
     pool: &PgPool,
@@ -87,6 +51,7 @@ pub async fn insert(
         name,
         log_type,
         user_id,
+        None,
         item_id,
         severity,
         short_overview,
@@ -111,35 +76,7 @@ pub async fn insert_tx(
         name,
         log_type,
         user_id,
-        item_id,
-        severity,
-        short_overview,
-        overview,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn insert_on(
-    db: &impl ConnectionTrait,
-    name: &str,
-    log_type: &str,
-    user_id: Option<Uuid>,
-    item_id: Option<i64>,
-    severity: &str,
-    short_overview: Option<&str>,
-    overview: Option<&str>,
-) -> DbResult<i64> {
-    let activity_user_id = match user_id {
-        Some(uid) => resolve_activity_user_id(db, uid).await?,
-        None => None,
-    };
-    insert_row(
-        db,
-        name,
-        log_type,
-        user_id,
-        activity_user_id,
+        None,
         item_id,
         severity,
         short_overview,
@@ -160,14 +97,12 @@ pub async fn insert_for_deleted_user(
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> DbResult<i64> {
-    let db = orm_db(pool);
-    let activity_user_id = resolve_activity_user_id(&db, deleted_user_id).await?;
-    insert_row(
-        &db,
+    insert_on(
+        &orm_db(pool),
         name,
         log_type,
         None,
-        activity_user_id,
+        Some(deleted_user_id),
         None,
         severity,
         short_overview,
@@ -177,33 +112,49 @@ pub async fn insert_for_deleted_user(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn insert_row(
+async fn insert_on(
     db: &impl ConnectionTrait,
     name: &str,
     log_type: &str,
     user_id: Option<Uuid>,
-    activity_user_id: Option<i64>,
+    deleted_user_id: Option<Uuid>,
     item_id: Option<i64>,
     severity: &str,
     short_overview: Option<&str>,
     overview: Option<&str>,
 ) -> DbResult<i64> {
-    let inserted = ActivityLog::insert(ActivityActiveModel {
-        id: NotSet,
-        name: Set(name.to_owned()),
-        r#type: Set(log_type.to_owned()),
-        user_id: Set(user_id),
-        activity_user_id: Set(activity_user_id),
-        item_id: Set(item_id),
-        date: NotSet,
-        severity: Set(severity.to_owned()),
-        short_overview: Set(short_overview.map(str::to_owned)),
-        overview: Set(overview.map(str::to_owned)),
-    })
-    .exec(db)
-    .await
-    .map_err(orm_err)?;
-    Ok(inserted.last_insert_id)
+    // The historical identifier survives account deletion. Create it and the
+    // log atomically so a failed FK check cannot leave a phantom user mapping.
+    // arch-guard: allow-raw-sql(PG19 ON CONFLICT DO SELECT returns a concurrent mapping without updating or locking it)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH actor AS (
+               INSERT INTO activity_log_user_ids (user_id)
+               SELECT $3::uuid WHERE $3::uuid IS NOT NULL
+               ON CONFLICT (user_id) DO SELECT
+               RETURNING activity_user_id
+           )
+           INSERT INTO activity_log
+               (name, type, user_id, activity_user_id, item_id, severity, short_overview, overview)
+           VALUES ($1, $2, $4, (SELECT activity_user_id FROM actor), $5, $6, $7, $8)
+           RETURNING id"#,
+        [
+            name.into(),
+            log_type.into(),
+            user_id.or(deleted_user_id).into(),
+            user_id.into(),
+            item_id.into(),
+            severity.into(),
+            short_overview.map(str::to_owned).into(),
+            overview.map(str::to_owned).into(),
+        ],
+    );
+    db.query_one_raw(stmt)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| crate::DbError::InternalError("Activity insert returned no ID".into()))?
+        .try_get_by_index(0)
+        .map_err(orm_err)
 }
 
 pub async fn get_entries(

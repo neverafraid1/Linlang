@@ -25,7 +25,12 @@ use emby_db::pool::{create_pool, run_migrations};
 use emby_db::repo::{playstate, sessions};
 use emby_media::transcode::TranscodeManager;
 use emby_playback::progress::PlaybackProgressUpdate;
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, protocol::Role},
+};
 
 enum PlaybackMode {
     Disabled,
@@ -101,7 +106,7 @@ async fn persist_background_updates(
             resume.push((
                 update.session_id.clone(),
                 update.user_id,
-                update.item_id,
+                (update.item_id, update.version_id),
                 update.position_ticks,
                 update.run_time_ticks,
                 update.played_to_completion,
@@ -132,12 +137,12 @@ pub struct TestApp {
     /// HTTP client pre-configured for this test app
     pub client: reqwest::Client,
     /// Keep both dispatch queues open without starting background consumers.
-    _fs_event_rx: mpsc::Receiver<emby_core::state::FsEvent>,
+    fs_event_rx: Option<mpsc::Receiver<emby_core::state::FsEvent>>,
     _task_rx: mpsc::Receiver<emby_app::tasks::TaskCommand>,
     /// Signals the optional in-process webhook dispatcher to exit when `TestApp` drops.
     _webhook_shutdown_tx: Option<watch::Sender<bool>>,
     /// Signals the optional in-process scrobble dispatcher to exit when `TestApp` drops.
-    _scrobble_shutdown_tx: Option<watch::Sender<bool>>,
+    scrobble_dispatcher: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
     background_flush_tx: Option<mpsc::Sender<FlushRequest>>,
     /// Optional Playback Reporting queue, shutdown handle, and worker handle.
     playback_reporting_queue: Option<emby_app::playback_reporting::PlaybackReportingQueue>,
@@ -233,6 +238,15 @@ impl TestApp {
         }
     }
 
+    pub async fn drain_scrobble(&mut self) {
+        let (shutdown, handle) = self
+            .scrobble_dispatcher
+            .take()
+            .expect("Scrobble dispatcher");
+        shutdown.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
     async fn spawn_inner(
         db_url_override: Option<String>,
         enable_webhooks: bool,
@@ -322,15 +336,15 @@ impl TestApp {
             }
             _ => (None, None),
         };
-        let scrobble_shutdown_tx = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
+        let scrobble_dispatcher = scrobble_rx.zip(scrobble_state).map(|(rx, scrobble)| {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let _handle = emby_app::scrobble::start_scrobble_dispatcher(
+            let handle = emby_app::scrobble::start_scrobble_dispatcher(
                 app_state.scrobble_context(),
                 scrobble,
                 rx,
                 shutdown_rx,
             );
-            shutdown_tx
+            (shutdown_tx, handle)
         });
         let posterizarr = wiring.posterizarr.clone();
         let clouddrive = wiring.clouddrive.clone();
@@ -361,15 +375,22 @@ impl TestApp {
             posterizarr,
             clouddrive,
             client,
-            _fs_event_rx: fs_event_rx,
+            fs_event_rx: Some(fs_event_rx),
             _task_rx: task_wiring.commands,
             _webhook_shutdown_tx: webhook_shutdown_tx,
-            _scrobble_shutdown_tx: scrobble_shutdown_tx,
+            scrobble_dispatcher,
             background_flush_tx,
             playback_reporting_queue: pr_queue,
             playback_reporting_shutdown_tx: pr_shutdown_tx,
             playback_reporting_handle: pr_handle,
         }
+    }
+
+    /// A test may drive the real scanner from events accepted by the HTTP handlers.
+    pub(crate) fn take_fs_events(&mut self) -> mpsc::Receiver<emby_core::state::FsEvent> {
+        self.fs_event_rx
+            .take()
+            .expect("file event receiver already taken")
     }
 
     // ── Request helpers ──────────────────────────────────────────────────────
@@ -487,18 +508,85 @@ impl TestApp {
         (String::from_utf8_lossy(&buf).into_owned(), stream)
     }
 
-    /// Open a raw RFC 6455 WebSocket connection over TCP and assert HTTP 101.
-    pub async fn open_ws(&self, path_and_query: &str) -> tokio::net::TcpStream {
+    /// HTTP 101 alone does not mean the connection has been registered yet.
+    pub async fn open_ws(&self, path_and_query: &str) -> TestSocket {
         let (header, stream) = self.ws_handshake(path_and_query).await;
         assert!(
             header.starts_with("HTTP/1.1 101"),
             "Expected 101 upgrade for {path_and_query}, got: {header}"
         );
-        stream
+        let mut socket =
+            TestSocket(WebSocketStream::from_raw_socket(stream, Role::Client, None).await);
+        socket.ping().await;
+        socket
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+}
+
+pub struct TestSocket(WebSocketStream<tokio::net::TcpStream>);
+
+impl TestSocket {
+    pub async fn ping(&mut self) {
+        let nonce = uuid::Uuid::new_v4().into_bytes().to_vec();
+        self.0
+            .send(Message::Ping(nonce.clone().into()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match self.0.next().await.unwrap().unwrap() {
+                    Message::Pong(bytes) if bytes == nonce => return,
+                    Message::Close(_) => panic!("Connection closed instead of answering ping"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("WebSocket did not answer ping");
+    }
+
+    pub async fn assert_closed(&mut self) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(message) = self.0.next().await {
+                if message.unwrap().is_close() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("Revocation did not close the WebSocket");
+    }
+
+    pub async fn sessions_snapshot(&mut self) -> serde_json::Value {
+        self.0
+            .send(Message::Text(r#"{"MessageType":"SessionsStart"}"#.into()))
+            .await
+            .unwrap();
+        let sessions = self.next_data("Sessions").await;
+        self.0
+            .send(Message::Text(r#"{"MessageType":"SessionsStop"}"#.into()))
+            .await
+            .unwrap();
+        self.ping().await;
+        sessions
+    }
+
+    pub async fn next_data(&mut self, kind: &str) -> serde_json::Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Text(text) = self.0.next().await.unwrap().unwrap() {
+                    let mut body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if body["MessageType"] == kind {
+                        return body["Data"].take();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Missing {kind} message"))
     }
 }
 

@@ -867,6 +867,7 @@ mod decoupling_unit_tests {
         MediaItemRow {
             id: 100,
             entity_id: 200,
+            content_id: 400,
             presentation_id: 300,
             content_revision: 0,
             guid: None,
@@ -878,6 +879,8 @@ mod decoupling_unit_tests {
             parent_id: None,
             series_id: None,
             season_id: None,
+            series_name: None,
+            season_name: None,
             index_number: None,
             parent_index_number: None,
             production_year: Some(2010),
@@ -900,7 +903,6 @@ mod decoupling_unit_tests {
             average_frame_rate: None,
             container: None,
             size: None,
-            media_source_run_time_ticks: None,
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({ "Tmdb": "27205", "Imdb": "tt1375666" }),
@@ -1337,13 +1339,14 @@ mod decoupling_unit_tests {
         };
         let session = artwork_session(&pool, &row, &options, &dir);
         assert_eq!(artwork.plan(&images, "en", &options)[0].candidates.len(), 4);
-        let (seen, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (seen, published) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
                 serve_artwork(listener),
                 artwork.fill(&session, &images, "en")
             )
         })
         .await?;
+        published?;
         let seen = seen?;
         assert!(seen[..4].iter().any(|path| path == "/missing"));
         assert_eq!(seen[4..], ["/broken", "/ok"]);
@@ -1887,18 +1890,22 @@ mod decoupling_unit_tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let file = dir.join("poster.jpg");
         tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
-        let tag_v1 = compute_tag(&file).await;
+        let tag_v1 = compute_tag(&file).await.unwrap().0;
 
-        // Rewriting identical bytes (even with a newer mtime) produces the same tag.
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Rewriting identical bytes produces the same tag without a clock dependency.
         tokio::fs::write(&file, b"poster-bytes-v1").await.unwrap();
-        let tag_v1_rewritten = compute_tag(&file).await;
+        let tag_v1_rewritten = compute_tag(&file).await.unwrap().0;
         assert_eq!(tag_v1, tag_v1_rewritten);
 
         // Changing image bytes produces a new content hash tag.
         tokio::fs::write(&file, b"poster-bytes-v2").await.unwrap();
-        let tag_v2 = compute_tag(&file).await;
+        let tag_v2 = compute_tag(&file).await.unwrap().0;
         assert_ne!(tag_v1, tag_v2);
+        tokio::fs::remove_file(&file).await.unwrap();
+        assert_eq!(
+            compute_tag(&file).await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }

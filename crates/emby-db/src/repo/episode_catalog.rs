@@ -3,10 +3,8 @@
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveValue::Set,
-    ColumnTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, Statement, TransactionTrait,
-    sea_query::{NullOrdering, Query},
+    ActiveValue::Set, ColumnTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait, sea_query::NullOrdering,
 };
 use sqlx::PgPool;
 
@@ -14,7 +12,7 @@ use super::{VisibilityPolicy, positional_policy_filter};
 use crate::repo::pagination::{PagedResult, SortDirection};
 use crate::{
     entities::{
-        media_entities as items, media_versions,
+        media_entities as items, media_entity_provider_ids as bindings,
         remote_episode_catalog::{ActiveModel, Column, Entity as RemoteEpisodeCatalog},
     },
     orm::{col_eq_any, fetch_all, orm_db, orm_err},
@@ -84,28 +82,75 @@ pub async fn replace_series_catalog(
     entries: &[RemoteEpisodeCatalogEntry],
 ) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    // Serialize replacements on the actual series, including an empty catalog.
-    let owner = Query::select()
-        .column(media_versions::Column::EntityId)
-        .from(media_versions::Entity)
-        .and_where(media_versions::Column::Id.eq(series_id))
-        .take();
-    let series_entity_id = items::Entity::find()
+    let entity = super::items::lock_item_for_edit(&tx, series_id).await?;
+    if items::Entity::find_by_id(entity)
         .select_only()
         .column(items::Column::Id)
-        .filter(items::Column::Id.in_subquery(owner))
         .filter(items::Column::Type.eq("Series"))
+        .into_tuple::<i64>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+        .is_none()
+    {
+        return Err(crate::DbError::ValidationError("Expected a series".into()));
+    }
+    replace_locked(&tx, entity, provider, entries).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+/// A provider response can arrive after a manual lock, re-identification or
+/// merge. Validate the binding after acquiring the series row, before clearing it.
+pub async fn publish_scraped_catalog(
+    pool: &PgPool,
+    series_entity_id: i64,
+    provider: &str,
+    provider_key: &str,
+    external_id: &str,
+    entries: &[RemoteEpisodeCatalogEntry],
+) -> DbResult<()> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let target = items::Entity::find_by_id(series_entity_id)
+        .select_only()
+        .column(items::Column::Id)
+        .filter(items::Column::Type.eq("Series"))
+        .filter(items::Column::IsLocked.eq(false))
+        .filter(items::Column::PrimaryVersionId.is_not_null())
         .lock_exclusive()
         .into_tuple::<i64>()
         .one(&tx)
         .await
         .map_err(orm_err)?;
-    let Some(series_entity_id) = series_entity_id else {
-        return tx.commit().await.map_err(orm_err);
-    };
+    if target.is_none()
+        || bindings::Entity::find()
+            .select_only()
+            .column(bindings::Column::EntityId)
+            .filter(bindings::Column::EntityId.eq(series_entity_id))
+            .filter(bindings::Column::Provider.eq(provider_key.to_ascii_lowercase()))
+            .filter(bindings::Column::ExternalId.eq(external_id.trim().to_owned()))
+            .into_tuple::<i64>()
+            .one(&tx)
+            .await
+            .map_err(orm_err)?
+            .is_none()
+    {
+        return Err(crate::DbError::Conflict(
+            "Series changed during episode lookup".into(),
+        ));
+    }
+    replace_locked(&tx, series_entity_id, provider, entries).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+async fn replace_locked(
+    tx: &sea_orm::DatabaseTransaction,
+    series_entity_id: i64,
+    provider: &str,
+    entries: &[RemoteEpisodeCatalogEntry],
+) -> DbResult<()> {
     RemoteEpisodeCatalog::delete_many()
         .filter(Column::SeriesEntityId.eq(series_entity_id))
-        .exec(&tx)
+        .exec(tx)
         .await
         .map_err(orm_err)?;
 
@@ -129,12 +174,11 @@ pub async fn replace_series_catalog(
             })
             .collect();
         RemoteEpisodeCatalog::insert_many(models)
-            .exec(&tx)
+            .exec(tx)
             .await
             .map_err(orm_err)?;
     }
 
-    tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 

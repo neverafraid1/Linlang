@@ -78,8 +78,7 @@ pub async fn get_tv_folder_child_paths(
                 (SELECT version.path
                  FROM tv_folder_scope scope
                  JOIN catalog_entries entity ON entity.type = 'Episode'
-                   AND (entity.tv_parent_id = scope.parent_entity_id
-                     OR (scope.folder_type = 'Season' AND entity.browse_parent_id = scope.parent_entity_id))
+                   AND entity.tv_parent_id = scope.parent_entity_id
                  JOIN media_versions version ON version.entity_id = entity.id
                  WHERE scope.folder_id = target.id AND scope.folder_type = target.kind
                    AND {policy_filter}
@@ -157,6 +156,7 @@ pub async fn get_series_child_people(
                FROM tv_folder_scope scope
                JOIN catalog_entries entity ON entity.tv_parent_id = scope.parent_entity_id
                WHERE scope.folder_type = 'Series' AND scope.folder_id = ANY($1)
+                 AND entity.primary_version_id IS NOT NULL
                  AND {policy_filter}
                  AND EXISTS (SELECT 1 FROM person_credits c WHERE c.entity_id = entity.id)
            )
@@ -255,6 +255,7 @@ pub async fn get_tv_folder_counts(
                LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = 'Series'
                LEFT JOIN media_entities entity
                  ON entity.tv_parent_id = scope.parent_entity_id
+                AND entity.primary_version_id IS NOT NULL
                 AND {policy_filter}
                GROUP BY target.id"#
             ),
@@ -290,7 +291,8 @@ pub async fn get_tv_folder_counts(
                LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = 'Season'
                LEFT JOIN media_entities entity
                  ON entity.type = 'Episode'
-                AND (entity.browse_parent_id = scope.parent_entity_id OR entity.tv_parent_id = scope.parent_entity_id)
+                AND entity.tv_parent_id = scope.parent_entity_id
+                AND entity.primary_version_id IS NOT NULL
                 AND {policy_filter}
                GROUP BY target.id"#
             ),

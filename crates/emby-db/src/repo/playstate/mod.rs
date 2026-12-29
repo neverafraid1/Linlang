@@ -17,9 +17,9 @@ pub use import::{
 #[cfg(test)]
 pub(crate) use local::seed_content_progress;
 pub use local::{
-    PlaybackProgressUpdate, is_played_to_completion, mark_played, mark_played_many, mark_unplayed,
-    mark_unplayed_many, record_playback_progress, record_playback_progress_batch,
-    record_playback_started, set_favorite, set_hide_from_resume, update_from_user_data,
+    PlaybackProgressUpdate, is_played_to_completion, mark_played, mark_unplayed,
+    record_playback_progress, record_playback_progress_batch, record_playback_started,
+    set_favorite, set_hide_from_resume, set_played_many, update_from_user_data,
 };
 pub use read::{
     count_resume_items, get, get_for_user_and_ids, get_recently_played_item_ids_for_user,

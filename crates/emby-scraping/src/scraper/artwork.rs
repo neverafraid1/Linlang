@@ -27,7 +27,7 @@ impl ScrapeSession<'_> {
             &mut tags,
             &mut backdrops,
         )
-        .await;
+        .await?;
         if changed {
             self.catalog_written.store(true, Ordering::Relaxed);
         }
@@ -199,7 +199,7 @@ pub(super) async fn refresh_artwork(
             && media_type == MediaType::Episode
             && artwork
                 .fill_episode_still(session, merged, image_lang)
-                .await
+                .await?
         {
             continue;
         }
@@ -217,7 +217,7 @@ pub(super) async fn refresh_artwork(
                 continue;
             }
         };
-        artwork.fill(session, &images, image_lang).await;
+        artwork.fill(session, &images, image_lang).await?;
     }
 
     result.changed |= artwork.commit(session).await?;
@@ -314,7 +314,8 @@ impl ArtworkRefresh {
                     bytes,
                     content_type,
                 } => {
-                    self.store_asset(session, kind, &bytes, content_type).await;
+                    self.store_asset(session, kind, &bytes, content_type)
+                        .await?;
                 }
             }
         }
@@ -327,14 +328,14 @@ impl ArtworkRefresh {
         kind: &str,
         bytes: &[u8],
         content_type: &str,
-    ) {
+    ) -> anyhow::Result<()> {
         let Ok((width, height)) = emby_metadata::images::read_image_dimensions_with_limits(bytes)
         else {
             warn!(kind, "Posterizarr returned invalid image dimensions");
-            return;
+            return Ok(());
         };
         if width < session.options.image_min_width(kind) {
-            return;
+            return Ok(());
         }
         let Ok(mut stored) = emby_metadata::images::store_image_blob(
             session.cache_dir,
@@ -345,11 +346,11 @@ impl ArtworkRefresh {
         .await
         else {
             warn!(kind, "Cannot store Posterizarr image");
-            return;
+            return Ok(());
         };
         stored.width = Some(width);
         stored.height = Some(height);
-        self.record(session, kind, stored, None).await;
+        self.record(session, kind, stored, None).await
     }
 
     async fn commit(self, session: &ScrapeSession<'_>) -> anyhow::Result<bool> {
@@ -386,12 +387,12 @@ impl ArtworkRefresh {
         session: &ScrapeSession<'_>,
         merged: &MetadataResult,
         language: &str,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         if session.options.image_limit("Primary") == 0 || self.tags.contains_key("Primary") {
-            return true;
+            return Ok(true);
         }
         let Some(url) = &merged.primary_image_url else {
-            return false;
+            return Ok(false);
         };
         let still = RemoteImageResult {
             url: url.clone(),
@@ -404,8 +405,8 @@ impl ArtworkRefresh {
             rating: None,
             vote_count: None,
         };
-        self.fill(session, &[still], language).await;
-        self.tags.contains_key("Primary")
+        self.fill(session, &[still], language).await?;
+        Ok(self.tags.contains_key("Primary"))
     }
 
     pub(super) fn plan<'a>(
@@ -454,7 +455,7 @@ impl ArtworkRefresh {
         session: &ScrapeSession<'_>,
         images: &[RemoteImageResult],
         language: &str,
-    ) {
+    ) -> anyhow::Result<()> {
         let plans = self.plan(images, language, session.options);
         let mut downloads = Vec::with_capacity(plans.len());
         for plan in plans {
@@ -467,8 +468,9 @@ impl ArtworkRefresh {
             .collect::<Vec<_>>()
             .await;
         for (kind, stored, image) in batches.into_iter().flatten() {
-            self.record(session, kind, stored, Some(image)).await;
+            self.record(session, kind, stored, Some(image)).await?;
         }
+        Ok(())
     }
 
     async fn record(
@@ -477,21 +479,28 @@ impl ArtworkRefresh {
         kind: &str,
         stored: StoredImageBlob,
         image: Option<&RemoteImageResult>,
-    ) {
+    ) -> anyhow::Result<()> {
         let backdrop = kind == "Backdrop";
         if backdrop && self.backdrops.contains(&stored.tag) {
-            return;
+            return Ok(());
         }
         let index = if backdrop {
-            i32::try_from(self.backdrops.len()).unwrap_or(0)
+            i32::try_from(self.backdrops.len())?
         } else {
             0
         };
-        if !self
-            .commit_remote_image(session, kind, index, &stored, image)
-            .await
-        {
-            return;
+        let image = stage_image(kind, index, &stored, image);
+        if session.options.replace_images {
+            self.staged.push(image);
+        } else {
+            let slot = (!backdrop).then_some(index);
+            // A user lock skips this image. Persistence errors must reach
+            // scrape_tracked so they cannot acknowledge unfinished work.
+            if !publish_scraped_image(session.pool, "Entity", self.entity_id, slot, &image).await? {
+                return Ok(());
+            }
+            session.catalog_written.store(true, Ordering::Relaxed);
+            save_published_copy(session, &image).await;
         }
         self.changed = true;
         if backdrop {
@@ -499,35 +508,7 @@ impl ArtworkRefresh {
         } else {
             self.tags.insert(kind.to_string(), stored.tag);
         }
-    }
-
-    async fn commit_remote_image(
-        &mut self,
-        session: &ScrapeSession<'_>,
-        kind: &str,
-        index: i32,
-        stored: &StoredImageBlob,
-        remote: Option<&RemoteImageResult>,
-    ) -> bool {
-        let options = session.options;
-        let image = stage_image(kind, index, stored, remote);
-        if options.replace_images {
-            self.staged.push(image);
-            return true;
-        }
-        let slot = (kind != "Backdrop").then_some(index);
-        match publish_scraped_image(session.pool, "Entity", self.entity_id, slot, &image).await {
-            Ok(true) => {
-                session.catalog_written.store(true, Ordering::Relaxed);
-                save_published_copy(session, &image).await;
-                true
-            }
-            Ok(false) => false,
-            Err(error) => {
-                warn!("Failed to store {kind} for '{}': {error}", session.name);
-                false
-            }
-        }
+        Ok(())
     }
 }
 

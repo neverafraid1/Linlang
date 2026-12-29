@@ -21,6 +21,7 @@ pub(in crate::repo) async fn copy_tx(
     let fields = [
         DataCol::ContentId,
         DataCol::PlaybackPositionTicks,
+        DataCol::ResumeVersionId,
         DataCol::PlayCount,
         DataCol::IsFavorite,
         DataCol::Played,

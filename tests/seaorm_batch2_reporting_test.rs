@@ -93,6 +93,28 @@ async fn insert_missing_user_activity(
         ],
     )
     .await?;
+    // A different foreign key error must propagate, even if retrying with NULL
+    // would succeed. This isolated database is dedicated to this case.
+    let user = users::insert(pool, "Constrained", "", &json!({}), &json!({})).await?;
+    sqlx::query("CREATE TABLE allowed_viewers (id uuid PRIMARY KEY)")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "ALTER TABLE playback_activity ADD CONSTRAINT explicit_allowlist
+                 FOREIGN KEY (user_id) REFERENCES allowed_viewers(id)",
+    )
+    .execute(pool)
+    .await?;
+    let disallowed = NewPlaybackActivity {
+        user_id: Some(user),
+        user_id_raw: uuid_to_raw(user),
+        ..activity
+    };
+    let err = insert_activity(pool, &disallowed).await.unwrap_err();
+    assert_eq!(err.sqlstate_code().as_deref(), Some("23503"));
+    sqlx::query("ALTER TABLE playback_activity DROP CONSTRAINT explicit_allowlist")
+        .execute(pool)
+        .await?;
     Ok(id)
 }
 
@@ -133,22 +155,39 @@ async fn import_episode(pool: &PgPool, start: DateTime<Utc>) -> Result<(Uuid, i6
         remote_address: String::new(),
         play_duration_secs: 10,
     };
-    let first = insert_imported_activities_batch(pool, std::slice::from_ref(&imported)).await?;
-    assert_eq!((first.inserted, first.updated), (1, 0));
-    let short = imported.clone();
-    imported.item_id = Some(episodes[0]);
-    imported.play_duration_secs = 600;
-    let second = insert_imported_activities_batch(pool, &[imported, short.clone()]).await?;
-    assert_eq!(
-        (second.inserted, second.updated, second.conflict_skipped),
-        (0, 1, 0)
-    );
     let other = users::insert(pool, "Other", "", &json!({}), &json!({})).await?;
     let conflict = ImportedPlaybackActivity {
         user_id: other,
         user_id_raw: uuid_to_raw(other),
-        ..short
+        play_duration_secs: 999,
+        item_id: Some(-1),
+        ..imported.clone()
     };
+    let first =
+        insert_imported_activities_batch(pool, &[imported.clone(), conflict.clone()]).await?;
+    assert_eq!(
+        (first.inserted, first.updated, first.conflict_skipped),
+        (1, 0, 1)
+    );
+    let stored: (Uuid, i32, Option<i64>) = sqlx::query_as(
+        "SELECT user_id, play_duration_secs, item_id FROM playback_activity
+         WHERE source_import_key = 'source:episode'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        stored,
+        (user, 10, None),
+        "must not mix two owners in one import batch"
+    );
+    let short = imported.clone();
+    imported.item_id = Some(episodes[0]);
+    imported.play_duration_secs = 600;
+    let second = insert_imported_activities_batch(pool, &[imported, short]).await?;
+    assert_eq!(
+        (second.inserted, second.updated, second.conflict_skipped),
+        (0, 1, 0)
+    );
     assert_eq!(
         insert_imported_activities_batch(pool, &[conflict])
             .await?
@@ -371,6 +410,127 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
     assert_eq!(
         delete_older_than_batched(pool, later, 10_000, None).await?,
         16_385
+    );
+    check_unknown_viewer_cleanup(pool, user).await?;
+    check_settlement_retries(pool, user, episode).await
+}
+
+async fn check_unknown_viewer_cleanup(pool: &PgPool, user: Uuid) -> Result<()> {
+    // A live FK is authoritative even if a legacy identifier uses another
+    // format. Raw-only imports with a matching user are also still known.
+    sqlx::query(
+        "INSERT INTO playback_activity (user_id, user_id_raw, item_type, item_name)
+         VALUES ($1, 'legacy', 'Movie', 'Live FK'),
+                (NULL, $2, 'Movie', 'Known raw ID'),
+                (NULL, 'former', 'Movie', 'Unknown raw ID')",
+    )
+    .bind(user)
+    .bind(uuid_to_raw(user))
+    .execute(pool)
+    .await?;
+    assert_eq!(delete_unknown_users(pool).await?, 1);
+    let kept: Vec<String> =
+        sqlx::query_scalar("SELECT item_name FROM playback_activity ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(kept, ["Live FK", "Known raw ID"]);
+    Ok(())
+}
+
+async fn check_settlement_retries(pool: &PgPool, user_id: Uuid, item: i64) -> Result<()> {
+    use emby_app::playback_reporting::{
+        PlaybackReportingEvent as Event, PlaybackReportingQueue, PlaybackReportingState,
+        start_playback_reporting_worker,
+    };
+    use emby_core::playback_reporting::PlaybackReportingConfig;
+    use std::sync::Arc;
+    use tokio::sync::{oneshot, watch};
+
+    // Sequences survive failed statements, so they count attempted writes too.
+    // Fail the first delete transiently, then the next independent one permanently.
+    for ddl in [
+        "CREATE SEQUENCE test_updates",
+        "CREATE SEQUENCE test_deletes",
+        r#"CREATE FUNCTION count_settlements() RETURNS trigger LANGUAGE plpgsql AS $$
+           DECLARE attempt bigint;
+           BEGIN
+             IF TG_OP = 'UPDATE' THEN
+               PERFORM nextval('test_updates');
+               RETURN NEW;
+             END IF;
+             attempt := nextval('test_deletes');
+             IF attempt = 1 THEN
+               RAISE EXCEPTION 'transient' USING ERRCODE = '40001';
+             ELSIF attempt = 3 THEN
+               RAISE EXCEPTION 'permanent' USING ERRCODE = '23514';
+             END IF;
+             RETURN OLD;
+           END; $$"#,
+        "CREATE TRIGGER check_writes BEFORE UPDATE OR DELETE ON playback_activity
+            FOR EACH ROW EXECUTE FUNCTION count_settlements()",
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
+
+    let start = Utc::now();
+    let progress = |session: &str, secs| Event::Progress {
+        session_id: session.into(),
+        user_id,
+        logical_item_id: Some(item),
+        item_id: Some(item),
+        play_session_id: Some(session.into()),
+        play_method: None,
+        is_paused: None,
+        client_name: None,
+        device_id: String::new(),
+        device_name: None,
+        remote_address: None,
+        first_occurred_at: start,
+        occurred_at: start + Duration::seconds(secs),
+    };
+    let disable = || {
+        Event::SetPolicy(PlaybackReportingConfig {
+            enabled: false,
+            ..Default::default()
+        })
+    };
+    let queue = PlaybackReportingQueue::default();
+    let flush = || {
+        let (tx, rx) = oneshot::channel();
+        assert!(queue.enqueue(Event::Flush(tx)));
+        rx
+    };
+    assert!(queue.enqueue(progress("keep", 20)));
+    assert!(queue.enqueue(progress("transient", 5)));
+    assert!(queue.enqueue(disable()));
+    let recovered = flush();
+    assert!(queue.enqueue(Event::SetPolicy(PlaybackReportingConfig::default())));
+    assert!(queue.enqueue(progress("permanent", 5)));
+    assert!(queue.enqueue(disable()));
+    let failed = flush();
+    let drained = flush();
+    queue.close();
+    let (_shutdown, rx) = watch::channel(false);
+    start_playback_reporting_worker(
+        pool.clone(),
+        Arc::new(PlaybackReportingState::default()),
+        queue,
+        rx,
+    )
+    .await?;
+    recovered.await??;
+    let err = failed.await?.unwrap_err();
+    assert_eq!(err.sqlstate_code().as_deref(), Some("23514"));
+    drained.await??;
+    let attempts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT last_value FROM test_updates), (SELECT last_value FROM test_deletes)",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        attempts,
+        (1, 3),
+        "must retry only the failed transient delete"
     );
     Ok(())
 }

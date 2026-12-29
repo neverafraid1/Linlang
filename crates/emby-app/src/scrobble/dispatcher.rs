@@ -143,12 +143,13 @@ pub fn start_scrobble_dispatcher(
             }
 
             tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        rx.close();
                         shutting_down = true;
                         pending_library_items = LibrarySyncBatch::default();
                         library_sync_deadline = None;
-                        while let Ok(event) = rx.try_recv() {
+                        while let Some(event) = rx.recv().await {
                             if !matches!(event, ScrobbleEvent::LibraryItemsIdentified { .. }) {
                                 enqueue_event(&scrobble_state, &mut queues, event).await;
                             }
@@ -775,7 +776,7 @@ async fn deliver_playback(
     payload["progress"] = json!(rounded_progress);
 
     let action_path = playback_action_path(kind);
-    let ctx = policy.request_context(app_state, rate_budget);
+    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
     let outcome = scrobble_state
         .client
         .scrobble(ctx, action_path, &payload)
@@ -1019,7 +1020,7 @@ async fn deliver_playstate_batch(
         "history.remove"
     };
 
-    let ctx = policy.request_context(app_state, rate_budget);
+    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
     for payload in chunks {
         match scrobble_state
             .client
@@ -1121,7 +1122,7 @@ async fn deliver_favorites_batch(
     } else {
         "favorite.remove"
     };
-    let ctx = policy.request_context(app_state, rate_budget);
+    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
     match scrobble_state
         .client
         .sync_favorites(ctx, !is_favorite, &Value::Object(payload))
@@ -1185,11 +1186,6 @@ async fn record_delivery_failure(
     warn_msg: &str,
     err: crate::scrobble::ScrobbleClientError,
 ) {
-    if matches!(err, crate::scrobble::ScrobbleClientError::ReauthRequired(_)) {
-        scrobble_state
-            .evict_account(policy.user_id, policy.provider, policy.binding_version)
-            .await;
-    }
     let msg = err.to_string();
     warn!(
         user_id = %policy.user_id,

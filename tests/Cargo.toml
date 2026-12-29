@@ -26,7 +26,9 @@ linlang-server = { path = "../crates/emby-server", features = ["native-probe"] }
 async-trait = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 reqwest = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }

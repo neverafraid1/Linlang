@@ -21,6 +21,7 @@ pub fn create_library_options(options: Option<&Value>, collection_type: &str) ->
     };
     // The importer assigns this after normalizing the public options.
     persisted_object.remove("LinlangEmbyImport");
+    persisted_object.remove(emby_db::repo::libraries::SYSTEM_BOXSETS_OPTION_KEY);
     persisted_object.remove(emby_core::virtual_library::VIRTUAL_LIBRARY_OPTION_KEY);
     if supplied_object
         .and_then(|object| object.get("TypeOptions"))
@@ -52,17 +53,20 @@ fn added_path_not_found_error(path: &str) -> AppError {
     AppError::AddedPathMissing(path.into())
 }
 
-pub fn library_paths(paths: &Value) -> Vec<String> {
-    paths
-        .as_array()
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+pub(crate) fn library_paths(library: &emby_db::models::LibraryRow) -> AppResult<Vec<String>> {
+    use serde::Deserialize;
+    let invalid =
+        || AppError::InternalError(format!("Invalid stored paths for library {}", library.id));
+    let paths = Vec::<String>::deserialize(&library.paths).map_err(|_| invalid())?;
+    // Preserve distinct stored spellings so an older alias can be removed by its exact key.
+    let mut seen = HashSet::new();
+    if paths
+        .iter()
+        .any(|path| path.trim().is_empty() || !seen.insert(path))
+    {
+        return Err(invalid());
+    }
+    Ok(paths)
 }
 
 /// One snapshot of the roots that authorize and limit directory pruning.
@@ -76,7 +80,7 @@ impl LibraryRoots {
     pub async fn load(pool: &emby_db::PgPool, library_id: i64) -> AppResult<Self> {
         let mut roots = Self::default();
         for library in emby_db::repo::libraries::get_all(pool).await? {
-            for path in library_paths(&library.paths) {
+            for path in library_paths(&library)? {
                 let root = match tokio::fs::canonicalize(path).await {
                     Ok(root) => root,
                     // An absent root cannot be the existing directory being pruned.
@@ -127,17 +131,34 @@ pub fn stored_path_info(path: &str, supplied: Option<&Value>) -> Value {
     info
 }
 
-pub fn stored_path_infos(paths: &[String], options: &Value) -> Vec<Value> {
-    let existing = options
-        .get("PathInfos")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    paths
-        .iter()
-        .enumerate()
-        .map(|(index, path)| stored_path_info(path, existing.get(index)))
-        .collect()
+pub(crate) fn valid_mount_fields(info: &Value) -> bool {
+    info.is_object()
+        && ["Username", "Password", "NetworkPath"]
+            .iter()
+            .all(|key| info.get(*key).is_none_or(|v| v.is_string() || v.is_null()))
+}
+
+/// PathInfos are positional. A different path at any index could send
+/// credentials to the wrong mount. Empty metadata is the Emby default.
+pub(crate) fn stored_path_infos(paths: &[String], options: &Value) -> Option<Vec<Value>> {
+    let infos = match options.as_object()?.get("PathInfos") {
+        None => &[][..],
+        Some(raw) => raw.as_array()?.as_slice(),
+    };
+    if infos.is_empty() {
+        return Some(
+            paths
+                .iter()
+                .map(|path| stored_path_info(path, None))
+                .collect(),
+        );
+    }
+    (infos.len() == paths.len()
+        && infos.iter().zip(paths).all(|(info, path)| {
+            info.get("Path").and_then(Value::as_str) == Some(path.as_str())
+                && valid_mount_fields(info)
+        }))
+    .then(|| infos.to_vec())
 }
 
 pub fn update_path_info(existing: &mut Value, patch: &Value) {
@@ -162,9 +183,9 @@ pub fn update_path_info(existing: &mut Value, patch: &Value) {
     }
 }
 
-pub fn public_path_infos(paths: &[String], options: &Value) -> Vec<Value> {
-    stored_path_infos(paths, options)
-        .into_iter()
+fn public_path_infos(infos: &[Value]) -> Vec<Value> {
+    infos
+        .iter()
         .map(|info| {
             let mut public = serde_json::Map::new();
             public.insert("Path".into(), info["Path"].clone());
@@ -184,13 +205,10 @@ pub fn options_with_path_infos(options: &Value, path_infos: Vec<Value>) -> Value
     updated
 }
 
-pub(crate) fn duplicate_locations(paths: &[String]) -> bool {
-    let mut seen = std::collections::HashSet::new();
-    paths.iter().any(|path| !seen.insert(path))
-}
-
 pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
-    if duplicate_locations(paths) {
+    // Match the scanner's Path equality without resolving symlinks or touching NetworkPath.
+    let mut seen = HashSet::new();
+    if paths.iter().any(|path| !seen.insert(Path::new(path))) {
         return Err(AppError::ValidationError("Duplicate library path".into()));
     }
     for path in paths {
@@ -250,7 +268,7 @@ pub fn updated_library_options(options: &Value, collection_type: &str) -> Value 
 pub fn virtual_folder_library_options(
     options: &Value,
     collection_type: &str,
-    paths: &Value,
+    infos: &[Value],
 ) -> Value {
     let mut response = effective_library_options(options, collection_type);
     let Some(response_object) = response.as_object_mut() else {
@@ -278,10 +296,7 @@ pub fn virtual_folder_library_options(
     {
         response_object.remove("ContentType");
     }
-    response_object.insert(
-        "PathInfos".into(),
-        json!(public_path_infos(&library_paths(paths), options)),
-    );
+    response_object.insert("PathInfos".into(), Value::Array(public_path_infos(infos)));
     response
 }
 

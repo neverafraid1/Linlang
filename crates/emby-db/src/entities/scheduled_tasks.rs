@@ -21,7 +21,7 @@ pub struct Model {
     pub last_execution_result: Option<Json>,
     #[sea_orm(column_type = "JsonBinary")]
     pub triggers: Json,
-    #[sea_orm(column_type = "Text")]
+    #[sea_orm(column_type = "Text", unique)]
     pub key: String,
     pub is_hidden: bool,
     pub started_at: Option<DateTimeWithTimeZone>,

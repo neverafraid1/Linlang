@@ -369,6 +369,30 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
     assert_eq!(preview_body["Items"][0]["Type"], "Movie");
     assert_eq!(preview_body["Items"][0]["RunTimeMinutes"], 100);
 
+    // A count-only preview keeps its total. An unknown source must never
+    // broaden the preview to all libraries.
+    let preview = |source: i64| {
+        app.post_auth("/Linlang/VirtualLibraries/Preview", &admin_token)
+            .json(&json!({
+                "CollectionType": "movies",
+                "Config": {"SourceLibraryIds": [source.to_string()]},
+                "Limit": 0
+            }))
+    };
+    let counts: Value = preview(phys_lib)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(counts["TotalRecordCount"], 1);
+    assert_eq!(counts["Items"], json!([]));
+    assert_eq!(preview(i64::MAX).send().await.unwrap().status(), 400);
+    assert_eq!(preview(vlib_id).send().await.unwrap().status(), 400);
+
     // 9. Update virtual library
     let updated_name = format!("SmartCrudUpdated_{suffix}");
     let update_resp = put_auth(
@@ -892,12 +916,21 @@ async fn virtual_library_acl_isolation_and_per_user_watched_state() {
     )
     .await;
 
+    // An explicit source list narrows the viewer's grants even with pins.
+    let (only_b, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("OnlyB_{suffix}"),
+        "movies",
+        json!({"SourceLibraryIds": [lib_b.to_string()], "PinnedItemIds": [movie_a_id.to_string()]}),
+    )
+    .await;
     // U1: allowed [LibA, AllMovies] — MUST NOT see LibB or MovieB even though pinned!
     let (u1_id, u1_token) = create_restricted_user(
         &app,
         &pool,
         &format!("vl_u1_{suffix}"),
-        &[lib_a, all_movies_vlib],
+        &[lib_a, all_movies_vlib, only_b],
     )
     .await;
     // U2: allowed [LibA, LibB, AllMovies] — sees both MovieA and MovieB (isolated from unrelated test libs)
@@ -911,6 +944,22 @@ async fn virtual_library_acl_isolation_and_per_user_watched_state() {
     // U3: allowed [LibA] only (NOT AllMovies) — querying AllMovies returns 0 items
     let (u3_id, u3_token) =
         create_restricted_user(&app, &pool, &format!("vl_u3_{suffix}"), &[lib_a]).await;
+
+    let disjoint: Value = app
+        .get_auth(
+            &format!("/Users/{u1_id}/Items?ParentId={only_b}&Recursive=true"),
+            &u1_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disjoint["TotalRecordCount"], 0);
+    assert_eq!(disjoint["Items"], json!([]));
 
     // 1. U1 sees ONLY MovieA and NEVER MovieB (even though MovieB is pinned)
     let u1_items: Value = app
@@ -1530,6 +1579,7 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
         .post_auth("/Linlang/VirtualLibraries", &admin_token)
         .json(&json!({
             "Name": sc_name,
+            "Overview": "智能合集简介",
             "CollectionType": "movies",
             "OutputMode": "collection",
             "Config": {
@@ -1550,6 +1600,12 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
     assert_eq!(created["Name"], sc_name);
     assert_eq!(created["OutputMode"], "collection");
     assert_eq!(created["MatchedCount"], 2);
+    let parent = emby_db::repo::collections::get_by_id(&pool, col_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.overview.as_deref(), Some("智能合集简介"));
+    assert!(parent.is_locked);
     assert!(
         created["LastSyncedAt"]
             .as_str()
@@ -1963,6 +2019,7 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
         .create_and_login_user(&pool, &format!("sc_adopt_adm_{suffix}"), true)
         .await;
     let movie_lib = insert_test_library(&pool, &format!("AdoptMovies_{suffix}"), "movies").await;
+    let copy_lib = insert_test_library(&pool, &format!("AdoptCopies_{suffix}"), "movies").await;
     let tv_lib = insert_test_library(&pool, &format!("AdoptTv_{suffix}"), "tvshows").await;
     let (member_id, member_token) = create_restricted_user(
         &app,
@@ -1987,6 +2044,14 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     m2.provider_ids = json!({ "Tmdb": tmdb_2.to_string() });
     m2.community_rating = Some(9.1);
     let m2_id = emby_db::repo::items::insert(&pool, &m2).await.unwrap();
+
+    // The two highest-rated entities are copies of B. Publishing a two-title
+    // BoxSet must still leave room for A, visible in the member's own library.
+    let mut copy = empty_media_insert(format!("Princess_B_Copy_{suffix}"), "Movie", copy_lib);
+    copy.path = Some(format!("/media/adopt_copy_{suffix}/b.mkv"));
+    copy.provider_ids = json!({ "Tmdb": tmdb_2.to_string() });
+    copy.community_rating = Some(9.4);
+    emby_db::repo::items::insert(&pool, &copy).await.unwrap();
 
     let mut m3 = empty_media_insert(format!("Other_C_{suffix}"), "Movie", movie_lib);
     m3.path = Some(format!("/media/adopt_{suffix}/c.mkv"));
@@ -2046,7 +2111,8 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
             "OutputMode": "collection",
             "AdoptCollectionId": static_col_id.to_string(),
             "Config": {
-                "SourceLibraryIds": [movie_lib.to_string()],
+                "SourceLibraryIds": [movie_lib.to_string(), copy_lib.to_string()],
+                "MaxItems": 2,
                 "ExternalIds": [imdb_1, tmdb_2.to_string()],
                 "DefaultSortBy": "CommunityRating",
                 "DefaultSortOrder": "Descending"
@@ -2060,6 +2126,29 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     assert_eq!(adopted_dto["Id"], static_col_id.to_string());
     assert_eq!(adopted_dto["Overview"], "原始导入合集简介");
     assert_eq!(adopted_dto["MatchedCount"], 2);
+    let managed: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items/{static_col_id}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(managed["CanDelete"], false);
+    assert_eq!(managed["ChildCount"], 2);
+    assert_eq!(
+        app.delete_auth(&format!("/Items/{static_col_id}"), &admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
 
     // Adopting an already-managed collection must fail with 400
     let dup_adopt = app
@@ -2282,6 +2371,7 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
         .send()
         .await;
     let _ = emby_db::repo::collections::delete(&pool, tv_col_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, copy_lib).await;
     let _ = emby_db::repo::libraries::delete(&pool, movie_lib).await;
     let _ = emby_db::repo::libraries::delete(&pool, tv_lib).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;

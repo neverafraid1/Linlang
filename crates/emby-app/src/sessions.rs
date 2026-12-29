@@ -96,11 +96,11 @@ pub fn session_state_object(capabilities: &Value) -> Option<&Map<String, Value>>
         .and_then(Value::as_object)
 }
 
-pub fn additional_users_from_capabilities(capabilities: &Value) -> Vec<Value> {
+pub fn additional_users_from_capabilities(capabilities: &Value) -> &[Value] {
     session_state_object(capabilities)
         .and_then(|state| state.get(ADDITIONAL_USERS_STATE_KEY))
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default()
 }
 

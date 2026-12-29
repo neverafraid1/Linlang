@@ -10,7 +10,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use emby_db::repo::playback_reporting::{NewPlaybackActivity, uuid_to_raw};
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::time::Duration;
 use uuid::Uuid;
 
 use crate::common::{
@@ -84,7 +83,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .unwrap();
     assert_eq!(forbidden_admin.status(), StatusCode::FORBIDDEN);
 
-    // Turn off short-play filtering temporarily so 1s live HTTP playback survives stop.
+    // Keep even sub-second HTTP playback. The queued interval test checks exact durations.
     let set_resp = app
         .post("/Linlang/PlaybackStats/Settings")
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
@@ -118,6 +117,12 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         ],
     )
     .await;
+    // Two physical files of one movie, with 120- and 240-minute cuts.
+    sqlx::query("UPDATE media_versions SET run_time_ticks = 144000000000 WHERE id = $1")
+        .bind(movie_versions[1])
+        .execute(&pool)
+        .await
+        .unwrap();
     let show_title = format!("Star Wars - The Clone Wars {suffix}");
     let (series_ver_id, eps) = insert_test_series_and_episodes(
         &pool,
@@ -146,7 +151,20 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let history = emby_db::repo::playstate::get(&pool, user_id, movie_versions[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.play_count, 1);
+    let starts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM activity_log WHERE user_id = $1 AND item_id = $2 AND type = 'playback.start'",
+    )
+    .bind(user_id)
+    .bind(movie_versions[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(starts, 1);
     let r = app
         .post("/Sessions/Playing/Progress")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
@@ -241,7 +259,6 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .expect("active user session must remain visible in session_list after delayed Stop");
     assert_eq!(active_ep1_sess["PlayState"]["IsPaused"], true);
     assert_eq!(active_ep1_sess["NowPlayingItem"]["Id"], eps[0].to_string());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     // Stop Episode 1 cleanly, then send a delayed Progress for Episode 1 (tombstone blocks recreate).
     let r = app
@@ -280,7 +297,6 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     let r = app
         .post(&format!(
             "/Users/{user_id}/PlayingItems/{}/Progress?PlaySessionId=ps-legacy-ep2&PositionTicks=15000000",
@@ -624,30 +640,98 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .unwrap();
     assert!(!sess_list.is_empty());
 
-    // Verify graceful shutdown settles an active in-flight playback cleanly.
-    let r = app
-        .post("/Sessions/Playing")
-        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
-        .json(&json!({
-            "ItemId": movie_versions[0].to_string(),
-            "PlaySessionId": "ps-shutdown",
-            "PlayMethod": "DirectPlay",
-            "PositionTicks": 0
-        }))
+    let second_device = app
+        .authenticate_token(&format!("pr_user_{suffix}"), &format!("pr-tv-{suffix}"))
+        .await;
+    check_shared_version_edits(
+        &app,
+        user_id,
+        &user_token,
+        &second_device,
+        lib_id,
+        [movie_versions[0], movie_versions[1]],
+    )
+    .await;
+
+    // Switching the physical version is a new play even when both wire IDs
+    // are unchanged. After Stop, replaying the same file is a new play too.
+    let start = |version: i64| {
+        app.post("/Sessions/Playing")
+            .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+            .json(&json!({
+                "ItemId": movie_versions[0].to_string(),
+                "MediaSourceId": version.to_string(),
+                "PlaySessionId": "ps-shutdown",
+                "PlayMethod": "DirectPlay",
+                "PositionTicks": 0
+            }))
+            .send()
+    };
+    for version in &movie_versions {
+        assert_eq!(
+            start(*version).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+    }
+    let stopped = app
+        .post_auth("/Sessions/Playing/Stopped", &admin_token)
+        .json(&json!({"PlaySessionId": "ps-shutdown"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(stopped.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        start(movie_versions[1]).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let replay = emby_db::repo::playstate::get(&pool, admin_id, movie_versions[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.play_count, 3);
+
+    // Graceful shutdown settles the active replay.
     app.shutdown_playback_reporting().await;
 
     let admin_raw = uuid_to_raw(admin_id);
-    let admin_rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM playback_activity WHERE user_id_raw = $1")
-            .bind(&admin_raw)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(admin_rows, 1);
+    let admin_rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT item_id FROM playback_activity WHERE user_id_raw = $1 ORDER BY id",
+    )
+    .bind(&admin_raw)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        admin_rows,
+        [movie_versions[0], movie_versions[1], movie_versions[1]]
+    );
+
+    // Scanner removal of the last-played cut must preserve the shared seek.
+    emby_db::repo::items::delete(&pool, movie_versions[1])
+        .await
+        .unwrap();
+    let fallback = emby_db::repo::playstate::get_resume_item_page(
+        &pool,
+        user_id,
+        &[lib_id],
+        None,
+        Some(&[String::from("movie")]),
+        None,
+        None,
+        false,
+        0,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].id, movie_versions[0]);
+    let saved = emby_db::repo::playstate::get(&pool, user_id, fallback[0].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.playback_position_ticks, 36_000_000_000);
+    assert!(!saved.played);
 
     // Restore default settings before releasing global test lock.
     let _ = app
@@ -662,6 +746,226 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         }))
         .send()
         .await;
+}
+
+async fn check_shared_version_edits(
+    app: &TestApp,
+    user: Uuid,
+    first_device: &str,
+    second_device: &str,
+    library: i64,
+    [primary, alternate]: [i64; 2],
+) {
+    let report = async |token: &str, endpoint: &str, body: Value| {
+        let response = app
+            .post_auth(endpoint, token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "{endpoint} {body}"
+        );
+    };
+    let resume = async || {
+        app.get_auth(
+            &format!("/Users/{user}/Items/Resume?ParentId={library}&IncludeItemTypes=Movie"),
+            first_device,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    let watched = format!("/Users/{user}/PlayedItems/{primary}");
+    // 114 minutes is 95% of the primary file but only 47.5% of its sibling.
+    let position = 68_400_000_000_i64;
+    let start = "/Sessions/Playing";
+    let stop = "/Sessions/Playing/Stopped";
+
+    // Two devices report different ItemIds directly. Marking the primary
+    // watched must cover the other device's active file and its final seek.
+    report(first_device, start, json!({"ItemId":primary})).await;
+    report(second_device, start, json!({"ItemId":alternate})).await;
+    assert_eq!(
+        app.post_auth(&watched, first_device)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for token in [second_device, first_device] {
+        report(token, stop, json!({"PositionTicks":position})).await;
+    }
+    let state = emby_db::repo::playstate::get(&app.state.db, user, alternate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.played);
+    assert_eq!(state.playback_position_ticks, 0);
+    assert_eq!(resume().await["TotalRecordCount"], 0);
+
+    // Clearing a completed play must let a new position from the active
+    // alternate file through. Re-read the same cached Resume URL.
+    report(second_device, start, json!({"ItemId":alternate})).await;
+    report(
+        second_device,
+        "/Sessions/Playing/Progress",
+        json!({"PlayedToCompletion":true}),
+    )
+    .await;
+    let cleared: Value = app
+        .delete_auth(&watched, first_device)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["Played"], false);
+    assert_eq!(cleared["PlaybackPositionTicks"], 0);
+    assert_eq!(cleared["PlayCount"], 0);
+    report(second_device, stop, json!({"PositionTicks":position})).await;
+    let resumed = resume().await;
+    assert_eq!(resumed["TotalRecordCount"], 1);
+    assert_eq!(resumed["Items"][0]["Id"], alternate.to_string());
+    assert_eq!(resumed["Items"][0]["UserData"]["PlayedPercentage"], 47.5);
+    assert_eq!(
+        resumed["Items"][0]["UserData"]["PlaybackPositionTicks"],
+        position
+    );
+    assert_eq!(resumed["Items"][0]["UserData"]["Played"], false);
+
+    // The wire ItemId stays the same. Only the selected file determines
+    // automatic completion, and both devices observe one shared history.
+    for (file, position, percent) in [
+        (primary, 36_000_000_000, Some(50.0)),
+        (alternate, position, Some(47.5)),
+        (primary, position, None),
+        (alternate, 36_000_000_000, Some(25.0)),
+    ] {
+        let completed = percent.is_none();
+        report(
+            second_device,
+            start,
+            json!({
+                "ItemId":primary, "MediaSourceId":format!("mediasource_{file}"),
+                "PlaySessionId":format!("cut-{file}")
+            }),
+        )
+        .await;
+        report(
+            second_device,
+            "/Sessions/Playing/Progress",
+            json!({"PositionTicks":position}),
+        )
+        .await;
+        report(second_device, stop, json!({})).await;
+        let states = emby_db::repo::playstate::get_for_user_and_ids(
+            &app.state.db,
+            user,
+            &[primary, alternate],
+        )
+        .await
+        .unwrap();
+        assert_eq!(states[&primary].content_id, states[&alternate].content_id);
+        for id in [primary, alternate] {
+            assert_eq!(states[&id].played, completed);
+            assert_eq!(
+                states[&id].playback_position_ticks,
+                if completed { 0 } else { position }
+            );
+        }
+        let resumed = resume().await;
+        assert_eq!(resumed["TotalRecordCount"], if completed { 0 } else { 1 });
+        if let Some(percent) = percent {
+            let row = &resumed["Items"][0];
+            assert_eq!(row["Id"], file.to_string());
+            assert_eq!(row["UserData"]["PlayedPercentage"].as_f64(), Some(percent));
+        }
+    }
+}
+
+async fn assert_ignore_list_round_trip(app: &TestApp, pool: &PgPool, token: &str, user: Uuid) {
+    let raw = uuid_to_raw(user);
+    let path = "/Linlang/PlaybackStats/Settings";
+    let mut payload = json!({
+        "Enabled": true,
+        "RetentionDays": 90,
+        "IgnoreShortPlays": false,
+        "MinDurationSecs": 15,
+        "IgnoredUserIds": [user, raw.to_uppercase()]
+    });
+    let save = |body: &Value| app.post_auth(path, token).json(body).send();
+    let saved: Value = save(&payload).await.unwrap().json().await.unwrap();
+    assert_eq!(saved["IgnoredUserIds"], json!([raw]));
+    let created = || {
+        sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+            "SELECT created_at FROM playback_reporting_ignored_users WHERE user_id_raw = $1",
+        )
+        .bind(&raw)
+        .fetch_one(pool)
+    };
+    let first = created().await.unwrap();
+    let repeated: Value = save(&payload).await.unwrap().json().await.unwrap();
+    assert_eq!(repeated["IgnoredUserIds"], json!([raw]));
+    assert_eq!(created().await.unwrap(), first);
+
+    // Omission preserves exclusions. Invalid replacements must not commit either part.
+    payload.as_object_mut().unwrap().remove("IgnoredUserIds");
+    let kept: Value = save(&payload).await.unwrap().json().await.unwrap();
+    assert_eq!(kept["IgnoredUserIds"], json!([raw]));
+    payload["RetentionDays"] = json!(7);
+    for invalid in [json!(["---"]), json!(["    "]), json!([raw, "---"])] {
+        payload["IgnoredUserIds"] = invalid;
+        assert_eq!(
+            save(&payload).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let unchanged: Value = app
+        .get_auth(path, token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unchanged["RetentionDays"], 90);
+    assert_eq!(unchanged["IgnoredUserIds"], json!([raw]));
+    // The overview excludes ignored users. The administrator can still inspect raw history.
+    for (route, expected) in [("Summary", 0), ("History", 2)] {
+        let page: Value = app
+            .get_auth(
+                &format!("/Linlang/PlaybackStats/{route}?Days=30&UserId={raw}"),
+                token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let count = if route == "Summary" {
+            &page["Totals"]["TotalPlays"]
+        } else {
+            &page["TotalRecordCount"]
+        };
+        assert_eq!(count, expected);
+    }
+    payload["RetentionDays"] = json!(90);
+    payload["IgnoredUserIds"] = json!([]);
+    let cleared: Value = save(&payload).await.unwrap().json().await.unwrap();
+    assert_eq!(cleared["IgnoredUserIds"], json!([]));
 }
 
 #[tokio::test]
@@ -848,6 +1152,11 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
         .unwrap();
     assert_eq!(hist["TotalRecordCount"], 2);
 
+    assert_eq!(hist["Items"][0]["Id"], short_id);
+    assert_eq!(hist["Items"][1]["Id"], normal_id);
+    assert_eq!(hist["Items"][1]["NetDurationSecs"], 120);
+    assert_ignore_list_round_trip(&app, &pool, &admin_token, admin_id).await;
+
     // Delete single history row
     let del = app
         .delete(&format!("/Linlang/PlaybackStats/History/{short_id}"))
@@ -856,6 +1165,13 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
         .await
         .unwrap();
     assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    let missing = app
+        .delete(&format!("/Linlang/PlaybackStats/History/{short_id}"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
     // Cleanup expired (> 90d) removes the 120-day-old row while preserving normal_id
     let clean: Value = app
@@ -1166,7 +1482,7 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
-    let (_admin_id, _admin_token, _) = app
+    let (_admin_id, admin_token, _) = app
         .create_and_login_user(&pool, &format!("pr_edge_admin_{suffix}"), true)
         .await;
     let (user_a_id, user_a_token, _) = app
@@ -1298,6 +1614,33 @@ async fn test_playback_reporting_percent_filter_hyphenated_tv_fallback_and_inval
         "GetItems with empty-after-normalization user_id must return 400 instead of dumping all users"
     );
 
+    for path in [
+        "/Linlang/PlaybackStats/Summary?UserId=---",
+        "/Linlang/PlaybackStats/History?UserId=---",
+        "/emby/user_usage_stats/UserPlaylist?user_id=---",
+        "/emby/user_usage_stats/user_activity?user_id=---",
+        "/emby/user_usage_stats/HourlyReport?UserId=---",
+        "/emby/user_usage_stats/MoviesReport?user_id=---",
+        "/emby/user_usage_stats/ItemType/BreakdownReport?UserId=---",
+    ] {
+        let response = app.get_auth(path, &admin_token).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+    let activity: Vec<Value> = app
+        .get_auth(
+            &format!("/emby/user_usage_stats/user_activity?UserId={user_a_id}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0]["user_id"], user_a_raw);
+    assert_eq!(activity[0]["total_count"], 3);
+
     // 4. Non-admin users MUST get 403 Forbidden across all Playback Reporting endpoints.
     for path in [
         "/Linlang/PlaybackStats/History",
@@ -1415,6 +1758,42 @@ async fn queued_progress_intervals_survive_short_play_filter_and_preserve_pause_
     assert!(queue.enqueue(progress(Some("from-stop"), 421, None)));
     assert!(queue.enqueue(progress(None, 422, None)));
     assert!(queue.enqueue(stop("from-stop", 445)));
+
+    // The same five seconds are dropped before and kept after a FIFO policy
+    // change, irrespective of when the worker drains these events.
+    assert!(queue.enqueue(progress(Some("before"), 460, None)));
+    assert!(queue.enqueue(stop("before", 465)));
+    let unfiltered = emby_core::playback_reporting::PlaybackReportingConfig {
+        ignore_short_plays: false,
+        ..Default::default()
+    };
+    assert!(queue.enqueue(PlaybackReportingEvent::SetPolicy(unfiltered)));
+    assert!(queue.enqueue(progress(Some("after"), 480, None)));
+    // A late start for a different play and an old identifier-free stop
+    // cannot close the newer instance.
+    assert!(queue.enqueue(PlaybackReportingEvent::Start {
+        session_id: session.clone(),
+        user_id,
+        logical_item_id: item,
+        item_id: item,
+        play_session_id: Some("older".into()),
+        play_method: None,
+        is_paused: None,
+        client_name: None,
+        device_id: name.clone(),
+        device_name: None,
+        remote_address: None,
+        occurred_at: at(470),
+    }));
+    let mut old_stop = stop("old", 478);
+    if let PlaybackReportingEvent::Stop {
+        play_session_id, ..
+    } = &mut old_stop
+    {
+        *play_session_id = None;
+    }
+    assert!(queue.enqueue(old_stop));
+    assert!(queue.enqueue(stop("after", 485)));
     queue.close();
 
     let (_shutdown, rx) = tokio::sync::watch::channel(false);
@@ -1434,5 +1813,5 @@ async fn queued_progress_intervals_survive_short_play_filter_and_preserve_pause_
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(durations, [(15, 0), (250, 0), (40, 20), (20, 0)]);
+    assert_eq!(durations, [(15, 0), (250, 0), (40, 20), (20, 0), (5, 0)]);
 }

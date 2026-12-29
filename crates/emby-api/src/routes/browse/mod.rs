@@ -113,7 +113,7 @@ async fn add_item_tags(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<impl IntoResponse> {
-    discovery::add_item_tags(state, auth, id, body).await?;
+    discovery::update_item_tags(state, auth, id, discovery::TagAction::Add, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -123,7 +123,7 @@ async fn delete_item_tags(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<impl IntoResponse> {
-    discovery::delete_item_tags(state, auth, id, body).await?;
+    discovery::update_item_tags(state, auth, id, discovery::TagAction::Delete, body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

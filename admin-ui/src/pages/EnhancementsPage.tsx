@@ -416,8 +416,8 @@ export default function EnhancementsPage() {
                 <div className="space-y-4">
                   <div className="rounded-xl border border-line bg-canvas/40 px-4 py-1">
                     <SwitchRow
-                      label="启用定时追更刷新"
-                      hint="每 12 小时增量补全近期入库或播出单集的缺失标题、简介与封面，也可在计划任务中自定义时间"
+                      label="启用默认追更计划"
+                      hint="默认每 12 小时补全近期单集缺失的标题、简介与封面。此开关只管理默认计划，自定义时间请在「计划任务」中调整。"
                       checked={globalCfg.EnableEpisodeCatchUp ?? false}
                       onCheckedChange={value => updateGlobal('EnableEpisodeCatchUp', value)}
                     />

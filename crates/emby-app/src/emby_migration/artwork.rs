@@ -8,22 +8,29 @@ pub(super) async fn import_artwork(
     owner_type: &'static str,
     owner_id: i64,
     imported_images: &Arc<ImportedImageCache>,
+    mut cancel_rx: ImportCancellation,
 ) -> AppResult<()> {
     let source_id = string_field(source_item, "Id")
         .ok_or_else(|| AppError::ValidationError("Source item has no Id".into()))?;
     let mut first_error = None;
     for (image_type, index) in image_descriptors(source_item) {
+        if is_cancelled(&cancel_rx) {
+            break;
+        }
         let key = (owner_type.to_owned(), owner_id, image_type.clone(), index);
         let image_lock = imported_images.locks.lock_for(key.clone());
         let _image_guard = image_lock.lock().await;
         if imported_images.completed.lock().await.contains(&key) {
             continue;
         }
-        let result = async {
-            if let Some(image) = source
-                .image("Items", &source_id, &image_type, index)
-                .await?
-            {
+        // A cancelled download is disposable. Once the blob write starts,
+        // finish publishing its database reference before releasing this key.
+        let download = source.image("Items", &source_id, &image_type, index);
+        let Some(image) = until_cancelled(&mut cancel_rx, download).await else {
+            break;
+        };
+        let result = match image {
+            Ok(Some(image)) => {
                 save_imported_image_bytes(
                     &state.images,
                     owner_type,
@@ -33,11 +40,11 @@ pub(super) async fn import_artwork(
                     &image.bytes,
                     image.content_type.as_deref(),
                 )
-                .await?;
+                .await
             }
-            Ok::<(), AppError>(())
-        }
-        .await;
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             if first_error.is_none() {
                 first_error = Some(error);
@@ -95,19 +102,18 @@ pub(super) async fn import_library_artwork(
     source: &SourceEmby,
     source_library: &SourceLibrary,
     library_id: i64,
+    cancel_rx: &mut ImportCancellation,
 ) -> AppResult<()> {
-    if let Some(image) = source
-        .image(
-            "Items",
-            source_library
-                .primary_image_item_id
-                .as_deref()
-                .unwrap_or(&source_library.item_id),
-            "Primary",
-            0,
-        )
-        .await?
-    {
+    let download = source.image(
+        "Items",
+        source_library
+            .primary_image_item_id
+            .as_deref()
+            .unwrap_or(&source_library.item_id),
+        "Primary",
+        0,
+    );
+    if let Some(Some(image)) = until_cancelled(cancel_rx, download).await.transpose()? {
         save_imported_image_bytes(
             &state.images,
             "Library",
@@ -134,10 +140,10 @@ pub(super) async fn import_library_artwork_stage(
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> bool {
-    let artwork = import_library_artwork(state, source, source_library, library_id);
-    let Some(result) = until_cancelled(cancel_rx, artwork).await else {
+    let result = import_library_artwork(state, source, source_library, library_id, cancel_rx).await;
+    if is_cancelled(cancel_rx) {
         return false;
-    };
+    }
     if let Err(error) = result {
         reporter
             .progress

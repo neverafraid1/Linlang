@@ -9,7 +9,7 @@ use crate::{
         user_series_track_selections::{self as series, Column as Show},
         user_track_selections::{self as files, Column as File},
     },
-    orm::{fetch_optional_value, fetch_rows, orm_db, orm_err},
+    orm::{col_eq_any, fetch_optional_value, fetch_rows, orm_db, orm_err},
     projections::media_item::Catalog,
 };
 use chrono::{DateTime, Utc};
@@ -48,62 +48,90 @@ fn series_for_item(item_id: i64, series_id: i64) -> SelectStatement {
         .take()
 }
 
-pub async fn upsert_for_item_and_series(
-    pool: &PgPool,
-    user_id: Uuid,
-    item_id: i64,
-    series_id: Option<i64>,
-    track_type: &str,
-    selection: &Value,
-) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let now = Utc::now().fixed_offset();
-    if let Some(sid) = series_id {
-        super::user_data_key::lock_version_entity_ids_orm(&tx, &[item_id, sid]).await?;
-        let owner = fetch_optional_value::<i64>(&tx, &series_for_item(item_id, sid))
-            .await?
-            .ok_or_else(|| DbError::Conflict("Track selection series changed".into()))?;
-        series::Entity::insert(series::ActiveModel {
-            user_id: Set(user_id),
-            series_entity_id: Set(owner),
-            track_type: Set(track_type.to_owned()),
-            selection: Set(selection.clone()),
-            updated_at: Set(now),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::columns([Show::UserId, Show::SeriesEntityId, Show::TrackType])
-                .update_columns([Show::Selection, Show::UpdatedAt])
-                .to_owned(),
-        )
-        .exec_without_returning(&tx)
-        .await
-        .map_err(orm_err)?;
-    }
-    files::Entity::insert(files::ActiveModel {
-        user_id: Set(user_id),
-        version_id: Set(item_id),
-        track_type: Set(track_type.to_owned()),
-        selection: Set(selection.clone()),
-        updated_at: Set(now),
-    })
-    .on_conflict(
-        OnConflict::columns([File::UserId, File::VersionId, File::TrackType])
-            .update_columns([File::Selection, File::UpdatedAt])
-            .to_owned(),
-    )
-    .exec_without_returning(&tx)
-    .await
-    .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
+/// One selection event may change both tracks. An episode and its show
+/// share the same changes and timestamp.
+pub struct TrackSelectionWrite {
+    pub user_id: Uuid,
+    pub version_id: i64,
+    pub series_id: Option<i64>,
+    pub audio: Option<Value>,
+    pub subtitle: Option<Value>,
 }
 
+impl TrackSelectionWrite {
+    pub async fn save(&self, pool: &PgPool) -> DbResult<()> {
+        if self.audio.is_none() && self.subtitle.is_none() {
+            return Ok(());
+        }
+        let db = orm_db(pool);
+        if let Some(sid) = self.series_id {
+            let tx = db.begin().await.map_err(orm_err)?;
+            super::user_data_key::lock_version_entity_ids_orm(&tx, &[self.version_id, sid]).await?;
+            self.write(&tx).await?;
+            tx.commit().await.map_err(orm_err)
+        } else {
+            self.write(&db).await
+        }
+    }
+
+    pub(super) async fn write(&self, db: &impl sea_orm::ConnectionTrait) -> DbResult<()> {
+        let changes = [
+            ("audio", self.audio.as_ref()),
+            ("subtitle", self.subtitle.as_ref()),
+        ]
+        .into_iter()
+        .filter_map(|(kind, value)| value.map(|v| (kind, v)));
+        let now = Utc::now().fixed_offset();
+        if let Some(sid) = self.series_id {
+            let owner = fetch_optional_value::<i64>(db, &series_for_item(self.version_id, sid))
+                .await?
+                .ok_or_else(|| DbError::Conflict("Track selection series changed".into()))?;
+            series::Entity::insert_many(changes.clone().map(|(kind, value)| series::ActiveModel {
+                user_id: Set(self.user_id),
+                series_entity_id: Set(owner),
+                track_type: Set(kind.to_owned()),
+                selection: Set(value.clone()),
+                updated_at: Set(now),
+                ..Default::default()
+            }))
+            .on_conflict(
+                OnConflict::columns([Show::UserId, Show::SeriesEntityId, Show::TrackType])
+                    .update_columns([Show::Selection, Show::UpdatedAt])
+                    .to_owned(),
+            )
+            .exec_without_returning(db)
+            .await
+            .map_err(orm_err)?;
+        }
+        files::Entity::insert_many(changes.map(|(kind, value)| files::ActiveModel {
+            user_id: Set(self.user_id),
+            version_id: Set(self.version_id),
+            track_type: Set(kind.to_owned()),
+            selection: Set(value.clone()),
+            updated_at: Set(now),
+        }))
+        .on_conflict(
+            OnConflict::columns([File::UserId, File::VersionId, File::TrackType])
+                .update_columns([File::Selection, File::UpdatedAt])
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await
+        .map_err(orm_err)?;
+        Ok(())
+    }
+}
+
+/// All versions belong to the same item and therefore the same series.
 pub async fn get_for_playback(
     pool: &PgPool,
     user_id: Uuid,
-    item_id: i64,
+    versions: &[i64],
     series_id: Option<i64>,
 ) -> DbResult<Vec<UserTrackSelectionRow>> {
+    let Some(&item_id) = versions.first() else {
+        return Ok(Vec::new());
+    };
     let mut query = Query::select();
     query
         .expr_as(Expr::val("item"), "scope_type")
@@ -111,7 +139,7 @@ pub async fn get_for_playback(
         .columns([File::TrackType, File::Selection, File::UpdatedAt])
         .from(files::Entity)
         .and_where(File::UserId.eq(user_id))
-        .and_where(File::VersionId.eq(item_id));
+        .and_where(col_eq_any(File::VersionId, versions.to_vec()));
     if let Some(sid) = series_id {
         let show = Query::select()
             .expr(Expr::val("series"))

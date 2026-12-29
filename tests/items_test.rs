@@ -91,6 +91,64 @@ async fn check_deletion_revalidates_before_unlink(app: &TestApp) {
     );
     assert!(old.exists() && !new.exists());
     assert!(items::get_by_id(&pool, id).await.unwrap().is_none());
+
+    // Two releases in the same directory, one with three versions.
+    // Removing the current primary must not touch the second release.
+    movie.name = "Film".to_owned();
+    movie.source_group = Some(root.path().to_string_lossy().into_owned());
+    let mut versions = Vec::new();
+    for filename in ["Film 1080p.mkv", "Film 2160p.mkv", "Film 720p.mkv"] {
+        let path = root.path().join(filename);
+        tokio::fs::write(&path, b"version").await.unwrap();
+        movie.path = Some(path.to_string_lossy().into_owned());
+        versions.push((items::insert(&pool, &movie).await.unwrap(), path));
+    }
+    movie.name = "Different film".to_owned();
+    movie.path = Some(old.to_string_lossy().into_owned());
+    let other = items::insert(&pool, &movie).await.unwrap();
+    let (first, first_path) = versions.remove(0);
+    let entity = items::get_by_id(&pool, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .entity_id;
+    assert_eq!(
+        items::version_paths_for_entity(&pool, library, entity)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    let response = app
+        .post_auth(&format!("/Items/{first}/DeleteVersion"), &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    assert!(!first_path.exists());
+    assert!(versions.iter().all(|(_, p)| p.exists()));
+    assert_eq!(
+        items::version_paths_for_entity(&pool, library, entity)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let response = app
+        .post_auth(
+            &format!("/Items/{}/DeleteVersion?DeleteParent=true", versions[1].0),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    for (id, path) in versions {
+        assert!(!path.exists());
+        assert!(items::get_by_id(&pool, id).await.unwrap().is_none());
+    }
+    assert!(old.exists());
+    assert!(items::get_by_id(&pool, other).await.unwrap().is_some());
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, uid).await.unwrap();
 }
@@ -536,6 +594,34 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
     .await
     .unwrap();
 
+    // Input order deliberately differs from both SortName and primary key.
+    // Repeated and missing IDs must not claim a page position.
+    for route in ["/Items".to_owned(), format!("/Users/{admin_id}/Items")] {
+        let url = format!(
+            "{route}?Recursive=true&IncludeItemTypes=Movie&Ids={part2_id},{mv_v1},{part2_id},{},{part1_id}",
+            i64::MAX
+        );
+        let all = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(all["TotalRecordCount"], 3, "{all}");
+        for (offset, id) in [part2_id, mv_v1, part1_id].into_iter().enumerate() {
+            let page =
+                item_response(app.get_auth(&format!("{url}&StartIndex={offset}&Limit=1"), &token))
+                    .await;
+            assert_eq!(page["TotalRecordCount"], 3);
+            assert_eq!(page["Items"][0]["Id"], id.to_string());
+            assert_eq!(page["Items"][0]["Id"], all["Items"][offset]["Id"]);
+        }
+        let past_end =
+            item_response(app.get_auth(&format!("{url}&StartIndex=4&Limit=1"), &token)).await;
+        // Emby reports zero on a positive page beyond the end. A count-only
+        // request still reports the full result size at the same offset.
+        assert_eq!(past_end["TotalRecordCount"], 0);
+        assert_eq!(past_end["Items"], serde_json::json!([]));
+        let count =
+            item_response(app.get_auth(&format!("{url}&StartIndex=4&Limit=0"), &token)).await;
+        assert_eq!(count["TotalRecordCount"], 3);
+        assert_eq!(count["Items"], serde_json::json!([]));
+    }
     // Series pointing to real directory on disk + Season + Episodes (ep2 has 2 versions)
     let series_id = emby_db::repo::items::insert(
         &pool,
@@ -775,6 +861,22 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         emby_db::repo::collections::insert_with_items(&pool, "Zulu Empty Box", None, &[], false)
             .await
             .unwrap();
+    // The member is the movie, irrespective of which file the client sends.
+    let box_detail = format!("/Users/{admin_id}/Items/{box_alpha}");
+    let before = item_response(app.get_auth(&box_detail, &token)).await;
+    assert_eq!(before["ChildCount"], 1);
+    app.post_auth(
+        &format!("/Collections/{box_alpha}/Items?Ids={mv_v2},{mv_v1}"),
+        &token,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let after = item_response(app.get_auth(&box_detail, &token)).await;
+    assert_eq!(after["ChildCount"], 1);
+    assert_eq!(after["Etag"], before["Etag"]);
     let box_alpha_pub = box_alpha;
     let box_empty_pub = box_empty;
 
@@ -1141,6 +1243,27 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         "Playlist browse must honor Chinese pinyin search"
     );
 
+    // Names do not identify a playlist. Paging equal titles in either
+    // direction must visit both IDs exactly once, including with pinyin on.
+    let twin = emby_db::repo::playlists::insert(&pool, "龙珠改收藏", admin_id, Some("Video"))
+        .await
+        .unwrap();
+    let same_name = format!(
+        "/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=Playlist&Ids={twin},{pl_id}&SearchTerm=lzg&SortBy=SortName&Limit=1"
+    );
+    for (order, ids) in [("Ascending", [pl_id, twin]), ("Descending", [twin, pl_id])] {
+        for (index, id) in ids.into_iter().enumerate() {
+            let page = item_response(app.get_auth(
+                &format!("{same_name}&SortOrder={order}&StartIndex={index}"),
+                &token,
+            ))
+            .await;
+            assert_eq!(page["TotalRecordCount"], 2);
+            assert_eq!(page["Items"][0]["Id"], id.to_string());
+        }
+    }
+    emby_db::repo::playlists::delete(&pool, twin).await.unwrap();
+
     // The same snapshot must include every visible library.
     let legacy: bool =
         sqlx::query_scalar("SELECT to_regclass('public.library_item_counts') IS NOT NULL")
@@ -1193,6 +1316,23 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         "StartItemId with secondary episode version ID must slice starting at Ep 2"
     );
 
+    let episodes = format!("/Shows/{series_id}/Episodes?Ids={ep3},{ep2_v2},{ep1},{ep3}");
+    for (options, total, expected) in [
+        ("StartIndex=1".to_owned(), 3, ep2_v2),
+        (format!("StartIndex=1&ExcludeItemIds={ep2_v1}"), 2, ep1),
+        (format!("StartItemId={ep2_v1}&StartIndex=1"), 2, ep1),
+        (format!("AdjacentTo={ep2_v1}&StartIndex=1"), 3, ep3),
+    ] {
+        let url = format!("{episodes}&Limit=1&{options}");
+        let page = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(page["TotalRecordCount"], total, "{url} -> {page}");
+        assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            page["Items"][0]["Id"],
+            expected.to_string(),
+            "{url} -> {page}"
+        );
+    }
     let additional_parts: Value = app
         .get(&format!("/Videos/{part1_id}/AdditionalParts"))
         .header("X-Emby-Token", &token)
@@ -1498,6 +1638,54 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
         .unwrap();
     assert_eq!(serve_avatar.status(), 200);
     assert_eq!(serve_avatar.bytes().await.unwrap().as_ref(), PNG_1X1);
+    let lower = format!("/Users/{avatar_user_id}/Images/primary/0");
+    let head = || {
+        app.client
+            .head(format!("{}{lower}", app.base_url))
+            .header("X-Emby-Token", &token)
+            .send()
+    };
+    let present = head().await.unwrap();
+    assert_eq!(present.status(), 200);
+    assert_eq!(
+        present.headers()["content-length"],
+        PNG_1X1.len().to_string()
+    );
+    assert_eq!(present.headers()["etag"], "avatar-tag-1");
+    tokio::fs::remove_file(&avatar_path).await.unwrap();
+    assert_eq!(head().await.unwrap().status(), 404);
+    assert_eq!(
+        app.get_auth(&lower, &token).send().await.unwrap().status(),
+        404
+    );
+    tokio::fs::write(&avatar_path, PNG_1X1).await.unwrap();
+    // Delete one slot, keep the external file, then exercise the user cascade.
+    assert_eq!(
+        app.delete(&lower)
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(avatar_path.exists());
+    assert_eq!(head().await.unwrap().status(), 404);
+    emby_db::repo::images::upsert_user_image(
+        &pool,
+        avatar_user_id,
+        "Primary",
+        0,
+        avatar_path.to_str().unwrap(),
+        "avatar-tag-2",
+        Some(1),
+        Some(1),
+        PNG_1X1.len() as i64,
+        "png",
+    )
+    .await
+    .unwrap();
+    assert_eq!(head().await.unwrap().headers()["etag"], "avatar-tag-2");
 
     let del_user = app
         .delete(&format!("/Users/{avatar_user_id}"))
@@ -1525,7 +1713,14 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
 
 async fn item_response(request: reqwest::RequestBuilder) -> serde_json::Value {
     let response = request.send().await.unwrap();
-    assert_eq!(response.status(), 200);
+    if response.status() != 200 {
+        let path = response.url().path().to_owned();
+        panic!(
+            "GET {path} returned {}: {}",
+            response.status(),
+            response.text().await.unwrap()
+        );
+    }
     response.json().await.unwrap()
 }
 
@@ -1677,6 +1872,13 @@ async fn box_set_membership_changes_advance_modified_time_and_etag_only_once() {
         .unwrap();
     let detail = format!("/Users/{user}/Items/{id}");
     let members = format!("/Collections/{id}/Items?Ids={series}");
+    // Simulate a previous writer with a later timestamp. Commits still
+    // advance the ETag, while replayed no-ops must not touch the parent.
+    sqlx::query("UPDATE collections SET date_modified = now() + interval '1 day' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut before = item_response(app.get_auth(&detail, &token)).await;
     assert!(before["Etag"].is_string());
     let mut modified = collections::get_by_id(&pool, id)
@@ -1709,6 +1911,349 @@ async fn box_set_membership_changes_advance_modified_time_and_etag_only_once() {
     users::delete(&pool, user).await.unwrap();
 }
 
+async fn check_directory_detachment(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    token: &str,
+    user: uuid::Uuid,
+) {
+    use crate::common::{content_for_version, empty_media_insert, unique_tmdb_id};
+    use emby_db::repo::{items, libraries, playstate};
+    use serde_json::json;
+    use std::path::Path;
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("movies%_");
+    let nested = parent.join("archive");
+    let sibling = root.path().join("movies%_HD");
+    for dir in [&nested, &sibling] {
+        tokio::fs::create_dir_all(dir).await.unwrap();
+    }
+    let roots = json!([parent, nested, sibling]);
+    let name = format!("detach-{}", uuid::Uuid::new_v4());
+    let created = app
+        .post_auth("/Library/VirtualFolders", token)
+        .json(&json!({"Name":name, "Paths":roots, "LibraryOptions":{"LinlangDeepDelete":true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 204);
+    let library = libraries::get_all(pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.name == name)
+        .unwrap()
+        .id;
+    let remove = |path: &Path, refresh: bool| {
+        app.post_auth("/Library/VirtualFolders/Paths/Delete", token)
+            .json(&json!({"Id":library, "Path":path, "RefreshLibrary":refresh}))
+    };
+    let mut movie = empty_media_insert("Shared".into(), "Movie", library);
+    movie.run_time_ticks = Some(80_000_000_000);
+    movie.provider_ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+    let mut ids = Vec::new();
+    for dir in [&parent, &nested, &sibling] {
+        let path = dir.join("Shared.mkv");
+        tokio::fs::write(&path, b"media").await.unwrap();
+        movie.path = Some(path.to_str().unwrap().into());
+        ids.push(items::insert(pool, &movie).await.unwrap());
+    }
+    let [first, second, last]: [i64; 3] = ids.try_into().unwrap();
+    let sidecar = parent.join("Shared.zh.srt");
+    tokio::fs::write(&sidecar, b"local").await.unwrap();
+    let upload = async |version: i64| {
+        let result = item_response(
+            app.post_auth(&format!("/Items/{version}/Subtitles"), token)
+                .body("1\n00:00:00,000 --> 00:00:01,000\nUploaded\n"),
+        )
+        .await;
+        assert_eq!(result["ItemId"], version.to_string());
+        result["Path"].as_str().unwrap().to_owned()
+    };
+    let detached_subtitle = upload(first).await;
+    let retained_subtitle = upload(second).await;
+    let content = content_for_version(pool, first).await;
+    playstate::update_from_user_data(pool, user, first, Some(42_000_000_000), Some(false), None)
+        .await
+        .unwrap();
+    // A legacy row outside today's roots must not match an unescaped LIKE pattern.
+    let mut unrelated = empty_media_insert("Other".into(), "Movie", library);
+    unrelated.path = Some(
+        root.path()
+            .join("moviesXYZ/Other.mkv")
+            .to_str()
+            .unwrap()
+            .into(),
+    );
+    let other = items::insert(pool, &unrelated).await.unwrap();
+
+    let import = app.state.indexing.begin_library_import(library);
+    assert_eq!(remove(&parent, true).send().await.unwrap().status(), 409);
+    drop(import);
+    assert!(tokio::fs::try_exists(&detached_subtitle).await.unwrap());
+    assert_eq!(
+        libraries::get_by_id(pool, library)
+            .await
+            .unwrap()
+            .unwrap()
+            .paths,
+        roots
+    );
+    let mut messages = app.state.ws_broadcast_tx.subscribe();
+    assert_eq!(remove(&parent, true).send().await.unwrap().status(), 204);
+    let changed: serde_json::Value = serde_json::from_str(&messages.try_recv().unwrap()).unwrap();
+    assert_eq!(changed["Data"]["ItemsRemoved"], json!([first.to_string()]));
+    assert!(!tokio::fs::try_exists(&detached_subtitle).await.unwrap());
+    assert!(tokio::fs::try_exists(&retained_subtitle).await.unwrap());
+    assert_eq!(tokio::fs::read(&sidecar).await.unwrap(), b"local");
+    assert_eq!(remove(&parent, true).send().await.unwrap().status(), 204);
+    assert!(messages.try_recv().is_err());
+    assert!(items::get_by_id(pool, first).await.unwrap().is_none());
+    assert_eq!(content_for_version(pool, second).await, content);
+    assert_eq!(content_for_version(pool, last).await, content);
+    assert_eq!(
+        libraries::get_by_id(pool, library)
+            .await
+            .unwrap()
+            .unwrap()
+            .paths,
+        json!([nested, sibling])
+    );
+
+    // The flag controls additional discovery, never the committed scope of the library.
+    assert_eq!(remove(&nested, false).send().await.unwrap().status(), 204);
+    assert!(!tokio::fs::try_exists(&retained_subtitle).await.unwrap());
+    assert!(items::get_by_id(pool, second).await.unwrap().is_none());
+    let progress = playstate::get(pool, user, last).await.unwrap().unwrap();
+    assert_eq!(progress.playback_position_ticks, 42_000_000_000);
+    assert_eq!(remove(&sibling, true).send().await.unwrap().status(), 204);
+    assert!(items::get_by_id(pool, last).await.unwrap().is_none());
+    assert!(items::get_by_id(pool, other).await.unwrap().is_some());
+    let empty = libraries::get_by_id(pool, library).await.unwrap().unwrap();
+    assert_eq!(empty.paths, json!([]));
+    assert_eq!(empty.options["PathInfos"], json!([]));
+    for dir in [&parent, &nested, &sibling] {
+        assert_eq!(
+            tokio::fs::read(dir.join("Shared.mkv")).await.unwrap(),
+            b"media"
+        );
+    }
+
+    let added = app
+        .post_auth("/Library/VirtualFolders/Paths", token)
+        .json(&json!({"Id":library,"Path":sibling}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 204);
+    let restored = items::insert(pool, &movie).await.unwrap();
+    assert_eq!(content_for_version(pool, restored).await, content);
+    assert_eq!(
+        playstate::get(pool, user, restored)
+            .await
+            .unwrap()
+            .unwrap()
+            .playback_position_ticks,
+        42_000_000_000
+    );
+    libraries::delete(pool, library).await.unwrap();
+}
+
+async fn check_tv_directory_detachment(app: &TestApp, pool: &sqlx::PgPool, token: &str) {
+    use crate::common::empty_media_insert;
+    use emby_db::repo::{items, libraries};
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let child = path.join("Show");
+    let id = libraries::insert(
+        pool,
+        &format!("show-{}", uuid::Uuid::new_v4()),
+        "tvshows",
+        &json!([path, child]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let mut show = empty_media_insert("Show".into(), "Series", id);
+    show.is_synthetic = true;
+    show.is_folder = true;
+    show.path = Some(child.to_str().unwrap().into());
+    let series = items::insert(pool, &show).await.unwrap();
+    let mut season = empty_media_insert("Season".into(), "Season", id);
+    season.is_synthetic = true;
+    season.is_folder = true;
+    season.series_id = Some(series);
+    season.parent_id = Some(series);
+    season.index_number = Some(1);
+    let season_id = items::insert(pool, &season).await.unwrap();
+    let mut episode = empty_media_insert("Pilot".into(), "Episode", id);
+    episode.path = Some(child.join("S01E01.mkv").to_str().unwrap().into());
+    episode.series_id = Some(series);
+    episode.parent_id = Some(season_id);
+    episode.season_id = Some(season_id);
+    episode.parent_index_number = Some(1);
+    episode.index_number = Some(1);
+    let episode_id = items::insert(pool, &episode).await.unwrap();
+    for (removed, covered) in [(child.as_path(), true), (path, false)] {
+        let response = app
+            .post_auth("/Library/VirtualFolders/Paths/Delete", token)
+            .json(&json!({"Id":id, "Path":removed, "RefreshLibrary":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        for version in [series, season_id, episode_id] {
+            assert_eq!(
+                items::get_by_id(pool, version).await.unwrap().is_some(),
+                covered
+            );
+        }
+    }
+    libraries::delete(pool, id).await.unwrap();
+}
+
+async fn check_folder_creation_and_mount_edits(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    token: &str,
+    user: uuid::Uuid,
+) {
+    use emby_db::repo::libraries;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    let name = format!("mount-{}", uuid::Uuid::new_v4());
+    let create = |info| {
+        app.post_auth("/Library/VirtualFolders", token)
+            .json(&json!({
+                "Name": name, "Paths":[path], "RefreshLibrary":false,
+                "LibraryOptions":{"LinlangSystemBoxsets":true, "PathInfos":[info]}
+            }))
+    };
+    let wrong = json!({"Path":"/other", "Password":"fixture"});
+    assert_eq!(create(wrong).send().await.unwrap().status(), 400);
+    let alias = path.join(".");
+    let duplicate = app
+        .post_auth("/Library/VirtualFolders", token)
+        .json(&json!({"Name":name, "Paths":[path, alias]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), 400);
+    let mount = json!({"Path":path, "NetworkPath":"//test/share", "Username":"reader", "Password":"fixture"});
+    assert_eq!(create(mount.clone()).send().await.unwrap().status(), 204);
+    let folders = item_response(app.get_auth("/Library/VirtualFolders/Query", token)).await;
+    let rows = folders["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["Name"] == name)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    let public = &rows[0]["LibraryOptions"];
+    assert_eq!(
+        public["PathInfos"],
+        json!([{"Path":path,"NetworkPath":"//test/share"}])
+    );
+    assert!(public.get("LinlangSystemBoxsets").is_none());
+    let id = rows[0]["Id"].as_str().unwrap().parse::<i64>().unwrap();
+    let views = format!("/Users/{user}/Views");
+    let public_id = id.to_string();
+    let view_name = |body: serde_json::Value| {
+        body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|view| view["Id"] == public_id)
+            .map(|view| view["Name"].clone())
+    };
+    assert_eq!(
+        view_name(item_response(app.get_auth(&views, token)).await),
+        Some(json!(name))
+    );
+    let read = || libraries::get_by_id(pool, id);
+    let rename = |body| {
+        app.post_auth("/Library/VirtualFolders/Name", token)
+            .json(&body)
+    };
+    for body in [
+        json!({"Id":id}),
+        json!({"Id":id, "NewName":""}),
+        json!({"Id":id, "NewName":"   "}),
+        json!({"Id":id, "NewName":42}),
+    ] {
+        assert_eq!(rename(body).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(read().await.unwrap().unwrap().name, name);
+    let renamed = rename(json!({"Id":id,"NewName":"updated mount"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 204);
+    assert_eq!(
+        view_name(item_response(app.get_auth(&views, token)).await),
+        Some(json!("updated mount"))
+    );
+    for duplicate in [path, alias.as_path()] {
+        let response = app
+            .post_auth("/Library/VirtualFolders/Paths", token)
+            .json(&json!({"Id":id,"Path":duplicate}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    let missing = app
+        .post_auth("/Library/VirtualFolders/Paths/Delete", token)
+        .json(&json!({"Id":id, "Path":alias}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 204);
+    let row = read().await.unwrap().unwrap();
+    assert_eq!(row.paths, json!([path]));
+    assert_eq!(row.options["PathInfos"], json!([mount]));
+    let update = |password| {
+        app.post_auth("/Library/VirtualFolders/Paths/Update", token)
+            .json(&json!({"Id":id,"PathInfo":{"Path":path,"Password":password}}))
+    };
+    assert_eq!(update(json!(42)).send().await.unwrap().status(), 400);
+    assert_eq!(
+        read().await.unwrap().unwrap().options["PathInfos"],
+        json!([mount])
+    );
+    assert_eq!(update(json!("new")).send().await.unwrap().status(), 204);
+    let row = read().await.unwrap().unwrap();
+    let mut changed = mount;
+    changed["Password"] = json!("new");
+    assert_eq!(row.options["PathInfos"], json!([changed]));
+    for _ in 0..2 {
+        let response = app
+            .post_auth("/Library/VirtualFolders/Paths/Delete", token)
+            .json(&json!({"Id":id.to_string(),"Path":path,"RefreshLibrary":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        let row = read().await.unwrap().unwrap();
+        assert_eq!(row.paths, json!([]));
+        assert_eq!(row.options["PathInfos"], json!([]));
+    }
+    let response = app
+        .delete_auth(&format!("/Library/VirtualFolders?Id={id}"), token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    assert!(read().await.unwrap().is_none());
+    assert_eq!(
+        view_name(item_response(app.get_auth(&views, token)).await),
+        None
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn public_library_options_update_retains_import_marker_and_path_credentials() {
@@ -1719,6 +2264,9 @@ async fn public_library_options_update_retains_import_marker_and_path_credential
     let pool = test_pool().await;
     let name = format!("import-{}", uuid::Uuid::new_v4());
     let (user, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    check_folder_creation_and_mount_edits(&app, &pool, &token, user).await;
+    check_directory_detachment(&app, &pool, &token, user).await;
+    check_tv_directory_detachment(&app, &pool, &token).await;
     let original = json!({
         "LinlangEmbyImport": {"ServerId": "source", "LibraryId": "42", "ItemId": "17"},
         "PathInfos": [{"Path": "/media", "Username": "reader", "Password": "fixture"}],
@@ -1727,8 +2275,48 @@ async fn public_library_options_update_retains_import_marker_and_path_credential
     let id = libraries::insert(&pool, &name, "movies", &json!(["/media"]), &original)
         .await
         .unwrap();
+    let other = format!("other-{name}");
+    for bad in [
+        json!(false),
+        json!([]),
+        json!(null),
+        json!({"EnableMarkerDetection": "false"}),
+        json!({"ThumbnailImagesIntervalSeconds": 30}),
+    ] {
+        let create = app
+            .post_auth("/Library/VirtualFolders", &token)
+            .json(&json!({"Name":other, "LibraryOptions":bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), 400);
+        let response = app
+            .post_auth("/Library/VirtualFolders/LibraryOptions", &token)
+            .json(&json!({"Id":id,"LibraryOptions":bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            libraries::get_by_id(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .options,
+            original
+        );
+    }
+    let create = app
+        .post_auth("/Library/VirtualFolders", &token)
+        .json(&json!({
+            "Name":other, "LibraryOptions":{"ThumbnailImagesIntervalSeconds":10}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 204);
     for options in [
-        json!({"EnableRealtimeMonitor": false}),
+        json!({"EnableRealtimeMonitor": false, "ThumbnailImagesIntervalSeconds": -1}),
         json!({"EnableRealtimeMonitor": false, "LinlangEmbyImport": {"LibraryId": "other"}}),
     ] {
         let response = app
@@ -1747,6 +2335,15 @@ async fn public_library_options_update_retains_import_marker_and_path_credential
         assert_eq!(updated["PathInfos"], original["PathInfos"]);
         assert_eq!(updated["EnableRealtimeMonitor"], false);
     }
+    let payload = item_response(app.get_auth("/Linlang/Enhancements", &token)).await;
+    let entries = payload["Libraries"].as_array().unwrap();
+    let siblings: Vec<_> = entries.iter().filter(|row| row["Name"] == other).collect();
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0]["ThumbnailIntervalSeconds"], 10);
+    let current = entries.iter().find(|row| row["Name"] == name).unwrap();
+    assert_eq!(current["ThumbnailIntervalSeconds"], -1);
+    let sibling_id = siblings[0]["Id"].as_str().unwrap().parse::<i64>().unwrap();
+    libraries::delete(&pool, sibling_id).await.unwrap();
     libraries::delete(&pool, id).await.unwrap();
     users::delete(&pool, user).await.unwrap();
 }
@@ -1787,6 +2384,7 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     season1_insert.parent_id = Some(series_id);
     season1_insert.series_id = Some(series_id);
     season1_insert.index_number = Some(1);
+    season1_insert.tags = json!(["private-season"]);
     let season1_id = items::insert(&pool, &season1_insert).await.unwrap();
 
     let mut season2_insert = empty_media_insert("Season 2".into(), "Season", library);
@@ -1899,7 +2497,7 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
         .unwrap();
 
     // STRM episode whose duration lives only in media_sources[0].RunTimeTicks
-    // (row.run_time_ticks = None, size = None) plus partial playback progress.
+    // (no duration hint or size) plus partial playback progress.
     let mut ep_s1e3_strm_insert = empty_media_insert("Third STRM".into(), "Episode", library);
     ep_s1e3_strm_insert.parent_id = Some(season1_id);
     ep_s1e3_strm_insert.series_id = Some(series_id);
@@ -1918,8 +2516,8 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
         &pool,
         user_id,
         ep_s1e3_strm,
-        6_000_000_000,
-        false,
+        Some(6_000_000_000),
+        Some(false),
         None,
     )
     .await
@@ -1943,18 +2541,26 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     let full_ids: Vec<i64> = full_res.items.iter().map(|r| r.id).collect();
     assert_eq!(lite_ids, full_ids);
     assert_eq!(lite_ids, vec![ep_s1e1_v1, ep_s1e2, ep_s1e3_strm, ep_s2e1]);
-    assert_eq!(
-        lite_res.items[1].media_source_run_time_ticks,
-        Some(25_000_000_000)
-    );
-    assert_eq!(
-        lite_res.items[2].media_source_run_time_ticks,
-        Some(30_000_000_000)
-    );
+    assert_eq!(lite_res.items[1].run_time_ticks, Some(25_000_000_000));
+    assert_eq!(lite_res.items[2].run_time_ticks, Some(30_000_000_000));
     assert_eq!(lite_res.items[1].people, json!([]));
     assert_eq!(lite_res.items[1].media_sources, json!([]));
     assert_eq!(lite_res.items[1].media_streams, json!([]));
     assert_eq!(lite_res.items[1].chapters, json!([]));
+
+    for (offset, expected) in [season2_id, season1_id].into_iter().enumerate() {
+        let url = format!(
+            "/Shows/{series_id}/Seasons?Ids={season2_id},{season2_id},{season1_id}&StartIndex={offset}&Limit=1"
+        );
+        let page = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(page["TotalRecordCount"], 2, "{url} -> {page}");
+        assert_eq!(page["Items"][0]["Id"], expected.to_string());
+    }
+    let missing =
+        item_response(app.get_auth(&format!("/Shows/{series_id}/Episodes?Ids=1,2,3"), &token))
+            .await;
+    assert_eq!(missing["TotalRecordCount"], 0);
+    assert_eq!(missing["Items"], json!([]));
 
     // 1. Standard episode browse uses lite fast path + preloaded Series artwork and preserves exact parity.
     let lite_page: Value = item_response(app.get_auth(
@@ -2142,6 +2748,7 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
         "IsDisabled": false,
         "EnableAllFolders": false,
         "EnabledFolders": [library.to_string()],
+        "BlockedTags": ["PRIVATE-SEASON"],
         "EnableAllDevices": true
     });
     let restricted_user_id =
@@ -2151,20 +2758,38 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     let restricted_token = app
         .authenticate_token(&restricted_name, &format!("dev-{restricted_name}"))
         .await;
-    let hidden_season_resp = app
+    for denied in [hidden_season_id, season1_id] {
+        for url in [
+            format!("/Shows/{series_id}/Episodes?SeasonId={denied}"),
+            format!("/Shows/{denied}/Episodes"),
+        ] {
+            let response = app.get_auth(&url, &restricted_token).send().await.unwrap();
+            assert_eq!(response.status(), 404, "{url}");
+        }
+    }
+    for url in [
+        format!("/Shows/{series_id}/Episodes?SeasonId={season2_id}"),
+        format!("/Shows/{season2_id}/Episodes?Season=1"),
+    ] {
+        let page = item_response(app.get_auth(&url, &restricted_token)).await;
+        assert_eq!(page["TotalRecordCount"], 1);
+        assert_eq!(page["Items"][0]["Id"], ep_s2e1.to_string());
+    }
+
+    // The wire parser validates the Int32 even when the path already selects a season.
+    let bad_season = app
         .get_auth(
-            &format!("/Shows/{series_id}/Episodes?UserId={restricted_user_id}&SeasonId={hidden_season_id}"),
+            &format!("/Shows/{season2_id}/Episodes?Season=bad"),
             &restricted_token,
         )
         .send()
         .await
         .unwrap();
+    assert_eq!(bad_season.status(), 500);
     assert_eq!(
-        hidden_season_resp.status(),
-        404,
-        "hidden-library SeasonId must return 404"
+        bad_season.text().await.unwrap(),
+        "The input string 'bad' was not in a correct format."
     );
-
     users::delete(&pool, restricted_user_id).await.unwrap();
     libraries::delete(&pool, hidden_lib).await.unwrap();
     libraries::delete(&pool, library).await.unwrap();
@@ -2355,9 +2980,33 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
         )
         .await
     };
-    assert_eq!(
-        move_episode(&json!({"SeriesName": "三体"})).await?,
-        EpisodeStructureUpdate::IdentityReset
+    let mut observation =
+        items::get_scanner_items_by_paths(&pool, library, &[episode.path.clone().unwrap()])
+            .await?
+            .pop()
+            .unwrap();
+    let move_one_file = || items::ScanUpdate {
+        episode: Some(items::ScannedEpisode {
+            series_id: series,
+            season_id: second,
+            index_number: Some(3),
+            parent_index_number: Some(2),
+            managed_extra_patch: json!({"SeriesName": "三体"}),
+        }),
+        ..Default::default()
+    };
+    let split = observation
+        .apply_scan(&pool, move_one_file())
+        .await?
+        .unwrap();
+    assert!(split.changed);
+    assert_eq!(split.episode, EpisodeStructureUpdate::IdentityReset);
+    // The very same snapshot must not be allowed to detach the new owner.
+    assert!(
+        observation
+            .apply_scan(&pool, move_one_file())
+            .await?
+            .is_none()
     );
     assert_eq!(
         move_episode(&labels).await?,
@@ -2404,6 +3053,24 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
         search_keys().await?,
         entity_search_and_sort_keys("Pilot", None, Some("pilot"), &moved.extra_data)
     );
+    let mut scanned =
+        items::get_scanner_items_by_paths(&pool, library, &[episode.path.clone().unwrap()])
+            .await?
+            .pop()
+            .unwrap();
+    assert!(
+        scanned
+            .apply_scan(
+                &pool,
+                items::ScanUpdate {
+                    display_name: Some("黎明 HD".into()),
+                    ..Default::default()
+                }
+            )
+            .await?
+            .unwrap()
+            .changed
+    );
     let metadata = MediaItemUpdate {
         overview: Some("Scraped overview".into()),
         provider_ids: Some(json!({"Tmdb": unique_tmdb_id().to_string()})),
@@ -2421,31 +3088,51 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
         .bind(entity)
         .fetch_one(&pool)
     };
-    items::add_entity_tags_for_version(
-        &pool,
-        edited,
-        &[
-            " drama ".into(),
-            " SciFi ".into(),
-            "SCIFI".into(),
-            " ".into(),
-        ],
-    )
-    .await?;
+    assert!(
+        items::update_item_tags(
+            &pool,
+            edited,
+            items::TagAction::Add,
+            &[
+                " drama ".into(),
+                " SciFi ".into(),
+                "SCIFI".into(),
+                " ".into(),
+            ],
+        )
+        .await?
+    );
     assert_eq!(
         tags().await?,
         (json!(["Drama", "SciFi"]), json!(["drama", "scifi"]))
     );
-    items::remove_entity_tags_for_version(&pool, edited, &[" DRAMA ".into()]).await?;
+    assert!(
+        items::update_item_tags(&pool, edited, items::TagAction::Delete, &[" DRAMA ".into()])
+            .await?
+    );
     assert_eq!(tags().await?, (json!(["SciFi"]), json!(["scifi"])));
 
-    items::set_item_public(&pool, edited, true).await?;
-    items::update_scanned_display_name(&pool, edited, "黎明 HD").await?;
+    assert!(items::set_item_public(&pool, edited, true).await?);
+    assert!(!items::set_item_public(&pool, edited, true).await?);
+    assert!(
+        !scanned
+            .apply_scan(
+                &pool,
+                items::ScanUpdate {
+                    display_name: Some("Blocked edit".into()),
+                    ..Default::default()
+                }
+            )
+            .await?
+            .unwrap()
+            .changed
+    );
+    assert_eq!(scanned.name, "黎明 HD");
     assert_eq!(
         search_keys().await?,
         entity_search_and_sort_keys("黎明 HD", None, Some("黎明 hd"), &moved.extra_data)
     );
-    let count = items::edit_media_streams(&pool, edited, |streams| -> emby_db::DbResult<_> {
+    let count = items::edit_media_streams(&pool, &moved, |streams| -> emby_db::DbResult<_> {
         streams.push(json!({"Type": "Subtitle", "IsExternal": true, "Index": 1}));
         Ok(streams.len())
     })
@@ -2503,4 +3190,87 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
 
     libraries::delete(&pool, library).await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn playlist_edits_advance_the_detail_and_sort_revision() {
+    use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+    use emby_db::repo::{libraries, playlists, users};
+    use serde_json::json;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("playlist-{}", uuid::Uuid::new_v4());
+    let library = insert_test_library(&pool, &name, "tvshows").await;
+    let (_, episodes) = insert_test_series_and_episodes(
+        &pool,
+        library,
+        &name,
+        unique_tmdb_id(),
+        0,
+        &[(1, 1, "One"), (1, 2, "Two")],
+    )
+    .await;
+    let (user, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let (id, _) = playlists::insert_with_items(&pool, "Old", user, Some("Video"), &[episodes[0]])
+        .await
+        .unwrap();
+    let other = playlists::insert(&pool, "Z last", user, Some("Video"))
+        .await
+        .unwrap();
+    let detail = format!("/Users/{user}/Items/{id}");
+    let playlist = format!("/Playlists/{id}/Items");
+    let read = async || item_response(app.get_auth(&detail, &token)).await;
+    let before = read().await;
+    assert_eq!(before["ChildCount"], 1);
+    let rename = |title: &str| {
+        app.post_auth(&format!("/Items/{id}"), &token)
+            .json(&json!({"Name":title}))
+    };
+    assert_eq!(rename("   ").send().await.unwrap().status(), 400);
+    assert_eq!(rename("After").send().await.unwrap().status(), 204);
+    let mut previous = read().await;
+    assert_eq!(previous["Name"], "After");
+    assert_ne!(previous["Etag"], before["Etag"]);
+    assert_eq!(previous["DateCreated"], before["DateCreated"]);
+    assert_eq!(rename("After").send().await.unwrap().status(), 204);
+    assert_eq!(read().await["Etag"], previous["Etag"]);
+    let url = format!(
+        "/Users/{user}/Items?Recursive=true&IncludeItemTypes=Playlist&Ids={id},{other}&SortBy=DateModified&SortOrder=Descending&Limit=1"
+    );
+    let page = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(page["Items"][0]["Name"], "After");
+    let members = item_response(app.get_auth(&playlist, &token)).await;
+    let first = members["Items"][0]["PlaylistItemId"].as_str().unwrap();
+    let added =
+        item_response(app.post_auth(&format!("{playlist}?Ids={}", episodes[1]), &token)).await;
+    assert_eq!(added["ItemAddedCount"], 1);
+    let appended = read().await;
+    assert_eq!(appended["ChildCount"], 2);
+    assert_ne!(appended["Etag"], previous["Etag"]);
+    assert_ne!(appended["DateModified"], previous["DateModified"]);
+    previous = appended;
+    for (path, changed, count) in [
+        (format!("{playlist}/{first}/Move/1"), true, 2),
+        (format!("{playlist}/{first}/Move/1"), false, 2),
+        (format!("{playlist}/Delete?EntryIds={first}"), true, 1),
+        (format!("{playlist}/Delete?EntryIds={first}"), false, 1),
+    ] {
+        assert_eq!(
+            app.post_auth(&path, &token).send().await.unwrap().status(),
+            204
+        );
+        let next = read().await;
+        assert_eq!(next["ChildCount"], count);
+        assert_eq!(next["Etag"] != previous["Etag"], changed, "{path}");
+        assert_eq!(
+            next["DateModified"] != previous["DateModified"],
+            changed,
+            "{path}"
+        );
+        previous = next;
+    }
+    users::delete(&pool, user).await.unwrap();
+    libraries::delete(&pool, library).await.unwrap();
 }

@@ -503,7 +503,16 @@ pub(super) async fn serve_unresolved_item_image(
     q: &ImageQuery,
     request_headers: &HeaderMap,
 ) -> Response {
-    let response = serve_person_image(state, user_id, id, include_body, q, request_headers).await;
+    let record = match find_person_record_for_user(state.assets.catalog_access(), user_id, id).await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => return unresolved_item_image_response(id, include_body),
+        Err(error) => {
+            return crate::ApiError::from(emby_app::AppError::from(error)).into_response();
+        }
+    };
+    let response =
+        serve_person_image(state, user_id, record, include_body, q, request_headers).await;
     if response.status() == StatusCode::NOT_FOUND {
         return unresolved_item_image_response(id, include_body);
     }

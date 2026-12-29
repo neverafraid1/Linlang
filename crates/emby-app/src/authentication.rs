@@ -28,6 +28,10 @@ pub struct AuthenticatedUser {
     pub session_id: String,
 }
 
+fn is_admin(user: &UserRow) -> bool {
+    user.policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true)
+}
+
 pub fn require_admin(auth: &AuthenticatedUser) -> crate::AppResult<()> {
     if !auth.is_admin {
         return Err(crate::AppError::Forbidden("Admin access required".into()));
@@ -38,11 +42,13 @@ pub fn require_admin(auth: &AuthenticatedUser) -> crate::AppResult<()> {
 pub mod devices;
 pub mod keys;
 pub mod limits;
+pub mod preferences;
 mod token;
 pub mod users;
 pub use token::{RequestDeviceInfo, TokenError, device_is_disabled};
 #[derive(Clone)]
 pub struct Accounts {
+    jobs: crate::runtime::JobRuntime,
     server_id: String,
     pub(crate) db: emby_db::PgPool,
     pub(crate) runtime_config: std::sync::Arc<RuntimeConfigStore>,
@@ -54,6 +60,7 @@ pub struct Accounts {
 impl crate::runtime::ServiceFactory {
     pub fn accounts(&self) -> Accounts {
         Accounts {
+            jobs: self.jobs.clone(),
             server_id: self.config.server_id.clone(),
             db: self.db.clone(),
             runtime_config: self.runtime_config.clone(),
@@ -72,15 +79,6 @@ pub struct LoginDeviceInfo {
     pub client_name: Option<String>,
     pub version: Option<String>,
     pub remote_end_point: Option<String>,
-}
-
-pub fn user_is_disabled(user: &emby_db::models::UserRow) -> bool {
-    user.is_disabled
-        || user
-            .policy
-            .get("IsDisabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
 }
 
 pub fn user_policy_allows_device(policy: &Value, device_id: &str) -> bool {
@@ -251,7 +249,7 @@ fn validate_login(
     if user.password_hash != verified.password_hash {
         return Err(LoginError::InvalidPassword);
     }
-    if user_is_disabled(user) {
+    if user.is_disabled {
         return Err(LoginError::DisabledUser);
     }
     if !user_policy_allows_device(&user.policy, &device.device_id) {
@@ -267,7 +265,7 @@ async fn verify_and_issue(
     device: &LoginDeviceInfo,
     permit: DynamicGatePermit,
 ) -> Result<Login, LoginError> {
-    if user_is_disabled(account) {
+    if account.is_disabled {
         return Err(LoginError::DisabledUser);
     }
     if !verify_password_off_thread(permit, password, Some(account.password_hash.clone())).await? {
@@ -295,15 +293,20 @@ async fn verify_and_issue(
         .ok_or(LoginError::InvalidPassword)?;
     validate_login(&user, account, device)?;
     let initialized = initialize_provider(&mut user.policy)?;
-    user_repo::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
+    let logged_in_at =
+        user_repo::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;
+    user.last_login_at = Some(logged_in_at);
+    user.last_activity_at = Some(logged_in_at);
     let session = sessions::login_tx(
         &tx,
         &user,
-        &device.device_id,
-        device.device_name.as_deref(),
-        device.client_name.as_deref(),
-        device.version.as_deref(),
-        device.remote_end_point.as_deref(),
+        sessions::SessionDevice {
+            id: &device.device_id,
+            name: device.device_name.as_deref(),
+            client: device.client_name.as_deref(),
+            version: device.version.as_deref(),
+            remote: device.remote_end_point.as_deref(),
+        },
     )
     .await?
     .ok_or(LoginError::DisabledDevice)?;
@@ -342,14 +345,14 @@ async fn publish_login(
         .cache_session_if_current(
             &session.token,
             SessionCache {
-                session_id: session.session_id.clone(),
+                session_id: session.row.id.clone(),
                 user_id: user.id,
                 user_name: Some(user.name.clone()),
-                device_id: device.device_id.clone(),
-                is_admin: user.policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true),
+                device_id: session.row.device_id.clone(),
+                is_admin: is_admin(user),
                 is_api_key: false,
-                client_name: device.client_name.clone(),
-                device_name: device.device_name.clone(),
+                client_name: session.row.client_name.clone(),
+                device_name: session.row.device_name.clone(),
             },
             epoch,
         )

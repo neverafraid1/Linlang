@@ -2,7 +2,8 @@
 use sea_orm::{
     Condition, ExprTrait, JoinType,
     sea_query::{
-        Alias, Expr, Func, Query, SelectStatement, UnionType, extension::postgres::PgFunc,
+        Alias, CommonTableExpression, Expr, Func, Query, SelectStatement, UnionType, WithClause,
+        extension::postgres::PgFunc,
     },
 };
 use std::collections::HashSet;
@@ -356,7 +357,11 @@ fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
         )
         .add_option(q.parent_id.map(|id| item(Catalog::ParentId).eq(id)))
         .add(hierarchy_scope(q));
-    if let Some(ids) = q.ids.as_ref().filter(|v| !v.is_empty()) {
+    if let Some(ids) = q
+        .ids
+        .as_ref()
+        .filter(|v| !v.is_empty() && q.ordered_ids().is_none())
+    {
         cond = cond.add(Expr::col(("version", "id")).eq(PgFunc::any(ids.clone())));
     }
     if let Some(ids) = q.exclude_ids.as_ref().filter(|v| !v.is_empty()) {
@@ -417,8 +422,6 @@ fn entity_search_text_sql(alias: &'static str) -> String {
 COALESCE({alias}.name, '') || E'\n' ||
 COALESCE({alias}.original_title, '') || E'\n' ||
 COALESCE({alias}.sort_name, '') || E'\n' ||
-COALESCE({alias}.extra_data->>'SeriesName', '') || E'\n' ||
-COALESCE({alias}.extra_data->>'SeasonName', '') || E'\n' ||
 COALESCE({alias}.extra_data->>'ParsedName', '')
 "#
     )
@@ -458,7 +461,36 @@ fn search_branch(search: &SearchPattern, catalog: bool) -> SelectStatement {
     branch
 }
 
-fn build_search_condition(patterns: &[SearchPattern], entity: bool, catalog: bool) -> Condition {
+// An ID-only link is not a searchable label. Where a label is present, use
+// the current title of its visible owner, even during a rename.
+fn tv_label_candidates(q: &ItemQuery) -> SelectStatement {
+    Query::select()
+        .column(("child", "id"))
+        .from_as(MediaEntities, "folder")
+        .join_as(JoinType::InnerJoin, "tv_folder_scope", "family",
+            Expr::col(("family", "folder_id")).equals(("folder", "primary_version_id")))
+        .join_as(JoinType::InnerJoin, MediaEntities, "child",
+            Expr::col(("child", "tv_parent_id")).equals(("family", "parent_entity_id")))
+        .and_where(Expr::cust(
+            "((folder.type = 'Series' AND NULLIF(child.extra_data->>'SeriesName', '') IS NOT NULL)
+              OR (folder.type = 'Season' AND NULLIF(child.extra_data->>'SeasonName', '') IS NOT NULL))"))
+        .cond_where(library_scope("folder", q))
+        .cond_where(seaorm_visibility_condition("folder", visibility(q)))
+        .take()
+}
+
+fn build_search_condition(
+    patterns: &[SearchPattern],
+    entity: bool,
+    catalog: bool,
+    q: &ItemQuery,
+) -> Condition {
+    let types = q.item_types.as_deref().unwrap_or(q.item_type.as_slice());
+    let with_labels = !catalog
+        && (types.is_empty()
+            || types
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "Episode" | "Season")));
     let indexed = if catalog {
         can_use_catalog_search_index(patterns)
     } else {
@@ -469,6 +501,25 @@ fn build_search_condition(patterns: &[SearchPattern], entity: bool, catalog: boo
         for search in rest {
             candidates.union(UnionType::Distinct, search_branch(search, catalog));
         }
+        if with_labels {
+            // Share one indexed match set between local titles and TV folders.
+            let cte = CommonTableExpression::new()
+                .table_name("matched_titles")
+                .query(candidates)
+                .to_owned();
+            let mut labels = tv_label_candidates(q);
+            labels.join(
+                JoinType::InnerJoin,
+                "matched_titles",
+                Expr::col(("matched_titles", "id")).equals(("folder", "id")),
+            );
+            candidates = Query::select()
+                .with_cte(WithClause::new().cte(cte).to_owned())
+                .column(("matched_titles", "id"))
+                .from("matched_titles")
+                .union(UnionType::All, labels)
+                .take();
+        }
         let key = if entity {
             item(EntityCol::Id)
         } else {
@@ -476,14 +527,25 @@ fn build_search_condition(patterns: &[SearchPattern], entity: bool, catalog: boo
         };
         return Condition::all().add(key.in_subquery(candidates));
     }
-    let mut matches = Condition::any();
-    for search in patterns {
-        matches = matches.add(like_pattern("media_items", search));
-    }
-    Condition::all()
+    let title_matches = |alias| {
+        patterns.iter().fold(Condition::any(), |matches, search| {
+            matches.add(like_pattern(alias, search))
+        })
+    };
+    let own = Condition::all()
         .add_option((catalog && !entity).then(|| item(EntityCol::PrimaryVersionId).is_not_null()))
         .add(Expr::cust("media_items.search_text <> ''"))
-        .add(matches)
+        .add(title_matches("media_items"));
+    if !with_labels {
+        return own;
+    }
+    let mut labels = tv_label_candidates(q);
+    labels
+        .and_where(Expr::cust("folder.search_text <> ''"))
+        .cond_where(title_matches("folder"));
+    Condition::any()
+        .add(own)
+        .add(item(EntityCol::Id).in_subquery(labels))
 }
 
 fn name_condition(plan: &QueryPlan<'_>) -> Condition {
@@ -496,6 +558,7 @@ fn name_condition(plan: &QueryPlan<'_>) -> Condition {
             &patterns,
             plan.entity,
             item_query_is_catalog_only(q),
+            q,
         ));
     }
     let effective_sort_key_sql = if q.enable_pinyin_sort {
@@ -821,10 +884,14 @@ fn folder_played(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
         .expr(Expr::cust("1"))
         .from_as("tv_folder_scope", "scope")
         .join_as(
-            JoinType::InnerJoin, MediaEntities, "ep",
-            Expr::cust("ep.tv_parent_id = scope.parent_entity_id OR (scope.folder_type = 'Season' AND ep.browse_parent_id = scope.parent_entity_id)"),
+            JoinType::InnerJoin,
+            MediaEntities,
+            "ep",
+            Expr::cust("ep.tv_parent_id = scope.parent_entity_id"),
         )
-        .and_where(Expr::cust("ep.type = 'Episode'"))
+        .and_where(Expr::cust(
+            "ep.type = 'Episode' AND ep.primary_version_id IS NOT NULL",
+        ))
         .and_where(Expr::col(("scope", "folder_id")).equals(key))
         .cond_where(seaorm_visibility_condition("ep", visibility(plan.q)));
     let exists = Expr::exists(visible.clone());
@@ -956,7 +1023,6 @@ fn effective_runtime_ticks(policy: VisibilityPolicy<'_>) -> Expr {
         ))
         .take();
     Func::coalesce([
-        Expr::col(("version", "media_source_run_time_ticks")),
         Expr::col(("version", "run_time_ticks")),
         Expr::SubQuery(None, Box::new(average.into())),
     ])
@@ -1113,12 +1179,25 @@ mod tests {
             let select = Query::select()
                 .expr(Expr::cust("1"))
                 .from_as(Catalog::Table, "media_items")
-                .cond_where(build_search_condition(&patterns, true, catalog_only))
+                .cond_where(build_search_condition(
+                    &patterns,
+                    true,
+                    catalog_only,
+                    &ItemQuery::default(),
+                ))
                 .take();
             DbBackend::Postgres.build(&select).sql
         };
 
         let cat_cjk = render("猫", true, true);
+        assert!(!cat_cjk.contains("tv_folder_scope"));
+        for term in ["开", "kaiduan"] {
+            let sql = render(term, true, false);
+            assert!(
+                sql.contains("tv_folder_scope") && sql.contains("child.extra_data"),
+                "{sql}"
+            );
+        }
         assert!(cat_cjk.contains("search_entity.type IN ('Movie', 'Series')"));
         assert!(cat_cjk.contains(
             "linlang_search_cjk_unigrams(search_entity.search_text) \

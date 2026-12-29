@@ -333,11 +333,15 @@ pub async fn ensure_season_item(
             resolve_hierarchy_version_path(pool, row.id, row.path, folder_path_str).await?;
         let has_provider_ids = row.provider_ids != serde_json::json!({});
         let display_name = if has_provider_ids { row.name } else { name };
-        let needs_extra_update = row.extra_data.get("SeriesName").and_then(|v| v.as_str())
-            != Some(series_name)
-            || row.extra_data.get("SeasonName").and_then(|v| v.as_str())
-                != Some(display_name.as_str());
-        if needs_extra_update {
+        // Only supply a missing search label. Display names come from the
+        // catalog, so a renamed parent needs no write to an existing season.
+        if row
+            .extra_data
+            .get("SeriesName")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+            && !series_name.is_empty()
+        {
             let update = emby_db::repo::items::MediaItemUpdate {
                 extra_data: Some(tv_display_names(series_name, &display_name)),
                 ..Default::default()

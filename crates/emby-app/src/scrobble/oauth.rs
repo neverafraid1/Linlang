@@ -5,13 +5,14 @@ use emby_dto::admin::ScrobbleDevicePollStatus as PollStatus;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::client::{
     DeviceCodeStartDto, DevicePollResultDto, ScrobbleClient, ScrobbleClientError,
-    UpstreamOAuthError, UpstreamTokenResponse, compute_token_expiry, parse_retry_after,
+    UpstreamOAuthError, parse_oauth_token, parse_retry_after,
 };
 use super::provider::ScrobbleProvider;
 
@@ -19,6 +20,8 @@ const DEVICE_CODE_REUSE_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct PendingDeviceFlow {
+    /// Local ownership survives a provider reissuing an identical device code.
+    id: Uuid,
     pub device_code: String,
     pub user_code: String,
     pub verification_url: String,
@@ -87,15 +90,17 @@ impl ScrobbleClient {
 
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(resp.headers());
+            let retry_after = parse_retry_after(resp.headers())?;
             self.rate_limiter
                 .record_device_code_retry_after(retry_after)
                 .await;
             return Err(ScrobbleClientError::RateLimited { retry_after });
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ScrobbleClientError::http_failure(status, &body));
+            return Err(ScrobbleClientError::http_failure(
+                status,
+                "Device code request rejected",
+            ));
         }
 
         let parsed: UpstreamDeviceCodeResponse =
@@ -108,8 +113,18 @@ impl ScrobbleClient {
         let interval_secs = parsed.interval.max(1);
         let activate_url = provider.activate_url(&parsed.verification_url, &parsed.user_code);
         let created_at = Instant::now();
-        let expires_at = created_at + Duration::from_secs(parsed.expires_in.max(60));
+        let invalid = || ScrobbleClientError::http_failure(status, "Invalid device code response");
+        if parsed.device_code.trim().is_empty()
+            || parsed.user_code.trim().is_empty()
+            || parsed.expires_in == 0
+        {
+            return Err(invalid());
+        }
+        let expires_at = created_at
+            .checked_add(Duration::from_secs(parsed.expires_in))
+            .ok_or_else(invalid)?;
         let flow = PendingDeviceFlow {
+            id: Uuid::new_v4(),
             device_code: parsed.device_code,
             user_code: parsed.user_code.clone(),
             verification_url: parsed.verification_url.clone(),
@@ -117,7 +132,9 @@ impl ScrobbleClient {
             created_at,
             expires_at,
             interval_secs,
-            next_poll_at: created_at + Duration::from_secs(interval_secs),
+            next_poll_at: created_at
+                .checked_add(Duration::from_secs(interval_secs))
+                .ok_or_else(invalid)?,
         };
         // Serialize replacement with the success path's check and token write.
         let lock = self.account_locks.lock_for((user_id, provider));
@@ -142,7 +159,7 @@ impl ScrobbleClient {
         let now = Instant::now();
         // Atomically check expiry & claim the next poll window under the shard
         // write lock so concurrent polls cannot hit upstream in parallel.
-        let flow = {
+        let (flow, _claim) = {
             let Entry::Occupied(mut slot) = self.pending_flows.entry((user_id, provider)) else {
                 return Ok(DevicePollResultDto {
                     status: PollStatus::NotFound,
@@ -161,16 +178,22 @@ impl ScrobbleClient {
                 });
             }
             let entry = slot.get_mut();
-            if now < entry.next_poll_at {
+            // The provider may take longer than the advertised poll interval.
+            let claim = (now >= entry.next_poll_at)
+                .then(|| self.polls.try_claim(entry.id))
+                .flatten();
+            let Some(claim) = claim else {
                 return Ok(DevicePollResultDto {
                     status: PollStatus::Pending,
                     interval: entry.interval_secs,
                     remote_username: None,
                     error: None,
                 });
-            }
-            entry.next_poll_at = now + Duration::from_secs(entry.interval_secs);
-            entry.clone()
+            };
+            entry.next_poll_at = now
+                .checked_add(Duration::from_secs(entry.interval_secs))
+                .unwrap_or(entry.expires_at);
+            (entry.clone(), claim)
         };
 
         let client_id = self.require_client_id(provider)?;
@@ -196,7 +219,7 @@ impl ScrobbleClient {
 
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body_text = resp.text().await.unwrap_or_default();
+        let body_text = resp.text().await.map_err(ScrobbleClientError::transport)?;
 
         if status != StatusCode::OK {
             return self.apply_device_poll_error(
@@ -208,12 +231,7 @@ impl ScrobbleClient {
             );
         }
 
-        let token: UpstreamTokenResponse =
-            serde_json::from_str(&body_text).map_err(|err| ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: format!("Invalid token payload: {err}"),
-            })?;
-        let expires_at = compute_token_expiry(token.created_at, token.expires_in);
+        let (token, expires_at) = parse_oauth_token(&body_text, status)?;
         let remote_username = self
             .fetch_username_with_token(state, provider, &token.access_token)
             .await
@@ -228,7 +246,7 @@ impl ScrobbleClient {
         let still_matching = self
             .pending_flows
             .get(&(user_id, provider))
-            .is_some_and(|cur| cur.device_code == flow.device_code);
+            .is_some_and(|cur| cur.id == flow.id);
         if !still_matching {
             return Ok(DevicePollResultDto {
                 status: PollStatus::NotFound,
@@ -248,9 +266,7 @@ impl ScrobbleClient {
         )
         .await?;
         self.pending_flows
-            .remove_if(&(user_id, provider), |_, cur| {
-                cur.device_code == flow.device_code
-            });
+            .remove_if(&(user_id, provider), |_, cur| cur.id == flow.id);
 
         Ok(DevicePollResultDto {
             status: PollStatus::Authorized,
@@ -271,7 +287,7 @@ impl ScrobbleClient {
         body: &str,
     ) -> Result<DevicePollResultDto, ScrobbleClientError> {
         let mut slot = match self.pending_flows.entry(key) {
-            Entry::Occupied(slot) if slot.get().device_code == flow.device_code => slot,
+            Entry::Occupied(slot) if slot.get().id == flow.id => slot,
             _ => {
                 return Ok(DevicePollResultDto {
                     status: PollStatus::NotFound,
@@ -291,12 +307,12 @@ impl ScrobbleClient {
                     "expired_token" => {
                         (PollStatus::Expired, Some("设备码已过期，请重新获取".into()))
                     }
-                    _ => (PollStatus::Error, Some(format!("授权失败: {code}"))),
+                    _ => (PollStatus::Error, Some("授权失败，请重新获取设备码".into())),
                 }
             }
             StatusCode::TOO_MANY_REQUESTS => {
                 let interval = slot.get().interval_secs.saturating_add(5);
-                slot.get_mut().interval_secs = interval.max(parse_retry_after(headers).as_secs());
+                slot.get_mut().interval_secs = interval.max(parse_retry_after(headers)?.as_secs());
                 (PollStatus::Pending, None)
             }
             StatusCode::GONE => (PollStatus::Expired, Some("设备码已过期，请重新获取".into())),
@@ -305,11 +321,19 @@ impl ScrobbleClient {
                 PollStatus::NotFound,
                 Some("设备码无效或已被领取，请重新获取".into()),
             ),
-            _ => return Err(ScrobbleClientError::http_failure(status, body)),
+            _ => {
+                return Err(ScrobbleClientError::http_failure(
+                    status,
+                    "OAuth poll failed",
+                ));
+            }
         };
         let interval = slot.get().interval_secs;
         if result == PollStatus::Pending {
-            slot.get_mut().next_poll_at = Instant::now() + Duration::from_secs(interval);
+            let entry = slot.get_mut();
+            entry.next_poll_at = Instant::now()
+                .checked_add(Duration::from_secs(interval))
+                .unwrap_or(entry.expires_at);
         } else {
             slot.remove();
         }
@@ -416,6 +440,7 @@ mod tests {
         let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
         let now = Instant::now();
         let old = PendingDeviceFlow {
+            id: Uuid::new_v4(),
             device_code: "old".into(),
             user_code: "abc".into(),
             verification_url: String::new(),
@@ -426,7 +451,7 @@ mod tests {
             next_poll_at: now,
         };
         let current = PendingDeviceFlow {
-            device_code: "replacement".into(),
+            id: Uuid::new_v4(),
             ..old.clone()
         };
         client.pending_flows.insert(key, current.clone());
@@ -448,7 +473,7 @@ mod tests {
                 .unwrap();
             assert_eq!(result.status, PollStatus::NotFound);
             let unchanged = client.pending_flows.get(&key).unwrap();
-            assert_eq!(unchanged.device_code, current.device_code);
+            assert_eq!(unchanged.id, current.id);
             assert_eq!(unchanged.next_poll_at, current.next_poll_at);
             assert_eq!(unchanged.interval_secs, current.interval_secs);
         }

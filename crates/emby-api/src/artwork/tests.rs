@@ -94,7 +94,7 @@ async fn published_bytes(path: &FsPath) -> Vec<u8> {
             match tokio::fs::read(path).await {
                 Ok(data) => return data,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                 }
                 Err(error) => panic!("Cannot read rendered image: {error}"),
             }

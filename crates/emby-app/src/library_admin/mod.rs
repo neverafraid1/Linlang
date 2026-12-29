@@ -12,6 +12,7 @@ pub struct LibraryAdmin {
     pub(crate) authorization: emby_catalog::AuthorizationCache,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     pub(crate) images: crate::image_store::ImageStore,
+    pub(crate) removals: crate::media_cleanup::RemovalEffects,
     pub(crate) indexing: crate::runtime::IndexingState,
     pub(crate) runtime_config: std::sync::Arc<crate::runtime::RuntimeConfigStore>,
     pub(crate) providers: emby_metadata::provider::ProviderResources,

@@ -8,7 +8,7 @@ use emby_core::playback_reporting::PlaybackReportingConfig;
 use emby_db::repo::playback_reporting::{
     AssetBucketRow, BreakdownDimension, BreakdownRow, DailyTotalRow, MediaRankingRow,
     PlaybackHistoryFilter, PlaybackStatsFilter, UserActivitySummaryRow, clamp_tz_offset_mins,
-    normalize_user_id_raw, uuid_to_raw,
+    uuid_to_raw, validated_user_id,
 };
 use emby_dto::admin::{
     LibraryAssetBucket, LibraryAssetSummary, PlaybackBreakdownItem, PlaybackDailyPoint,
@@ -26,6 +26,7 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Reports {
     pool: emby_db::PgPool,
+    jobs: crate::runtime::JobRuntime,
     reports: Arc<super::PlaybackReportingState>,
     queue: Option<super::PlaybackReportingQueue>,
     updates: Arc<SessionUpdates>,
@@ -40,6 +41,7 @@ impl crate::runtime::ServiceFactory {
     ) -> Reports {
         Reports {
             pool: self.db.clone(),
+            jobs: self.jobs.clone(),
             reports,
             queue: self.playback_reporting_queue.clone(),
             updates,
@@ -47,6 +49,15 @@ impl crate::runtime::ServiceFactory {
         }
     }
 }
+// The dashboard sends an empty selection for "all users". A supplied ID
+// that collapses to nothing must never widen a query to every account.
+fn user_filter(raw: Option<&str>) -> AppResult<Option<String>> {
+    raw.filter(|id| !id.trim().is_empty())
+        .map(validated_user_id)
+        .transpose()
+        .map_err(Into::into)
+}
+
 fn parse_csv_types(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or_default()
         .split(',')
@@ -195,7 +206,7 @@ enum EmbyReport {
 }
 
 impl EmbyFilteredWindowQuery {
-    async fn stats_filter(
+    fn stats_filter(
         &self,
         state: &Reports,
         report: EmbyReport,
@@ -206,11 +217,7 @@ impl EmbyFilteredWindowQuery {
             report != EmbyReport::DailyActivity,
         )?;
         let min_duration_secs = if report != EmbyReport::UserActivity {
-            state
-                .reports
-                .get_config()
-                .await
-                .effective_min_duration_secs()
+            state.reports.get_config().effective_min_duration_secs()
         } else {
             0
         };
@@ -221,12 +228,7 @@ impl EmbyFilteredWindowQuery {
                 start_utc: Some(start_utc),
                 end_utc: Some(end_utc),
                 tz_offset_mins: tz,
-                user_id_raw: self
-                    .user_id
-                    .as_deref()
-                    .filter(|_| report != EmbyReport::UserActivity)
-                    .map(normalize_user_id_raw)
-                    .filter(|s| !s.is_empty()),
+                user_id_raw: user_filter(self.user_id.as_deref())?,
                 item_types: match report {
                     EmbyReport::TopMedia | EmbyReport::UserActivity => Vec::new(),
                     _ => parse_csv_types(self.filter.as_deref()),
@@ -248,8 +250,7 @@ pub async fn emby_play_activity(
         user_id: None,
         filter: q.filter,
     }
-    .stats_filter(state, EmbyReport::DailyActivity)
-    .await?;
+    .stats_filter(state, EmbyReport::DailyActivity)?;
     let count_mode = q
         .data_type
         .as_deref()
@@ -321,7 +322,7 @@ pub async fn emby_hourly_report(
     state: &Reports,
     q: EmbyFilteredWindowQuery,
 ) -> AppResult<BTreeMap<String, i64>> {
-    let (_, _, filter) = q.stats_filter(state, EmbyReport::Breakdown).await?;
+    let (_, _, filter) = q.stats_filter(state, EmbyReport::Breakdown)?;
     let report =
         emby_db::repo::playback_reporting::accumulate_hourly_heatmap(&state.pool, &filter).await?;
     Ok(report)
@@ -337,7 +338,7 @@ pub async fn emby_breakdown_report(
             "Unsupported BreakdownType '{breakdown_type}'. Expected one of: ItemType, PlaybackMethod, ClientName, DeviceName, UserId"
         ))
     })?;
-    let (_, _, filter) = q.stats_filter(state, EmbyReport::Breakdown).await?;
+    let (_, _, filter) = q.stats_filter(state, EmbyReport::Breakdown)?;
     let rows =
         emby_db::repo::playback_reporting::query_breakdown(&state.pool, &filter, dimension).await?;
     let user_names = if dimension == BreakdownDimension::UserId {
@@ -372,7 +373,7 @@ pub async fn emby_top_media_report(
     q: EmbyFilteredWindowQuery,
     is_movies: bool,
 ) -> AppResult<Vec<Value>> {
-    let (_, _, filter) = q.stats_filter(state, EmbyReport::TopMedia).await?;
+    let (_, _, filter) = q.stats_filter(state, EmbyReport::TopMedia)?;
     let rows = if is_movies {
         emby_db::repo::playback_reporting::query_top_movies(&state.pool, &filter, None).await?
     } else {
@@ -397,7 +398,7 @@ pub async fn emby_user_activity(
 ) -> AppResult<Vec<Value>> {
     // Reference `ActivityRepository.GetUserReport` excludes UserList and does
     // not apply IgnoreSmallerThan.
-    let (_, _, filter) = q.stats_filter(state, EmbyReport::UserActivity).await?;
+    let (_, _, filter) = q.stats_filter(state, EmbyReport::UserActivity)?;
     let rows = emby_db::repo::playback_reporting::query_user_activity_summary(&state.pool, &filter)
         .await?;
     let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
@@ -460,8 +461,7 @@ pub async fn emby_user_playlist(
         user_id: q.user_id,
         filter: q.filter,
     }
-    .stats_filter(state, EmbyReport::Playlist)
-    .await?;
+    .stats_filter(state, EmbyReport::Playlist)?;
     let rows = emby_db::repo::playback_reporting::query_user_playlist(
         &state.pool,
         &filter,
@@ -512,11 +512,8 @@ pub async fn emby_user_day_items(
     let tz = server_local_tz_offset_mins();
     let day = parse_naive_date(Some(&date_str), today_in_offset(tz))?;
     let (start_utc, end_utc) = local_date_range_to_utc(day, day, tz)?;
-    let normalized_uid = normalize_user_id_raw(&user_id_raw);
-    if normalized_uid.is_empty() {
-        return Err(AppError::ValidationError("Invalid user_id".into()));
-    }
-    let cfg = state.reports.get_config().await;
+    let normalized_uid = validated_user_id(&user_id_raw)?;
+    let cfg = state.reports.get_config();
     let filter = PlaybackStatsFilter {
         start_utc: Some(start_utc),
         end_utc: Some(end_utc),
@@ -587,12 +584,14 @@ pub async fn emby_user_list(state: &Reports) -> AppResult<Vec<Value>> {
 
 pub async fn emby_user_manage(state: &Reports, (action, id): (String, String)) -> AppResult<Value> {
     match action.trim().to_ascii_lowercase().as_str() {
-        "add" => {
-            emby_db::repo::playback_reporting::add_ignored_user(&state.pool, &id).await?;
-            Ok(json!(1))
-        }
-        "remove" => {
-            emby_db::repo::playback_reporting::remove_ignored_user(&state.pool, &id).await?;
+        action @ ("add" | "remove") => {
+            // Serialize this single statement with the dashboard's full-list replacement.
+            let _guard = state.reports.settings_lock.lock().await;
+            if action == "add" {
+                emby_db::repo::playback_reporting::add_ignored_user(&state.pool, &id).await?;
+            } else {
+                emby_db::repo::playback_reporting::remove_ignored_user(&state.pool, &id).await?;
+            }
             Ok(json!(1))
         }
         "remove_unknown" => {
@@ -821,17 +820,13 @@ pub async fn admin_summary(
 ) -> AppResult<PlaybackStatsSummary> {
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
-    let cfg = state.reports.get_config().await;
+    let cfg = state.reports.get_config();
     let item_types = parse_csv_types(q.item_type.as_deref());
     let filter = PlaybackStatsFilter {
         start_utc,
         end_utc,
         tz_offset_mins: tz,
-        user_id_raw: q
-            .user_id
-            .as_deref()
-            .map(normalize_user_id_raw)
-            .filter(|s| !s.is_empty()),
+        user_id_raw: user_filter(q.user_id.as_deref())?,
         item_types: item_types.clone(),
         min_duration_secs: cfg.effective_min_duration_secs(),
         exclude_ignored_users: true,
@@ -955,17 +950,13 @@ pub async fn admin_history(
 ) -> AppResult<PlaybackHistoryPage> {
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (_, _, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
-    let cfg = state.reports.get_config().await;
+    let cfg = state.reports.get_config();
     let filter = PlaybackHistoryFilter {
         stats: PlaybackStatsFilter {
             start_utc,
             end_utc,
             tz_offset_mins: tz,
-            user_id_raw: q
-                .user_id
-                .as_deref()
-                .map(normalize_user_id_raw)
-                .filter(|s| !s.is_empty()),
+            user_id_raw: user_filter(q.user_id.as_deref())?,
             item_types: parse_csv_types(q.item_type.as_deref()),
             min_duration_secs: cfg.effective_min_duration_secs(),
             exclude_ignored_users: false,
@@ -1031,9 +1022,12 @@ fn settings_view(
 }
 
 pub async fn admin_get_settings(state: &Reports) -> AppResult<PlaybackStatsSettings> {
-    let pool = &state.pool;
-    let cfg = crate::playback_reporting::load_config(pool).await?;
-    let ignored_user_ids = emby_db::repo::playback_reporting::list_ignored_users(pool).await?;
+    let (cfg, ignored_user_ids) = {
+        let _guard = state.reports.settings_lock.lock().await;
+        let cfg = crate::playback_reporting::load_config(&state.pool).await?;
+        let ignored = emby_db::repo::playback_reporting::list_ignored_users(&state.pool).await?;
+        (cfg, ignored)
+    };
     let users = available_users(state).await?;
     Ok(settings_view(cfg, ignored_user_ids, Some(users)))
 }
@@ -1048,17 +1042,21 @@ pub async fn admin_update_settings(
         ignore_short_plays: body.ignore_short_plays,
         min_duration_secs: body.min_duration_secs,
     };
-    let saved = state
-        .reports
-        .save_settings(
-            &state.pool,
-            next,
-            body.ignored_user_ids.as_deref(),
-            state.queue.as_ref(),
-        )
+    let owner = state.clone();
+    let (saved, ignored_user_ids) = state
+        .jobs
+        .run_owned(async move {
+            owner
+                .reports
+                .save_settings(
+                    &owner.pool,
+                    next,
+                    body.ignored_user_ids.as_deref(),
+                    owner.queue.as_ref(),
+                )
+                .await
+        })
         .await?;
-    let ignored_user_ids =
-        emby_db::repo::playback_reporting::list_ignored_users(&state.pool).await?;
     Ok(settings_view(saved, ignored_user_ids, None))
 }
 
@@ -1095,6 +1093,22 @@ pub async fn admin_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_and_empty_user_filters_are_unscoped_but_malformed_ids_fail() -> AppResult<()> {
+        assert_eq!(user_filter(None)?, None);
+        assert_eq!(user_filter(Some(""))?, None);
+        assert!(matches!(
+            user_filter(Some("---")),
+            Err(AppError::ValidationError(_))
+        ));
+        let user = Uuid::new_v4();
+        assert_eq!(
+            user_filter(Some(&user.to_string()))?,
+            Some(uuid_to_raw(user))
+        );
+        Ok(())
+    }
 
     #[test]
     fn session_reports_direct_video_and_encoded_audio_independently() {

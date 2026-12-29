@@ -570,31 +570,15 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "未命名媒体".into());
-    let strm_target = resolve_strm_target_if_applicable(target_fs_path).await;
-    let media = media_info_for_insert(source_item, target_fs_path, mappings);
-    let chapters = extract_sanitized_chapters(source_item).unwrap_or_else(|| json!([]));
-    let people = normalized_people(source_item, source_server_id, people_cache);
     let mut row = items::MediaItemInsert {
         library_id,
         item_type: item_type.to_owned(),
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        run_time_ticks: media.run_time_ticks,
-        path: Some(target_path.to_owned()),
-        video_codec: media.video_codec,
-        audio_codec: media.audio_codec,
-        width: media.width,
-        height: media.height,
-        average_frame_rate: media.average_frame_rate,
-        container: media.container,
-        size: media.size,
-        media_sources: media.sources,
-        media_streams: media.streams,
-        people,
-        chapters,
-        strm_target,
+        people: normalized_people(source_item, source_server_id, people_cache),
         ..build_migrated_metadata(source_item, source_server_id, name)
     };
+    fill_file_fields(&mut row, source_item, target_path, mappings).await;
     let hierarchy = if item_type == "Episode" {
         let hierarchy = ensure_direct_episode_hierarchy(
             state,

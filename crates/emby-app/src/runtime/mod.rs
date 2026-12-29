@@ -294,6 +294,7 @@ impl ServiceFactory {
             authorization: self.authorization.clone(),
             media_cache: self.media_cache.clone(),
             images: self.image_store(),
+            removals: self.removal_effects(),
             indexing: self.indexing.clone(),
             runtime_config: self.runtime_config.clone(),
             providers: self.providers.clone(),

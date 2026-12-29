@@ -1,20 +1,19 @@
 //! Preflight all local files before deleting media and publishing catalog changes.
 use crate::library_helpers::LibraryRoots;
-use crate::runtime::WsMessage;
 use crate::runtime::{IndexingState, JobRuntime};
 use crate::{AppError, AppResult, runtime::ServiceFactory};
 use emby_catalog::{
-    access::{policy_allows, require_item_row_access},
+    access::{UserAccessContext, policy_allows, require_item_row_access_with_context},
     removal::MediaRemoval,
 };
-use emby_core::webhook::WebhookEvent;
+use emby_core::webhook::{DeletedItemSummary, WebhookEvent};
 use emby_db::{
     PgPool,
     models::LibraryRow,
     repo::{collections, items, playlists},
 };
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use std::{
     io::ErrorKind,
@@ -36,7 +35,7 @@ pub enum DeletionAction {
 enum Plan {
     Collection(i64),
     Playlist(i64),
-    Media(MediaRemoval),
+    Media(MediaRemoval, UserAccessContext),
 }
 
 #[derive(Clone)]
@@ -46,9 +45,15 @@ pub struct ContentDeletion {
     media_cache: emby_catalog::MediaReadCache,
     indexing: IndexingState,
     jobs: JobRuntime,
-    cache_dir: PathBuf,
-    data_dir: PathBuf,
-    events: crate::runtime::LibraryEvents,
+    removals: RemovalEffects,
+}
+
+/// Publish a committed catalog change. Only the explicit file-deletion
+/// operation owns source files or prunes their parent directories.
+#[derive(Clone)]
+pub(crate) struct RemovalEffects {
+    config: Arc<emby_core::config::AppConfig>,
+    pub(crate) events: crate::runtime::LibraryEvents,
     websocket: Arc<broadcast::Sender<String>>,
 }
 
@@ -60,8 +65,13 @@ impl ServiceFactory {
             media_cache: self.media_cache.clone(),
             indexing: self.indexing.clone(),
             jobs: self.jobs.clone(),
-            cache_dir: self.config.cache_dir.clone(),
-            data_dir: self.config.data_dir.clone(),
+            removals: self.removal_effects(),
+        }
+    }
+
+    pub(crate) fn removal_effects(&self) -> RemovalEffects {
+        RemovalEffects {
+            config: self.config.clone(),
             events: self.library_events(),
             websocket: self.ws_broadcast_tx.clone(),
         }
@@ -87,7 +97,7 @@ impl ContentDeletion {
             return Ok(None);
         };
         if let DeletionAction::Preview(_) = action {
-            let Plan::Media(media) = plan else {
+            let Plan::Media(media, _) = plan else {
                 return Err(AppError::DeletionDenied);
             };
             return Ok(Some(media.paths().into_iter().map(str::to_owned).collect()));
@@ -144,13 +154,24 @@ impl ContentDeletion {
         let Some(row) = items::get_by_id(&self.db, id).await? else {
             return Ok(None);
         };
-        require_item_row_access(access, user_id, &row).await?;
-        let media = if group {
-            MediaRemoval::group(&self.db, row).await?
-        } else {
-            MediaRemoval::tree(&self.db, &row).await?
-        };
-        Ok(Some(Plan::Media(media)))
+        let viewer = UserAccessContext::load(access, user_id).await?;
+        require_item_row_access_with_context(access, &viewer, &row).await?;
+        if matches!(action, DeletionAction::Version { .. }) && !row.is_playable() {
+            return Err(AppError::DeletionDenied);
+        }
+        let media = MediaRemoval::plan(&self.db, row, group).await?;
+        // Check the whole plan. Filtering it would authorize a partial deletion.
+        if !items::removal_is_visible(
+            &self.db,
+            media.library_id,
+            &media.versions,
+            viewer.visibility_policy(),
+        )
+        .await?
+        {
+            return Err(AppError::DeletionDenied);
+        }
+        Ok(Some(Plan::Media(media, viewer)))
     }
 
     async fn commit(&self, plan: Plan, epoch: u64) -> AppResult<()> {
@@ -170,28 +191,72 @@ impl ContentDeletion {
                 playlists::delete(&self.db, id).await?;
                 (vec![id], Vec::new())
             }
-            Plan::Media(media) => return commit_removal(self, media, epoch).await,
+            Plan::Media(media, viewer) => {
+                return commit_removal(self, media, viewer.visibility_policy(), epoch).await;
+            }
         };
-        self.invalidate(&ids).await;
-        self.clean_images(&images).await;
+        invalidate(&self.media_cache, &ids).await;
+        self.removals.clean_images(&self.db, &images).await;
         Ok(())
     }
+}
 
-    async fn invalidate(&self, ids: &[i64]) {
-        for &id in ids {
-            self.media_cache.invalidate_media_resource_kind(id);
-        }
-        self.media_cache.invalidate_media_read_cache().await;
+async fn invalidate(cache: &emby_catalog::MediaReadCache, ids: &[i64]) {
+    for &id in ids {
+        cache.invalidate_media_resource_kind(id);
     }
+    cache.invalidate_media_read_cache().await;
+}
 
-    async fn clean_images(&self, paths: &[String]) {
+impl RemovalEffects {
+    async fn clean_images(&self, db: &PgPool, paths: &[String]) {
         if !paths.is_empty()
             && let Err(error) =
-                crate::artwork::remove_unreferenced_image_paths(&self.db, &self.cache_dir, paths)
+                crate::artwork::remove_unreferenced_image_paths(db, &self.config.cache_dir, paths)
                     .await
         {
             tracing::warn!(%error, "Cannot identify unreferenced cached artwork");
         }
+    }
+
+    pub(crate) async fn publish(
+        &self,
+        db: &PgPool,
+        cache: &emby_catalog::MediaReadCache,
+        library_id: i64,
+        cleanup: &items::DeletedMediaCleanup,
+        summaries: Vec<DeletedItemSummary>,
+    ) {
+        invalidate(cache, &cleanup.version_ids).await;
+        if cleanup.version_ids.is_empty() {
+            return;
+        }
+        if !summaries.is_empty() {
+            self.events.emit_webhook(WebhookEvent::LibraryDeleted {
+                library_id,
+                items: summaries,
+            });
+        }
+        let removed = crate::indexing::library_changed_item_ids(
+            &cleanup.version_ids,
+            cleanup.version_ids.len(),
+        );
+        let folders = if removed.is_empty() {
+            vec![library_id.to_string()]
+        } else {
+            Vec::new()
+        };
+        crate::runtime::broadcast_library_changed(&self.websocket, &[], &removed, &[], &folders);
+        crate::artifacts::remove_deleted_media_artifacts(
+            crate::artifacts::ArtifactDirs {
+                cache_dir: &self.config.cache_dir,
+                data_dir: &self.config.data_dir,
+            },
+            &cleanup.version_ids,
+            &cleanup.media_paths,
+        )
+        .await;
+        self.clean_images(db, &cleanup.image_paths).await;
     }
 }
 
@@ -344,7 +409,12 @@ async fn lock_removals(
     locks
 }
 
-async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64) -> AppResult<()> {
+async fn commit_removal(
+    state: &ContentDeletion,
+    plan: MediaRemoval,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+    epoch: u64,
+) -> AppResult<()> {
     let library_id = plan.library_id;
     let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
         .await?
@@ -352,28 +422,19 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
     let paths = plan.paths();
     let files = prepare_removals(&library, &paths).await?;
     let _locks = lock_removals(&state.indexing, &files.wrappers, &files.targets).await;
-    let summaries = if state.events.has_deleted_webhook_subscribers()
+    let summaries = if state.removals.events.has_deleted_webhook_subscribers()
         && !state.indexing.is_library_import_active(library_id)
     {
         let ids: Vec<_> = plan.versions.iter().map(|v| v.0).collect();
-        items::get_by_ids(&state.db, &ids)
-            .await?
-            .iter()
-            .filter(|row| {
-                matches!(
-                    row.r#type.as_str(),
-                    "Movie" | "Episode" | "Series" | "Season"
-                )
-            })
-            .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
-            .collect()
+        items::deletion_summaries(&state.db, &ids).await?
     } else {
         Vec::new()
     };
 
     // No additional pool checkout while the transaction holds the rows.
     let staged =
-        items::stage_planned_versions(&state.db, &library, &plan.versions, plan.scope).await?;
+        items::stage_planned_versions(&state.db, &library, &plan.versions, plan.scope, policy)
+            .await?;
     files.revalidate(&library, &paths).await?;
     if state.authorization.visible_library_ids_epoch() != epoch {
         return Err(AppError::Conflict(
@@ -395,39 +456,17 @@ async fn commit_removal(state: &ContentDeletion, plan: MediaRemoval, epoch: u64)
         tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
     })?;
     pending.paths.clear();
-    state.invalidate(&cleanup.version_ids).await;
-    if !summaries.is_empty() {
-        state.events.emit_webhook(WebhookEvent::LibraryDeleted {
+    state
+        .removals
+        .publish(
+            &state.db,
+            &state.media_cache,
             library_id,
-            items: summaries,
-        });
-    }
-    let message = WsMessage {
-        message_type: "LibraryChanged".into(),
-        data: json!({
-            "ItemsAdded": [],
-            "ItemsRemoved": cleanup.version_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            "ItemsUpdated": [],
-            "FoldersAddedTo": [],
-            "FoldersRemovedFrom": [],
-            "IsEmpty": false,
-        }),
-        message_id: Uuid::new_v4().to_string(),
-    };
-    if let Ok(json) = serde_json::to_string(&message) {
-        let _ = state.websocket.send(json);
-    }
+            &cleanup,
+            summaries,
+        )
+        .await;
     prune_empty_item_parent_dirs(state, library_id, &files.wrappers).await;
-    crate::artifacts::remove_deleted_media_artifacts(
-        crate::artifacts::ArtifactDirs {
-            cache_dir: &state.cache_dir,
-            data_dir: &state.data_dir,
-        },
-        &cleanup.version_ids,
-        &cleanup.media_paths,
-    )
-    .await;
-    state.clean_images(&cleanup.image_paths).await;
     tracing::info!(%library_id, version_count = cleanup.version_ids.len(), deep_target_count = files.targets.len(), "Deleted media versions");
     Ok(())
 }
@@ -545,17 +584,18 @@ fn deep_delete_setting(options: &Value) -> AppResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     #[tokio::test]
     async fn deletion_observes_subscription_changes_after_construction() {
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let app = crate::runtime::tests::test_state().with_webhook_sender(sender);
         let service = app.content_deletion();
         let events = app.library_events();
-        assert!(!service.events.has_deleted_webhook_subscribers());
+        assert!(!service.removals.events.has_deleted_webhook_subscribers());
         events.set_deleted_webhook_subscribers(true);
-        assert!(service.events.has_deleted_webhook_subscribers());
+        assert!(service.removals.events.has_deleted_webhook_subscribers());
         events.set_deleted_webhook_subscribers(false);
-        assert!(!service.events.has_deleted_webhook_subscribers());
+        assert!(!service.removals.events.has_deleted_webhook_subscribers());
     }
     #[tokio::test]
     async fn deletion_owner_outlives_the_request_and_drains_during_shutdown() {

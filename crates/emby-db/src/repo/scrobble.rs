@@ -264,10 +264,7 @@ fn account_model_to_row(
 fn active_account_condition() -> Condition {
     Condition::all()
         .add(AccCol::Enabled.eq(true))
-        .add(UserCol::IsDisabled.eq(false))
-        .add(Expr::cust(
-            "COALESCE((users.policy->>'IsDisabled')::boolean, FALSE) = FALSE",
-        ))
+        .add(super::users::active_user())
 }
 
 pub async fn get(
@@ -286,16 +283,46 @@ pub async fn get(
     Ok(row.map(account_model_to_row))
 }
 
+/// Outbound work must stop as soon as the local user is disabled, including
+/// work already queued before the observer cache processed the policy change.
+pub async fn get_for_active_user(
+    pool: &PgPool,
+    user_id: Uuid,
+    provider: &str,
+) -> DbResult<Option<UserScrobbleAccountRow>> {
+    let row = accounts()
+        .join(JoinType::InnerJoin, AccRel::Users.def())
+        .filter(super::users::active_user())
+        .filter(AccCol::UserId.eq(user_id))
+        .filter(AccCol::Provider.eq(provider))
+        .into_model::<AccountSnapshot>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(account_model_to_row))
+}
+
 /// Lists all enabled accounts whose owning Linlang user is NOT disabled.
 pub async fn list_enabled_active(pool: &PgPool) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    let db = orm_db(pool);
+    active_accounts(pool, Condition::all()).await
+}
+
+pub async fn list_enabled_active_by_user(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> DbResult<Vec<UserScrobbleAccountRow>> {
+    active_accounts(pool, Condition::all().add(AccCol::UserId.eq(user_id))).await
+}
+
+async fn active_accounts(pool: &PgPool, scope: Condition) -> DbResult<Vec<UserScrobbleAccountRow>> {
     let rows = accounts()
         .join(JoinType::InnerJoin, AccRel::Users.def())
         .filter(active_account_condition())
+        .filter(scope)
         .order_by_asc(AccCol::UserId)
         .order_by_asc(AccCol::Provider)
         .into_model::<AccountSnapshot>()
-        .all(&db)
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(account_model_to_row).collect())
@@ -320,17 +347,7 @@ pub async fn list_enabled_active_by_provider(
     pool: &PgPool,
     provider: &str,
 ) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    let db = orm_db(pool);
-    let rows = accounts()
-        .join(JoinType::InnerJoin, AccRel::Users.def())
-        .filter(AccCol::Provider.eq(provider))
-        .filter(active_account_condition())
-        .order_by_asc(AccCol::UserId)
-        .into_model::<AccountSnapshot>()
-        .all(&db)
-        .await
-        .map_err(orm_err)?;
-    Ok(rows.into_iter().map(account_model_to_row).collect())
+    active_accounts(pool, Condition::all().add(AccCol::Provider.eq(provider))).await
 }
 
 /// Inserts or updates OAuth tokens on initial connect or re-authorization.
@@ -408,9 +425,7 @@ pub async fn update_tokens_if_refresh_matches(
     new_access_token: &str,
     new_refresh_token: &str,
     new_expires_at: DateTime<Utc>,
-) -> Result<UserScrobbleAccountRow, BindingWriteError> {
-    let db = orm_db(pool);
-    let tx = db.begin().await.map_err(orm_err)?;
+) -> Result<(), BindingWriteError> {
     let rows = UserScrobbleAccounts::update_many()
         .col_expr(AccCol::AccessToken, Expr::val(new_access_token.to_owned()))
         .col_expr(
@@ -428,31 +443,19 @@ pub async fn update_tokens_if_refresh_matches(
         .filter(AccCol::RefreshToken.eq(expected_refresh_token))
         .filter(AccCol::BindingVersion.eq(expected_binding_version))
         .filter(AccCol::Enabled.eq(true))
-        .exec_with_returning(&tx)
+        .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    let account = rows
-        .into_iter()
-        .next()
-        .ok_or(BindingWriteError::StaleBinding)?;
-    let excluded_library_ids = excluded_libraries(&tx, user_id, provider).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(account_model_to_row(AccountSnapshot {
-        account,
-        excluded_library_ids,
-    }))
+    require_binding(rows.rows_affected)
 }
 
-/// Updates user sync options. Resets incremental sync cursors whenever
-/// `reset_cursors` is true (e.g., excluded libraries changed or import flags
-/// newly enabled) so previously skipped remote records are reconsidered.
+/// Changes to the import scope invalidate the cursors of the locked binding.
 pub async fn update_options(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
     expected_binding_version: i64,
     options: &ScrobbleAccountOptionsUpdate,
-    reset_cursors: bool,
 ) -> Result<UserScrobbleAccountRow, BindingWriteError> {
     let sync_collection = if provider == "ducklog" {
         false
@@ -509,6 +512,18 @@ pub async fn update_options(
         || current.skip_unwatched_import != options.skip_unwatched_import
         || changed;
 
+    if !options_changed {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(account_model_to_row(AccountSnapshot {
+            account: current,
+            excluded_library_ids,
+        }));
+    }
+    let reset_cursors = changed
+        || (!current.import_watched_enabled && options.import_watched_enabled)
+        || (!current.import_playback_progress && options.import_playback_progress)
+        || (current.skip_unwatched_import && !options.skip_unwatched_import);
+
     let mut upd = UserScrobbleAccounts::update_many()
         .col_expr(AccCol::Enabled, Expr::val(options.enabled))
         .col_expr(AccCol::ScrobbleEnabled, Expr::val(options.scrobble_enabled))
@@ -537,11 +552,8 @@ pub async fn update_options(
             .col_expr(AccCol::LastActivities, Expr::val(json!({})))
             .col_expr(AccCol::LastEtags, Expr::val(json!({})));
     }
-    if reset_cursors || options_changed {
-        upd = upd.col_expr(AccCol::BindingVersion, Expr::cust(NEXTVAL_BINDING_SEQ_SQL));
-    }
-
     let updated = upd
+        .col_expr(AccCol::BindingVersion, Expr::cust(NEXTVAL_BINDING_SEQ_SQL))
         .filter(AccCol::UserId.eq(user_id))
         .filter(AccCol::Provider.eq(provider))
         .filter(AccCol::BindingVersion.eq(expected_binding_version))

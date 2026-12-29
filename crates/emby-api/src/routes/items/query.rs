@@ -138,7 +138,7 @@ pub(super) async fn make_item_private(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    query::make_item_private(state, auth, id).await?;
+    query::set_item_public(state, auth, id, false).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -147,7 +147,7 @@ pub(super) async fn make_item_public(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
-    query::make_item_public(state, auth, id).await?;
+    query::set_item_public(state, auth, id, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

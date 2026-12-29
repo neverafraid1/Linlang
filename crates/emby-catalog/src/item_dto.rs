@@ -70,6 +70,11 @@ pub fn row_to_dto_with_server_id(
         chapters,
         kind,
     } = media_description(&row);
+    let run_time_ticks = if kind == SourceKind::StrmPlaceholder {
+        None
+    } else {
+        row.run_time_ticks
+    };
     let real_frame_rate = media_streams
         .iter()
         .find(|stream| stream.stream_type == Some(MediaStreamType::Video))
@@ -93,11 +98,11 @@ pub fn row_to_dto_with_server_id(
     let backdrop_image_tags: Vec<String> =
         decode_jsonb_or_default(row_id, "backdrop_image_tags", row.backdrop_image_tags);
     let extra = &row.extra_data;
-    let series_name = extra_string(extra, "SeriesName");
+    let series_name = row.series_name;
     let season_name = if item_type == "Season" {
         Some(row.name.clone())
     } else {
-        extra_string(extra, "SeasonName")
+        row.season_name
     };
     let status = extra_string(extra, "Status");
     let critic_rating = extra.get("CriticRating").and_then(|value| {
@@ -179,23 +184,10 @@ pub fn row_to_dto_with_server_id(
     } else {
         None
     };
-    let canonical_run_time_ticks = row
-        .media_source_run_time_ticks
-        .or_else(|| {
-            media_sources
-                .iter()
-                .find_map(|source| source.run_time_ticks)
-        })
-        .or(row.run_time_ticks);
     let size = if kind == SourceKind::StrmPlaceholder {
         Some(0)
     } else {
         row.size
-    };
-    let run_time_ticks = if kind == SourceKind::StrmPlaceholder {
-        None
-    } else {
-        canonical_run_time_ticks
     };
     let studios = name_long_id_pairs_from_json(&row.studios, "studio");
     let genre_items = name_long_id_pairs_from_json(&row.genres, "genre");
@@ -220,7 +212,15 @@ pub fn row_to_dto_with_server_id(
         sort_name: row.sort_name,
         forced_sort_name,
         item_type: Some(item_type.clone()),
-        etag: Some(stable_tag(&format!("{id}:{:?}", row.date_modified))),
+        // Parent renames change the displayed metadata without touching the child row.
+        etag: Some(if series_name.is_some() || season_name.is_some() {
+            stable_tag(&format!(
+                "{id}:{:?}:{series_name:?}:{season_name:?}",
+                row.date_modified
+            ))
+        } else {
+            stable_tag(&format!("{id}:{:?}", row.date_modified))
+        }),
         parent_id: parent_id.map(|id| id.to_string()),
         series_id: row.series_id.map(|id| id.to_string()),
         season_id: row.season_id.map(|id| id.to_string()),
@@ -517,7 +517,7 @@ fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
                 .map(str::to_owned);
         }
         source.size = source.size.or(row.size);
-        source.run_time_ticks = source.run_time_ticks.or(row.run_time_ticks);
+        source.run_time_ticks = row.run_time_ticks;
         source.media_streams = if source.media_streams.is_empty() {
             streams.clone()
         } else {
@@ -630,9 +630,6 @@ fn strm_item_has_target_media_info(
 
     row.size.is_some_and(|size| size > 0)
         || row.run_time_ticks.is_some_and(|ticks| ticks > 0)
-        || row
-            .media_source_run_time_ticks
-            .is_some_and(|ticks| ticks > 0)
         || has_non_strm_container(row.container.as_deref())
         || row
             .video_codec
@@ -1036,6 +1033,21 @@ pub fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_and_playback_describe_the_same_version_timeline() {
+        use serde_json::json;
+        let mut row = emby_db::sample_media_row(false, json!([]), json!({}));
+        row.path = Some("/movie.mkv".into());
+        row.run_time_ticks = Some(24_000_000_000);
+        row.media_sources = json!([{"Id":"file"}, {"Id":"alias"}]);
+        let dto = row_to_dto(row);
+        assert_eq!(dto.run_time_ticks, Some(24_000_000_000));
+        assert_eq!(dto.media_sources.len(), 2);
+        for source in dto.media_sources {
+            assert_eq!(source.run_time_ticks, dto.run_time_ticks);
+        }
+    }
 
     #[test]
     fn catalog_and_playback_share_the_current_target_and_version_identity() {

@@ -1049,6 +1049,22 @@ fn strm_target_content_change_ignores_signed_query_token_rotations() {
             Replaced,
         ),
         (Some("/film#1.mkv"), "/film#2.mkv", Replaced),
+        (Some("/film?sign=1.mkv"), "/film?sign=2.mkv", Replaced),
+        (
+            Some("https://cdn.test/file?id=1&token=old"),
+            "https://cdn.test/file?token=new&id=1",
+            Updated,
+        ),
+        (
+            Some("https://cdn.test/file?id=1&token=old"),
+            "https://cdn.test/file?id=2&token=new",
+            Replaced,
+        ),
+        (
+            Some("https://cdn.test/file?resolution=hd"),
+            "https://cdn.test/file?resolution=4k",
+            Replaced,
+        ),
     ] {
         assert_eq!(SourceChange::for_strm(previous, target), expected);
     }
@@ -1583,7 +1599,8 @@ impl SubtitleTestMovie {
             }
             originals.push(stream);
         }
-        items::edit_media_streams(&state.db, version_id, |streams| -> emby_db::DbResult<_> {
+        let observed = items::get_by_id(&state.db, version_id).await?.unwrap();
+        items::edit_media_streams(&state.db, &observed, |streams| -> emby_db::DbResult<_> {
             streams.clone_from(&originals);
             Ok(())
         })
@@ -1668,7 +1685,132 @@ async fn rescan_preserves_uploaded_managed_subtitles_while_syncing_sibling_subti
     tokio::fs::remove_file(&sibling).await?;
     run_library_scan(&state.indexer(), library, None, true, false, None, None).await?;
     movie.assert_preserved(&state, &movie.path, None).await?;
+    check_source_rescans(&state, movie.library_id, movie.path.parent().unwrap()).await?;
     libraries::delete(&state.db, movie.library_id).await?;
+    Ok(())
+}
+
+async fn check_source_rescans(
+    state: &ServiceFactory,
+    library: i64,
+    root: &Path,
+) -> anyhow::Result<()> {
+    let local = root.join("Continental.2023.mkv");
+    tokio::fs::write(&local, b"a").await?;
+    let hd = root.join("Signal.2021.1080p.strm");
+    let uhd = root.join("Signal.2021.2160p.strm");
+    let other = root.join("Drift.2021.1080p.strm");
+    for (path, id) in [(&hd, 1), (&uhd, 2), (&other, 3)] {
+        tokio::fs::write(path, format!("https://cdn.invalid/play?id={id}&sign=old")).await?;
+    }
+    let scan = async || {
+        run_library_scan(
+            &state.indexer(),
+            Some(library),
+            None,
+            true,
+            false,
+            None,
+            None,
+        )
+        .await
+    };
+    let load = async |path: &Path| -> anyhow::Result<_> {
+        Ok(
+            items::get_by_path_in_library(&state.db, library, &path.to_string_lossy())
+                .await?
+                .unwrap(),
+        )
+    };
+    scan().await?;
+    let original = load(&local).await?;
+    let first = load(&hd).await?;
+    let second = load(&uhd).await?;
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.entity_id, second.entity_id);
+    assert_ne!(first.entity_id, load(&other).await?.entity_id);
+    items::edit_media_streams(&state.db, &first, |streams| -> emby_db::DbResult<_> {
+        streams.push(json!({"Type":"Video","Codec":"h264","Index":0}));
+        Ok(())
+    })
+    .await?;
+    let renewed = "https://cdn.invalid/play?id=1&sign=new";
+    tokio::fs::write(&hd, renewed).await?;
+    tokio::fs::write(&local, b"bb").await?;
+    scan().await?;
+    let intermediate = load(&local).await?;
+    let rotated = load(&hd).await?;
+    let replaced = "https://cdn.invalid/play?id=4&sign=new";
+    tokio::fs::write(&hd, replaced).await?;
+    tokio::fs::write(&local, b"ccc").await?;
+    scan().await?;
+    let changed = load(&hd).await?;
+    verify_strm_source_changes(&first, &rotated, &changed, renewed, replaced);
+    let sibling = load(&uhd).await?;
+    assert_eq!(sibling.strm_target, second.strm_target);
+    assert_eq!(sibling.content_revision, second.content_revision);
+
+    let current = load(&local).await?;
+    verify_local_replacements(&state.db, &original, &intermediate, &current).await
+}
+
+fn verify_strm_source_changes(
+    first: &emby_db::models::MediaItemRow,
+    rotated: &emby_db::models::MediaItemRow,
+    changed: &emby_db::models::MediaItemRow,
+    renewed: &str,
+    replaced: &str,
+) {
+    assert_eq!(rotated.id, first.id);
+    assert_eq!(rotated.content_revision, first.content_revision);
+    assert_eq!(rotated.strm_target.as_deref(), Some(renewed));
+    assert_eq!(rotated.media_streams[0]["Codec"], "h264");
+
+    assert_eq!(changed.id, first.id);
+    assert_eq!(changed.strm_target.as_deref(), Some(replaced));
+    assert_eq!(changed.media_streams, json!([]));
+    assert_eq!(changed.content_revision, first.content_revision + 1);
+    assert!(changed.size.is_none());
+}
+
+async fn verify_local_replacements(
+    pool: &emby_db::PgPool,
+    original: &emby_db::models::MediaItemRow,
+    intermediate: &emby_db::models::MediaItemRow,
+    current: &emby_db::models::MediaItemRow,
+) -> anyhow::Result<()> {
+    // No probe ran between successive local replacements. The second change
+    // still invalidates a delayed probe of the intermediate file.
+    assert_eq!(intermediate.size, Some(2));
+    assert_eq!(intermediate.content_revision, original.content_revision + 1);
+    assert_eq!(current.id, original.id);
+    assert_eq!(current.size, Some(3));
+    assert_eq!(current.content_revision, original.content_revision + 2);
+    assert!(media_info_requires_background_probe(
+        &current.media_streams,
+        None,
+        false,
+        false
+    ));
+    let fields = emby_core::media_info::ProbedMediaFields {
+        media_sources: json!([]),
+        media_streams: json!([{"Type": "Video", "Index": 0}]),
+        video_codec: Some("h264".into()),
+        audio_codec: None,
+        width: None,
+        height: None,
+        frame_rate: None,
+        container: None,
+        size: None,
+        bitrate: None,
+        run_time_ticks: None,
+        has_av_stream: true,
+    };
+    assert!(!items::persist_probed_media(pool, intermediate, &fields).await?);
+    assert!(items::persist_probed_media(pool, current, &fields).await?);
+    let probed = items::get_by_id(pool, current.id).await?.unwrap();
+    assert_eq!(probed.size, Some(3));
+    assert_eq!(probed.video_codec.as_deref(), Some("h264"));
     Ok(())
 }
 
@@ -2582,8 +2724,8 @@ async fn import_shutdown_persists_final_snapshot_and_library_errors() -> anyhow:
         error: Some("SERVER_SHUTDOWN: Linlang shutting down"),
         summary_json: Some(&summary),
     };
-    assert!(import_jobs::finish_cancelled_with_progress(&pool, id, &progress).await?);
-    assert!(!import_jobs::finish_cancelled_with_progress(&pool, id, &progress).await?);
+    assert!(import_jobs::update(&pool, id, &progress).await?);
+    assert!(!import_jobs::update(&pool, id, &progress).await?);
     let job = import_jobs::list(&pool)
         .await?
         .into_iter()
@@ -2796,6 +2938,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
             session_id: session_id.clone(),
             user_id,
             item_id,
+            version_id: item_id,
             position_ticks: expected_ticks,
             run_time_ticks: Some(72_000_000_000),
             played_to_completion: Some(false),
@@ -3479,6 +3622,9 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .unwrap()
         .unwrap();
     assert_eq!(before_nfo.people[0]["Name"], seeded_people[0]["Name"]);
+    // A newly discovered banner schedules backfill. Reusing the existing
+    // canonical metadata must not suppress the explicit NFO change.
+    std::fs::write(movie_dir.join("banner.jpg"), b"banner").unwrap();
     std::fs::write(
         &nfo,
         "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
@@ -3501,6 +3647,7 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .unwrap()
         .unwrap();
     assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
+    assert!(after_nfo.image_tags["Banner"].is_string());
     assert_eq!(after_nfo.people, before_nfo.people);
     assert_eq!(after_nfo.genres, seeded_genres);
     assert_eq!(after_nfo.studios, seeded_studios);
@@ -3607,9 +3754,131 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     );
     assert_eq!(after_locked.overview.as_deref(), Some("Recovered plot"));
 
+    watcher_edits_during_scrape_backoff(&state, library_id, &media_root)
+        .await
+        .unwrap();
+
     emby_db::repo::libraries::delete(&pool, library_id)
         .await
         .unwrap();
+}
+
+async fn seed_delayed_scrape(
+    pool: &emby_db::PgPool,
+    item: &emby_db::models::MediaItemRow,
+) -> anyhow::Result<()> {
+    use emby_db::repo::scrape_tracking::{self as tracking, ScrapeResult};
+    assert_eq!(item.provider_ids, json!({}));
+    items::update_metadata(
+        pool,
+        item.id,
+        &items::MediaItemUpdate {
+            name: Some("Edited name".into()),
+            locked_fields: Some(json!(["Name"])),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let job = emby_db::models::ScrapeQueueItem {
+        library_id: item.library_id,
+        item_id: item.id,
+        name: item.name.clone(),
+        item_type: item.r#type.clone(),
+        media_path: item.path.clone(),
+        ..Default::default()
+    };
+    assert_eq!(tracking::enqueue_scrape_queue_items(pool, &[job]).await?, 1);
+    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::RetryableFailure("temporary"))
+        .await?;
+    Ok(())
+}
+
+async fn watcher_edits_during_scrape_backoff(
+    state: &ServiceFactory,
+    library_id: i64,
+    root: &Path,
+) -> anyhow::Result<()> {
+    use emby_db::repo::scrape_tracking::{self as tracking, ScrapeResult};
+    let pool = &state.db;
+    let dir = root.join("Unmatched (1984)");
+    std::fs::create_dir_all(&dir)?;
+    let video = dir.join("Unmatched (1984).mkv");
+    let nfo = video.with_extension("nfo");
+    let poster = dir.join("poster.jpg");
+    std::fs::write(&video, b"unmatched-video")?;
+    let scan = async |path: &Path| {
+        let paths = HashSet::from([path.to_owned()]);
+        run_library_scan(
+            &state.indexer(),
+            Some(library_id),
+            Some(&paths),
+            false,
+            false,
+            None,
+            None,
+        )
+        .await
+    };
+    scan(&video).await?;
+    let item = items::get_by_path(pool, &video.to_string_lossy())
+        .await?
+        .unwrap();
+    seed_delayed_scrape(pool, &item).await?;
+    let history = async || tracking::get_entity_scrape_states(pool, &[item.entity_id]).await;
+    let before = history().await?;
+    assert!(before[&item.entity_id].next_retry_at.is_some());
+
+    // The first NFO and missing artwork both qualify for automatic enrichment.
+    // Apply only the observed edit, without acknowledging the delayed attempt.
+    std::fs::write(
+        &nfo,
+        "<movie><title>From file</title><plot>First plot</plot></movie>",
+    )?;
+    std::fs::write(&poster, b"first poster")?;
+    scan(&nfo).await?;
+    let edited = items::get_by_id(pool, item.id).await?.unwrap();
+    assert_eq!(edited.name, "Edited name");
+    assert_eq!(edited.overview.as_deref(), Some("First plot"));
+    assert!(edited.image_tags.get("Primary").is_none());
+    assert_eq!(
+        tracking::scrape_counts(pool, Some(library_id)).await?,
+        (1, 1, 0)
+    );
+    let after = history().await?;
+    assert_eq!(
+        after[&item.entity_id].next_retry_at,
+        before[&item.entity_id].next_retry_at
+    );
+    assert_eq!(
+        after[&item.entity_id].attempted_at,
+        before[&item.entity_id].attempted_at
+    );
+
+    // NoMatch has a deadline but no queued job. The poster event must not
+    // re-read unrelated NFO fields, even though the movie still has no ID.
+    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::NoMatch).await?;
+    std::fs::write(&nfo, "<movie><plot>Next plot</plot></movie>")?;
+    scan(&poster).await?;
+    let illustrated = items::get_by_id(pool, item.id).await?.unwrap();
+    assert!(illustrated.image_tags["Primary"].is_string());
+    assert_eq!(illustrated.overview.as_deref(), Some("First plot"));
+    assert_eq!(
+        tracking::scrape_counts(pool, Some(library_id)).await?,
+        (0, 0, 1)
+    );
+
+    tracking::finish_scrape_attempt(pool, item.id, ScrapeResult::PermanentFailure("terminal"))
+        .await?;
+    scan(&nfo).await?;
+    let corrected = items::get_by_id(pool, item.id).await?.unwrap();
+    assert_eq!(corrected.overview.as_deref(), Some("Next plot"));
+    assert_eq!(corrected.image_tags, illustrated.image_tags);
+    assert_eq!(
+        tracking::scrape_counts(pool, Some(library_id)).await?,
+        (0, 1, 0)
+    );
+    assert!(history().await?[&item.entity_id].next_retry_at.is_none());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

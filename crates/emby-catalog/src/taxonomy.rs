@@ -84,10 +84,10 @@ pub fn taxonomy_detail_item(
             taxonomy_id(kind, &id)
         )),
     );
-    object.insert(
-        "Etag".into(),
-        Value::String(taxonomy_detail_etag(kind, name, &date_modified)),
-    );
+    // A stored profile has an identity-based revision shared with item detail.
+    object
+        .entry("Etag")
+        .or_insert_with(|| Value::String(taxonomy_detail_etag(kind, name, &date_modified)));
     object.insert("ForcedSortName".into(), Value::String(name.to_string()));
     object.insert("SortName".into(), Value::String(name.to_string()));
     object.insert("LockData".into(), Value::Bool(false));
@@ -143,18 +143,22 @@ pub fn taxonomy_detail_item(
     item
 }
 
-pub async fn genre_detail_item_by_id(
-    pool: &emby_db::PgPool,
-    server_id: &str,
+pub const VIDEO_ITEM_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+
+pub async fn visible_genre_by_id(
+    service: crate::access::AccessService<'_>,
+    user_id: uuid::Uuid,
     id: i64,
-    include_user_data: bool,
-) -> emby_db::DbResult<Option<Value>> {
-    let Some(row) = emby_db::repo::taxonomy::get_genre_by_id(pool, id).await? else {
-        return Ok(None);
-    };
-    Ok(Some(
-        genre_detail_item(pool, server_id, row, include_user_data).await?,
-    ))
+) -> emby_db::DbResult<Option<GenreRow>> {
+    let access = crate::access::UserAccessContext::load(service, user_id).await?;
+    emby_db::repo::taxonomy::visible_genre_by_id(
+        service.db,
+        id,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+        VIDEO_ITEM_TYPES,
+    )
+    .await
 }
 
 pub fn genre_base_item(

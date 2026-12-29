@@ -4,7 +4,7 @@ use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     extract::{Extension, Path, Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -31,10 +31,7 @@ pub fn router() -> Router<ListState> {
                 .post(add_playlist_items)
                 .delete(remove_playlist_items),
         )
-        .route(
-            "/Playlists/{id}/Items/Delete",
-            post(remove_playlist_items_post),
-        )
+        .route("/Playlists/{id}/Items/Delete", post(remove_playlist_items))
         .route(
             "/Playlists/{id}/Items/{item_id}/Move/{new_index}",
             post(move_playlist_item),
@@ -84,6 +81,7 @@ async fn create_playlist(
     let name = query
         .name
         .or(body.name)
+        .filter(|name| !name.trim().is_empty())
         .ok_or_else(|| ApiError::ValidationError("Name is required".into()))?;
     let user_id_value = query.user_id.or(body.user_id);
     let user_id = match user_id_value.as_deref() {
@@ -215,72 +213,51 @@ struct RemoveItemsQuery {
     entry_ids: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RemoveItemsBody {
+    #[serde(
+        default,
+        rename = "EntryIds",
+        alias = "Ids",
+        deserialize_with = "emby_app::resource_ids::deserialize_media_id_vec"
+    )]
+    entry_ids: Vec<String>,
+}
+
+fn removal_ids(query: Option<&str>, body: &[u8]) -> ApiResult<Vec<i64>> {
+    if body.is_empty() {
+        return parse_entry_id_list(query);
+    }
+    let payload: RemoveItemsBody = serde_json::from_slice(body).map_err(|error| {
+        ApiError::ValidationError(format!("Invalid playlist delete payload: {error}"))
+    })?;
+    if let Some(csv) = query.filter(|s| !s.trim().is_empty()) {
+        return parse_entry_id_list(Some(csv));
+    }
+    parse_entry_id_list(Some(&payload.entry_ids.join(",")))
+}
+
 async fn remove_playlist_items(
     State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<RemoveItemsQuery>,
+    method: Method,
+    body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let uid = parse_playlist_id(&id)?;
-    let playlist = state.actor(&auth).playlist(uid).await?;
-    let ids = parse_entry_id_list(q.entry_ids.as_deref())?;
+    let playlist = state.actor(&auth).playlist(parse_playlist_id(&id)?).await?;
+    // Only the Emby POST alias accepts a JSON body.
+    let body = if method == Method::POST {
+        &body[..]
+    } else {
+        &[]
+    };
+    let ids = removal_ids(q.entry_ids.as_deref(), body)?;
     playlist
         .edit(PlaylistEdit::RemoveEntries(&ids))
         .await
         .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn remove_playlist_items_post(
-    State(state): State<ListState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<RemoveItemsQuery>,
-    body: axum::body::Bytes,
-) -> ApiResult<impl IntoResponse> {
-    let body_json: Option<Value> = if body.is_empty() {
-        None
-    } else {
-        Some(serde_json::from_slice(&body).map_err(|error| {
-            ApiError::ValidationError(format!("Invalid playlist delete payload: {error}"))
-        })?)
-    };
-    let extract_id_csv = |val: &Value| -> Option<String> {
-        if let Some(arr) = val.as_array() {
-            Some(
-                arr.iter()
-                    .filter_map(|value| {
-                        value
-                            .as_str()
-                            .map(str::to_string)
-                            .or_else(|| value.as_i64().map(|v| v.to_string()))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-        } else {
-            val.as_str()
-                .map(String::from)
-                .or_else(|| val.as_i64().map(|v| v.to_string()))
-        }
-    };
-    let body_entry_ids = body_json.as_ref().and_then(|body| {
-        body.get("EntryIds")
-            .and_then(extract_id_csv)
-            .or_else(|| body.get("Ids").and_then(extract_id_csv))
-    });
-    let entry_ids = q
-        .entry_ids
-        .filter(|s| !s.trim().is_empty())
-        .or(body_entry_ids);
-
-    remove_playlist_items(
-        State(state),
-        Extension(auth),
-        Path(id),
-        Query(RemoveItemsQuery { entry_ids }),
-    )
-    .await
 }
 
 async fn move_playlist_item(
@@ -339,43 +316,25 @@ async fn get_add_to_playlist_info(
     State(state): State<ListState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Query(query): Query<AddToPlaylistInfoQuery>,
+    Query(query): Query<AddItemsQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let playlist_id = parse_playlist_id(&id)?;
     let playlist = state.actor(&auth).playlist(playlist_id).await?;
-    let (expanded_keys, existing_keys) = playlist
-        .addition_keys(&parse_playlist_item_ids(query.ids.as_deref())?)
+    let (item_count, contains_duplicates) = playlist
+        .addition_info(&parse_playlist_item_ids(query.ids.as_deref())?)
         .await
         .map_err(emby_app::AppError::from)?;
-    Ok(Json(add_to_playlist_info(&expanded_keys, &existing_keys)))
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
-struct AddToPlaylistInfoQuery {
-    ids: Option<String>,
-}
-
-fn add_to_playlist_info(
-    requested_keys: &[i64],
-    existing_keys: &std::collections::HashSet<i64>,
-) -> Value {
-    let contains_duplicates = requested_keys
-        .iter()
-        .any(|content_id| existing_keys.contains(content_id));
-    json!({
+    Ok(Json(json!({
         "ContainsDuplicates": contains_duplicates,
-        "ItemCount": requested_keys.len(),
-    })
+        "ItemCount": item_count,
+    })))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{add_to_playlist_info, parse_entry_id_list};
+    use super::{parse_entry_id_list, removal_ids};
     use emby_catalog::user_data::apply_download_capability;
     use emby_dto::base_item::BaseItemDto;
-    use serde_json::json;
-    use std::collections::HashSet;
 
     #[test]
     fn playlist_items_respect_user_download_policy() {
@@ -402,32 +361,26 @@ mod tests {
     }
 
     #[test]
-    fn playlist_entry_ids_are_numeric_and_keep_occurrences_distinct() {
-        assert_eq!(parse_entry_id_list(Some("1,2,9")).unwrap(), vec![1, 2, 9]);
-        assert!(parse_entry_id_list(Some("not-an-entry-id")).is_err());
+    fn playlist_delete_accepts_emby_aliases_but_never_drops_invalid_occurrences() {
+        assert_eq!(removal_ids(Some("3"), b"").unwrap(), [3]);
+        assert_eq!(removal_ids(None, br#"{"Ids":[4,"5"]}"#).unwrap(), [4, 5]);
+        assert_eq!(
+            removal_ids(Some(" "), br#"{"EntryIds":"1,2"}"#).unwrap(),
+            [1, 2]
+        );
+        assert_eq!(removal_ids(Some("9"), br#"{"EntryIds":2}"#).unwrap(), [9]);
+        for invalid in [
+            r#"{"EntryIds":[4,null]}"#,
+            r#"{"Ids":[4,{}]}"#,
+            r#"{"Ids":[4,"x"]}"#,
+        ] {
+            assert!(removal_ids(None, invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]
-    fn add_to_playlist_info_matches_emby_duplicate_and_count_rules() {
-        let first = 101;
-        let second = 102;
-        let existing = HashSet::from([first]);
-
-        assert_eq!(
-            add_to_playlist_info(std::slice::from_ref(&first), &existing),
-            json!({ "ContainsDuplicates": true, "ItemCount": 1 })
-        );
-        assert_eq!(
-            add_to_playlist_info(std::slice::from_ref(&second), &existing),
-            json!({ "ContainsDuplicates": false, "ItemCount": 1 })
-        );
-        assert_eq!(
-            add_to_playlist_info(&[first, second], &existing),
-            json!({ "ContainsDuplicates": true, "ItemCount": 2 })
-        );
-        assert_eq!(
-            add_to_playlist_info(&[], &existing),
-            json!({ "ContainsDuplicates": false, "ItemCount": 0 })
-        );
+    fn playlist_entry_ids_are_numeric_and_keep_occurrences_distinct() {
+        assert_eq!(parse_entry_id_list(Some("1,2,9")).unwrap(), vec![1, 2, 9]);
+        assert!(parse_entry_id_list(Some("not-an-entry-id")).is_err());
     }
 }

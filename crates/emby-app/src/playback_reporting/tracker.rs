@@ -3,8 +3,10 @@
 use super::{PlaybackReportingEvent, PlaybackReportingQueue};
 use crate::error::AppResult;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use emby_core::concurrency::lock_unpoisoned;
 use emby_core::playback_reporting::{
-    PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig, STOPPED_PLAYBACK_TTL_SECS,
+    DEFAULT_PLAYBACK_QUEUE_CAPACITY, PLAYBACK_REPORTING_SETTING_KEY, PlaybackReportingConfig,
+    STOPPED_PLAYBACK_TTL_SECS,
 };
 use emby_db::PgPool;
 use emby_db::repo::playback_reporting::{
@@ -12,7 +14,7 @@ use emby_db::repo::playback_reporting::{
     uuid_to_raw,
 };
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, watch};
 use tokio::task::JoinHandle;
@@ -35,8 +37,8 @@ pub async fn load_config(pool: &PgPool) -> AppResult<PlaybackReportingConfig> {
 
 /// Shared runtime configuration and serialized settings persistence handle.
 pub struct PlaybackReportingState {
-    config: RwLock<PlaybackReportingConfig>,
-    settings_lock: AsyncMutex<()>,
+    config: StdMutex<PlaybackReportingConfig>,
+    pub(super) settings_lock: AsyncMutex<()>,
     library_assets_cache: RwLock<Option<(Instant, LibraryAssetStats)>>,
 }
 
@@ -49,7 +51,7 @@ impl Default for PlaybackReportingState {
 impl PlaybackReportingState {
     pub fn new(config: PlaybackReportingConfig) -> Self {
         Self {
-            config: RwLock::new(config.sanitized()),
+            config: StdMutex::new(config.sanitized()),
             settings_lock: AsyncMutex::new(()),
             library_assets_cache: RwLock::new(None),
         }
@@ -58,12 +60,12 @@ impl PlaybackReportingState {
     pub async fn load_from_db(&self, pool: &PgPool) -> AppResult<PlaybackReportingConfig> {
         let _guard = self.settings_lock.lock().await;
         let cfg = load_config(pool).await?;
-        *self.config.write().await = cfg.clone();
+        *lock_unpoisoned(&self.config) = cfg.clone();
         Ok(cfg)
     }
 
-    pub async fn get_config(&self) -> PlaybackReportingConfig {
-        self.config.read().await.clone()
+    pub fn get_config(&self) -> PlaybackReportingConfig {
+        lock_unpoisoned(&self.config).clone()
     }
 
     /// Returns cached global library asset stats (60s TTL) so filter changes
@@ -87,15 +89,15 @@ impl PlaybackReportingState {
 
     /// Atomically persists settings and ignored user exclusions in a single
     /// PostgreSQL transaction under a write mutex so concurrent saves cannot
-    /// diverge between DB and memory. Emits ordered `SetEnabled(bool)` whenever
-    /// `enabled` changes so queued events follow strict FIFO semantics.
+    /// diverge between DB and memory. Publish the policy in FIFO order before
+    /// returning, so all subsequent requests use the newly saved threshold.
     pub async fn save_settings(
         &self,
         pool: &PgPool,
         next_config: PlaybackReportingConfig,
         ignored_user_ids: Option<&[String]>,
         queue: Option<&PlaybackReportingQueue>,
-    ) -> AppResult<PlaybackReportingConfig> {
+    ) -> AppResult<(PlaybackReportingConfig, Vec<String>)> {
         let _guard = self.settings_lock.lock().await;
         let sanitized = next_config.sanitized();
         let json = sanitized.to_json_string().map_err(|err| {
@@ -109,23 +111,24 @@ impl PlaybackReportingState {
             emby_db::repo::settings::get_locked_tx(&tx, PLAYBACK_REPORTING_SETTING_KEY).await?;
         PlaybackReportingConfig::parse_persisted(raw.as_deref())?;
         emby_db::repo::settings::set_tx(&tx, PLAYBACK_REPORTING_SETTING_KEY, &json).await?;
-        if let Some(ignored) = ignored_user_ids {
-            emby_db::repo::playback_reporting::replace_ignored_users_tx(&tx, ignored).await?;
-        }
+        let ignored = match ignored_user_ids {
+            Some(ids) => {
+                emby_db::repo::playback_reporting::replace_ignored_users_tx(&tx, ids).await?
+            }
+            None => emby_db::repo::playback_reporting::list_ignored_users_tx(&tx).await?,
+        };
         tx.commit().await?;
 
-        let was_enabled = {
-            let mut guard = self.config.write().await;
-            let prev = guard.enabled;
-            *guard = sanitized.clone();
-            prev
-        };
-        if was_enabled != sanitized.enabled
-            && let Some(q) = queue
+        let previous = self.get_config();
+        if let Some(queue) = queue
+            && (previous.enabled != sanitized.enabled
+                || previous.effective_min_duration_secs()
+                    != sanitized.effective_min_duration_secs())
         {
-            let _ = q.enqueue(PlaybackReportingEvent::SetEnabled(sanitized.enabled));
+            queue.publish_policy(&sanitized).await;
         }
-        Ok(sanitized)
+        *lock_unpoisoned(&self.config) = sanitized.clone();
+        Ok((sanitized, ignored))
     }
 }
 
@@ -215,14 +218,14 @@ impl ActivePlaybackTracker {
         (play_secs, pause_secs)
     }
 
-    fn duration_update(&self) -> ActivityDurationUpdate {
-        let (play_duration_secs, pause_duration_secs) = self.snapshot_at(self.last_seen_at);
+    fn duration_update(&self, end: DateTime<Utc>) -> ActivityDurationUpdate {
+        let (play_duration_secs, pause_duration_secs) = self.snapshot_at(end);
         ActivityDurationUpdate {
             id: self.row_id,
             play_duration_secs,
             pause_duration_secs,
             playback_method: Some(self.playback_method.clone()),
-            updated_at: self.last_seen_at,
+            updated_at: end.max(self.started_at),
         }
     }
 
@@ -254,11 +257,10 @@ impl ActivePlaybackTracker {
         is_paused: Option<bool>,
         play_method: Option<&str>,
     ) -> bool {
-        let ts = if occurred_at < self.last_seen_at {
-            self.last_seen_at
-        } else {
-            occurred_at
-        };
+        if occurred_at < self.last_seen_at {
+            return false;
+        }
+        let ts = occurred_at;
         self.last_seen_at = ts;
         self.dirty = true;
 
@@ -292,7 +294,12 @@ impl ActivePlaybackTracker {
         item_id: Option<i64>,
         play_session_id: Option<&str>,
     ) -> bool {
-        self.matches_stop(Some(logical_item_id), item_id, play_session_id)
+        crate::playback::same_playback_start(
+            self.item_id,
+            self.play_session_id.as_deref(),
+            item_id.unwrap_or(logical_item_id),
+            play_session_id.map(str::trim).filter(|id| !id.is_empty()),
+        )
     }
 
     pub fn matches_stop(
@@ -323,7 +330,7 @@ impl ActivePlaybackTracker {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settlement {
-    Update(i64, i32, i32, Option<String>, DateTime<Utc>),
+    Update(ActivityDurationUpdate),
     Delete(i64),
 }
 
@@ -332,40 +339,42 @@ fn settle_tracker(
     end: DateTime<Utc>,
     min_duration_secs: i32,
 ) -> Settlement {
-    let (play_secs, pause_secs) = tracker.snapshot_at(end);
-    let net_secs = (play_secs - pause_secs).max(0);
-    if min_duration_secs > 0 && net_secs < min_duration_secs {
+    let update = tracker.duration_update(end);
+    if update.play_duration_secs - update.pause_duration_secs < min_duration_secs {
         Settlement::Delete(tracker.row_id)
     } else {
-        Settlement::Update(
-            tracker.row_id,
-            play_secs,
-            pause_secs,
-            Some(tracker.playback_method.clone()),
-            end.max(tracker.started_at),
-        )
+        Settlement::Update(update)
     }
 }
 
+#[derive(Default)]
 struct WorkerState {
-    enabled: bool,
+    policy: PlaybackReportingConfig,
     active: HashMap<TrackerKey, ActivePlaybackTracker>,
     recently_stopped: HashMap<TombstoneKey, DateTime<Utc>>,
     pending_settlements: Vec<Settlement>,
-}
-
-impl Default for WorkerState {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            active: HashMap::new(),
-            recently_stopped: HashMap::new(),
-            pending_settlements: Vec::new(),
-        }
-    }
+    write_error: Option<crate::AppError>,
 }
 
 impl WorkerState {
+    fn settlement_failed(
+        &mut self,
+        error: emby_db::DbError,
+        failed: impl ExactSizeIterator<Item = Settlement>,
+    ) {
+        let count = failed.len();
+        let retry = if error.is_retryable_db_error() {
+            count.min(DEFAULT_PLAYBACK_QUEUE_CAPACITY - self.pending_settlements.len())
+        } else {
+            0
+        };
+        warn!(%error, count, retry, "Playback settlement write failed");
+        self.pending_settlements.extend(failed.take(retry));
+        if retry < count {
+            self.write_error = Some(error.into());
+        }
+    }
+
     fn prune_tombstones(&mut self, now: DateTime<Utc>) {
         let ttl = ChronoDuration::seconds(STOPPED_PLAYBACK_TTL_SECS);
         self.recently_stopped
@@ -473,38 +482,39 @@ pub fn start_playback_reporting_worker(
     queue: PlaybackReportingQueue,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    // Capture the state before spawning. A save can enqueue the next policy
+    // before this task gets its first poll.
+    let mut ws = WorkerState {
+        policy: pr_state.get_config(),
+        ..WorkerState::default()
+    };
     tokio::spawn(async move {
-        let mut ws = WorkerState {
-            enabled: pr_state.get_config().await.enabled,
-            ..WorkerState::default()
-        };
         let mut sweep_interval = tokio::time::interval(STALE_SWEEP_INTERVAL);
         sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume initial immediate tick.
         sweep_interval.tick().await;
 
         loop {
+            // Stop admission before draining, including under sustained load.
+            if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                queue.close();
+            }
             let (batch, closed_and_empty) = queue.pop_batch(64);
             if !batch.is_empty() {
                 for event in batch {
-                    handle_event(&pool, &pr_state, &mut ws, event).await;
+                    handle_event(&pool, &mut ws, event).await;
                 }
                 continue;
             }
             if closed_and_empty {
                 break;
             }
-            if *shutdown_rx.borrow() {
-                queue.close();
-                continue;
-            }
-
             tokio::select! {
                 _ = queue.notified() => {}
                 _ = sweep_interval.tick() => {
                     let now = Utc::now();
-                    let _ = flush_pending_settlements(&pool, &mut ws).await;
-                    sweep_stale_and_dirty_trackers(&pool, &pr_state, &mut ws, now).await;
+                    flush_pending_settlements(&pool, &mut ws).await;
+                    sweep_stale_and_dirty_trackers(&pool, &mut ws, now).await;
                     ws.prune_tombstones(now);
                 }
                 changed = shutdown_rx.changed() => {
@@ -515,120 +525,87 @@ pub fn start_playback_reporting_worker(
             }
         }
 
-        // Graceful shutdown: retry pending settlements and settle all remaining
-        // active trackers at their `last_seen_at` timestamp.
-        let _ = flush_pending_settlements(&pool, &mut ws).await;
-        finalize_all_trackers(&pool, &pr_state, &mut ws, true).await;
-        debug!("Playback reporting worker stopped cleanly");
+        finalize_all_trackers(&pool, &mut ws).await;
+        flush_pending_settlements(&pool, &mut ws).await;
+        if ws.write_error.is_some() || !ws.pending_settlements.is_empty() {
+            warn!(
+                pending = ws.pending_settlements.len(),
+                "Playback reporting stopped with failed writes"
+            );
+        } else {
+            debug!("Playback reporting worker stopped cleanly");
+        }
     })
 }
 
-async fn apply_settlements(pool: &PgPool, settlements: &[Settlement]) -> AppResult<()> {
+async fn apply_settlements(
+    pool: &PgPool,
+    ws: &mut WorkerState,
+    settlements: impl IntoIterator<Item = Settlement>,
+) {
     let mut updates = Vec::new();
     let mut deletes = Vec::new();
-    for s in settlements {
-        match s {
-            Settlement::Update(id, play, pause, method, at) => {
-                updates.push(ActivityDurationUpdate {
-                    id: *id,
-                    play_duration_secs: *play,
-                    pause_duration_secs: *pause,
-                    playback_method: method.clone(),
-                    updated_at: *at,
-                });
-            }
-            Settlement::Delete(id) => deletes.push(*id),
+    for settlement in settlements {
+        match settlement {
+            Settlement::Update(update) => updates.push(update),
+            Settlement::Delete(id) => deletes.push(id),
         }
     }
-    if !updates.is_empty() {
-        emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await?;
+    // The two statements operate on disjoint rows. Retry only a failed
+    // statement, never the other half of a partially successful batch.
+    if let Err(err) = emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await
+    {
+        ws.settlement_failed(err, updates.into_iter().map(Settlement::Update));
     }
-    if !deletes.is_empty() {
-        emby_db::repo::playback_reporting::delete_activities(pool, &deletes).await?;
-    }
-    Ok(())
-}
-
-async fn flush_pending_settlements(pool: &PgPool, ws: &mut WorkerState) -> AppResult<()> {
-    if ws.pending_settlements.is_empty() {
-        return Ok(());
-    }
-    match apply_settlements(pool, &ws.pending_settlements).await {
-        Ok(()) => {
-            ws.pending_settlements.clear();
-            Ok(())
-        }
-        Err(err) => {
-            warn!(
-                pending = ws.pending_settlements.len(),
-                error = %err,
-                "Failed to flush pending playback settlements; retaining for retry"
-            );
-            Err(err)
-        }
+    if let Err(err) = emby_db::repo::playback_reporting::delete_activities(pool, &deletes).await {
+        ws.settlement_failed(err, deletes.into_iter().map(Settlement::Delete));
     }
 }
 
-async fn sweep_stale_and_dirty_trackers(
-    pool: &PgPool,
-    pr_state: &PlaybackReportingState,
-    ws: &mut WorkerState,
-    now: DateTime<Utc>,
-) {
+async fn flush_pending_settlements(pool: &PgPool, ws: &mut WorkerState) {
+    let pending = std::mem::take(&mut ws.pending_settlements);
+    apply_settlements(pool, ws, pending).await;
+}
+
+async fn sweep_stale_and_dirty_trackers(pool: &PgPool, ws: &mut WorkerState, now: DateTime<Utc>) {
     let expired = ws.sweep_stale(now);
-    if !expired.is_empty() {
-        let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-        let settlements: Vec<_> = expired
+    let min_secs = ws.policy.effective_min_duration_secs();
+    apply_settlements(
+        pool,
+        ws,
+        expired
             .iter()
-            .map(|tracker| settle_tracker(tracker, tracker.last_seen_at, min_secs))
-            .collect();
-        if let Err(err) = apply_settlements(pool, &settlements).await {
-            warn!(error = %err, "Failed to persist stale playback trackers; queuing for retry");
-            ws.pending_settlements.extend(settlements);
-        }
-    }
+            .map(|t| settle_tracker(t, t.last_seen_at, min_secs)),
+    )
+    .await;
 
-    // Flush active dirty trackers whose last flush exceeds the periodic interval
-    // (covers Ping-only playback as well as temporarily failed Progress flushes).
     let mut due: Vec<_> = ws
         .active
         .values_mut()
         .filter(|tracker| tracker.dirty && tracker.flush_due())
         .collect();
-    if !due.is_empty() {
-        let _ = persist_snapshots(pool, &mut due).await;
+    if let Err(err) = persist_snapshots(pool, &mut due).await
+        && !err.is_retryable_db_error()
+    {
+        ws.write_error = Some(err);
     }
 }
 
-async fn finalize_all_trackers(
-    pool: &PgPool,
-    pr_state: &PlaybackReportingState,
-    ws: &mut WorkerState,
-    on_shutdown: bool,
-) {
-    if ws.active.is_empty() {
-        return;
-    }
-    let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-    let drained: Vec<ActivePlaybackTracker> = ws.active.drain().map(|(_, v)| v).collect();
-    let settlements: Vec<Settlement> = drained
-        .iter()
-        .map(|t| settle_tracker(t, t.last_seen_at, min_secs))
-        .collect();
+async fn finalize_all_trackers(pool: &PgPool, ws: &mut WorkerState) {
+    let min_secs = ws.policy.effective_min_duration_secs();
+    let drained = std::mem::take(&mut ws.active);
     let recorded_at = Utc::now();
-    for t in &drained {
-        ws.record_stopped(t, recorded_at);
+    for tracker in drained.values() {
+        ws.record_stopped(tracker, recorded_at);
     }
-    if let Err(err) = apply_settlements(pool, &settlements).await {
-        warn!(
-            error = %err,
-            on_shutdown,
-            "Failed to finalize active playback trackers"
-        );
-        if !on_shutdown {
-            ws.pending_settlements.extend(settlements);
-        }
-    }
+    apply_settlements(
+        pool,
+        ws,
+        drained
+            .values()
+            .map(|t| settle_tracker(t, t.last_seen_at, min_secs)),
+    )
+    .await;
 }
 
 struct TrackerInput {
@@ -645,12 +622,18 @@ struct TrackerInput {
 
 async fn apply_tracker_event(
     pool: &PgPool,
-    pr_state: &PlaybackReportingState,
     ws: &mut WorkerState,
     key: TrackerKey,
     action: ProgressAction,
     input: TrackerInput,
 ) {
+    if ws
+        .active
+        .get(&key)
+        .is_some_and(|active| input.occurred_at < active.last_seen_at)
+    {
+        return;
+    }
     match action {
         ProgressAction::Ignore => {}
         ProgressAction::Continue => {
@@ -668,8 +651,7 @@ async fn apply_tracker_event(
             let first = input.first_at;
             let last = input.occurred_at;
             if let Some(end) = ws.active.get(&key).map(|tracker| tracker.last_seen_at) {
-                let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-                settle_and_remove_one(pool, ws, &key, end, first, min_secs).await;
+                settle_and_remove_one(pool, ws, &key, end, first).await;
             }
             start_new_tracker(pool, ws, &key, logical, physical, input).await;
             if last > first
@@ -713,6 +695,7 @@ async fn start_new_tracker(
         Ok(None) => return,
         Err(err) => {
             warn!(%item_id, error = %err, "Failed to load playback context for reporting");
+            ws.write_error = Some(err.into());
             return;
         }
     };
@@ -784,6 +767,7 @@ async fn start_new_tracker(
         }
         Err(err) => {
             warn!(%item_id, error = %err, "Failed to insert playback activity row");
+            ws.write_error = Some(err.into());
         }
     }
 }
@@ -794,17 +778,13 @@ async fn settle_and_remove_one(
     key: &TrackerKey,
     end: DateTime<Utc>,
     recorded_at: DateTime<Utc>,
-    min_secs: i32,
 ) {
     let Some(tracker) = ws.active.remove(key) else {
         return;
     };
-    let settlement = settle_tracker(&tracker, end, min_secs);
+    let settlement = settle_tracker(&tracker, end, ws.policy.effective_min_duration_secs());
     ws.record_stopped(&tracker, recorded_at);
-    if let Err(err) = apply_settlements(pool, std::slice::from_ref(&settlement)).await {
-        warn!(error = %err, "Failed to settle playback tracker; queuing final settlement for retry");
-        ws.pending_settlements.push(settlement);
-    }
+    apply_settlements(pool, ws, [settlement]).await;
 }
 
 async fn persist_snapshots(
@@ -813,34 +793,56 @@ async fn persist_snapshots(
 ) -> AppResult<()> {
     let updates: Vec<_> = trackers
         .iter()
-        .map(|tracker| tracker.duration_update())
+        .map(|tracker| tracker.duration_update(tracker.last_seen_at))
         .collect();
-    emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await?;
-    for tracker in trackers {
-        tracker.last_flushed_at = tracker.last_seen_at;
-        tracker.dirty = false;
+    let result = emby_db::repo::playback_reporting::update_activity_batch(pool, &updates).await;
+    if let Err(err) = &result {
+        warn!(error = %err, count = trackers.len(), "Playback snapshot write failed");
     }
-    Ok(())
+    let retry = result
+        .as_ref()
+        .is_err_and(emby_db::DbError::is_retryable_db_error);
+    for tracker in trackers {
+        if result.is_ok() {
+            tracker.last_flushed_at = tracker.last_seen_at;
+        }
+        tracker.dirty = retry;
+    }
+    result.map_err(Into::into)
 }
 
 async fn flush_tracker_if_due(pool: &PgPool, ws: &mut WorkerState, key: &TrackerKey, force: bool) {
     if let Some(tracker) = ws.active.get_mut(key)
+        && tracker.dirty
         && (force || tracker.flush_due())
+        && let Err(err) = persist_snapshots(pool, &mut [tracker]).await
+        && !err.is_retryable_db_error()
     {
-        let _ = persist_snapshots(pool, &mut [tracker]).await;
+        ws.write_error = Some(err);
     }
 }
 
 async fn flush_snapshots(pool: &PgPool, ws: &mut WorkerState) -> AppResult<()> {
-    flush_pending_settlements(pool, ws).await?;
-    // Persist every active snapshot without closing ongoing plays.
-    let mut active: Vec<_> = ws.active.values_mut().collect();
-    persist_snapshots(pool, &mut active).await
+    flush_pending_settlements(pool, ws).await;
+    let mut active: Vec<_> = ws
+        .active
+        .values_mut()
+        .filter(|tracker| tracker.dirty)
+        .collect();
+    persist_snapshots(pool, &mut active).await?;
+    if let Some(err) = ws.write_error.take() {
+        return Err(err);
+    }
+    if !ws.pending_settlements.is_empty() {
+        return Err(crate::AppError::ServiceUnavailable(
+            "Playback settlements still pending".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn handle_ping(
     pool: &PgPool,
-    pr_state: &PlaybackReportingState,
     ws: &mut WorkerState,
     session_id: &str,
     play_session_id: &str,
@@ -848,7 +850,7 @@ async fn handle_ping(
     occurred_at: DateTime<Utc>,
 ) {
     let ps = play_session_id.trim();
-    if ps.is_empty() || !ws.enabled {
+    if ps.is_empty() || !ws.policy.enabled {
         return;
     }
     let matching_key = ws
@@ -864,26 +866,20 @@ async fn handle_ping(
     };
     if tracker.is_stale_at(first_occurred_at) {
         let end = tracker.last_seen_at;
-        let min_secs = pr_state.get_config().await.effective_min_duration_secs();
-        settle_and_remove_one(pool, ws, &key, end, end, min_secs).await;
+        settle_and_remove_one(pool, ws, &key, end, end).await;
         return;
     }
     tracker.apply_heartbeat(occurred_at, None, None);
     flush_tracker_if_due(pool, ws, &key, false).await;
 }
 
-async fn handle_event(
-    pool: &PgPool,
-    pr_state: &PlaybackReportingState,
-    ws: &mut WorkerState,
-    event: PlaybackReportingEvent,
-) {
+async fn handle_event(pool: &PgPool, ws: &mut WorkerState, event: PlaybackReportingEvent) {
     match event {
-        PlaybackReportingEvent::SetEnabled(enabled) => {
-            ws.enabled = enabled;
-            if !enabled {
-                finalize_all_trackers(pool, pr_state, ws, false).await;
+        PlaybackReportingEvent::SetPolicy(policy) => {
+            if !policy.enabled {
+                finalize_all_trackers(pool, ws).await;
             }
+            ws.policy = policy;
         }
         PlaybackReportingEvent::Flush(reply) => {
             let _ = reply.send(flush_snapshots(pool, ws).await);
@@ -896,7 +892,6 @@ async fn handle_event(
         } => {
             handle_ping(
                 pool,
-                pr_state,
                 ws,
                 &session_id,
                 &play_session_id,
@@ -919,7 +914,7 @@ async fn handle_event(
             remote_address,
             occurred_at,
         } => {
-            if !ws.enabled || user_id.is_nil() {
+            if !ws.policy.enabled || user_id.is_nil() {
                 return;
             }
             let key = TrackerKey {
@@ -952,7 +947,7 @@ async fn handle_event(
                 first_at: occurred_at,
                 occurred_at,
             };
-            apply_tracker_event(pool, pr_state, ws, key, action, input).await;
+            apply_tracker_event(pool, ws, key, action, input).await;
         }
         PlaybackReportingEvent::Progress {
             session_id,
@@ -969,7 +964,7 @@ async fn handle_event(
             first_occurred_at,
             occurred_at,
         } => {
-            if !ws.enabled || user_id.is_nil() {
+            if !ws.policy.enabled || user_id.is_nil() {
                 return;
             }
             let key = TrackerKey {
@@ -996,7 +991,7 @@ async fn handle_event(
                 first_at: first_occurred_at,
                 occurred_at,
             };
-            apply_tracker_event(pool, pr_state, ws, key, action, input).await;
+            apply_tracker_event(pool, ws, key, action, input).await;
         }
         PlaybackReportingEvent::Stop {
             session_id,
@@ -1013,11 +1008,12 @@ async fn handle_event(
                 session_id,
                 user_id,
             };
-            let min_secs = pr_state.get_config().await.effective_min_duration_secs();
             let Some(existing) = ws.active.get_mut(&key) else {
                 return;
             };
-            if !existing.matches_stop(logical_item_id, item_id, play_session_id.as_deref()) {
+            if occurred_at < existing.started_at
+                || !existing.matches_stop(logical_item_id, item_id, play_session_id.as_deref())
+            {
                 // Delayed Stop for an older item must never terminate the new
                 // active playback on this session.
                 return;
@@ -1028,7 +1024,7 @@ async fn handle_event(
             } else {
                 occurred_at.max(existing.last_seen_at)
             };
-            settle_and_remove_one(pool, ws, &key, end, occurred_at, min_secs).await;
+            settle_and_remove_one(pool, ws, &key, end, occurred_at).await;
         }
     }
 }
@@ -1037,6 +1033,56 @@ async fn handle_event(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn settlement_backlog_only_retains_transient_rows_and_reports_overflow() {
+        let mut ws = WorkerState::default();
+        ws.settlement_failed(
+            emby_db::DbError::test_sqlstate("23503"),
+            [Settlement::Delete(1)].into_iter(),
+        );
+        assert!(ws.pending_settlements.is_empty());
+        assert!(ws.write_error.take().is_some());
+        let pending =
+            (0..DEFAULT_PLAYBACK_QUEUE_CAPACITY + 1).map(|id| Settlement::Delete(id as i64));
+        ws.settlement_failed(emby_db::DbError::test_sqlstate("40001"), pending);
+        assert_eq!(
+            ws.pending_settlements.len(),
+            DEFAULT_PLAYBACK_QUEUE_CAPACITY
+        );
+        assert!(ws.write_error.is_some());
+    }
+
+    #[test]
+    fn late_heartbeat_cannot_change_a_newer_pause_or_method() {
+        let start = Utc::now();
+        let mut tracker = ActivePlaybackTracker::new(
+            1,
+            "s".into(),
+            Uuid::new_v4(),
+            2,
+            2,
+            None,
+            "DirectPlay".into(),
+            start,
+            false,
+        );
+        assert!(tracker.apply_heartbeat(
+            start + ChronoDuration::seconds(15),
+            Some(true),
+            Some("Transcode")
+        ));
+        assert!(!tracker.apply_heartbeat(
+            start + ChronoDuration::seconds(10),
+            Some(false),
+            Some("DirectPlay")
+        ));
+        assert_eq!(
+            tracker.snapshot_at(start + ChronoDuration::seconds(25)),
+            (25, 10)
+        );
+        assert_eq!(tracker.playback_method, "Transcode");
+    }
 
     #[test]
     fn pause_and_stop_settlement_never_counts_paused_time() {
@@ -1069,7 +1115,12 @@ mod tests {
         );
         assert!(matches!(
             settle_tracker(&tracker, stop_at, 0),
-            Settlement::Update(42, 310, 300, _, _)
+            Settlement::Update(ActivityDurationUpdate {
+                id: 42,
+                play_duration_secs: 310,
+                pause_duration_secs: 300,
+                ..
+            })
         ));
     }
 
@@ -1097,7 +1148,7 @@ mod tests {
         );
 
         assert!(!tracker.flush_due());
-        let update = tracker.duration_update();
+        let update = tracker.duration_update(tracker.last_seen_at);
         assert_eq!(update.id, 7);
         assert_eq!(
             (update.play_duration_secs, update.pause_duration_secs),
@@ -1116,11 +1167,21 @@ mod tests {
         );
         assert!(matches!(
             settle_tracker(&tracker, t0 + ChronoDuration::seconds(35), 15),
-            Settlement::Update(7, 35, 20, _, _)
+            Settlement::Update(ActivityDurationUpdate {
+                id: 7,
+                play_duration_secs: 35,
+                pause_duration_secs: 20,
+                ..
+            })
         ));
         assert!(matches!(
             settle_tracker(&tracker, t0 + ChronoDuration::seconds(36), 15),
-            Settlement::Update(7, 36, 20, _, _)
+            Settlement::Update(ActivityDurationUpdate {
+                id: 7,
+                play_duration_secs: 36,
+                pause_duration_secs: 20,
+                ..
+            })
         ));
     }
 
@@ -1199,8 +1260,10 @@ mod tests {
             t0,
             false,
         );
-        // Multi-version: logical ItemId=item_b with physical version item_b_v2 matches!
-        assert!(tracker_b.matches_instance(item_b, Some(item_b_v2), Some("ps-b")));
+        // A new Start on a different file must open its own report. A Stop may
+        // still identify the same presentation by the logical ItemId alone.
+        assert!(!tracker_b.matches_instance(item_b, Some(item_b_v2), Some("ps-b")));
+        assert!(tracker_b.matches_instance(item_b, Some(item_b), Some("ps-b")));
         // One-way PlaySessionId binding: None -> Some("ps-b"), subsequent ps-other ignored.
         tracker_b.bind_play_session_id(Some("ps-b"));
         assert_eq!(tracker_b.play_session_id.as_deref(), Some("ps-b"));
@@ -1296,7 +1359,12 @@ mod tests {
         a.bind_play_session_id(Some("a"));
         assert!(matches!(
             settle_tracker(&a, a.last_seen_at, 15),
-            Settlement::Update(1, 20, 0, _, _)
+            Settlement::Update(ActivityDurationUpdate {
+                id: 1,
+                play_duration_secs: 20,
+                pause_duration_secs: 0,
+                ..
+            })
         ));
         ws.record_stopped(&a, at(80));
         for id in [None, Some("a")] {
@@ -1355,7 +1423,12 @@ mod tests {
         tracker.apply_heartbeat(at(15), None, None);
         assert!(matches!(
             settle_tracker(&tracker, tracker.last_seen_at, 15),
-            Settlement::Update(1, 15, 0, _, _)
+            Settlement::Update(ActivityDurationUpdate {
+                id: 1,
+                play_duration_secs: 15,
+                pause_duration_secs: 0,
+                ..
+            })
         ));
         ws.active.insert(key.clone(), tracker);
         assert_eq!(

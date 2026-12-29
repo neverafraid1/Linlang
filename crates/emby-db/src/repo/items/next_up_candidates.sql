@@ -19,8 +19,8 @@ WITH latest_watched AS (
       AND m.parent_index_number > 0
     ORDER BY series_entity.content_id,
              uid.last_played_date DESC,
-             COALESCE(m.parent_index_number, 0) ASC,
-             COALESCE(m.index_number, 0) ASC,
+             COALESCE(m.parent_index_number, 0) DESC,
+             COALESCE(m.index_number, 0) DESC,
              m.primary_version_id ASC
 ),
 -- Resolve watched shows and their episode parents once. Inlining this join

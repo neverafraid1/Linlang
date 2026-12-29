@@ -1,5 +1,5 @@
 //! Token authentication shares policy validation across keys and stored sessions.
-use super::{Accounts, SessionCache, user_is_disabled, user_policy_allows_device};
+use super::{Accounts, AuthenticatedUser, SessionCache, user_policy_allows_device};
 use crate::{AppError, AppResult};
 use serde_json::json;
 use uuid::Uuid;
@@ -23,8 +23,10 @@ fn fnv1a64(seed: u64, input: &[u8]) -> u64 {
     hash
 }
 
-fn api_key_session_id(token: &str, device_id: &str) -> String {
-    let input = format!("linlang-api-key-session:{token}:{device_id}");
+// Use the key row and device as the identity, keeping password logins on
+// the same device separate from API key sessions.
+fn api_key_session_id(key_id: i64, device_id: &str) -> String {
+    let input = format!("linlang-api-key-device:{key_id}:{device_id}");
     let first = fnv1a64(0xcbf2_9ce4_8422_2325, input.as_bytes());
     let second = fnv1a64(0xaf63_bd4c_8601_b7df, input.as_bytes());
     format!("{first:016x}{second:016x}")
@@ -173,13 +175,11 @@ impl Accounts {
             } else {
                 None
             };
-        if user.as_ref().is_some_and(user_is_disabled) {
+        if user.as_ref().is_some_and(|user| user.is_disabled) {
             return Err(TokenError::UserDisabled);
         }
-        let admin = (key.is_some() && owner.is_none())
-            || user.as_ref().is_some_and(|u| {
-                u.policy.get("IsAdministrator").and_then(|v| v.as_bool()) == Some(true)
-            });
+        let admin =
+            (key.is_some() && owner.is_none()) || user.as_ref().is_some_and(super::is_admin);
         let network = self.network_settings().await?;
         let mut request_device = device(network.is_behind_proxy, &network.local_networks);
         let raw_req_device_id = request_device.device_id.clone();
@@ -246,23 +246,26 @@ impl Accounts {
                 device_id: row.device_id,
             }
         } else {
-            let session_id = api_key_session_id(token, &request_device.device_id);
+            let key = key.as_ref().ok_or(TokenError::Invalid)?;
+            let session_id = api_key_session_id(key.id, &request_device.device_id);
             if request_device.device_id != "unknown" {
-                emby_db::repo::sessions::insert(
+                emby_db::repo::sessions::upsert_api_key_session(
                     &self.db,
                     &session_id,
-                    owner,
-                    &request_device.device_id,
-                    request_device.device_name.as_deref(),
-                    request_device.client_name.as_deref(),
-                    request_device.version.as_deref(),
-                    request_device.version.as_deref(),
-                    request_device.remote_end_point.as_deref(),
-                    &json!({}),
+                    key,
+                    emby_db::repo::sessions::SessionDevice {
+                        id: &request_device.device_id,
+                        name: request_device.device_name.as_deref(),
+                        client: request_device.client_name.as_deref(),
+                        version: request_device.version.as_deref(),
+                        remote: request_device.remote_end_point.as_deref(),
+                    },
                 )
                 .await?;
             }
-            emby_db::repo::api_keys::touch_last_used(&self.db, token).await?;
+            if !emby_db::repo::api_keys::touch_last_used(&self.db, key).await? {
+                return Err(TokenError::Invalid);
+            }
             SessionCache {
                 session_id,
                 user_id,
@@ -297,9 +300,7 @@ impl Accounts {
     }
 
     pub async fn user_name(&self, id: Uuid) -> AppResult<Option<String>> {
-        Ok(emby_db::repo::users::get_by_id(&self.db, id)
-            .await?
-            .map(|row| row.name))
+        Ok(emby_db::repo::users::get_name_by_id(&self.db, id).await?)
     }
     pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkConfig> {
         if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
@@ -324,33 +325,33 @@ impl Accounts {
     /// Revalidate the identity after registering the revocation receiver.
     pub async fn socket_active(
         &self,
-        token: &str,
-        auth_device: &str,
+        auth: &AuthenticatedUser,
         device_id: &str,
-        is_api_key: bool,
-        user_id: Uuid,
     ) -> AppResult<bool> {
+        let token = &auth.token;
+        let user_id = auth.user_id;
         if token.is_empty()
             || device_is_disabled(self, device_id).await?
-            || (device_id != auth_device && device_is_disabled(self, auth_device).await?)
+            || (device_id != auth.device_id && device_is_disabled(self, &auth.device_id).await?)
         {
             return Ok(false);
         }
-        if self
-            .session_cache
-            .cached_session(token)
-            .await
-            .is_some_and(|cached| cached.device_id == device_id)
-            || self
-                .session_cache
+        let cached = if auth.is_api_key {
+            self.session_cache
                 .cached_api_key_session(token, device_id)
                 .await
-                .is_some()
-        {
-            return Ok(true);
+        } else {
+            self.session_cache.cached_session(token).await
+        };
+        if let Some(cached) = cached.filter(|entry| entry.device_id == device_id) {
+            return Ok(cached.user_id == user_id
+                && cached.is_admin == auth.is_admin
+                && cached.is_api_key == auth.is_api_key
+                && (auth.is_api_key || cached.session_id == auth.session_id));
         }
+
         let session;
-        let allowed_device = if is_api_key {
+        let allowed_device = if auth.is_api_key {
             let Some(key) = emby_db::repo::api_keys::get_by_key(&self.db, token).await? else {
                 return Ok(false);
             };
@@ -362,18 +363,19 @@ impl Accounts {
             let Some(row) = emby_db::repo::sessions::get_by_token(&self.db, token).await? else {
                 return Ok(false);
             };
-            if !row.is_active || row.user_id.unwrap_or_else(Uuid::nil) != user_id {
+            if !row.is_active || row.id != auth.session_id || row.user_id != Some(user_id) {
                 return Ok(false);
             }
             session = row;
             &session.device_id
         };
         if user_id.is_nil() {
-            return Ok(true);
+            return Ok(auth.is_api_key && auth.is_admin);
         }
         let user = emby_db::repo::users::get_by_id(&self.db, user_id).await?;
         Ok(user.is_some_and(|u| {
-            !user_is_disabled(&u)
+            !u.is_disabled
+                && super::is_admin(&u) == auth.is_admin
                 && user_policy_allows_device(&u.policy, allowed_device)
                 && user_policy_allows_device(&u.policy, device_id)
         }))

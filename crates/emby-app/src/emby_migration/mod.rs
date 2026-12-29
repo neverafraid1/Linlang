@@ -294,6 +294,8 @@ impl MigrationProgress {
     pub fn fail(&mut self, message: impl Into<String>) {
         let message = sanitized_display(&message.into(), MAX_DETAIL_CHARS);
         self.phase = "error".into();
+        self.current_name = None;
+        self.current_type = None;
         self.message = message.clone();
         self.error = Some(message);
         self.cancelled = false;
@@ -374,8 +376,7 @@ pub async fn preview_source(
         })
         .collect();
     preview.existing_users = existing_users;
-    preview.current_playback_retention_days =
-        state.playback_reporting.get_config().await.retention_days;
+    preview.current_playback_retention_days = state.playback_reporting.get_config().retention_days;
     Ok(preview)
 }
 
@@ -558,16 +559,27 @@ pub async fn start_import_job(
     let mappings = validate_path_mappings(request.path_mappings.clone())?;
     let permit = state.try_begin_emby_migration()?;
     let job_id = Uuid::new_v4();
-    let active_job = state.jobs.track_active_job();
-    let (cancel_rx, cancel_guard) = state
-        .jobs
-        .register_job_cancellation(format!("import:{job_id}"));
-    import_jobs::create_with_id(&state.db, job_id, scope, source.base_url.as_str()).await?;
+    // A disconnected client can stop waiting for the acknowledgement, but
+    // the owner of the INSERT must still start and settle the queued job.
+    let (created, acknowledgement) = tokio::sync::oneshot::channel();
     let supervisor_state = state.clone();
-    tokio::spawn(async move {
-        let _active_job = active_job;
-        let _cancel_guard = cancel_guard;
+    state.jobs.spawn_owned(async move {
         let _permit = permit;
+        let (cancel_rx, _cancel_guard) = supervisor_state
+            .jobs
+            .register_job_cancellation(format!("import:{job_id}"));
+        if let Err(error) = import_jobs::create_with_id(
+            &supervisor_state.db,
+            job_id,
+            scope,
+            source.base_url.as_str(),
+        )
+        .await
+        {
+            let _ = created.send(Err(error));
+            return;
+        }
+        let _ = created.send(Ok(()));
         let handle = tokio::spawn(run_import_job(
             supervisor_state.clone(),
             source,
@@ -585,7 +597,12 @@ pub async fn start_import_job(
             tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
             fail_job_and_broadcast(&supervisor_state, job_id, reason).await;
         }
-    });
+    })?;
+    acknowledgement.await.map_err(|_| {
+        AppError::InternalError(
+            "Emby import supervisor stopped before acknowledging the job".into(),
+        )
+    })??;
     Ok(EmbyImportAccepted {
         id: job_id,
         state: EmbyImportAcceptedState::Queued,

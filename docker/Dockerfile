@@ -281,9 +281,6 @@ WORKDIR /app
 # Copy compiled binary
 COPY --from=server-bin --chown=linlang:linlang /linlang-server /app/linlang-server
 
-# Copy migrations
-COPY --chown=linlang:linlang migrations /app/migrations
-
 # Copy the upstream FFmpeg executables and runtime libraries through stable
 # command paths. Headers, examples, and pkg-config files stay in the builder.
 COPY --from=ffmpeg-runtime /opt/ffmpeg/bin /opt/ffmpeg/bin

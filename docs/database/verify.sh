@@ -14,7 +14,7 @@ case "${2:-}" in
 esac
 {
   echo 'BEGIN;'
-  cat ../../migrations/pg19/*.sql
+  cat ../../migrations/pg19/001_initial_schema.sql
   echo 'COMMIT;'
   cat "${files[@]}"
 } | docker run --rm -i --network none --user postgres \

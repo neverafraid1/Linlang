@@ -319,6 +319,7 @@ impl From<ScrobbleClientError> for ApiError {
                 },
             },
             ScrobbleClientError::Database(err) => emby_app::AppError::from(err).into(),
+            ScrobbleClientError::Runtime(err) => err.into(),
         }
     }
 }

@@ -1,10 +1,12 @@
 //! Account administration shares authorization and observer state with background sync.
-use super::{ScrobbleContext, ScrobbleProvider, ScrobbleState};
-use crate::{AppError, AppResult, access::UserAccessContext, resource_ids::parse_media_id};
-use emby_core::state::MediaResourceKind;
+use super::{
+    DevicePollResultDto, ScrobbleClientError, ScrobbleContext, ScrobbleProvider, ScrobbleState,
+};
+use crate::{AppError, AppResult, access::UserAccessContext, resource_ids::requested_libraries};
 use emby_db::repo::scrobble::{BindingWriteError, ScrobbleAccountOptionsUpdate};
 use emby_dto::admin::{
-    ScrobbleAvailableLibrary, ScrobbleOptionsPayload, ScrobbleProviderId, ScrobbleStatus,
+    ScrobbleAvailableLibrary, ScrobbleDevicePollStatus, ScrobbleOptionsPayload, ScrobbleProviderId,
+    ScrobbleStatus,
 };
 use std::{collections::HashSet, sync::Arc};
 use uuid::Uuid;
@@ -91,37 +93,120 @@ impl ScrobbleAccounts {
         };
         Ok(dto)
     }
-    pub async fn disconnect(&self, user_id: Uuid, provider: ScrobbleProvider) -> AppResult<()> {
-        let state = &self.context;
-        let existing_token = {
-            let lock = self
-                .scrobble
-                .client
-                .account_locks
-                .lock_for((user_id, provider));
-            let _guard = lock.lock().await;
-            let token = emby_db::repo::scrobble::delete_returning_token(
-                &state.db,
+    // Both manual directions may exchange a single-use refresh token. Losing
+    // the HTTP connection cannot abandon the exchange or the cursor write.
+    pub async fn import(
+        self,
+        user_id: Uuid,
+        provider: ScrobbleProvider,
+        force_full: bool,
+    ) -> Result<super::ImportSyncReport, ScrobbleClientError> {
+        let jobs = self.context.jobs.clone();
+        let mut shutdown = jobs.subscribe_job_shutdown();
+        jobs.run_owned(async move {
+            super::import_user(
+                &self.context,
+                &self.scrobble,
                 user_id,
-                provider.as_str(),
+                provider,
+                force_full,
+                Some(&mut shutdown),
             )
-            .await?;
-            self.scrobble.client.clear_pending_flow(user_id, provider);
-            token
-        };
+            .await
+        })
+        .await
+    }
 
-        if let Err(err) = self.scrobble.reload(state).await {
-            tracing::warn!(%err, "Failed to reload scrobble cache after disconnect");
-        }
-        if let Some(token) = existing_token {
-            self.scrobble
-                .client
-                .revoke_token_best_effort(state, provider, &token)
-                .await;
-        }
-        self.scrobble
-            .push_log(user_id, provider, "oauth.disconnect", true, "已断开连接");
-        Ok(())
+    pub async fn export(
+        self,
+        user_id: Uuid,
+        provider: ScrobbleProvider,
+    ) -> Result<super::ExportSyncReport, ScrobbleClientError> {
+        let jobs = self.context.jobs.clone();
+        let mut shutdown = jobs.subscribe_job_shutdown();
+        jobs.run_owned(async move {
+            super::export_user(
+                &self.context,
+                &self.scrobble,
+                user_id,
+                provider,
+                Some(&mut shutdown),
+            )
+            .await
+        })
+        .await
+    }
+
+    pub async fn poll_device_code(
+        &self,
+        user_id: Uuid,
+        provider: ScrobbleProvider,
+    ) -> Result<DevicePollResultDto, ScrobbleClientError> {
+        // Device codes are single use. Keep ownership through the token write
+        // and observer publication even if the polling client disconnects.
+        let service = self.clone();
+        self.context
+            .jobs
+            .run_owned(async move {
+                let result = service
+                    .scrobble
+                    .client
+                    .poll_device_flow(&service.context, user_id, provider)
+                    .await?;
+                if result.status == ScrobbleDevicePollStatus::Authorized {
+                    service
+                        .scrobble
+                        .reload_user(&service.context, user_id)
+                        .await?;
+                    let detail = match result.remote_username.as_deref() {
+                        Some(name) => format!("已连接账号 {name}"),
+                        None => "账号授权成功".into(),
+                    };
+                    service
+                        .scrobble
+                        .push_log(user_id, provider, "oauth.connect", true, detail);
+                }
+                Ok(result)
+            })
+            .await
+    }
+
+    pub async fn disconnect(&self, user_id: Uuid, provider: ScrobbleProvider) -> AppResult<()> {
+        let service = self.clone();
+        self.context
+            .jobs
+            .run_owned(async move {
+                let state = &service.context;
+                let client = &service.scrobble.client;
+                let lock = client.account_locks.lock_for((user_id, provider));
+                let guard = lock.lock().await;
+                let token = emby_db::repo::scrobble::delete_returning_token(
+                    &state.db,
+                    user_id,
+                    provider.as_str(),
+                )
+                .await?;
+                client.clear_pending_flow(user_id, provider);
+                service
+                    .scrobble
+                    .remove_account(state, user_id, provider)
+                    .await;
+                service.scrobble.push_log(
+                    user_id,
+                    provider,
+                    "oauth.disconnect",
+                    true,
+                    "已断开连接",
+                );
+                drop(guard);
+                if let Some(token) = token {
+                    client
+                        .revoke_token_best_effort(state, provider, &token)
+                        .await;
+                }
+                Ok(())
+            })
+            .await
     }
     pub async fn update_options(
         &self,
@@ -136,86 +221,77 @@ impl ScrobbleAccounts {
 
         let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
         let visible_set: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
-        let mut resolved_excluded: Vec<i64> = Vec::new();
-        for raw_id in &body.excluded_library_ids {
-            let trimmed = raw_id.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let id = parse_media_id(trimmed).ok_or_else(|| {
-                AppError::ValidationError(format!("Unknown library ID '{trimmed}'"))
-            })?;
-            let kind = crate::resource_ids::resource_kind(&state.db, &state.media_cache, id)
-                .await?
-                .ok_or_else(|| {
-                    AppError::ValidationError(format!("Unknown library ID '{trimmed}'"))
-                })?;
-            if kind != MediaResourceKind::Library {
+        if body
+            .excluded_library_ids
+            .iter()
+            .any(|id| id.trim().is_empty())
+        {
+            return Err(AppError::ValidationError(
+                "Empty ID in ExcludedLibraryIds".into(),
+            ));
+        }
+        // Status omits inaccessible libraries. Editing another option must
+        // preserve those exclusions when library access is later restored.
+        let mut resolved_excluded: Vec<i64> = existing
+            .excluded_library_ids
+            .iter()
+            .copied()
+            .filter(|id| !visible_set.contains(id))
+            .collect();
+        for (id, kind) in requested_libraries(&state.db, &body.excluded_library_ids).await? {
+            if kind != "physical" {
                 return Err(AppError::ValidationError(format!(
-                    "Resource '{trimmed}' is not a library"
-                )));
-            }
-            if emby_db::repo::libraries::get_by_id(&state.db, id)
-                .await?
-                .is_some_and(|lib| lib.is_virtual())
-            {
-                return Err(AppError::ValidationError(format!(
-                    "Virtual library '{trimmed}' cannot be used as a scrobble exclusion"
+                    "Virtual library '{id}' cannot be used as a scrobble exclusion"
                 )));
             }
             if !visible_set.contains(&id) {
                 return Err(AppError::Forbidden(format!(
-                    "User does not have access to library '{trimmed}'"
+                    "User does not have access to library '{id}'"
                 )));
             }
-            if !resolved_excluded.contains(&id) {
-                resolved_excluded.push(id);
-            }
+            resolved_excluded.push(id);
         }
-        resolved_excluded.sort();
-
-        let mut old_excluded = existing.excluded_library_ids.clone();
-        old_excluded.sort();
-        let reset_cursors = old_excluded != resolved_excluded
-            || (!existing.import_watched_enabled && body.import_watched_enabled)
-            || (!existing.import_playback_progress && body.import_playback_progress)
-            || (existing.skip_unwatched_import && !body.skip_unwatched_import);
-
         let update = ScrobbleAccountOptionsUpdate {
             enabled: body.enabled,
             scrobble_enabled: body.scrobble_enabled,
             sync_manual_playstate: body.sync_manual_playstate,
             sync_favorites: body.sync_favorites,
-            sync_collection: provider.supports_collection() && body.sync_collection,
+            sync_collection: body.sync_collection,
             import_watched_enabled: body.import_watched_enabled,
             import_playback_progress: body.import_playback_progress,
             skip_unwatched_import: body.skip_unwatched_import,
             excluded_library_ids: resolved_excluded,
         };
 
-        // Let an in-flight single-use refresh finish before changing the version.
-        let lock = self
-            .scrobble
-            .client
-            .account_locks
-            .lock_for((user_id, provider));
-        let guard = lock.lock().await;
-        emby_db::repo::scrobble::update_options(
-            &state.db,
-            user_id,
-            provider.as_str(),
-            existing.binding_version,
-            &update,
-            reset_cursors,
-        )
-        .await
-        .map_err(|error| match error {
-            BindingWriteError::StaleBinding => AppError::StaleScrobbleBinding,
-            BindingWriteError::Database(error) => error.into(),
-        })?;
-        drop(guard);
-        self.scrobble.reload(state).await?;
-
-        Ok(())
+        let service = self.clone();
+        self.context
+            .jobs
+            .run_owned(async move {
+                // Let an in-flight single-use refresh finish before changing the version.
+                let lock = service
+                    .scrobble
+                    .client
+                    .account_locks
+                    .lock_for((user_id, provider));
+                let guard = lock.lock().await;
+                emby_db::repo::scrobble::update_options(
+                    &service.context.db,
+                    user_id,
+                    provider.as_str(),
+                    existing.binding_version,
+                    &update,
+                )
+                .await
+                .map_err(|error| match error {
+                    BindingWriteError::StaleBinding => AppError::StaleScrobbleBinding,
+                    BindingWriteError::Database(error) => error.into(),
+                })?;
+                drop(guard);
+                service
+                    .scrobble
+                    .reload_user(&service.context, user_id)
+                    .await
+            })
+            .await
     }
 }

@@ -146,8 +146,11 @@ fn build_api_routes(state: HttpServices) -> Router {
         previews: state.previews.clone(),
     };
     Router::new()
-        .merge(routes::users::router().with_state(state.users))
-        .merge(routes::setup::router().with_state(state.accounts.clone()))
+        .merge(
+            routes::users::router()
+                .merge(routes::setup::router())
+                .with_state(state.users),
+        )
         .merge(
             routes::sessions::router().with_state(routes::sessions::SessionRoutes {
                 sessions: state.sessions.clone(),

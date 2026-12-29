@@ -122,6 +122,20 @@ pub struct ProgressUpdate<'a> {
     pub summary_json: Option<&'a Value>,
 }
 
+impl ProgressUpdate<'_> {
+    pub fn state(&self) -> &'static str {
+        if !self.done {
+            "Running"
+        } else if self.cancelled {
+            "Cancelled"
+        } else if self.error.is_some() {
+            "Failed"
+        } else {
+            "Completed"
+        }
+    }
+}
+
 pub async fn create_with_id(
     pool: &PgPool,
     id: Uuid,
@@ -156,47 +170,20 @@ pub async fn mark_running(pool: &PgPool, id: Uuid) -> DbResult<bool> {
     Ok(res.rows_affected > 0)
 }
 
-pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> DbResult<()> {
-    let db = orm_db(pool);
-    EmbyImportJobs::update_many()
-        .col_expr(JobCol::State, Expr::val("Failed"))
-        .col_expr(JobCol::Error, Expr::val(Some(error.to_owned())))
-        .col_expr(JobCol::Message, Expr::val(error.to_owned()))
-        .col_expr(JobCol::CompletedAt, Expr::current_timestamp())
-        .filter(JobCol::Id.eq(id))
-        .filter(JobCol::State.is_in(["Queued", "Running"]))
-        .exec(&db)
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+pub async fn mark_failed(pool: &PgPool, id: Uuid, error: &str) -> DbResult<bool> {
+    Ok(stop_jobs(pool, Some(id), "Failed", Some(error), error, None).await? > 0)
 }
 
 pub async fn mark_cancelled(pool: &PgPool, id: Uuid, message: &str) -> DbResult<bool> {
-    Ok(cancel_jobs(pool, Some(id), None, message, None).await? > 0)
+    Ok(stop_jobs(pool, Some(id), "Cancelled", None, message, None).await? > 0)
 }
 
-/// Persist the worker's final snapshot and settle its unfinished libraries together.
-pub async fn finish_cancelled_with_progress(
-    pool: &PgPool,
-    id: Uuid,
-    progress: &ProgressUpdate<'_>,
-) -> DbResult<bool> {
-    let affected = cancel_jobs(
-        pool,
-        Some(id),
-        progress.error,
-        progress.message,
-        Some(progress),
-    )
-    .await?;
-    Ok(affected > 0)
-}
-
-/// Startup recovery passes no id and also reconciles orphaned pending library
-/// states. A targeted cancellation must never change a finished job.
-async fn cancel_jobs(
+/// Settle a failed or cancelled job and its pending libraries together.
+/// Only startup recovery (no id) also reconciles orphaned library states.
+async fn stop_jobs(
     pool: &PgPool,
     id: Option<Uuid>,
+    state: &'static str,
     error: Option<&str>,
     message: &str,
     progress: Option<&ProgressUpdate<'_>>,
@@ -205,8 +192,15 @@ async fn cancel_jobs(
     let tx = db.begin().await.map_err(orm_err)?;
 
     let mut job_upd = EmbyImportJobs::update_many()
-        .col_expr(JobCol::State, Expr::val("Cancelled"))
-        .col_expr(JobCol::Phase, Expr::val("cancelled"))
+        .col_expr(JobCol::State, Expr::val(state))
+        .col_expr(
+            JobCol::Phase,
+            Expr::val(if state == "Failed" {
+                "error"
+            } else {
+                "cancelled"
+            }),
+        )
         .col_expr(JobCol::CurrentName, Expr::val(Option::<String>::None))
         .col_expr(JobCol::CurrentType, Expr::val(Option::<String>::None))
         .col_expr(JobCol::Message, Expr::val(message.to_owned()))
@@ -232,7 +226,7 @@ async fn cancel_jobs(
     let affected = job_upd.exec(&tx).await.map_err(orm_err)?.rows_affected;
     if id.is_none() || affected > 0 {
         let mut lib_upd = EmbyImportJobLibraries::update_many()
-            .col_expr(LibCol::State, Expr::val("Cancelled"))
+            .col_expr(LibCol::State, Expr::val(state))
             .col_expr(
                 LibCol::Error,
                 Expr::val(Some(error.unwrap_or(message).to_owned())),
@@ -252,18 +246,21 @@ fn progress_count(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> DbResult<()> {
-    let state = if progress.done {
-        if progress.cancelled {
-            "Cancelled"
-        } else if progress.error.is_some() {
-            "Failed"
-        } else {
-            "Completed"
-        }
-    } else {
-        "Running"
-    };
+/// Returns true only when this snapshot won the state transition.
+pub async fn update(pool: &PgPool, id: Uuid, progress: &ProgressUpdate<'_>) -> DbResult<bool> {
+    let state = progress.state();
+    if matches!(state, "Cancelled" | "Failed") {
+        return Ok(stop_jobs(
+            pool,
+            Some(id),
+            state,
+            progress.error,
+            progress.message,
+            Some(progress),
+        )
+        .await?
+            > 0);
+    }
     let completed_expr = if progress.done {
         Expr::current_timestamp()
     } else {
@@ -297,13 +294,12 @@ pub async fn update(pool: &PgPool, id: Uuid, progress: ProgressUpdate<'_>) -> Db
         .col_expr(JobCol::Error, Expr::val(progress.error.map(str::to_owned)))
         .col_expr(JobCol::CompletedAt, completed_expr)
         .filter(JobCol::Id.eq(id))
-        .filter(JobCol::State.is_in(["Queued", "Running"]));
+        .filter(JobCol::State.eq("Running"));
 
     if let Some(summary) = progress.summary_json {
         upd = upd.col_expr(JobCol::SummaryJson, Expr::val(summary.clone()));
     }
-    upd.exec(&db).await.map_err(orm_err)?;
-    Ok(())
+    Ok(upd.exec(&db).await.map_err(orm_err)?.rows_affected > 0)
 }
 
 pub async fn list(pool: &PgPool) -> DbResult<Vec<EmbyImportJobRow>> {
@@ -369,7 +365,7 @@ pub async fn mark_library_running(
     pool: &PgPool,
     job_id: Uuid,
     source_library_id: &str,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     update_library_state(pool, job_id, source_library_id, "Running", None).await
 }
 
@@ -377,7 +373,7 @@ pub async fn mark_library_completed(
     pool: &PgPool,
     job_id: Uuid,
     source_library_id: &str,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     update_library_state(pool, job_id, source_library_id, "Completed", None).await
 }
 
@@ -386,7 +382,7 @@ pub async fn mark_library_failed(
     job_id: Uuid,
     source_library_id: &str,
     error: &str,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     update_library_state(pool, job_id, source_library_id, "Failed", Some(error)).await
 }
 
@@ -396,9 +392,9 @@ async fn update_library_state(
     source_library_id: &str,
     state: &str,
     error: Option<&str>,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     let db = orm_db(pool);
-    EmbyImportJobLibraries::update_many()
+    let updated = EmbyImportJobLibraries::update_many()
         .col_expr(LibCol::State, Expr::val(state.to_owned()))
         .col_expr(LibCol::Error, Expr::val(error.map(str::to_owned)))
         .filter(LibCol::JobId.eq(job_id))
@@ -407,7 +403,7 @@ async fn update_library_state(
         .exec(&db)
         .await
         .map_err(orm_err)?;
-    Ok(())
+    Ok(updated.rows_affected == 1)
 }
 
 pub async fn list_libraries(
@@ -430,9 +426,10 @@ pub async fn list_libraries(
 /// A detached job cannot safely resume because its API key intentionally is
 /// never persisted.  Make the interruption explicit after a process restart.
 pub async fn cancel_interrupted(pool: &PgPool) -> DbResult<u64> {
-    cancel_jobs(
+    stop_jobs(
         pool,
         None,
+        "Cancelled",
         Some("SERVER_SHUTDOWN: Linlang restarted before this import finished"),
         "服务重启导致导入中断",
         None,

@@ -32,24 +32,35 @@ async fn create_and_login_admin(
 }
 
 async fn wait_for_job_done(app: &TestApp, token: &str, job_id: &str) -> Value {
-    for _ in 0..120 {
-        let jobs: Vec<Value> = app
-            .get_auth("/Linlang/Import/Emby", token)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if let Some(job) = jobs.into_iter().find(|j| j["Id"] == job_id) {
-            let state = job["State"].as_str().unwrap_or("");
-            if state == "Completed" || state == "Failed" || state == "Cancelled" {
-                return job;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("Emby migration job {job_id} did not finish in time");
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(30))
+            .await,
+        "Emby migration job {job_id} did not drain"
+    );
+    let jobs: Vec<Value> = app
+        .get_auth("/Linlang/Import/Emby", token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job = jobs
+        .into_iter()
+        .find(|j| j["Id"] == job_id)
+        .expect("missing import job");
+    assert!(
+        matches!(
+            job["State"].as_str(),
+            Some("Completed" | "Failed" | "Cancelled")
+        ),
+        "{job}"
+    );
+    job
 }
 
 #[derive(Clone)]
@@ -1100,6 +1111,45 @@ async fn test_emby_migration_sync_validation_expected_server_id_and_no_pr_plugin
     .await;
     assert_eq!(drift_job["State"], "Failed");
     assert!(drift_job["Error"].as_str().unwrap_or("").contains("不一致"));
+    assert_import_survives_disconnected_caller(&app, &mock_url).await;
+}
+
+async fn assert_import_survives_disconnected_caller(app: &TestApp, source: &str) {
+    use emby_app::emby_migration::{list_import_jobs, start_import_job};
+    let service = app.state.migration_service(Arc::default());
+    let request = serde_json::from_value(json!({
+        "ServerUrl": source,
+        "ApiKey": "mock-key",
+        "ExpectedServerId": "wrong-server-id",
+        "LibraryIds": ["lib-boxsets"]
+    }))
+    .unwrap();
+    // No user mappings require a lookup. On this single-thread runtime the
+    // first suspension is the admission acknowledgement, before the owner runs.
+    let mut start = Box::pin(start_import_job(&service, request));
+    assert!(futures_util::poll!(&mut start).is_pending());
+    drop(start);
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(15))
+            .await
+    );
+    let jobs = list_import_jobs(&service).await.unwrap();
+    let job = jobs
+        .iter()
+        .find(|job| {
+            job.scope == "Libraries"
+                && job.source_url.trim_end_matches('/') == source.trim_end_matches('/')
+        })
+        .expect("disconnected admission must still create the import job");
+    assert!(job.started_at.is_some() && job.completed_at.is_some());
+    assert!(
+        job.error
+            .as_deref()
+            .is_some_and(|error| error.contains("不一致"))
+    );
+    assert!(service.try_begin_emby_migration().is_ok());
 }
 
 #[tokio::test]
@@ -1313,6 +1363,120 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
     .unwrap();
 
     let source_server_id = format!("src-cnt-srv-{suffix}");
+    // Simulate a winning insert which cannot be seen by a preflight SELECT.
+    // Wait until the second importer actually reaches the unique index.
+    let winning_content = emby_db::repo::items::content_ids_for_versions(&pool, &[m1])
+        .await
+        .unwrap()[&m1];
+    let mut winner = pool.begin().await.unwrap();
+    let (col, blocker): (i64, i32) = sqlx::query_as(
+        "INSERT INTO collections(name, source_server_id, source_item_id)
+         VALUES ('winner', $1, 'race') RETURNING id, pg_backend_pid()",
+    )
+    .bind(&source_server_id)
+    .fetch_one(&mut *winner)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO collection_items(collection_id, content_id) VALUES ($1, $2)")
+        .bind(col)
+        .bind(winning_content)
+        .execute(&mut *winner)
+        .await
+        .unwrap();
+    let providers = json!({});
+    let (result, ()) = tokio::join!(
+        emby_db::repo::collections::upsert_imported_with_refs(
+            &pool,
+            &source_server_id,
+            "race",
+            "metadata",
+            None,
+            &providers,
+            false,
+            &[],
+            false,
+        ),
+        async {
+            crate::common::wait_for_blocked_query(&mut winner, blocker)
+                .await
+                .unwrap();
+            winner.commit().await.unwrap();
+        }
+    );
+    assert_eq!(
+        result.unwrap(),
+        emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete { id: col }
+    );
+    assert_eq!(
+        emby_db::repo::collections::get_item_ids(&pool, col)
+            .await
+            .unwrap(),
+        [m1]
+    );
+    assert_eq!(
+        emby_db::repo::collections::get_by_id(&pool, col)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "metadata"
+    );
+
+    let mut winner = pool.begin().await.unwrap();
+    let (pl, blocker): (i64, i32) = sqlx::query_as(
+        "INSERT INTO playlists(name, user_id, source_server_id, source_item_id)
+         VALUES ('winner', $1, $2, 'race') RETURNING id, pg_backend_pid()",
+    )
+    .bind(admin_id)
+    .bind(&source_server_id)
+    .fetch_one(&mut *winner)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO playlist_items(playlist_id, entry_id, content_id) VALUES ($1, 1, $2)")
+        .bind(pl)
+        .bind(winning_content)
+        .execute(&mut *winner)
+        .await
+        .unwrap();
+    let (result, ()) = tokio::join!(
+        emby_db::repo::playlists::upsert_imported_with_refs(
+            &pool,
+            admin_id,
+            &source_server_id,
+            "race",
+            "ignored",
+            None,
+            &[],
+            false,
+            false,
+        ),
+        async {
+            crate::common::wait_for_blocked_query(&mut winner, blocker)
+                .await
+                .unwrap();
+            winner.commit().await.unwrap();
+        }
+    );
+    assert_eq!(
+        result.unwrap(),
+        emby_db::repo::playlists::PlaylistUpsertOutcome::SkippedExisting { id: pl }
+    );
+    assert_eq!(
+        emby_db::repo::playlists::get_by_id(&pool, pl)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "winner"
+    );
+    assert_eq!(
+        emby_db::repo::playlists::get_items(&pool, pl)
+            .await
+            .unwrap()[0]
+            .content_id,
+        winning_content
+    );
+
     let refs_full = vec![
         emby_db::repo::user_data_key::ResolvedMediaRef::local(m1),
         emby_db::repo::user_data_key::ResolvedMediaRef::local(m2),
@@ -4202,6 +4366,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
                     let include_types = q.get("IncludeItemTypes").map(String::as_str).unwrap_or("");
                     if parent_id == "lib-movies" {
                         if include_types.contains("Movie") {
+                            assert_eq!(q.get("GroupItems").map(String::as_str), Some("false"));
                             let items = vec![
                                 json!({
                                     "Id": "m-1080",
@@ -4419,6 +4584,11 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         v1080.chapters[0].get("ImagePath").is_none(),
         "source Emby private ImagePath must be stripped from chapters"
     );
+    assert_ne!(v1080.id, v4k.id);
+    assert_eq!(v1080.audio_codec.as_deref(), Some("aac"));
+    assert_eq!(v4k.audio_codec.as_deref(), Some("eac3"));
+    assert_selected_imported_file(&app, &admin_token, v1080.id, v4k.id, b"4k").await;
+    assert_selected_imported_file(&app, &admin_token, v1080.id, v1080.id, b"1080p").await;
     let first_person = &v1080.people[0];
     assert!(
         first_person["PublicId"]
@@ -4551,6 +4721,7 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     let rerun_job = wait_for_job_done(&app, &admin_token, &rerun_id).await;
     assert_eq!(rerun_job["State"], "Completed", "rerun failed: {rerun_job}");
     assert_eq!(rerun_job["Failed"], 0);
+    assert_selected_imported_file(&app, &admin_token, v1080.id, v4k.id, b"4k").await;
 
     // 3. Cancel / Stop running migration job via POST /Linlang/Import/Emby/{id}/Cancel!
     stall_items.store(true, Ordering::SeqCst);
@@ -4577,6 +4748,14 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         .await
         .expect("worker must enter stalled /Items request");
 
+    let active_delete = app
+        .delete(&format!("/Linlang/Import/Emby/{cancel_job_id}"))
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(active_delete.status(), StatusCode::NOT_FOUND);
+
     let cancel_resp = app
         .post(&format!("/Linlang/Import/Emby/{cancel_job_id}/Cancel"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
@@ -4601,6 +4780,17 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
     );
 
     // Cancelled job can be deleted cleanly AND releases the migration semaphore!
+    let cancelled_id = Uuid::parse_str(&cancel_job_id).unwrap();
+    assert!(
+        !emby_db::repo::import_jobs::mark_library_completed(&pool, cancelled_id, "lib-movies")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !emby_db::repo::import_jobs::mark_library_running(&pool, cancelled_id, "lib-tv")
+            .await
+            .unwrap()
+    );
     let del_resp = app
         .delete(&format!("/Linlang/Import/Emby/{cancel_job_id}"))
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
@@ -4665,17 +4855,134 @@ async fn test_emby_direct_migration_without_scanner_skips_ghosts_and_supports_ca
         .unwrap();
     assert_eq!(art_cancel_resp.status(), StatusCode::ACCEPTED);
     // Must complete promptly BEFORE `release_image_stall` is ever notified!
-    let art_cancelled = tokio::time::timeout(
-        Duration::from_secs(3),
-        wait_for_job_done(&app, &admin_token, &art_cancel_id),
-    )
-    .await
-    .expect("cancelling during artwork drain must abort immediately without waiting on join()");
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(3))
+            .await,
+        "cancelling during artwork drain must abort immediately without waiting on join()"
+    );
+    let art_cancelled = wait_for_job_done(&app, &admin_token, &art_cancel_id).await;
     assert_eq!(art_cancelled["State"], "Cancelled");
     stall_images.store(false, Ordering::SeqCst);
     release_image_stall.notify_waiters();
 
+    assert_cancel_finishes_started_image_write(&app, &admin_token, &mock_url, v1080.entity_id)
+        .await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+async fn assert_selected_imported_file(
+    app: &TestApp,
+    token: &str,
+    requested: i64,
+    selected: i64,
+    expected: &[u8],
+) {
+    let id = format!("mediasource_{selected}");
+    let info: Value = app
+        .post_auth(&format!("/Items/{requested}/PlaybackInfo"), token)
+        .json(&json!({"MediaSourceId":id,"IsPlayback":true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sources = info["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["Id"], id);
+    assert_eq!(sources[0]["ItemId"], selected.to_string());
+    let direct = sources[0]["DirectStreamUrl"].as_str().unwrap();
+    for path in [
+        direct,
+        &format!("/Videos/{requested}/original.mkv?MediaSourceId={id}"),
+    ] {
+        let data = app
+            .get_auth(path, token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(data.as_ref(), expected);
+    }
+}
+
+async fn assert_cancel_finishes_started_image_write(
+    app: &TestApp,
+    token: &str,
+    source: &str,
+    entity_id: i64,
+) {
+    let pool = &app.state.db;
+    // Force a real replacement. Lock only the image slot so a normal import
+    // can proceed through the download and into the write transaction.
+    let original: String = sqlx::query_scalar(
+        "SELECT tag FROM images WHERE entity_id=$1 AND image_type='Primary' AND image_index=0",
+    )
+    .bind(entity_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE images SET tag='stale' WHERE entity_id=$1 AND image_type='Primary' AND image_index=0")
+        .bind(entity_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let mut barrier = pool.begin().await.unwrap();
+    let blocker = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM images WHERE entity_id=$1 AND image_type='Primary' AND image_index=0 FOR UPDATE",
+    )
+    .bind(entity_id)
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+
+    let ack = app
+        .post_auth("/Linlang/Import/Emby", token)
+        .json(&json!({"ServerUrl":source, "ApiKey":"mock-key", "LibraryIds":["lib-movies"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let job_id = ack["Id"].as_str().unwrap();
+    let (_, query) = crate::common::wait_for_blocked_query(&mut barrier, blocker)
+        .await
+        .unwrap();
+    assert!(
+        query.contains("images") && query.contains("INSERT"),
+        "{query}"
+    );
+    let cancelled = app
+        .post_auth(&format!("/Linlang/Import/Emby/{job_id}/Cancel"), token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), StatusCode::ACCEPTED);
+    barrier.commit().await.unwrap();
+    let job = wait_for_job_done(app, token, job_id).await;
+    assert_eq!(job["State"], "Cancelled", "{job}");
+    let final_tag: String = sqlx::query_scalar(
+        "SELECT tag FROM images WHERE entity_id=$1 AND image_type='Primary' AND image_index=0",
+    )
+    .bind(entity_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        final_tag, original,
+        "accepted write must finish before cancellation settles"
+    );
 }
 
 mod lazy_tv {
@@ -6334,13 +6641,13 @@ mod verified_playback {
         playstate::set_hide_from_resume(&pool, user, id, true)
             .await
             .unwrap();
-        playstate::update_from_user_data(&pool, user, id, 0, false, None)
+        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), None)
             .await
             .unwrap();
         let partial = playstate::get(&pool, user, id).await.unwrap().unwrap();
         assert_eq!(partial.play_count, 1);
         assert!(partial.last_played_date.is_some());
-        playstate::update_from_user_data(&pool, user, id, 0, false, Some(0))
+        playstate::update_from_user_data(&pool, user, id, Some(0), Some(false), Some(0))
             .await
             .unwrap();
         let reset = reset_watermark(&pool, user).await;

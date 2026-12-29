@@ -120,27 +120,45 @@ pub fn effective_user_configuration_with_global(
     effective
 }
 
+// Dedicated endpoints own these keys, even before the first value is saved.
+// A stale configuration from another tab must neither reset nor inject them.
+const ACCOUNT_CONFIGURATION_KEYS: &[&str] = &[
+    "DisplayPreferences",
+    "TypedSettings",
+    "ConnectLink",
+    "ConnectUserId",
+    "ConnectUserName",
+];
+const LIBRARY_DISPLAY_KEYS: &[&str] = &[
+    "OrderedViews",
+    "LinlangLibraryDisplayConfigured",
+    "LinlangLibraryDisplayOrder",
+];
+
+/// UserConfiguration includes view order. Client state and Connect identity
+/// belong to the source account even when the administrator copies preferences.
+pub(crate) fn copy_user_configuration(mut configuration: Value) -> Value {
+    if let Some(fields) = configuration.as_object_mut() {
+        for &key in ACCOUNT_CONFIGURATION_KEYS {
+            fields.remove(key);
+        }
+    }
+    configuration
+}
+
 pub fn preserve_private_user_configuration(existing: &Value, replacement: &Value) -> Value {
     let mut replacement = replacement.as_object().cloned().unwrap_or_default();
     let existing = existing.as_object();
-    if let Some(existing) = existing {
-        for key in [
-            "DisplayPreferences",
-            "TypedSettings",
-            // Displayed libraries are updated through the dedicated views
-            // endpoint. Keeping this value avoids a stale full-configuration
-            // update (for example from another tab in the admin UI) undoing a
-            // just-saved library order.
-            "OrderedViews",
-            // This marker makes an explicitly empty OrderedViews list mean
-            // "hide every library" instead of the legacy default "show all".
-            "LinlangLibraryDisplayConfigured",
-            // Keep the complete order, including hidden libraries, separate from
-            // the visible subset stored in OrderedViews.
-            "LinlangLibraryDisplayOrder",
-        ] {
-            if let Some(value) = existing.get(key) {
-                replacement.insert(key.to_string(), value.clone());
+    for &key in ACCOUNT_CONFIGURATION_KEYS
+        .iter()
+        .chain(LIBRARY_DISPLAY_KEYS)
+    {
+        match existing.and_then(|config| config.get(key)) {
+            Some(stored) => {
+                replacement.insert(key.into(), stored.clone());
+            }
+            None => {
+                replacement.remove(key);
             }
         }
     }
@@ -162,107 +180,64 @@ pub fn preserve_private_user_configuration(existing: &Value, replacement: &Value
     Value::Object(replacement)
 }
 
-struct SubtitleOverrideContext {
-    prev_effective_mode: String,
-    prev_custom: bool,
-    incoming_explicit_custom: Option<bool>,
-    incoming_subtitle_mode: Option<String>,
-}
-
-fn extract_subtitle_override_context(
-    existing: &Value,
-    incoming: &Value,
-    global_mode: &str,
-) -> SubtitleOverrideContext {
-    let prev_effective_mode = resolve_effective_subtitle_mode(existing, global_mode);
-    let prev_custom = has_explicit_custom_subtitle_mode(existing);
-    let incoming_explicit_custom = match incoming.get("LinlangCustomSubtitleMode") {
-        Some(Value::Bool(explicit)) => Some(*explicit),
-        Some(Value::Null) => Some(false),
-        _ => None,
-    };
-    let incoming_subtitle_mode = incoming
-        .get("SubtitleMode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|mode| !mode.is_empty())
-        .map(sanitize_subtitle_mode);
-    SubtitleOverrideContext {
-        prev_effective_mode,
-        prev_custom,
-        incoming_explicit_custom,
-        incoming_subtitle_mode,
-    }
-}
-
-fn apply_custom_subtitle_mode_marker(
-    obj: &mut serde_json::Map<String, Value>,
-    ctx: &SubtitleOverrideContext,
-) {
-    let custom = match ctx.incoming_explicit_custom {
-        Some(explicit) => explicit,
-        None => {
-            ctx.prev_custom
-                || ctx
-                    .incoming_subtitle_mode
-                    .as_deref()
-                    .is_some_and(|mode| !ctx.prev_effective_mode.eq_ignore_ascii_case(mode))
-        }
-    };
-    if custom {
-        obj.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
-    } else {
-        obj.remove("LinlangCustomSubtitleMode");
-        obj.remove("SubtitleMode");
-    }
-}
-
-fn merge_user_configuration_with_subtitle_override(
-    existing: &Value,
-    incoming: &Value,
-    global_mode: &str,
-) -> Value {
-    let ctx = extract_subtitle_override_context(existing, incoming, global_mode);
-    let mut merged = preserve_private_user_configuration(existing, incoming);
-    if let Some(obj) = merged.as_object_mut() {
-        apply_custom_subtitle_mode_marker(obj, &ctx);
-    }
-    merged
-}
-
-fn apply_partial_configuration_update(config: &mut Value, body: &Value, global_mode: &str) {
-    let ctx = extract_subtitle_override_context(config, body, global_mode);
-    let Some(new_obj) = body.as_object() else {
-        return;
-    };
-    if !config.is_object() {
-        *config = json!({});
-    }
-    let Some(obj) = config.as_object_mut() else {
-        return;
-    };
-    for (k, v) in new_obj {
-        // Library display is updated atomically through
-        // /Users/{id}/Views/DisplayPreferences. Do not let an unrelated
-        // stale partial configuration overwrite it.
-        if matches!(
-            k.as_str(),
-            "OrderedViews" | "LinlangLibraryDisplayConfigured" | "LinlangLibraryDisplayOrder"
-        ) {
-            continue;
-        }
-        if v.is_null() && LINLANG_TRACK_PREFERENCE_CONFIG_KEYS.contains(&k.as_str()) {
-            obj.remove(k);
-            continue;
-        }
-        obj.insert(k.clone(), v.clone());
-    }
-    apply_custom_subtitle_mode_marker(obj, &ctx);
-}
-
 pub enum ConfigurationUpdate<'a> {
     Replace(&'a Value),
     Patch(&'a Value),
+}
+
+impl ConfigurationUpdate<'_> {
+    fn apply(self, config: &mut Value, global_mode: &str) -> emby_db::DbResult<()> {
+        let (Self::Replace(body) | Self::Patch(body)) = self;
+        let current = resolve_effective_subtitle_mode(config, global_mode);
+        let incoming = body
+            .get("SubtitleMode")
+            .and_then(Value::as_str)
+            .map(sanitize_subtitle_mode);
+        let custom = match body.get("LinlangCustomSubtitleMode") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::Null) => false,
+            _ => {
+                has_explicit_custom_subtitle_mode(config)
+                    || incoming.as_ref().is_some_and(|mode| mode != &current)
+            }
+        };
+        if matches!(self, Self::Replace(_)) {
+            *config = preserve_private_user_configuration(config, body);
+        }
+        let fields = config.as_object_mut().ok_or_else(|| {
+            emby_db::DbError::InternalError("Invalid stored user configuration".into())
+        })?;
+        if let Self::Patch(body) = self {
+            let patch = body.as_object().ok_or_else(|| {
+                emby_db::DbError::ValidationError("Invalid user configuration patch".into())
+            })?;
+            for (key, value) in patch {
+                if ACCOUNT_CONFIGURATION_KEYS.contains(&key.as_str())
+                    || LIBRARY_DISPLAY_KEYS.contains(&key.as_str())
+                {
+                    continue;
+                }
+                if value.is_null() && LINLANG_TRACK_PREFERENCE_CONFIG_KEYS.contains(&key.as_str()) {
+                    fields.remove(key);
+                } else {
+                    fields.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        // The marker and value are one preference. An unrelated save may
+        // omit either field and must not turn a custom choice into inheritance.
+        if custom {
+            fields.insert("LinlangCustomSubtitleMode".into(), Value::Bool(true));
+            fields.insert(
+                "SubtitleMode".into(),
+                Value::String(incoming.unwrap_or(current)),
+            );
+        } else {
+            fields.remove("LinlangCustomSubtitleMode");
+            fields.remove("SubtitleMode");
+        }
+        Ok(())
+    }
 }
 
 pub async fn update_configuration(
@@ -271,6 +246,14 @@ pub async fn update_configuration(
     name: Option<&str>,
     update: ConfigurationUpdate<'_>,
 ) -> AppResult<bool> {
+    let (ConfigurationUpdate::Replace(body) | ConfigurationUpdate::Patch(body)) = update;
+    if !body.is_object() {
+        return Err(AppError::ValidationError(
+            "User configuration must be a JSON object".into(),
+        ));
+    }
+    emby_playback::track_selection::validate_user_tracks(body)
+        .map_err(|field| AppError::ValidationError(format!("Invalid track preference: {field}")))?;
     let mode = state
         .runtime_config
         .read()
@@ -282,14 +265,10 @@ pub async fn update_configuration(
         .clone();
     let updated =
         emby_db::repo::users::update_name_and_configuration_with(&state.db, uid, name, |config| {
-            match update {
-                ConfigurationUpdate::Replace(body) => {
-                    *config = merge_user_configuration_with_subtitle_override(config, body, &mode);
-                }
-                ConfigurationUpdate::Patch(body) => {
-                    apply_partial_configuration_update(config, body, &mode)
-                }
-            }
+            emby_playback::track_selection::validate_user_tracks(config).map_err(|field| {
+                emby_db::DbError::InternalError(format!("Invalid stored track preference: {field}"))
+            })?;
+            update.apply(config, &mode)
         })
         .await?;
     if updated {
@@ -361,6 +340,25 @@ mod tests {
             json!(["zh-mandarin", "original"])
         );
         assert_eq!(custom["LinlangPreferExternalSubtitles"], false);
+    }
+
+    #[test]
+    fn replacing_unrelated_preferences_retains_the_custom_mode_until_explicit_reset()
+    -> anyhow::Result<()> {
+        for clear in [Value::Bool(false), Value::Null] {
+            let mut config = json!({});
+            ConfigurationUpdate::Patch(&json!({"SubtitleMode":"None"}))
+                .apply(&mut config, "Smart")?;
+            ConfigurationUpdate::Replace(&json!({"HidePlayedInLatest":false}))
+                .apply(&mut config, "Smart")?;
+            assert_eq!(config["LinlangCustomSubtitleMode"], true);
+            assert_eq!(config["SubtitleMode"], "None");
+            ConfigurationUpdate::Patch(&json!({"LinlangCustomSubtitleMode":clear}))
+                .apply(&mut config, "Smart")?;
+            assert!(config.get("LinlangCustomSubtitleMode").is_none());
+            assert!(config.get("SubtitleMode").is_none());
+        }
+        Ok(())
     }
 
     #[test]

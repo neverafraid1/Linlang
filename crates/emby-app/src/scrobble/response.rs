@@ -30,9 +30,16 @@ impl Pagination {
         headers: &reqwest::header::HeaderMap,
     ) -> Result<(), ScrobbleClientError> {
         let read = |name: &str| -> Result<Option<u32>, ScrobbleClientError> {
-            let Some(value) = headers.get(name) else {
+            let entries = headers.get_all(name);
+            let mut all = entries.iter();
+            let Some(value) = all.next() else {
                 return Ok(None);
             };
+            if all.next().is_some() {
+                return Err(ScrobbleClientError::IncompleteSnapshot(format!(
+                    "重复的 {name}"
+                )));
+            }
             value
                 .to_str()
                 .ok()
@@ -43,10 +50,13 @@ impl Pagination {
         let actual = read("x-pagination-page")?;
         let pages = read("x-pagination-page-count")?;
         let items = read("x-pagination-item-count")?;
+        let limit = read("x-pagination-limit")?;
         if actual.is_some_and(|actual| actual != page)
             || pages.is_some_and(|count| count.max(1) < page || count > MAX_SYNC_PAGES)
             || self.pages.zip(pages).is_some_and(|(a, b)| a != b)
             || self.items.zip(items).is_some_and(|(a, b)| a != b)
+            || limit.is_some_and(|n| n == 0 || n > SYNC_PAGE_LIMIT)
+            || self.limit.zip(limit).is_some_and(|(a, b)| a != b)
         {
             return Err(ScrobbleClientError::IncompleteSnapshot(format!(
                 "第 {page} 页分页信息不一致"
@@ -54,11 +64,7 @@ impl Pagination {
         }
         self.pages = self.pages.or(pages);
         self.items = self.items.or(items);
-        self.limit = headers
-            .get("x-pagination-limit")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u32>().ok())
-            .filter(|n| *n > 0);
+        self.limit = self.limit.or(limit);
         Ok(())
     }
 
@@ -278,12 +284,15 @@ mod tests {
         pagination.observe(1, &headers).unwrap();
         assert!(pagination.has_more(1, 50, 50));
         assert!(!pagination.has_more(1, 49, 49));
-        headers.insert("x-pagination-limit", "0".parse().unwrap());
-        pagination.observe(2, &headers).unwrap();
-        assert!(!pagination.has_more(2, 50, 100));
         headers.clear();
-        pagination.observe(3, &headers).unwrap();
-        assert!(pagination.has_more(3, SYNC_PAGE_LIMIT as usize, 200));
+        pagination.observe(2, &headers).unwrap();
+        assert!(pagination.has_more(2, 50, 100));
+        for invalid in ["0", "invalid", "51", "4294967296"] {
+            headers.insert("x-pagination-limit", invalid.parse().unwrap());
+            assert!(pagination.observe(3, &headers).is_err());
+        }
+        headers.append("x-pagination-limit", "50".parse().unwrap());
+        assert!(pagination.observe(3, &headers).is_err());
     }
 
     #[test]

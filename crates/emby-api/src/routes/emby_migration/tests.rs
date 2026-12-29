@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::error::ApiError;
 use axum::{
-    Extension, Json, Router,
+    Extension, Router,
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
     response::IntoResponse,
@@ -423,10 +423,7 @@ async fn source_transport_connection_refused_and_timeout_never_return_500() {
 
     let slow_source = spawn_mock_source(axum::Router::new().route(
         "/System/Info",
-        axum::routing::get(|| async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            Json(json!({"ServerName": "Slow"}))
-        }),
+        axum::routing::get(std::future::pending::<StatusCode>),
     ))
     .await;
     let url = slow_source.endpoint(&["System", "Info"]).unwrap();
@@ -471,7 +468,7 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
     );
 
     let source = spawn_mock_source(router).await;
-    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(None);
     let mut rx = spawn_source_page_stream(
         source.clone(),
         "lib-1".into(),
@@ -506,7 +503,8 @@ async fn source_page_stream_prefetches_multiple_pages_in_order_and_stops_on_drop
     let first = rx_short.recv().await.unwrap().unwrap();
     assert_eq!(first.start, 0);
     drop(rx_short);
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // The prefetch task owns the last cancellation receiver.
+    cancel_tx.closed().await;
     assert!(
         requests.load(Ordering::SeqCst) <= 2,
         "dropping page stream should bound prefetched pages to at most 1 ahead"

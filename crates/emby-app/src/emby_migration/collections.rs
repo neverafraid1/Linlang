@@ -226,6 +226,7 @@ async fn import_collection_page_artwork(
             let state = state.clone();
             let source = source.clone();
             let imported_images = Arc::clone(imported_images);
+            let cancel_rx = cancel_rx.clone();
             let name =
                 string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
             async move {
@@ -236,6 +237,7 @@ async fn import_collection_page_artwork(
                     "Collection",
                     collection_id,
                     &imported_images,
+                    cancel_rx,
                 )
                 .await;
                 (name, result)
@@ -244,8 +246,10 @@ async fn import_collection_page_artwork(
     ))
     .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
     tokio::pin!(artwork_results);
-    while let Some(Some((name, result))) = until_cancelled(cancel_rx, artwork_results.next()).await
-    {
+    while let Some((name, result)) = artwork_results.next().await {
+        if is_cancelled(cancel_rx) {
+            continue;
+        }
         *collection_artwork_done += 1;
         budget.record_item_processed(&mut reporter.progress);
         let msg = if let Err(error) = result {
@@ -285,13 +289,7 @@ pub(super) async fn import_collection_library(
         source,
         source_server_id,
         mappings,
-        job_id,
     } = context;
-    if let Err(error) =
-        import_jobs::mark_library_running(&state.db, job_id, &source_library.id).await
-    {
-        tracing::error!(%job_id, library = %source_library.name, %error, "Cannot mark Emby collection library as running");
-    }
     reporter.progress.enter_phase(
         "collection",
         Some(&source_library.name),
@@ -388,14 +386,13 @@ pub(super) async fn import_collection_library(
         }
     }
 
-    let Some(ensure_result) = until_cancelled(
-        cancel_rx,
-        emby_db::repo::libraries::ensure_system_boxsets_library(&state.db),
-    )
-    .await
-    else {
+    if is_cancelled(cancel_rx) {
         return;
-    };
+    }
+    let ensure_result = emby_db::repo::libraries::ensure_system_boxsets_library(&state.db).await;
+    if is_cancelled(cancel_rx) {
+        return;
+    }
     match ensure_result {
         Ok((Some(boxsets_lib), _)) => {
             if !super::artwork::import_library_artwork_stage(

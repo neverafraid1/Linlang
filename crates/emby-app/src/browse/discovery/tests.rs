@@ -89,33 +89,17 @@ fn show_resource_errors_preserve_emby_literals() {
 
 #[test]
 fn episode_query_scope_accepts_yamby_season_path() {
-    let series = 100_i64;
-    let season = 101_i64;
-    let season_target = ShowEpisodesTarget {
-        series_id: series,
-        season_id: Some(season),
-        access_item_id: series,
-        access_item_row: None,
-    };
-    assert_eq!(
-        episode_query_scope(&season_target, Some(season), None),
-        (None, Some(season), None)
-    );
-    assert_eq!(
-        episode_query_scope(&season_target, None, None),
-        (None, Some(season), None)
-    );
+    let mut by_id = ItemQuery::default();
+    apply_episode_scope(&mut by_id, 100, Some(101), Some("1")).unwrap();
+    assert_eq!(by_id.season_id, Some(101));
+    assert_eq!(by_id.series_id, None);
+    assert_eq!(by_id.parent_index_number, None);
 
-    let series_target = ShowEpisodesTarget {
-        series_id: series,
-        season_id: None,
-        access_item_id: series,
-        access_item_row: None,
-    };
-    assert_eq!(
-        episode_query_scope(&series_target, None, Some(4)),
-        (Some(series), None, Some(4))
-    );
+    let mut by_number = ItemQuery::default();
+    apply_episode_scope(&mut by_number, 100, None, Some("4")).unwrap();
+    assert_eq!(by_number.season_id, None);
+    assert_eq!(by_number.series_id, Some(100));
+    assert_eq!(by_number.parent_index_number, Some(4));
 }
 
 #[test]
@@ -326,6 +310,32 @@ fn episode_lite_projection_guard_blocks_omitted_jsonb_fields() {
             "expected lite projection disabled for Fields={heavy_fields}"
         );
     }
+}
+
+#[test]
+fn home_feed_keys_separate_viewer_policy_resource_and_query() {
+    let access = UserAccessContext {
+        is_admin: false,
+        can_download: true,
+        visible_library_ids: vec![1, 7],
+        parental_rating_limit: None,
+        tag_visibility_policy: None,
+    };
+    let key = |feed, uid, ctx: &UserAccessContext, page| {
+        crate::browse::feed_cache_key(feed, Uuid::from_u128(uid), ctx, page).unwrap()
+    };
+    let base = key("next-up", 1, &access, 0);
+    let mut scoped = access.clone();
+    scoped.visible_library_ids.reverse();
+    assert_eq!(base, key("next-up", 1, &scoped, 0));
+    scoped.can_download = false;
+    assert_ne!(base, key("next-up", 1, &scoped, 0));
+    assert_ne!(base, key("next-up", 2, &access, 0));
+    assert_ne!(base, key("next-up", 1, &access, 1));
+    assert_ne!(base, key("latest-items", 1, &access, 0));
+    scoped.can_download = true;
+    scoped.parental_rating_limit = Some(10);
+    assert_ne!(base, key("next-up", 1, &scoped, 0));
 }
 
 #[test]

@@ -5,31 +5,79 @@ use super::{
 };
 use crate::playback_reporting::PlaybackReportingQueue;
 
+#[tokio::test]
+async fn canonical_playback_source_reuses_the_authorized_version() {
+    let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    pool.close().await;
+    let mut item = emby_db::sample_media_row(false, serde_json::json!([]), serde_json::json!({}));
+    item.id = 42;
+    for source in [None, Some("mediasource_42"), Some(" mediasource_42 ")] {
+        let selected = resolve_report_source(&pool, item.clone(), source)
+            .await
+            .unwrap();
+        assert_eq!(selected.id, 42);
+    }
+
+    // A decimal alias can refer to a sibling, even when it looks like our
+    // own ItemId. All noncanonical sources must still consult the catalog.
+    for source in ["42", "mediasource_43", "alternate"] {
+        assert!(
+            resolve_report_source(&pool, item.clone(), Some(source))
+                .await
+                .is_err()
+        );
+    }
+}
+
 #[test]
-fn heartbeat_deltas_follow_the_wire_instance_and_are_session_local() {
+fn heartbeat_deltas_follow_the_resolved_instance_and_are_session_local() {
     let mut runtime = PlaybackRuntimeSnapshot::default();
-    let mut report = PlaybackProgressInfo {
-        is_paused: Some(true),
-        ..Default::default()
-    };
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, &report, None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
         Some(true)
     );
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, &report, None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
         None
     );
-    report.play_session_id = Some("late".into());
+    runtime.play_session_id = Some("late".into());
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, &report, None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
         Some(true)
     );
     let mut independent = PlaybackRuntimeSnapshot::default();
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut independent, &report, None).0,
+        next_progress_heartbeat_deltas(&mut independent, Some(true), None).0,
         Some(true)
     );
+}
+
+#[test]
+fn time_update_omitting_instance_and_pause_does_not_swallow_resume() {
+    let mut runtime = PlaybackRuntimeSnapshot {
+        play_session_id: Some("active".into()),
+        resolved_item_id: 42,
+        ..Default::default()
+    };
+    runtime.clock.start(Some(0), false, DateTime::UNIX_EPOCH);
+    for (paused, expected) in [
+        (Some(true), Some(true)),
+        (None, None),
+        (Some(false), Some(false)),
+        (Some(false), None),
+    ] {
+        let positions = runtime.clock.positions(None, 42, None);
+        let _ = runtime
+            .clock
+            .progress(positions, paused, DateTime::UNIX_EPOCH);
+        assert_eq!(
+            next_progress_heartbeat_deltas(&mut runtime, paused, None).0,
+            expected
+        );
+        let last = runtime.reported_heartbeat.as_ref().unwrap();
+        assert_eq!(last.play_session_id.as_deref(), Some("active"));
+        assert_eq!(last.paused, Some(runtime.clock.paused()));
+    }
 }
 
 #[test]
@@ -105,11 +153,14 @@ fn unchanged_heartbeats_emit_none_deltas_enabling_o1_queue_coalescing() {
 
 #[test]
 fn sync_snapshot_played_state_updates_matching_active_runtime() {
+    use std::collections::HashSet;
     let uid = Uuid::new_v4();
+    let contents = HashSet::from([88]);
     let mut snap = PlaybackRuntimeSnapshot {
         user_id: uid,
         item_id: 100,
         resolved_item_id: 101,
+        content_id: Some(88),
         ..Default::default()
     };
 
@@ -117,13 +168,18 @@ fn sync_snapshot_played_state_updates_matching_active_runtime() {
     assert!(!sync_snapshot_played_state(
         &mut snap,
         Uuid::new_v4(),
-        &[100],
+        &contents,
         true
     ));
-    assert!(!sync_snapshot_played_state(&mut snap, uid, &[999], true));
+    assert!(!sync_snapshot_played_state(
+        &mut snap,
+        uid,
+        &HashSet::from([100, 101]),
+        true
+    ));
     assert!(!snap.clock.completed());
 
-    assert!(sync_snapshot_played_state(&mut snap, uid, &[101], true));
+    assert!(sync_snapshot_played_state(&mut snap, uid, &contents, true));
     assert!(snap.clock.completed());
     assert!(
         snap.clock
@@ -131,7 +187,7 @@ fn sync_snapshot_played_state_updates_matching_active_runtime() {
             .is_none()
     );
 
-    assert!(sync_snapshot_played_state(&mut snap, uid, &[100], false));
+    assert!(sync_snapshot_played_state(&mut snap, uid, &contents, false));
     assert!(!snap.clock.completed());
     assert!(
         snap.clock

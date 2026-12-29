@@ -1,9 +1,10 @@
 //! Post-scan metadata work queue and artwork planning.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use emby_db::models::ScrapeQueueItem;
-use emby_db::repo::scrape_tracking::enqueue_scrape_queue_items;
+use emby_db::repo::scrape_tracking::enqueue_scan_scrapes;
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
@@ -140,8 +141,25 @@ impl MetadataWork {
         pool: &emby_db::PgPool,
         library_id: i64,
         has_sources: bool,
+        changed_sidecars: &HashSet<PathBuf>,
         cancel: Option<&watch::Receiver<bool>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<HashSet<i64>> {
+        // Retain only watcher changes, including for work spooled to disk.
+        let mut local_edits = HashSet::new();
+        let mut enqueue = async |items: &[ScrapeQueueItem]| -> anyhow::Result<()> {
+            let (_, deferred) = enqueue_scan_scrapes(pool, items).await?;
+            for item in deferred {
+                if item
+                    .nfo_path
+                    .iter()
+                    .chain(&item.image_paths)
+                    .any(|path| changed_sidecars.contains(Path::new(path)))
+                {
+                    local_edits.insert(item.item_id);
+                }
+            }
+            Ok(())
+        };
         let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
         const BATCH: usize = 256;
         for chunk in self
@@ -150,35 +168,35 @@ impl MetadataWork {
             .chain(self.media_items.chunks(BATCH))
         {
             if cancelled() {
-                return Ok(());
+                return Ok(local_edits);
             }
             let items: Vec<_> = chunk
                 .iter()
                 .filter(|item| item.needs_durable_scrape(has_sources))
                 .map(|item| item.durable_scrape(library_id))
                 .collect();
-            enqueue_scrape_queue_items(pool, &items).await?;
+            enqueue(&items).await?;
         }
         if let Some(file) = &mut self.spool {
             let mut lines = BufReader::new(&mut *file).lines();
             let mut batch = Vec::with_capacity(BATCH);
             while let Some(line) = lines.next_line().await? {
                 if cancelled() {
-                    return Ok(());
+                    return Ok(local_edits);
                 }
                 let item: QueuedMetadataItem = serde_json::from_str(&line)?;
                 if item.needs_durable_scrape(has_sources) {
                     batch.push(item.durable_scrape(library_id));
                 }
                 if batch.len() == BATCH {
-                    enqueue_scrape_queue_items(pool, &batch).await?;
+                    enqueue(&batch).await?;
                     batch.clear();
                 }
             }
-            enqueue_scrape_queue_items(pool, &batch).await?;
+            enqueue(&batch).await?;
             file.rewind().await?;
         }
-        Ok(())
+        Ok(local_edits)
     }
 }
 
@@ -326,22 +344,21 @@ pub fn has_empty_local_artwork_slot(
         return false;
     }
     let media_type = media_type_for_item_type(item_type);
-    let has_backdrop = backdrop_image_tags
-        .as_array()
-        .is_some_and(|arr| !arr.is_empty());
-    local_image_paths.iter().any(|path| {
-        let Some(slot) = crate::scraper::local_image_type(media_type, media_path, path) else {
-            return false;
-        };
-        if slot == "Backdrop" {
-            !has_backdrop
-        } else {
+    let stored_backdrops = backdrop_image_tags.as_array().map_or(0, Vec::len);
+    !crate::scraper::local_artwork_candidates(
+        media_type,
+        media_path,
+        local_image_paths,
+        &[],
+        |kind| {
             image_tags
-                .get(slot)
+                .get(kind)
                 .and_then(serde_json::Value::as_str)
-                .is_none_or(str::is_empty)
-        }
-    })
+                .is_some_and(|tag| !tag.is_empty())
+        },
+        stored_backdrops,
+    )
+    .is_empty()
 }
 
 #[cfg(test)]
@@ -501,6 +518,22 @@ mod tests {
                 PathBuf::from("/media/movies/Inception/clearlogo.png"),
             ],
         ));
+    }
+
+    #[test]
+    fn multiple_backdrops_are_queued_only_when_a_local_slot_is_missing() {
+        let paths = ["Movie-fanart.jpg", "Movie-fanart1.jpg"].map(PathBuf::from);
+        let missing = |tags| {
+            has_empty_local_artwork_slot(
+                "Movie",
+                Some(Path::new("Movie.mkv")),
+                &serde_json::json!({"Primary": "poster"}),
+                &tags,
+                &paths,
+            )
+        };
+        assert!(missing(serde_json::json!(["first"])));
+        assert!(!missing(serde_json::json!(["first", "second"])));
     }
 
     #[test]

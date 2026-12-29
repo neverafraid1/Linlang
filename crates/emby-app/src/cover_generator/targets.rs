@@ -65,18 +65,11 @@ pub(super) fn build_target_summary(
 ) -> CoverTargetSummary {
     let target_key = format_cover_target_key(kind, id);
     let mut target_cfg = cfg.targets.get(&target_key).cloned().unwrap_or_default();
-    if cfg
-        .excluded_target_keys
-        .iter()
-        .any(|key| key == &target_key)
-    {
-        target_cfg.excluded = true;
-    }
+    target_cfg.excluded = cfg.is_excluded(&target_key);
 
     let has_primary_image = current_image_tag.is_some();
-    let is_generated_cover = current_image_tag.is_some()
-        && current_image_tag.as_deref() == target_cfg.last_generated_tag.as_deref();
-    let has_manual_cover = has_primary_image && !is_generated_cover;
+    let has_manual_cover = cfg.is_manual_cover(&target_key, current_image_tag.as_deref());
+    let is_generated_cover = has_primary_image && !has_manual_cover;
     let default_subtitle = default_english_subtitle_for_kind(&name, kind);
 
     CoverTargetSummary {

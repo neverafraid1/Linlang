@@ -2438,34 +2438,45 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     assert_eq!(mv_det["GenreItems"].as_array().unwrap().len(), 1);
     assert_eq!(mv_det["TagItems"].as_array().unwrap().len(), 1);
 
-    let genre_chip_id = mv_det["GenreItems"][0]["Id"].as_i64().unwrap();
-    let by_genre_chip: serde_json::Value = app
-        .get(&format!(
-            "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie&GenreIds={genre_chip_id}"
-        ))
-        .header("X-Emby-Token", &token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(by_genre_chip["Items"][0]["Id"], movie_pub);
-
-    let studio_chip_id = mv_det["Studios"][0]["Id"].as_i64().unwrap();
-    assert_ne!(studio_chip_id, 999888);
-    let by_studio_chip: serde_json::Value = app
-        .get(&format!(
-            "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie&StudioIds={studio_chip_id}"
-        ))
-        .header("X-Emby-Token", &token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(by_studio_chip["Items"][0]["Id"], movie_pub);
+    // A later title sorts first and contributes a different spelling of each
+    // label. Every emitted chip ID must still navigate to the same two titles.
+    let mut variant =
+        crate::common::empty_media_insert(format!("A Variant {suffix}"), "Movie", mv_lib);
+    variant.sort_name = Some("a variant".into());
+    variant.path = Some(format!("/media/rich_mv_{suffix}/variant.mkv"));
+    variant.genres = json!([format!("genrechip{suffix}")]);
+    variant.studios = json!([{"Name":format!("studiochip{suffix}")}]);
+    let variant_id = emby_db::repo::items::insert(&pool, &variant).await.unwrap();
+    let fetch = async |url: &str| {
+        let response = app.get_auth(url, &token).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        response.json::<serde_json::Value>().await.unwrap()
+    };
+    let other = fetch(&format!("/Users/{user_id}/Items/{variant_id}")).await;
+    for (field, filter) in [("GenreItems", "GenreIds"), ("Studios", "StudioIds")] {
+        let original = mv_det[field][0]["Id"].as_i64().unwrap();
+        let alternative = other[field][0]["Id"].as_i64().unwrap();
+        assert_ne!(original, 999888);
+        assert_ne!(original, alternative);
+        for chip in [original, alternative] {
+            let page = fetch(&format!(
+                "/Users/{user_id}/Items?Recursive=true&IncludeItemTypes=Movie&{filter}={chip}"
+            ))
+            .await;
+            let rows = page["Items"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{filter}={chip} -> {page}");
+            assert!(rows.iter().any(|row| row["Id"] == movie_pub));
+            let variant_public = variant_id.to_string();
+            assert!(rows.iter().any(|row| row["Id"] == variant_public));
+        }
+    }
+    for (route, name) in [("Studios", "StudioChip"), ("Genres", "GenreChip")] {
+        let page = fetch(&format!("/{route}?ParentId={mv_lib}")).await;
+        let detail = fetch(&format!("/{route}/{name}{suffix}?ParentId={mv_lib}")).await;
+        assert_eq!(page["TotalRecordCount"], 1, "{page}");
+        assert_eq!(detail["Name"], page["Items"][0]["Name"]);
+        assert_eq!(detail["Id"], page["Items"][0]["Id"]);
+    }
 
     // 2. PlaybackInfo external subtitle DeliveryMethod & DeliveryUrl
     let pb: serde_json::Value = app
@@ -2604,7 +2615,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
     let lib_det: serde_json::Value = lib_resp.json().await.unwrap();
     assert_eq!(lib_det["Type"], "CollectionFolder");
     assert_eq!(lib_det["CollectionType"], "movies");
-    assert_eq!(lib_det["ChildCount"], 1);
+    assert_eq!(lib_det["ChildCount"], 2); // original and spelling variant
 
     // 7. Unified server settings persist HardwareAcceleration, LAN discovery,
     // and scan delete protection in DB (no env var indirection)
@@ -2965,10 +2976,113 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
             }),
             "endpoint {endpoint} did not include {expected_name}: {body}"
         );
+        let filtered = client
+            .get(format!("{base_url}{endpoint}"))
+            .query(&[
+                ("ParentId", lib_pub.to_string()),
+                ("SearchTerm", expected_name.to_owned()),
+                ("EnableTotalRecordCount", "false".into()),
+                ("Limit", "1".into()),
+            ])
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(filtered["TotalRecordCount"], 0, "{endpoint}: {filtered}");
+        assert_eq!(filtered["Items"].as_array().unwrap().len(), 1, "{endpoint}");
+        assert!(
+            filtered["Items"][0]["Name"]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case(expected_name)
+        );
     }
 
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();
     emby_db::repo::users::delete(&pool, user_id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn remote_file_head_and_unsatisfiable_ranges_preserve_upstream_semantics()
+-> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use axum::{
+        Router,
+        http::{HeaderMap, Method, StatusCode, header},
+        response::IntoResponse,
+        routing::any,
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let target = format!("http://{}/origin.mkv", listener.local_addr()?);
+    let origin = Router::new().route(
+        "/origin.mkv",
+        any(|method: Method, headers: HeaderMap| async move {
+            if method == Method::HEAD {
+                return (StatusCode::OK, [(header::CONTENT_LENGTH, "6")]).into_response();
+            }
+            match headers.get(header::RANGE).and_then(|r| r.to_str().ok()) {
+                Some("bytes=6-") => (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    [(header::CONTENT_RANGE, "bytes */6")],
+                    "private provider error",
+                )
+                    .into_response(),
+                Some("bytes=2-") => (
+                    StatusCode::PARTIAL_CONTENT,
+                    [(header::CONTENT_RANGE, "bytes 2-5/6")],
+                    "cdef",
+                )
+                    .into_response(),
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, origin).await });
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let name = format!("relay-{}", uuid::Uuid::new_v4().simple());
+    let (user, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let library = insert_test_library(pool, &name, "movies").await;
+    let mut movie = empty_media_insert(name, "Movie", library);
+    movie.path = Some(format!("/media/relay/{library}.strm"));
+    movie.extra_data = json!({"StrmTarget":target});
+    let id = emby_db::repo::items::insert(pool, &movie).await?;
+    let path = format!("/Items/{id}/File");
+    let head = app
+        .client
+        .head(format!("{}{path}", app.base_url))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await?;
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "6");
+    assert!(head.bytes().await?.is_empty());
+    for url in [path, format!("/Videos/{id}/stream?Static=true")] {
+        let partial = app
+            .get_auth(&url, &token)
+            .header(header::RANGE, "bytes=2-")
+            .send()
+            .await?;
+        assert_eq!(partial.status(), 206);
+        assert_eq!(partial.headers()[header::CONTENT_RANGE], "bytes 2-5/6");
+        assert_eq!(partial.text().await?, "cdef");
+        let unsat = app
+            .get_auth(&url, &token)
+            .header(header::RANGE, "bytes=6-")
+            .send()
+            .await?;
+        assert_eq!(unsat.status(), 416);
+        assert_eq!(unsat.headers()[header::CONTENT_RANGE], "bytes */6");
+        assert!(unsat.bytes().await?.is_empty());
+    }
+    server.abort();
+    emby_db::repo::libraries::delete(pool, library).await?;
+    emby_db::repo::users::delete(pool, user).await?;
+    Ok(())
 }

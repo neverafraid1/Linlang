@@ -38,10 +38,10 @@ pub struct PageOptions<'a> {
 
 impl<'a> ListActor<'a> {
     pub async fn playlist(self, id: i64) -> Result<Playlist<'a>, ListAccessError> {
-        let row = playlists::get_by_id(self.service.db, id)
+        let owner = playlists::owner_id(self.service.db, id)
             .await?
             .ok_or(ListAccessError::MissingPlaylist)?;
-        if !self.is_admin && self.user_id != row.user_id {
+        if !self.is_admin && self.user_id != owner {
             return Err(ListAccessError::Forbidden(
                 "Cannot access another user's playlist",
             ));
@@ -95,12 +95,13 @@ impl Playlist<'_> {
             } => {
                 let access =
                     UserAccessContext::load(self.actor.service, self.actor.user_id).await?;
-                let moved = playlists::reorder_visible_with(
+                let moved = playlists::move_visible_entry(
                     db,
                     self.id,
+                    entry_id,
+                    visible_index,
                     &access.visible_library_ids,
                     access.visibility_policy(),
-                    |slots| reorder_visible_playlist_entries(slots, entry_id, visible_index),
                 )
                 .await?;
                 i32::from(moved)
@@ -112,20 +113,14 @@ impl Playlist<'_> {
         Ok(changed)
     }
 
-    pub async fn addition_keys(&self, ids: &[i64]) -> DbResult<(Vec<i64>, HashSet<i64>)> {
-        let pool = self.actor.service.db;
-        let entries = playlists::get_items(pool, self.id).await?;
-        let existing = entries.into_iter().map(|entry| entry.content_id).collect();
+    /// Use the same authorized, ordered expansion as a real append.
+    pub async fn addition_info(&self, ids: &[i64]) -> DbResult<(usize, bool)> {
         let expanded =
             expand_playlist_item_ids(self.actor.service, self.actor.user_id, ids).await?;
-        let keys = emby_db::repo::items::content_ids_for_versions(pool, &expanded).await?;
-        Ok((
-            expanded
-                .iter()
-                .filter_map(|id| keys.get(id).copied())
-                .collect(),
-            existing,
-        ))
+        let count = expanded.len();
+        let duplicates =
+            playlists::contains_any_version(self.actor.service.db, self.id, expanded).await?;
+        Ok((count, duplicates))
     }
 
     pub async fn page(&self, options: PageOptions<'_>) -> Result<PlaylistPage, ListAccessError> {
@@ -157,12 +152,14 @@ impl Playlist<'_> {
             limit,
         )
         .await?;
+        // COUNT(*) OVER () only travels on returned rows. An empty first page
+        // proves zero matches, but a zero limit or a past-end offset does not.
         let total = if let Some(entry) = entries.first() {
-            entry.total_record_count.try_into().unwrap_or(i32::MAX)
-        } else if limit > 0 {
+            entry.total_record_count
+        } else if start == 0 && limit > 0 {
             0
         } else {
-            let total: i64 = playlists::get_visible_item_count(
+            playlists::get_visible_item_count(
                 pool,
                 self.id,
                 &access.visible_library_ids,
@@ -171,9 +168,8 @@ impl Playlist<'_> {
                 access.policy_inclusive(),
             )
             .await?
-            .max(0);
-            total.try_into().unwrap_or(i32::MAX)
         };
+        let total = i32::try_from(total).unwrap_or(i32::MAX);
         let item_ids: Vec<i64> = entries.iter().map(|entry| entry.item_id).collect();
         let rows_by_id: HashMap<i64, _> = emby_db::repo::items::get_by_ids(pool, &item_ids)
             .await?
@@ -258,35 +254,6 @@ async fn expand_playlist_item_ids(
     Ok(expanded)
 }
 
-/// Reorder visible playlist entries while keeping every hidden / offline entry
-/// pinned at its exact persisted slot index.
-fn reorder_visible_playlist_entries(
-    slots: &[(i64, bool)],
-    moving_entry_id: i64,
-    new_visible_index: i32,
-) -> Option<Vec<i64>> {
-    let mut visible: Vec<_> = slots
-        .iter()
-        .filter_map(|&(id, allowed)| allowed.then_some(id))
-        .collect();
-    let from = visible.iter().position(|&id| id == moving_entry_id)?;
-    let to = (new_visible_index.max(0) as usize).min(visible.len() - 1);
-    if from == to {
-        return None;
-    }
-    let moved = visible.remove(from);
-    visible.insert(to, moved);
-    let mut reordered: Vec<_> = slots.iter().map(|&(id, _)| id).collect();
-    let visible_slots = slots
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &(_, allowed))| allowed.then_some(index));
-    for (slot, id) in visible_slots.zip(visible) {
-        reordered[slot] = id;
-    }
-    Some(reordered)
-}
-
 pub async fn playlist_detail_item(
     service: AccessService<'_>,
     server_id: &str,
@@ -316,10 +283,10 @@ pub async fn playlist_detail_item(
         server_id: Some(server_id.to_owned()),
         etag: Some(stable_tag(&format!(
             "playlist:{}:{}:{}",
-            playlist.id, playlist.created_at, playlist.name
+            playlist.id, playlist.date_modified, playlist.name
         ))),
         date_created: Some(emby_date(playlist.created_at)),
-        date_modified: Some(emby_date(playlist.created_at)),
+        date_modified: Some(emby_date(playlist.date_modified)),
         sort_name: Some(playlist.name.clone()),
         forced_sort_name: Some(playlist.name),
         media_type: playlist.media_type.or_else(|| Some("Video".into())),
@@ -397,42 +364,26 @@ pub async fn folders(
                 }
             })
     });
-    let sort_keys: HashMap<i64, String> = rows
-        .iter()
-        .map(|row| {
-            let key = if enable_pinyin_sort {
-                emby_core::chinese::pinyin_sort_key(&row.name, None)
-            } else {
-                row.name.to_lowercase()
-            };
-            (row.id, key)
-        })
-        .collect();
-    let sort_spec = emby_db::repo::items::SortSpec::parse(sort_by, sort_order);
-    let sort_by_date_created = sort_spec.is_primary_date_created();
-    let descending = sort_spec.primary_direction.is_descending();
-    rows.sort_by(|left, right| {
-        let left_key = sort_keys
-            .get(&left.id)
-            .map(String::as_str)
-            .unwrap_or(left.name.as_str());
-        let right_key = sort_keys
-            .get(&right.id)
-            .map(String::as_str)
-            .unwrap_or(right.name.as_str());
-        let ordering = if sort_by_date_created {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left_key.cmp(right_key))
+    let sort = emby_db::repo::items::SortSpec::parse(sort_by, sort_order);
+    use emby_db::repo::SortKey;
+    // Sort once, after filtering. A stable final ID keeps equal titles on
+    // separate pages even if PostgreSQL returns the rows in a different order.
+    rows.sort_by_cached_key(|row| {
+        let name = if enable_pinyin_sort {
+            emby_core::chinese::pinyin_sort_key(&row.name, None)
         } else {
-            left_key.cmp(right_key)
+            row.name.to_lowercase()
         };
-        if descending {
-            ordering.reverse()
-        } else {
-            ordering
-        }
+        let date = match sort.primary_key() {
+            SortKey::DateCreated => Some(row.created_at),
+            SortKey::DateModified => Some(row.date_modified),
+            _ => None,
+        };
+        (date, name, row.id)
     });
+    if sort.primary_direction.is_descending() {
+        rows.reverse();
+    }
     let total = i32::try_from(rows.len()).unwrap_or(i32::MAX);
     let start = start_index.max(0) as usize;
     let take = limit.unwrap_or(i64::MAX).max(0) as usize;
@@ -465,66 +416,10 @@ mod tests {
             Err(ListAccessError::Forbidden(_))
         ));
         let playlist = Playlist { actor, id: 12 };
+        assert_eq!(playlist.addition_info(&[]).await.unwrap(), (0, false));
         for action in [PlaylistEdit::Add(&[]), PlaylistEdit::RemoveEntries(&[])] {
             assert_eq!(playlist.edit(action).await.unwrap(), 0);
         }
         assert_eq!(media_cache.media_read_cache_epoch(), epoch);
-    }
-
-    #[test]
-    fn visible_playlist_reorder_pins_all_hidden_slots_across_all_small_permutations() {
-        // Explicit middle-offline example: [A(1), X_offline(2), B(3)] -> move A to visible index 1
-        let moved =
-            reorder_visible_playlist_entries(&[(1, true), (2, false), (3, true)], 1, 1).unwrap();
-        assert_eq!(moved, vec![3, 2, 1]);
-
-        // Exhaustively verify all 702 non-trivial visible moves for lengths 2..=6:
-        // every visible order matches remove/insert AND every hidden slot stays pinned!
-        let mut checked = 0usize;
-        for len in 2usize..=6 {
-            let all: Vec<i64> = (1..=len as i64).collect();
-            for mask in 1usize..(1usize << len) {
-                let visible: Vec<i64> = (0..len)
-                    .filter(|bit| (mask & (1 << bit)) != 0)
-                    .map(|bit| all[bit])
-                    .collect();
-                if visible.len() < 2 {
-                    continue;
-                }
-                let slots: Vec<_> = all.iter().map(|&id| (id, visible.contains(&id))).collect();
-                for from in 0..visible.len() {
-                    for to in 0..visible.len() {
-                        if from == to {
-                            assert!(
-                                reorder_visible_playlist_entries(&slots, visible[from], to as i32)
-                                    .is_none()
-                            );
-                            continue;
-                        }
-                        let reordered =
-                            reorder_visible_playlist_entries(&slots, visible[from], to as i32)
-                                .expect("distinct visible indices must produce reordered list");
-                        // Every hidden entry remains at its exact original slot index.
-                        for (idx, &entry) in all.iter().enumerate() {
-                            if (mask & (1 << idx)) == 0 {
-                                assert_eq!(reordered[idx], entry);
-                            }
-                        }
-                        // Visible subsequence matches expected move.
-                        let mut expected_vis = visible.clone();
-                        let item = expected_vis.remove(from);
-                        expected_vis.insert(to, item);
-                        let actual_vis: Vec<i64> = reordered
-                            .iter()
-                            .copied()
-                            .filter(|id| visible.contains(id))
-                            .collect();
-                        assert_eq!(actual_vis, expected_vis);
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 702);
     }
 }

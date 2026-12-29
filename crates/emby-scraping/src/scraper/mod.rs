@@ -24,13 +24,12 @@ use tracing::{debug, info, warn};
 use emby_core::metadata_fields::field_locked;
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
-    episode_catalog::{RemoteEpisodeCatalogEntry, replace_series_catalog},
+    episode_catalog::{RemoteEpisodeCatalogEntry, publish_scraped_catalog},
     images::{StagedImage, publish_scraped_image},
     items::{
-        AttachCanonicalOutcome, MediaItemUpdate, attach_version_to_existing_entity,
-        canonical_hierarchy_version_id, entity_id_for_version,
-        find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
-        propagate_season_name, propagate_series_name,
+        AttachCanonicalOutcome, MediaItemUpdate, MigrationWrite, attach_version_to_existing_entity,
+        entity_id_for_version, find_canonical_entity_row_by_provider,
+        find_scraped_episode_by_hierarchy,
     },
     people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
@@ -481,18 +480,7 @@ async fn persist_scrape(
                 || metadata_item_id != item_id,
         ));
     }
-    let hierarchy_item_id = canonical_hierarchy_version_id(pool, metadata_item_id)
-        .await?
-        .unwrap_or(metadata_item_id);
-    refresh_related_metadata(
-        session,
-        metadata_item_id,
-        hierarchy_item_id,
-        ordered_providers,
-        merged,
-        &update,
-    )
-    .await?;
+    refresh_related_metadata(session, write, ordered_providers, merged, &update).await;
     info!("Scraped '{}' successfully", name);
 
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
@@ -512,12 +500,11 @@ async fn persist_scrape(
 
 async fn refresh_related_metadata(
     session: &ScrapeSession<'_>,
-    metadata_item_id: i64,
-    hierarchy_item_id: i64,
+    write: MigrationWrite,
     ordered_providers: &[&ScrapeSource<'_>],
     merged: &MetadataResult,
     update: &MediaItemUpdate,
-) -> anyhow::Result<()> {
+) {
     let pool = session.pool;
     let name = session.name;
     let item_type = session.item_type;
@@ -525,7 +512,7 @@ async fn refresh_related_metadata(
     if update.people.is_some() {
         enqueue_person_enrichment(
             pool,
-            metadata_item_id,
+            write.version_id,
             merged,
             ordered_providers,
             session.cache_dir,
@@ -537,17 +524,11 @@ async fn refresh_related_metadata(
     if item_type == "Series"
         && !merged.lock_data
         && let Err(error) =
-            persist_series_episode_catalog(pool, hierarchy_item_id, ordered_providers, merged, lang)
+            persist_series_episode_catalog(pool, write.entity_id, ordered_providers, merged, lang)
                 .await
     {
         warn!("Failed to refresh remote episode catalogue for '{name}': {error}");
     }
-    match (item_type, update.name.as_deref()) {
-        ("Series", Some(title)) => propagate_series_name(pool, hierarchy_item_id, title).await?,
-        ("Season", Some(title)) => propagate_season_name(pool, hierarchy_item_id, title).await?,
-        _ => {}
-    }
-    Ok(())
 }
 
 fn metadata_update(
@@ -735,7 +716,7 @@ fn merged_lock_fields(existing: &[String], local: &[String]) -> Option<serde_jso
 
 async fn persist_series_episode_catalog(
     pool: &PgPool,
-    series_id: i64,
+    series_entity_id: i64,
     sources: &[&ScrapeSource<'_>],
     merged: &MetadataResult,
     language: &str,
@@ -759,18 +740,26 @@ async fn persist_series_episode_catalog(
             .and_then(catalog_for_replacement);
         match catalog {
             Ok(entries) => {
-                replace_series_catalog(pool, series_id, source.name, &entries).await?;
+                publish_scraped_catalog(
+                    pool,
+                    series_entity_id,
+                    source.name,
+                    provider_id_key,
+                    external_id,
+                    &entries,
+                )
+                .await?;
                 info!(
                     "Stored {} remote episode catalogue entries for series {} from {}",
                     entries.len(),
-                    series_id,
+                    series_entity_id,
                     source.name
                 );
                 return Ok(());
             }
             Err(error) => warn!(
                 "{} episode catalogue lookup failed for series {} (id={}): {error}",
-                source.name, series_id, external_id
+                source.name, series_entity_id, external_id
             ),
         }
     }

@@ -836,6 +836,21 @@ pub fn prune_orphaned_image_cache(
     pending.push(import_dir);
     let mut removed = 0;
     let mut bytes = 0_u64;
+    let mut prune = |path: &Path| -> std::io::Result<()> {
+        if normalized_referenced.contains(path)
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp"))
+        {
+            return Ok(());
+        }
+        if let Some(size) = emby_metadata::images::prune_unreferenced_image(path, cutoff)? {
+            removed += 1;
+            bytes = bytes.saturating_add(size);
+        }
+        Ok(())
+    };
     while let Some(directory) = pending.pop() {
         let dir_meta = match std::fs::symlink_metadata(&directory) {
             Ok(meta) => meta,
@@ -843,24 +858,7 @@ pub fn prune_orphaned_image_cache(
             Err(error) => return Err(error),
         };
         if dir_meta.is_file() {
-            if normalized_referenced.contains(&directory) {
-                continue;
-            }
-            let modified = match dir_meta.modified() {
-                Ok(m) => m,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if modified < cutoff {
-                match std::fs::remove_file(&directory) {
-                    Ok(()) => {
-                        removed += 1;
-                        bytes = bytes.saturating_add(dir_meta.len());
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
+            prune(&directory)?;
             continue;
         }
         if !dir_meta.is_dir() {
@@ -889,35 +887,8 @@ pub fn prune_orphaned_image_cache(
                 }
                 continue;
             }
-            if !file_type.is_file()
-                || normalized_referenced.contains(&path)
-                || path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.') && name.ends_with(".tmp"))
-            {
-                continue;
-            }
-            let metadata = match entry.metadata() {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            let modified = match metadata.modified() {
-                Ok(m) => m,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
-            };
-            if modified >= cutoff {
-                continue;
-            }
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    removed += 1;
-                    bytes = bytes.saturating_add(metadata.len());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            if file_type.is_file() {
+                prune(&path)?;
             }
         }
     }

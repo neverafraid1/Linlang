@@ -303,10 +303,15 @@ pub async fn require_image_owner_access_for_kind(
             }
             Err(not_found())
         }
-        Some(emby_core::state::MediaResourceKind::Genre) => Ok(ImageOwner {
-            storage_type: "Genre",
-            storage_id: id,
-        }),
+        Some(emby_core::state::MediaResourceKind::Genre) => {
+            emby_catalog::taxonomy::visible_genre_by_id(state.catalog_access(), user_id, id)
+                .await?
+                .ok_or_else(not_found)?;
+            Ok(ImageOwner {
+                storage_type: "Genre",
+                storage_id: id,
+            })
+        }
         Some(
             emby_core::state::MediaResourceKind::Playlist
             | emby_core::state::MediaResourceKind::Person,
@@ -411,11 +416,20 @@ pub fn backfill_dimensions(state: &Artwork, row: &StoredImage, (w, h): (u32, u32
     }
 }
 
-pub async fn clear_missing_portrait(state: &Artwork, identity: Option<&str>, path: &str) {
-    if let Some(key) = identity
-        && let Err(error) = people::clear_missing_local_image(&state.db, key, path).await
-    {
-        tracing::warn!(person = key, %error, "Cannot clear missing person image reference");
+pub async fn clear_missing_portrait(state: &Artwork, record: &emby_catalog::people::PersonRecord) {
+    let (Some(key), Some(path), Some(modified)) = (
+        record.person.id.as_deref(),
+        record.image_path.as_deref(),
+        record.date_modified,
+    ) else {
+        return;
+    };
+    match people::clear_missing_local_image(&state.db, key, path, modified).await {
+        Ok(true) => state.media_cache.invalidate_media_read_cache().await,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(person = key, %error, "Cannot clear missing person image reference")
+        }
     }
 }
 
@@ -579,25 +593,20 @@ impl Artwork {
         )
     }
     pub async fn prune_missing(&self, owner: ImageOwner, missing: &[StoredImage]) {
-        let mut removed = false;
-        for row in missing {
-            match images::delete_missing_file_record(
-                &self.db,
-                row.id,
-                &row.path,
-                owner.storage_type,
-                owner.storage_id,
-            )
-            .await
-            {
-                Ok(deleted) => removed |= deleted,
-                Err(error) => {
-                    tracing::warn!(image_id=row.id,%error,"Cannot remove stale image record")
-                }
+        let paths = missing.iter().map(|row| (row.id, row.path.clone()));
+        match images::delete_missing_file_records(
+            &self.db,
+            owner.storage_type,
+            owner.storage_id,
+            paths,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(_) => self.media_cache.invalidate_media_read_cache().await,
+            Err(error) => {
+                tracing::warn!(owner=owner.storage_id, %error, "Cannot remove stale image records")
             }
-        }
-        if removed {
-            self.media_cache.invalidate_media_read_cache().await;
         }
     }
     pub async fn change(

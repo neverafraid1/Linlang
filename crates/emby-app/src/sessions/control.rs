@@ -40,7 +40,7 @@ impl SessionActor<'_> {
     }
 
     pub async fn require_control(&self, pool: &PgPool, session_id: &str) -> AppResult<()> {
-        let row = sessions::get_by_id(pool, session_id)
+        let row = sessions::get_active_by_id(pool, session_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Session not found".into()))?;
         self.authorize(pool, &row).await
@@ -76,7 +76,7 @@ impl SessionUpdates {
     ) -> AppResult<()> {
         let lock = self.session_runtime_lock(id);
         let guard = lock.lock_owned().await;
-        let Some(row) = sessions::get_by_id(pool, id).await? else {
+        let Some(row) = sessions::get_active_by_id(pool, id).await? else {
             return match action {
                 SessionAction::Patch(_) | SessionAction::Replace(_) => Ok(()),
                 _ => Err(AppError::NotFound("Session not found".into())),

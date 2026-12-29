@@ -25,7 +25,7 @@ pub(super) async fn mark_favorite(
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
-        user_data::mark_favorite(state, auth, (user_id_str, id_str)).await?,
+        user_data::set_favorite(state, auth, (user_id_str, id_str), true).await?,
     ))
 }
 
@@ -35,7 +35,7 @@ pub(super) async fn unmark_favorite(
     Path((user_id_str, id_str)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
-        user_data::unmark_favorite(state, auth, (user_id_str, id_str)).await?,
+        user_data::set_favorite(state, auth, (user_id_str, id_str), false).await?,
     ))
 }
 

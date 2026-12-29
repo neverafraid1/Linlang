@@ -13,16 +13,15 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::access::{authorized_item_path_user_id, parse_emby_path_user_id};
 use crate::middleware::auth::AuthenticatedUser;
-use crate::routes::ensure_json_object;
-use emby_app::authentication::Accounts;
-
-const DISPLAY_PREFERENCES_KEY: &str = "DisplayPreferences";
-const EMBY_DISPLAY_PREFERENCES_KEY: &str = "__emby__";
+use emby_app::authentication::{
+    Accounts,
+    preferences::{DisplayPreferences, SortOrder},
+};
 
 pub fn router() -> Router<Accounts> {
     Router::new()
@@ -51,23 +50,18 @@ fn query_client(query: &DisplayPrefsQuery) -> Option<&str> {
     query.client.as_deref().filter(|value| !value.is_empty())
 }
 
-fn body_client(body: &Value) -> Option<&str> {
-    body.get("Client")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-}
-
-fn display_client_for_update<'a>(query: &'a DisplayPrefsQuery, body: &'a Value) -> &'a str {
-    query_client(query)
-        .or_else(|| body_client(body))
-        .unwrap_or("emby")
-}
-
-fn display_storage_key<'a>(id: &'a str, client: &str) -> &'a str {
-    if client.eq_ignore_ascii_case("emby") {
-        EMBY_DISPLAY_PREFERENCES_KEY
-    } else {
-        id
+fn display_client_for_update<'a>(
+    query: &'a DisplayPrefsQuery,
+    body: &'a Value,
+) -> ApiResult<&'a str> {
+    if let Some(client) = query_client(query) {
+        return Ok(client);
+    }
+    match body.get("Client") {
+        None | Some(Value::Null) => Ok("emby"),
+        Some(Value::String(s)) if s.is_empty() => Ok("emby"),
+        Some(Value::String(s)) => Ok(s),
+        _ => Err(ApiError::ValidationError("Client must be a string".into())),
     }
 }
 
@@ -85,93 +79,6 @@ fn display_response_id(state: &Accounts, id: &str, client: Option<&str>) -> Stri
     } else {
         id.to_string()
     }
-}
-
-fn display_preferences_object(configuration: &Value) -> Option<&Map<String, Value>> {
-    configuration
-        .get(DISPLAY_PREFERENCES_KEY)
-        .and_then(Value::as_object)
-}
-
-fn canonical_client_key(client: &str) -> &str {
-    if client.eq_ignore_ascii_case("emby") {
-        "emby"
-    } else {
-        client
-    }
-}
-
-fn stored_display_preferences<'a>(
-    configuration: &'a Value,
-    id: &str,
-    client: &str,
-) -> Option<&'a Map<String, Value>> {
-    let by_client = display_preferences_object(configuration)
-        .and_then(|preferences| preferences.get(display_storage_key(id, client)))
-        .and_then(Value::as_object)?;
-    by_client
-        .get(canonical_client_key(client))
-        .or_else(|| {
-            by_client
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(client))
-                .map(|(_, v)| v)
-        })
-        .and_then(Value::as_object)
-}
-
-fn string_map(value: Option<&Value>) -> Map<String, Value> {
-    value
-        .and_then(Value::as_object)
-        .map(|values| {
-            values
-                .iter()
-                .filter_map(|(key, value)| value.as_str().map(|value| (key.clone(), json!(value))))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn display_preferences_response(
-    state: &Accounts,
-    configuration: &Value,
-    id: &str,
-    client: Option<&str>,
-) -> Value {
-    let stored = client.and_then(|client| stored_display_preferences(configuration, id, client));
-    let mut result = Map::new();
-    result.insert("Id".into(), json!(display_response_id(state, id, client)));
-    result.insert(
-        "CustomPrefs".into(),
-        Value::Object(string_map(
-            stored.and_then(|value| value.get("CustomPrefs")),
-        )),
-    );
-
-    // The stock Emby Web preference record only persists custom preferences.
-    // Sort fields are accepted in the DTO but read back as the fixed default.
-    if !client.is_some_and(|value| value.eq_ignore_ascii_case("emby"))
-        && let Some(sort_by) = stored
-            .and_then(|value| value.get("SortBy"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-    {
-        result.insert("SortBy".into(), json!(sort_by));
-    }
-    let sort_order = if client.is_some_and(|value| value.eq_ignore_ascii_case("emby")) {
-        "Ascending"
-    } else {
-        stored
-            .and_then(|value| value.get("SortOrder"))
-            .and_then(Value::as_str)
-            .filter(|value| matches!(*value, "Ascending" | "Descending"))
-            .unwrap_or("Ascending")
-    };
-    result.insert("SortOrder".into(), json!(sort_order));
-    if let Some(client) = client {
-        result.insert("Client".into(), json!(client));
-    }
-    Value::Object(result)
 }
 
 fn request_user_id(auth: &AuthenticatedUser, requested_user_id: Option<&str>) -> ApiResult<Uuid> {
@@ -213,22 +120,21 @@ async fn get_display_preferences(
     Path(id): Path<String>,
     Query(query): Query<DisplayPrefsQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    let configuration = match display_preferences_user_id(&auth, query.user_id.as_deref())? {
-        Some(user_id) => state.configuration(user_id).await?,
-        None => json!({}),
+    let client = query_client(&query);
+    let mut prefs = match display_preferences_user_id(&auth, query.user_id.as_deref())? {
+        Some(user_id) => state.display_preferences(user_id, &id, client).await?,
+        None => DisplayPreferences::default(),
     };
-    Ok(Json(display_preferences_response(
-        &state,
-        &configuration,
-        &id,
-        query_client(&query),
-    )))
-}
-
-fn ensure_object_entry<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
-    ensure_json_object(value)
-        .entry(key.to_string())
-        .or_insert_with(|| json!({}))
+    if client.is_some_and(|key| key.eq_ignore_ascii_case("emby")) {
+        prefs.sort_by = None;
+        prefs.sort_order = SortOrder::Ascending;
+    }
+    let mut response = json!(prefs);
+    response["Id"] = json!(display_response_id(&state, &id, client));
+    if let Some(client) = client {
+        response["Client"] = json!(client);
+    }
+    Ok(Json(response))
 }
 
 async fn update_display_preferences(
@@ -244,26 +150,27 @@ async fn update_display_preferences(
             "Display preferences must be a JSON object".into(),
         ));
     }
-    let client = display_client_for_update(&query, &body);
-    let storage_key = display_storage_key(&id, client).to_string();
-    let stored = json!({
-        "CustomPrefs": Value::Object(string_map(body.get("CustomPrefs"))),
-        "SortBy": (!client.eq_ignore_ascii_case("emby"))
-            .then(|| body.get("SortBy").and_then(Value::as_str).filter(|value| !value.is_empty()))
-            .flatten(),
-        "SortOrder": (!client.eq_ignore_ascii_case("emby"))
-            .then(|| body.get("SortOrder").and_then(Value::as_str))
-            .flatten()
-            .filter(|value| matches!(*value, "Ascending" | "Descending"))
-            .unwrap_or("Ascending"),
-    });
-    let client_key = canonical_client_key(client).to_string();
+    let client = display_client_for_update(&query, &body)?;
+    let mut prefs = DisplayPreferences::default();
+    if let Some(custom) = body.get("CustomPrefs") {
+        prefs.custom_prefs = serde_json::from_value(custom.clone()).map_err(|_| {
+            ApiError::ValidationError("CustomPrefs must be a string dictionary".into())
+        })?;
+    }
+    // Stock Emby Web stores only CustomPrefs. Other clients keep their sort.
+    if !client.eq_ignore_ascii_case("emby") {
+        prefs.sort_by = match body.get("SortBy") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(key)) => (!key.is_empty()).then(|| key.clone()),
+            _ => return Err(ApiError::ValidationError("SortBy must be a string".into())),
+        };
+        if let Some(order) = body.get("SortOrder") {
+            prefs.sort_order = serde_json::from_value(order.clone())
+                .map_err(|_| ApiError::ValidationError("Invalid SortOrder".into()))?;
+        }
+    }
     state
-        .edit_configuration(user_id, move |configuration| {
-            let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
-            let by_id = ensure_object_entry(preferences, &storage_key);
-            ensure_json_object(by_id).insert(client_key, stored);
-        })
+        .edit_display_preferences(user_id, &id, client, |stored| *stored = prefs)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -274,13 +181,10 @@ async fn get_user_settings(
     Path(user_id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
     let user_id = user_settings_target_user_id(&auth, &user_id)?;
-    let configuration = state.configuration(user_id).await?;
-    // Emby's legacy UserSettings dictionary is the Emby Web display
-    // preference record's CustomPrefs map, not a separate configuration blob.
-    Ok(Json(Value::Object(string_map(
-        stored_display_preferences(&configuration, "usersettings", "emby")
-            .and_then(|preferences| preferences.get("CustomPrefs")),
-    ))))
+    let stored = state
+        .display_preferences(user_id, "usersettings", Some("emby"))
+        .await?;
+    Ok(Json(stored.custom_prefs))
 }
 
 async fn update_user_settings(
@@ -301,7 +205,7 @@ fn user_setting_value(value: &Value) -> String {
     value
         .as_str()
         .map(str::to_string)
-        .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default())
+        .unwrap_or_else(|| value.to_string())
 }
 
 async fn partial_update_user_settings(
@@ -316,13 +220,11 @@ async fn partial_update_user_settings(
         message: "Expected configuration type is UserSettings".into(),
     })?;
     state
-        .edit_configuration(user_id, |configuration| {
-            let preferences = ensure_object_entry(configuration, DISPLAY_PREFERENCES_KEY);
-            let emby_preferences = ensure_object_entry(preferences, EMBY_DISPLAY_PREFERENCES_KEY);
-            let emby_preferences = ensure_object_entry(emby_preferences, "emby");
-            let settings = ensure_json_object(ensure_object_entry(emby_preferences, "CustomPrefs"));
+        .edit_display_preferences(user_id, "usersettings", "emby", |prefs| {
             for (key, value) in patch {
-                settings.insert(key.clone(), json!(user_setting_value(value)));
+                prefs
+                    .custom_prefs
+                    .insert(key.clone(), user_setting_value(value));
             }
         })
         .await?;
@@ -334,28 +236,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_preferences_replace_invalid_entries_and_preserve_siblings() {
-        let mut config = json!({"DisplayPreferences": false, "Other": 42});
-        let prefs = ensure_object_entry(&mut config, DISPLAY_PREFERENCES_KEY);
-        ensure_json_object(prefs).insert("web".into(), json!({}));
-        assert_eq!(config["DisplayPreferences"], json!({"web": {}}));
-        assert_eq!(config["Other"], 42);
-    }
-
-    #[test]
     fn user_settings_values_are_serialized_as_strings() {
         assert_eq!(user_setting_value(&json!(1)), "1");
         assert_eq!(user_setting_value(&json!(true)), "true");
         assert_eq!(user_setting_value(&json!({})), "{}");
-    }
-
-    #[test]
-    fn emby_display_preferences_use_one_storage_key() {
-        assert_eq!(
-            display_storage_key("library", "emby"),
-            EMBY_DISPLAY_PREFERENCES_KEY
-        );
-        assert_eq!(display_storage_key("library", "jellyfin"), "library");
     }
 
     #[test]
@@ -377,25 +261,6 @@ mod tests {
             display_preferences_user_id(&auth, Some("not-an-id")),
             Err(ApiError::PlainText { .. })
         ));
-    }
-
-    #[test]
-    fn emby_display_preferences_lookup_is_case_insensitive_for_client_key() {
-        let config = json!({
-            "DisplayPreferences": {
-                "__emby__": {
-                    "emby": {
-                        "CustomPrefs": { "theme": "dark" }
-                    }
-                }
-            }
-        });
-        let found = stored_display_preferences(&config, "usersettings", "Emby");
-        assert!(
-            found.is_some(),
-            "Looking up client='Emby' must match stored lowercase 'emby' preferences"
-        );
-        assert_eq!(found.unwrap()["CustomPrefs"]["theme"], "dark");
     }
 
     #[test]

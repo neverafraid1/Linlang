@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
-    models::{CollectionRow, LibraryRow},
+    models::{CollectionRow, LibraryRow, MediaItemRow},
     repo::items::ItemQuery,
 };
 use tokio::sync::OnceCell;
@@ -41,11 +41,29 @@ pub(crate) fn apply_library_item_type(query: &mut ItemQuery, library_type: &str,
 
 use crate::{
     browse::Browse,
-    browse::access::visible_library_ids,
+    browse::access::{UserAccessContext, visible_library_ids},
     resource_ids::{
         NONEXISTENT_MEDIA_ID, parse_optional_parent_id, resolve_media_resource_kind_cached,
     },
 };
+
+pub(super) async fn visible_tv_folder(
+    state: &Browse,
+    id: i64,
+    access: &UserAccessContext,
+) -> AppResult<Option<MediaItemRow>> {
+    let rows = emby_db::repo::items::get_visible_by_ids_projected(
+        &state.db,
+        &[id],
+        true,
+        access.visibility_policy(),
+    )
+    .await?;
+    Ok(rows.into_iter().find(|row| {
+        matches!(row.r#type.as_str(), "Series" | "Season")
+            && access.visible_library_ids.contains(&row.library_id)
+    }))
+}
 
 /// Keep the resource kind and library lookup (including confirmed misses)
 /// stable across cache admission, BoxSets dispatch and the item query.

@@ -120,6 +120,7 @@ impl ServiceFactory {
 
     pub fn scrobble_context(&self) -> crate::scrobble::ScrobbleContext {
         crate::scrobble::ScrobbleContext {
+            jobs: self.jobs.clone(),
             db: self.db.clone(),
             media_cache: self.media_cache.clone(),
             authorization: self.authorization.clone(),

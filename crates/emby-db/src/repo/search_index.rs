@@ -25,17 +25,9 @@ pub fn entity_search_and_sort_keys(
     sort_name: Option<&str>,
     extra_data: &Value,
 ) -> (String, String) {
-    let series_name = extra_data.get("SeriesName").and_then(Value::as_str);
-    let season_name = extra_data.get("SeasonName").and_then(Value::as_str);
+    // TV labels belong to the parent. Indexing them here bypasses its visibility policy.
     let parsed_name = extra_data.get("ParsedName").and_then(Value::as_str);
-    let search_text = build_search_tokens(&[
-        Some(name),
-        original_title,
-        sort_name,
-        series_name,
-        season_name,
-        parsed_name,
-    ]);
+    let search_text = build_search_tokens(&[Some(name), original_title, sort_name, parsed_name]);
     let sort_key = pinyin_sort_key(name, sort_name);
     (search_text, sort_key)
 }
@@ -159,8 +151,6 @@ pub async fn backfill_search_indexes(
             sources.push(json!({
                 "original_title": row.original_title,
                 "sort_name": row.sort_name,
-                "SeriesName": row.extra_data.get("SeriesName"),
-                "SeasonName": row.extra_data.get("SeasonName"),
                 "ParsedName": row.extra_data.get("ParsedName"),
             }));
         }
@@ -180,8 +170,6 @@ pub async fn backfill_search_indexes(
                  AND target.name = updates.src_name
                  AND target.original_title IS NOT DISTINCT FROM (updates.src ->> 'original_title')
                  AND target.sort_name IS NOT DISTINCT FROM (updates.src ->> 'sort_name')
-                 AND COALESCE(target.extra_data -> 'SeriesName', 'null'::jsonb) = (updates.src -> 'SeriesName')
-                 AND COALESCE(target.extra_data -> 'SeasonName', 'null'::jsonb) = (updates.src -> 'SeasonName')
                  AND COALESCE(target.extra_data -> 'ParsedName', 'null'::jsonb) = (updates.src -> 'ParsedName')
                  AND ($6::boolean OR target.pinyin_sort_name = '' OR target.search_text = '')
                  AND (

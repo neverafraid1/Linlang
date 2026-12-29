@@ -80,10 +80,11 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let library = insert_test_library(&pool, "Person fallback", "movies").await;
+    let other_library = insert_test_library(&pool, "Restricted credits", "movies").await;
     let username = format!("person-page-{library}");
     let policy = json!({
-        "EnableAllFolders": false, "EnabledFolders": [library.to_string()],
-        "EnableAllDevices": true
+        "EnableAllFolders": false, "EnabledFolders": [library.to_string(), other_library.to_string()],
+        "EnableAllDevices": true, "BlockedTags": ["hidden"]
     });
     let user = users::insert(&pool, &username, "", &policy, &json!({})).await?;
     let token = app.authenticate_token(&username, &username).await;
@@ -105,6 +106,11 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
             .collect::<Vec<_>>()
     );
     items::insert(&pool, &movie).await?;
+    let mut hidden = empty_media_insert("Hidden film".into(), "Movie", other_library);
+    hidden.path = Some(format!("/media/{other_library}/hidden.mkv"));
+    hidden.tags = json!(["Hidden"]);
+    hidden.people = movie.people.clone();
+    items::insert(&pool, &hidden).await?;
     for (name, year) in [
         ("Alice", 1999),
         ("Bravo", 2000),
@@ -146,6 +152,35 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
     assert_eq!(response_names(&favorites), ["Alice"]);
     assert!(favorites["Items"][0].get("UserData").is_none());
 
+    // Explicit IDs keep input order, but never bypass the ordinary profile,
+    // user or credit predicates. A visible credit elsewhere cannot satisfy ParentId.
+    let alice = id("Alice");
+    let bravo = id("Bravo");
+    for route in [
+        persons.as_str(),
+        "/Items?Recursive=true&IncludeItemTypes=Person",
+    ] {
+        let url = format!("{route}&Ids={bravo},{alice},{bravo}");
+        let page = fetch(&url).await;
+        assert_eq!(response_names(&page), ["Bravo", "Alice"], "{page}");
+        assert_eq!(page["TotalRecordCount"], 2);
+        for (filter, expected) in [
+            ("IsFavorite=true".to_owned(), vec!["Alice"]),
+            ("IsFavorite=false".to_owned(), vec!["Bravo"]),
+            ("SearchTerm=Ali".to_owned(), vec!["Alice"]),
+            ("IsMovie=false".to_owned(), vec![]),
+            ("HasSubtitles=true".to_owned(), vec![]),
+            (format!("ExcludeItemIds={bravo}"), vec!["Alice"]),
+            (format!("ParentId={other_library}"), vec![]),
+            (
+                format!("ParentId={library}&StartIndex=1&Limit=1"),
+                vec!["Alice"],
+            ),
+        ] {
+            let page = fetch(&format!("{url}&{filter}")).await;
+            assert_eq!(response_names(&page), expected, "{url}&{filter} -> {page}");
+        }
+    }
     // The first two people precede the movie. Offset belongs to the merged
     // list, and missing years sort last even when there is no limit.
     let mixed = "/Items?Recursive=true&IncludeItemTypes=Movie,Person&SortBy=ProductionYear,Name&StartIndex=2";
@@ -158,6 +193,7 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
         ["Baker", "Charlie", "Delta", "Echo"]
     );
     users::delete(&pool, user).await?;
+    libraries::delete(&pool, other_library).await?;
     libraries::delete(&pool, library).await?;
     Ok(())
 }
@@ -368,6 +404,11 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     let alice_id = series_alice.id.to_string();
     let searched_b = fetch_persons(&format!("&ParentId={lib_b}&SearchTerm=Alice&Limit=1")).await;
     assert_eq!(searched_b["TotalRecordCount"], 1);
+    let blank = fetch_persons(&format!(
+        "&ParentId={lib_b}&SearchTerm=Alice&Limit=1&IncludeItemTypes=,"
+    ))
+    .await;
+    assert_eq!(blank, searched_b);
     for page in [&parent_b, &series_only, &searched_b] {
         assert_eq!(page["Items"][0]["Id"], alice_id, "{page}");
         assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], true);
@@ -376,22 +417,102 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         assert_ne!(page["Items"][0]["Id"], alice_id);
         assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], false);
     }
-    let detail = app
-        .client
-        .get(format!(
-            "{}/Persons/Alice?UserId={user_id}&ParentId={lib_b}",
-            app.base_url
-        ))
-        .header("X-Emby-Token", &token)
+    let read_person = async |path: &str| {
+        app.get(path)
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let by_name = format!("/Persons/Alice?UserId={user_id}&ParentId={lib_b}");
+    let by_id = format!("/Users/{user_id}/Items/{alice_id}");
+    let detail = read_person(&by_name).await;
+    let item = read_person(&by_id).await;
+    assert_eq!(detail["Id"], alice_id);
+    assert_eq!(detail["DateModified"], item["DateModified"]);
+    assert_eq!(detail["Etag"], item["Etag"]);
+
+    // Changing only the biography revises the profile, not its credits or identity.
+    people::complete_metadata_refresh(
+        &pool,
+        &series_key,
+        "Alice",
+        Some("Updated profile"),
+        &json!({}),
+        &json!([]),
+        None,
+        &json!([]),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let refreshed = read_person(&by_name).await;
+    let refreshed_item = read_person(&by_id).await;
+    assert_eq!(refreshed["DateCreated"], detail["DateCreated"]);
+    assert_eq!(refreshed_item["DateCreated"], item["DateCreated"]);
+    assert_ne!(refreshed["DateModified"], detail["DateModified"]);
+    assert_ne!(refreshed["Etag"], detail["Etag"]);
+    for key in ["Id", "DateModified", "Etag", "Overview"] {
+        assert_eq!(refreshed[key], refreshed_item[key]);
+    }
+    assert_eq!(refreshed["Id"], alice_id);
+    assert_eq!(refreshed["Overview"], "Updated profile");
+    // Portrait identity follows the scoped detail, including indexed HEAD.
+    let portrait = |path: String, head: bool| {
+        let request = if head {
+            app.client.head(format!("{}{path}", app.base_url))
+        } else {
+            app.get(&path)
+        };
+        let request = request.header("X-Emby-Token", &token);
+        async move {
+            let response = request.send().await.unwrap().error_for_status().unwrap();
+            response.headers()["etag"].clone()
+        }
+    };
+    let expected = portrait(format!("/Items/{alice_id}/Images/Primary"), false).await;
+    assert_eq!(
+        portrait(
+            format!("/Persons/Alice/Images/Primary?ParentId={lib_b}"),
+            false
+        )
+        .await,
+        expected
+    );
+    assert_eq!(
+        portrait(
+            "/Persons/Alice/Images/Primary/0?IncludeItemTypes=Series".into(),
+            true
+        )
+        .await,
+        expected
+    );
+    assert_ne!(
+        portrait(
+            format!("/Persons/Alice/Images/Primary?ParentId={lib_a}"),
+            false
+        )
+        .await,
+        expected
+    );
+    assert_eq!(
+        app.get_auth(
+            &format!("/Persons/Alice/Images/Primary?ParentId={lib_hidden}"),
+            &token
+        )
         .send()
         .await
         .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    assert_eq!(detail["Id"], alice_id);
+        .status(),
+        404
+    );
     assert_eq!(detail["UserData"]["IsFavorite"], true);
 
     for args in ["&Limit=0", "&StartIndex=1&Limit=1"] {
@@ -409,10 +530,16 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         .await
         .unwrap();
     assert_eq!(fast_total, 5);
-    let fast_page = taxonomy::list_person_page_fast(&pool, &visible, false, 1, 2)
+    let fast_page = taxonomy::list_person_rows_page_fast(&pool, &visible, false, 1, 2)
         .await
         .unwrap();
-    assert_eq!(fast_page, vec!["Bravo", "Charlie"]);
+    assert_eq!(
+        fast_page
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Bravo", "Charlie"]
+    );
     let video_types = ["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
     let scoped_empty_page = taxonomy::list_person_page_scoped(
         &pool,
@@ -503,6 +630,18 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         .await
         .unwrap();
     assert_eq!(alias["Id"], detail_body["Id"]);
+    assert_eq!(
+        portrait(
+            format!("/Persons/Charlie/Images/Primary?ParentId={lib_a}"),
+            false
+        )
+        .await,
+        portrait(
+            format!("/Items/{}/Images/Primary", alias["Id"].as_str().unwrap()),
+            false
+        )
+        .await
+    );
 
     // Cleanup test fixtures.
     users::delete(&pool, user_id_2).await.unwrap();
@@ -622,7 +761,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 let mut conn = capture.acquire().await.unwrap();
                 conn.clear_cached_statements().await.unwrap();
             }
-            let page = taxonomy::list_person_page_fast(&capture, &visible, descending, 0, 50)
+            let page = taxonomy::list_person_rows_page_fast(&capture, &visible, descending, 0, 50)
                 .await
                 .unwrap();
             assert_eq!(page.len(), 50, "{label} must return 50 names");
@@ -663,7 +802,14 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             for needed in ["people", "person_credits", "media_entities"] {
                 assert!(relations.contains(&needed), "{label}: {plan:#}");
             }
-            for unnecessary in ["media_versions", "person_provider_ids", "images"] {
+            assert!(
+                nodes
+                    .iter()
+                    .filter(|node| node["Relation Name"] == "person_provider_ids")
+                    .all(|node| node["Actual Loops"].as_f64().is_some_and(|n| n <= 50.0)),
+                "{label}: {plan:#}"
+            );
+            for unnecessary in ["media_versions", "images"] {
                 assert!(!relations.contains(&unnecessary), "{label}: {plan:#}");
             }
             assert!(

@@ -402,8 +402,8 @@ async fn movie_quality_upgrade_and_cross_library_preserve_user_state_collections
         &pool,
         user_id,
         id_1080,
-        40_000_000_000,
-        false,
+        Some(40_000_000_000),
+        Some(false),
         Some(2),
     )
     .await
@@ -500,7 +500,7 @@ async fn movie_quality_upgrade_and_cross_library_preserve_user_state_collections
 /// 2. IMDb-only history -> recovered automatically when re-ingested with TMDB+IMDb.
 /// 3. Manual re-identification (Movie A -> Movie B) does NOT leak A's watch state onto B.
 /// 4. Metadata reset reverts to fallback without destroying provider watch history.
-/// 5. Batch `mark_played_many` / `mark_unplayed_many` deduplicate sibling versions cleanly.
+/// 5. Batch `set_played_many` deduplicate sibling versions cleanly.
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_and_reset() {
@@ -539,8 +539,8 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
         &pool,
         user_id,
         m1_id,
-        12_345_678,
-        false,
+        Some(12_345_678),
+        Some(false),
         Some(1),
     )
     .await
@@ -710,7 +710,7 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
     assert!(m_a_state.played);
     assert!(m_a_state.is_favorite);
 
-    // 5. Batch mark_played_many / mark_unplayed_many with two versions of same entity
+    // 5. Batch set_played_many with two versions of same entity
     let mut sib1 = empty_media_insert("Twin".into(), "Movie", lib_id);
     sib1.path = Some(format!("/tmp/lifecycle/{suffix}/twin-1080p.mkv"));
     sib1.source_group = Some(format!("twin-grp-{suffix}"));
@@ -719,9 +719,14 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
     sib2.path = Some(format!("/tmp/lifecycle/{suffix}/twin-4k.mkv"));
     sib2.source_group = Some(format!("twin-grp-{suffix}"));
     let sib2_id = emby_db::repo::items::insert(&pool, &sib2).await.unwrap();
-    emby_db::repo::playstate::mark_played_many(&pool, user_id, &[sib1_id, sib2_id], Utc::now())
-        .await
-        .unwrap();
+    emby_db::repo::playstate::set_played_many(
+        &pool,
+        user_id,
+        &[sib1_id, sib2_id],
+        Some(Utc::now()),
+    )
+    .await
+    .unwrap();
     assert!(
         emby_db::repo::playstate::get(&pool, user_id, sib2_id)
             .await
@@ -729,7 +734,7 @@ async fn user_data_key_lifecycle_promotion_alias_recovery_reidentify_isolation_a
             .unwrap()
             .played
     );
-    emby_db::repo::playstate::mark_unplayed_many(&pool, user_id, &[sib1_id, sib2_id])
+    emby_db::repo::playstate::set_played_many(&pool, user_id, &[sib1_id, sib2_id], None)
         .await
         .unwrap();
     assert!(
@@ -839,7 +844,8 @@ async fn seaorm_manual_reidentify_isolates_history_while_version_merge_absorbs_s
     movie.path = Some(format!("/media/{suffix}/alternate.mkv"));
     movie.provider_ids = json!({});
     let (secondary, orphan, _) = items::insert_with_status(&pool, &movie).await?;
-    playstate::update_from_user_data(&pool, user, secondary, 123_456, false, Some(1)).await?;
+    playstate::update_from_user_data(&pool, user, secondary, Some(123_456), Some(false), Some(1))
+        .await?;
     let collection = collections::insert_with_items(
         &pool,
         &format!("Versions {suffix}"),
@@ -3839,9 +3845,9 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
 ///   `attach_version_to_existing_entity` waits -> returns `TargetChanged` with ZERO version move!
 /// - P1-9: Multi-version Episode split (`update_tv_episode_structure`) concurrently against parent Series
 ///   `update_metadata` produces ZERO `40P01` deadlock!
-/// - P1-10a: Cross-library `mark_played_many` (`K1 < K2`, only `K2` exists!) concurrently against
+/// - P1-10a: Cross-library `set_played_many` (`K1 < K2`, only `K2` exists!) concurrently against
 ///   `update_metadata` migrating `K1` and `K2` produces ZERO deadlock!
-/// - P1-10b: Concurrent `collections::add_items` & `upsert_imported` (removing member) against key migration
+/// - P1-10b: Concurrent `collections::change_members` & `upsert_imported` (removing member) against key migration
 ///   produces ZERO deadlock and ZERO resurrection of removed members!
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
@@ -4097,7 +4103,7 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         r_series.expect("Parent Series update must NOT deadlock against Episode split");
     }
 
-    // ── P1-10a: Cross-library `mark_played_many` (K1 missing, K2 exists!) vs ONE single
+    // ── P1-10a: Cross-library `set_played_many` (K1 missing, K2 exists!) vs ONE single
     // Series transaction migrating BOTH K1 and K2 simultaneously (15 rounds)
     for round in 0..15 {
         let ser_tmdb = random_numeric_id(445 + round);
@@ -4135,8 +4141,8 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
             &pool,
             user_id,
             b_eps[1],
-            1_000,
-            false,
+            Some(1_000),
+            Some(false),
             Some(1),
         )
         .await
@@ -4168,10 +4174,10 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
             ..Default::default()
         };
         let (r_batch, r_mig) = tokio::join!(
-            emby_db::repo::playstate::mark_played_many(&pool, user_id, &b_eps, Utc::now()),
+            emby_db::repo::playstate::set_played_many(&pool, user_id, &b_eps, Some(Utc::now())),
             emby_db::repo::items::update_metadata(&pool, ser_a_id, &upgrade_series),
         );
-        r_batch.expect("Cross-library batch mark_played_many must not deadlock");
+        r_batch.expect("Cross-library batch set_played_many must not deadlock");
         r_mig.expect("Single-tx multi-key Series migration K1+K2 must not deadlock");
 
         for &ep_id in &b_eps {
@@ -6235,13 +6241,25 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
         .await
         .unwrap()
         .unwrap();
+    let mut observation =
+        items::get_scanner_items_by_paths(&pool, lib, std::slice::from_ref(&initial))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
     let stale = [
         (first, Some(initial.clone())),
         (second, Some(missing.clone())),
     ];
     let ((), result) = tokio::join!(
         commit_after_peer_blocks(writer),
-        items::stage_planned_versions(&pool, &pinned, &stale, items::RemovalScope::Group(entity))
+        items::stage_planned_versions(
+            &pool,
+            &pinned,
+            &stale,
+            items::RemovalScope::Group(entity),
+            Default::default()
+        )
     );
     assert!(matches!(result, Err(emby_db::DbError::Conflict(_))));
     assert!(items::get_by_id(&pool, second).await.unwrap().is_some());
@@ -6259,10 +6277,67 @@ async fn scanner_skips_renamed_versions_and_replaces_paths_atomically() {
         items::delete_many_matching_paths(&pool, &pinned, &candidates)
     );
     assert!(matches!(rejected, Err(emby_db::DbError::Conflict(_))));
+    let stale_library_file =
+        items::get_scanner_items_by_paths(&pool, lib, std::slice::from_ref(&missing))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+    assert!(matches!(
+        items::replace_scanned_version(&pool, &pinned, &stale_library_file, &row).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
     assert!(items::get_by_id(&pool, second).await.unwrap().is_some());
     let pinned = emby_db::repo::libraries::get_by_id(&pool, lib)
         .await
         .unwrap()
+        .unwrap();
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")
+        .bind(first)
+        .bind(&renamed)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let mut observed =
+        items::get_scanner_items_by_paths(&pool, lib, std::slice::from_ref(&intermediate))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+    // A path change wins even if it commits while the scanner waits for this row.
+    let attempted = || items::ScanUpdate {
+        display_name: Some("Lost title".into()),
+        new_target: Some("lost".into()),
+        replace_content: true,
+        ..Default::default()
+    };
+    assert!(
+        observation
+            .apply_scan(&pool, attempted())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ((), result) = tokio::join!(
+        commit_after_peer_blocks(writer),
+        observed.apply_scan(&pool, attempted())
+    );
+    assert!(result.unwrap().is_none());
+    let current = items::get_by_id(&pool, first).await.unwrap().unwrap();
+    assert_eq!(current.path.as_ref(), Some(&renamed));
+    assert_eq!(current.name, "Movie");
+    assert!(current.strm_target.is_none());
+    assert_eq!(current.content_revision, 0);
+    let mut rebuild = empty_media_insert("Rebuild".into(), "Movie", lib);
+    rebuild.path = Some(intermediate.clone());
+    assert!(matches!(
+        items::replace_scanned_version(&pool, &pinned, &observed, &rebuild).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    // Repeat the blocked move against deletion too, independently of the scan update.
+    items::update_version_path(&pool, first, &intermediate)
+        .await
         .unwrap();
     let mut writer = pool.begin().await.unwrap();
     sqlx::query("UPDATE media_versions SET path = $2 WHERE id = $1")

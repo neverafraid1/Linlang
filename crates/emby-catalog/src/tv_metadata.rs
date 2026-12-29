@@ -81,7 +81,8 @@ pub async fn attach_tv_folder_metadata_for_projection(
                     || allowed.contains("ParentLogoImageTag")
                     || allowed.contains("ParentBackdropItemId")
                     || allowed.contains("ParentThumbImageTag")))
-                || allowed.contains("SeriesName"))
+                || allowed.contains("SeriesName")
+                || allowed.contains("SeasonName"))
         {
             need_parent_artwork = true;
         }
@@ -93,7 +94,7 @@ pub async fn attach_tv_folder_metadata_for_projection(
         }
     }
     if need_parent_artwork {
-        attach_parent_series_artwork(pool, items, preloaded_series).await?;
+        attach_tv_parents(pool, items, preloaded_series, policy).await?;
     }
     if !need_path && !need_people && !need_backdrops {
         return Ok(());
@@ -207,68 +208,80 @@ async fn fill_missing_folder_metadata(
     Ok(())
 }
 
-/// Batch-inherit parent Series artwork (`SeriesPrimaryImageTag`, `ParentLogo*`,
-/// `ParentBackdrop*`, `ParentThumb*`) onto Season and Episode DTOs so artwork
-/// updates on a Series propagate immediately without stale `extra_data` copies.
-async fn attach_parent_series_artwork(
+// The caller has already authorized a preloaded show. An explicit SeasonId
+// can select another show, so match each parent by its actual public ID.
+async fn attach_tv_parents(
     pool: &PgPool,
     items: &mut [BaseItemDto],
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<()> {
-    let mut series_ids: Vec<i64> = Vec::new();
-    for item in items.iter() {
-        if !matches!(item.item_type.as_deref(), Some("Season" | "Episode")) {
-            continue;
-        }
-        let missing_any = item.series_primary_image_tag.is_none()
-            || item.parent_logo_image_tag.is_none()
-            || item.parent_backdrop_item_id.is_none()
-            || item.parent_backdrop_image_tags.is_empty()
-            || item.parent_thumb_image_tag.is_none()
-            || item.series_name.is_none();
-        if !missing_any {
-            continue;
-        }
-        if let Some(series_id) = item.series_id.as_deref().and_then(parse_media_id) {
-            series_ids.push(series_id);
-        }
-    }
-    if series_ids.is_empty() {
-        return Ok(());
-    }
-    series_ids.sort_unstable();
-    series_ids.dedup();
-
-    type SeriesArtworkInfo = (String, HashMap<String, String>, Vec<String>);
-    let mut series_by_id: HashMap<i64, SeriesArtworkInfo> = HashMap::new();
-    if let Some(series_row) = preloaded_series.filter(|row| row.r#type == "Series")
-        && series_ids.binary_search(&series_row.id).is_ok()
+    let restricted = policy.is_restricted();
+    let preloaded = preloaded_series.filter(|row| row.r#type == "Series");
+    let mut ids = HashSet::new();
+    for item in items
+        .iter()
+        .filter(|item| matches!(item.item_type.as_deref(), Some("Season" | "Episode")))
     {
-        let image_tags: HashMap<String, String> =
-            serde_json::from_value(series_row.image_tags.clone()).unwrap_or_default();
-        let backdrops: Vec<String> =
-            serde_json::from_value(series_row.backdrop_image_tags.clone()).unwrap_or_default();
-        series_by_id.insert(
-            series_row.id,
-            (series_row.name.clone(), image_tags, backdrops),
-        );
-    }
-    series_ids.retain(|id| !series_by_id.contains_key(id));
-    if !series_ids.is_empty() {
-        let series_rows =
-            emby_db::repo::items::get_by_ids_projected(pool, &series_ids, true).await?;
-        for row in series_rows {
-            let image_tags: HashMap<String, String> =
-                serde_json::from_value(row.image_tags).unwrap_or_default();
-            let backdrops: Vec<String> =
-                serde_json::from_value(row.backdrop_image_tags).unwrap_or_default();
-            series_by_id.insert(row.id, (row.name, image_tags, backdrops));
+        if let Some(id) = item.series_id.as_deref().and_then(parse_media_id)
+            && preloaded.is_none_or(|row| row.id != id)
+        {
+            ids.insert(id);
+        }
+        if restricted
+            && item.item_type.as_deref() == Some("Episode")
+            && item.season_name.is_some()
+            && let Some(id) = item.season_id.as_deref().and_then(parse_media_id)
+        {
+            ids.insert(id);
         }
     }
-
-    for item in items.iter_mut() {
-        if !matches!(item.item_type.as_deref(), Some("Season" | "Episode")) {
-            continue;
+    let rows = emby_db::repo::items::get_visible_by_ids_projected(
+        pool,
+        &ids.into_iter().collect::<Vec<_>>(),
+        true,
+        policy,
+    )
+    .await?;
+    let mut series_by_id = HashMap::new();
+    let mut season_names = HashMap::new();
+    for row in rows.iter().chain(preloaded) {
+        match row.r#type.as_str() {
+            "Season" => {
+                season_names.insert(row.id, &row.name);
+            }
+            "Series" => {
+                let tags: HashMap<String, String> = serde_json::from_value(row.image_tags.clone())
+                    .map_err(|err| {
+                        emby_db::DbError::InternalError(format!("Invalid series image tags: {err}"))
+                    })?;
+                let backdrops: Vec<String> =
+                    serde_json::from_value(row.backdrop_image_tags.clone()).map_err(|err| {
+                        emby_db::DbError::InternalError(format!("Invalid series backdrops: {err}"))
+                    })?;
+                series_by_id.insert(row.id, (&row.name, tags, backdrops));
+            }
+            _ => {}
+        }
+    }
+    for item in items
+        .iter_mut()
+        .filter(|item| matches!(item.item_type.as_deref(), Some("Season" | "Episode")))
+    {
+        if restricted {
+            // Never trust a copied parent field before checking the source.
+            clear_series_metadata(item);
+        }
+        // The catalog already supplies current titles. Only restricted viewers
+        // require a separate check that the season itself is visible.
+        if restricted && item.item_type.as_deref() == Some("Episode") && item.season_name.is_some()
+        {
+            item.season_name = item
+                .season_id
+                .as_deref()
+                .and_then(parse_media_id)
+                .and_then(|id| season_names.get(&id))
+                .map(|name| (*name).clone());
         }
         let Some(series_id) = item.series_id.as_deref().and_then(parse_media_id) else {
             continue;
@@ -278,9 +291,7 @@ async fn attach_parent_series_artwork(
         };
         let series_id_str = series_id.to_string();
 
-        if item.series_name.is_none() && !series_name.is_empty() {
-            item.series_name = Some(series_name.clone());
-        }
+        item.series_name = (!series_name.is_empty()).then(|| (*series_name).clone());
         if item.series_primary_image_tag.is_none()
             && let Some(primary_tag) = image_tags.get("Primary")
         {
@@ -313,6 +324,21 @@ async fn attach_parent_series_artwork(
         }
     }
     Ok(())
+}
+
+fn clear_series_metadata(item: &mut BaseItemDto) {
+    item.series_name = None;
+    item.series_primary_image_tag = None;
+    item.parent_logo_item_id = None;
+    item.parent_logo_image_tag = None;
+    item.parent_backdrop_item_id = None;
+    item.parent_backdrop_image_tags.clear();
+    item.parent_thumb_item_id = None;
+    item.parent_thumb_image_tag = None;
+    if item.parent_primary_image_item_id != item.id {
+        item.parent_primary_image_item_id = None;
+        item.parent_primary_image_tag = None;
+    }
 }
 
 pub(crate) fn folder_people_from_values(values: Vec<Value>) -> Vec<BaseItemPerson> {

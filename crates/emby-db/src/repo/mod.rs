@@ -21,6 +21,10 @@ macro_rules! query_result {
     };
 }
 
+// ETags depend on date_modified. Advance the locked row's own timestamp
+// even if this transaction started earlier or the clock moved backwards.
+const NEXT_MODIFIED: &str = "GREATEST(clock_timestamp(), date_modified + INTERVAL '1 microsecond')";
+
 pub(crate) mod visibility;
 pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
 pub use visibility::VisibilityPolicy;

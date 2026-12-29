@@ -1,7 +1,8 @@
 use dashmap::DashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::client::{ScrobbleClientError, is_cancelled, sleep_cancellable};

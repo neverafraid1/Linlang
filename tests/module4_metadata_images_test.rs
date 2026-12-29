@@ -431,6 +431,15 @@ async fn image_upload_validates_payload_and_appends_backdrops() {
         .unwrap()
         .unwrap();
     let path = format!("/Items/{movie_pub}/Images/Backdrop/0");
+    for (to, status) in [(2, 404), (1, 204), (1, 204)] {
+        let response = app
+            .post(&format!("{path}/Index?NewIndex={to}"))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
     let deleted = app
         .delete(&path)
         .header("X-Emby-Token", &token)
@@ -557,6 +566,51 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
             .json(&body)
             .send()
     };
+    // Reject the whole edit before any scalar, JSON or identity is written.
+    for bad in [
+        json!({"Tags":["visible", 4]}),
+        json!({"Genres":{}}),
+        json!({"ProductionYear":"2024"}),
+        json!({"CommunityRating": 11}),
+        json!({"ProviderIds":[]}),
+        json!({"People":false}),
+        json!({"PremiereDate":"not-a-date"}),
+        json!({"LockData":"yes"}),
+    ] {
+        let mut patch = bad;
+        patch["Name"] = json!("must not be written");
+        let response = edit(patch.clone()).await.unwrap();
+        assert_eq!(response.status(), 400, "{patch}");
+    }
+    let unchanged = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(unchanged.name, before.name);
+    assert_eq!(unchanged.provider_ids, before.provider_ids);
+    assert_eq!(unchanged.date_modified, before.date_modified);
+    let response = edit(json!({ "Tags": ["private"], "Taglines": ["remember me"] }))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+    assert_eq!(
+        edit(json!({"Tags":null, "Taglines":null}))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let kept = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(kept.tags, json!(["private"]));
+    assert_eq!(kept.tagline.as_deref(), Some("remember me"));
+    assert_eq!(
+        edit(json!({"Tags":[], "Taglines":[]}))
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let cleared = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(cleared.tags, json!([]));
+    assert_eq!(cleared.tagline.as_deref(), Some(""));
+
     let response = edit(json!({ "Name": "Edited" })).await.unwrap();
     assert_eq!(response.status(), 204);
     let renamed = items::get_by_id(&pool, id).await.unwrap().unwrap();

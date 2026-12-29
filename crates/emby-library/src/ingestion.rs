@@ -188,18 +188,17 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             None
         };
 
-        let replace_id = match existing {
-            Some(mut existing) if tv.is_none() || existing.r#type == "Episode" => {
-                let source_change = self
-                    .refresh_source(
+        let replacement = match existing {
+            Some(existing) if tv.is_none() || existing.r#type == "Episode" => {
+                return self
+                    .update_existing(
                         scan,
                         &discovered,
-                        &mut existing,
-                        resolved_strm_target.as_deref(),
+                        existing,
+                        &file_stem,
+                        resolved_strm_target,
+                        tv,
                     )
-                    .await?;
-                return self
-                    .update_existing(scan, &discovered, existing, &file_stem, source_change, tv)
                     .await;
             }
             Some(existing) if !scan.delete_settings_ready => {
@@ -214,7 +213,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                     "Rebuilding TV library item with wrong type: {} was {}",
                     existing.name, existing.r#type
                 );
-                Some(existing.id)
+                Some(existing)
             }
             None => None,
         };
@@ -224,162 +223,78 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             file_stem,
             tv,
             resolved_strm_target,
-            replace_id,
+            replacement,
         )
         .await
-    }
-
-    async fn refresh_source(
-        &self,
-        scan: &LibraryIndexer<'_>,
-        discovered: &DiscoveredItem,
-        existing: &mut ScannerMediaItemRow,
-        resolved_strm_target: Option<&str>,
-    ) -> anyhow::Result<SourceChange> {
-        if let Some(strm_target) = resolved_strm_target {
-            let change = SourceChange::for_strm(existing.strm_target.as_deref(), strm_target);
-            if let Some(decoded_name) = decode_percent_encoded_display_text(&existing.name) {
-                items::update_scanned_display_name(scan.db, existing.id, &decoded_name).await?;
-                info!(
-                    "Decoded URL-escaped STRM display name: '{}' -> '{}'",
-                    existing.name, decoded_name
-                );
-                existing.name = decoded_name;
-                if change == SourceChange::Unchanged {
-                    return Ok(SourceChange::Updated);
-                }
-            }
-            match change {
-                SourceChange::Unchanged => return Ok(change),
-                SourceChange::Updated => {
-                    items::update_strm_target(scan.db, existing.id, strm_target).await?
-                }
-                SourceChange::Replaced => {
-                    invalidate_version_media_info(
-                        scan.db,
-                        &self.sink,
-                        existing.id,
-                        &discovered.media_path,
-                        Some(strm_target),
-                    )
-                    .await?;
-                    existing.size = None;
-                }
-            }
-            existing.strm_target = Some(strm_target.to_owned());
-            info!(item_id = existing.id, ?change, "Updated STRM target");
-            return Ok(change);
-        }
-        self.refresh_local_size(scan, discovered, existing).await
-    }
-
-    // In-place upgrades at the same path invalidate technical streams and preview caches.
-    async fn refresh_local_size(
-        &self,
-        scan: &LibraryIndexer<'_>,
-        discovered: &DiscoveredItem,
-        existing: &ScannerMediaItemRow,
-    ) -> anyhow::Result<SourceChange> {
-        let Some(stored_size) = existing.size.filter(|s| *s > 0) else {
-            return Ok(SourceChange::Unchanged);
-        };
-        let meta = probe_metadata(&discovered.media_path)
-            .await
-            .map_err(|error| ScanReadError::new(&discovered.media_path, error))?;
-        if !meta.is_file()
-            || !i64::try_from(meta.len()).is_ok_and(|size| size > 0 && size != stored_size)
-        {
-            return Ok(SourceChange::Unchanged);
-        }
-        invalidate_version_media_info(
-            scan.db,
-            &self.sink,
-            existing.id,
-            &discovered.media_path,
-            None,
-        )
-        .await?;
-        info!(
-            item_id = %existing.id,
-            path = %discovered.media_path.display(),
-            stored_size,
-            disk_size = meta.len(),
-            "Local media file size changed, invalidated stored media info and preview caches"
-        );
-        Ok(SourceChange::Replaced)
     }
 
     async fn update_existing(
         &mut self,
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
-        existing: ScannerMediaItemRow,
+        mut existing: ScannerMediaItemRow,
         file_stem: &str,
-        source_change: SourceChange,
+        target: Option<String>,
         tv: Option<ResolvedTvHierarchy>,
     ) -> anyhow::Result<()> {
-        // Technical invalidation retains external streams in the database.
-        // Compare the original projection even when the media content changed.
+        // Finish all disk reads before reconciling this observation in the DB.
+        let (strm_change, replacement_size) = match target.as_deref() {
+            Some(url) => (
+                SourceChange::for_strm(existing.strm_target.as_deref(), url),
+                None,
+            ),
+            None => (
+                SourceChange::Unchanged,
+                local_replacement_size(&discovered.media_path, existing.size).await?,
+            ),
+        };
+        let display_name = target
+            .as_ref()
+            .and_then(|_| decode_percent_encoded_display_text(&existing.name));
+        let content_changed = strm_change == SourceChange::Replaced || replacement_size.is_some();
         let siblings = build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
-        let content_changed = source_change == SourceChange::Replaced;
-        let subtitles_changed = existing
-            .sync_external_subtitles(scan.db, &siblings, scan.managed_subtitles_dir)
-            .await?;
-        let (episode_identity_reset, touched_tv_series, requeue_name, requeue_year, requeue_type) =
-            if let Some(tv) = tv {
-                let parsed_episode_name = tv
-                    .episode
+        let update = items::ScanUpdate {
+            display_name,
+            new_target: target.filter(|_| strm_change != SourceChange::Unchanged),
+            replace_content: content_changed,
+            replacement_size,
+            subtitles: Some((&siblings, scan.managed_subtitles_dir)),
+            episode: tv.as_ref().map(|tv| items::ScannedEpisode {
+                series_id: tv.series.id,
+                season_id: tv.season.id,
+                index_number: tv.episode.episode_number,
+                parent_index_number: tv.episode.season_number,
+                managed_extra_patch: tv_display_names(
+                    &tv.series_display_name,
+                    &tv.season_display_name,
+                ),
+            }),
+        };
+        let Some(write) = existing.apply_scan(scan.db, update).await? else {
+            // The file inventory is no longer authoritative for deletion.
+            self.errors
+                .push(format!("File changed during discovery: {}", existing.path));
+            return Ok(());
+        };
+        if content_changed {
+            self.sink
+                .invalidated(existing.id, &discovered.media_path)
+                .await;
+        }
+        let (series_id, requeue_name, requeue_year) = if let Some(tv) = tv {
+            (
+                Some(tv.series.id),
+                tv.episode
                     .episode_title
-                    .clone()
-                    .unwrap_or_else(|| file_stem.to_string());
-                let managed_extra_patch =
-                    tv_display_names(&tv.series_display_name, &tv.season_display_name);
-                let extra_managed_differs = existing.extra_data.get("SeriesName")
-                    != managed_extra_patch.get("SeriesName")
-                    || existing.extra_data.get("SeasonName")
-                        != managed_extra_patch.get("SeasonName");
-                let needs_structure_update = existing.parent_id != Some(tv.season.id)
-                    || existing.series_id != Some(tv.series.id)
-                    || existing.season_id != Some(tv.season.id)
-                    || existing.index_number != tv.episode.episode_number
-                    || existing.parent_index_number != tv.episode.season_number
-                    || extra_managed_differs;
-                let structure_update = if needs_structure_update {
-                    items::update_tv_episode_structure(
-                        scan.db,
-                        existing.id,
-                        tv.season.id,
-                        tv.series.id,
-                        tv.season.id,
-                        tv.episode.episode_number,
-                        tv.episode.season_number,
-                        &managed_extra_patch,
-                    )
-                    .await?
-                } else {
-                    items::EpisodeStructureUpdate::Unchanged
-                };
-                (
-                    structure_update == items::EpisodeStructureUpdate::IdentityReset,
-                    Some((tv.series.id, needs_structure_update)),
-                    parsed_episode_name,
-                    tv.episode.year,
-                    "Episode".to_string(),
-                )
-            } else {
-                (
-                    false,
-                    None,
-                    existing.name.clone(),
-                    existing.production_year,
-                    existing.r#type.clone(),
-                )
-            };
-
-        if subtitles_changed
-            || source_change != SourceChange::Unchanged
-            || touched_tv_series.is_some_and(|(_, changed)| changed)
-        {
+                    .unwrap_or_else(|| file_stem.to_owned()),
+                tv.episode.year,
+            )
+        } else {
+            (None, existing.name.clone(), existing.production_year)
+        };
+        let requeue_type = existing.r#type.clone();
+        let episode_identity_reset = write.episode == items::EpisodeStructureUpdate::IdentityReset;
+        if write.changed {
             self.changes.updated_count += 1;
             if self.changes.updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
                 self.changes.updated_ids.push(existing.id);
@@ -398,8 +313,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 item_type: requeue_type,
             })
             .await?;
-        if let Some((series_id, structure_changed)) = touched_tv_series
-            && (structure_changed || content_changed || scheduled)
+        if let Some(series_id) = series_id
+            && (write.episode != items::EpisodeStructureUpdate::Unchanged
+                || content_changed
+                || scheduled)
         {
             self.changes.touched_series_ids.insert(series_id);
         }
@@ -413,7 +330,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         file_stem: String,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
-        replace_id: Option<i64>,
+        replacement: Option<ScannerMediaItemRow>,
     ) -> anyhow::Result<()> {
         let lib = scan.lib;
         let parsed_file_name = parse_media_name(&file_stem);
@@ -504,10 +421,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             ..MediaItemInsert::default()
         };
 
-        let (id, entity_id, created_new_entity) = match replace_id {
-            Some(old_id) => {
+        let (id, entity_id, created_new_entity) = match replacement {
+            Some(observed) => {
                 let (id, entity_id, created, cleanup) =
-                    items::replace_version_with_insert(scan.db, old_id, &row).await?;
+                    items::replace_scanned_version(scan.db, lib, &observed, &row).await?;
                 self.sink.replaced(&cleanup).await;
                 (id, entity_id, created)
             }
@@ -546,17 +463,27 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
     }
 }
 
-async fn invalidate_version_media_info(
-    db: &emby_db::PgPool,
-    sink: &impl IndexBatchSink,
-    id: i64,
+async fn local_replacement_size(
     path: &Path,
-    target: Option<&str>,
-) -> anyhow::Result<()> {
-    items::replace_media_content(db, id, target).await?;
-    sink.invalidated(id, path).await;
-    Ok(())
+    stored_size: Option<i64>,
+) -> Result<Option<i64>, ScanReadError> {
+    let Some(stored_size) = stored_size.filter(|size| *size > 0) else {
+        return Ok(None);
+    };
+    let meta = probe_metadata(path)
+        .await
+        .map_err(|error| ScanReadError::new(path, error))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() == stored_size as u64 {
+        return Ok(None);
+    }
+    i64::try_from(meta.len()).map(Some).map_err(|error| {
+        ScanReadError::new(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        )
+    })
 }
+
 pub fn is_directory_container(item_type: &str) -> bool {
     matches!(item_type, "Series" | "Season" | "Folder" | "BoxSet")
 }

@@ -287,3 +287,29 @@ fn compressed_playlist_ids_do_not_shift_past_invalid_entries() {
         assert_eq!(queue.playlist_item_ids, ["", "42"]);
     }
 }
+
+#[test]
+fn user_data_patch_distinguishes_missing_invalid_and_zero() {
+    use super::playstate::parse_user_data_change;
+    use emby_app::playback::UserDataChange;
+    assert!(matches!(
+        parse_user_data_change(&json!({"PlayCount":0})),
+        Ok(UserDataChange::Update {
+            position: None,
+            played: None,
+            play_count: Some(0)
+        })
+    ));
+    for invalid in [
+        json!(false),
+        json!({"Played":null}),
+        json!({"Played":0}),
+        json!({"PlayCount":2147483648_i64}),
+        json!({"PlaybackPositionTicks":"100"}),
+    ] {
+        assert!(matches!(
+            parse_user_data_change(&invalid),
+            Err(ApiError::ValidationError(_))
+        ));
+    }
+}

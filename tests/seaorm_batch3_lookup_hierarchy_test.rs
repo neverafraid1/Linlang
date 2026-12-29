@@ -249,6 +249,38 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     assert_eq!(similar.len(), 1);
     assert_eq!(similar[0].id, second);
     assert_genres_plan(&pool, library).await?;
+    // The source and its best match both appear in a second library.
+    let other_library = insert_test_library(&pool, "Copies", "movies").await;
+    for (source, rating) in [(first, 10.0), (second, 9.0)] {
+        let mut duplicate = empty_media_insert("Copy".into(), "Movie", other_library);
+        duplicate.path = Some(format!("/copy/{source}.mkv"));
+        duplicate.genres = json!(["Mystery"]);
+        duplicate.community_rating = Some(rating);
+        let copy_id = items::insert(&pool, &duplicate).await?;
+        sqlx::query(
+            "UPDATE media_entities SET content_id = $1
+                     WHERE id = (SELECT entity_id FROM media_versions WHERE id = $2)",
+        )
+        .bind(items::content_ids_for_versions(&pool, &[source]).await?[&source])
+        .bind(copy_id)
+        .execute(&pool)
+        .await?;
+    }
+    let copies = items::get_similar_items(
+        &pool,
+        first,
+        "Movie",
+        &[library, other_library],
+        None,
+        None,
+        false,
+        5,
+    )
+    .await?;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].content_id, similar[0].content_id);
+    assert_eq!(copies[0].library_id, other_library);
+    emby_db::repo::libraries::delete(&pool, other_library).await?;
 
     let Show {
         series,
@@ -368,7 +400,18 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::get_episode_ids_by_seasons(&pool, &[season]).await?[&season],
         episodes
     );
-    assert_eq!(items::get_item_tree_ids(&pool, series).await?.len(), 5);
+    let tree = items::get_item_tree_ids(&pool, series, VisibilityPolicy::default()).await?;
+    let mut versions = vec![series, season];
+    versions.extend_from_slice(&episodes);
+    versions.sort_unstable();
+    let keys = items::content_ids_for_versions(&pool, &versions).await?;
+    assert_eq!(
+        tree,
+        versions
+            .into_iter()
+            .map(|id| (id, keys[&id]))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(items::get_item_tree_paths(&pool, series).await?.len(), 4);
     assert_eq!(
         items::get_recursive_refresh_version_ids(&pool, series, "Series").await?[0].0,
@@ -670,10 +713,12 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             let moved = sqlx::query(
                 "UPDATE media_entities SET tv_parent_type = 'Series',
                  tv_parent_id = (SELECT entity_id FROM media_versions WHERE id = $1),
+                 browse_parent_id = (SELECT entity_id FROM media_versions WHERE id = $3),
                  observed_season_number = 1 WHERE primary_version_id = $2",
             )
             .bind(a.series)
             .bind(a.episodes[1])
+            .bind(a.season)
             .execute(&pool)
             .await?;
             assert_eq!(moved.rows_affected(), 1);
@@ -683,6 +728,12 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             assert_eq!(changed[&a.series].series_episode_count, 2);
             assert_eq!(changed[&a.season].child_count, 1);
             assert_eq!(changed[&a.season].unplayed_item_count, 0);
+            assert!(
+                !items::get_item_tree_ids(&pool, a.season, policy)
+                    .await?
+                    .iter()
+                    .any(|(version, _)| *version == a.episodes[1])
+            );
             let playlist = items::playlist_targets(&pool, &[a.series, a.season]).await?;
             assert_eq!(playlist[&a.series].item_ids, a.episodes);
             assert_eq!(playlist[&a.season].item_ids, [a.episodes[0], a.episodes[2]]);
@@ -728,6 +779,89 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             assert_eq!(total, i32::from(expected.is_some()));
         }
     }
+    // A rescan of the same episode coordinates must not undo a custom
+    // browse location, reset the provider identity or expand the other season.
+    let ep = b.episodes[0];
+    let before = items::get_by_id(&pool, ep).await?.unwrap();
+    sqlx::query("UPDATE media_entities SET browse_parent_id=(SELECT entity_id FROM media_versions WHERE id=$1) WHERE primary_version_id=$2")
+        .bind(a.season).bind(ep).execute(&pool).await?;
+    let outcome = items::update_tv_episode_structure(
+        &pool,
+        ep,
+        b.season,
+        b.series,
+        b.season,
+        Some(1),
+        Some(1),
+        &json!({}),
+    )
+    .await?;
+    assert_eq!(outcome, items::EpisodeStructureUpdate::Unchanged);
+    let after = items::get_by_id(&pool, ep).await?.unwrap();
+    assert_eq!(after.provider_ids, before.provider_ids);
+    assert_eq!(after.parent_id, Some(a.season));
+    assert_eq!(after.season_id, Some(b.season));
+    assert!(
+        !items::removal_candidates(&pool, library, a.season)
+            .await?
+            .iter()
+            .any(|(id, _)| *id == ep)
+    );
+    assert!(
+        !items::get_recursive_refresh_version_ids(&pool, a.season, "Season")
+            .await?
+            .iter()
+            .any(|(id, _)| *id == ep)
+    );
+    let members = items::removal_candidates(&pool, library, b.season).await?;
+    assert!(members.iter().any(|(id, _)| *id == ep));
+    assert!(!items::removal_is_visible(&pool, library, &members, policy).await?);
+    let pinned = emby_db::repo::libraries::get_by_id(&pool, library)
+        .await?
+        .unwrap();
+    let root = items::get_by_id(&pool, b.season).await?.unwrap();
+    let scope = items::RemovalScope::Tree {
+        root: root.id,
+        entity_id: root.entity_id,
+    };
+    assert!(matches!(
+        items::stage_planned_versions(&pool, &pinned, &members, scope, policy).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert!(items::get_by_id(&pool, b.episodes[2]).await?.is_some());
+
+    // Metadata and credits can survive the final version, but cannot
+    // contribute an episode to a user's folder.
+    playstate::mark_played(&pool, user, b.episodes[0], watched_at).await?;
+    sqlx::query("DELETE FROM media_versions WHERE id = $1")
+        .bind(b.episodes[1])
+        .execute(&pool)
+        .await?;
+    let counts = items::get_tv_folder_counts(&pool, &series, &seasons, user, policy).await?;
+    assert_eq!(counts[&b.series].series_episode_count, 1);
+    assert_eq!(counts[&b.season].child_count, 1);
+    assert_eq!(counts[&b.series].unplayed_item_count, 0);
+    assert!(
+        items::get_series_child_people(&pool, &[b.series], policy)
+            .await?
+            .is_empty()
+    );
+    let played = items::query_ordered_version_ids(
+        &pool,
+        &items::ItemQuery {
+            user_id: Some(user),
+            ids: Some(vec![a.season, b.series, b.season]),
+            is_played: Some(true),
+            policy_blocked_tags: Some(tags.to_vec()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    // Show B itself is tag-blocked (set above for library counts).
+    // Its visible season remains eligible, just like season A.
+    assert_eq!(played.len(), 2, "{played:?}");
+    assert!(played.contains(&a.season) && played.contains(&b.season));
+    assert!(!played.contains(&b.series));
     Ok(())
 }
 

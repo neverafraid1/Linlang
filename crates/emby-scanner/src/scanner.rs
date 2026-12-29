@@ -960,11 +960,12 @@ impl CompanionIndex {
             }
         }
         if shared {
-            let aliases = ["tvshow", "season", "thumbnail"]
-                .into_iter()
-                .filter(|_| manual);
-            for name in DIRECTORY_IMAGE_STEMS.into_iter().chain(aliases) {
-                if let Some(images) = self.images_by_stem.get(name) {
+            for (name, images) in &self.images_by_stem {
+                let stem = name.as_str();
+                if DIRECTORY_IMAGE_STEMS.contains(&stem)
+                    || named_image_type(stem) == Some("Backdrop")
+                    || (manual && matches!(stem, "tvshow" | "season" | "thumbnail"))
+                {
                     paths.extend(images.iter().cloned());
                 }
             }
@@ -1111,6 +1112,27 @@ mod tests {
                 assert_eq!(refreshed.0.is_some(), shared, "{stem}");
                 assert_eq!(!refreshed.1.is_empty(), shared, "{stem}");
                 assert_eq!((scanned.nfo_path, scanned.image_paths), refreshed, "{stem}");
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_backdrops_follow_the_same_movie_boundary_as_folder_posters() {
+        for (other, shared) in [("Dune (2021) - 4K", true), ("Dune (1984)", false)] {
+            let first = "Dune (2021) - 1080p";
+            let media = [first, other].map(|stem| PathBuf::from(format!("{stem}.mkv")));
+            let first_only = PathBuf::from(format!("{first}-fanart-2.jpg"));
+            let folder = ["fanart.jpg", "fanart1.jpg", "backdrop_2.png"].map(PathBuf::from);
+            let mut images = folder.to_vec();
+            images.push(first_only.clone());
+            let index = CompanionIndex::for_directory(&media, images);
+            for (path, stem) in media.into_iter().zip([first, other]) {
+                let scanned = build_discovered_item(Path::new("."), path, &index).image_paths;
+                assert_eq!(scanned, index.refresh_metadata(stem, "Movie").1);
+                assert_eq!(scanned.contains(&first_only), stem == first);
+                for image in &folder {
+                    assert_eq!(scanned.contains(image), shared, "{stem}: {image:?}");
+                }
             }
         }
     }

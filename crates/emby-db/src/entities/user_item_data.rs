@@ -18,6 +18,7 @@ pub struct Model {
     pub rating: Option<f32>,
     pub hide_from_resume: bool,
     pub playback_position_updated_at: Option<DateTimeWithTimeZone>,
+    pub resume_version_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -31,6 +32,14 @@ pub enum Relation {
     )]
     ContentIdentities,
     #[sea_orm(
+        belongs_to = "super::media_versions::Entity",
+        from = "Column::ResumeVersionId",
+        to = "super::media_versions::Column::Id",
+        on_update = "NoAction",
+        on_delete = "SetNull"
+    )]
+    MediaVersions,
+    #[sea_orm(
         belongs_to = "super::users::Entity",
         from = "Column::UserId",
         to = "super::users::Column::Id",
@@ -43,6 +52,12 @@ pub enum Relation {
 impl Related<super::content_identities::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::ContentIdentities.def()
+    }
+}
+
+impl Related<super::media_versions::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MediaVersions.def()
     }
 }
 

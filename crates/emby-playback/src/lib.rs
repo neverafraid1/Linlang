@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use emby_core::concurrency::KeyedAsyncLocks;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -75,6 +75,10 @@ pub struct PlaybackRuntimeSnapshot {
     pub user_id: Uuid,
     pub item_id: i64,
     pub resolved_item_id: i64,
+    /// Watch state is shared across files and libraries for the same content.
+    pub content_id: Option<i64>,
+    /// A progress-only client can establish an instance before its first Start.
+    pub started_version: Option<i64>,
     pub series_id: Option<i64>,
     pub library_id: Option<i64>,
     pub media_source_id: Option<String>,
@@ -90,6 +94,11 @@ pub struct PlaybackRuntimeSnapshot {
 impl PlaybackRuntimeSnapshot {
     pub fn playback_user(&self) -> Option<Uuid> {
         (!self.user_id.is_nil()).then_some(self.user_id)
+    }
+
+    pub fn matches_content(&self, user: Uuid, content_ids: &HashSet<i64>) -> bool {
+        self.playback_user() == Some(user)
+            && self.content_id.is_some_and(|id| content_ids.contains(&id))
     }
 
     fn matches(&self, item_id: Option<i64>, play_session_id: Option<&str>) -> bool {
@@ -245,16 +254,14 @@ pub struct PlaybackRuntime {
 impl PlaybackRuntime {
     /// Locate owners by the effective playback user, including delegated
     /// sessions. No map guard escapes into the asynchronous lock acquisition.
-    pub fn sessions_for_items(&self, user: Uuid, items: &[i64]) -> Vec<String> {
-        let items: std::collections::HashSet<_> = items.iter().copied().collect();
+    pub fn sessions_for_content(&self, user: Uuid, content_ids: &HashSet<i64>) -> Vec<String> {
         self.playback_runtimes
             .iter()
             .filter(|entry| {
-                entry.active.as_ref().is_some_and(|active| {
-                    active.playback_user() == Some(user)
-                        && (items.contains(&active.item_id)
-                            || items.contains(&active.resolved_item_id))
-                })
+                entry
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.matches_content(user, content_ids))
             })
             .map(|entry| entry.key().clone())
             .collect()

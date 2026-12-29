@@ -3,10 +3,8 @@
 use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
-    ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect,
-    sea_query::{Expr, Query},
+    ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, sea_query::Expr,
 };
 use sqlx::PgPool;
 
@@ -90,19 +88,31 @@ pub async fn delete_by_key(pool: &PgPool, key: &str) -> DbResult<u64> {
     Ok(res.rows_affected)
 }
 
-pub async fn delete_by_id(pool: &PgPool, id: i64) -> DbResult<Vec<String>> {
-    let delete = Query::delete()
-        .from_table(ApiKeys)
-        .and_where(Column::Id.eq(id))
-        .returning_col(Column::Key)
-        .take();
-    orm_db(pool)
-        .query_all(&delete)
+/// The Emby route accepts either the token or the numeric ID. Resolve a
+/// numeric reference before deletion so cache eviction has the real token
+/// even if the database connection fails during commit.
+pub async fn token_for_revocation(pool: &PgPool, reference: &str) -> DbResult<Option<String>> {
+    let Ok(id) = reference.parse::<i64>() else {
+        return Ok(Some(reference.to_owned()));
+    };
+    let mut keys = ApiKeys::find()
+        .select_only()
+        .column(Column::Key)
+        .filter(
+            Condition::any()
+                .add(Column::Id.eq(id))
+                .add(Column::Key.eq(reference)),
+        )
+        .into_tuple::<String>()
+        .all(&orm_db(pool))
         .await
-        .map_err(orm_err)?
-        .into_iter()
-        .map(|row| row.try_get_by_index(0).map_err(orm_err))
-        .collect()
+        .map_err(orm_err)?;
+    if keys.len() > 1 {
+        return Err(crate::DbError::Conflict(
+            "Ambiguous API key reference".into(),
+        ));
+    }
+    Ok(keys.pop())
 }
 
 pub async fn get_by_key(pool: &PgPool, key: &str) -> DbResult<Option<ApiKeyRow>> {
@@ -113,12 +123,13 @@ pub async fn get_by_key(pool: &PgPool, key: &str) -> DbResult<Option<ApiKeyRow>>
     Ok(row.map(model_to_row))
 }
 
-pub async fn touch_last_used(pool: &PgPool, key: &str) -> DbResult<()> {
-    ApiKeys::update_many()
+pub async fn touch_last_used(pool: &PgPool, key: &ApiKeyRow) -> DbResult<bool> {
+    let updated = ApiKeys::update_many()
         .col_expr(Column::LastUsedAt, Expr::current_timestamp())
-        .filter(Column::Key.eq(key))
+        .filter(Column::Id.eq(key.id))
+        .filter(Column::Key.eq(&key.key))
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(())
+    Ok(updated.rows_affected == 1)
 }

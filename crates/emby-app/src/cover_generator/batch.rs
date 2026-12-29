@@ -18,19 +18,51 @@ pub async fn generate_batch_covers(
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
-        process_single_batch_target(state, target, force, cancel_rx.as_ref(), &mut outcome).await;
-        if let Some(key) = task_key
-            && total > 0
-        {
+        let result = if let Some(status) = initial_cfg.batch_skip_status(
+            &target.target_key,
+            target.current_image_tag.as_deref(),
+            force,
+        ) {
+            Ok(Some(CoverPublication::Skipped(
+                status,
+                target.current_image_tag.clone(),
+            )))
+        } else {
+            process_single_batch_target(state, &target.target_key, force, cancel_rx.as_ref()).await
+        };
+        let (status, image_tag, error) = match result {
+            Ok(None) => break,
+            Ok(Some(CoverPublication::Generated(generated))) => {
+                (BatchItemStatus::Generated, Some(generated.image_tag), None)
+            }
+            Ok(Some(CoverPublication::Skipped(status, tag))) => (status, tag, None),
+            Err(error) => {
+                warn!(target_key = %target.target_key, %error, "Failed to generate cover in batch run");
+                (
+                    BatchItemStatus::Failed,
+                    target.current_image_tag,
+                    Some(error.to_string()),
+                )
+            }
+        };
+        outcome.record(BatchItemOutcome {
+            target_key: target.target_key,
+            name: target.name,
+            status,
+            image_tag,
+            error,
+        });
+        if let Some(key) = task_key {
             let pct = ((idx + 1) as f32 / total as f32) * 100.0;
-            let _ = emby_db::repo::tasks::set_progress_by_key(&state.db, key, pct).await;
+            emby_db::repo::tasks::set_progress_by_key(&state.db, key, pct).await?;
         }
     }
 
-    if let Some(key) = task_key
+    if total == 0
+        && let Some(key) = task_key
         && !cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
     {
-        let _ = emby_db::repo::tasks::set_progress_by_key(&state.db, key, 100.0).await;
+        emby_db::repo::tasks::set_progress_by_key(&state.db, key, 100.0).await?;
     }
 
     Ok(outcome)
@@ -54,8 +86,7 @@ fn select_batch_targets(
         if let Some(summary) = by_key.remove(&key) {
             selected.push(summary);
         } else {
-            outcome.failed += 1;
-            outcome.results.push(BatchItemOutcome {
+            outcome.record(BatchItemOutcome {
                 target_key: key.clone(),
                 name: key,
                 status: BatchItemStatus::Failed,
@@ -67,154 +98,50 @@ fn select_batch_targets(
     Ok(selected)
 }
 
-async fn process_single_batch_target(
-    state: &ImageStore,
-    target: CoverTargetSummary,
-    force: bool,
-    cancel_rx: Option<&watch::Receiver<bool>>,
-    outcome: &mut BatchGenerateOutcome,
-) {
-    // Hold the per-target lock across live-state check, render, and atomic
-    // Primary image + `last_generated_tag` persistence so concurrent single-target
-    // generations cannot tear `(Primary tag, last_generated_tag)` or clobber manual covers.
-    let target_lock = target_cover_lock(&target.target_key);
-    let _target_guard = target_lock.lock().await;
-
-    // Re-read fresh config and current Primary image tag right before rendering
-    // so concurrent exclusions or manual cover uploads are never clobbered.
-    let live_check = inspect_live_batch_guard(state, &target).await;
-    let (fresh_cfg, is_excluded, live_tag, is_manual) = match live_check {
-        Ok(tuple) => tuple,
-        Err(error) => {
-            warn!(
-                target_key = %target.target_key,
-                %error,
-                "Failed to refresh live cover state before batch render"
-            );
-            outcome.failed += 1;
-            outcome.results.push(BatchItemOutcome {
-                target_key: target.target_key,
-                name: target.name,
-                status: BatchItemStatus::Failed,
-                image_tag: target.current_image_tag,
-                error: Some(error.to_string()),
-            });
-            return;
+impl BatchGenerateOutcome {
+    fn record(&mut self, result: BatchItemOutcome) {
+        match result.status {
+            BatchItemStatus::Generated => self.generated += 1,
+            BatchItemStatus::SkippedExcluded => self.skipped_excluded += 1,
+            BatchItemStatus::SkippedManual => self.skipped_manual += 1,
+            BatchItemStatus::Failed => self.failed += 1,
         }
-    };
-
-    if is_excluded {
-        outcome.skipped_excluded += 1;
-        outcome.results.push(BatchItemOutcome {
-            target_key: target.target_key,
-            name: target.name,
-            status: BatchItemStatus::SkippedExcluded,
-            image_tag: live_tag,
-            error: None,
-        });
-        return;
+        self.results.push(result);
     }
+}
 
-    if !force && fresh_cfg.respect_manual_covers && is_manual {
-        outcome.skipped_manual += 1;
-        outcome.results.push(BatchItemOutcome {
-            target_key: target.target_key,
-            name: target.name,
-            status: BatchItemStatus::SkippedManual,
-            image_tag: live_tag,
-            error: None,
-        });
-        return;
-    }
-
-    let result: AppResult<_> = async {
-        let descriptor = resolve_target_descriptor(state, &target.target_key).await?;
-        let rendered = render_for_descriptor(state, &descriptor, fresh_cfg, None).await?;
-        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-            return Ok(None);
-        }
-        // Final TOCTOU check before persisting in case a manual cover landed during render.
-        let (post_cfg, post_excluded, post_tag, post_manual) =
-            inspect_live_batch_guard(state, &target).await?;
-        if post_excluded {
-            return Ok(Some(Err((BatchItemStatus::SkippedExcluded, post_tag))));
-        }
-        if !force && post_cfg.respect_manual_covers && post_manual {
-            return Ok(Some(Err((BatchItemStatus::SkippedManual, post_tag))));
-        }
-        let generated = apply_rendered_cover(state, &descriptor, rendered, None).await?;
-        Ok(Some(Ok(generated)))
-    }
-    .await;
-
-    match result {
-        Ok(None) => {}
-        Ok(Some(Ok(generated))) => {
-            outcome.generated += 1;
-            outcome.results.push(BatchItemOutcome {
-                target_key: target.target_key,
-                name: target.name,
-                status: BatchItemStatus::Generated,
-                image_tag: Some(generated.image_tag),
-                error: None,
-            });
-        }
-        Ok(Some(Err((status, tag)))) => {
-            match status {
-                BatchItemStatus::SkippedExcluded => outcome.skipped_excluded += 1,
-                BatchItemStatus::SkippedManual => outcome.skipped_manual += 1,
-                _ => {}
-            }
-            outcome.results.push(BatchItemOutcome {
-                target_key: target.target_key,
-                name: target.name,
-                status,
-                image_tag: tag,
-                error: None,
-            });
-        }
-        Err(error) => {
-            warn!(
-                target_key = %target.target_key,
-                %error,
-                "Failed to generate cover in batch run"
-            );
-            outcome.failed += 1;
-            outcome.results.push(BatchItemOutcome {
-                target_key: target.target_key,
-                name: target.name,
-                status: BatchItemStatus::Failed,
-                image_tag: live_tag,
-                error: Some(error.to_string()),
-            });
+impl CoverGeneratorConfig {
+    pub(super) fn batch_skip_status(
+        &self,
+        key: &str,
+        tag: Option<&str>,
+        force: bool,
+    ) -> Option<BatchItemStatus> {
+        if self.is_excluded(key) {
+            Some(BatchItemStatus::SkippedExcluded)
+        } else if !force && self.respect_manual_covers && self.is_manual_cover(key, tag) {
+            Some(BatchItemStatus::SkippedManual)
+        } else {
+            None
         }
     }
 }
 
-async fn inspect_live_batch_guard(
+async fn process_single_batch_target(
     state: &ImageStore,
-    target: &CoverTargetSummary,
-) -> AppResult<(CoverGeneratorConfig, bool, Option<String>, bool)> {
+    key: &str,
+    force: bool,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<Option<CoverPublication>> {
+    let target_lock = target_cover_lock(key);
+    let _target_guard = target_lock.lock().await;
+    let descriptor = resolve_target_descriptor(state, key).await?;
     let cfg = load_config(state).await?;
-    let target_cfg = cfg.targets.get(&target.target_key);
-    let is_excluded = target_cfg.is_some_and(|t| t.excluded)
-        || cfg
-            .excluded_target_keys
-            .iter()
-            .any(|k| k == &target.target_key);
-    let owner_type = match target.kind {
-        CoverTargetKind::Library => "Library",
-        CoverTargetKind::Collection => "Collection",
-    };
-    let live_tag = emby_db::repo::images::get_owner_image_path_and_tag(
-        &state.db, owner_type, target.id, "Primary", 0,
-    )
-    .await?
-    .map(|(_, tag)| tag);
-    let last_generated_tag = target_cfg.and_then(|t| t.last_generated_tag.as_deref());
-    let has_manual_cover = match live_tag.as_deref() {
-        Some(tag) if !tag.is_empty() => last_generated_tag != Some(tag),
-        _ => false,
-    };
-    Ok((cfg, is_excluded, live_tag, has_manual_cover))
+    let rendered = render_for_descriptor(state, &descriptor, cfg, None).await?;
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(None);
+    }
+    apply_rendered_cover(state, &descriptor, rendered, CoverAction::Batch { force })
+        .await
+        .map(Some)
 }

@@ -101,11 +101,7 @@ fn issue_item(row: MediaItemRow, scrape: EntityScrapeState) -> MetadataIssueItem
         name: row.name,
         item_type: row.r#type,
         production_year: row.production_year,
-        series_name: row
-            .extra_data
-            .get("SeriesName")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        series_name: row.series_name,
         has_overview: row
             .overview
             .as_deref()

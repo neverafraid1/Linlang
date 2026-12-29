@@ -1,4 +1,4 @@
-//! Catalog counts, TV hierarchy propagation, and recommendations.
+//! Catalog counts, TV hierarchy reads, and recommendations.
 
 use crate::common::{
     empty_media_insert, insert_test_library, insert_test_series_and_episodes, test_pool_with_size,
@@ -13,10 +13,9 @@ use uuid::Uuid;
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and_refreshes_search_keys()
--> Result<()> {
+async fn series_and_season_renames_keep_episode_search_keys_local() -> Result<()> {
     let pool = test_pool_with_size(1).await;
-    let library = insert_test_library(&pool, "Series propagation", "tvshows").await;
+    let library = insert_test_library(&pool, "Series renames", "tvshows").await;
     let tmdb = unique_tmdb_id();
     let (series_id, episodes) = insert_test_series_and_episodes(
         &pool,
@@ -39,8 +38,7 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     sqlx::query(
         "UPDATE media_entities SET tv_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1),
             tv_parent_type='Season', observed_season_number=7,
-            extra_data = CASE WHEN index_number = 2 THEN 'null'::jsonb ELSE '[]'::jsonb END,
-            search_text = 'stale', pinyin_sort_name = 'stale'
+            extra_data = jsonb_build_object('SeriesName','ImportedAlias','SeasonName','Season 1')
          WHERE type = 'Episode' AND library_id = $2",
     ).bind(season_id).bind(library).execute(&pool).await?;
 
@@ -53,9 +51,12 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     );
     assert!(items::series_hierarchy(&pool, series_id).await?.is_none());
 
-    let renamed: DbResult<()> =
-        items::propagate_series_name(&pool, series_id, "三体：重制版").await;
-    renamed?;
+    items::MediaItemUpdate {
+        name: Some("三体：重制版".into()),
+        ..Default::default()
+    }
+    .apply_unlocked(&pool, series_id)
+    .await?;
     let rows = || {
         sqlx::query_as::<_, (Value, String, String)>(
             "SELECT extra_data, search_text, pinyin_sort_name FROM media_entities
@@ -67,25 +68,95 @@ async fn series_and_season_name_propagation_normalizes_non_object_extra_data_and
     let after_series = rows().await?;
     assert_eq!(after_series.len(), 2);
     for (extra, text, _) in &after_series {
-        assert_eq!(extra["SeriesName"], "三体：重制版");
-        assert!(text.contains("三体") && text.contains("santi"), "{text}");
+        assert_eq!(extra["SeriesName"], "ImportedAlias");
+        assert!(!text.contains("三体") && !text.contains("santi"), "{text}");
     }
+    assert!(after_series[0].1.contains("kaiduan"));
     assert_eq!(after_series[0].2, "kai duan");
     assert_eq!(after_series[1].2, "zhong dian");
 
-    let renamed: DbResult<()> =
-        items::propagate_season_name(&pool, season_id, "第一季·特别篇").await;
-    renamed?;
-    let after_season = rows().await?;
-    assert_eq!(after_season.len(), 2);
-    for (extra, text, _) in after_season {
-        assert_eq!(extra["SeriesName"], "三体：重制版");
-        assert_eq!(extra["SeasonName"], "第一季·特别篇");
-        assert!(
-            text.contains("三体") && text.contains("santi") && text.contains("特别篇"),
-            "{text}"
-        );
+    items::MediaItemUpdate {
+        name: Some("第一季·特别篇".into()),
+        ..Default::default()
     }
+    .apply_unlocked(&pool, season_id)
+    .await?;
+    assert_eq!(
+        rows().await?,
+        after_series,
+        "renames must not rewrite episodes"
+    );
+    for id in &episodes {
+        let item = items::get_by_id(&pool, *id).await?.unwrap();
+        assert_eq!(item.series_name.as_deref(), Some("三体：重制版"));
+        assert_eq!(item.season_name.as_deref(), Some("第一季·特别篇"));
+    }
+
+    let matching = async |term: &str, chinese: bool| -> Result<i64> {
+        let query = items::ItemQuery {
+            library_id: Some(library),
+            item_type: Some("Episode".into()),
+            name_contains: Some(term.into()),
+            enable_chinese_search: chinese,
+            ..Default::default()
+        };
+        Ok(items::query_items(&pool, &query).await?.total_count)
+    };
+    for term in ["santi", "三体", "特", "特别篇"] {
+        assert_eq!(matching(term, true).await?, 2, "{term}");
+    }
+    assert_eq!(matching("三体", false).await?, 2);
+    assert_eq!(matching("santi", false).await?, 0);
+    // The parent still has a searchable sort name. A stale imported label
+    // stored on the child alone must not qualify as another title.
+    assert_eq!(matching("Original", true).await?, 2);
+    assert_eq!(matching("ImportedAlias", true).await?, 0);
+    items::update_metadata(
+        &pool,
+        series_id,
+        &items::MediaItemUpdate {
+            name: Some("远方".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(matching("santi", true).await?, 0);
+    assert_eq!(matching("yuanfang", true).await?, 2);
+
+    // A full rescan of the same files must not rewrite their imported labels.
+    let path = items::get_by_id(&pool, episodes[0])
+        .await?
+        .unwrap()
+        .path
+        .unwrap();
+    let mut existing = items::get_scanner_items_by_paths(&pool, library, &[path])
+        .await?
+        .pop()
+        .unwrap();
+    let scan = items::ScanUpdate {
+        episode: Some(items::ScannedEpisode {
+            series_id,
+            season_id,
+            index_number: Some(2),
+            parent_index_number: Some(1),
+            managed_extra_patch: json!({"SeriesName": "远方", "SeasonName": "第一季·特别篇"}),
+        }),
+        ..Default::default()
+    };
+    assert!(!existing.apply_scan(&pool, scan).await?.unwrap().changed);
+    assert_eq!(rows().await?, after_series);
+
+    // A linked parent supplies the title even when the scanner supplied no labels.
+    sqlx::query(
+        "UPDATE media_entities SET extra_data = CASE WHEN index_number = 2 THEN 'null'::jsonb ELSE '[]'::jsonb END
+         WHERE type = 'Episode' AND library_id = $1",
+    ).bind(library).execute(&pool).await?;
+    for id in episodes {
+        let item = items::get_by_id(&pool, id).await?.unwrap();
+        assert_eq!(item.series_name.as_deref(), Some("远方"));
+        assert_eq!(item.season_name.as_deref(), Some("第一季·特别篇"));
+    }
+    emby_db::repo::libraries::delete(&pool, library).await?;
     Ok(())
 }
 
@@ -133,7 +204,7 @@ async fn live_counts_unrestricted_vs_filtered_and_user_taste_profile_episode_rol
     movie.tags = json!(["Space"]);
     movie.official_rating = Some("R".into());
     let old = items::insert(&pool, &movie).await?;
-    playstate::mark_played_many(&pool, user, &[episodes[0], recent], Utc::now()).await?;
+    playstate::set_played_many(&pool, user, &[episodes[0], recent], Some(Utc::now())).await?;
     playstate::set_favorite(&pool, user, episodes[1], true).await?;
     playstate::mark_played(&pool, user, old, Utc::now() - Duration::days(45)).await?;
 
@@ -208,7 +279,8 @@ async fn live_counts_unrestricted_vs_filtered_and_user_taste_profile_episode_rol
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn name_propagation_rejects_cross_library_parents_and_serializes_with_delete() -> Result<()> {
+async fn tv_parent_rename_serializes_with_delete_and_cross_library_links_are_rejected() -> Result<()>
+{
     let pool = test_pool_with_size(3).await;
     for season in [false, true] {
         let child = insert_test_library(&pool, "Child", "tvshows").await;
@@ -233,17 +305,18 @@ async fn name_propagation_rejects_cross_library_parents_and_serializes_with_dele
         episode.library_id = parent;
         let episode_id = items::insert(&pool, &episode).await?;
         let version = if season { season_id } else { series_id };
+        let update = items::MediaItemUpdate {
+            name: Some("Renamed".into()),
+            ..Default::default()
+        };
         crate::common::assert_metadata_serializes_with_delete(&pool, version, &[parent], async {
-            if season {
-                items::propagate_season_name(&pool, season_id, "New season").await
-            } else {
-                items::propagate_series_name(&pool, series_id, "New series").await
-            }
+            items::update_metadata(&pool, version, &update)
+                .await
+                .map(|_| ())
         })
         .await?;
         assert!(items::get_by_id(&pool, episode_id).await?.is_none());
-        items::propagate_series_name(&pool, series_id, "Deleted").await?;
-        items::propagate_season_name(&pool, season_id, "Deleted").await?;
+        assert!(items::get_by_id(&pool, version).await?.is_none());
         emby_db::repo::libraries::delete(&pool, child).await?;
     }
     Ok(())
@@ -251,7 +324,7 @@ async fn name_propagation_rejects_cross_library_parents_and_serializes_with_dele
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn series_propagation_retries_when_a_child_moves_while_waiting() -> Result<()> {
+async fn episode_reads_follow_committed_parent_moves_and_renames() -> Result<()> {
     let pool = test_pool_with_size(2).await;
     let parent = insert_test_library(&pool, "Before", "tvshows").await;
     let (series, episodes) = insert_test_series_and_episodes(
@@ -268,33 +341,35 @@ async fn series_propagation_retries_when_a_child_moves_while_waiting() -> Result
     let child = items::entity_id_for_version(&pool, episodes[0])
         .await?
         .unwrap();
-    let mut barrier = pool.begin().await?;
-    let pid =
-        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_entities WHERE id = $1 FOR UPDATE")
-            .bind(child)
-            .fetch_one(&mut *barrier)
-            .await?;
-    let (written, moved) = tokio::join!(
-        items::propagate_series_name(&pool, series, "Renamed"),
-        async {
-            crate::common::wait_for_blocked_query(&mut barrier, pid).await?;
-            sqlx::query("UPDATE media_entities SET tv_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1) WHERE id = $2")
-                .bind(other)
-                .bind(child)
-                .execute(&mut *barrier)
-                .await?;
-            barrier.commit().await?;
-            anyhow::Ok(())
-        }
+    let mut movement = pool.begin().await?;
+    sqlx::query("UPDATE media_entities SET tv_parent_id = (SELECT entity_id FROM media_versions WHERE id=$1) WHERE id = $2")
+        .bind(other)
+        .bind(child)
+        .execute(&mut *movement)
+        .await?;
+    let before = items::get_by_id(&pool, episodes[0]).await?.unwrap();
+    assert_eq!(before.series_id, Some(series));
+    assert_eq!(before.series_name.as_deref(), Some("Series"));
+    movement.commit().await?;
+
+    let other_entity = items::entity_id_for_version(&pool, other).await?.unwrap();
+    let mut rename = pool.begin().await?;
+    sqlx::query("UPDATE media_entities SET name='New parent' WHERE id=$1")
+        .bind(other_entity)
+        .execute(&mut *rename)
+        .await?;
+    let moved = items::get_by_id(&pool, episodes[0]).await?.unwrap();
+    assert_eq!(moved.series_id, Some(other));
+    assert_eq!(moved.series_name.as_deref(), Some("Other"));
+    rename.commit().await?;
+
+    let renamed = items::get_by_id(&pool, episodes[0]).await?.unwrap();
+    assert_eq!(renamed.series_name.as_deref(), Some("New parent"));
+    assert_eq!(
+        renamed.to_deleted_webhook_summary().series_name,
+        renamed.series_name
     );
-    moved?;
-    written?;
-    let child = items::get_by_id(&pool, episodes[0]).await?.unwrap();
-    assert_eq!(child.series_id, Some(other));
-    assert!(child.extra_data.get("SeriesName").is_none());
-    items::propagate_series_name(&pool, other, "New parent").await?;
-    let child = items::get_by_id(&pool, episodes[0]).await?.unwrap();
-    assert_eq!(child.extra_data["SeriesName"], "New parent");
+    assert_eq!(renamed.extra_data, before.extra_data);
     emby_db::repo::libraries::delete(&pool, parent).await?;
     Ok(())
 }

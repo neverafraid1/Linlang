@@ -54,16 +54,12 @@ use crate::resource_ids::{
     resolve_media_resource_kind_cached,
 };
 use emby_catalog::SearchSortFlags;
-use emby_catalog::feeds::{
-    ResumePage, latest_item_types, resume_item_page, sort_media_rows_by_requested_ids,
-};
+use emby_catalog::feeds::{ResumePage, latest_item_types, resume_item_page};
 use emby_catalog::user_data::attach_user_data;
 use emby_catalog::{
     item_dto::stable_numeric_id,
     ordering::{MixedItem, sorted_page},
-    people::{
-        find_person_item_dto_for_user, projected_requested_virtual_people, virtual_people_page,
-    },
+    people::{find_person_item_dto_for_user, virtual_people_page},
 };
 use emby_catalog::{
     lists::ListEnrichmentTargets,
@@ -427,12 +423,6 @@ async fn execute_items_query(
         .await;
     }
     let parent_collection = parent.collection(state).await?;
-    if parent_collection.is_none()
-        && ctx.is_user_scoped
-        && is_recursive_person_only_items_request(q, recursive)
-    {
-        return user_person_only_items(state, ctx.visibility_user_id, q).await;
-    }
     let requested_item_ids = parse_requested_item_ids(q.ids.as_deref())?;
     let requested_ids = requested_item_ids.resources.clone();
     let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
@@ -545,6 +535,7 @@ async fn execute_items_query(
         is_favorite,
         is_resumable,
         ids: query_requested_ids,
+        order_by_ids: true,
         ..Default::default()
     };
     apply_metadata_item_filters(q, &mut query)?;
@@ -567,7 +558,7 @@ async fn execute_items_query(
     } else {
         None
     };
-    apply_shared_items_query_filters(state, q, &mut query, &access.visible_library_ids).await?;
+    apply_shared_items_query_filters(state, q, &mut query, &access).await?;
     if let Some((vlib, vcfg)) = parent_virtual_library {
         if vcfg.mode == emby_core::virtual_library::VirtualLibraryMode::ExternalList {
             if query.force_empty {
@@ -632,7 +623,13 @@ async fn execute_items_query(
         return Ok(q.paged_items(items, total));
     }
 
+    if ctx.is_user_scoped && is_recursive_person_only_items_request(q, recursive) {
+        let (items, total) =
+            person_items(state, ctx.visibility_user_id, q, query, &exclude_tokens).await?;
+        return Ok(q.paged_items(items, total as i32));
+    }
     let include_requested_virtual_people = !requested_media_ids.is_empty()
+        && parent_virtual_library.is_none()
         && should_include_requested_virtual_people(q, ctx.is_user_scoped);
     let include_requested_system_roots =
         !ctx.is_user_scoped && requested_item_ids.has_system_roots();
@@ -676,11 +673,9 @@ async fn execute_items_query(
 
     let result = emby_db::repo::items::query_items(pool, &query).await?;
     let server_id = state.server_id.as_str();
-    let mut rows = result.items;
-    sort_media_rows_by_requested_ids(&mut rows, &requested_ids);
     let mut items = rows_to_list_dtos_off_thread(
         state,
-        rows,
+        result.items,
         Some(server_id),
         projection,
         q.fields.as_deref(),
@@ -776,17 +771,9 @@ async fn execute_items_query(
         || include_requested_collections
     {
         let mut virtual_items = if include_requested_virtual_people {
-            projected_requested_virtual_people(
-                people_context(state),
-                ctx.visibility_user_id,
-                &requested_media_ids,
-                &query,
-                q.fields.as_deref(),
-                q.enable_images,
-                q.enable_image_types.as_deref(),
-                q.image_type_limit,
-            )
-            .await?
+            person_items(state, ctx.visibility_user_id, q, query, &exclude_tokens)
+                .await?
+                .0
         } else {
             Vec::new()
         };
@@ -1094,39 +1081,21 @@ pub(super) fn intro_debug_info(id: i64, path: &str, start: i64, end: i64) -> Val
     })
 }
 
-pub(super) async fn require_existing_item_id(state: &Browse, id: &str) -> AppResult<i64> {
-    let item_id =
-        parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))?;
-    emby_db::repo::items::get_by_id(&state.db, item_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-    Ok(item_id)
-}
-
 pub fn parse_item_resource_id(id: &str) -> AppResult<i64> {
     parse_media_id(id).ok_or_else(|| AppError::ValidationError("Invalid item ID".into()))
 }
 
-pub async fn make_item_private(
+pub async fn set_item_public(
     state: Browse,
     auth: AuthenticatedUser,
     id: String,
+    is_public: bool,
 ) -> AppResult<()> {
     require_admin(&auth)?;
-    set_item_public(&state, &id, false).await?;
-    Ok(())
-}
-
-pub async fn make_item_public(state: Browse, auth: AuthenticatedUser, id: String) -> AppResult<()> {
-    require_admin(&auth)?;
-    set_item_public(&state, &id, true).await?;
-    Ok(())
-}
-
-pub(super) async fn set_item_public(state: &Browse, id: &str, is_public: bool) -> AppResult<()> {
-    let uid = require_existing_item_id(state, id).await?;
-    emby_db::repo::items::set_item_public(&state.db, uid, is_public).await?;
-    state.media_cache.invalidate_media_read_cache().await;
+    let uid = parse_item_resource_id(&id)?;
+    if emby_db::repo::items::set_item_public(&state.db, uid, is_public).await? {
+        state.media_cache.invalidate_media_read_cache().await;
+    }
     Ok(())
 }
 
@@ -1164,37 +1133,15 @@ pub(super) fn sorted_projected_page(
     ))
 }
 
-pub(super) async fn user_person_only_items(
+async fn person_items(
     state: &Browse,
     user_id: Uuid,
     q: &ItemsQuery,
-) -> AppResult<Value> {
-    let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
-    let mut query = ItemQuery {
-        start_index: q.start_index.unwrap_or(0),
-        limit: q.limit,
-        skip_total_count: q.enable_total_record_count == Some(false),
-        sort_by: q.sort_by.clone(),
-        sort_order: q.sort_order.clone(),
-        is_folder: requested_is_folder(q),
-        name_contains: q.search_term.clone(),
-        enable_chinese_search,
-        is_played: played_filter(q.is_played, q.filters.as_deref()),
-        is_favorite: requested_is_favorite(q),
-        ..Default::default()
-    };
-    apply_metadata_item_filters(q, &mut query)?;
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    access.apply_to_item_query(&mut query);
-    let exclude_tokens = csv_values(q.exclude_item_ids.as_deref());
-    let (people, total) = virtual_people_page(
-        people_context(state),
-        user_id,
-        query,
-        &exclude_tokens,
-        false,
-    )
-    .await?;
+    query: ItemQuery,
+    exclude_tokens: &[String],
+) -> AppResult<(Vec<Value>, i64)> {
+    let (people, total) =
+        virtual_people_page(people_context(state), user_id, query, exclude_tokens, false).await?;
     let items = project_items_with_image_options(
         people.into_iter().map(|item| item.dto).collect(),
         ItemProjection::Person,
@@ -1203,7 +1150,7 @@ pub(super) async fn user_person_only_items(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
-    Ok(q.paged_items(items, total as i32))
+    Ok((items, total))
 }
 
 pub async fn get_user_items(
@@ -1228,7 +1175,7 @@ pub async fn get_user_items(
     } else {
         None
     };
-    if cache_key.is_some() && matches!(parent.library(&state).await, Ok(Some((_, Some(_))))) {
+    if cache_key.is_some() && matches!(parent.library(&state).await?, Some((_, Some(_)))) {
         cache_key = None;
     }
     let compute = || async {

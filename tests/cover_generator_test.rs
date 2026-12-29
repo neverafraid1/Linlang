@@ -4,7 +4,8 @@
 //! protection & exclusion enforcement, admin-only access control, and custom
 //! font upload validation.
 
-use std::path::{Path, PathBuf};
+#[path = "fixtures/cover_font.rs"]
+mod cover_font;
 
 use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG};
 use serde_json::{Value, json};
@@ -32,23 +33,6 @@ fn find_batch_item<'a>(batch_body: &'a Value, target_key: &str) -> &'a Value {
         .iter()
         .find(|entry| entry["TargetKey"].as_str() == Some(target_key))
         .unwrap_or_else(|| panic!("expected batch result for '{target_key}': {batch_body}"))
-}
-
-fn find_host_ttf_font() -> Option<PathBuf> {
-    const CANDIDATES: &[&str] = &[
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-    ];
-    for candidate in CANDIDATES {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return Some(path.to_path_buf());
-        }
-    }
-    None
 }
 
 #[tokio::test]
@@ -670,9 +654,9 @@ async fn cover_generator_requires_admin_and_rejects_bad_font_uploads() {
         assert_eq!(resp.status(), 400, "expected 400 deleting '{bad_delete}'");
     }
 
-    // 4. Positive round-trip when a host TTF font is available.
-    if let Some(font_path) = find_host_ttf_font() {
-        let font_bytes = tokio::fs::read(&font_path).await.unwrap();
+    // 4. Exercise successful upload and deletion even on a headless host.
+    {
+        let font_bytes = cover_font::build_test_ttf_bytes(&[('A', 600)], &[]);
         let upload_name = format!("UploadTest_{suffix}.ttf");
         let form = reqwest::multipart::Form::new().part(
             "file",

@@ -359,6 +359,16 @@ async fn test_global_playback_track_preferences_and_playback_info_selection() {
         .status(),
         204
     );
+    let saved = app
+        .post_auth(
+            &format!("/Users/{}/Configuration", viewer_id.simple()),
+            &viewer_token,
+        )
+        .json(&json!({"HidePlayedInLatest":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 204);
     let info_b_none = post_playback_info(
         &app,
         movie_b_id,
@@ -765,6 +775,42 @@ async fn test_cross_episode_semantic_track_memory_and_clear() {
         );
     }
 
+    let before = emby_db::repo::track_selections::get_for_playback(
+        &pool,
+        viewer_id,
+        &[ep1, ep2],
+        Some(_series_id),
+    )
+    .await
+    .unwrap();
+    assert!(before.iter().any(|r| r.scope_type == "series"));
+    assert!(before.iter().any(|r| r.scope_type == "item"));
+    let invalid = app
+        .delete_auth(
+            &format!("/Users/{viewer_id}/TrackSelections/subtitl"),
+            &viewer_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let after = emby_db::repo::track_selections::get_for_playback(
+        &pool,
+        viewer_id,
+        &[ep1, ep2],
+        Some(_series_id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.len(), before.len());
+    for saved in before {
+        assert!(after.iter().any(|row| row.scope_type == saved.scope_type
+            && row.scope_id == saved.scope_id
+            && row.track_type == saved.track_type
+            && row.selection == saved.selection
+            && row.updated_at == saved.updated_at));
+    }
+
     // 6. DELETE /Users/{id}/TrackSelections/subtitle clears remembered subtitles while keeping
     //    RememberSubtitleSelections enabled -> Episode 3 falls back to preference rules (index 2).
     let clear_resp = app
@@ -1002,10 +1048,14 @@ async fn test_echoed_default_and_disabled_subtitle_do_not_pollute_series_memory(
         204
     );
 
-    let saved_after_ep1 =
-        emby_db::repo::track_selections::get_for_playback(&pool, viewer_id, ep1, Some(series_id))
-            .await
-            .expect("query track selections after ep1");
+    let saved_after_ep1 = emby_db::repo::track_selections::get_for_playback(
+        &pool,
+        viewer_id,
+        &[ep1],
+        Some(series_id),
+    )
+    .await
+    .expect("query track selections after ep1");
     assert!(
         saved_after_ep1.is_empty(),
         "Echoed defaults on Episode 1 must not write user_track_selections: {saved_after_ep1:?}"
@@ -1059,10 +1109,14 @@ async fn test_echoed_default_and_disabled_subtitle_do_not_pollute_series_memory(
             .status(),
         204
     );
-    let saved_after_ep2 =
-        emby_db::repo::track_selections::get_for_playback(&pool, viewer_id, ep2, Some(series_id))
-            .await
-            .expect("query track selections after ep2");
+    let saved_after_ep2 = emby_db::repo::track_selections::get_for_playback(
+        &pool,
+        viewer_id,
+        &[ep2],
+        Some(series_id),
+    )
+    .await
+    .expect("query track selections after ep2");
     assert!(
         saved_after_ep2.is_empty(),
         "Echoed auto-selected defaults on Episode 2 must not write user_track_selections: {saved_after_ep2:?}"

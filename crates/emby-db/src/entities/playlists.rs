@@ -17,6 +17,7 @@ pub struct Model {
     pub source_server_id: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub source_item_id: Option<String>,
+    pub date_modified: DateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

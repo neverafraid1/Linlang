@@ -169,8 +169,8 @@ async fn delete_device(
     Query(q): Query<DeviceIdQuery>,
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
-    if let Some(id) = q.id.as_deref() {
-        devices::delete(&state, id).await?;
+    if let Some(id) = q.id.filter(|id| !id.trim().is_empty()) {
+        devices::change(state, id, devices::DeviceChange::Delete).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -209,7 +209,13 @@ async fn update_device_options(
     let Some(id) = q.id.as_deref().filter(|id| !id.trim().is_empty()) else {
         return Ok(device_not_found_response());
     };
-    if !devices::rename(&state, id, body.custom_name.as_deref()).await? {
+    if !devices::change(
+        state,
+        id.to_owned(),
+        devices::DeviceChange::Rename(body.custom_name),
+    )
+    .await?
+    {
         return if is_unknown_internal_device_id(id) {
             Ok(StatusCode::NO_CONTENT.into_response())
         } else {

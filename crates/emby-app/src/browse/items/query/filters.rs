@@ -218,7 +218,7 @@ pub(super) async fn apply_shared_items_query_filters(
     state: &Browse,
     q: &ItemsQuery,
     query: &mut ItemQuery,
-    visible_libraries: &[i64],
+    access: &UserAccessContext,
 ) -> AppResult<()> {
     let (include_types, exclude_types, force_empty) = item_type_filters(
         q.include_item_types.as_deref(),
@@ -256,29 +256,24 @@ pub(super) async fn apply_shared_items_query_filters(
     let mut genres = csv_or_pipe_values(q.genres.as_deref());
     let genre_id_tokens = csv_or_pipe_values(q.genre_ids.as_deref());
     if !genre_id_tokens.is_empty() {
-        let parsed_ids: Vec<i64> = genre_id_tokens
+        let mut parsed_ids: Vec<i64> = genre_id_tokens
             .iter()
             .filter_map(|token| parse_media_id(token))
             .collect();
+        parsed_ids.sort_unstable();
+        parsed_ids.dedup();
         let mut resolved_names =
             emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, &parsed_ids).await?;
         if resolved_names.len() < parsed_ids.len() {
-            let all_genres = emby_db::repo::taxonomy::list_values(
-                &state.db,
+            let all_genres = crate::browse::taxonomy::visible_facet_spellings(
+                state,
+                access,
                 emby_db::repo::taxonomy::TaxonomyKind::Genres,
-                &["Movie", "Series", "Season", "Episode", "Video", "Trailer"],
-                visible_libraries,
-                None,
-                None,
-                true,
-                query.parental_rating_limit,
-                query.policy_blocked_tags.as_deref(),
-                query.policy_tag_blocking_mode_inclusive,
             )
             .await?;
             for name in all_genres {
                 let numeric = stable_numeric_id(&format!("genre:{name}"));
-                if parsed_ids.contains(&numeric) && !resolved_names.contains(&name) {
+                if parsed_ids.binary_search(&numeric).is_ok() && !resolved_names.contains(&name) {
                     resolved_names.push(name);
                 }
             }
@@ -296,17 +291,10 @@ pub(super) async fn apply_shared_items_query_filters(
     let mut studios = csv_or_pipe_values(q.studios.as_deref());
     let studio_id_tokens = csv_or_pipe_values(q.studio_ids.as_deref());
     if !studio_id_tokens.is_empty() {
-        let all_studios = emby_db::repo::taxonomy::list_values(
-            &state.db,
+        let all_studios = crate::browse::taxonomy::visible_facet_spellings(
+            state,
+            access,
             emby_db::repo::taxonomy::TaxonomyKind::Studios,
-            &["Movie", "Series", "Season", "Episode", "Video", "Trailer"],
-            visible_libraries,
-            None,
-            None,
-            true,
-            query.parental_rating_limit,
-            query.policy_blocked_tags.as_deref(),
-            query.policy_tag_blocking_mode_inclusive,
         )
         .await?;
         let resolved_studios: Vec<String> = all_studios

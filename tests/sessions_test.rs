@@ -211,7 +211,7 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
         &[(
             session_id.clone(),
             user_id,
-            item_id,
+            (item_id, item_id),
             progress_ticks,
             Some(36_000_000_000),
             None,
@@ -261,7 +261,7 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
         &[(
             session_id,
             user_id,
-            item_id,
+            (item_id, item_id),
             120_000_000,
             Some(36_000_000_000),
             None,
@@ -369,6 +369,189 @@ async fn test_create_api_key_requires_auth() {
     let app = TestApp::spawn().await;
     let resp = app.post("/Auth/Keys").send().await.unwrap();
     assert_eq!(resp.status(), 401);
+    assert_api_key_revocation_from_two_devices(&app).await;
+}
+
+async fn assert_api_key_revocation_from_two_devices(app: &TestApp) {
+    let pool = &app.state.db;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (owner, admin, _) = app
+        .create_and_login_user(pool, &format!("keys-{suffix}"), true)
+        .await;
+    let (viewer, guest, _) = app
+        .create_and_login_user(pool, &format!("guest-{suffix}"), false)
+        .await;
+    assert_eq!(
+        app.get_auth("/Auth/Keys", &guest)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for by_id in [false, true] {
+        let name = format!("Device-{suffix}-{by_id}");
+        let created = app
+            .post_auth(&format!("/Auth/Keys?App={name}"), &admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 204);
+        let page: Value = app
+            .get_auth("/Auth/Keys?Limit=5000", &admin)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rows = page["Items"].as_array().unwrap();
+        assert_eq!(page["TotalRecordCount"], rows.len());
+        let row = rows.iter().find(|entry| entry["AppName"] == name).unwrap();
+        assert_eq!(row["UserId"], 0);
+        let key = row["AccessToken"].as_str().unwrap();
+        let devices = [format!("pc-{suffix}"), format!("phone-{suffix}")];
+        let call = |device: &str| {
+            app.get("/Auth/Keys").header("X-Emby-Authorization",
+            format!(r#"MediaBrowser Token="{key}", Client="Example", DeviceId="{device}", Device="Test", Version="1.0""#)).send()
+        };
+        for device in &devices {
+            assert_eq!(call(device).await.unwrap().status(), 200);
+            assert!(
+                app.state
+                    .session_cache
+                    .cached_api_key_session(key, device)
+                    .await
+                    .is_some()
+            );
+        }
+        let key_sessions: Vec<String> = sqlx::query_scalar(
+            "SELECT s.id FROM sessions s JOIN api_keys k ON k.id = s.api_key_id WHERE k.key = $1",
+        )
+        .bind(key)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(key_sessions.len(), 2);
+        let reference = if by_id {
+            row["Id"].to_string()
+        } else {
+            key.to_owned()
+        };
+        let path = format!("/Auth/Keys/{reference}");
+        assert_eq!(
+            app.delete_auth(&path, &guest)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let deleted = if by_id {
+            app.post_auth(&format!("{path}/Delete"), &admin)
+                .send()
+                .await
+                .unwrap()
+        } else {
+            app.delete_auth(&path, &admin).send().await.unwrap()
+        };
+        assert_eq!(deleted.status(), 204);
+        assert!(
+            emby_db::repo::api_keys::get_by_key(pool, key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for id in &key_sessions {
+            assert!(
+                emby_db::repo::sessions::get_by_id(pool, id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(app.state.session_cache.cached_session(key).await.is_none());
+        for device in &devices {
+            assert!(
+                app.state
+                    .session_cache
+                    .cached_api_key_session(key, device)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(call(device).await.unwrap().status(), 401);
+        }
+        assert_eq!(
+            app.delete_auth(&path, &admin)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+    }
+    check_login_and_key_on_one_device(app, owner, &format!("keys-{suffix}"), &admin).await;
+    emby_db::repo::users::delete(pool, owner).await.unwrap();
+    emby_db::repo::users::delete(pool, viewer).await.unwrap();
+}
+
+async fn check_login_and_key_on_one_device(app: &TestApp, owner: Uuid, name: &str, admin: &str) {
+    let pool = &app.state.db;
+    let key = Uuid::new_v4().simple().to_string();
+    let device = format!("shared-{owner}");
+    sqlx::query("INSERT INTO api_keys (key, name, user_id) VALUES ($1, 'Shared', $2)")
+        .bind(&key)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .unwrap();
+    let response = app
+        .get(&format!("/Users/{}", owner.simple()))
+        .header(
+            "X-Emby-Authorization",
+            format!(r#"MediaBrowser Token="{key}", Client="Test", DeviceId="{device}""#),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let key_session = app
+        .state
+        .session_cache
+        .cached_api_key_session(&key, &device)
+        .await
+        .unwrap();
+    let (login_token, login_session) = app.authenticate(name, &device).await;
+    assert_ne!(key_session.session_id, login_session);
+    assert_eq!(
+        app.delete_auth(&format!("/Auth/Keys/{key}"), admin)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(
+        emby_db::repo::sessions::get_by_id(pool, &key_session.session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let remaining = emby_db::repo::sessions::get_by_token(pool, &login_token)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remaining.id, login_session);
+    assert_eq!(
+        app.get_auth(&format!("/Users/{}", owner.simple()), &login_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
 }
 
 /// GET /Auth/Providers — 需要认证
@@ -1022,9 +1205,36 @@ async fn check_report_rollback(f: &PlaybackFixture) -> anyhow::Result<()> {
 
     const START: &str = "/Sessions/Playing";
     const STOP: &str = "/Sessions/Playing/Stopped";
-    f.report(START, json!({"ItemId": f.a, "PlaySessionId": "previous"}))
-        .await;
+    f.report(
+        START,
+        json!({
+            "ItemId": f.a,
+            "MediaSourceId": format!("mediasource_{}", f.a),
+            "PlaySessionId": "previous"
+        }),
+    )
+    .await;
+    // An omitted-ItemId Stop has only the active playback snapshot. Its
+    // activity must use the current title without rewriting the Start.
+    sqlx::query(
+        "UPDATE media_entities SET name = 'Renamed episode' \
+         WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
+    )
+    .bind(f.a)
+    .execute(&f.pool)
+    .await?;
     f.report(STOP, json!({"PositionTicks": 600_000_000})).await;
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM activity_log WHERE user_id = $1 AND item_id = $2 \
+         AND type IN ('playback.start', 'playback.stop') ORDER BY id",
+    )
+    .bind(f.user_id)
+    .bind(f.a)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(names.len(), 2);
+    assert!(names[0].contains("S1, Ep1 - First"));
+    assert!(names[1].contains("S1, Ep1 - Renamed episode"));
     let initial = f.session().await;
     assert_eq!(initial.now_playing_item_id, None);
     let start = json!({
@@ -1112,6 +1322,7 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
         },
         history: None,
         activity: None,
+        tracks: None,
     };
     assert!(!commit_report(&f.pool, stale).await?);
     let after = f.session().await;
@@ -1133,6 +1344,7 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
             at: chrono::Utc::now(),
         }),
         activity: None,
+        tracks: None,
     };
     assert!(!commit_report(&f.pool, key_report).await?);
     let history = emby_db::repo::playstate::get(&f.pool, f.user_id, f.a)
@@ -1463,6 +1675,7 @@ async fn partial_queue_and_malformed_stop_preserve_items_and_entry_ids() {
         }),
     )
     .await;
+    assert_session_and_queue_scope(&f).await;
     for update in [json!({"PlaylistIndex": 1}), json!({"PlaylistLength": 5})] {
         f.report("/Sessions/Playing/Progress", update).await;
     }
@@ -1506,4 +1719,248 @@ async fn partial_queue_and_malformed_stop_preserve_items_and_entry_ids() {
     let session = f.session().await;
     assert_eq!(session.now_playing_item_id, None);
     assert!(session.capabilities["LinlangSessionState"]["PlayQueue"].is_null());
+    assert_logged_out_session_is_read_only(&f).await;
+}
+
+async fn assert_session_and_queue_scope(f: &PlaybackFixture) {
+    let id = &f.session_id;
+    for (target, count) in [
+        (f.user_id.to_string(), 1),
+        (f.user_id.simple().to_string(), 1),
+        ("invalid".into(), 0),
+    ] {
+        let list: Value = f
+            .app
+            .get_auth(
+                &format!("/Sessions?Id={id}&ControllableByUserId={target}"),
+                &f.token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list.as_array().unwrap().len(), count, "{target}");
+    }
+    let mut socket = f.app.open_ws(&format!("/socket?api_key={}", f.token)).await;
+    let snapshot = socket.sessions_snapshot().await;
+    let current = snapshot
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["Id"] == *id)
+        .unwrap();
+    assert_eq!(current["PlaylistLength"], 2);
+    assert_eq!(current["NowPlayingItem"]["Id"], f.a.to_string());
+
+    // An API key without a device has no queue of its own, even for an administrator.
+    let key = Uuid::new_v4().simple().to_string();
+    sqlx::query("INSERT INTO api_keys (key,name,user_id) VALUES ($1,'Queue scope',$2)")
+        .bind(&key)
+        .bind(f.user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for (query, count) in [
+        (String::new(), 0),
+        (format!("?Id={id}"), 2),
+        (format!("?Id={id}&DeviceId=absent"), 0),
+    ] {
+        let page: Value = f
+            .app
+            .get(&format!("/Sessions/PlayQueue{query}"))
+            .header("X-Emby-Token", &key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["TotalRecordCount"], count, "{query}");
+    }
+}
+
+async fn assert_logged_out_session_is_read_only(f: &PlaybackFixture) {
+    let id = &f.session_id;
+    let (_, admin, _) = f
+        .app
+        .create_and_login_user(&f.pool, &format!("session-admin-{id}"), true)
+        .await;
+    let logout = f
+        .app
+        .post_auth("/Sessions/Logout", &f.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 204);
+    let before = f.session().await;
+    assert!(!before.is_active);
+    let patch = f
+        .app
+        .post_auth(
+            &format!("/Sessions/Capabilities?Id={id}&SupportsMediaControl=true"),
+            &admin,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch.status(), 204);
+    assert_eq!(f.session().await.capabilities, before.capabilities);
+    let command = f
+        .app
+        .post_auth(&format!("/Sessions/{id}/Command/GoHome"), &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(command.status(), 404);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn user_data_edits_affect_only_the_requested_fields() {
+    use emby_db::repo::playstate;
+    let f = PlaybackFixture::new().await;
+    // The probe records 40 minutes. Refreshing the item with a 20-minute
+    // catalogue estimate must not overwrite the file's measured duration.
+    sqlx::query("UPDATE media_versions SET media_sources = '[{\"RunTimeTicks\":24000000000}]' WHERE id = $1")
+        .bind(f.a)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let stored: i64 = sqlx::query_scalar(
+        "UPDATE media_versions SET run_time_ticks=12000000000 WHERE id=$1 RETURNING run_time_ticks",
+    )
+    .bind(f.a)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 24_000_000_000);
+    let uid = f.user_id;
+    let item = format!("/Users/{uid}/Items/{}", f.a);
+    let path = format!("{item}/UserData");
+    let favorite = format!("/Users/{uid}/FavoriteItems/{}", f.a);
+    let edit = async |body: Value| {
+        f.app
+            .post_auth(&path, &f.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let action = async |url: &str| {
+        f.app
+            .post_auth(url, &f.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let history = async || playstate::get(&f.pool, uid, f.a).await.unwrap().unwrap();
+    let watermark = async || {
+        sqlx::query_scalar::<_,Option<chrono::DateTime<chrono::Utc>>>(
+        "SELECT playback_position_updated_at FROM user_item_data WHERE user_id=$1 AND content_id=$2"
+    ).bind(uid).bind(history().await.content_id).fetch_one(&f.pool).await.unwrap()
+    };
+    assert_eq!(edit(json!({})).await, 204);
+    assert!(playstate::get(&f.pool, uid, f.a).await.unwrap().is_none());
+    let position = 6_000_000_000_i64;
+    assert_eq!(
+        edit(json!({"PlaybackPositionTicks":position,"PlayCount":2,"Played":true})).await,
+        204
+    );
+    let when = watermark().await;
+    let favorited = action(&favorite).await;
+    assert_eq!(favorited["IsFavorite"], true);
+    assert_eq!(favorited["PlayedPercentage"], 25);
+    let hidden = action(&format!("{item}/HideFromResume?Hide=true")).await;
+    assert_eq!(hidden, favorited);
+    assert_eq!(
+        action(&format!("{item}/Rating?Likes=false")).await,
+        favorited
+    );
+    assert_eq!(edit(json!({"PlayCount":0})).await, 204);
+    assert_eq!(
+        edit(json!({"PlaybackPositionTicks":"bad","Played":false})).await,
+        400
+    );
+    assert_eq!(
+        edit(json!({"Played":false,"PlayCount":9999999999_i64})).await,
+        400
+    );
+    let row = history().await;
+    assert_eq!(row.play_count, 0);
+    assert!(row.is_favorite && row.played && row.hide_from_resume);
+    assert_eq!(row.playback_position_ticks, position);
+    assert_eq!(when, watermark().await);
+    assert_eq!(edit(json!({"Played":false})).await, 204);
+    assert_eq!(history().await.playback_position_ticks, position);
+    assert_eq!(
+        edit(json!({"PlaybackPositionTicks":0,"Played":false,"PlayCount":0})).await,
+        204
+    );
+    let row = history().await;
+    assert!(row.is_favorite && !row.played && !row.hide_from_resume);
+    assert_eq!(row.playback_position_ticks, 0);
+    assert_eq!(row.last_played_date, None);
+    assert_eq!(
+        action(&format!("{favorite}/Delete")).await["IsFavorite"],
+        false
+    );
+    assert!(!history().await.is_favorite);
+    let before = watermark().await;
+    assert!(
+        playstate::set_played_many(&f.pool, uid, &[f.a, i64::MAX], Some(chrono::Utc::now()))
+            .await
+            .is_err()
+    );
+    assert_eq!(watermark().await, before);
+    assert!(!history().await.played);
+
+    // At 95% of the estimate this is still only 47.5% of the selected file.
+    // Pausing without a seek must display the pending position immediately.
+    let position = 11_400_000_000_i64;
+    f.report("/Sessions/Playing", json!({"ItemId":f.a})).await;
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PositionTicks":position}),
+    )
+    .await;
+    f.report("/Sessions/Playing/Progress", json!({"IsPaused":true}))
+        .await;
+    let read = async |path: &str| {
+        f.app
+            .get_auth(path, &f.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let session = read(&format!("/Sessions?Id={}", f.session_id)).await;
+    assert_eq!(session[0]["PlayState"]["IsPaused"], true);
+    assert_eq!(session[0]["PlayState"]["PositionTicks"], position);
+    f.report("/Sessions/Playing/Stopped", json!({})).await;
+    let saved = history().await;
+    assert!(!saved.played);
+    assert_eq!(saved.playback_position_ticks, position);
+    let detail = read(&item).await;
+    assert_eq!(detail["RunTimeTicks"], 24_000_000_000_i64);
+    assert_eq!(detail["UserData"]["PlayedPercentage"], 47.5);
+    let resume = read(&format!("/Users/{uid}/Items/Resume")).await;
+    assert_eq!(resume["TotalRecordCount"], 1);
+    assert_eq!(resume["Items"][0]["UserData"]["PlayedPercentage"], 47.5);
 }

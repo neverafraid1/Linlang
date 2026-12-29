@@ -59,21 +59,17 @@ async fn configure_latest_virtual_library_query(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 fn configure_latest_physical_query(
     library_type: Option<&str>,
-    parent_media_type: Option<&str>,
-    parent_media_series_id: Option<i64>,
-    parent_media_id: Option<i64>,
+    parent: Option<&emby_db::models::MediaItemRow>,
     include_item_types: Option<&str>,
     group_items: bool,
     query: &mut ItemQuery,
 ) -> bool {
     let requested_types = csv_values(include_item_types);
-    let item_parent_scope = matches!(parent_media_type, Some("Series" | "Season"));
     let item_types = latest_item_types(
         library_type,
-        item_parent_scope,
+        parent.is_some(),
         &requested_types,
         group_items,
     );
@@ -88,23 +84,20 @@ fn configure_latest_physical_query(
     } else if !item_types.is_empty() {
         query.item_types = Some(item_types);
     }
-    match (parent_media_type, parent_media_id) {
-        (Some("Series"), Some(series_id)) if group_items => {
-            query.ids = Some(vec![series_id]);
-        }
-        (Some("Series"), Some(series_id)) => {
-            query.series_id = Some(series_id);
-        }
-        (Some("Season"), Some(_season_id)) if group_items => {
-            let Some(series_id) = parent_media_series_id else {
-                return false;
+    if let Some(folder) = parent {
+        if group_items {
+            let series = if folder.r#type == "Series" {
+                Some(folder.id)
+            } else {
+                folder.series_id
             };
-            query.ids = Some(vec![series_id]);
+            let Some(series) = series else { return false };
+            query.ids = Some(vec![series]);
+        } else if folder.r#type == "Series" {
+            query.series_id = Some(folder.id);
+        } else {
+            query.parent_id = Some(folder.id);
         }
-        (Some("Season"), Some(season_id)) => {
-            query.parent_id = Some(season_id);
-        }
-        _ => {}
     }
     true
 }
@@ -169,9 +162,7 @@ pub async fn get_latest_items(
     access.apply_to_item_query(&mut query);
     let mut library_type = None;
     let mut virtual_library = None;
-    let mut parent_media_type = None;
-    let mut parent_media_series_id = None;
-    let mut parent_media_id = None;
+    let mut tv_folder = None;
     if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
         if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
             if emby_db::repo::libraries::is_boxsets_library(&library) {
@@ -183,14 +174,12 @@ pub async fn get_latest_items(
                 library_type = Some(library.r#type);
                 query.library_id = Some(parent_id);
             }
-        } else if let Some(parent) =
-            emby_db::repo::items::get_by_id_projected(pool, parent_id, true).await?
-        {
-            parent_media_type = Some(parent.r#type);
-            parent_media_series_id = parent.series_id;
-            parent_media_id = Some(parent_id);
         } else {
-            query.parent_id = Some(parent_id);
+            tv_folder =
+                crate::browse::parent::visible_tv_folder(&state, parent_id, &access).await?;
+            if tv_folder.is_none() {
+                return Ok(Value::Array(Vec::new()));
+            }
         }
     }
     let group_items = q.group_items.unwrap_or(true);
@@ -222,9 +211,7 @@ pub async fn get_latest_items(
         .await?;
     } else if !configure_latest_physical_query(
         library_type.as_deref(),
-        parent_media_type.as_deref(),
-        parent_media_series_id,
-        parent_media_id,
+        tv_folder.as_ref(),
         q.include_item_types.as_deref(),
         group_items,
         &mut query,
@@ -237,20 +224,12 @@ pub async fn get_latest_items(
     // and is invalidated on every library mutation and per-user playstate/favorite update,
     // so only dynamic virtual libraries (which may use time-seeded randomness) bypass caching.
     let cache_key = if state.media_cache.has_store() && !is_virtual {
-        let cache_payload = serde_json::to_vec(&json!({
-            "Query": &q,
-            "Libraries": crate::browse::hash_sorted_id_list(&access.visible_library_ids),
-            "RatingLimit": access.parental_rating_limit,
-            "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
-            "CanDownload": access.can_download,
-        }))
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode latest-items cache key: {error}"))
-        })?;
-        Some(format!(
-            "latest-items:{user_id}:{}",
-            hex::encode(sha2::Sha256::digest(cache_payload))
-        ))
+        Some(crate::browse::feed_cache_key(
+            "latest-items",
+            user_id,
+            &access,
+            &q,
+        )?)
     } else {
         None
     };

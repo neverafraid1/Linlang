@@ -54,30 +54,27 @@ impl<'a> ProgressReporter<'a> {
             return;
         }
         self.last_report = Some((now, self.progress.phase.clone()));
-        let summary_json =
-            serde_json::to_value(&self.progress.summary).unwrap_or_else(|_| json!({}));
+        let summary_json = match serde_json::to_value(&self.progress.summary) {
+            Ok(summary) => summary,
+            Err(error) => {
+                tracing::error!(job_id = %self.job_id, %error, "Cannot encode Emby import summary");
+                return;
+            }
+        };
         let update = self.snapshot(&summary_json);
-        if let Err(error) = import_jobs::update(&self.state.db, self.job_id, update).await {
-            tracing::error!(job_id = %self.job_id, %error, "Cannot persist Emby import progress");
-            if self.progress.done {
+        let job_state = update.state();
+        match import_jobs::update(&self.state.db, self.job_id, &update).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // A terminal result has already been published, or the job was deleted.
+                self.completed = true;
+                return;
+            }
+            Err(error) => {
+                tracing::error!(job_id = %self.job_id, %error, "Cannot persist Emby import progress");
                 return;
             }
         }
-        self.broadcast(summary_json);
-    }
-
-    pub(super) fn broadcast(&mut self, summary_json: Value) {
-        let job_state = if self.progress.done {
-            if self.progress.cancelled {
-                "Cancelled"
-            } else if self.progress.error.is_some() {
-                "Failed"
-            } else {
-                "Completed"
-            }
-        } else {
-            "Running"
-        };
         self.state.broadcast_admin_ws(crate::runtime::WsMessage {
             message_type: "EmbyMigrationProgress".into(),
             data: json!({
@@ -109,8 +106,13 @@ impl<'a> ProgressReporter<'a> {
 
 pub(super) async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: &str) {
     let reason = sanitized_display(reason, MAX_DETAIL_CHARS);
-    if let Err(update_error) = import_jobs::mark_failed(&state.db, job_id, &reason).await {
-        tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
+    match import_jobs::mark_failed(&state.db, job_id, &reason).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(update_error) => {
+            tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
+            return;
+        }
     }
     state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
@@ -251,6 +253,47 @@ pub(super) enum LibraryStage {
 }
 
 impl ProgressReporter<'_> {
+    async fn library_transition_applied(&mut self, result: emby_db::DbResult<bool>) -> bool {
+        match result {
+            Ok(true) => return true,
+            Ok(false) => {
+                tracing::error!(job_id = %self.job_id, "Emby import library is no longer active")
+            }
+            Err(error) => {
+                tracing::error!(job_id = %self.job_id, %error, "Cannot persist Emby import library state")
+            }
+        }
+        self.fail("无法记录导入媒体库状态").await;
+        false
+    }
+
+    pub(super) async fn begin_library(&mut self, library: &SourceLibrary) -> bool {
+        let result =
+            import_jobs::mark_library_running(&self.state.db, self.job_id, &library.id).await;
+        self.library_transition_applied(result).await
+    }
+
+    pub(super) async fn record_library_outcome(
+        &mut self,
+        library: &SourceLibrary,
+        error: Option<&str>,
+    ) -> bool {
+        let result = if let Some(reason) = error {
+            import_jobs::mark_library_failed(&self.state.db, self.job_id, &library.id, reason).await
+        } else {
+            import_jobs::mark_library_completed(&self.state.db, self.job_id, &library.id).await
+        };
+        if !self.library_transition_applied(result).await {
+            return false;
+        }
+        if error.is_some() {
+            self.progress.summary.libraries.failed += 1;
+        } else {
+            self.progress.summary.libraries.imported += 1;
+        }
+        true
+    }
+
     pub(super) async fn finish_library(
         &mut self,
         library: &SourceLibrary,
@@ -271,16 +314,11 @@ impl ProgressReporter<'_> {
                 "部分合集或图片未成功导入，可重新导入此媒体库",
             ),
         };
-        let job_id = self.job_id;
-        let result = if failed {
-            self.progress.summary.libraries.failed += 1;
-            import_jobs::mark_library_failed(&self.state.db, job_id, &library.id, reason).await
-        } else {
-            self.progress.summary.libraries.imported += 1;
-            import_jobs::mark_library_completed(&self.state.db, job_id, &library.id).await
-        };
-        if let Err(error) = result {
-            tracing::warn!(%job_id, library = %library.name, %error, "Cannot record Emby library outcome");
+        if !self
+            .record_library_outcome(library, failed.then_some(reason))
+            .await
+        {
+            return;
         }
         let suffix = if failed { "，但有部分失败" } else { "" };
         self.progress.enter_phase(

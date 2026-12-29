@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_json::Value;
 
 pub const PLAYBACK_TRACK_PREFERENCES_SETTING_KEY: &str = "playback_track_preferences";
@@ -63,16 +64,54 @@ where
 }
 
 pub fn sanitize_subtitle_mode(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    subtitle_mode(raw).unwrap_or("Smart").to_owned()
+}
+
+fn subtitle_mode(raw: &str) -> Option<&'static str> {
+    Some(match raw.trim().to_ascii_lowercase().as_str() {
         "smart" => "Smart",
         "always" => "Always",
         "default" => "Default",
         "onlyforced" | "only_forced" | "only-forced" => "OnlyForced",
         "hearingimpaired" | "hearing_impaired" | "hearing-impaired" => "HearingImpaired",
         "none" => "None",
-        _ => "Smart",
+        _ => return None,
+    })
+}
+
+/// Reject invalid overrides before they can be interpreted as global defaults.
+/// Null explicitly clears a Linlang override in an incoming edit.
+pub fn validate_user_tracks(config: &Value) -> Result<(), &'static str> {
+    for key in [
+        "RememberAudioSelections",
+        "RememberSubtitleSelections",
+        "PlayDefaultAudioTrack",
+        "LinlangPreferExternalSubtitles",
+        "LinlangPreferAssSubtitles",
+        "LinlangPreferTextSubtitles",
+        "LinlangCustomSubtitleMode",
+    ] {
+        if let Some(value) = config.get(key)
+            && !value.is_boolean()
+            && !(key.starts_with("Linlang") && value.is_null())
+        {
+            return Err(key);
+        }
     }
-    .to_string()
+    if let Some(mode) = config.get("SubtitleMode")
+        && mode.as_str().and_then(subtitle_mode).is_none()
+    {
+        return Err("SubtitleMode");
+    }
+    for key in ["LinlangAudioLanguageOrder", "LinlangSubtitleLanguageOrder"] {
+        if let Some(value) = config.get(key).filter(|v| !v.is_null()) {
+            let order = Vec::<String>::deserialize(value).map_err(|_| key)?;
+            if sanitize_track_language_tokens(&order) != order {
+                return Err(key);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

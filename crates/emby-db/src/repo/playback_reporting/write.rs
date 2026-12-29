@@ -4,10 +4,9 @@ use crate::error::{DbError, DbResult};
 use crate::projections::media_item::Catalog;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement,
-    sea_query::{Alias, Expr, Query, extension::postgres::PgExpr},
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Statement,
+    sea_query::{Expr, LockType, Query},
 };
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -21,7 +20,7 @@ use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
-        playback_activity::{ActiveModel, Column, Entity as PlaybackActivity},
+        playback_activity::{Column, Entity as PlaybackActivity},
         sessions::{Column as SessionCol, Entity as Sessions},
         users::{Column as UserCol, Entity as Users},
     },
@@ -38,20 +37,12 @@ pub async fn get_playback_context(
     session_id: &str,
 ) -> DbResult<Option<PlaybackItemContext>> {
     use sea_orm::ExprTrait;
-    let se = Alias::new("series_entity");
-    let series_name = Expr::cust_with_exprs(
-        "COALESCE(NULLIF($1, ''), NULLIF($2, ''))",
-        [
-            Expr::col((se.clone(), EntCol::Name)),
-            EntCol::ExtraData.into_expr().cast_json_field("SeriesName"),
-        ],
-    );
     let mut select = MediaVersions::find_by_id(item_id)
         .select_only()
         .column_as(VerCol::Id, "item_id")
         .column(VerCol::EntityId)
         .expr(Expr::col((MediaEntities, Catalog::SeriesId)))
-        .column_as(series_name, "series_name")
+        .expr(Expr::col((MediaEntities, Catalog::SeriesName)))
         .column_as(EntCol::Type, "item_type")
         .column_as(EntCol::Name, "item_name")
         .column_as(
@@ -70,12 +61,6 @@ pub async fn get_playback_context(
             Catalog::Table,
             MediaEntities,
             Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
-        )
-        .join_as(
-            JoinType::LeftJoin,
-            MediaEntities,
-            se.clone(),
-            Expr::col((se, EntCol::Id)).equals((MediaEntities, Catalog::SeriesEntityId)),
         )
         .join(
             JoinType::LeftJoin,
@@ -97,68 +82,94 @@ pub async fn get_playback_context(
 }
 
 pub async fn insert_activity(pool: &PgPool, entry: &NewPlaybackActivity) -> DbResult<i64> {
-    let db = orm_db(pool);
+    // Resolve the nullable FK inside the INSERT. A concurrent delete either wins
+    // first (the subquery returns NULL) or follows the FK's ON DELETE SET NULL.
+    // The raw ID and name are historical facts in both cases.
+    let user = Users::find()
+        .select_only()
+        .column(UserCol::Id)
+        .filter(UserCol::Id.eq(entry.user_id))
+        .lock(LockType::KeyShare)
+        .into_query();
     let play = entry.play_duration_secs.max(0);
-    let model = |user_id| ActiveModel {
-        started_at: Set(entry.started_at.into()),
-        updated_at: Set(entry.updated_at.into()),
-        user_id: Set(user_id),
-        user_id_raw: Set(entry.user_id_raw.clone()),
-        user_name_snapshot: Set(entry.user_name_snapshot.clone()),
-        item_id: Set(entry.item_id),
-        entity_id: Set(entry.entity_id),
-        series_id: Set(entry.series_id),
-        series_name: Set(entry.series_name.clone()),
-        item_type: Set(entry.item_type.clone()),
-        item_name: Set(entry.item_name.clone()),
-        playback_method: Set(entry.playback_method.clone()),
-        transcode_reasons: Set(entry.transcode_reasons.clone()),
-        client_name: Set(entry.client_name.clone()),
-        device_id: Set(entry.device_id.clone()),
-        device_name: Set(entry.device_name.clone()),
-        remote_address: Set(entry.remote_address.clone()),
-        play_duration_secs: Set(play),
-        pause_duration_secs: Set(entry.pause_duration_secs.clamp(0, play)),
-        ..Default::default()
-    };
-    let result = PlaybackActivity::insert(model(entry.user_id))
-        .exec(&db)
+    let fields = [
+        (Column::StartedAt, Expr::val(entry.started_at)),
+        (Column::UpdatedAt, Expr::val(entry.updated_at)),
+        (Column::UserId, Expr::SubQuery(None, Box::new(user.into()))),
+        (Column::UserIdRaw, Expr::val(entry.user_id_raw.clone())),
+        (
+            Column::UserNameSnapshot,
+            Expr::val(entry.user_name_snapshot.clone()),
+        ),
+        (Column::ItemId, Expr::val(entry.item_id)),
+        (Column::EntityId, Expr::val(entry.entity_id)),
+        (Column::SeriesId, Expr::val(entry.series_id)),
+        (Column::SeriesName, Expr::val(entry.series_name.clone())),
+        (Column::ItemType, Expr::val(entry.item_type.clone())),
+        (Column::ItemName, Expr::val(entry.item_name.clone())),
+        (
+            Column::PlaybackMethod,
+            Expr::val(entry.playback_method.clone()),
+        ),
+        (
+            Column::TranscodeReasons,
+            Expr::val(entry.transcode_reasons.clone()),
+        ),
+        (Column::ClientName, Expr::val(entry.client_name.clone())),
+        (Column::DeviceId, Expr::val(entry.device_id.clone())),
+        (Column::DeviceName, Expr::val(entry.device_name.clone())),
+        (
+            Column::RemoteAddress,
+            Expr::val(entry.remote_address.clone()),
+        ),
+        (Column::PlayDurationSecs, Expr::val(play)),
+        (
+            Column::PauseDurationSecs,
+            Expr::val(entry.pause_duration_secs.clamp(0, play)),
+        ),
+    ];
+    let mut insert = Query::insert();
+    insert
+        .into_table(PlaybackActivity)
+        .columns(fields.iter().map(|(column, _)| *column))
+        .values(fields.into_iter().map(|(_, value)| value))
+        .map_err(|err| DbError::InternalError(err.to_string()))?
+        .returning_col(Column::Id);
+    orm_db(pool)
+        .query_one(&insert)
         .await
-        .map_err(orm_err);
-    match result {
-        Ok(row) => Ok(row.last_insert_id),
-        Err(err) if entry.user_id.is_some() && err.sqlstate_code().as_deref() == Some("23503") => {
-            // A concurrent user deletion must not discard the raw ID or snapshot.
-            let row = PlaybackActivity::insert(model(None))
-                .exec(&db)
-                .await
-                .map_err(orm_err)?;
-            Ok(row.last_insert_id)
-        }
-        Err(err) => Err(err),
-    }
+        .map_err(orm_err)?
+        .ok_or_else(|| DbError::InternalError("Activity INSERT returned no row".into()))?
+        .try_get_by_index(0)
+        .map_err(orm_err)
 }
 
 // A single conflict statement cannot update the same row twice. Preserve
 // the first snapshot and merge longer play times and newly resolved IDs.
-fn deduplicate_imports(entries: &[ImportedPlaybackActivity]) -> Vec<ImportedPlaybackActivity> {
+fn deduplicate_imports(
+    entries: &[ImportedPlaybackActivity],
+) -> (Vec<ImportedPlaybackActivity>, usize) {
     let mut dedup = BTreeMap::new();
+    let mut conflicts = 0;
     for entry in entries {
         let existing = dedup
             .entry(&entry.source_import_key)
             .or_insert_with(|| entry.clone());
-        if entry.play_duration_secs > existing.play_duration_secs {
-            existing.play_duration_secs = entry.play_duration_secs;
-            existing.updated_at = existing.updated_at.max(entry.updated_at);
+        // Same ownership rule as ON CONFLICT, before merging any observations.
+        if existing.user_id != entry.user_id {
+            conflicts += 1;
+            continue;
         }
-        if existing.item_id.is_none() && entry.item_id.is_some() {
-            existing.item_id = entry.item_id;
-            existing.entity_id = entry.entity_id;
-            existing.series_id = entry.series_id;
+        existing.play_duration_secs = existing.play_duration_secs.max(entry.play_duration_secs);
+        existing.updated_at = existing.updated_at.max(entry.updated_at);
+        existing.item_id = existing.item_id.or(entry.item_id);
+        existing.entity_id = existing.entity_id.or(entry.entity_id);
+        existing.series_id = existing.series_id.or(entry.series_id);
+        if existing.series_name.is_none() {
             existing.series_name.clone_from(&entry.series_name);
         }
     }
-    dedup
+    let entries = dedup
         .into_values()
         .map(|mut entry| {
             entry.updated_at = truncate_to_micros(entry.updated_at.max(entry.started_at));
@@ -166,7 +177,8 @@ fn deduplicate_imports(entries: &[ImportedPlaybackActivity]) -> Vec<ImportedPlay
             entry.play_duration_secs = entry.play_duration_secs.max(0);
             entry
         })
-        .collect()
+        .collect();
+    (entries, conflicts)
 }
 
 #[derive(FromQueryResult)]
@@ -182,11 +194,11 @@ pub async fn insert_imported_activities_batch(
     if entries.is_empty() {
         return Ok(ImportPlaybackHistoryResult::default());
     }
-    let entries = deduplicate_imports(entries);
+    let (entries, conflicts) = deduplicate_imports(entries);
     let total = entries.len();
     let payload = serde_json::to_value(entries)
         .map_err(|e| DbError::InternalError(format!("serialize playback imports: {e}")))?;
-    // arch-guard: allow-raw-sql(PG jsonb_to_recordset upsert with partial import key conflict and xmax outcome)
+    // arch-guard: allow-raw-sql(PG jsonb_to_recordset upsert with partial import key conflict and OLD outcome)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"INSERT INTO playback_activity (
@@ -213,7 +225,7 @@ pub async fn insert_imported_activities_batch(
                series_id = COALESCE(playback_activity.series_id, EXCLUDED.series_id),
                series_name = COALESCE(playback_activity.series_name, EXCLUDED.series_name)
            WHERE playback_activity.user_id = EXCLUDED.user_id
-           RETURNING (xmax = 0) AS inserted"#,
+           RETURNING OLD.id IS NULL AS inserted"#,
         [payload.into()],
     );
     let outcomes = fetch_all::<ImportOutcome>(&orm_db(pool), stmt).await?;
@@ -221,7 +233,7 @@ pub async fn insert_imported_activities_batch(
     Ok(ImportPlaybackHistoryResult {
         inserted,
         updated: outcomes.len() - inserted,
-        conflict_skipped: total.saturating_sub(outcomes.len()),
+        conflict_skipped: conflicts + total.saturating_sub(outcomes.len()),
     })
 }
 
@@ -328,11 +340,9 @@ pub async fn delete_unknown_users(pool: &PgPool) -> DbResult<u64> {
         .and_where(raw_id.eq(Column::UserIdRaw.into_expr()))
         .to_owned();
     let result = PlaybackActivity::delete_many()
-        .filter(
-            Condition::any()
-                .add(Column::UserIdRaw.eq(""))
-                .add(Expr::not_exists(known)),
-        )
+        // A live FK is definitive. Only raw-only snapshots need the legacy lookup.
+        .filter(Column::UserId.is_null())
+        .filter(Expr::not_exists(known))
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;

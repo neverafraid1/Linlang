@@ -13,7 +13,7 @@ use crate::orm::{col_eq_any, fetch_values, orm_db, orm_err};
 use crate::repo::items::version_locks::{
     LockedVersion, lock_version_families, migrate_version_references,
 };
-use crate::repo::{images, items::cleanup};
+use crate::repo::{VisibilityPolicy, images, items::cleanup};
 
 #[derive(Debug, Default)]
 pub struct DeletedMediaCleanup {
@@ -50,6 +50,66 @@ pub async fn delete_many_matching_paths(
     delete_candidates(&orm_db(pool), &ids, Some(&paths), Some(library)).await
 }
 
+/// The caller owns the physical library row FOR UPDATE and has removed this
+/// exact root from its configuration in the same transaction. The source files
+/// may still exist. Only the versions no longer covered by any root leave the catalog.
+pub async fn detach_library_root(
+    transaction: &crate::DbTransaction,
+    library_id: i64,
+    root: &str,
+    retained: &[String],
+    capture_deletions: bool,
+) -> DbResult<(
+    DeletedMediaCleanup,
+    Vec<emby_core::webhook::DeletedItemSummary>,
+)> {
+    use crate::repo::items::lookup;
+    let tx = transaction.conn();
+    let covered = |path: &str| {
+        retained
+            .iter()
+            .any(|other| Path::new(path).starts_with(other))
+    };
+    if covered(root) {
+        return Ok(Default::default());
+    }
+    let mut query = lookup::paths_under_prefix(library_id, root);
+    query.columns([VerCol::Id, VerCol::Path]);
+    let rows: Vec<(i64, String)> = fetch_values(tx, &query).await?;
+    let ids: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, path)| (!covered(&path)).then_some(id))
+        .collect();
+    let deletion = lock_deletion_versions(tx, &ids, None, &[]).await?;
+    if deletion.targets.len() != ids.len() {
+        return Err(DbError::Conflict(
+            "Media changed during directory removal".into(),
+        ));
+    }
+    let summaries = if capture_deletions {
+        lookup::deletion_summaries_on(tx, &ids).await?
+    } else {
+        Vec::new()
+    };
+    let mut parents = lookup::parent_version_ids(tx, &ids).await?;
+    let mut cleanup = deletion.execute(tx).await?;
+    if !parents.is_empty() {
+        // A separate browse season may belong to a different series.
+        let ancestors = lookup::parent_version_ids(tx, &parents).await?;
+        parents.extend(ancestors);
+        for kind in ["Season", "Series"] {
+            let removed = delete_orphans_on(tx, library_id, kind, Some(&parents)).await?;
+            cleanup.media_paths.extend(removed.media_paths);
+            cleanup.version_ids.extend(removed.version_ids);
+            cleanup.entity_ids.extend(removed.entity_ids);
+            cleanup.image_paths.extend(removed.image_paths);
+        }
+    }
+    // A secondary directory can supply artwork even when it has no files left.
+    super::paths::detach_directory_links(tx, library_id, root, retained).await?;
+    Ok((cleanup, summaries))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalScope {
     Version(i64),
@@ -76,6 +136,7 @@ pub async fn stage_planned_versions(
     library: &crate::models::LibraryRow,
     versions: &[(i64, Option<String>)],
     scope: RemovalScope,
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<StagedDeletion> {
     let ids: Vec<_> = versions.iter().map(|v| v.0).collect();
     if ids.is_empty() {
@@ -90,7 +151,7 @@ pub async fn stage_planned_versions(
         &ids,
         Some(&paths),
         Some(library),
-        Some(scope),
+        Some((scope, policy)),
     )
     .await
 }
@@ -112,29 +173,39 @@ async fn delete_candidates(
         .await
 }
 
+pub(super) async fn verify_library_snapshot(
+    tx: &DatabaseTransaction,
+    library: &crate::models::LibraryRow,
+) -> DbResult<()> {
+    // Pin the destructive policy before version, presentation and entity locks.
+    let current = crate::entities::libraries::Entity::find_by_id(library.id)
+        .lock_shared()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
+    if current.is_none_or(|row| {
+        row.kind != library.kind
+            || row.r#type != library.r#type
+            || row.paths != library.paths
+            || row.options != library.options
+    }) {
+        return Err(DbError::Conflict(
+            "Library changed during media update".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn stage_candidates(
     db: &DatabaseConnection,
     ids: &[i64],
     paths: Option<&ExpectedPaths<'_>>,
     library: Option<&crate::models::LibraryRow>,
-    scope: Option<RemovalScope>,
+    scope: Option<(RemovalScope, VisibilityPolicy<'_>)>,
 ) -> DbResult<StagedDeletion> {
     let tx = db.begin().await.map_err(orm_err)?;
     if let Some(library) = library {
-        // Pin the destructive policy before version, presentation and entity locks.
-        let current = crate::entities::libraries::Entity::find_by_id(library.id)
-            .lock_shared()
-            .one(&tx)
-            .await
-            .map_err(orm_err)?;
-        if current.is_none_or(|row| {
-            row.kind != library.kind
-                || row.r#type != library.r#type
-                || row.paths != library.paths
-                || row.options != library.options
-        }) {
-            return Err(DbError::Conflict("Library changed during deletion".into()));
-        }
+        verify_library_snapshot(&tx, library).await?;
     } else {
         pin_version_libraries(&tx, ids, None).await?;
     }
@@ -145,7 +216,7 @@ async fn stage_candidates(
     {
         return Err(DbError::Conflict("Media changed during deletion".into()));
     }
-    if let (Some(library), Some(scope)) = (library, scope) {
+    if let (Some(library), Some((scope, policy))) = (library, scope) {
         let same_members = match scope {
             RemovalScope::Version(entity_id) => {
                 ids.len() == 1 && deletion.targets[0].1 == entity_id
@@ -167,7 +238,10 @@ async fn stage_candidates(
                     && fetch_values::<i64>(&tx, &query).await? == ids
             }
         };
-        if !same_members {
+        if !same_members
+            || !crate::repo::items::lookup::all_versions_visible_on(&tx, library.id, ids, policy)
+                .await?
+        {
             return Err(DbError::Conflict(
                 "Media group changed during deletion".into(),
             ));
@@ -326,21 +400,29 @@ pub async fn delete_orphaned_synthetic_tv_containers(
 
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
-    let ids = orphaned_tv_ids(&tx, library_id, container_type, candidate_ids).await?;
-    if ids.is_empty() {
-        tx.commit().await.map_err(orm_err)?;
-        return Ok(DeletedMediaCleanup::default());
-    }
-    crate::repo::locks::pin_libraries_ordered(&tx, &[library_id]).await?;
-    let mut deletion = lock_deletion_versions(&tx, &ids, None, &[]).await?;
-    // Verify the type and absence of children after taking the parent
-    // locks. Only a verified subset may be passed to reference migration.
-    let verified = orphaned_tv_ids(&tx, library_id, container_type, Some(&ids)).await?;
-    let verified: HashSet<_> = verified.into_iter().collect();
-    deletion.targets.retain(|(id, _)| verified.contains(id));
-    let cleanup = deletion.execute(&tx).await?;
+    let cleanup = delete_orphans_on(&tx, library_id, container_type, candidate_ids).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(cleanup)
+}
+
+async fn delete_orphans_on(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    container_type: &str,
+    candidate_ids: Option<&[i64]>,
+) -> DbResult<DeletedMediaCleanup> {
+    let ids = orphaned_tv_ids(tx, library_id, container_type, candidate_ids).await?;
+    if ids.is_empty() {
+        return Ok(DeletedMediaCleanup::default());
+    }
+    crate::repo::locks::pin_libraries_ordered(tx, &[library_id]).await?;
+    let mut deletion = lock_deletion_versions(tx, &ids, None, &[]).await?;
+    // Verify the type and absence of children after taking the parent
+    // locks. Only a verified subset may be passed to reference migration.
+    let verified = orphaned_tv_ids(tx, library_id, container_type, Some(&ids)).await?;
+    let verified: HashSet<_> = verified.into_iter().collect();
+    deletion.targets.retain(|(id, _)| verified.contains(id));
+    deletion.execute(tx).await
 }
 
 async fn orphaned_tv_ids(

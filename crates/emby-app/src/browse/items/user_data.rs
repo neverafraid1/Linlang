@@ -14,137 +14,93 @@ use crate::browse::access::{require_item_access, require_item_row_access};
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use emby_catalog::user_data::default_user_data_with_favorite;
+use emby_catalog::user_data::{default_user_data_with_favorite, user_data_json};
 use emby_core::state::MediaResourceKind;
 
-pub(super) enum FavoriteResource {
-    Media(i64),
-    Person(emby_db::repo::people::PersonRow),
-    Collection(emby_db::models::CollectionRow),
-}
-
-pub(super) async fn resolve_favorite_resource(
-    state: &Browse,
-    user_id: Uuid,
-    is_admin: bool,
-    id: &str,
-) -> AppResult<FavoriteResource> {
-    let item_id = parse_item_resource_id(id)?;
-    match resolve_media_resource_kind_cached(&state.resources, item_id).await? {
-        Some(MediaResourceKind::Person) => {
-            let access =
-                emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
-                    .await?;
-            let person = emby_db::repo::people::get_by_id_in_libraries(
-                &state.db,
-                item_id,
-                &access.visible_library_ids,
-                access.visibility_policy(),
-            )
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-            Ok(FavoriteResource::Person(person))
-        }
-        Some(MediaResourceKind::Collection) => {
-            let collection = emby_db::repo::collections::get_by_id(&state.db, item_id)
-                .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
-            // Reuse the normal BoxSet visibility rules so a direct favourite
-            // request cannot disclose or pin a collection the user cannot browse,
-            // while still allowing administrators to favourite empty BoxSets they
-            // can browse.
-            let count =
-                visible_collection_count(state, user_id, is_admin, None, &[collection.id]).await?;
-            if count == 0 {
-                return Err(AppError::NotFound(format!("Item {id} not found")));
-            }
-            Ok(FavoriteResource::Collection(collection))
-        }
-        Some(MediaResourceKind::MediaVersion) => {
-            require_item_access(state.catalog_access(), user_id, item_id).await?;
-            Ok(FavoriteResource::Media(item_id))
-        }
-        _ => Err(AppError::NotFound(format!("Item {id} not found"))),
-    }
-}
-
-async fn set_favorite_item(
-    state: &Browse,
-    auth: &AuthenticatedUser,
-    user_id_str: &str,
-    id_str: &str,
-    is_favorite: bool,
-) -> AppResult<Value> {
-    let pool = &state.db;
-    let user_id = Uuid::parse_str(user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+fn target_user(auth: &AuthenticatedUser, id: &str) -> AppResult<Uuid> {
+    let user_id =
+        Uuid::parse_str(id).map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
     if !auth.is_admin && auth.user_id != user_id {
         return Err(AppError::Forbidden(
             "Cannot update another user's data".into(),
         ));
     }
-    let resource = resolve_favorite_resource(state, user_id, auth.is_admin, id_str).await?;
-    let media_id = match resource {
-        FavoriteResource::Media(item_id) => {
-            emby_db::repo::playstate::set_favorite(pool, user_id, item_id, is_favorite).await?;
-            state
-                .events
-                .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
-                    kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
-                    user_id,
+    Ok(user_id)
+}
+
+pub async fn set_favorite(
+    state: Browse,
+    auth: AuthenticatedUser,
+    (user_id_str, id_str): (String, String),
+    is_favorite: bool,
+) -> AppResult<Value> {
+    let user_id = target_user(&auth, &user_id_str)?;
+    let item_id = parse_item_resource_id(&id_str)?;
+    let kind = resolve_media_resource_kind_cached(&state.resources, item_id).await?;
+    let jobs = state.jobs.clone();
+    jobs.run_owned(async move {
+        let pool = &state.db;
+        let response = match kind {
+            Some(MediaResourceKind::Person) => {
+                let access =
+                    emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
+                        .await?;
+                emby_db::repo::people::get_by_id_in_libraries(
+                    &state.db,
                     item_id,
-                    library_id: None,
-                    device_id: auth.device_id.clone(),
-                    is_favorite: Some(is_favorite),
-                });
-            state
-                .events
-                .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
-                    user_id,
-                    item_id,
-                    library_id: None,
-                    is_favorite,
-                });
-            Some(item_id)
-        }
-        FavoriteResource::Person(person) => {
-            emby_db::repo::people::set_favorite(pool, user_id, person.id, is_favorite).await?;
-            None
-        }
-        FavoriteResource::Collection(collection) => {
-            emby_db::repo::collections::set_favorite(pool, user_id, collection.id, is_favorite)
-                .await?;
-            None
-        }
-    };
-    // Invalidate immediately after the write, even if reading the updated
-    // play state for the response subsequently fails.
-    state
-        .media_cache
-        .invalidate_user_media_read_cache(user_id)
-        .await;
-    Ok(match media_id {
-        Some(item_id) => {
-            emby_catalog::user_data::build_user_item_data_json(pool, user_id, item_id).await?
-        }
-        None => default_user_data_with_favorite(is_favorite),
+                    &access.visible_library_ids,
+                    access.visibility_policy(),
+                )
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                emby_db::repo::people::set_favorite(pool, user_id, item_id, is_favorite).await?;
+                default_user_data_with_favorite(is_favorite)
+            }
+            Some(MediaResourceKind::Collection) => {
+                if visible_collection_count(&state, user_id, auth.is_admin, None, &[item_id])
+                    .await?
+                    == 0
+                {
+                    return Err(AppError::NotFound(format!("Item {id_str} not found")));
+                }
+                emby_db::repo::collections::set_favorite(pool, user_id, item_id, is_favorite)
+                    .await?;
+                default_user_data_with_favorite(is_favorite)
+            }
+            Some(MediaResourceKind::MediaVersion) => {
+                let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
+                let data =
+                    emby_db::repo::playstate::set_favorite(pool, user_id, item_id, is_favorite)
+                        .await?;
+                state
+                    .events
+                    .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
+                        kind: emby_core::webhook::ItemUserDataWebhookKind::Rate,
+                        user_id,
+                        item_id,
+                        library_id: None,
+                        device_id: auth.device_id.clone(),
+                        is_favorite: Some(is_favorite),
+                    });
+                state
+                    .events
+                    .emit_scrobble(emby_core::scrobble::ScrobbleEvent::FavoriteChanged {
+                        user_id,
+                        item_id,
+                        library_id: None,
+                        is_favorite,
+                    });
+                user_data_json(&data, item.run_time_ticks)
+            }
+            _ => return Err(AppError::NotFound(format!("Item {id_str} not found"))),
+        };
+        state
+            .media_cache
+            .invalidate_user_media_read_cache(user_id)
+            .await;
+        Ok(response)
     })
-}
-
-pub async fn mark_favorite(
-    state: Browse,
-    auth: AuthenticatedUser,
-    (user_id_str, id_str): (String, String),
-) -> AppResult<Value> {
-    set_favorite_item(&state, &auth, &user_id_str, &id_str, true).await
-}
-
-pub async fn unmark_favorite(
-    state: Browse,
-    auth: AuthenticatedUser,
-    (user_id_str, id_str): (String, String),
-) -> AppResult<Value> {
-    set_favorite_item(&state, &auth, &user_id_str, &id_str, false).await
+    .await
 }
 
 // ── 隐藏/评分 ─────────────────────────────────────────────────
@@ -197,12 +153,21 @@ pub async fn hide_from_resume(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
     require_item_row_access(state.catalog_access(), user_id, &item).await?;
-    emby_db::repo::playstate::set_hide_from_resume(pool, user_id, item_id, hide).await?;
+    let runtime = item.run_time_ticks;
     state
-        .media_cache
-        .invalidate_user_media_read_cache(user_id)
-        .await;
-    Ok(emby_catalog::user_data::build_user_item_data_json(pool, user_id, item_id).await?)
+        .jobs
+        .clone()
+        .run_owned(async move {
+            let data =
+                emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide)
+                    .await?;
+            state
+                .media_cache
+                .invalidate_user_media_read_cache(user_id)
+                .await;
+            Ok(user_data_json(&data, runtime))
+        })
+        .await
 }
 
 /// The stock server accepts `Likes` on POST `/Rating` and DELETE `/Rating`
@@ -212,14 +177,11 @@ pub async fn item_rating(
     auth: AuthenticatedUser,
     (user_id_str, id_str): (String, String),
 ) -> AppResult<Value> {
-    let user_id = Uuid::parse_str(&user_id_str)
-        .map_err(|_| AppError::ValidationError("Invalid user ID".into()))?;
+    let user_id = target_user(&auth, &user_id_str)?;
     let item_id = parse_item_resource_id(&id_str)?;
-    if !auth.is_admin && auth.user_id != user_id {
-        return Err(AppError::Forbidden(
-            "Cannot update another user's data".into(),
-        ));
-    }
-    require_item_access(state.catalog_access(), user_id, item_id).await?;
-    Ok(emby_catalog::user_data::build_user_item_data_json(&state.db, user_id, item_id).await?)
+    let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
+    let data = emby_db::repo::playstate::get(&state.db, user_id, item_id).await?;
+    Ok(data
+        .map(|row| user_data_json(&row, item.run_time_ticks))
+        .unwrap_or_else(emby_catalog::user_data::default_user_data_json))
 }

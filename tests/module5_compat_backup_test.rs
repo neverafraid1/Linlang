@@ -91,6 +91,38 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
         after_add.tags
     );
 
+    for (action, body, status) in [
+        ("Add", json!({"tags":[" scifi ", {"name":"SCIFI"}]}), 204),
+        ("Delete", json!({"Tags":["missing"]}), 204),
+        ("Delete", json!({"Tags":["SciFi", {"Id":123}]}), 400),
+        ("Add", json!({"Tags":["New", false]}), 400),
+        ("Delete", json!({"Tags":"SciFi"}), 400),
+    ] {
+        let path = format!("/Items/{movie_id}/Tags/{action}");
+        let response = app
+            .post_auth(&path, &token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{body}");
+        let current = emby_db::repo::items::get_by_id(&pool, movie_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.tags, json!(["SciFi"]));
+        assert_eq!(current.date_modified, after_add.date_modified);
+    }
+    for action in ["Tags/Add", "Tags/Delete", "MakePrivate", "MakePublic"] {
+        let path = format!("/Items/{}/{action}", i64::MAX);
+        let response = app
+            .post_auth(&path, &token)
+            .json(&json!({"Tags":["SciFi"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{path}");
+    }
     let del_resp = app
         .post(&format!("/Items/{}/Tags/Delete", movie.id))
         .header("X-Emby-Token", &token)
@@ -156,6 +188,60 @@ async fn tags_playlist_delete_and_root_parent_id_contracts() {
         204,
         "POST /Playlists/{{id}}/Items/Delete?EntryIds=... with empty body must succeed"
     );
+
+    // The old delete may arrive again after a new occurrence is appended.
+    let items_url = format!("/Playlists/{pl_id}/Items");
+    app.post(&format!("{items_url}?Ids={}", movie.id))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    app.delete(&format!("{items_url}?EntryIds={entry_id}"))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let current: Value = app
+        .get_auth(&items_url, &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["TotalRecordCount"], 1);
+    assert_eq!(current["Items"][0]["Id"], movie.id.to_string());
+    assert_ne!(
+        current["Items"][0]["PlaylistItemId"].as_str().unwrap(),
+        entry_id
+    );
+
+    let current_id = &current["Items"][0]["PlaylistItemId"];
+    let invalid = app
+        .post(&format!("{items_url}/Delete"))
+        .header("X-Emby-Token", &token)
+        .json(&json!({"EntryIds": [current_id, null]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let retained: Value = app
+        .get_auth(&items_url, &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(retained["Items"][0]["PlaylistItemId"], *current_id);
 
     // 3. System root ParentId=2 accepted on Recursive Items and Latest
     let rec_resp = app
@@ -293,9 +379,11 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         format!("Movie A1 {suffix}"),
         local_file.to_string_lossy().to_string(),
     );
+    source.provider_ids = json!({"Tmdb":crate::common::unique_tmdb_id().to_string()});
     source.people = json!([
         {"Name":shared_actor, "Id": actor_id_str, "Type":"Actor"},
-        {"Name":shared_actor, "Id": other_key, "Type":"Actor"}
+        {"Name":shared_actor, "Id": other_key, "Type":"Actor"},
+        {"Name":shared_actor, "Id": other_key, "Type":"Director"}
     ]);
     let movie_a1 = emby_db::repo::items::insert(&pool, &source).await.unwrap();
     let mut other = insert_movie(
@@ -303,7 +391,8 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         format!("Other {suffix}"),
         format!("/tmp/m5-lib-a/other-{suffix}.mkv"),
     );
-    other.people = json!([{"Name":shared_actor, "Id": other_key, "Type":"Actor"}]);
+    // The second person has no other acting credit but directed another movie.
+    other.people = json!([{"Name":shared_actor, "Id": other_key, "Type":"Director"}]);
     let other_movie = emby_db::repo::items::insert(&pool, &other).await.unwrap();
     let movie_a2 = emby_db::repo::items::insert(
         &pool,
@@ -325,6 +414,9 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     )
     .await
     .unwrap();
+    source.library_id = lib_b;
+    source.path = Some(format!("/tmp/m5-lib-b/copy-{suffix}.mkv"));
+    let copy = emby_db::repo::items::insert(&pool, &source).await.unwrap();
     let movie_a1_row = emby_db::repo::items::get_by_id(&pool, movie_a1)
         .await
         .unwrap()
@@ -376,6 +468,12 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
             .iter()
             .find(|category| category["CategoryId"] == actor.id)
             .unwrap_or_else(|| panic!("Missing person {} in {rec_body}", actor.id));
+        let role = if key == &other_key {
+            "HasDirectorFromRecentlyPlayed"
+        } else {
+            "HasActorFromRecentlyPlayed"
+        };
+        assert_eq!(category["RecommendationType"], role);
         assert_eq!(category["Items"].as_array().unwrap().len(), 1);
         assert_eq!(category["Items"][0]["Id"], film.to_string());
     }
@@ -394,6 +492,34 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         !all_rec_ids.contains(&movie_b1_row.id.to_string()),
         "ParentId={lib_a} must not leak Lib B movie B1 into recommendations, got {all_rec_ids:?}"
     );
+
+    let copy_row = emby_db::repo::items::get_by_id(&pool, copy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy_row.content_id, movie_a1_row.content_id);
+    let global: Value = app
+        .get_auth(
+            &format!("/Movies/Recommendations?UserId={admin_id}"),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<_> = global
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c["Items"].as_array().unwrap())
+        .map(|m| m["Id"].as_str().unwrap().parse::<i64>().unwrap())
+        .collect();
+    assert!(ids.contains(&movie_b1), "{global}");
+    assert!(!ids.contains(&copy) && !ids.contains(&movie_a1), "{global}");
 
     // 2. Favorite person and fetch via GET /Persons/{name}?UserId=...
     let person_list: Value = app

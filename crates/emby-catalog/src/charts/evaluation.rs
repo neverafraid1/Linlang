@@ -491,7 +491,7 @@ fn compare_chart_entry_sort_key(
         }
         SortKey::Runtime => {
             let runtime = |entry: &ChartEntry| match entry {
-                ChartEntry::Local(r) => r.media_source_run_time_ticks.or(r.run_time_ticks),
+                ChartEntry::Local(r) => r.run_time_ticks,
                 ChartEntry::Virtual(_) => None,
             };
             cmp_opt_nulls_last(runtime(&a.entry), runtime(&b.entry), desc)

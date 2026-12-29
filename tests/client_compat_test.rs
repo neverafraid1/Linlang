@@ -154,7 +154,7 @@ async fn seed_show(
 }
 
 async fn make_resumable(pool: &PgPool, user: Uuid, item: i64) {
-    playstate::update_from_user_data(pool, user, item, POSITION, false, Some(1))
+    playstate::update_from_user_data(pool, user, item, Some(POSITION), Some(false), Some(1))
         .await
         .unwrap();
 }

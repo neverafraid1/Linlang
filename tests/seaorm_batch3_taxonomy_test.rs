@@ -70,7 +70,17 @@ async fn check_genre_rows(pool: &PgPool) -> Result<()> {
     let id = rows[0].id;
     assert_eq!(rows[2].id, id);
     assert_ne!(rows[1].id, id);
+    let sequence = || {
+        sqlx::query_scalar::<_, i64>("SELECT last_value FROM emby_public_media_id_seq")
+            .fetch_one(pool)
+    };
+    let before = sequence().await?;
     let again = taxonomy::ensure_genre_rows(pool, &["DRAMA".into()]).await?;
+    assert_eq!(
+        sequence().await?,
+        before,
+        "a genre read must not allocate another ID"
+    );
     assert_eq!(again[0].id, id);
     assert_eq!(again[0].created_at, rows[0].created_at);
     assert_eq!(
@@ -309,17 +319,11 @@ async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Resu
             1
         );
         for descending in [false, true] {
-            let names = taxonomy::list_person_page_fast(&pool, libraries, descending, 0, 2).await?;
-            assert_eq!(names, ["Irmak"]);
             let rows =
                 taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 2).await?;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].identity_key, "a");
-            assert!(
-                taxonomy::list_person_page_fast(&pool, libraries, descending, 1, 1)
-                    .await?
-                    .is_empty()
-            );
+            assert_eq!(rows[0].name, "Irmak");
             assert!(
                 taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 1, 1)
                     .await?
@@ -351,9 +355,6 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
             (true, [("b", "irmak"), ("a", "Irmak")]),
         ] {
             for (start, (key, name)) in expected.into_iter().enumerate() {
-                let names =
-                    taxonomy::list_person_page_fast(&pool, libraries, descending, start as i64, 1)
-                        .await?;
                 let rows = taxonomy::list_person_rows_page_fast(
                     &pool,
                     libraries,
@@ -362,7 +363,7 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
                     1,
                 )
                 .await?;
-                assert_eq!(names, [name]);
+                assert_eq!(rows[0].name, name);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].identity_key, key);
             }
@@ -420,11 +421,15 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
             keys
         );
         assert_eq!(
-            taxonomy::list_person_page_fast(&pool, libraries, descending, 0, 10).await?,
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             names
         );
         assert_eq!(
-            taxonomy::list_person_page_fast(&pool, libraries, descending, 1, 1).await?,
+            taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 1, 1)
+                .await?
+                .into_iter()
+                .map(|r| r.name)
+                .collect::<Vec<_>>(),
             ["bravo"]
         );
     }

@@ -42,11 +42,7 @@ pub(super) fn compute_universal_boxset_scope(
 
     for user in users {
         let policy = &user.policy;
-        let policy_disabled = policy
-            .get("IsDisabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if user.is_disabled || policy_disabled {
+        if user.is_disabled {
             continue;
         }
         let is_admin = policy
@@ -239,25 +235,14 @@ mod tests {
             true,
             serde_json::json!({
                 "IsAdministrator": false,
-                "EnableAllFolders": false,
-                "EnabledFolders": [],
-                "MaxParentalRating": 0
-            }),
-        );
-        let disabled_policy = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
                 "IsDisabled": true,
                 "EnableAllFolders": false,
                 "EnabledFolders": []
             }),
         );
-        let unrestricted = compute_universal_boxset_scope(
-            &[20, 10, 30],
-            &[admin.clone(), disabled_row, disabled_policy],
-        )
-        .expect("all libraries remain accessible");
+        let unrestricted =
+            compute_universal_boxset_scope(&[20, 10, 30], &[admin.clone(), disabled_row])
+                .expect("all libraries remain accessible");
         assert_eq!(unrestricted.allowed_library_ids, vec![10, 20, 30]);
         assert_eq!(unrestricted.max_parental_rating, None);
         assert!(!unrestricted.exclude_unrated);

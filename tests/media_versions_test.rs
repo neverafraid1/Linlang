@@ -457,6 +457,46 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
         .await
         .expect("PlaybackInfo returned invalid JSON");
     assert_eq!(playback["MediaSources"].as_array().map(Vec::len), Some(3));
+    // Retain the singleton in Archive, split the pair in the first directory.
+    // Neither directory hint may silently group files with a manual result.
+    let split = app
+        .post_auth(
+            &format!("/Videos/{third_id}/AlternateSources/Delete"),
+            &api_key,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split.status(), 204);
+    let modes: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT p.entity_id,p.id,p.grouping_mode FROM media_presentations p
+         WHERE p.library_id=$1 ORDER BY p.id",
+    )
+    .bind(library_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(modes.len(), 3);
+    assert!(modes.iter().all(|(_, _, mode)| mode == "manual"));
+    let entity_ids = modes
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(entity_ids.len(), 3);
+    let kept = items::get_by_id(&pool, third_id).await.unwrap().unwrap();
+    assert_eq!(kept.entity_id, third.entity_id);
+    assert_eq!(kept.provider_ids["Tmdb"], "146");
+    for folder in [
+        "/media/Train to Busan (2016)",
+        "/media/Archive/Train to Busan (2016)",
+    ] {
+        let path = format!("{folder}/Train to Busan 720p.mkv");
+        let id = items::insert(&pool, &make_version("Train to Busan 720p", &path, folder))
+            .await
+            .unwrap();
+        let row = items::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert!(!entity_ids.contains(&row.entity_id));
+    }
 
     sqlx::query("DELETE FROM api_keys WHERE key = $1")
         .bind(&api_key)
@@ -1503,5 +1543,349 @@ async fn redirect_replans_when_a_target_version_joins_the_source() -> anyhow::Re
             .await?;
     assert_eq!(members, [source, moved, target]);
     emby_db::repo::libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn track_memory_follows_selected_file_under_a_shared_item() {
+    use emby_db::repo::track_selections;
+    use serde_json::Value;
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let name = format!("tracks-{}", Uuid::new_v4());
+    let library = crate::common::insert_test_library(pool, &name, "movies").await;
+    let (uid, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let version = async |label: &str| {
+        let mut item = movie_version(
+            library,
+            &name,
+            &format!("/movies/{name}/{label}.mkv"),
+            &name,
+        );
+        item.media_streams = json!([
+            {"Type":"Video","Index":0,"Codec":"h264","Width":1280,"Height":720},
+            {"Type":"Audio","Index":1,"Codec":"aac","Language":"jpn","IsDefault":true},
+            {"Type":"Audio","Index":2,"Codec":"aac","Language":"eng"}
+        ]);
+        items::insert(pool, &item).await.unwrap()
+    };
+    let first = version("HD").await;
+    let second = version("UHD").await;
+    let info = async |payload: Value| {
+        app.post_auth(&format!("/Items/{first}/PlaybackInfo"), &token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+    };
+    let read = async || {
+        info(json!({}))
+            .await
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let defaults = |page: &Value, id: i64| {
+        let id = id.to_string();
+        page["MediaSources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|source| source["ItemId"] == id)
+            .unwrap()["DefaultAudioStreamIndex"]
+            .as_i64()
+            .unwrap()
+    };
+    let initial = read().await;
+    let old = defaults(&initial, first);
+    assert_eq!(old, defaults(&initial, second));
+    let chosen = if old == 1 { 2 } else { 1 };
+    let source = format!("mediasource_{second}");
+    let choice = json!({"MediaSourceId":source,"AudioStreamIndex":chosen,"IsPlayback":true});
+    assert_eq!(info(choice).await.status(), 200);
+    let selected = read().await;
+    assert_eq!(defaults(&selected, first), old);
+    assert_eq!(defaults(&selected, second), chosen);
+    let stored = async || {
+        track_selections::get_for_playback(pool, uid, &[first, second], None)
+            .await
+            .unwrap()
+    };
+    let saved = stored().await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].scope_id, second);
+    assert_eq!(saved[0].selection["stream_index"], chosen);
+
+    sqlx::query("UPDATE user_track_selections SET selection=selection || '{\"unknown\":true}' WHERE user_id=$1")
+        .bind(uid).execute(pool).await.unwrap();
+    assert_eq!(info(json!({})).await.status(), 500);
+    let start = async || {
+        app.post_auth("/Sessions/Playing",&token)
+        .json(&json!({"ItemId":first,"MediaSourceId":source,"AudioStreamIndex":chosen,"PlaySessionId":"track-retry"}))
+        .send().await.unwrap()
+    };
+    assert_eq!(start().await.status(), 500);
+    assert!(
+        emby_db::repo::playstate::get(pool, uid, first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        app.post_auth(&format!("/Users/{uid}/TrackSelections/ALL/Delete"), &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert!(stored().await.is_empty());
+    assert_eq!(start().await.status(), 204);
+    assert_eq!(
+        emby_db::repo::playstate::get(pool, uid, first)
+            .await
+            .unwrap()
+            .unwrap()
+            .play_count,
+        1
+    );
+    let saved = stored().await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].scope_id, second);
+    assert_eq!(saved[0].selection["stream_index"], chosen);
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn playback_info_only_probes_the_requested_version_in_a_shared_directory()
+-> anyhow::Result<()> {
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let dir = tempfile::tempdir()?;
+    let name = format!("playback-{}", Uuid::new_v4());
+    let library = crate::common::insert_test_library(pool, &name, "movies").await;
+    let (user, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let version = async |label: &str, codec: &str| -> anyhow::Result<i64> {
+        let target = format!("https://127.0.0.1:1/{label}.mkv");
+        let path = dir.path().join(format!("{label}.strm"));
+        std::fs::write(&path, &target)?;
+        std::fs::write(
+            dir.path().join(format!("{label}-mediainfo.json")),
+            json!({
+                "MediaSources":[{"Container":"mkv","Size":512,"MediaStreams":[
+                    {"Index":0,"Type":"Video","Codec":codec,"Width":1920,"Height":1080}
+                ]}]
+            })
+            .to_string(),
+        )?;
+        let mut item = movie_version(library, &name, &path.to_string_lossy(), &name);
+        item.container = Some("strm".into());
+        item.extra_data = json!({"StrmTarget":target});
+        Ok(items::insert(pool, &item).await?)
+    };
+    let first = version("HD", "h264").await?;
+    let second = version("UHD", "hevc").await?;
+    let info = format!("/Items/{first}/PlaybackInfo");
+    let posted = async |source: String| -> anyhow::Result<serde_json::Value> {
+        Ok(app
+            .post_auth(&info, &token)
+            .json(&json!({"MediaSourceId":source}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let codec = async |id| -> anyhow::Result<Option<String>> {
+        Ok(items::get_by_id(pool, id).await?.unwrap().video_codec)
+    };
+    let missing = posted("not-in-this-group".into()).await?;
+    assert_eq!(
+        missing,
+        json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"})
+    );
+    assert_eq!(codec(first).await?, None);
+    assert_eq!(codec(second).await?, None);
+    let selected = posted(format!("mediasource_{second}")).await?;
+    let sources = selected["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["ItemId"], second.to_string());
+    assert_eq!(sources[0]["MediaStreams"][0]["Codec"], "hevc");
+    assert_eq!(codec(first).await?, None);
+    assert_eq!(codec(second).await?.as_deref(), Some("hevc"));
+
+    // A stale GET hint still requests the complete list of playable versions.
+    let body: serde_json::Value = app
+        .get_auth(&format!("{info}?MediaSourceId=stale"), &token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(body["MediaSources"].as_array().unwrap().len(), 2);
+    assert_eq!(codec(first).await?.as_deref(), Some("h264"));
+    emby_db::repo::libraries::delete(pool, library).await?;
+    emby_db::repo::users::delete(pool, user).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn subtitle_upload_stream_and_delete_follow_the_chosen_file() -> anyhow::Result<()> {
+    use serde_json::Value;
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let name = format!("subtitle-version-{}", Uuid::new_v4());
+    let library = crate::common::insert_test_library(pool, &name, "movies").await;
+    let (user, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let version = async |label: &str| {
+        let mut item = movie_version(library, &name, &format!("/media/{name}/{label}.mkv"), &name);
+        item.media_streams = json!([{"Type":"Video","Index":0,"Codec":"h264"}]);
+        item.size = Some(1024);
+        items::insert(pool, &item).await
+    };
+    let first = version("HD").await?;
+    let second = version("UHD").await?;
+    let source = format!("mediasource_{second}");
+    let upload = format!("/Items/{first}/Subtitles?MediaSourceId={source}");
+    for body in [
+        json!({}),
+        json!({"Data":123}),
+        json!({"Data":""}),
+        json!({"Data":"YQ==","Format":"zip"}),
+        json!({"MediaSourceId":format!("mediasource_{first}"),"Data":"YQ=="}),
+    ] {
+        let response = app.post_auth(&upload, &token).json(&body).send().await?;
+        assert_eq!(response.status(), 400, "{body}");
+    }
+    let label = async |id| -> anyhow::Result<Value> {
+        Ok(items::get_by_id(pool, id).await?.unwrap().media_streams)
+    };
+    assert_eq!(label(second).await?.as_array().unwrap().len(), 1);
+    let raw = "1\n00:00:00,000 --> 00:00:01,000\nSelected version\n";
+    let request = || app.post_auth(&upload, &token).body(raw).send();
+    let (a, b) = tokio::join!(request(), request());
+    let mut indexes = Vec::new();
+    for response in [a?, b?] {
+        let result: Value = response.error_for_status()?.json().await?;
+        assert_eq!(result["ItemId"], second.to_string());
+        indexes.push(result["SubtitleStreamIndex"].as_i64().unwrap());
+    }
+    indexes.sort_unstable();
+    assert_eq!(indexes, [1, 2]);
+    assert_eq!(label(first).await?.as_array().unwrap().len(), 1);
+    let saved = label(second).await?;
+    assert_eq!(saved.as_array().unwrap().len(), 3);
+    for index in indexes {
+        let url = format!("/Videos/{first}/{source}/Subtitles/{index}/Stream.srt");
+        let bytes = app
+            .get_auth(&url, &token)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(bytes.contains("Selected version"));
+        let url = format!("/Items/{first}/MediaSources/{source}/Subtitles/{index}");
+        assert_eq!(app.delete_auth(&url, &token).send().await?.status(), 204);
+        assert!(!tokio::fs::try_exists(saved[index as usize]["Path"].as_str().unwrap()).await?);
+    }
+    assert_eq!(label(first).await?, label(second).await?);
+    emby_db::repo::libraries::delete(pool, library).await?;
+    emby_db::repo::users::delete(pool, user).await?;
+    Ok(())
+}
+
+/// A second viewer retries a missing probe from an already cached detail.
+/// The file facts belong to one version, while both detail responses list it.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<()> {
+    use serde_json::Value;
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let dir = tempfile::tempdir()?;
+    let name = format!("group-cache-{}", Uuid::new_v4());
+    let library = crate::common::insert_test_library(pool, &name, "movies").await;
+    let (viewer, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let (other, other_token, _) = app
+        .create_and_login_user(pool, &format!("second-{name}"), true)
+        .await;
+    let version = async |label: &str| {
+        let path = dir.path().join(format!("{label}.strm"));
+        let mut item = movie_version(library, &name, &path.to_string_lossy(), &name);
+        item.container = Some("strm".into());
+        items::insert(pool, &item).await
+    };
+    let hd = version("HD").await?;
+    let uhd = version("UHD").await?;
+    let detail = async |user: Uuid, key: &str, id: i64| -> anyhow::Result<Value> {
+        Ok(app
+            .get_auth(&format!("/Users/{user}/Items/{id}"), key)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let cached = |id| {
+        app.state
+            .media_cache
+            .cached_item_detail_locally(&format!("item-detail:shared:{id}"))
+    };
+    // Files have not arrived yet. Let the initial probes finish before the
+    // local sidecar becomes available, without relying on the cache TTL.
+    for id in [hd, uhd] {
+        let body = detail(viewer, &token, id).await?;
+        assert_eq!(body["Id"], id.to_string());
+        assert_eq!(body["MediaSources"].as_array().unwrap().len(), 2);
+        assert!(cached(id).is_some());
+    }
+    let drained = async || {
+        app.state
+            .jobs
+            .wait_for_active_jobs(std::time::Duration::from_secs(15))
+            .await
+    };
+    assert!(drained().await);
+    std::fs::write(dir.path().join("UHD.strm"), "https://127.0.0.1:1/UHD.mkv")?;
+    std::fs::write(
+        dir.path().join("UHD-mediainfo.json"),
+        json!({"MediaSources":[{"Container":"mkv","Size":512,"MediaStreams":[
+            {"Index":0,"Type":"Video","Codec":"hevc","Width":3840,"Height":2160}
+        ]}]})
+        .to_string(),
+    )?;
+    detail(other, &other_token, uhd).await?;
+    assert!(drained().await);
+    let hd_row = items::get_by_id(pool, hd).await?.unwrap();
+    assert!(hd_row.video_codec.is_none());
+    assert_eq!(
+        items::get_by_id(pool, uhd)
+            .await?
+            .unwrap()
+            .video_codec
+            .as_deref(),
+        Some("hevc")
+    );
+    let uhd_id = uhd.to_string();
+    for id in [hd, uhd] {
+        assert!(cached(id).is_none(), "stale version detail {id}");
+        let body = detail(viewer, &token, id).await?;
+        let sources = body["MediaSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        let target = sources
+            .iter()
+            .find(|source| source["ItemId"] == uhd_id)
+            .unwrap();
+        assert_eq!(target["MediaStreams"][0]["Codec"], "hevc", "detail {id}");
+    }
+    assert!(drained().await);
+    emby_db::repo::libraries::delete(pool, library).await?;
+    emby_db::repo::users::delete(pool, other).await?;
+    emby_db::repo::users::delete(pool, viewer).await?;
     Ok(())
 }

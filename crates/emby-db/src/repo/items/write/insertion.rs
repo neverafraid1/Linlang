@@ -133,7 +133,7 @@ pub async fn insert_with_status(
     pool: &PgPool,
     row: &MediaItemInsert,
 ) -> DbResult<(i64, i64, bool)> {
-    let (id, entity_id, created, _) = insert_or_replace(&orm_db(pool), None, row).await?;
+    let (id, entity_id, created, _) = insert_or_replace(&orm_db(pool), None, row, None).await?;
     Ok((id, entity_id, created))
 }
 
@@ -144,13 +144,37 @@ pub async fn replace_version_with_insert(
     replace_id: i64,
     item: &MediaItemInsert,
 ) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
-    insert_or_replace(&orm_db(pool), Some(replace_id), item).await
+    insert_or_replace(&orm_db(pool), Some(replace_id), item, None).await
+}
+
+/// A discovery can rebuild the wrong type only while the observed file,
+/// its owner and the library policy still match.
+pub async fn replace_scanned_version(
+    pool: &PgPool,
+    library: &crate::models::LibraryRow,
+    observed: &super::super::ScannerMediaItemRow,
+    row: &MediaItemInsert,
+) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
+    if row.library_id != library.id || row.path.as_deref() != Some(observed.path.as_str()) {
+        return Err(DbError::Conflict("Scanned path or library changed".into()));
+    }
+    insert_or_replace(
+        &orm_db(pool),
+        Some(observed.id),
+        row,
+        Some((library, observed)),
+    )
+    .await
 }
 
 async fn insert_or_replace(
     db: &DatabaseConnection,
     replace_id: Option<i64>,
     row: &MediaItemInsert,
+    scan: Option<(
+        &crate::models::LibraryRow,
+        &super::super::ScannerMediaItemRow,
+    )>,
 ) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
     let group = row
         .source_group
@@ -174,7 +198,9 @@ async fn insert_or_replace(
             .collect();
         lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
         let to_replace = replace_id.as_slice();
-        if replace_id.is_some() {
+        if let Some((library, _)) = scan {
+            deletion::verify_library_snapshot(&tx, library).await?;
+        } else if replace_id.is_some() {
             pin_version_libraries(&tx, to_replace, Some(row.library_id)).await?;
         } else {
             pin_library_key_share(&tx, row.library_id).await?;
@@ -194,12 +220,30 @@ async fn insert_or_replace(
             tx.rollback().await.map_err(orm_err)?;
             continue;
         }
-        let deletion = LockedDeletion::from_versions(versions, to_replace, None);
-        if let Some(id) = replace_id
-            && deletion.targets.is_empty()
-        {
-            return Err(DbError::NotFound(format!("Item {id} not found")));
+        if let Some(id) = replace_id {
+            let current = versions
+                .iter()
+                .find(|version| version.id == id)
+                .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
+            if current.path != row.path || current.library_id != row.library_id {
+                return Err(DbError::Conflict("Media moved during replacement".into()));
+            }
+            if let Some((_, seen)) = scan
+                && (!seen.matches_source(&tx, current.entity_id).await?
+                    || MediaEntities::find_by_id(current.entity_id)
+                        .select_only()
+                        .column(EntCol::Type)
+                        .into_tuple::<String>()
+                        .one(&tx)
+                        .await
+                        .map_err(orm_err)?
+                        .as_deref()
+                        != Some(seen.r#type.as_str()))
+            {
+                return Err(DbError::Conflict("Media changed during scan".into()));
+            }
         }
+        let deletion = LockedDeletion::from_versions(versions, to_replace, None);
         let cleanup = deletion.execute(&tx).await?;
         let (id, entity_id, created) = match destination {
             Some(target) => {

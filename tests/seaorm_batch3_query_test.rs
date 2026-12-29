@@ -158,6 +158,21 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
             .await?;
         }
     }
+    let requested = ItemQuery {
+        ids: Some(vec![a, fresh, a, i64::MAX]),
+        order_by_ids: true,
+        ..base.clone()
+    };
+    assert_projections(&pool, &requested, &[a, fresh]).await?;
+    // The virtual rule still chooses its top item before presentation order.
+    let capped = ItemQuery {
+        virtual_rule: Some(VirtualLibraryQuery {
+            max_pool_items: Some(1),
+            ..Default::default()
+        }),
+        ..requested
+    };
+    assert_projections(&pool, &capped, &[fresh]).await?;
     let uncollapsed = ItemQuery {
         collapse_media_versions: false,
         name_contains: Some("Watched".into()),
@@ -211,11 +226,7 @@ async fn assert_episodes(pool: &PgPool, q: &ItemQuery, ids: &[i64], total: i64) 
         assert_eq!(row.index_number, original.index_number);
         assert_eq!(row.overview, original.overview);
         assert_eq!(row.run_time_ticks, original.run_time_ticks);
-        assert_eq!(row.media_source_run_time_ticks, Some(43_000_000));
-        assert_eq!(
-            row.media_source_run_time_ticks,
-            original.media_source_run_time_ticks
-        );
+        assert_eq!(row.run_time_ticks, Some(43_000_000));
         assert_eq!(row.provider_ids, original.provider_ids);
         assert_eq!(row.image_tags, original.image_tags);
         assert_eq!(row.backdrop_image_tags, original.backdrop_image_tags);

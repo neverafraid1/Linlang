@@ -17,50 +17,35 @@ impl MediaRemoval {
         paths.dedup();
         paths
     }
-    pub async fn tree(db: &PgPool, item: &MediaItemRow) -> DbResult<Self> {
+    pub async fn plan(db: &PgPool, item: MediaItemRow, delete_parent: bool) -> DbResult<Self> {
+        use items::RemovalScope;
         let library_id = item.library_id;
-        let versions = if item.is_folder {
-            items::removal_candidates(db, library_id, item.id).await?
-        } else {
-            vec![(item.id, item.path.clone())]
-        };
-        Ok(Self {
-            scope: if item.is_folder {
-                items::RemovalScope::Tree {
+        let entity_id = item.entity_id;
+        let (scope, versions) = if item.is_folder {
+            (
+                RemovalScope::Tree {
                     root: item.id,
-                    entity_id: item.entity_id,
-                }
-            } else {
-                items::RemovalScope::Version(item.entity_id)
-            },
-            library_id,
-            versions,
-        })
-    }
-    pub async fn group(db: &PgPool, item: MediaItemRow) -> DbResult<Self> {
-        let library_id = item.library_id;
-        let anchor = item.id;
-        let (scope, grouped) = match item.r#type.as_str() {
-            "Movie" | "Episode" => (
-                items::RemovalScope::Group(item.entity_id),
-                items::get_by_entity_ids(db, &[item.entity_id]).await?,
-            ),
-            _ => (items::RemovalScope::Version(item.entity_id), vec![item]),
+                    entity_id,
+                },
+                items::removal_candidates(db, library_id, item.id).await?,
+            )
+        } else if delete_parent && matches!(item.r#type.as_str(), "Movie" | "Episode") {
+            (
+                RemovalScope::Group(entity_id),
+                items::version_paths_for_entity(db, library_id, entity_id).await?,
+            )
+        } else {
+            (RemovalScope::Version(entity_id), vec![(item.id, item.path)])
         };
-        if !grouped.iter().any(|v| v.id == anchor) {
+        if !versions.iter().any(|(id, _)| *id == item.id) {
             return Err(emby_db::DbError::Conflict(
                 "Media version left the group".into(),
-            ));
-        }
-        if grouped.iter().any(|v| v.library_id != library_id) {
-            return Err(emby_db::DbError::Conflict(
-                "Media group spans multiple libraries".into(),
             ));
         }
         Ok(Self {
             scope,
             library_id,
-            versions: grouped.into_iter().map(|v| (v.id, v.path)).collect(),
+            versions,
         })
     }
 }

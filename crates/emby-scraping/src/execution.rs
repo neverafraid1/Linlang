@@ -6,7 +6,8 @@ use emby_db::{
     repo::{items, scrape_tracking},
 };
 use std::{
-    path::PathBuf,
+    borrow::Cow,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -69,23 +70,6 @@ pub enum ScrapeMode {
     CatchUp,
     Manual,
     LocalSidecarOnly,
-}
-
-async fn eligible(
-    request: &ScrapeRequest<'_>,
-    db: &PgPool,
-    mode: ScrapeMode,
-) -> emby_db::DbResult<bool> {
-    match mode {
-        ScrapeMode::Manual | ScrapeMode::LocalSidecarOnly => Ok(true),
-        ScrapeMode::Queued => scrape_tracking::scrape_queue_item_due(db, request.item_id).await,
-        ScrapeMode::CatchUp => {
-            let Some(id) = items::entity_id_for_version(db, request.item_id).await? else {
-                return Ok(false);
-            };
-            Ok(!scrape_tracking::is_scrape_in_backoff(db, id).await?)
-        }
-    }
 }
 
 impl ScrapeService {
@@ -161,20 +145,53 @@ impl ScrapeService {
         let Some(_permit) = until_cancelled(cancel, self.gate.acquire()).await else {
             return Ok(None);
         };
-        if !eligible(&request, &self.db, mode).await? {
-            return Ok(None);
-        }
-        let mut owned_opts;
-        let effective_options = if matches!(mode, ScrapeMode::LocalSidecarOnly)
-            && !request.options.local_sidecar_only
-        {
-            owned_opts = request.options.clone();
-            owned_opts.local_sidecar_only = true;
-            &owned_opts
-        } else {
-            request.options
-        };
         let item_id = request.item_id;
+        let mut options = Cow::Borrowed(request.options);
+        let job;
+        let images;
+        let request = match mode {
+            ScrapeMode::Queued => {
+                let Some(current) =
+                    scrape_tracking::due_scrape_queue_item(&self.db, item_id).await?
+                else {
+                    return Ok(None);
+                };
+                job = current;
+                images = job
+                    .image_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect::<Vec<_>>();
+                if options.force_title_search != job.force_title_search {
+                    options.to_mut().force_title_search = job.force_title_search;
+                }
+                ScrapeRequest {
+                    name: &job.name,
+                    year: job.production_year,
+                    item_type: &job.item_type,
+                    media_path: job.media_path.as_deref().map(Path::new),
+                    nfo_path: job.nfo_path.as_deref().map(Path::new),
+                    image_paths: &images,
+                    ..request
+                }
+            }
+            ScrapeMode::CatchUp => {
+                let Some(id) = items::entity_id_for_version(&self.db, item_id).await? else {
+                    return Ok(None);
+                };
+                if scrape_tracking::is_scrape_in_backoff(&self.db, id).await? {
+                    return Ok(None);
+                }
+                request
+            }
+            ScrapeMode::LocalSidecarOnly => {
+                if !options.local_sidecar_only {
+                    options.to_mut().local_sidecar_only = true;
+                }
+                request
+            }
+            ScrapeMode::Manual => request,
+        };
         // Only admission and provider reads are cancellable. Once started, the
         // scrape retains its version guard until every DB write and acknowledgement
         // completes. Dropping this future could discard a commit acknowledgement.
@@ -187,7 +204,7 @@ impl ScrapeService {
             &self.cache_dir,
             self.artwork,
             ScrapeRequest {
-                options: effective_options,
+                options: &options,
                 ..request
             },
             &mut catalog_written,
@@ -208,7 +225,7 @@ impl ScrapeService {
         let outcome = result.map_err(|error| {
             ScrapeError::Failed(scrape_tracking::sanitize_scrape_error(&error.to_string()))
         })?;
-        self.emit_for_outcome(item_id, &outcome, effective_options.replace_images)
+        self.emit_for_outcome(item_id, &outcome, options.replace_images)
             .await;
         Ok(Some(outcome))
     }

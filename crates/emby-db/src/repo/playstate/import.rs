@@ -77,7 +77,11 @@ fn incoming_watch_snapshot_wins(
 /// Non-destructively merges `incoming` into `existing` as one atomic snapshot:
 /// `(played, playback_position_ticks, last_played_date)` come from the winning
 /// snapshot, `is_favorite` is OR-ed, and `play_count` takes the maximum.
-pub fn merge_watch_snapshot(existing: &mut WatchStateSnapshot, incoming: WatchStateSnapshot) {
+/// Returns whether the incoming position won so its file follows it.
+pub fn merge_watch_snapshot(
+    existing: &mut WatchStateSnapshot,
+    incoming: WatchStateSnapshot,
+) -> bool {
     let incoming_wins = incoming_watch_snapshot_wins(&incoming, existing);
     existing.is_favorite |= incoming.is_favorite;
     if existing.rating.is_none() {
@@ -94,18 +98,22 @@ pub fn merge_watch_snapshot(existing: &mut WatchStateSnapshot, incoming: WatchSt
     } else if existing.hide_from_resume.is_none() {
         existing.hide_from_resume = incoming.hide_from_resume;
     }
+    incoming_wins
 }
 
 #[derive(Debug, Clone)]
 struct AggregatedUserItemData {
     snapshot: WatchStateSnapshot,
+    resume_version_id: Option<i64>,
     is_deferred: bool,
 }
 
 impl AggregatedUserItemData {
     fn merge_with(&mut self, incoming: Self) {
         self.is_deferred &= incoming.is_deferred;
-        merge_watch_snapshot(&mut self.snapshot, incoming.snapshot);
+        if merge_watch_snapshot(&mut self.snapshot, incoming.snapshot) {
+            self.resume_version_id = incoming.resume_version_id;
+        }
     }
 }
 
@@ -161,6 +169,14 @@ pub async fn merge_imported_user_data_batch(
             continue;
         };
         let candidate = AggregatedUserItemData {
+            resume_version_id: match &entry.media_ref {
+                ResolvedMediaRef::LocalVersion { version_id, .. }
+                    if !entry.played && entry.playback_position_ticks > 0 =>
+                {
+                    Some(*version_id)
+                }
+                _ => None,
+            },
             snapshot: WatchStateSnapshot {
                 played: entry.played,
                 play_count: Ord::max(entry.play_count, 0),
@@ -204,6 +220,7 @@ pub async fn merge_imported_user_data_batch(
                     "played": snapshot.played,
                     "play_count": snapshot.play_count,
                     "playback_position_ticks": snapshot.playback_position_ticks,
+                    "resume_version_id": item.resume_version_id,
                     "is_favorite": snapshot.is_favorite,
                     "last_played_date": snapshot.last_played_date.map(truncate_to_micros),
                     "rating": snapshot.rating,
@@ -229,18 +246,19 @@ pub async fn merge_imported_user_data_batch(
         r#"WITH incoming AS {cte_mod}(
                SELECT *
                  FROM jsonb_to_recordset($2::jsonb) AS inc(
-                     content_id bigint, played boolean, play_count integer, playback_position_ticks bigint,
+                     content_id bigint, played boolean, play_count integer, playback_position_ticks bigint, resume_version_id bigint,
                      is_favorite boolean, last_played_date timestamptz, rating real, hide_from_resume boolean
                  )
            )
            INSERT INTO user_item_data (
-               user_id, content_id, playback_position_ticks, play_count,
+               user_id, content_id, playback_position_ticks, resume_version_id, play_count,
                is_favorite, played, last_played_date, rating,
                hide_from_resume, playback_position_updated_at
            )
            SELECT $1,
                   inc.content_id,
                   inc.playback_position_ticks,
+                  inc.resume_version_id,
                   inc.play_count,
                   inc.is_favorite,
                   inc.played,
@@ -255,6 +273,7 @@ pub async fn merge_imported_user_data_batch(
                rating = COALESCE(user_item_data.rating, EXCLUDED.rating),
                played = CASE WHEN {use_watch} THEN EXCLUDED.played ELSE user_item_data.played END,
                playback_position_ticks = CASE WHEN {use_watch} THEN EXCLUDED.playback_position_ticks ELSE user_item_data.playback_position_ticks END,
+               resume_version_id = CASE WHEN {use_watch} THEN EXCLUDED.resume_version_id ELSE user_item_data.resume_version_id END,
                play_count = CASE WHEN {use_watch} THEN GREATEST(user_item_data.play_count, EXCLUDED.play_count) ELSE user_item_data.play_count END,
                last_played_date = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.last_played_date) ELSE user_item_data.last_played_date END,
                playback_position_updated_at = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.playback_position_updated_at) ELSE user_item_data.playback_position_updated_at END,

@@ -47,7 +47,7 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
     let (deleted, batch) = tokio::join!(users::delete(&pool, user), async {
         let (deleter, _) = wait_for_blocked_query(&mut gate, gate_pid).await?;
         let (written, observed) = tokio::join!(
-            playstate::mark_played_many(&pool, user, &versions, Utc::now()),
+            playstate::set_played_many(&pool, user, &versions, Some(Utc::now())),
             async {
                 let (_, query) = wait_for_blocked_query(&mut gate, deleter).await?;
                 let unlocked: Vec<i64> = sqlx::query_scalar(
@@ -60,7 +60,7 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
                 anyhow::Ok((query, unlocked))
             }
         );
-        written?;
+        assert!(!written?, "Deleted user cannot receive a play event");
         observed
     });
     deleted?;
@@ -71,7 +71,7 @@ async fn mixed_playstate_batch_waits_for_user_delete_before_upsert() -> anyhow::
     );
     assert_eq!(unlocked, [keys[&versions[0]]]);
     assert!(users::get_by_id(&pool, user).await?.is_none());
-    playstate::mark_unplayed_many(&pool, user, &versions).await?;
+    assert!(!playstate::set_played_many(&pool, user, &versions, None).await?);
     assert!(
         playstate::get_for_user_and_ids(&pool, user, &versions)
             .await?
@@ -141,7 +141,7 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
 
 async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64) {
     let session = Uuid::new_v4().to_string();
-    sessions::insert(
+    sessions::upsert_with_access_token(
         pool,
         &session,
         Some(user),
@@ -152,6 +152,7 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
         None,
         None,
         &json!({}),
+        &session,
     )
     .await
     .unwrap();
@@ -160,7 +161,7 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
         (
             session.clone(),
             user,
-            movie,
+            (movie, copy),
             position,
             None,
             None,
@@ -172,15 +173,29 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
         .unwrap();
     let mut missing_user = heartbeat(900, 1);
     missing_user.1 = Uuid::new_v4();
+    let mut missing_version = heartbeat(800, 2);
+    missing_version.2 = (movie, i64::MAX);
     assert_eq!(
         playstate::record_playback_progress_batch(
             pool,
-            &[heartbeat(200, 0), missing_user, heartbeat(100, -1)]
+            &[
+                heartbeat(200, 0),
+                missing_user,
+                heartbeat(100, -1),
+                missing_version
+            ]
         )
         .await
         .unwrap(),
         [user]
     );
+    let preferred: i64 =
+        sqlx::query_scalar("SELECT resume_version_id FROM user_item_data WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(preferred, copy);
     // Even a switch to a copy with the same data key invalidates the old item ID.
     for current in [Some(copy), None] {
         sessions::update_now_playing(pool, &session, current, None)
@@ -247,17 +262,15 @@ async fn check_import_after_reset(pool: &PgPool, user: Uuid, movie: i64, copy: i
     assert_eq!(state.last_played_date, Some(newer));
     assert_eq!(state.rating, Some(8.5));
 
-    playstate::record_playback_progress(
-        pool,
-        user,
-        copy,
-        500,
-        None,
-        None,
-        newer + Duration::seconds(1),
-    )
-    .await
-    .unwrap();
+    // When multiple imported rows share a key the selected position and
+    // version must come from the same snapshot, independent of input order.
+    let mut resumed = imported(copy, Some(newer + Duration::seconds(1)));
+    resumed.played = false;
+    resumed.playback_position_ticks = 500;
+    resumed.hide_from_resume = Some(false);
+    playstate::merge_imported_user_data_batch(pool, user, &[imported(movie, Some(newer)), resumed])
+        .await
+        .unwrap();
 }
 
 async fn check_resume_queries(pool: &PgPool) {
@@ -298,7 +311,7 @@ async fn check_resume_queries(pool: &PgPool) {
 
     let lite = statements
         .iter()
-        .find(|s| s.contains("media_source_run_time_ticks"))
+        .find(|s| s.contains("ORDER BY paged.ord") && s.contains("run_time_ticks"))
         .unwrap();
     assert!(
         lite.contains("user_item_data") && lite.contains("ORDER BY paged.ord"),
@@ -392,6 +405,12 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
         .await
         .unwrap()
     };
+    let imported = page(true, None, None).await;
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].id, copy);
+    playstate::update_from_user_data(&pool, user, movie, Some(550), None, None)
+        .await
+        .unwrap();
     pool.acquire()
         .await
         .unwrap()
@@ -404,7 +423,7 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     assert_eq!(row.id, movie);
     assert_eq!(row.media_streams, json!([]));
     assert_eq!(row.media_sources, json!([]));
-    assert_eq!(row.media_source_run_time_ticks, Some(900));
+    assert_eq!(row.run_time_ticks, Some(900));
     assert_eq!(row.provider_ids, item.provider_ids);
     assert_eq!(row.image_tags, json!({"Primary":"poster"}));
     assert_eq!(row.backdrop_image_tags, json!(["backdrop"]));

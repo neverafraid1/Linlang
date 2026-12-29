@@ -47,14 +47,25 @@ pub async fn create(state: &Accounts, name: String, ip_address: String) -> AppRe
     Ok(())
 }
 pub async fn delete(state: &Accounts, key: &str) -> AppResult<()> {
-    let deleted = emby_db::repo::api_keys::delete_by_key(&state.db, key).await?;
-    if deleted == 0 {
-        delete_api_key_by_numeric_id(state, key).await?;
-    } else {
-        state.session_cache.remove_cached_session(key).await;
-    }
-
-    Ok(())
+    let db = state.db.clone();
+    let cache = state.session_cache.clone();
+    let reference = key.to_owned();
+    state
+        .jobs
+        .run_owned(async move {
+            if let Some(token) =
+                emby_db::repo::api_keys::token_for_revocation(&db, &reference).await?
+            {
+                let result = emby_db::repo::api_keys::delete_by_key(&db, &token).await;
+                // A lost commit acknowledgement can still mean the key is gone.
+                if !matches!(result, Ok(0)) {
+                    cache.remove_cached_session(&token).await;
+                }
+                result?;
+            }
+            Ok(())
+        })
+        .await
 }
 fn api_key_to_json(state: &Accounts, row: &emby_db::models::ApiKeyRow) -> Value {
     let mut value = json!({
@@ -66,7 +77,7 @@ fn api_key_to_json(state: &Accounts, row: &emby_db::models::ApiKeyRow) -> Value 
         "AppVersion": row.app_version.clone(),
         "IpAddress": row.ip_address.clone(),
         "DeviceName": row.device_name.clone().unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string()),
-        "UserId": 0,
+        "UserId": row.user_id.map(|id| json!(id.simple().to_string())).unwrap_or(json!(0)),
         "DateCreated": emby_date(row.created_at),
         "IsActive": true,
     });
@@ -74,15 +85,4 @@ fn api_key_to_json(state: &Accounts, row: &emby_db::models::ApiKeyRow) -> Value 
         value["DateLastActivity"] = json!(emby_date(last_used_at));
     }
     value
-}
-
-async fn delete_api_key_by_numeric_id(state: &Accounts, id: &str) -> AppResult<()> {
-    let Ok(id) = id.parse::<i64>() else {
-        return Ok(());
-    };
-    let deleted_keys = emby_db::repo::api_keys::delete_by_id(&state.db, id).await?;
-    for key in deleted_keys {
-        state.session_cache.remove_cached_session(&key).await;
-    }
-    Ok(())
 }

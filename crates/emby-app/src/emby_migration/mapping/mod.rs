@@ -440,6 +440,7 @@ pub(super) async fn upsert_imported_library(
     options: &Value,
     server_id: &str,
 ) -> AppResult<(i64, crate::runtime::LibraryImportGuard)> {
+    crate::enhancements::validate_library_enhancements(&source.library_options)?;
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let path_value = json!(paths);
     let existing = find_existing_library_for_import(&libraries, source, &path_value, server_id);
@@ -620,6 +621,51 @@ mod tests {
         assert_eq!(library.library_options, json!({}));
         assert_eq!(user.policy, json!({}));
         assert_eq!(user.configuration, json!({}));
+    }
+
+    #[tokio::test]
+    async fn invalid_imported_enhancements_are_rejected_before_target_lookup() {
+        let state = crate::runtime::tests::test_state().migration_service(Default::default());
+        state.db.close().await;
+        for options in [
+            json!({"ThumbnailImagesIntervalSeconds": 30}),
+            json!({"ThumbnailImagesIntervalSeconds": "10"}),
+            json!({"LinlangExtractMediaInfoDuringLibraryScan": 1}),
+            json!({"LinlangRefreshMetadataDuringLibraryScan": null}),
+            json!({"EnableMarkerDetection": "false"}),
+            json!({"EnableMarkerDetectionDuringLibraryScan": []}),
+            json!({"EnableChapterImageExtraction": 0}),
+            json!({"ExtractChapterImagesDuringLibraryScan": {}}),
+            json!([]),
+        ] {
+            let source = source_library(&json!({
+                "Id": "movies",
+                "CollectionType": "movies",
+                "LibraryOptions": options
+            }))
+            .unwrap();
+            let imported = imported_library_options(&source, &[], "server");
+            assert!(matches!(
+                upsert_imported_library(&state, &source, &[], &imported, "server").await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        let source = source_library(&json!({
+            "Id": "other",
+            "CollectionType": "movies",
+            "LibraryOptions": {
+                "EnableChapterImageExtraction": true,
+                "ThumbnailImagesIntervalSeconds": 10
+            }
+        }))
+        .unwrap();
+        let imported = imported_library_options(&source, &[], "server");
+        assert_eq!(imported["EnableChapterImageExtraction"], true);
+        assert_eq!(imported["ThumbnailImagesIntervalSeconds"], 10);
+        assert!(matches!(
+            upsert_imported_library(&state, &source, &[], &imported, "server").await,
+            Err(AppError::Db(_))
+        ));
     }
 
     #[test]

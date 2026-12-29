@@ -59,6 +59,29 @@ async fn detach_episode(
     }
 }
 
+pub struct ScannedEpisode {
+    pub series_id: i64,
+    pub season_id: i64,
+    pub index_number: Option<i32>,
+    pub parent_index_number: Option<i32>,
+    pub managed_extra_patch: JsonValue,
+}
+
+impl ScannedEpisode {
+    pub(super) fn differs_from(&self, row: &super::super::ScannerMediaItemRow) -> bool {
+        row.series_id != Some(self.series_id)
+            || row.season_id != Some(self.season_id)
+            || row.index_number != self.index_number
+            || row.parent_index_number != self.parent_index_number
+            // Imported labels opt into parent-title search. A rename is not
+            // a change to any of the files we are reconciling.
+            || ["SeriesName", "SeasonName"].iter().any(|key| {
+                row.extra_data.get(key).and_then(JsonValue::as_str).is_none_or(str::is_empty)
+                    && self.managed_extra_patch.get(key).and_then(JsonValue::as_str).is_some_and(|s| !s.is_empty())
+            })
+    }
+}
+
 /// Resolve the complete hierarchy under the same locks used by metadata
 /// correction and version moves. An identity change affects one file.
 #[allow(clippy::too_many_arguments)]
@@ -72,6 +95,32 @@ pub async fn update_tv_episode_structure(
     parent_index_number: Option<i32>,
     managed_extra_patch: &JsonValue,
 ) -> DbResult<EpisodeStructureUpdate> {
+    let episode = ScannedEpisode {
+        series_id,
+        season_id,
+        index_number,
+        parent_index_number,
+        managed_extra_patch: managed_extra_patch.clone(),
+    };
+    Ok(apply_episode(&orm_db(pool), id, parent_id, episode, None)
+        .await?
+        .unwrap_or(EpisodeStructureUpdate::Unchanged))
+}
+
+pub(super) async fn apply_episode(
+    db: &impl TransactionTrait<Transaction = DatabaseTransaction>,
+    id: i64,
+    parent_id: i64,
+    episode: ScannedEpisode,
+    observed: Option<&super::super::ScannerMediaItemRow>,
+) -> DbResult<Option<EpisodeStructureUpdate>> {
+    let ScannedEpisode {
+        series_id,
+        season_id,
+        index_number,
+        parent_index_number,
+        managed_extra_patch,
+    } = episode;
     const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
     let patch = JsonValue::Object(
         MANAGED_HIERARCHY_KEYS
@@ -80,7 +129,6 @@ pub async fn update_tv_episode_structure(
             .collect(),
     );
 
-    let db = orm_db(pool);
     for _ in 0..4 {
         let tx = db.begin().await.map_err(orm_err)?;
         let version = MediaVersions::find_by_id(id)
@@ -92,7 +140,7 @@ pub async fn update_tv_episode_structure(
             .map_err(orm_err)?;
         if version.is_none() {
             tx.commit().await.map_err(orm_err)?;
-            return Ok(EpisodeStructureUpdate::Unchanged);
+            return Ok(None);
         }
 
         let (presentation_id, library_id, _, _) = version_scope(&tx, id).await?;
@@ -107,6 +155,12 @@ pub async fn update_tv_episode_structure(
         pin_library_key_share(&tx, library_id).await?;
         let rows = lock_version_families(&tx, &[id], &[parent_id, series_id, season_id]).await?;
         let entity_id = required_entity_id_for_version_tx(&tx, id).await?;
+        if let Some(seen) = observed
+            && !seen.matches_source(&tx, entity_id).await?
+        {
+            tx.rollback().await.map_err(orm_err)?;
+            return Ok(None);
+        }
         let siblings: Vec<_> = rows
             .iter()
             .filter(|v| v.entity_id == entity_id)
@@ -139,7 +193,6 @@ pub async fn update_tv_episode_structure(
             .map_err(orm_err)?
             .ok_or_else(|| orm_err(DbErr::RecordNotFound("episode entity".into())))?;
         let coords_changed = current.r#type != "Episode"
-            || current.browse_parent_id != parents.browse
             || current.tv_parent_id != parents.tv
             || current.index_number != index_number
             || current.observed_season_number != parent_index_number;
@@ -158,9 +211,22 @@ pub async fn update_tv_episode_structure(
             )
         };
         let extra_data = merge_entity_extra_data(base_extra, Some(&patch), &MANAGED_HIERARCHY_KEYS);
-        if !coords_changed && current.extra_data == extra_data {
+        if !coords_changed {
+            if current.extra_data == extra_data {
+                tx.commit().await.map_err(orm_err)?;
+                return Ok(Some(EpisodeStructureUpdate::Unchanged));
+            }
+            // Acquiring an imported label may enable parent-title matching.
+            // The episode's identity and local search keys do not change.
+            let labels = Query::update()
+                .table(MediaEntities)
+                .value(EntCol::ExtraData, extra_data)
+                .value(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
+                .and_where(EntCol::Id.eq(entity_id))
+                .take();
+            tx.execute(&labels).await.map_err(orm_err)?;
             tx.commit().await.map_err(orm_err)?;
-            return Ok(EpisodeStructureUpdate::Unchanged);
+            return Ok(Some(EpisodeStructureUpdate::LabelsOnly));
         }
 
         let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
@@ -172,7 +238,8 @@ pub async fn update_tv_episode_structure(
         let update = Query::update()
             .table(MediaEntities)
             .value(EntCol::Type, "Episode")
-            .value(EntCol::BrowseParentId, parents.browse)
+            // An explicit browsing location is independent of TV coordinates.
+            .value(EntCol::BrowseParentId, current.browse_parent_id)
             .value(EntCol::TvParentId, parents.tv)
             .value(EntCol::TvParentType, parents.kind)
             .value(EntCol::IndexNumber, index_number)
@@ -180,23 +247,20 @@ pub async fn update_tv_episode_structure(
             .value(EntCol::ExtraData, extra_data)
             .value(EntCol::SearchText, search_text)
             .value(EntCol::PinyinSortName, pinyin_sort_name)
-            .value(EntCol::DateModified, Expr::current_timestamp())
+            .value(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
             .and_where(EntCol::Id.eq(entity_id))
             .take();
         tx.execute(&update).await.map_err(orm_err)?;
 
-        let (mode, outcome) = if coords_changed {
-            (
-                KeySyncMode::Reidentify,
-                EpisodeStructureUpdate::IdentityReset,
-            )
-        } else {
-            (KeySyncMode::Enrich, EpisodeStructureUpdate::LabelsOnly)
-        };
-        sync_locked_entities_user_data_keys_orm(&tx, &[entity_id], &KeySyncExtra::default(), mode)
-            .await?;
+        sync_locked_entities_user_data_keys_orm(
+            &tx,
+            &[entity_id],
+            &KeySyncExtra::default(),
+            KeySyncMode::Reidentify,
+        )
+        .await?;
         tx.commit().await.map_err(orm_err)?;
-        return Ok(outcome);
+        return Ok(Some(EpisodeStructureUpdate::IdentityReset));
     }
 
     Err(DbError::InternalError(

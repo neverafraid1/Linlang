@@ -73,11 +73,7 @@ pub(super) fn user_row_to_emby_json(
     fields: &UserFields,
     primary_image: Option<&UserPrimaryImage>,
 ) -> Value {
-    let prefix = row
-        .name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().to_string());
+    let prefix = user_prefix(&row.name);
     let mut item = serde_json::Map::new();
     item.insert("Name".into(), json!(row.name));
     item.insert("ServerId".into(), json!(server_id));

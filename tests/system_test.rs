@@ -78,13 +78,16 @@ async fn test_system_restart_requires_auth() {
     assert_eq!(resp.status(), 401);
 }
 
-/// GET /System/ActivityLog/Entries — requires admin auth → 401 without token
+mod activity;
+
+/// GET /System/ActivityLog/Entries — access, durable identity, pagination and retention.
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
-async fn test_activity_log_requires_auth() {
+async fn test_activity_log_requires_auth() -> anyhow::Result<()> {
     let app = TestApp::spawn().await;
     let resp = app.get("/System/ActivityLog/Entries").send().await.unwrap();
     assert_eq!(resp.status(), 401);
+    activity::assert_rollback_and_history(&app).await
 }
 
 /// Module 11 contract suite: query middleware ordering & duplicate ApiKey,
@@ -97,7 +100,6 @@ async fn test_activity_log_requires_auth() {
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn test_module11_system_branding_display_environment_middleware_and_ws_contracts() {
     use serde_json::{Value, json};
-    use tokio::io::AsyncReadExt;
     use uuid::Uuid;
 
     let app = TestApp::spawn().await;
@@ -408,55 +410,61 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         "Missing log file WS handshake on /System/Logs/{{name}}/Stream must return 404, got: {missing_log_header}"
     );
 
-    let sys_info: Value = app
-        .get("/System/Info")
-        .header("X-Emby-Token", &admin_token)
+    let log_dir = app.state.config.data_dir.join("logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let temp_log_name = "linlangserver.log";
+    let temp_log_path = log_dir.join(temp_log_name);
+    std::fs::write(&temp_log_path, "initial line\n").unwrap();
+    let fake = log_dir.join("folder.log");
+    std::fs::create_dir(&fake).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&temp_log_path, log_dir.join("alias.log")).unwrap();
+    let logs: Value = app
+        .get_auth("/System/Logs/Query", &admin_token)
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap()
         .json()
         .await
         .unwrap();
-    if let Some(log_path_str) = sys_info["LogPath"].as_str() {
-        let log_dir = std::path::PathBuf::from(log_path_str);
-        std::fs::create_dir_all(&log_dir).unwrap();
-        let temp_log_name = format!("m11-live-{suffix}.log");
-        let temp_log_path = log_dir.join(&temp_log_name);
-        std::fs::write(&temp_log_path, "initial line\n").unwrap();
-
-        let logout_admin_token = app
-            .authenticate_token(&admin_name, &format!("dev-m11-logws-{suffix}"))
-            .await;
-        let mut log_ws = app
-            .open_ws(&format!(
-                "/System/Logs/{temp_log_name}/Stream?api_key={logout_admin_token}"
-            ))
-            .await;
-
-        let logout_resp = app
-            .post("/Sessions/Logout")
-            .header("X-Emby-Token", &logout_admin_token)
+    assert_eq!(logs["TotalRecordCount"], 1);
+    assert_eq!(logs["Items"][0]["Name"], temp_log_name);
+    for unavailable in ["folder.log", "alias.log"] {
+        let response = app
+            .get_auth(&format!("/System/Logs/{unavailable}/Lines"), &admin_token)
             .send()
             .await
             .unwrap();
-        assert_eq!(logout_resp.status(), 204);
-
-        let mut log_ws_buf = [0u8; 64];
-        let log_ws_read = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            log_ws.read(&mut log_ws_buf),
-        )
-        .await
-        .expect("POST /Sessions/Logout must close live-log WS promptly")
-        .unwrap();
-        let _ = std::fs::remove_file(&temp_log_path);
-        let log_ws_closed = log_ws_read == 0 || (log_ws_buf[0] & 0x0f) == 0x08;
-        assert!(
-            log_ws_closed,
-            "Expected live-log WS to close after session logout, got {log_ws_read} bytes: {:?}",
-            &log_ws_buf[..log_ws_read]
-        );
+        assert_eq!(response.status(), 404);
     }
+    let logout_admin_token = app
+        .authenticate_token(&admin_name, &format!("dev-m11-logws-{suffix}"))
+        .await;
+    let mut log_ws = app
+        .open_ws(&format!(
+            "/System/Logs/{temp_log_name}/Stream?api_key={logout_admin_token}"
+        ))
+        .await;
+    app.state.log_broadcast_tx.send("live line".into()).unwrap();
+    assert_eq!(
+        log_ws.next_data("LogLines").await["Lines"],
+        json!(["live line"])
+    );
+
+    let logout_resp = app
+        .post("/Sessions/Logout")
+        .header("X-Emby-Token", &logout_admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), 204);
+    log_ws.assert_closed().await;
+    #[cfg(unix)]
+    std::fs::remove_file(log_dir.join("alias.log")).unwrap();
+    std::fs::remove_dir(fake).unwrap();
+    std::fs::remove_file(temp_log_path).unwrap();
 
     // Bug #5: API-key WebSockets with distinct ?deviceId= must not evict each other,
     // and DELETE /Devices?Id=devA must evict devA while keeping devB alive.
@@ -486,17 +494,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .open_ws(&format!("/socket?api_key={api_key}&deviceId={dev_b}"))
         .await;
 
-    // Both sockets must stay open right after opening ws_b (no cross-eviction)
-    let mut probe_a = [0u8; 16];
-    let early_close_a = tokio::time::timeout(
-        std::time::Duration::from_millis(150),
-        ws_a.read(&mut probe_a),
-    )
-    .await;
-    assert!(
-        early_close_a.is_err(),
-        "Opening second API-key WS with different deviceId must NOT evict first WS (got {early_close_a:?})"
-    );
+    ws_a.ping().await;
 
     // Deleting dev_a must close ws_a while leaving ws_b open
     let del_dev_a = app
@@ -507,31 +505,13 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .unwrap();
     assert_eq!(del_dev_a.status(), 204);
 
-    let mut evict_buf = [0u8; 64];
-    let read_a = tokio::time::timeout(std::time::Duration::from_secs(2), ws_a.read(&mut evict_buf))
-        .await
-        .expect("DELETE /Devices?Id=dev_a must close ws_a promptly")
-        .unwrap();
-    let closed_or_close_frame = read_a == 0 || (evict_buf[0] & 0x0f) == 0x08;
-    assert!(
-        closed_or_close_frame,
-        "Expected ws_a to close after DELETE /Devices?Id=dev_a, got {read_a} bytes: {:?}",
-        &evict_buf[..read_a]
-    );
-
-    let mut probe_b = [0u8; 16];
-    let early_close_b = tokio::time::timeout(
-        std::time::Duration::from_millis(150),
-        ws_b.read(&mut probe_b),
-    )
-    .await;
-    assert!(
-        early_close_b.is_err(),
-        "Deleting dev_a must NOT close ws_b (got {early_close_b:?})"
-    );
+    ws_a.assert_closed().await;
+    ws_b.ping().await;
 
     // Cleanup
-    let _ = emby_db::repo::devices::delete_with_sessions(&pool, &dev_b).await;
+    let _ =
+        emby_db::repo::devices::change(&pool, &dev_b, emby_db::repo::devices::DeviceChange::Delete)
+            .await;
     let _ = emby_db::repo::api_keys::delete_by_key(&pool, &api_key).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
@@ -744,4 +724,205 @@ async fn b15_protocol_methods_errors_and_websocket_aliases_are_stable() {
     }
 
     emby_db::repo::users::delete(&pool, uid).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn private_preferences_survive_configuration_edits_and_preserve_client_identity() {
+    use emby_db::repo::users;
+    use serde_json::{Value, json};
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let (uid, token, _) = app
+        .create_and_login_user(pool, &format!("prefs-{}", uuid::Uuid::new_v4()), true)
+        .await;
+    let post = async |path: &str, payload: Value| {
+        app.post_auth(path, &token)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    let get = async |path: &str| {
+        app.get_auth(path, &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+
+    let user = format!("/Users/{uid}");
+    let link = format!("{user}/Connect/Link");
+    let typed = format!("{user}/TypedSettings/playback");
+    let settings = format!("/UserSettings/{uid}");
+    let partial = format!("{settings}/Partial");
+    let config = format!("{user}/Configuration");
+    let stale = json!({"TypedSettings":{},"DisplayPreferences":{},"ConnectLink":{"Id":"bad"},"OrderedViews":["bad"],"DisplayMissingEpisodes":true});
+    assert_eq!(post(&config, stale.clone()).await, 204);
+    let stored = users::configuration(pool, uid).await.unwrap();
+    assert!(stored.get("ConnectLink").is_none());
+    assert!(stored.get("OrderedViews").is_none());
+
+    let (one, two, three, four) = tokio::join!(
+        post(&link, json!({"Id":"original"})),
+        post(&typed, json!({"Audio":"ja"})),
+        post(&partial, json!({"autoplay":true})),
+        post(&partial, json!({"theme":"dark"}))
+    );
+    assert_eq!((one, two, three, four), (204, 204, 204, 204));
+    assert_eq!(
+        post(
+            "/DisplayPreferences/a?Client=Infuse",
+            json!({"SortOrder":"Descending","CustomPrefs":{"tab":"a"}})
+        )
+        .await,
+        204
+    );
+    assert_eq!(
+        post(
+            "/DisplayPreferences/a?Client=INFUSE",
+            json!({"SortBy":"Name","CustomPrefs":{"tab":"b"}})
+        )
+        .await,
+        204
+    );
+    let infuse = get("/DisplayPreferences/a?Client=Infuse").await;
+    assert_eq!(infuse["CustomPrefs"]["tab"], "b");
+    assert_eq!(infuse["SortBy"], "Name");
+    assert_eq!(
+        get("/DisplayPreferences/b?Client=Infuse").await["CustomPrefs"],
+        json!({})
+    );
+
+    for path in [format!("{config}/Partial"), config.clone()] {
+        assert_eq!(post(&path, stale.clone()).await, 204);
+        assert_eq!(get(&typed).await, json!({"Audio":"ja"}));
+        assert_eq!(
+            get(&settings).await,
+            json!({"autoplay":"true","theme":"dark"})
+        );
+        let stored = users::configuration(pool, uid).await.unwrap();
+        assert_eq!(stored["ConnectLink"]["Id"], "original");
+        assert_eq!(
+            stored["DisplayPreferences"]["a"].as_object().unwrap().len(),
+            1
+        );
+        assert_eq!(post(&path, json!([])).await, 400);
+        assert_eq!(users::configuration(pool, uid).await.unwrap(), stored);
+    }
+    assert_configuration_copy_isolates_accounts(&app, uid, &token).await;
+    let public = get(&user).await;
+    for key in ["DisplayPreferences", "TypedSettings", "ConnectLink"] {
+        assert!(public["Configuration"].get(key).is_none());
+    }
+    assert_eq!(
+        app.delete_auth(&link, &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    let before = users::configuration(pool, uid).await.unwrap();
+    assert!(before.get("ConnectLink").is_none());
+    assert_eq!(
+        post(
+            "/DisplayPreferences/a?Client=Emby",
+            json!({"CustomPrefs":{"key":42}})
+        )
+        .await,
+        400
+    );
+    assert_eq!(
+        app.post_auth(&typed, &token)
+            .body(vec![0xff])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        app.post_auth(&typed, &token)
+            .header("Content-Type", "application/json")
+            .body("{broken")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(users::configuration(pool, uid).await.unwrap(), before);
+
+    sqlx::query("UPDATE users SET configuration=jsonb_set(configuration,'{DisplayPreferences,__emby__,emby,CustomPrefs}', 'false') WHERE id=$1")
+        .bind(uid).execute(pool).await.unwrap();
+    let broken = users::configuration(pool, uid).await.unwrap();
+    assert_eq!(
+        app.get_auth(&settings, &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        500
+    );
+    assert_eq!(post(&partial, json!({"restore":"not allowed"})).await, 500);
+    assert_eq!(users::configuration(pool, uid).await.unwrap(), broken);
+    users::delete(pool, uid).await.unwrap();
+}
+
+async fn assert_configuration_copy_isolates_accounts(app: &TestApp, uid: uuid::Uuid, token: &str) {
+    use emby_db::repo::users;
+    use serde_json::{Value, json};
+    let pool = &app.state.db;
+    let original = users::configuration(pool, uid).await.unwrap();
+    for (query, body) in [
+        ("", json!({"Client":42,"CustomPrefs":{"theme":"bad"}})),
+        ("?Client=Infuse", json!({"SortBy":false})),
+        ("?Client=Infuse", json!({"SortOrder":"sideways"})),
+    ] {
+        let response = app
+            .post_auth(&format!("/DisplayPreferences/a{query}"), token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{body}");
+    }
+    let copied:Value = app.post_auth("/Users/New",token)
+        .json(&json!({"Name":format!("copy-{uid}"),"CopyFromUserId":uid,"UserCopyOptions":["UserConfiguration"]}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let target = uuid::Uuid::parse_str(copied["Id"].as_str().unwrap()).unwrap();
+    let config = users::configuration(pool, target).await.unwrap();
+    assert_eq!(config["DisplayMissingEpisodes"], true);
+    for key in ["ConnectLink", "DisplayPreferences", "TypedSettings"] {
+        assert!(original.get(key).is_some());
+        assert!(
+            config.get(key).is_none(),
+            "{key} must belong to its account"
+        );
+    }
+    for path in [
+        format!("/UserSettings/{target}"),
+        format!("/Users/{target}/TypedSettings/playback"),
+    ] {
+        let reply: Value = app
+            .get_auth(&path, token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reply, json!({}), "{path}");
+    }
+    assert_eq!(users::configuration(pool, uid).await.unwrap(), original);
+    users::delete(pool, target).await.unwrap();
 }

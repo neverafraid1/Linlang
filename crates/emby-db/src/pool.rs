@@ -29,32 +29,10 @@ pub async fn create_pool(database_url: &str, max_connections: u32) -> DbResult<P
     Ok(pool)
 }
 
-/// 运行所有待执行的数据库迁移
-/// 迁移文件位于 workspace 根目录的 migrations/pg19/ 目录
-/// 注意：此函数在运行时执行，不需要编译时数据库连接
+/// 首次启动在空库内建表。后续启动与备份恢复共用二进制内的建库脚本和 SQLx 校验和。
 pub async fn run_migrations(pool: &PgPool) -> DbResult<()> {
-    // Production images place migrations beside the process working directory,
-    // while workspace test packages run with their own package directory as cwd.
-    let runtime_path = std::path::Path::new("./migrations/pg19");
-    let workspace_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations/pg19");
-    let migration_path = if tokio::fs::metadata(runtime_path)
-        .await
-        .is_ok_and(|m| m.is_dir())
-    {
-        runtime_path
-    } else {
-        workspace_path.as_path()
-    };
-    let migrator = sqlx::migrate::Migrator::new(migration_path)
-        .await
-        .map_err(sqlx::Error::from)?;
-    if !migrator.iter().any(|m| m.version == 14) {
-        return Err(crate::DbError::ValidationError(
-            "Missing PG19 database baseline".into(),
-        ));
-    }
-    migrator.run(pool).await.map_err(sqlx::Error::from)?;
+    static SCHEMA: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations/pg19");
+    SCHEMA.run(pool).await.map_err(sqlx::Error::from)?;
     Ok(())
 }
 
@@ -167,9 +145,7 @@ pub async fn scheduled_task_test_pool(url: &str) -> DbResult<PgPool> {
     Ok(pool)
 }
 
-/// Drops and recreates the `public` schema using a dedicated short-lived
-/// connection so a full backup restore can load dumps from older migrations
-/// without failing on newer tables' foreign keys to `users(id)` etc.
+/// Prepare an empty schema for a verified full backup using a short-lived connection.
 pub async fn reset_public_schema(database_url: &str) -> DbResult<()> {
     use sqlx::{Connection, Executor};
 

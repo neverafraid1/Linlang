@@ -516,13 +516,17 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     let active_clone = Arc::clone(&active);
     let max_clone = Arc::clone(&max_active);
 
+    let started = Arc::new(tokio::sync::Barrier::new(4));
     let mut pipeline = BoundedStreamPipeline::spawn(4, 8, move |item: usize| {
+        let started = Arc::clone(&started);
         let active = Arc::clone(&active_clone);
         let max_active = Arc::clone(&max_clone);
         async move {
             let now = active.fetch_add(1, Ordering::SeqCst) + 1;
             max_active.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if item < 4 {
+                started.wait().await;
+            }
             active.fetch_sub(1, Ordering::SeqCst);
             if item == 7 {
                 Err(format!("boom-{item}"))
@@ -533,7 +537,7 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     });
 
     let mut seen = Vec::new();
-    for i in 0..12 {
+    for i in 0..100 {
         pipeline.send(i).await;
         while let Some(res) = pipeline.try_recv() {
             seen.push(res);
@@ -543,9 +547,9 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
     while let Some(result) = pipeline.recv().await {
         seen.push(result);
     }
-    pipeline.join().await;
+    pipeline.join().await.unwrap();
 
-    assert_eq!(seen.len(), 12);
+    assert_eq!(seen.len(), 100);
     assert!(
         max_active.load(Ordering::SeqCst) >= 2,
         "bounded pipeline must overlap worker execution concurrently"

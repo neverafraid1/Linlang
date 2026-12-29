@@ -1320,12 +1320,14 @@ dependencies = [
  "emby-metadata",
  "emby-playback",
  "emby-scraping",
+ "futures-util",
  "linlang-server",
  "reqwest",
  "serde_json",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
 ]
 
@@ -1387,6 +1389,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "strsim",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",

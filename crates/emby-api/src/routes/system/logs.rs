@@ -9,6 +9,10 @@ pub(super) struct LogFilesQuery {
     limit: Option<i64>,
 }
 
+fn is_log_name(name: &str) -> bool {
+    name.ends_with(".log") || name.ends_with(".txt") || name.starts_with("linlangserver.log.")
+}
+
 async fn collect_log_files(state: &SystemRoutes) -> ApiResult<Vec<Value>> {
     let log_dir = state.config.data_dir.join("logs");
     let mut files: Vec<Value> = Vec::new();
@@ -25,13 +29,18 @@ async fn collect_log_files(state: &SystemRoutes) -> ApiResult<Vec<Value>> {
         ApiError::InternalError(format!("Cannot enumerate log directory: {error}"))
     })? {
         if let Some(name) = entry.file_name().to_str()
-            && (name.ends_with(".log")
-                || name.ends_with(".txt")
-                || name.starts_with("linlangserver.log."))
+            && is_log_name(name)
         {
-            let meta = entry.metadata().await.map_err(|error| {
-                ApiError::InternalError(format!("Cannot inspect log file '{name}': {error}"))
-            })?;
+            let meta = match entry.metadata().await {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(ApiError::InternalError(format!(
+                        "Cannot inspect log file '{name}': {error}"
+                    )));
+                }
+            };
             let size = meta.len();
             let modified = meta
                 .modified()
@@ -54,6 +63,7 @@ async fn collect_log_files(state: &SystemRoutes) -> ApiResult<Vec<Value>> {
         let ta = a["DateModified"].as_str().unwrap_or("");
         let tb = b["DateModified"].as_str().unwrap_or("");
         tb.cmp(ta)
+            .then_with(|| a["Name"].as_str().cmp(&b["Name"].as_str()))
     });
     Ok(files)
 }
@@ -96,14 +106,42 @@ async fn open_log_file(
 ) -> ApiResult<tokio::fs::File> {
     require_server_feature(&state.accounts, auth, "ManageServer").await?;
     let safe_name = validate_log_name(name)?;
-    let log_path = state.config.data_dir.join("logs").join(safe_name);
-    tokio::fs::File::open(log_path).await.map_err(|error| {
+    let missing = || ApiError::NotFound(format!("Log file '{safe_name}' not found"));
+    if !is_log_name(safe_name) {
+        return Err(missing());
+    }
+    let path = state.config.data_dir.join("logs").join(safe_name);
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    {
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .map_err(|_| missing())?;
+        if !metadata.is_file() {
+            return Err(missing());
+        }
+    }
+    let file = options.open(path).await.map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return missing();
+        }
         if error.kind() == std::io::ErrorKind::NotFound {
-            ApiError::NotFound(format!("Log file '{safe_name}' not found"))
+            missing()
         } else {
             ApiError::InternalError(format!("Cannot read log file '{safe_name}': {error}"))
         }
-    })
+    })?;
+    let metadata = file.metadata().await.map_err(|error| {
+        ApiError::InternalError(format!("Cannot inspect log file '{safe_name}': {error}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(missing());
+    }
+    Ok(file)
 }
 
 /// GET /System/Logs/{Name} — 返回日志文件内容（纯文本）
@@ -131,70 +169,19 @@ pub(super) async fn stream_log_lines(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
-    let safe_name = validate_log_name(&name)?.to_owned();
-    let logs_dir = state.config.data_dir.join("logs");
-    let log_path = logs_dir.join(&safe_name);
-    // Subscribe BEFORE checking the file tail so no log line emitted during
-    // upgrade can slip between the initial offset and the live stream.
+    // The same event goes to the rolling file and the broadcast channel.
+    // Subscribe before checking the file and use only one live source.
     let log_rx = state.log_broadcast_tx.subscribe();
-    let initial_offset = match tokio::fs::metadata(&log_path).await {
-        Ok(metadata) if metadata.is_file() => metadata.len(),
-        Ok(_) => return Err(ApiError::NotFound(format!("Log file '{name}' not found"))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ApiError::NotFound(format!("Log file '{name}' not found")));
-        }
-        Err(error) => {
-            return Err(ApiError::InternalError(format!(
-                "Cannot inspect log file '{name}': {error}"
-            )));
-        }
-    };
-    let is_active_log = is_active_log_file(&logs_dir, &safe_name).await;
-
+    open_log_file(&state, &auth, &name).await?;
+    // tracing_appender::rolling::daily names files by UTC date, not mtime.
+    let active = name == "linlangserver.log"
+        || name
+            == chrono::Utc::now()
+                .format("linlangserver.log.%Y-%m-%d")
+                .to_string();
     Ok(ws
-        .on_upgrade(move |socket| {
-            stream_log_file(
-                socket,
-                state,
-                auth,
-                log_path,
-                initial_offset,
-                log_rx,
-                is_active_log,
-            )
-        })
+        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, active))
         .into_response())
-}
-
-async fn is_active_log_file(logs_dir: &std::path::Path, file_name: &str) -> bool {
-    if file_name == "linlangserver.log" {
-        return true;
-    }
-    let mut entries = match tokio::fs::read_dir(logs_dir).await {
-        Ok(entries) => entries,
-        Err(_) => return false,
-    };
-    let mut latest: Option<(std::time::SystemTime, String)> = None;
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("linlangserver.log") {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .await
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        if latest
-            .as_ref()
-            .is_none_or(|(best_time, _)| modified >= *best_time)
-        {
-            latest = Some((modified, name));
-        }
-    }
-    latest.is_some_and(|(_, name)| name == file_name)
 }
 
 async fn send_log_lines(socket: &mut WebSocket, lines: Vec<String>) -> bool {
@@ -215,8 +202,6 @@ async fn stream_log_file(
     mut socket: WebSocket,
     state: SystemRoutes,
     auth: AuthenticatedUser,
-    log_path: std::path::PathBuf,
-    initial_offset: u64,
     mut log_rx: tokio::sync::broadcast::Receiver<String>,
     is_active_log: bool,
 ) {
@@ -229,26 +214,9 @@ async fn stream_log_file(
     );
     let _guard = WsConnectionGuard::new(state.session_cache.clone(), session_key, connection_id);
 
-    // Flush any bytes appended between the client's history fetch and the WS upgrade once.
-    if let Ok(metadata) = tokio::fs::metadata(&log_path).await
-        && metadata.len() > initial_offset
-        && let Ok(mut file) = tokio::fs::File::open(&log_path).await
-        && file
-            .seek(std::io::SeekFrom::Start(initial_offset))
-            .await
-            .is_ok()
-    {
-        let max_bytes = (metadata.len() - initial_offset).min(MAX_STREAMED_LOG_BATCH_BYTES);
-        let mut bytes = Vec::with_capacity(max_bytes as usize);
-        if file.take(max_bytes).read_to_end(&mut bytes).await.is_ok() && !bytes.is_empty() {
-            let lines: Vec<String> = String::from_utf8_lossy(&bytes)
-                .lines()
-                .map(ToOwned::to_owned)
-                .collect();
-            if !send_log_lines(&mut socket, lines).await {
-                return;
-            }
-        }
+    if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
     }
 
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -303,10 +271,9 @@ async fn stream_log_file(
 }
 
 fn validate_log_name(name: &str) -> ApiResult<&str> {
-    let mut components = std::path::Path::new(name).components();
-    let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none();
-    if !valid || name.is_empty() {
+    if !matches!(std::path::Path::new(name).components().next(),
+        Some(std::path::Component::Normal(component)) if component == name
+    ) {
         return Err(ApiError::ValidationError("Invalid log file name".into()));
     }
     Ok(name)

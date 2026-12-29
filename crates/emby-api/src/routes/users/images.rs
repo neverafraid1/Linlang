@@ -48,52 +48,47 @@ pub(super) async fn serve_user_image(
         Ok(data) => data,
         Err(error) => return ApiError::from(error).into_response(),
     };
-    match row {
-        Some(img) => {
-            let mime = img
-                .format
-                .as_deref()
-                .map(emby_app::artwork::format_to_mime)
-                .unwrap_or("image/jpeg");
-            let mut builder = axum::response::Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, mime)
-                .header(header::ETAG, img.tag)
-                .header(header::CACHE_CONTROL, "public, max-age=31536000")
-                .header(header::ACCEPT_RANGES, "bytes");
-            if let Some(size) = img.size {
-                builder = builder.header(header::CONTENT_LENGTH, size.to_string());
-            }
-            if include_body {
-                match tokio::fs::File::open(&img.path).await {
-                    Ok(file) => builder
-                        .body(Body::from_stream(ReaderStream::new(file)))
-                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        user_image_not_found_response(
-                            user_name.as_deref().unwrap_or(user_id_str),
-                            image_type,
-                        )
-                    }
-                    Err(error) => {
-                        tracing::warn!(path = %img.path, kind = ?error.kind(), %error, "User image open I/O error");
-                        (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "User image temporarily unavailable",
-                        )
-                            .into_response()
-                    }
-                }
-            } else {
-                builder
-                    .body(Body::empty())
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-            }
+    let missing =
+        || user_image_not_found_response(user_name.as_deref().unwrap_or(user_id_str), image_type);
+    let Some(img) = row else { return missing() };
+    // GET and HEAD must resolve the same file, including after it disappears.
+    let open = async {
+        let file = tokio::fs::File::open(&img.path).await?;
+        let meta = file.metadata().await?;
+        Ok::<_, std::io::Error>((file, meta))
+    };
+    let (file, meta) = match open.await {
+        Ok((file, meta)) if meta.is_file() => (file, meta),
+        Ok(_) => return missing(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return missing(),
+        Err(error) => {
+            tracing::warn!(path = %img.path, %error, "User image open I/O error");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "User image temporarily unavailable",
+            )
+                .into_response();
         }
-        None => {
-            user_image_not_found_response(user_name.as_deref().unwrap_or(user_id_str), image_type)
-        }
-    }
+    };
+    let mime = img
+        .format
+        .as_deref()
+        .map(emby_app::artwork::format_to_mime)
+        .unwrap_or("image/jpeg");
+    let body = if include_body {
+        Body::from_stream(ReaderStream::new(file))
+    } else {
+        Body::empty()
+    };
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ETAG, img.tag)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, meta.len())
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub(super) fn user_image_not_found_response(

@@ -15,6 +15,8 @@ pub struct MediaItemRow {
     pub id: i64,
     /// Revision of the underlying file or STRM content, independent of metadata edits.
     pub content_revision: i64,
+    /// Shared content identity used for playback state and cross-library deduplication.
+    pub content_id: i64,
     /// Canonical work that owns this version's shared metadata.
     pub entity_id: i64,
     /// Scanner-local presentation group. Distinct directories may retain
@@ -30,6 +32,8 @@ pub struct MediaItemRow {
     pub parent_id: Option<i64>,
     pub series_id: Option<i64>,
     pub season_id: Option<i64>,
+    pub series_name: Option<String>,
+    pub season_name: Option<String>,
     pub index_number: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub production_year: Option<i32>,
@@ -52,9 +56,6 @@ pub struct MediaItemRow {
     pub average_frame_rate: Option<f32>,
     pub container: Option<String>,
     pub size: Option<i64>,
-    /// The first source-level runtime is Emby's canonical display/runtime
-    /// value when it is present; `run_time_ticks` remains the version fallback.
-    pub media_source_run_time_ticks: Option<i64>,
     // JSONB columns
     pub media_sources: JsonValue,
     pub media_streams: JsonValue,
@@ -113,12 +114,6 @@ impl MediaItemRow {
     /// Captures a compact snapshot before deleting this item so `library.deleted`
     /// webhook payloads retain Emby/MoviePilot identifiers after DB removal.
     pub fn to_deleted_webhook_summary(&self) -> emby_core::webhook::DeletedItemSummary {
-        let series_name = self
-            .extra_data
-            .get("SeriesName")
-            .and_then(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
         emby_core::webhook::DeletedItemSummary {
             id: self.id,
             name: self.name.clone(),
@@ -126,11 +121,11 @@ impl MediaItemRow {
             path: self.path.clone(),
             series_id: self.series_id,
             season_id: self.season_id,
-            series_name,
+            series_name: self.series_name.clone(),
             parent_index_number: self.parent_index_number,
             index_number: self.index_number,
             production_year: self.production_year,
-            run_time_ticks: self.media_source_run_time_ticks.or(self.run_time_ticks),
+            run_time_ticks: self.run_time_ticks,
             provider_ids: self.provider_ids.clone(),
         }
     }
@@ -277,6 +272,7 @@ pub struct PlaylistRow {
     pub user_id: Uuid,
     pub media_type: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub date_modified: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]

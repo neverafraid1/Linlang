@@ -34,9 +34,19 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl PlaybackProbes {
-    pub async fn hydrate(&self, rows: &mut [emby_db::models::MediaItemRow]) {
-        let checked = hydrate_strm_mediainfo_sidecars_inline(self, rows).await;
-        queue_probes(self, rows, checked);
+    pub(crate) async fn hydrate(
+        &self,
+        versions: &mut [emby_db::models::MediaItemRow],
+        selected: Option<usize>,
+    ) -> AppResult<()> {
+        let affected: Arc<[i64]> = versions.iter().map(|v| v.id).collect();
+        let rows = match selected {
+            Some(index) => std::slice::from_mut(&mut versions[index]),
+            None => versions,
+        };
+        let checked = hydrate_strm_mediainfo_sidecars_inline(self, rows, &affected).await?;
+        queue_probes(self, rows, checked, || affected);
+        Ok(())
     }
 }
 
@@ -45,8 +55,26 @@ impl PlaybackProbes {
 /// background; this is important for remote STRM files where ffprobe may wait
 /// on a cloud drive.
 impl emby_catalog::detail::MediaProbeQueue for PlaybackProbes {
-    fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]) {
-        queue_probes(self, rows, Default::default());
+    fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow], cached_sources: &[Value]) {
+        queue_probes(self, rows, Default::default(), || {
+            let mut ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+            extend_cached_version_ids(&mut ids, cached_sources);
+            ids.into()
+        });
+    }
+}
+
+// A cache hit retries only the requested file, but its technical data also
+// appears in every sibling detail. ItemId was set from the physical version.
+fn extend_cached_version_ids(ids: &mut Vec<i64>, sources: &[Value]) {
+    if sources.len() > 1 {
+        ids.extend(
+            sources
+                .iter()
+                .filter_map(|source| source.get("ItemId")?.as_str()?.parse::<i64>().ok()),
+        );
+        ids.sort_unstable();
+        ids.dedup();
     }
 }
 
@@ -56,8 +84,10 @@ fn queue_probes(
     state: &PlaybackProbes,
     rows: &[emby_db::models::MediaItemRow],
     mut checked: CheckedSidecars,
+    affected: impl FnOnce() -> Arc<[i64]>,
 ) {
-    let affected_ids = std::cell::OnceCell::<Arc<[i64]>>::new();
+    // Avoid walking cached sources unless a probe is actually queued.
+    let affected = std::cell::LazyCell::new(affected);
     for row in rows {
         let item_id = row.id;
         if !media_info_is_missing(row) {
@@ -67,13 +97,16 @@ fn queue_probes(
             continue;
         };
         let state = state.clone();
-        let checked = checked
-            .remove(&item_id)
-            .and_then(|target| Some((row.path.as_deref()?.trim().to_owned(), target)));
-        let affected_ids =
-            Arc::clone(affected_ids.get_or_init(|| rows.iter().map(|row| row.id).collect()));
+        let checked = checked.remove(&item_id).and_then(|target| {
+            Some((
+                row.content_revision,
+                row.path.as_deref()?.trim().to_owned(),
+                target,
+            ))
+        });
+        let affected_ids = Arc::clone(&affected);
         let jobs = state.jobs.clone();
-        if let Err(error)=jobs.spawn_owned(async move {
+        if let Err(error) = jobs.spawn_owned(async move {
             let _probe_claim = probe_claim;
             match probe_media_info_on_demand(&state, item_id, checked).await {
                 Ok(true) => {
@@ -90,7 +123,10 @@ fn queue_probes(
                     tracing::warn!(item_id = %item_id, error = %error, "Background media probe failed")
                 }
             }
-        }) {tracing::debug!(%error, "Skipping media probes during shutdown");break;}
+        }) {
+            tracing::debug!(%error, "Skipping media probes during shutdown");
+            break;
+        }
     }
 }
 
@@ -161,7 +197,8 @@ fn media_info_is_missing(row: &emby_db::models::MediaItemRow) -> bool {
 async fn hydrate_strm_mediainfo_sidecars_inline(
     state: &PlaybackProbes,
     rows: &mut [emby_db::models::MediaItemRow],
-) -> CheckedSidecars {
+    affected: &[i64],
+) -> AppResult<CheckedSidecars> {
     use crate::media_probe::SidecarLookup;
     let mut checked = CheckedSidecars::new();
     let prefer_sidecar = state
@@ -171,10 +208,10 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         .enhancements
         .prefer_strm_mediainfo_sidecar;
     if !prefer_sidecar {
-        return checked;
+        return Ok(checked);
     }
     let data_dir = state.data_dir.clone();
-    let mut hydrated_any = false;
+    let mut hydrated = Vec::new();
     for row in rows.iter_mut() {
         if !media_info_is_missing(row) {
             continue;
@@ -212,16 +249,7 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         let _item_guard = item_lock.lock().await;
         match persist_probe_result(state, row, &probe_result).await {
             Ok(false) => continue,
-            Ok(true) => {
-                hydrated_any = true;
-                match emby_db::repo::items::get_by_id(&state.db, row.id).await {
-                    Ok(Some(updated)) => *row = updated,
-                    Ok(None) => {}
-                    Err(error) => {
-                        tracing::warn!(item_id = row.id, %error, "Cannot reload hydrated item")
-                    }
-                }
-            }
+            Ok(true) => hydrated.push(row.id),
             Err(error) => {
                 tracing::warn!(
                     item_id = %row.id,
@@ -231,14 +259,34 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
             }
         }
     }
-    if hydrated_any {
-        let affected_ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+    if !hydrated.is_empty() {
         state
             .media_cache
-            .invalidate_item_detail_caches(&affected_ids)
+            .invalidate_item_detail_caches(affected)
             .await;
+        // Read committed streams (including any concurrent subtitle edits)
+        // together and keep the original version order.
+        let mut fresh: std::collections::HashMap<_, _> =
+            emby_db::repo::items::get_by_ids(&state.db, &hydrated)
+                .await?
+                .into_iter()
+                .map(|row| (row.id, row))
+                .collect();
+        if fresh.len() != hydrated.len() {
+            return Err(crate::AppError::NotFound("Playback version removed".into()));
+        }
+        for row in rows {
+            if let Some(updated) = fresh.remove(&row.id) {
+                if updated.entity_id != row.entity_id
+                    || updated.content_revision != row.content_revision
+                {
+                    return Err(crate::AppError::Conflict("Playback version changed".into()));
+                }
+                *row = updated;
+            }
+        }
     }
-    checked
+    Ok(checked)
 }
 
 async fn persist_probe_result(
@@ -257,7 +305,7 @@ async fn persist_probe_result(
 async fn probe_media_info_on_demand(
     state: &PlaybackProbes,
     item_id: i64,
-    checked: Option<(String, String)>,
+    checked: Option<(i64, String, String)>,
 ) -> AppResult<bool> {
     // PlaybackInfo is commonly requested more than once while a client opens
     // an item.  Serialize probes for this item, then re-read after waiting so
@@ -291,8 +339,9 @@ async fn probe_media_info_on_demand(
             media_path: current.path.as_deref().map(std::path::Path::new),
             data_dir: &state.data_dir,
             prefer_sidecar: prefer_sidecar
-                && !checked.is_some_and(|(path, target)| {
-                    current.path.as_deref().map(str::trim) == Some(path.as_str())
+                && !checked.is_some_and(|(revision, path, target)| {
+                    revision == current.content_revision
+                        && current.path.as_deref().map(str::trim) == Some(path.as_str())
                         && target == source.as_ffmpeg_input()
                 }),
             persist_mode,
@@ -324,4 +373,19 @@ fn media_info_completeness_allows_remote_av_without_size() {
     assert!(!media_info_facts_are_complete(false, 1024, false));
     assert!(media_info_facts_are_complete(true, 0, true));
     assert!(!media_info_facts_are_complete(true, 0, false));
+}
+
+#[test]
+fn cached_probe_retry_invalidates_the_entire_shared_detail_once() {
+    use serde_json::json;
+    let mut ids = vec![42];
+    extend_cached_version_ids(
+        &mut ids,
+        &[
+            json!({"ItemId":"17"}),
+            json!({"ItemId":"42"}),
+            json!({"ItemId":"17"}),
+        ],
+    );
+    assert_eq!(ids, [17, 42]);
 }

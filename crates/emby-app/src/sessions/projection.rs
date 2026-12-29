@@ -42,11 +42,6 @@ pub fn canonical_session_id(value: &str) -> String {
         .unwrap_or_else(|_| value.to_string())
 }
 
-enum Scope<'a> {
-    Active,
-    Queue(&'a str),
-}
-
 impl Sessions {
     pub async fn require_control(&self, actor: SessionActor<'_>, id: &str) -> AppResult<()> {
         actor.require_control(&self.db, id).await
@@ -67,32 +62,18 @@ impl Sessions {
         actor: SessionActor<'_>,
         id: Option<&str>,
         device: Option<&str>,
-        scope: Scope<'_>,
     ) -> AppResult<Vec<emby_db::models::SessionRow>> {
         use emby_db::repo::sessions;
         let id = id.map(canonical_session_id);
-        let mut rows = match (id.as_deref(), device, scope) {
-            (Some(id), _, _) => sessions::get_active_by_id(&self.db, id)
+        let mut rows = match (id.as_deref(), device) {
+            (Some(id), _) => sessions::get_active_by_id(&self.db, id)
                 .await?
                 .into_iter()
                 .collect(),
-            (_, Some(device), _) => sessions::get_active_by_device(&self.db, device).await?,
-            (_, _, Scope::Queue(own)) => {
-                match sessions::get_by_id(&self.db, &canonical_session_id(own)).await? {
-                    Some(row) => vec![row],
-                    None => sessions::get_active(&self.db).await?,
-                }
-            }
-            (_, _, Scope::Active) => sessions::get_active(&self.db).await?,
+            (_, Some(device)) => sessions::get_active_by_device(&self.db, device).await?,
+            _ => sessions::get_active(&self.db).await?,
         };
-        // Use the most selective index first. A second filter still narrows the result.
-        rows.retain(|row| {
-            actor.can_access(row)
-                && device.is_none_or(|d| row.device_id == d)
-                && id
-                    .as_ref()
-                    .is_none_or(|i| canonical_session_id(&row.id) == *i)
-        });
+        rows.retain(|row| actor.can_access(row) && device.is_none_or(|d| row.device_id == d));
         Ok(rows)
     }
     pub async fn list(
@@ -103,18 +84,13 @@ impl Sessions {
         controllable_by: Option<&str>,
     ) -> AppResult<Vec<Value>> {
         let viewer = actor.user_id;
-        let mut rows = self.visible(actor, id, device, Scope::Active).await?;
-
+        let mut rows = self.visible(actor, id, device).await?;
         if let Some(uid) = controllable_by {
-            let requested_user_id = Uuid::parse_str(uid).ok();
+            let Ok(target) = Uuid::parse_str(uid) else {
+                return Ok(Vec::new());
+            };
             rows.retain(|row| {
-                row.user_id
-                    .map(|user_id| user_id.simple().to_string())
-                    .as_deref()
-                    == Some(uid)
-                    || requested_user_id.is_some_and(|user_id| {
-                        additional_users_contains(&row.capabilities, user_id)
-                    })
+                row.user_id == Some(target) || additional_users_contains(&row.capabilities, target)
             });
         }
 
@@ -127,8 +103,9 @@ impl Sessions {
         device: Option<&str>,
     ) -> AppResult<Value> {
         let user_id = actor.user_id;
-        let scope = Scope::Queue(actor.session_id);
-        let rows = self.visible(actor, id, device, scope).await?;
+        // A device-less API key may have no session. Its queue is then empty.
+        let id = id.or_else(|| device.is_none().then_some(actor.session_id));
+        let rows = self.visible(actor, id, device).await?;
 
         let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
         let mut item_ids: Vec<i64> = queues
@@ -355,39 +332,31 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     Ok(())
 }
 
-fn session_row_to_emby_json(
+/// The login response and session list both describe the persisted session.
+/// Callers supply only the item visible to the viewer.
+pub(crate) fn session_row_to_emby_json(
     server_id: &str,
-    row: &emby_db::models::SessionRow,
-    details: &SessionDetails,
+    mut row: emby_db::models::SessionRow,
+    user_name: &str,
+    internal_device_id: Option<i64>,
+    now_playing_item: Option<&emby_db::models::MediaItemRow>,
 ) -> Value {
-    let SessionDetails {
-        user_names,
-        now_playing_items,
-        device_internal_ids,
-    } = details;
-    let user_name = row
-        .user_id
-        .and_then(|user_id| user_names.get(&user_id))
-        .cloned()
-        .unwrap_or_default();
-    let now_playing_item = row.now_playing_item_id.and_then(|item_id| {
-        now_playing_items.get(&item_id).and_then(|item| {
-            serde_json::to_value(row_to_dto_with_server_id(item.clone(), Some(server_id)))
-                .inspect_err(|error| {
-                    tracing::warn!(%item_id, %error, "Cannot serialize now-playing item");
-                })
-                .ok()
-        })
-    });
-    let queue = play_queue_runtime(row);
+    // Session access can outlive library access. Never expose source or queue
+    // identifiers from the stored playback state of a hidden item.
+    if row.now_playing_item_id.is_some() && now_playing_item.is_none() {
+        row.now_playing_item_id = None;
+        row.now_playing_position_ticks = None;
+        if let Some(capabilities) = row.capabilities.as_object_mut() {
+            capabilities.remove(super::SESSION_STATE_KEY);
+        }
+    }
+    let queue = play_queue_runtime(&row);
     let additional_users = additional_users_from_capabilities(&row.capabilities);
     let playable_media_types = session_capability_strings(&row.capabilities, "PlayableMediaTypes");
     let supported_commands = session_capability_strings(&row.capabilities, "SupportedCommands");
-    let internal_device_id = device_internal_ids
-        .get(&row.device_id)
-        .copied()
-        .unwrap_or_else(|| stable_numeric_id(&row.device_id));
-    let play_state = session_player_state(row);
+    let internal_device_id =
+        internal_device_id.unwrap_or_else(|| stable_numeric_id(&row.device_id));
+    let play_state = session_player_state(&row);
     let supports_remote_control = row
         .capabilities
         .get("SupportsMediaControl")
@@ -397,19 +366,19 @@ fn session_row_to_emby_json(
     let mut session = json!({
         "PlayState": play_state,
         "AdditionalUsers": additional_users,
-        "RemoteEndPoint": row.remote_end_point.clone().unwrap_or_default(),
+        "RemoteEndPoint": row.remote_end_point.as_deref().unwrap_or_default(),
         "Protocol": "HTTP/1.1",
         "PlayableMediaTypes": playable_media_types,
         "PlaylistIndex": queue.playlist_index,
         "PlaylistLength": queue.playlist_length,
         "Id": row.id,
         "ServerId": server_id,
-        "Client": row.client_name.clone().unwrap_or_default(),
+        "Client": row.client_name.as_deref().unwrap_or_default(),
         "LastActivityDate": emby_date(row.last_activity_date),
-        "DeviceName": row.device_name.clone().unwrap_or_default(),
+        "DeviceName": row.device_name.as_deref().or(row.client_name.as_deref()).unwrap_or_default(),
         "InternalDeviceId": internal_device_id,
         "DeviceId": row.device_id,
-        "ApplicationVersion": row.app_version.clone().or_else(|| row.client_version.clone()).unwrap_or_default(),
+        "ApplicationVersion": row.app_version.as_deref().or(row.client_version.as_deref()).unwrap_or_default(),
         "SupportedCommands": supported_commands,
         "SupportsRemoteControl": supports_remote_control,
     });
@@ -428,14 +397,19 @@ fn session_row_to_emby_json(
         session["PlaylistItemId"] = json!(playlist_item_id);
     }
     if let Some(item) = now_playing_item {
-        session["NowPlayingItem"] = item;
+        match serde_json::to_value(row_to_dto_with_server_id(item.clone(), Some(server_id))) {
+            Ok(dto) => session["NowPlayingItem"] = dto,
+            Err(error) => {
+                tracing::warn!(item_id = item.id, %error, "Cannot serialize now-playing item");
+            }
+        }
     }
     session
 }
 
 async fn session_rows_to_emby_json(
     state: &Sessions,
-    mut rows: Vec<emby_db::models::SessionRow>,
+    rows: Vec<emby_db::models::SessionRow>,
     viewer: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(
@@ -444,23 +418,19 @@ async fn session_rows_to_emby_json(
         viewer.map(|id| (&state.authorization, id)),
     )
     .await?;
-    // Session access can outlive library access. Never expose source or queue
-    // identifiers from the stored playback state of a hidden item.
-    for row in &mut rows {
-        if viewer.is_some()
-            && row
-                .now_playing_item_id
-                .is_some_and(|id| !details.now_playing_items.contains_key(&id))
-        {
-            row.now_playing_item_id = None;
-            row.now_playing_position_ticks = None;
-            if let Some(capabilities) = row.capabilities.as_object_mut() {
-                capabilities.remove(super::SESSION_STATE_KEY);
-            }
-        }
-    }
     Ok(rows
-        .iter()
-        .map(|row| session_row_to_emby_json(&state.server_id, row, &details))
+        .into_iter()
+        .map(|row| {
+            let user_name = row
+                .user_id
+                .and_then(|id| details.user_names.get(&id))
+                .map(String::as_str)
+                .unwrap_or_default();
+            let device_id = details.device_internal_ids.get(&row.device_id).copied();
+            let item = row
+                .now_playing_item_id
+                .and_then(|id| details.now_playing_items.get(&id));
+            session_row_to_emby_json(&state.server_id, row, user_name, device_id, item)
+        })
         .collect())
 }

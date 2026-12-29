@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::fonts::{
     CachedFontEntry, FONT_CACHE_IDLE_TTL, FONT_SWEEPER_MIN_SLEEP, FontCacheKey, MAX_CACHED_FONTS,
-    evict_expired_cached_fonts, list_available_fonts, load_cached_font_in, load_cover_fonts,
+    ensure_font_cache_sweeper_for, evict_expired_cached_fonts, list_available_fonts,
+    load_cached_font_in, load_cover_fonts,
 };
 use super::test_support::build_test_ttf_bytes;
 use super::*;
@@ -165,8 +166,9 @@ async fn custom_font_storage_rejects_traversal_and_invalid_bytes()
             .await
             .is_err()
     );
-    assert!(delete_custom_font(dir.path(), "../evil.ttf").await.is_err());
-    assert!(delete_custom_font(dir.path(), "smiley-sans").await.is_err());
+    let state = crate::runtime::tests::test_state().image_store();
+    assert!(delete_custom_font(&state, "../evil.ttf").await.is_err());
+    assert!(delete_custom_font(&state, "smiley-sans").await.is_err());
     Ok(())
 }
 
@@ -379,22 +381,33 @@ fn load_cover_fonts_never_panics_when_missing() {
 fn active_background_sweeper_evicts_idle_fonts_and_stops_when_empty() {
     static CACHE: LazyLock<TestFontCache> = LazyLock::new(TestFontCache::default);
     static RUNNING: AtomicBool = AtomicBool::new(false);
-    let ttl = Duration::from_millis(80);
-    let min_sleep = Duration::from_millis(15);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ActiveEvict.ttf");
     let bytes = build_test_ttf_bytes(&[('A', 600), ('B', 600)], &[]);
     std::fs::write(&path, bytes).unwrap();
     for _ in 0..2 {
-        let loaded = load_cached_font_in(&path, &CACHE, &RUNNING, ttl, min_sleep);
+        // Seed under an existing owner, age the entry, then join the actual
+        // replacement sweeper. No scheduling assumptions about the worker.
+        assert!(!RUNNING.swap(true, Ordering::AcqRel));
+        let loaded = load_cached_font_in(
+            &path,
+            &CACHE,
+            &RUNNING,
+            FONT_CACHE_IDLE_TTL,
+            FONT_SWEEPER_MIN_SLEEP,
+        );
         assert!(loaded.is_some());
-        assert_eq!(CACHE.lock().unwrap().len(), 1);
-        assert!(RUNNING.load(Ordering::Acquire));
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while RUNNING.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(min_sleep);
-        }
+        CACHE.lock().unwrap().values_mut().next().unwrap().last_used -= FONT_CACHE_IDLE_TTL;
+        RUNNING.store(false, Ordering::Release);
+        ensure_font_cache_sweeper_for(
+            &CACHE,
+            &RUNNING,
+            FONT_CACHE_IDLE_TTL,
+            FONT_SWEEPER_MIN_SLEEP,
+        )
+        .unwrap()
+        .join()
+        .unwrap();
         assert!(CACHE.lock().unwrap().is_empty());
         assert!(!RUNNING.load(Ordering::Acquire));
     }

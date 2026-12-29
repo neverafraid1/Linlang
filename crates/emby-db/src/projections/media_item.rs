@@ -21,10 +21,11 @@ pub(crate) enum Catalog {
     #[sea_orm(iden = "catalog_entries")]
     Table,
     SeriesEntityId,
-    SeasonEntityId,
     ParentId,
     SeriesId,
     SeasonId,
+    SeriesName,
+    SeasonName,
     ParentIndexNumber,
     ProviderIds,
     ImageTags,
@@ -32,18 +33,18 @@ pub(crate) enum Catalog {
     People,
 }
 
-/// PostgreSQL computes these columns. They must be queryable but never part of
+/// PostgreSQL computes this field. It must be queryable but never part of
 /// the generated version ActiveModel sent to INSERT or UPDATE.
 #[derive(Clone, Copy, sea_orm::DeriveIden)]
 pub(crate) enum VersionComputed {
     HasSubtitles,
-    MediaSourceRunTimeTicks,
 }
 
 #[derive(FromQueryResult)]
 struct MediaItemLiteQueryRow {
     id: i64,
     entity_id: i64,
+    content_id: i64,
     presentation_id: i64,
     content_revision: i64,
     guid: Option<String>,
@@ -55,6 +56,8 @@ struct MediaItemLiteQueryRow {
     parent_id: Option<i64>,
     series_id: Option<i64>,
     season_id: Option<i64>,
+    series_name: Option<String>,
+    season_name: Option<String>,
     index_number: Option<i32>,
     parent_index_number: Option<i32>,
     production_year: Option<i32>,
@@ -77,7 +80,6 @@ struct MediaItemLiteQueryRow {
     average_frame_rate: Option<f32>,
     container: Option<String>,
     size: Option<i64>,
-    media_source_run_time_ticks: Option<i64>,
     provider_ids: JsonValue,
     image_tags: JsonValue,
     backdrop_image_tags: JsonValue,
@@ -112,6 +114,7 @@ impl From<MediaItemLiteQueryRow> for MediaItemRow {
         Self {
             id: row.id,
             entity_id: row.entity_id,
+            content_id: row.content_id,
             presentation_id: row.presentation_id,
             content_revision: row.content_revision,
             guid: row.guid,
@@ -123,6 +126,8 @@ impl From<MediaItemLiteQueryRow> for MediaItemRow {
             parent_id: row.parent_id,
             series_id: row.series_id,
             season_id: row.season_id,
+            series_name: row.series_name,
+            season_name: row.season_name,
             index_number: row.index_number,
             parent_index_number: row.parent_index_number,
             production_year: row.production_year,
@@ -145,7 +150,6 @@ impl From<MediaItemLiteQueryRow> for MediaItemRow {
             average_frame_rate: row.average_frame_rate,
             container: row.container,
             size: row.size,
-            media_source_run_time_ticks: row.media_source_run_time_ticks,
             provider_ids: row.provider_ids,
             image_tags: row.image_tags,
             backdrop_image_tags: row.backdrop_image_tags,
@@ -222,12 +226,9 @@ pub(crate) fn apply_media_item_projection(
         ]
         .map(version),
     );
-    select.column((
-        version_alias.clone(),
-        VersionComputed::MediaSourceRunTimeTicks,
-    ));
     select.columns(
         [
+            EntityCol::ContentId,
             EntityCol::Guid,
             EntityCol::Etag,
             EntityCol::Name,
@@ -256,6 +257,8 @@ pub(crate) fn apply_media_item_projection(
             Catalog::ParentId,
             Catalog::SeriesId,
             Catalog::SeasonId,
+            Catalog::SeriesName,
+            Catalog::SeasonName,
             Catalog::ParentIndexNumber,
             Catalog::ProviderIds,
             Catalog::ImageTags,
@@ -543,7 +546,7 @@ mod tests {
             "media_items.provider_ids",
             "media_items.image_tags",
             "media_items.backdrop_image_tags",
-            "version.media_source_run_time_ticks",
+            "version.run_time_ticks",
             "GREATEST(media_items.date_modified, version.date_modified) AS date_modified",
             "COALESCE(media_items.extra_data, '{}'::jsonb) || COALESCE(version.extra_data, '{}'::jsonb) AS extra_data",
         ] {

@@ -26,7 +26,7 @@ pub(crate) fn router() -> Router<ArtworkRoutes> {
         )
         .route(
             "/Genres/{name}/Images/{image_type}/{index}",
-            get(get_genre_image_by_index).head(get_genre_image_by_index),
+            get(get_genre_image).head(get_genre_image),
         )
         .route("/Persons", get(list_persons))
         .route("/Persons/{name}", get(get_person))
@@ -36,7 +36,7 @@ pub(crate) fn router() -> Router<ArtworkRoutes> {
         )
         .route(
             "/Persons/{name}/Images/{image_type}/{index}",
-            get(get_person_image_by_index).head(get_person_image_by_index),
+            get(get_person_image).head(get_person_image),
         )
         .route("/Studios", get(list_studios))
         .route("/Studios/{name}", get(get_studio))
@@ -51,85 +51,36 @@ pub(crate) fn router() -> Router<ArtworkRoutes> {
         .route("/OfficialRatings", get(list_official_ratings))
 }
 
-async fn get_genre_image(
-    method: Method,
-    State(state): State<ArtworkRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    serve_genre_image(
-        &state,
-        &auth,
-        &name,
-        &image_type,
-        0,
-        method != Method::HEAD,
-        q,
-        &headers,
-    )
-    .await
-}
-
-async fn get_genre_image_by_index(
-    method: Method,
-    State(state): State<ArtworkRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    serve_genre_image(
-        &state,
-        &auth,
-        &name,
-        &image_type,
-        index,
-        method != Method::HEAD,
-        q,
-        &headers,
-    )
-    .await
+#[derive(serde::Deserialize)]
+struct TaxonomyImagePath {
+    name: String,
+    image_type: String,
+    index: Option<i32>,
 }
 
 async fn get_person_image(
     method: Method,
     State(state): State<ArtworkRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type)): Path<(String, String)>,
+    Path(path): Path<TaxonomyImagePath>,
     Query(q): Query<ImageQuery>,
+    Query(scope): Query<TaxonomyQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !image_type.eq_ignore_ascii_case("Primary") {
+    if path.index.is_some_and(|i| i != 0) || !path.image_type.eq_ignore_ascii_case("Primary") {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let person = match taxonomy::visible_person(&state.browse, &auth, &path.name, &scope).await {
+        Ok(person) => person,
+        Err(emby_app::AppError::MissingObject) => {
+            return (StatusCode::NOT_FOUND, "Image not found").into_response();
+        }
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     serve_person_image(
         &state,
-        auth.user_id,
-        &name,
-        method != Method::HEAD,
-        &q.normalized(),
-        &headers,
-    )
-    .await
-}
-
-async fn get_person_image_by_index(
-    method: Method,
-    State(state): State<ArtworkRoutes>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((name, image_type, index)): Path<(String, String, i32)>,
-    Query(q): Query<ImageQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if index != 0 || !image_type.eq_ignore_ascii_case("Primary") {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    serve_person_image(
-        &state,
-        auth.user_id,
-        &name,
+        person.user_id,
+        person.record,
         method != Method::HEAD,
         &q.normalized(),
         &headers,
@@ -141,17 +92,19 @@ async fn studio_image_not_found(Extension(_auth): Extension<AuthenticatedUser>) 
     StatusCode::NOT_FOUND.into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_genre_image(
-    state: &ArtworkRoutes,
-    auth: &AuthenticatedUser,
-    name: &str,
-    image_type: &str,
-    index: i32,
-    include_body: bool,
-    q: ImageQuery,
-    request_headers: &HeaderMap,
+async fn get_genre_image(
+    method: Method,
+    State(state): State<ArtworkRoutes>,
+    Extension(auth): Extension<AuthenticatedUser>,
+    Path(path): Path<TaxonomyImagePath>,
+    Query(q): Query<ImageQuery>,
+    Query(scope): Query<TaxonomyQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    let name = path.name.as_str();
+    let image_type = path.image_type.as_str();
+    let index = path.index.unwrap_or(0);
+    let include_body = method != Method::HEAD;
     let q = q.normalized();
     if !known_image_type(image_type) {
         return ApiError::PlainText {
@@ -162,7 +115,7 @@ async fn serve_genre_image(
     }
     let image_type = emby_app::image_store::canonical_image_type(image_type);
 
-    let genre_id = match taxonomy::visible_genre_id(&state.browse, auth, name).await {
+    let genre_id = match taxonomy::visible_genre_id(&state.browse, &auth, name, &scope).await {
         Ok(genre) => genre,
         Err(error) => return ApiError::from(error).into_response(),
     };
@@ -178,7 +131,7 @@ async fn serve_genre_image(
         return missing_genre_image_response(name, &image_type, include_body);
     };
     if let StoredImageOutcome::Served(response) =
-        serve_stored_image_row(state, auth.user_id, &img, &q, request_headers, include_body).await
+        serve_stored_image_row(&state, auth.user_id, &img, &q, &headers, include_body).await
     {
         return response;
     }

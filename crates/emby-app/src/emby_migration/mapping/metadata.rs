@@ -103,7 +103,8 @@ pub(super) fn build_migrated_metadata(
         tags: array(fields.tags),
         external_urls: array(fields.external_urls),
         remote_trailers: array(fields.remote_trailers),
-        locked_fields: array(fields.locked_fields),
+        // Invalid field locks must reach the same validation as an update.
+        locked_fields: fields.locked_fields.unwrap_or_else(|| json!([])),
         extra_data: Value::Object(build_item_extra_data(source_item, source_server_id)),
         ..items::MediaItemInsert::default()
     }
@@ -150,4 +151,24 @@ pub(in crate::emby_migration) async fn import_source_item(
         items::update_chapters(&state.db, surviving_target_id, &chapters).await?;
     }
     Ok(write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_defaults_missing_locks_but_never_erases_invalid_values_before_validation() {
+        let locks =
+            |json: Value| build_migrated_metadata(&json, "server", "Movie".into()).locked_fields;
+        assert_eq!(locks(json!({})), json!([]));
+        for value in [
+            json!(null),
+            json!({}),
+            json!(["Name", 1]),
+            json!(["CustomField"]),
+        ] {
+            assert_eq!(locks(json!({"LockedFields": value})), value);
+        }
+    }
 }

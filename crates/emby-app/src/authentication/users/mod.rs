@@ -6,20 +6,20 @@ use super::{Accounts, limits::LoginRateLimiter};
 use crate::{
     AppError, AppResult,
     image_store::ImageStore,
-    runtime::JobRuntime,
     scrobble::{ScrobbleContext, ScrobbleState},
     sessions::SessionUpdates,
     user_helpers::{ConfigurationUpdate, update_configuration},
     webhooks::WebhookService,
 };
-use emby_catalog::presentation::{emby_date, ensure_json_object};
+use emby_catalog::presentation::emby_date;
 use emby_core::{concurrency::DynamicGate, webhook::UserWebhookKind};
+use emby_db::repo::users::{self as user_repo, SettingChange};
 pub use login::{login, logout};
 use policy::*;
 pub use reset::{
     ForgotPasswordBody, ForgotPasswordPinBody, forgot_password, redeem_forgot_password_pin,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
@@ -27,7 +27,6 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Users {
     pub accounts: Accounts,
-    jobs: JobRuntime,
     updates: Arc<SessionUpdates>,
     password_gate: Arc<DynamicGate>,
     login_rate_limiter: Arc<LoginRateLimiter>,
@@ -50,7 +49,6 @@ impl crate::runtime::ServiceFactory {
     ) -> Users {
         Users {
             accounts: self.accounts(),
-            jobs: self.jobs.clone(),
             updates,
             password_gate,
             login_rate_limiter,
@@ -67,7 +65,6 @@ impl crate::runtime::ServiceFactory {
 pub struct Avatar {
     pub path: String,
     pub tag: String,
-    pub size: Option<i64>,
     pub format: Option<String>,
 }
 pub async fn avatar(
@@ -77,13 +74,13 @@ pub async fn avatar(
     index: i32,
 ) -> AppResult<(Option<String>, Option<Avatar>)> {
     let name = state.accounts.user_name(uid).await?;
-    let row = emby_db::repo::images::get_user_image(&state.accounts.db, uid, kind, index).await?;
+    let kind = crate::image_store::canonical_image_type(kind);
+    let row = emby_db::repo::images::get_user_image(&state.accounts.db, uid, &kind, index).await?;
     Ok((
         name,
         row.map(|row| Avatar {
             path: row.path,
             format: row.format,
-            size: row.size,
             tag: row.tag,
         }),
     ))
@@ -94,8 +91,9 @@ pub async fn delete_avatar(
     kind: &str,
     index: Option<i32>,
 ) -> AppResult<()> {
+    let kind = crate::image_store::canonical_image_type(kind);
     let paths =
-        emby_db::repo::images::delete_user_images(&state.accounts.db, uid, kind, index).await?;
+        emby_db::repo::images::delete_user_images(&state.accounts.db, uid, &kind, index).await?;
     crate::image_store::remove_unreferenced_image_paths(&state.images, &paths).await;
     Ok(())
 }
@@ -112,116 +110,33 @@ pub async fn all_users(state: Users) -> AppResult<Vec<Value>> {
     Ok(items)
 }
 
-pub struct UserFilter {
-    pub start_index: Option<i32>,
-    pub limit: Option<i32>,
-    pub is_hidden: Option<bool>,
-    pub is_disabled: Option<bool>,
-    pub name_starts_with_or_greater: Option<String>,
-    pub sort_order: Option<String>,
-}
+pub use emby_db::repo::users::UserFilter;
+
 pub async fn item_exists(state: &Users, id: i64) -> AppResult<bool> {
     Ok(emby_db::repo::items::get_by_id(&state.accounts.db, id)
         .await?
         .is_some())
 }
 
-pub(super) fn user_hidden(row: &emby_db::models::UserRow) -> bool {
-    row.policy
-        .get("IsHidden")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-}
-
-use crate::authentication::user_is_disabled as user_disabled;
-
-pub(super) fn filter_user_rows(
-    mut rows: Vec<emby_db::models::UserRow>,
-    q: &UserFilter,
-) -> Vec<emby_db::models::UserRow> {
-    if let Some(hidden) = q.is_hidden {
-        rows.retain(|row| user_hidden(row) == hidden);
-    }
-    if let Some(disabled) = q.is_disabled {
-        rows.retain(|row| user_disabled(row) == disabled);
-    }
-    if let Some(prefix) = q
-        .name_starts_with_or_greater
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_ascii_lowercase)
-    {
-        rows.retain(|row| {
-            let name = row.name.to_ascii_lowercase();
-            name.as_str() >= prefix.as_str()
-        });
-    }
-    let descending =
-        emby_db::repo::items::SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    rows.sort_by(|left, right| {
-        let ordering = left
-            .name
-            .to_ascii_lowercase()
-            .cmp(&right.name.to_ascii_lowercase());
-        if descending {
-            ordering.reverse()
-        } else {
-            ordering
-        }
-    });
-    rows
-}
-
-pub(super) fn page_user_rows<T: Clone>(items: &[T], q: &UserFilter) -> Vec<T> {
-    let start = q.start_index.unwrap_or(0).max(0) as usize;
-    let limit = q
-        .limit
-        .unwrap_or((items.len().saturating_sub(start)) as i32);
-    let limit = limit.max(0) as usize;
-    items.iter().skip(start).take(limit).cloned().collect()
-}
-
 pub async fn query(state: Users, params: UserFilter) -> AppResult<Value> {
-    let rows = filter_user_rows(
-        emby_db::repo::users::get_all(&state.accounts.db).await?,
-        &params,
-    );
-    let total = rows.len();
-    let rows = page_user_rows(&rows, &params);
-    let items = user_rows_to_emby_json(&state, &rows, true).await?;
-    Ok(json!({
-        "Items": items,
-        "TotalRecordCount": total
-    }))
+    let page = emby_db::repo::users::query(&state.accounts.db, &params).await?;
+    let items = user_rows_to_emby_json(&state, &page.items, true).await?;
+    Ok(json!({"Items": items, "TotalRecordCount": page.total_count}))
 }
 
 pub async fn prefixes(state: Users, params: UserFilter) -> AppResult<Vec<Value>> {
-    let rows = filter_user_rows(
-        emby_db::repo::users::get_all(&state.accounts.db).await?,
-        &params,
-    );
-    let mut prefixes: Vec<Value> = rows
+    let initials = emby_db::repo::users::initials(&state.accounts.db, &params).await?;
+    let prefixes = initials
         .iter()
-        .filter_map(|row| user_prefix(&row.name))
-        .map(|prefix| json!({ "Name": prefix, "Id": prefix }))
-        .collect();
-    prefixes.sort_by(|left, right| {
-        left.get("Name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .cmp(
-                right
-                    .get("Name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-    });
-    prefixes.dedup_by(|left, right| left.get("Name") == right.get("Name"));
-    Ok(prefixes)
+        .filter_map(|name| user_prefix(name))
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(prefixes
+        .into_iter()
+        .map(|prefix| json!({"Name": prefix, "Id": prefix}))
+        .collect())
 }
 
-async fn hash_password_off_thread(state: &Users, password: &str) -> AppResult<String> {
+pub(crate) async fn hash_password_off_thread(state: &Users, password: &str) -> AppResult<String> {
     if password.is_empty() {
         return Ok(String::new());
     }
@@ -284,28 +199,11 @@ pub async fn update(
     name: Option<String>,
     configuration: Value,
 ) -> AppResult<()> {
-    let new_name = match name {
-        Some(name) => {
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return Err(AppError::ValidationError("Name is required".into()));
-            }
-            if emby_db::repo::users::get_by_name(&state.accounts.db, &name)
-                .await?
-                .is_some_and(|user| user.id != uid)
-            {
-                return Err(AppError::ValidationError(format!(
-                    "User '{name}' already exists"
-                )));
-            }
-            Some(name)
-        }
-        None => None,
-    };
+    let new_name = name.as_deref().map(user_name).transpose()?;
     if !update_configuration(
         &state.accounts,
         uid,
-        new_name.as_deref(),
+        new_name,
         ConfigurationUpdate::Replace(&configuration),
     )
     .await?
@@ -320,10 +218,12 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     state
+        .accounts
         .jobs
         .clone()
         .run_owned(async move {
             use emby_db::repo::users::DeleteUserResult;
+            let owner = reset::owner(&state).await?;
             let result = emby_db::repo::users::delete_guarded(&state.accounts.db, uid).await;
             if matches!(result, Ok(DeleteUserResult::LastActiveAdmin)) {
                 return Err(AppError::ValidationError(
@@ -332,17 +232,25 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             }
             // A lost commit acknowledgement can also mean the user is already gone.
             evict_cached_user_sessions(&state, uid).await;
-            let DeleteUserResult::Deleted(removed_images) = result? else {
+            let DeleteUserResult::Deleted {
+                images: removed_images,
+                reset_removed,
+            } = result?
+            else {
                 return Err(AppError::NotFound(format!("User {user_id} not found")));
             };
-            state.scrobble.cleanup_user(uid);
+            if reset_removed {
+                reset::remove_password_reset_file(&state).await;
+            }
+            drop(owner);
+            state
+                .scrobble
+                .cleanup_user(&state.scrobble_context, uid)
+                .await;
             crate::image_store::remove_unreferenced_image_paths(&state.images, &removed_images)
                 .await;
             if let Err(error) = state.webhooks.reload().await {
                 tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
-            }
-            if let Err(error) = state.scrobble.reload(&state.scrobble_context).await {
-                tracing::warn!(%error, "Failed to reload scrobble cache after user deletion");
             }
             let activity = state
                 .accounts
@@ -380,18 +288,11 @@ pub(super) fn user_copy_option_requested(options: &[String], expected: &str) -> 
         .any(|option| option.trim().eq_ignore_ascii_case(expected))
 }
 
-async fn validate_new_user_name<'a>(state: &Users, name: Option<&'a str>) -> AppResult<&'a str> {
-    let name = name.ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+fn user_name(name: &str) -> AppResult<&str> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(AppError::ValidationError("Name is required".into()));
-    }
-    if emby_db::repo::users::name_exists(&state.accounts.db, name).await? {
-        return Err(AppError::ValidationError(format!(
-            "User '{name}' already exists"
-        )));
-    }
-    Ok(name)
+    (!name.is_empty())
+        .then_some(name)
+        .ok_or_else(|| AppError::ValidationError("Name is required".into()))
 }
 
 async fn finish_user_creation(
@@ -426,7 +327,7 @@ async fn finish_user_creation(
 }
 
 pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
-    let name = validate_new_user_name(&state, body.name.as_deref()).await?;
+    let name = user_name(body.name.as_deref().unwrap_or_default())?;
     let copy_options = body.user_copy_options.unwrap_or_default();
     let source_user = match body
         .copy_from_user_id
@@ -443,19 +344,20 @@ pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
         None => None,
     };
     let hash = String::new();
-    let policy = source_user
-        .as_ref()
-        .filter(|_| user_copy_option_requested(&copy_options, "UserPolicy"))
-        .map(|user| user.policy.clone())
-        .unwrap_or_else(default_user_policy);
-    let configuration = source_user
-        .as_ref()
-        .filter(|_| user_copy_option_requested(&copy_options, "UserConfiguration"))
-        .map(|user| user.configuration.clone())
-        .unwrap_or_else(default_user_configuration);
-    let copy_playstate_from = user_copy_option_requested(&copy_options, "UserData")
-        .then(|| source_user.as_ref().map(|user| user.id))
-        .flatten();
+    let mut policy = default_user_policy();
+    let mut configuration = default_user_configuration();
+    let mut copy_playstate_from = None;
+    if let Some(user) = source_user {
+        if user_copy_option_requested(&copy_options, "UserPolicy") {
+            policy = user.policy;
+        }
+        if user_copy_option_requested(&copy_options, "UserConfiguration") {
+            configuration = crate::user_helpers::copy_user_configuration(user.configuration);
+        }
+        if user_copy_option_requested(&copy_options, "UserData") {
+            copy_playstate_from = Some(user.id);
+        }
+    }
     finish_user_creation(
         &state,
         name,
@@ -477,16 +379,9 @@ pub struct CreateLinlangUserBody {
 }
 
 pub async fn create_with_password(state: Users, body: CreateLinlangUserBody) -> AppResult<Value> {
-    let name = validate_new_user_name(&state, body.name.as_deref()).await?;
-    let hash = match body.password.as_deref() {
-        Some(pw) if !pw.is_empty() => hash_password_off_thread(&state, pw).await?,
-        _ => String::new(),
-    };
-    if !hash.is_empty() && emby_db::repo::users::name_exists(&state.accounts.db, name).await? {
-        return Err(AppError::ValidationError(format!(
-            "User '{name}' already exists"
-        )));
-    }
+    let name = user_name(body.name.as_deref().unwrap_or_default())?;
+    let hash =
+        hash_password_off_thread(&state, body.password.as_deref().unwrap_or_default()).await?;
     let policy = default_user_policy();
     let configuration = default_user_configuration();
     finish_user_creation(&state, name, &hash, &policy, &configuration, None).await
@@ -535,16 +430,18 @@ pub async fn change_password(
         body.new_pw
             .as_deref()
             .or(body.new_password.as_deref())
-            .unwrap_or("")
+            .ok_or_else(|| AppError::ValidationError("NewPw or ResetPassword is required".into()))?
     };
     let hash = hash_password_off_thread(&state, new_pw).await?;
     state
+        .accounts
         .jobs
         .clone()
         .run_owned(async move {
             let keep_session =
                 (body.reset_password != Some(true) && actor == uid && !session_id.is_empty())
                     .then_some(session_id.as_str());
+            let owner = reset::owner(&state).await?;
             let result = emby_db::repo::users::change_password(
                 &state.accounts.db,
                 uid,
@@ -553,9 +450,13 @@ pub async fn change_password(
                 keep_session,
             )
             .await;
+            if result.as_ref().is_ok_and(|change| change.reset_removed) {
+                reset::remove_password_reset_file(&state).await;
+            }
+            drop(owner);
             match (keep_session, result) {
-                (Some(keep), Ok(revoked)) => {
-                    evict_revoked_sessions(&state, uid, keep, revoked).await
+                (Some(keep), Ok(change)) => {
+                    evict_revoked_sessions(&state, uid, keep, change.revoked).await
                 }
                 (_, result) => {
                     evict_cached_user_sessions(&state, uid).await;
@@ -586,40 +487,13 @@ pub async fn update_policy(
         policy.insert("EnableLiveTvAccess".into(), Value::Bool(false));
         normalize_access_schedule_hours(policy);
     }
-    let revoke_all_tokens = body
-        .get("IsDisabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let enabled_devices = (!revoke_all_tokens
-        && !body
-            .get("EnableAllDevices")
-            .and_then(Value::as_bool)
-            .unwrap_or(true))
-    .then(|| {
-        body.get("EnabledDevices")
-            .and_then(Value::as_array)
-            .map(|devices| {
-                devices
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
     state
+        .accounts
         .jobs
         .clone()
         .run_owned(async move {
             use emby_db::repo::users::UpdateUserPolicyResult;
-            let result = emby_db::repo::users::update_policy_and_revoke_sessions_guarded(
-                &state.accounts.db,
-                uid,
-                &body,
-                revoke_all_tokens,
-                enabled_devices.as_deref(),
-            )
-            .await;
+            let result = emby_db::repo::users::update_policy(&state.accounts.db, uid, &body).await;
             if matches!(result, Ok(UpdateUserPolicyResult::LastActiveAdmin)) {
                 return Err(AppError::ValidationError(
                     "There must be at least one active administrator".into(),
@@ -629,7 +503,11 @@ pub async fn update_policy(
             let UpdateUserPolicyResult::Updated(row) = result? else {
                 return Err(AppError::NotFound(format!("User {user_id} not found")));
             };
-            if let Err(error) = state.scrobble.reload(&state.scrobble_context).await {
+            if let Err(error) = state
+                .scrobble
+                .reload_user(&state.scrobble_context, uid)
+                .await
+            {
                 tracing::warn!(%error, "Failed to reload scrobble cache after user policy update");
             }
             state
@@ -675,49 +553,16 @@ impl Accounts {
     pub fn server_id(&self) -> &str {
         &self.server_id
     }
-    pub async fn configuration(&self, uid: Uuid) -> AppResult<Value> {
-        let row = emby_db::repo::users::get_by_id(&self.db, uid)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("User {uid} not found")))?;
-        if !row.configuration.is_object() {
-            return Err(AppError::InternalError(
-                "Invalid stored user configuration".into(),
-            ));
-        }
-        Ok(row.configuration)
-    }
-    pub async fn edit_configuration(
-        &self,
-        uid: Uuid,
-        edit: impl FnOnce(&mut Value),
-    ) -> AppResult<()> {
-        let updated = emby_db::repo::users::update_configuration_with(&self.db, uid, edit).await?;
-        if !updated {
-            return Err(AppError::NotFound(format!("User {uid} not found")));
-        }
-        Ok(())
-    }
 }
+
 pub async fn link(state: Users, uid: Uuid, body: Value) -> AppResult<()> {
-    state
-        .accounts
-        .edit_configuration(uid, |value| {
-            let config = ensure_json_object(value);
-            config.insert("ConnectLink".into(), body);
-        })
-        .await
+    user_repo::change_setting(&state.accounts.db, uid, SettingChange::Link(body)).await?;
+    Ok(())
 }
 
 pub async fn unlink(state: Users, uid: Uuid) -> AppResult<()> {
-    state
-        .accounts
-        .edit_configuration(uid, |value| {
-            let config = ensure_json_object(value);
-            config.remove("ConnectLink");
-            config.remove("ConnectUserId");
-            config.remove("ConnectUserName");
-        })
-        .await
+    user_repo::change_setting(&state.accounts.db, uid, SettingChange::Unlink).await?;
+    Ok(())
 }
 
 pub async fn clear_tracks(
@@ -735,14 +580,15 @@ pub async fn clear_tracks(
     let track_filter = match track_type.to_ascii_lowercase().as_str() {
         "audio" => Some("audio"),
         "subtitle" | "subtitles" => Some("subtitle"),
-        _ => None,
+        "all" => None,
+        _ => return Err(AppError::ValidationError("Unknown track type".into())),
     };
     emby_db::repo::track_selections::delete_for_user(&state.accounts.db, uid, track_filter).await?;
     Ok(())
 }
 
 pub async fn typed_setting(state: Users, uid: Uuid, key: String) -> AppResult<Value> {
-    let config = state.accounts.configuration(uid).await?;
+    let config = user_repo::configuration(&state.accounts.db, uid).await?;
     let value = config
         .get("TypedSettings")
         .and_then(Value::as_object)
@@ -758,14 +604,13 @@ pub async fn set_typed_setting(
     key: String,
     setting_value: Value,
 ) -> AppResult<()> {
-    state
-        .accounts
-        .edit_configuration(uid, |value| {
-            let config = ensure_json_object(value);
-            let settings = config.entry("TypedSettings").or_insert(Value::Null);
-            ensure_json_object(settings).insert(key, setting_value);
-        })
-        .await
+    user_repo::change_setting(
+        &state.accounts.db,
+        uid,
+        SettingChange::SetTyped(key, setting_value),
+    )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

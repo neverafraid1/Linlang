@@ -12,9 +12,8 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose};
 use emby_app::cover_generator::{
-    MAX_FONT_FILE_BYTES, batch_outcome_to_dto, build_config_response,
-    cleanup_deleted_font_references, delete_custom_font, font_info_to_dto,
-    generate_and_apply_cover, generate_batch_covers, generate_request_to_params,
+    MAX_FONT_FILE_BYTES, batch_outcome_to_dto, build_config_response, delete_custom_font,
+    font_info_to_dto, generate_and_apply_cover, generate_batch_covers, generate_request_to_params,
     generated_outcome_to_dto, list_fonts as list_available_cover_fonts, list_targets, load_config,
     preview_request_to_params, preview_target_cover, save_custom_font,
     update_config as save_updated_config,
@@ -181,8 +180,7 @@ async fn delete_font(
     Path(filename): Path<String>,
 ) -> ApiResult<StatusCode> {
     require_admin(&auth)?;
-    let deleted_font_id = delete_custom_font(state.data_dir(), &filename).await?;
-    cleanup_deleted_font_references(&state, &deleted_font_id).await?;
+    delete_custom_font(&state, &filename).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

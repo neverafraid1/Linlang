@@ -135,97 +135,90 @@ pub async fn get_active_by_user_and_device(
     Ok(row.map(model_to_row))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn upsert_session_row<C: ConnectionTrait>(
-    conn: &C,
+#[derive(Clone, Copy, Default)]
+pub struct SessionDevice<'a> {
+    pub id: &'a str,
+    pub name: Option<&'a str>,
+    pub client: Option<&'a str>,
+    pub version: Option<&'a str>,
+    pub remote: Option<&'a str>,
+}
+
+fn session_upsert(
     session_id: &str,
+    api_key_id: Option<i64>,
     user_id: Option<Uuid>,
-    device_id: &str,
-    device_name: Option<&str>,
-    client_name: Option<&str>,
-    client_version: Option<&str>,
+    device: SessionDevice<'_>,
     app_version: Option<&str>,
-    remote_end_point: Option<&str>,
     capabilities: &JsonValue,
-) -> DbResult<()> {
+) -> sea_orm::Insert<ActiveModel> {
     let model = ActiveModel {
         id: Set(session_id.to_owned()),
+        api_key_id: Set(api_key_id),
         user_id: Set(user_id),
-        device_id: Set(device_id.to_owned()),
-        device_name: Set(device_name.map(str::to_owned)),
-        client_name: Set(client_name.map(str::to_owned)),
-        client_version: Set(client_version.map(str::to_owned)),
+        device_id: Set(device.id.to_owned()),
+        device_name: Set(device.name.map(str::to_owned)),
+        client_name: Set(device.client.map(str::to_owned)),
+        client_version: Set(device.version.map(str::to_owned)),
         app_version: Set(app_version.map(str::to_owned)),
-        remote_end_point: Set(remote_end_point.map(str::to_owned)),
+        remote_end_point: Set(device.remote.map(str::to_owned)),
         is_active: Set(true),
         capabilities: Set(capabilities.clone()),
         ..Default::default()
     };
 
-    Sessions::insert(model)
-        .on_conflict(
-            OnConflict::column(Column::Id)
-                .value(
-                    Column::UserId,
-                    Expr::cust("COALESCE(EXCLUDED.user_id, sessions.user_id)"),
-                )
-                .update_column(Column::DeviceId)
-                .value(
-                    Column::DeviceName,
-                    Expr::cust("COALESCE(EXCLUDED.device_name, sessions.device_name)"),
-                )
-                .value(
-                    Column::ClientName,
-                    Expr::cust("COALESCE(EXCLUDED.client_name, sessions.client_name)"),
-                )
-                .value(
-                    Column::ClientVersion,
-                    Expr::cust("COALESCE(EXCLUDED.client_version, sessions.client_version)"),
-                )
-                .value(
-                    Column::AppVersion,
-                    Expr::cust("COALESCE(EXCLUDED.app_version, sessions.app_version)"),
-                )
-                .value(
-                    Column::RemoteEndPoint,
-                    Expr::cust("COALESCE(EXCLUDED.remote_end_point, sessions.remote_end_point)"),
-                )
-                .value(Column::LastActivityDate, Expr::current_timestamp())
-                .value(Column::IsActive, Expr::val(true))
-                .to_owned(),
-        )
-        .exec(conn)
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+    Sessions::insert(model).on_conflict(
+        OnConflict::column(Column::Id)
+            .update_column(Column::ApiKeyId)
+            .value(
+                Column::UserId,
+                Expr::cust("COALESCE(EXCLUDED.user_id, sessions.user_id)"),
+            )
+            .update_column(Column::DeviceId)
+            .value(
+                Column::DeviceName,
+                Expr::cust("COALESCE(EXCLUDED.device_name, sessions.device_name)"),
+            )
+            .value(
+                Column::ClientName,
+                Expr::cust("COALESCE(EXCLUDED.client_name, sessions.client_name)"),
+            )
+            .value(
+                Column::ClientVersion,
+                Expr::cust("COALESCE(EXCLUDED.client_version, sessions.client_version)"),
+            )
+            .value(
+                Column::AppVersion,
+                Expr::cust("COALESCE(EXCLUDED.app_version, sessions.app_version)"),
+            )
+            .value(
+                Column::RemoteEndPoint,
+                Expr::cust("COALESCE(EXCLUDED.remote_end_point, sessions.remote_end_point)"),
+            )
+            .value(Column::LastActivityDate, Expr::current_timestamp())
+            .value(Column::IsActive, Expr::val(true))
+            .to_owned(),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn insert(
+pub async fn upsert_api_key_session(
     pool: &PgPool,
     session_id: &str,
-    user_id: Option<Uuid>,
-    device_id: &str,
-    device_name: Option<&str>,
-    client_name: Option<&str>,
-    client_version: Option<&str>,
-    app_version: Option<&str>,
-    remote_end_point: Option<&str>,
-    capabilities: &JsonValue,
+    key: &crate::models::ApiKeyRow,
+    device: SessionDevice<'_>,
 ) -> DbResult<()> {
-    upsert_session_row(
-        &orm_db(pool),
+    session_upsert(
         session_id,
-        user_id,
-        device_id,
-        device_name,
-        client_name,
-        client_version,
-        app_version,
-        remote_end_point,
-        capabilities,
+        Some(key.id),
+        key.user_id.filter(|id| !id.is_nil()),
+        device,
+        device.version,
+        &serde_json::json!({}),
     )
+    .exec(&orm_db(pool))
     .await
+    .map_err(orm_err)?;
+    Ok(())
 }
 
 /// A mutation always acquires its parent (when needed), then session rows
@@ -264,6 +257,7 @@ async fn lock_sessions(
             query
                 .filter(Column::UserId.eq(user))
                 .filter(Column::DeviceId.eq(device))
+                .filter(Column::ApiKeyId.is_null())
                 .filter(session_is_active_expr())
                 .order_by_desc(Column::LastActivityDate)
                 .limit(1)
@@ -309,7 +303,7 @@ async fn lock_sessions(
 }
 
 pub struct IssuedSession {
-    pub session_id: String,
+    pub row: SessionRow,
     pub token: String,
     pub internal_device_id: Option<i64>,
 }
@@ -320,27 +314,24 @@ pub struct IssuedSession {
 pub async fn login_tx(
     tx: &crate::DbTransaction,
     user: &crate::models::UserRow,
-    device_id: &str,
-    device_name: Option<&str>,
-    client_name: Option<&str>,
-    version: Option<&str>,
-    remote_end_point: Option<&str>,
+    device: SessionDevice<'_>,
 ) -> DbResult<Option<IssuedSession>> {
+    let device_id = device.id;
     let tx = tx.conn();
     let user_id = user.id;
     let internal_id = if device_id == "unknown" {
         None
     } else {
-        let options = match remote_end_point {
+        let options = match device.remote {
             Some(ip) => serde_json::json!({ "IpAddress": ip }),
             None => serde_json::json!({}),
         };
         let device = super::devices::upsert_session_device_on(
             tx,
             device_id,
-            device_name,
-            client_name,
-            version,
+            device.name,
+            device.client,
+            device.version,
             Some(user_id),
             Some(&user.name),
             &options,
@@ -378,22 +369,18 @@ pub async fn login_tx(
         None => (Uuid::new_v4().simple().to_string(), None),
     };
     let token = token.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-    write_session_with_token(
+    let row = write_session_with_token(
         tx,
         &session_id,
         Some(user_id),
-        device_id,
-        device_name,
-        client_name,
-        version,
-        version,
-        remote_end_point,
+        device,
+        device.version,
         &serde_json::json!({}),
         &token,
     )
     .await?;
     Ok(Some(IssuedSession {
-        session_id,
+        row,
         token,
         internal_device_id: internal_id,
     }))
@@ -422,12 +409,14 @@ pub async fn upsert_with_access_token(
         &tx,
         session_id,
         user_id,
-        device_id,
-        device_name,
-        client_name,
-        client_version,
+        SessionDevice {
+            id: device_id,
+            name: device_name,
+            client: client_name,
+            version: client_version,
+            remote: remote_end_point,
+        },
         app_version,
-        remote_end_point,
         capabilities,
         token,
     )
@@ -436,36 +425,22 @@ pub async fn upsert_with_access_token(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn write_session_with_token(
     tx: &DatabaseTransaction,
     session_id: &str,
     user_id: Option<Uuid>,
-    device_id: &str,
-    device_name: Option<&str>,
-    client_name: Option<&str>,
-    client_version: Option<&str>,
+    device: SessionDevice<'_>,
     app_version: Option<&str>,
-    remote_end_point: Option<&str>,
     capabilities: &JsonValue,
     token: &str,
-) -> DbResult<()> {
-    upsert_session_row(
-        tx,
-        session_id,
-        user_id,
-        device_id,
-        device_name,
-        client_name,
-        client_version,
-        app_version,
-        remote_end_point,
-        capabilities,
-    )
-    .await?;
+) -> DbResult<SessionRow> {
+    let row = session_upsert(session_id, None, user_id, device, app_version, capabilities)
+        .exec_with_returning(tx)
+        .await
+        .map_err(orm_err)?;
     let token_model = TokenActiveModel {
         token: Set(token.to_owned()),
-        session_id: Set(session_id.to_owned()),
+        session_id: Set(row.id.clone()),
         ..Default::default()
     };
     SessionAccessTokens::insert(token_model)
@@ -477,7 +452,7 @@ async fn write_session_with_token(
         .exec(tx)
         .await
         .map_err(orm_err)?;
-    Ok(())
+    Ok(model_to_row(row))
 }
 
 pub async fn update_now_playing(
@@ -761,11 +736,15 @@ pub async fn update_capabilities(
     session_id: &str,
     capabilities: &JsonValue,
 ) -> DbResult<()> {
-    Sessions::update_many()
+    let result = Sessions::update_many()
         .col_expr(Column::Capabilities, Expr::val(capabilities.clone()))
         .filter(Column::Id.eq(session_id))
+        .filter(session_is_active_expr())
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
+    if result.rows_affected == 0 {
+        return Err(DbError::NotFound("Session not found".into()));
+    }
     Ok(())
 }

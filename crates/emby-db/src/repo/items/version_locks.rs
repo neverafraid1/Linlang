@@ -389,11 +389,11 @@ pub(super) async fn lock_version_families(
 pub(super) async fn begin_version_change(
     db: &DatabaseConnection,
     ids: &[i64],
-) -> DbResult<DatabaseTransaction> {
+) -> DbResult<(DatabaseTransaction, Vec<LockedVersion>)> {
     let tx = db.begin().await.map_err(orm_err)?;
     pin_version_libraries(&tx, ids, None).await?;
-    lock_version_families(&tx, ids, &[]).await?;
-    Ok(tx)
+    let versions = lock_version_families(&tx, ids, &[]).await?;
+    Ok((tx, versions))
 }
 
 async fn inserted_id(tx: &DatabaseTransaction, insert: &InsertStatement) -> DbResult<i64> {
@@ -422,20 +422,30 @@ pub(super) async fn create_provisional_entity(
         EntCol::ObservedSeasonNumber,
         EntCol::IsFolder,
         EntCol::LibraryId,
-        EntCol::SearchText,
-        EntCol::PinyinSortName,
+        // The same file remains subject to parental and tag restrictions.
+        EntCol::OfficialRating,
+        EntCol::Tags,
     ];
-    let kind = MediaEntities::find_by_id(source_entity_id)
+    let (kind, name, sort_name) = MediaEntities::find_by_id(source_entity_id)
         .select_only()
-        .column(EntCol::Type)
-        .into_tuple::<String>()
+        .columns([EntCol::Type, EntCol::Name, EntCol::SortName])
+        .into_tuple::<(String, String, Option<String>)>()
         .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing insert source".into())))?;
+    // The source's original title and parsed alias do not belong to this shell.
+    let (search, pinyin) = crate::repo::search_index::entity_search_and_sort_keys(
+        &name,
+        None,
+        sort_name.as_deref(),
+        &serde_json::Value::Null,
+    );
     let content = crate::repo::user_data_key::allocate(tx, &kind).await?;
     let source = Query::select()
         .columns(local)
+        .expr(Expr::val(search))
+        .expr(Expr::val(pinyin))
         .expr(Expr::val(content))
         .expr(Expr::current_timestamp())
         .expr(Expr::current_timestamp())
@@ -446,6 +456,8 @@ pub(super) async fn create_provisional_entity(
     insert
         .into_table(MediaEntities)
         .columns(local.into_iter().chain([
+            EntCol::SearchText,
+            EntCol::PinyinSortName,
             EntCol::ContentId,
             EntCol::DateCreated,
             EntCol::DateModified,
@@ -490,6 +502,18 @@ pub(super) async fn move_presentation_to_entity(
     delete_entity_if_unused(tx, current_entity_id).await
 }
 
+pub(super) async fn mark_manual(tx: &DatabaseTransaction, groups: Vec<i64>) -> DbResult<()> {
+    let protect = Query::update()
+        .table(Presentations)
+        .value(PresCol::GroupingMode, "manual")
+        .value(PresCol::DateModified, Expr::current_timestamp())
+        .and_where(PresCol::GroupingMode.ne("manual"))
+        .and_where(col_in_scope(PresCol::Id, groups))
+        .take();
+    tx.execute(&protect).await.map_err(orm_err)?;
+    Ok(())
+}
+
 pub(super) async fn split_version_into_singleton_presentation(
     tx: &DatabaseTransaction,
     version_id: i64,
@@ -497,12 +521,7 @@ pub(super) async fn split_version_into_singleton_presentation(
     source_entity_id: i64,
 ) -> DbResult<(i64, i64)> {
     let entity_id = create_provisional_entity(tx, source_entity_id).await?;
-    let protect = Query::update()
-        .table(Presentations)
-        .value(PresCol::GroupingMode, "manual")
-        .and_where(PresCol::Id.eq(source_presentation_id))
-        .take();
-    tx.execute(&protect).await.map_err(orm_err)?;
+    mark_manual(tx, vec![source_presentation_id]).await?;
     let source = Query::select()
         .expr(Expr::val(entity_id))
         .column(PresCol::LibraryId)
@@ -928,7 +947,7 @@ mod tests {
         };
         let requested = [f.second];
         let change = async { TestResult::Ok(begin_version_change(&db, &requested).await?) };
-        let (tx, ()) = tokio::try_join!(change, grow_family)?;
+        let ((tx, _), ()) = tokio::try_join!(change, grow_family)?;
         let probe = db.begin().await?;
         let unlocked = media_versions::Entity::find()
             .select_only()
@@ -963,7 +982,7 @@ mod tests {
     #[ignore = "requires PostgreSQL"]
     async fn split_and_move_promote_primaries_and_reclaim_only_unused_entities() -> TestResult {
         let (db, f) = seed_family().await?;
-        let tx = begin_version_change(&db, &[f.second]).await?;
+        let (tx, _) = begin_version_change(&db, &[f.second]).await?;
         let provisional = create_provisional_entity(&tx, f.entity).await?;
         let shell = media_entities::Entity::find_by_id(provisional)
             .one(&tx)
@@ -1068,7 +1087,7 @@ mod tests {
     #[ignore = "requires PostgreSQL"]
     async fn clear_bindings_and_migrate_both_version_references() -> TestResult {
         let (db, f) = seed_family().await?;
-        let tx = begin_version_change(&db, &[f.first]).await?;
+        let (tx, _) = begin_version_change(&db, &[f.first]).await?;
         media_entity_provider_ids::ActiveModel {
             entity_id: Set(f.entity),
             library_id: Set(f.library),

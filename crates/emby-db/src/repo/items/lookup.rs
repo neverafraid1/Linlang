@@ -29,7 +29,7 @@ use crate::{
         apply_media_item_projection, decode_media_item_row, fetch_media_items_from_select,
         fetch_media_items_from_statement, media_item_select_list_sql,
     },
-    repo::directory_like_pattern,
+    repo::{VisibilityPolicy, directory_like_pattern, seaorm_visibility_condition},
 };
 
 fn versions() -> SelectStatement {
@@ -57,7 +57,7 @@ fn primary_versions() -> SelectStatement {
 }
 
 async fn fetch_items(
-    db: &DatabaseConnection,
+    db: &impl ConnectionTrait,
     select: &mut SelectStatement,
     lite: bool,
 ) -> DbResult<Vec<MediaItemRow>> {
@@ -88,6 +88,17 @@ pub async fn get_by_id_projected(
     lite: bool,
 ) -> DbResult<Option<MediaItemRow>> {
     fetch_item(&orm_db(pool), versions().and_where(VerCol::Id.eq(id)), lite).await
+}
+
+/// Manual credit edits undo the public projection (e.g. Episode guest
+/// stars). They do not need artwork, playback data or the rest of the DTO.
+pub async fn credits_for_edit(pool: &PgPool, id: i64) -> DbResult<Option<(String, JsonValue)>> {
+    let query = versions()
+        .column((MediaEntities, EntCol::Type))
+        .column((MediaEntities, Catalog::People))
+        .and_where(VerCol::Id.eq(id))
+        .take();
+    fetch_optional_value(&orm_db(pool), &query).await
 }
 
 pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, i64>> {
@@ -131,6 +142,32 @@ pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CoverC
         .collect())
 }
 
+pub(super) async fn deletion_summaries_on(
+    db: &impl ConnectionTrait,
+    ids: &[i64],
+) -> DbResult<Vec<emby_core::webhook::DeletedItemSummary>> {
+    let mut summaries = Vec::new();
+    for batch in ids.chunks(1_000) {
+        let rows = fetch_items(
+            db,
+            versions()
+                .and_where(col_eq_any(VerCol::Id, batch.to_vec()))
+                .and_where(EntCol::Type.is_in(["Movie", "Episode", "Series", "Season"])),
+            true,
+        )
+        .await?;
+        summaries.extend(rows.iter().map(MediaItemRow::to_deleted_webhook_summary));
+    }
+    Ok(summaries)
+}
+
+pub async fn deletion_summaries(
+    pool: &PgPool,
+    ids: &[i64],
+) -> DbResult<Vec<emby_core::webhook::DeletedItemSummary>> {
+    deletion_summaries_on(&orm_db(pool), ids).await
+}
+
 pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<MediaItemRow>> {
     get_by_ids_projected(pool, ids, false).await
 }
@@ -140,12 +177,23 @@ pub async fn get_by_ids_projected(
     ids: &[i64],
     lite: bool,
 ) -> DbResult<Vec<MediaItemRow>> {
+    get_visible_by_ids_projected(pool, ids, lite, VisibilityPolicy::default()).await
+}
+
+pub async fn get_visible_by_ids_projected(
+    pool: &PgPool,
+    ids: &[i64],
+    lite: bool,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<MediaItemRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     fetch_items(
         &orm_db(pool),
-        versions().and_where(col_eq_any(VerCol::Id, ids.to_vec())),
+        versions()
+            .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
+            .cond_where(seaorm_visibility_condition("media_entities", policy)),
         lite,
     )
     .await
@@ -253,7 +301,13 @@ pub async fn get_by_entity_media_source_id(
             [media_source_id],
         ));
     }
-    fetch_item(&orm_db(pool), &mut query, false).await
+    let mut hits = fetch_items(&orm_db(pool), query.limit(2), false).await?;
+    if hits.len() > 1 {
+        return Err(crate::DbError::Conflict(
+            "Media source ID belongs to multiple versions".into(),
+        ));
+    }
+    Ok(hits.pop())
 }
 
 /// A path identifies a version only within a library. An unscoped watcher
@@ -693,6 +747,7 @@ query_result! {
     #[derive(Debug)]
     pub struct ScannerMediaItemRow {
         pub id: i64,
+        pub content_revision:i64,
         pub entity_id: i64,
         pub name: String,
         pub r#type: String,
@@ -734,6 +789,7 @@ pub async fn get_scanner_items_by_paths(
                 VerCol::Id,
                 VerCol::EntityId,
                 VerCol::Path,
+                VerCol::ContentRevision,
                 VerCol::MediaStreams,
                 VerCol::Size,
                 VerCol::StrmTarget,
@@ -826,11 +882,9 @@ pub async fn get_recursive_refresh_version_ids(
     item_id: i64,
     item_type: &str,
 ) -> DbResult<Vec<(i64, String)>> {
-    let relation = match item_type {
-        "Series" => "entity.series_id",
-        "Season" => "entity.season_id",
-        _ => return Ok(vec![(item_id, item_type.to_owned())]),
-    };
+    if !matches!(item_type, "Series" | "Season") {
+        return Ok(vec![(item_id, item_type.to_owned())]);
+    }
     let sql = format!(
         r#"WITH targets AS (
                SELECT DISTINCT ON (version.entity_id)
@@ -838,7 +892,7 @@ pub async fn get_recursive_refresh_version_ids(
                       entity.index_number, entity.sort_name, entity.name
                  FROM media_versions version
                  JOIN catalog_entries entity ON entity.id = version.entity_id
-                WHERE version.id = $1 OR entity.parent_id = $1 OR {relation} = $1
+                WHERE version.id IN ({TREE_VERSION_IDS})
                 ORDER BY version.entity_id, (version.id = $1) DESC, version.id
            )
            SELECT id, type FROM targets
@@ -882,18 +936,81 @@ pub async fn list_episode_intros(pool: &PgPool) -> DbResult<Vec<(i64, String, i6
     fetch_values(&orm_db(pool), &query).await
 }
 
-// Deletion and playstate use the same denormalized scope. Following arbitrary
-// links recursively would expand that scope when folder relationships are corrupt.
+// Refresh, playback and deletion must agree on structural membership. Resolve
+// the requested version to its folder even when it is not the primary one.
+// Only ordinary directories own children through the browsing relationship.
+const TREE_VERSION_IDS: &str = r#"WITH root AS (
+    SELECT v.id, e.id AS entity_id, e.type, e.primary_version_id
+    FROM media_versions v JOIN media_entities e ON e.id = v.entity_id
+    WHERE v.id = $1
+)
+SELECT id FROM root
+UNION ALL
+SELECT v.id FROM root
+JOIN tv_folder_scope scope ON scope.folder_id = root.primary_version_id
+JOIN media_entities child ON child.tv_parent_id = scope.parent_entity_id
+JOIN media_versions v ON v.entity_id = child.id
+UNION ALL
+SELECT v.id FROM root
+JOIN media_entities child ON child.browse_parent_id = root.entity_id
+JOIN media_versions v ON v.entity_id = child.id
+WHERE root.type NOT IN ('Series', 'Season')"#;
+
 pub(super) fn item_tree(item_id: i64) -> SelectStatement {
-    let mut query = versions();
-    query.cond_where(
-        Condition::any()
-            .add(VerCol::Id.eq(item_id))
-            .add(Expr::col((MediaEntities, Catalog::ParentId)).eq(item_id))
-            .add(Expr::col((MediaEntities, Catalog::SeriesId)).eq(item_id))
-            .add(Expr::col((MediaEntities, Catalog::SeasonId)).eq(item_id)),
-    );
-    query
+    versions()
+        .and_where(Expr::cust_with_values(
+            format!("media_versions.id IN ({TREE_VERSION_IDS})"),
+            [item_id],
+        ))
+        .take()
+}
+
+pub(super) async fn all_versions_visible_on(
+    db: &impl ConnectionTrait,
+    library: i64,
+    ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<bool> {
+    if !policy.is_restricted() {
+        return Ok(true);
+    }
+    let query = versions()
+        .expr(Expr::cust("COUNT(*)"))
+        .and_where(VerCol::LibraryId.eq(library))
+        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
+        .cond_where(seaorm_visibility_condition("media_entities", policy))
+        .take();
+    Ok(fetch_optional_value::<i64>(db, &query).await? == Some(ids.len() as i64))
+}
+
+pub async fn removal_is_visible(
+    pool: &PgPool,
+    library: i64,
+    versions: &[(i64, Option<String>)],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<bool> {
+    if !policy.is_restricted() {
+        return Ok(true);
+    }
+    let ids: Vec<_> = versions.iter().map(|v| v.0).collect();
+    all_versions_visible_on(&orm_db(pool), library, &ids, policy).await
+}
+
+/// An entity is constrained to a single library. A deletion only needs
+/// version IDs and their exact observed paths, including pathless nodes.
+pub async fn version_paths_for_entity(
+    pool: &PgPool,
+    library_id: i64,
+    entity_id: i64,
+) -> DbResult<Vec<(i64, Option<String>)>> {
+    let query = Query::select()
+        .columns([VerCol::Id, VerCol::Path])
+        .from(MediaVersions)
+        .and_where(VerCol::EntityId.eq(entity_id))
+        .and_where(VerCol::LibraryId.eq(library_id))
+        .order_by(VerCol::Id, Order::Asc)
+        .take();
+    fetch_values(&orm_db(pool), &query).await
 }
 
 /// Read both halves of the deletion plan from one PostgreSQL snapshot.
@@ -923,11 +1040,17 @@ pub async fn get_item_tree_paths(pool: &PgPool, item_id: i64) -> DbResult<Vec<St
     fetch_values(&orm_db(pool), &query).await
 }
 
-/// Collect all version IDs belonging to a folder item and all its descendants.
-pub async fn get_item_tree_ids(pool: &PgPool, item_id: i64) -> DbResult<Vec<i64>> {
+/// Ordered (version, shared content) IDs for a folder and its visible descendants.
+pub async fn get_item_tree_ids(
+    pool: &PgPool,
+    item_id: i64,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<(i64, i64)>> {
     let mut query = item_tree(item_id);
     query
         .column((MediaVersions, VerCol::Id))
+        .column((MediaEntities, EntCol::ContentId))
+        .cond_where(seaorm_visibility_condition("media_entities", policy))
         .order_by((MediaVersions, VerCol::Id), Order::Asc);
     fetch_values(&orm_db(pool), &query).await
 }
@@ -1091,33 +1214,38 @@ pub async fn get_similar_items_projected(
         ""
     };
     let similar_sql = format!(
-        r#"WITH ranked_entities AS (
-               SELECT media_items.id,
+        r#"WITH source AS (
+               SELECT entity.content_id, entity.genres
+                 FROM media_versions selected
+                 JOIN media_entities entity ON entity.id = selected.entity_id
+                WHERE selected.id = $1
+           ), candidates AS (
+               SELECT DISTINCT ON (media_items.content_id) media_items.id,
                       media_items.primary_version_id,
                       media_items.community_rating,
                       media_items.date_created
-                 FROM catalog_entries media_items
+                 FROM media_entities media_items
                 WHERE media_items.primary_version_id IS NOT NULL
-                  AND media_items.id <> (SELECT entity_id FROM media_versions WHERE id = $1)
+                  AND media_items.content_id <> (SELECT content_id FROM source)
                   AND media_items.type = $2
                   {partial_genres_guard}
                   AND media_items.library_id = ANY($4)
                   AND (media_items.type = 'Series' OR media_items.is_folder = FALSE)
                   AND media_items.genres ?| (
                       SELECT array_agg(genre)
-                        FROM media_versions selected
-                        JOIN catalog_entries entity ON entity.id = selected.entity_id
+                        FROM source
                         CROSS JOIN LATERAL jsonb_array_elements_text(
-                            CASE WHEN jsonb_typeof(entity.genres) = 'array' THEN entity.genres
+                            CASE WHEN jsonb_typeof(source.genres) = 'array' THEN source.genres
                                  ELSE '[]'::jsonb END
                         ) AS genres(genre)
-                       WHERE selected.id = $1
                   )
                   AND {policy_filter}
-                ORDER BY media_items.community_rating DESC NULLS LAST,
-                         media_items.date_created DESC,
-                         media_items.id ASC
-                LIMIT $3
+                ORDER BY media_items.content_id, media_items.community_rating DESC NULLS LAST,
+                         media_items.date_created DESC, media_items.id
+           ), ranked_entities AS (
+               SELECT * FROM candidates
+               ORDER BY community_rating DESC NULLS LAST, date_created DESC, id
+               LIMIT $3
            )
            SELECT {select_cols}
              FROM ranked_entities
@@ -1665,12 +1793,40 @@ fn path_under_prefix(dir_prefix: &str) -> Expr {
     )
 }
 
-fn paths_under_prefix(library_id: i64, dir_prefix: &str) -> SelectStatement {
+pub(super) fn paths_under_prefix(library_id: i64, dir_prefix: &str) -> SelectStatement {
     let mut query = physical_versions();
     query
         .and_where(VerCol::LibraryId.eq(library_id))
         .and_where(path_under_prefix(dir_prefix));
     query
+}
+
+/// Only the affected TV parents can become empty after a directory is detached.
+/// The browse hierarchy can differ from the canonical season/series.
+pub(super) async fn parent_version_ids(
+    tx: &impl ConnectionTrait,
+    ids: &[i64],
+) -> DbResult<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = versions();
+    query
+        .distinct()
+        .columns(
+            [Catalog::ParentId, Catalog::SeasonId, Catalog::SeriesId]
+                .map(|col| (MediaEntities, col)),
+        )
+        .and_where(col_eq_any(VerCol::Id, ids.to_owned()));
+    let rows: Vec<(Option<i64>, Option<i64>, Option<i64>)> = fetch_values(tx, &query).await?;
+    let mut parents: Vec<_> = rows
+        .into_iter()
+        .flat_map(|(a, b, c)| [a, b, c])
+        .flatten()
+        .collect();
+    parents.sort_unstable();
+    parents.dedup();
+    Ok(parents)
 }
 
 /// Count all physical media file versions in `library_id` residing directly or

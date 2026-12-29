@@ -27,10 +27,19 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary")]
     pub capabilities: Json,
     pub created_at: DateTimeWithTimeZone,
+    pub api_key_id: Option<i64>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(
+        belongs_to = "super::api_keys::Entity",
+        from = "Column::ApiKeyId",
+        to = "super::api_keys::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    ApiKeys,
     #[sea_orm(has_many = "super::session_access_tokens::Entity")]
     SessionAccessTokens,
     #[sea_orm(
@@ -41,6 +50,12 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Users,
+}
+
+impl Related<super::api_keys::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ApiKeys.def()
+    }
 }
 
 impl Related<super::session_access_tokens::Entity> for Entity {

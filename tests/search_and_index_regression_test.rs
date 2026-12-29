@@ -858,7 +858,11 @@ async fn test_has_subtitles_trigger_sync_and_filter() {
     assert!(fetch_ids(false).await.is_empty());
 
     // 3. edit_media_streams removes subtitle from A -> true -> false
-    emby_db::repo::items::edit_media_streams(&pool, movie_a, |streams| -> emby_db::DbResult<_> {
+    let observed = emby_db::repo::items::get_by_id(&pool, movie_a)
+        .await
+        .unwrap()
+        .unwrap();
+    emby_db::repo::items::edit_media_streams(&pool, &observed, |streams| -> emby_db::DbResult<_> {
         streams.retain(|s| s.get("Type").and_then(|v| v.as_str()) != Some("Subtitle"));
         Ok(())
     })
@@ -2392,7 +2396,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     .unwrap();
 
     // 3. Verify `ItemQuery { lite_projection: true }` omits wide JSONB columns while
-    //    retaining trigger-maintained `media_source_run_time_ticks` across browse & search.
+    //    retaining trigger-maintained `run_time_ticks` across browse & search.
     for search_term in [None, Some("猫".to_string())] {
         let lite_rows = items::query_items(
             &pool,
@@ -2411,7 +2415,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         assert_eq!(lite_rows.items.len(), 1);
         let r = &lite_rows.items[0];
         assert_eq!(r.id, m_a_id);
-        assert_eq!(r.media_source_run_time_ticks, Some(45_000_000_000));
+        assert_eq!(r.run_time_ticks, Some(45_000_000_000));
         assert_eq!(r.people, json!([]));
         assert_eq!(r.media_sources, json!([]));
         assert_eq!(r.media_streams, json!([]));
@@ -2421,7 +2425,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         assert_eq!(r.tags, json!([]));
     }
 
-    // Trigger updates `media_source_run_time_ticks` when `media_sources` mutates.
+    // Trigger updates `run_time_ticks` when `media_sources` mutates.
     sqlx::query("UPDATE media_versions SET media_sources = $1 WHERE id = $2")
         .bind(json!([{"Container": "mkv", "RunTimeTicks": 52_000_000_000_i64}]))
         .bind(m_a_id)

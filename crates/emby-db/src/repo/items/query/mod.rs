@@ -161,6 +161,9 @@ pub struct ItemQuery {
     /// Restrict items to those premiering on or before this instant.
     pub max_premiere_date: Option<chrono::DateTime<chrono::Utc>>,
     pub ids: Option<Vec<i64>>,
+    /// Emby Items uses the first occurrence of each requested ID as its
+    /// position. Internal lookups can still use IDs purely as a filter.
+    pub order_by_ids: bool,
     /// Explicit item IDs to omit after every other media scope has been
     /// applied. `None` and `Some(vec![])` both mean no exclusions.
     pub exclude_ids: Option<Vec<i64>>,
@@ -183,6 +186,16 @@ pub struct ItemQuery {
     /// Dynamic virtual smart library rule filters, pinning, deterministic
     /// random pool sampling, and per-user taste ranking.
     pub virtual_rule: Option<VirtualLibraryQuery>,
+    /// Smart BoxSets publish one member per content, even across source libraries.
+    pub group_virtual_pool_by_content: bool,
+}
+
+impl ItemQuery {
+    fn ordered_ids(&self) -> Option<&[i64]> {
+        self.ids
+            .as_deref()
+            .filter(|ids| self.order_by_ids && ids.len() > 1)
+    }
 }
 
 /// Canonicalize an Emby item type name case-insensitively so SQL literal
@@ -282,7 +295,12 @@ impl<'a> QueryPlan<'a> {
         let entity =
             pagination::can_use_entity_primary_version_fast_path(q, q.collapse_media_versions);
         let sort_user = q.user_id.filter(|_| sort.needs_user_data() && !entity);
-        let terms = if q.collection_id.is_some()
+        let terms = if q.ordered_ids().is_some() && q.virtual_rule.is_none() {
+            vec![SqlSortTerm::not_null_column(
+                "requested.pos",
+                SortDirection::Ascending,
+            )]
+        } else if q.collection_id.is_some()
             && q.sort_by.as_deref().is_none_or(|v| v.trim().is_empty())
         {
             vec![
@@ -315,6 +333,9 @@ impl<'a> QueryPlan<'a> {
     }
 
     fn version_group(&self) -> &'static str {
+        if self.q.group_virtual_pool_by_content && self.q.virtual_rule.is_some() {
+            return "media_items.content_id";
+        }
         version_group_sql(
             self.q.collection_id.is_some(),
             self.q.collapse_media_versions,

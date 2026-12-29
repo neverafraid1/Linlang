@@ -58,6 +58,7 @@ pub(super) async fn prepare_people(
     source_people: HashMap<String, &Value>,
     source_server_id: &str,
     cache: &mut PersonImportCache,
+    cancel_rx: &mut ImportCancellation,
 ) -> AppResult<()> {
     let missing: Vec<_> = source_people.into_iter().collect();
     for batch in missing.chunks(PERSON_BATCH_SIZE) {
@@ -65,7 +66,12 @@ pub(super) async fn prepare_people(
         // Do not silently turn a transient source error into permanently
         // incomplete actor records. The caller can continue importing media,
         // while a later batch or rerun gets a clean chance to retry people.
-        let details = source.people_by_ids(&ids).await?;
+        let Some(details) = until_cancelled(cancel_rx, source.people_by_ids(&ids))
+            .await
+            .transpose()?
+        else {
+            return Ok(());
+        };
         let mut details_by_id: HashMap<String, Value> = details
             .into_iter()
             .filter_map(|value| string_field(&value, "Id").map(|id| (id, value)))
@@ -117,11 +123,20 @@ pub(super) async fn prepare_people(
         }
         let completed = futures_util::stream::iter(staged.into_iter().zip(stubs).map(
             |((source_id, detail, fetched), stub)| {
-                let PersonStub { identity_key: identity, name, provider_ids, .. } = stub;
+                let PersonStub {
+                    identity_key: identity,
+                    name,
+                    provider_ids,
+                    ..
+                } = stub;
                 let state = state.clone();
                 let source = source.clone();
                 let row = rows.get(&identity).cloned();
+                let mut cancel_rx = cancel_rx.clone();
                 async move {
+                    if is_cancelled(&cancel_rx) {
+                        return Ok((source_id, None, false));
+                    }
                     let overview = string_field(&detail, "Overview")
                         .or_else(|| row.as_ref().and_then(|row| row.overview.clone()));
                     let external_urls = detail
@@ -146,13 +161,13 @@ pub(super) async fn prepare_people(
                         if person_image_exists(&name, path).await? {
                             Some((path.to_owned(), tag.to_owned()))
                         } else {
-                            if let Err(error) =
-                                people_repo::clear_missing_local_image(&state.db, &identity, path).await
-                            {
-                                tracing::warn!(person = %name, %error, "Cannot clear missing person image reference");
-                            } else {
-                                cleared_missing_image = true;
-                            }
+                            cleared_missing_image = people_repo::clear_missing_local_image(
+                                &state.db,
+                                &identity,
+                                path,
+                                row.date_modified,
+                            )
+                            .await?;
                             None
                         }
                     } else {
@@ -165,7 +180,11 @@ pub(super) async fn prepare_people(
                         image_path = Some(path);
                         image_tag = Some(tag);
                     } else if has_primary_image && row.is_some() {
-                        match source.image("Items", &source_id, "Primary", 0).await {
+                        let download = source.image("Items", &source_id, "Primary", 0);
+                        let Some(image) = until_cancelled(&mut cancel_rx, download).await else {
+                            return Ok((source_id, None, false));
+                        };
+                        match image {
                             Ok(Some(image)) => match save_person_image(&state, &image).await {
                                 Ok(saved) => {
                                     image_path = Some(saved.0);
@@ -223,7 +242,8 @@ pub(super) async fn prepare_people(
                     {
                         remove_unreferenced_image_paths(&state.images, &[old_path]).await;
                     }
-                    let complete = fetched && row.is_some() && (!has_primary_image || image_tag.is_some());
+                    let complete =
+                        fetched && row.is_some() && (!has_primary_image || image_tag.is_some());
                     let final_tag = image_tag.or_else(|| {
                         (!cleared_missing_image)
                             .then(|| row.and_then(|r| r.primary_image_tag))

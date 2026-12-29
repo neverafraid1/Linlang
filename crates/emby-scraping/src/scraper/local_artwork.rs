@@ -1,6 +1,44 @@
 use super::*;
 use emby_scanner::scanner::named_image_type;
 
+/// Scans fill missing artwork. A watcher can also request an update to a
+/// specific existing file. Only backdrops have multiple local slots.
+pub(crate) fn local_artwork_candidates<'a>(
+    media_type: MediaType,
+    media_path: Option<&Path>,
+    paths: &'a [PathBuf],
+    replacements: &[PathBuf],
+    has_image: impl Fn(&str) -> bool,
+    stored_backdrops: usize,
+) -> Vec<(&'static str, &'a PathBuf)> {
+    let mut candidates = Vec::new();
+    let mut backdrops = 0;
+    for path in paths {
+        let Some(kind) = local_image_type(media_type, media_path, path) else {
+            continue;
+        };
+        if kind == "Backdrop" {
+            backdrops += 1;
+        } else if has_image(kind) && !replacements.contains(path) {
+            continue;
+        }
+        candidates.push((kind, path));
+    }
+    if backdrops <= stored_backdrops {
+        candidates.retain(|(kind, path)| *kind != "Backdrop" || replacements.contains(path));
+    }
+    candidates
+}
+
+fn backdrop_number(path: &Path) -> u32 {
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    stem[prefix.len()..].parse().unwrap_or(0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_local_images(
     pool: &PgPool,
@@ -11,79 +49,57 @@ pub(super) async fn apply_local_images(
     replace_local_image_paths: &[PathBuf],
     image_tags: &mut HashMap<String, String>,
     backdrop_tags: &mut Vec<String>,
-) -> bool {
-    if local_image_paths.is_empty() {
-        return false;
+) -> anyhow::Result<bool> {
+    let candidates = local_artwork_candidates(
+        media_type,
+        media_path,
+        local_image_paths,
+        replace_local_image_paths,
+        |kind| image_tags.contains_key(kind),
+        backdrop_tags.len(),
+    );
+    if candidates.is_empty() {
+        return Ok(false);
     }
-    let entity_id = match entity_id_for_version(pool, item_id).await {
-        Ok(Some(entity_id)) => entity_id,
-        Ok(None) => {
-            warn!(%item_id, "Cannot attach local images to a missing media version");
-            return false;
-        }
-        Err(error) => {
-            warn!(%error, %item_id, "Cannot resolve local image owner");
-            return false;
-        }
+    let Some(entity_id) = entity_id_for_version(pool, item_id).await? else {
+        return Ok(false);
     };
-    let mut changed = false;
-    for path in local_image_paths {
-        let Some(image_type) = local_image_type(media_type, media_path, path) else {
-            continue;
-        };
-        let replace_slot = replace_local_image_paths.iter().any(|p| p == path);
-        let backdrop = image_type == "Backdrop";
-        let existing_tag = if backdrop {
-            backdrop_tags.first().map(String::as_str)
-        } else {
-            image_tags.get(image_type).map(String::as_str)
-        };
-        if !replace_slot && existing_tag.is_some() {
+    let mut staged = Vec::with_capacity(candidates.len());
+    for (image_type, path) in candidates {
+        let (tag, size) = compute_tag(path).await?;
+        if image_type != "Backdrop" && image_tags.get(image_type) == Some(&tag) {
             continue;
         }
-        let tag = compute_tag(path).await;
-        if replace_slot && existing_tag == Some(tag.as_str()) {
-            // File content hash is unchanged (e.g. mtime-only touch); skip DB write.
-            continue;
-        }
-        let image = StagedImage {
+        staged.push(StagedImage {
             image_type: image_type.to_owned(),
             image_index: 0,
             path: path.to_string_lossy().into_owned(),
-            tag: tag.clone(),
+            tag,
             width: None,
             height: None,
-            size: tokio::fs::metadata(path)
-                .await
-                .ok()
-                .and_then(|m| i64::try_from(m.len()).ok()),
+            size: Some(i64::try_from(size)?),
             format: path
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("jpg")
                 .to_lowercase(),
-        };
-        let slot = (!backdrop || replace_slot).then_some(0);
-        match publish_scraped_image(pool, "Entity", entity_id, slot, &image).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => {
-                warn!("Failed to store local {image_type} image for item {item_id}: {error}");
-                continue;
-            }
-        }
-        if backdrop {
-            if backdrop_tags.is_empty() {
-                backdrop_tags.push(tag);
-            } else {
-                backdrop_tags[0] = tag;
-            }
-        } else {
-            image_tags.insert(image_type.to_string(), tag);
-        }
-        changed = true;
+        });
     }
-    changed
+    // The suffix orders new files only. A user may have reordered existing images.
+    staged.sort_by_key(|image| backdrop_number(Path::new(&image.path)));
+    let Some((tags, backdrops)) = emby_db::repo::images::publish_local_images(
+        pool,
+        entity_id,
+        &staged,
+        replace_local_image_paths,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    *image_tags = tags;
+    *backdrop_tags = backdrops;
+    Ok(true)
 }
 
 pub fn local_image_type(
@@ -256,46 +272,45 @@ pub(super) async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: boo
 /// 计算图片文件的 tag
 const MAX_LOCAL_IMAGE_HASH_BYTES: u64 = 32 * 1024 * 1024;
 
-pub(super) async fn compute_tag(path: &Path) -> String {
+pub(super) async fn compute_tag(path: &Path) -> std::io::Result<(String, u64)> {
     use sha2::{Digest, Sha256};
+    use std::hash::{DefaultHasher, Hash, Hasher};
     use tokio::io::AsyncReadExt;
 
-    if let Ok(mut file) = tokio::fs::File::open(path).await
-        && let Ok(meta) = file.metadata().await
-        && meta.is_file()
-        && meta.len() > 0
-        && meta.len() <= MAX_LOCAL_IMAGE_HASH_BYTES
-    {
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0_u8; 16 * 1024];
-        let mut read_ok = true;
-        loop {
-            match file.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => hasher.update(&buf[..n]),
-                Err(_) => {
-                    read_ok = false;
-                    break;
-                }
-            }
-        }
-        if read_ok {
-            let digest = hasher.finalize();
-            return hex::encode(&digest[..8]);
-        }
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Expected a non-empty artwork file",
+        ));
     }
-
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut h = DefaultHasher::new();
-    path.hash(&mut h);
-    if let Ok(meta) = tokio::fs::metadata(path).await {
-        meta.len().hash(&mut h);
-        if let Ok(modified) = meta.modified()
-            && let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH)
-        {
-            elapsed.as_nanos().hash(&mut h);
+    if meta.len() > MAX_LOCAL_IMAGE_HASH_BYTES {
+        // Keep the existing bounded-I/O policy for unusually large artwork.
+        let mut hash = DefaultHasher::new();
+        path.hash(&mut hash);
+        meta.len().hash(&mut hash);
+        if let Ok(elapsed) = meta.modified()?.duration_since(std::time::UNIX_EPOCH) {
+            elapsed.as_nanos().hash(&mut hash);
         }
+        return Ok((format!("{:016x}", hash.finish()), meta.len()));
     }
-    format!("{:016x}", h.finish())
+    let mut file = tokio::fs::File::open(path).await?.take(meta.len() + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 16 * 1024];
+    let mut total = 0;
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    if total != meta.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Artwork size changed during read",
+        ));
+    }
+    Ok((hex::encode(&hasher.finalize()[..8]), total))
 }

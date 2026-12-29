@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 pub async fn get_movie_recommendations(
     state: Browse,
@@ -16,7 +17,6 @@ pub async fn get_movie_recommendations(
         .filter(|limit| *limit > 0)
         .unwrap_or(20) as i64;
     let mut access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let rating_limit = access.parental_rating_limit;
 
     if let Some(parent_id) = q.parent_id.as_deref() {
         validate_recommendation_parent_id(parent_id)?;
@@ -30,21 +30,7 @@ pub async fn get_movie_recommendations(
     }
 
     let cache_key = if state.media_cache.has_store() {
-        let query_bytes = serde_json::to_vec(&json!({
-            "Query": &q,
-            "TagPolicy": access
-                .tag_visibility_policy
-                .as_ref()
-                .map(|policy| (policy.inclusive, &policy.tags)),
-        }))
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode recommendations cache key: {error}"))
-        })?;
-        format!(
-            "movie-recommendations:v2:{user_id}:rating={rating_limit:?}:query={}:libraries={}",
-            hex::encode(sha2::Sha256::digest(query_bytes)),
-            crate::browse::hash_sorted_id_list(&access.visible_library_ids),
-        )
+        crate::browse::feed_cache_key("movie-recommendations", user_id, &access, &q)?
     } else {
         String::new()
     };
@@ -62,13 +48,13 @@ pub async fn get_movie_recommendations(
 
                 const MAX_CANDIDATE_PEOPLE: usize = 60;
                 let mut candidate_people = Vec::new();
-                let mut seen_people = std::collections::HashSet::new();
+                let mut seen_people = HashSet::new();
                 'collect_people: for source in &source_rows {
                     for person in recommendation_people(&source.people)? {
-                        if !seen_people.insert(person.id) {
+                        if !seen_people.insert((person.id, person.kind)) {
                             continue;
                         }
-                        candidate_people.push((person, source.id));
+                        candidate_people.push((person, source.content_id));
                         if candidate_people.len() >= MAX_CANDIDATE_PEOPLE {
                             break 'collect_people;
                         }
@@ -81,7 +67,9 @@ pub async fn get_movie_recommendations(
                         .iter()
                         .map(|(person, _)| person.id.to_string())
                         .collect();
-                    let batch_limit = (i64::from(category_limit) * item_limit * 4).clamp(100, 600);
+                    let batch_limit = (i64::from(category_limit) * item_limit)
+                        .saturating_mul(4)
+                        .clamp(100, 600);
                     let mut batch_query = ItemQuery {
                         item_type: Some("Movie".into()),
                         collapse_media_versions: true,
@@ -99,25 +87,35 @@ pub async fn get_movie_recommendations(
                             .await?
                             .items;
 
-                    let movies = candidate_movies
-                        .iter()
-                        .map(|movie| Ok((movie, recommendation_people(&movie.people)?)))
-                        .collect::<AppResult<Vec<_>>>()?;
-                    for (person, source_id) in candidate_people {
-                        let rows: Vec<MediaItemRow> = movies
-                            .iter()
-                            .filter(|(movie, cast)| {
-                                movie.id != source_id
-                                    && cast.iter().any(|credit| {
-                                        credit.id == person.id && credit.kind == person.kind
-                                    })
-                            })
+                    // Preserve query ranking within each credit, including a person
+                    // who appears as both actor and director in the source film.
+                    let mut by_credit = HashMap::new();
+                    for movie in &candidate_movies {
+                        for credit in recommendation_people(&movie.people)? {
+                            let key = (credit.id, credit.kind);
+                            if seen_people.contains(&key) {
+                                by_credit.entry(key).or_insert_with(Vec::new).push(movie);
+                            }
+                        }
+                    }
+                    let mut emitted = HashSet::new();
+                    for (person, source_content_id) in candidate_people {
+                        if emitted.contains(&person.id) {
+                            continue;
+                        }
+                        let mut seen = HashSet::from([source_content_id]);
+                        let rows: Vec<MediaItemRow> = by_credit
+                            .remove(&(person.id, person.kind))
+                            .into_iter()
+                            .flatten()
+                            .filter(|movie| seen.insert(movie.content_id))
                             .take(item_limit as usize)
-                            .map(|(movie, _)| (*movie).clone())
+                            .cloned()
                             .collect();
                         if rows.is_empty() {
                             continue;
                         }
+                        emitted.insert(person.id);
                         let items = ItemListOptions {
                             fields: None,
                             ..q.list_options(ItemProjection::Suggestions, false)
@@ -201,22 +199,16 @@ async fn recommendation_source_rows(
     // ID directly can otherwise expose a blocked title through its actor name.
     let mut query = ItemQuery {
         item_type: Some("Movie".into()),
-        ids: Some(ids.clone()),
+        ids: Some(ids),
+        order_by_ids: true,
         collapse_media_versions: true,
-        limit: Some(ids.len() as i64),
         skip_total_count: true,
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    let rows = emby_db::repo::items::query_items(&state.db, &query)
+    Ok(emby_db::repo::items::query_items(&state.db, &query)
         .await?
-        .items;
-    let by_id: std::collections::HashMap<i64, emby_db::models::MediaItemRow> =
-        rows.into_iter().map(|row| (row.id, row)).collect();
-    Ok(ids
-        .into_iter()
-        .filter_map(|id| by_id.get(&id).cloned())
-        .collect())
+        .items)
 }
 
 async fn recommendation_fallback_rows(

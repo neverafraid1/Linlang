@@ -46,10 +46,15 @@ type MoviePage = (StatusCode, HeaderMap, Vec<Value>);
 #[derive(Default)]
 struct MockUpstreamState {
     calls: Mutex<Vec<RecordedCall>>,
+    call_recorded: tokio::sync::Notify,
+    pause_poll: AtomicBool,
+    resume_poll: tokio::sync::Notify,
     device_poll_mode: Mutex<String>, // "pending" | "slow_down" | "ok" | "expired"
     valid_access_token: Mutex<String>,
     valid_refresh_token: Mutex<String>,
     refresh_invalid_grant: AtomicBool,
+    pause_refresh: AtomicBool,
+    resume_refresh: tokio::sync::Notify,
     scrobble_stop_409: AtomicBool,
     scrobble_start_429: AtomicBool,
     trakt_shows_missing_seasons: AtomicBool,
@@ -132,6 +137,27 @@ impl MockUpstreamState {
                 .map(ToString::to_string),
             body,
         });
+        self.call_recorded.notify_one();
+    }
+
+    async fn wait_for_calls(&self, path: &str, target: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let count = self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.path == path)
+                .count();
+            if count >= target {
+                return;
+            }
+            // Only wait on a notification, never on a database future.
+            tokio::time::timeout_at(deadline, self.call_recorded.notified())
+                .await
+                .unwrap_or_else(|_| panic!("Expected {target} calls to {path}, got {count}"));
+        }
     }
 
     fn check_bearer(&self, headers: &HeaderMap) -> bool {
@@ -177,6 +203,9 @@ async fn spawn_mock_upstream(
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
                     st.record("/oauth/device/token", &HashMap::new(), &headers, body);
+                    if st.pause_poll.swap(false, Ordering::SeqCst) {
+                        st.resume_poll.notified().await;
+                    }
                     let mode = st.device_poll_mode.lock().unwrap().clone();
                     match mode.as_str() {
                         "pending" => (
@@ -218,6 +247,9 @@ async fn spawn_mock_upstream(
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
                     st.record("/oauth/token", &HashMap::new(), &headers, body.clone());
+                    if st.pause_refresh.load(Ordering::SeqCst) {
+                        st.resume_refresh.notified().await;
+                    }
                     if st.refresh_invalid_grant.load(Ordering::SeqCst) {
                         return (
                             StatusCode::BAD_REQUEST,
@@ -680,6 +712,13 @@ async fn build_scrobble_test_app_with_debounce(
     (app, pool, trakt_mock, ducklog_mock)
 }
 
+async fn advance_poll_window() {
+    // Advance only the protocol timer, outside HTTP and PostgreSQL requests.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_scrobble_device_oauth_authz_and_disconnect() {
@@ -764,7 +803,7 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
     );
 
     // Wait past initial 1s interval -> upstream returns 429 slow_down -> interval bumps to >=6s.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    advance_poll_window().await;
     let slow_poll: Value = app
         .post("/Linlang/Scrobble/ducklog/DevicePoll")
         .header("X-Emby-Authorization", emby_auth_header(&user_token))
@@ -779,7 +818,6 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
 
     // Re-start clean flow and complete authorization.
     *ducklog_mock.device_poll_mode.lock().unwrap() = "ok".into();
-    tokio::time::sleep(Duration::from_millis(100)).await;
     // Disconnect clears pending flow cleanly, then initiate fresh flow.
     let _ = app
         .post("/Linlang/Scrobble/ducklog/Disconnect")
@@ -793,16 +831,36 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
         .send()
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let ok_poll: Value = app
-        .post("/Linlang/Scrobble/ducklog/DevicePoll")
-        .header("X-Emby-Authorization", emby_auth_header(&user_token))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    advance_poll_window().await;
+    ducklog_mock.pause_poll.store(true, Ordering::SeqCst);
+    let poll = async || {
+        app.post_auth("/Linlang/Scrobble/ducklog/DevicePoll", &user_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let mut first = std::pin::pin!(poll());
+    tokio::select! {
+        _ = ducklog_mock.wait_for_calls("/oauth/device/token", 2) => {}
+        _ = &mut first => panic!("expected the upstream poll to be paused"),
+    }
+    advance_poll_window().await;
+    assert_eq!(poll().await["Status"], "pending");
+    ducklog_mock.resume_poll.notify_one();
+    let ok_poll = first.await;
+    assert_eq!(
+        ducklog_mock
+            .calls_snapshot()
+            .iter()
+            .filter(|c| c.path == "/oauth/device/token")
+            .count(),
+        2
+    );
     assert_eq!(ok_poll["Status"], "authorized");
     assert_eq!(ok_poll["RemoteUsername"], "remote-ducklog-user");
 
@@ -853,7 +911,7 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
 #[tokio::test]
 #[ignore]
 async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
-    let (app, pool, trakt_mock, ducklog_mock) = build_scrobble_test_app().await;
+    let (mut app, pool, trakt_mock, ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let (user_id, token, _) = app
         .create_and_login_user(&pool, &format!("sc_rt_{suffix}"), false)
@@ -889,7 +947,7 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
             .send()
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        advance_poll_window().await;
         let poll: Value = app
             .post(&format!("/Linlang/Scrobble/{provider}/DevicePoll"))
             .header("X-Emby-Authorization", emby_auth_header(&token))
@@ -948,22 +1006,30 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
 
     // Play movie: Start -> Pause -> Unpause -> Stop (409 on DuckLog treated idempotently).
     ducklog_mock.scrobble_stop_409.store(true, Ordering::SeqCst);
-    for (path, payload) in [
+    for (path, payload, expected_path, count) in [
         (
             "/Sessions/Playing",
             json!({ "ItemId": movie_id.to_string(), "PositionTicks": 0, "PlaySessionId": "p1" }),
+            "/scrobble/start",
+            1,
         ),
         (
             "/Sessions/Playing/Progress",
             json!({ "ItemId": movie_id.to_string(), "PositionTicks": 40_800_000_000i64, "IsPaused": true, "PlaySessionId": "p1" }),
+            "/scrobble/pause",
+            1,
         ),
         (
             "/Sessions/Playing/Progress",
             json!({ "ItemId": movie_id.to_string(), "PositionTicks": 41_000_000_000i64, "IsPaused": false, "PlaySessionId": "p1" }),
+            "/scrobble/start",
+            2,
         ),
         (
             "/Sessions/Playing/Stopped",
             json!({ "ItemId": movie_id.to_string(), "PositionTicks": 80_000_000_000i64, "PlaySessionId": "p1" }),
+            "/scrobble/stop",
+            1,
         ),
     ] {
         let r = app
@@ -976,7 +1042,8 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         // Allow each distinct transition to dispatch before the next arrives so
         // same-session pause/unpause coalescing does not collapse the test steps.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        trakt_mock.wait_for_calls(expected_path, count).await;
+        ducklog_mock.wait_for_calls(expected_path, count).await;
     }
 
     // Play excluded movie -> must produce ZERO calls for TMDB 999001.
@@ -1014,8 +1081,9 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 
-    // Allow async dispatcher to drain.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    trakt_mock.wait_for_calls("/sync/favorites", 1).await;
+    ducklog_mock.wait_for_calls("/sync/favorites", 1).await;
+    app.drain_scrobble().await;
 
     for (label, mock, expected_key) in [
         ("trakt", &trakt_mock, TEST_TRAKT_CLIENT_ID),
@@ -1090,6 +1158,143 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         .find(|l| l["Action"] == "scrobble.stop")
         .expect("stop log entry");
     assert_eq!(stop_log["Success"], true);
+    assert_options_preserve_hidden_exclusions(&app, &pool, user_id, &token, lib_main, lib_excl)
+        .await;
+}
+
+async fn assert_options_preserve_hidden_exclusions(
+    app: &TestApp,
+    pool: &PgPool,
+    user: Uuid,
+    token: &str,
+    visible: i64,
+    hidden: i64,
+) {
+    let (_, admin, _) = app
+        .create_and_login_user(pool, &format!("sc_admin_{}", Uuid::new_v4()), true)
+        .await;
+    let change_scope = async |all: bool| {
+        let response = app
+            .post_auth(&format!("/Users/{user}/Policy"), &admin)
+            .json(&json!({"EnableAllFolders": all, "EnabledFolders": [visible.to_string()]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    };
+    let status = async || {
+        app.get_auth("/Linlang/Scrobble/trakt/Status", token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    change_scope(false).await;
+    let restricted = status().await;
+    assert_eq!(restricted["ExcludedLibraryIds"], json!([]));
+    // The system BoxSets folder remains visible under an explicit folder allow list.
+    let available = restricted["AvailableLibraries"].as_array().unwrap();
+    let ids: Vec<i64> = available
+        .iter()
+        .map(|lib| lib["Id"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(ids.contains(&visible));
+    assert!(!ids.contains(&hidden));
+    for lib in emby_db::repo::libraries::get_all(pool).await.unwrap() {
+        if lib.id != visible && ids.contains(&lib.id) {
+            assert!(emby_db::repo::libraries::is_system_boxsets_library(&lib));
+        }
+    }
+    let mut options = json!({
+        "Enabled":true, "ScrobbleEnabled":true, "SyncManualPlaystate":true,
+        "SyncFavorites":false, "SyncCollection":true, "ImportWatchedEnabled":true,
+        "ImportPlaybackProgress":true, "SkipUnwatchedImport":true,
+        "ExcludedLibraryIds": restricted["ExcludedLibraryIds"]
+    });
+    let save = async |options: &Value| {
+        app.post_auth("/Linlang/Scrobble/trakt/Options", token)
+            .json(options)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(save(&options).await, StatusCode::NO_CONTENT);
+    let saved = scrobble::get(pool, user, "trakt").await.unwrap().unwrap();
+    assert_eq!(saved.excluded_library_ids, [hidden]);
+    assert!(!saved.sync_favorites);
+    assert_eq!(save(&options).await, StatusCode::NO_CONTENT);
+    assert_eq!(
+        scrobble::get(pool, user, "trakt")
+            .await
+            .unwrap()
+            .unwrap()
+            .binding_version,
+        saved.binding_version
+    );
+    options["ExcludedLibraryIds"] = json!([hidden.to_string()]);
+    assert_eq!(save(&options).await, StatusCode::FORBIDDEN);
+    change_scope(true).await;
+    assert_eq!(
+        status().await["ExcludedLibraryIds"],
+        json!([hidden.to_string()])
+    );
+}
+
+async fn assert_refresh_outlives_manual_sync_caller(app: &TestApp, pool: &PgPool, user: Uuid) {
+    use emby_app::scrobble::{ScrobbleAccounts, ScrobbleState};
+    let mock = MockUpstreamState::new("expired-elsewhere", "single-use");
+    mock.pause_refresh.store(true, Ordering::SeqCst);
+    let url = spawn_mock_upstream("trakt", Arc::clone(&mock)).await;
+    let mut overrides = ScrobbleRuntimeOverrides::default();
+    overrides.endpoints.insert(
+        ScrobbleProvider::Trakt,
+        ScrobbleEndpointOverride {
+            api_base_url: url.clone(),
+            auth_base_url: url,
+            client_id: Some(TEST_TRAKT_CLIENT_ID.into()),
+        },
+    );
+    let service = ScrobbleAccounts {
+        context: app.state.scrobble_context(),
+        scrobble: Arc::new(ScrobbleState::new_with_overrides(overrides)),
+    };
+    let before = scrobble::upsert_tokens(
+        pool,
+        user,
+        "trakt",
+        None,
+        "expires",
+        "single-use",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut caller = Box::pin(service.import(user, ScrobbleProvider::Trakt, true));
+    tokio::select! {
+        _ = mock.wait_for_calls("/oauth/token", 1) => {}
+        _ = &mut caller => panic!("refresh must block on the upstream reply"),
+    }
+    drop(caller);
+    mock.resume_refresh.notify_one();
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(Duration::from_secs(5))
+            .await
+    );
+    let after = scrobble::get(pool, user, "trakt").await.unwrap().unwrap();
+    assert_eq!(after.binding_version, before.binding_version);
+    assert_ne!(after.refresh_token, "single-use");
+    assert_eq!(
+        after.refresh_token,
+        *mock.valid_refresh_token.lock().unwrap()
+    );
+    assert!(after.last_sync_at.is_some());
 }
 
 #[tokio::test]
@@ -1503,6 +1708,8 @@ async fn test_scrobble_sync_pagination_resume_protection_and_token_refresh() {
         "invalid_grant must auto-disable account"
     );
     assert!(disabled_acc.last_error.is_some());
+
+    assert_refresh_outlives_manual_sync_caller(&app, &pool, user_id).await;
 }
 
 #[tokio::test]
@@ -1806,7 +2013,6 @@ impl ImportFixture {
             "trakt",
             self.binding,
             &reverse_import_options(),
-            true,
         )
         .await
         .unwrap();
@@ -1868,24 +2074,14 @@ async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
         .fetch_one(&mut *deletion)
         .await
         .unwrap();
-    // The only other connection is the one the remote write will use.
-    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&pool)
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *deletion)
         .await
         .unwrap();
     let delete = async {
-        loop {
-            let waiting: bool =
-                sqlx::query_scalar("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
-                    .bind(writer_pid)
-                    .fetch_one(&mut *deletion)
-                    .await
-                    .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::common::wait_for_blocked_query(&mut deletion, blocker)
+            .await
+            .unwrap();
         // Fail immediately if the writer already holds the child row.
         sqlx::query("SELECT 1 FROM user_scrobble_accounts WHERE user_id = $1 FOR UPDATE NOWAIT")
             .bind(user)
@@ -1900,11 +2096,7 @@ async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
         deletion.commit().await.unwrap();
     };
     let write = scrobble::apply_remote_watched_batch(&pool, user, "trakt", binding, &updates);
-    let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(delete, write)
-    })
-    .await
-    .expect("writer and deletion must finish without a deadlock");
+    let ((), result) = tokio::join!(delete, write);
     assert!(matches!(result, Err(BindingWriteError::StaleBinding)));
 }
 
@@ -1928,7 +2120,6 @@ async fn terminal_oauth_error_invalidates_pending_options_update() {
         "trakt",
         f.binding,
         &reverse_import_options(),
-        false,
     )
     .await;
     assert!(matches!(stale, Err(BindingWriteError::StaleBinding)));
@@ -2236,6 +2427,25 @@ async fn test_scrobble_partial_pages_and_unknown_ids_never_prove_absence() {
         .unwrap();
     f.enable_reverse_import().await;
 
+    // An invalid page size does not establish that a short page is complete.
+    for limit in ["broken", "0"] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-pagination-limit", limit.parse().unwrap());
+        f.trakt
+            .movie_pages
+            .lock()
+            .unwrap()
+            .push_back((StatusCode::OK, headers, vec![]));
+        assert_eq!(f.import().await, StatusCode::BAD_GATEWAY);
+        assert!(f.playback(played).await.played);
+        let account = scrobble::get(&f.pool, f.user_id, "trakt")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.last_activities, json!({}));
+        assert_eq!(account.last_etags, json!({}));
+    }
+
     // Page two is short and omits both totals. Page three still must be requested.
     f.trakt.queue_movie_page(
         StatusCode::OK,
@@ -2433,7 +2643,7 @@ async fn test_scrobble_mixed_304_restarts_only_once_without_validators() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_429() {
-    let (app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
+    let (mut app, pool, trakt_mock, _ducklog_mock) = build_scrobble_test_app().await;
     let suffix = Uuid::new_v4().simple().to_string();
     let (user_id, token, _) = app
         .create_and_login_user(&pool, &format!("sc_seek_{suffix}"), false)
@@ -2485,7 +2695,7 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    trakt_mock.wait_for_calls("/scrobble/start", 1).await;
 
     // 2. Steady heartbeats (< 30s drift from expected elapsed ticks) -> must NOT spam scrobble.
     for ticks in [5_000_000_i64, 15_000_000_i64] {
@@ -2503,18 +2713,6 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
             .unwrap();
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let start_calls_before_seek: Vec<RecordedCall> = trakt_mock
-        .calls_snapshot()
-        .into_iter()
-        .filter(|c| c.path == "/scrobble/start")
-        .collect();
-    assert_eq!(
-        start_calls_before_seek.len(),
-        1,
-        "steady <30s heartbeats must not dispatch extra /scrobble/start"
-    );
-
     // 3. Seek forward > 30s to 600s (60.0% of 1000s runtime) -> dispatches /scrobble/start with 60%.
     let r = app
         .post("/Sessions/Playing/Progress")
@@ -2529,7 +2727,7 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    trakt_mock.wait_for_calls("/scrobble/start", 2).await;
 
     let start_calls_after_seek: Vec<RecordedCall> = trakt_mock
         .calls_snapshot()
@@ -2553,16 +2751,6 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(
-        trakt_mock
-            .calls_snapshot()
-            .iter()
-            .filter(|c| c.path == "/scrobble/start")
-            .count(),
-        2
-    );
-
     // 5. Upstream 429 on Progress keepalive/seek backs off subsequent Progress for 10m
     //    without polluting account.last_error in PostgreSQL.
     trakt_mock.scrobble_start_429.store(true, Ordering::SeqCst);
@@ -2579,23 +2767,7 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert_eq!(
-        trakt_mock
-            .calls_snapshot()
-            .iter()
-            .filter(|c| c.path == "/scrobble/start")
-            .count(),
-        3
-    );
-    let acct = scrobble::get(&pool, user_id, "trakt")
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        acct.last_error.is_none(),
-        "429 on Progress keepalive must not pollute last_error in DB"
-    );
+    trakt_mock.wait_for_calls("/scrobble/start", 3).await;
 
     // Another seek during the 10-minute backoff window is skipped before hitting upstream.
     let r = app
@@ -2611,15 +2783,25 @@ async fn test_scrobble_playback_progress_seek_dispatches_start_and_backs_off_on_
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    app.drain_scrobble().await;
+    let sent: Vec<_> = trakt_mock
+        .calls_snapshot()
+        .into_iter()
+        .filter(|call| call.path == "/scrobble/start")
+        .map(|call| call.body["progress"].as_f64().unwrap())
+        .collect();
     assert_eq!(
-        trakt_mock
-            .calls_snapshot()
-            .iter()
-            .filter(|c| c.path == "/scrobble/start")
-            .count(),
-        3,
-        "backed-off Progress must skip upstream HTTP request"
+        sent,
+        [0.0, 60.0, 10.0],
+        "steady or backed-off progress reached upstream"
+    );
+    let acct = scrobble::get(&pool, user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        acct.last_error.is_none(),
+        "429 on Progress cannot overwrite last_error"
     );
 }
 
@@ -2768,7 +2950,8 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
         .library_events()
         .emit_scrobble_library_items(lib_id, vec![newly_added_paused]);
 
-    // Wait for 80ms sliding debounce + background targeted pull.
+    trakt_mock.wait_for_calls("/sync/playback/movies", 1).await;
+    // Check the committed playstate of both items after the targeted fetch.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let w = emby_db::repo::playstate::get(&pool, user_id, newly_added_watched)
@@ -2786,7 +2969,7 @@ async fn test_scrobble_debounced_library_scan_pulls_old_remote_state_onto_new_it
             tokio::time::Instant::now() < deadline,
             "timed out waiting for debounced post-scan scrobble pull"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::task::yield_now().await;
     }
 
     // 1. Newly added movies automatically received watched & resume state without ETag 304 blocking!
@@ -3007,7 +3190,7 @@ async fn test_scrobble_multi_episode_episode_ids_and_trakt_collection_specs() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    trakt_mock.wait_for_calls("/scrobble/start", 2).await;
     let r = app
         .post("/Sessions/Playing/Stopped")
         .header("X-Emby-Authorization", emby_auth_header(&token))
@@ -3021,7 +3204,7 @@ async fn test_scrobble_multi_episode_episode_ids_and_trakt_collection_specs() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    trakt_mock.wait_for_calls("/sync/history", 1).await;
 
     let calls = trakt_mock.calls_snapshot();
     let single_start = calls

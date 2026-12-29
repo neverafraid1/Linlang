@@ -401,7 +401,7 @@ function LibraryFoldersModal({
   async function handleRemove(entry: MediaPathInfo) {
     const ok = await confirm({
       title: '移除目录',
-      description: `从媒体库移除 ${entry.Path}，不会删除磁盘文件。`,
+      description: `从媒体库移除 ${entry.Path}。仅由该目录收录的版本将下架，服务器托管的对应上传字幕也会删除。源媒体、同目录字幕和观看记录均保留。`,
       confirmLabel: '移除',
       danger: true,
     })

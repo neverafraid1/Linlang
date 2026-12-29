@@ -11,6 +11,15 @@ pub struct VisibilityPolicy<'a> {
     pub tag_blocking_mode_inclusive: bool,
 }
 
+impl VisibilityPolicy<'_> {
+    pub fn is_restricted(self) -> bool {
+        self.parental_rating_limit.is_some()
+            || self
+                .blocked_tags
+                .is_some_and(|tags| tags.iter().any(|tag| !tag.trim().is_empty()))
+    }
+}
+
 /// Normalizes user policy tags (`BlockedTags`) to match
 /// `linlang_normalized_text_array(tags)` in PostgreSQL (trimmed + lowercase,
 /// empty entries discarded). Returns `None` when no effective tags remain.

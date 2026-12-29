@@ -133,6 +133,26 @@ impl QueryPlan<'_> {
                 Expr::col(("version", "entity_id")).equals(("media_items", "id")),
             );
         }
+        if let Some(ids) = self.q.ordered_ids() {
+            // Project IDs and positions together. A single array bind avoids
+            // both a long CASE expression and an array scan for every row.
+            let mut seen = std::collections::HashSet::with_capacity(ids.len());
+            let ids: Vec<_> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+            let len = ids.len() as i64;
+            let input = Query::select()
+                .expr_as(Expr::cust_with_values("unnest($1::bigint[])", [ids]), "id")
+                .expr_as(
+                    Expr::cust_with_values("generate_series(1, $1::bigint)", [len]),
+                    "pos",
+                )
+                .take();
+            select.join_subquery(
+                JoinType::InnerJoin,
+                input,
+                "requested",
+                Expr::col(("requested", "id")).equals(("version", "id")),
+            );
+        }
         if self.q.collection_id.is_some() {
             select.join_as(
                 JoinType::InnerJoin,
@@ -440,29 +460,34 @@ fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral
     }
 }
 
-// Rank within each group before applying presentation order. Pin positions
-// take precedence over the usual preference for a version with known runtime.
-fn representatives(sql: &str, pinned: bool) -> String {
-    let priority = if pinned {
-        "_v_pin_rank ASC, _v_pin_pos ASC, "
-    } else {
-        ""
-    };
-    format!("SELECT DISTINCT ON (_version_group) * FROM ({sql}) AS version_candidates
-             ORDER BY _version_group, {priority}CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, _selected_version_id ASC")
+const VERSION_ORDER: &str =
+    "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, _selected_version_id ASC";
+
+fn representatives(sql: &str, order: &str) -> String {
+    format!(
+        "SELECT DISTINCT ON (_version_group) * FROM ({sql}) AS version_candidates
+             ORDER BY _version_group, {order}"
+    )
 }
 
 fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
     let mut candidates = plan.filtered_select(true);
     candidate_columns(&mut candidates, plan, false);
     let pool = plan.virtual_pool();
+    // Select the virtual pool by its rule before applying client order.
+    let reorder_pool = plan.q.virtual_rule.is_some() && plan.q.ordered_ids().is_some();
+    if reorder_pool {
+        candidates.expr_as(Expr::col(("requested", "pos")), "_requested_pos");
+    }
     if let Some(vr) = pool {
         project_pool(&mut candidates, vr);
     }
     let (sql, mut values) = candidates.build(PostgresQueryBuilder);
-    let groups = representatives(&sql, pool.is_some());
     let direction = plan.sort.primary_direction.sql();
     let order = |prefix| {
+        if reorder_pool {
+            return format!("{prefix}_requested_pos ASC");
+        }
         if let Some(vr) = pool.filter(|vr| !vr.has_explicit_client_sort) {
             virtual_pool_order_sql(vr, &plan.terms, prefix, direction)
         } else {
@@ -471,12 +496,23 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
     };
     let source = if let Some(vr) = pool {
         let rank = virtual_pool_order_sql(vr, &plan.terms, "", direction);
+        // A BoxSet's cap counts distinct content. Choose its highest-ranked
+        // copy before applying the cap, including an explicitly pinned copy.
+        let groups = if plan.q.group_virtual_pool_by_content {
+            representatives(&sql, &rank)
+        } else {
+            representatives(
+                &sql,
+                &format!("_v_pin_rank ASC, _v_pin_pos ASC, {VERSION_ORDER}"),
+            )
+        };
         let cap = vr
             .max_pool_items
             .map(|n| format!(" LIMIT {}", bind(&mut values, Ord::max(n, 0))))
             .unwrap_or_default();
         format!("(SELECT * FROM ({groups}) AS pool_all ORDER BY {rank}{cap}) AS bounded_pool")
     } else {
+        let groups = representatives(&sql, VERSION_ORDER);
         format!("({groups}) AS version_groups")
     };
     let count = if plan.window {
@@ -518,6 +554,7 @@ const MAX_DATE_PLAYED_TOP_N_WINDOW: i64 = 500;
 pub(super) fn can_use_date_played_desc_top_n(q: &ItemQuery, sort_spec: &SortSpec) -> bool {
     if q.force_empty
         || q.user_id.is_none()
+        || q.ordered_ids().is_some()
         || !q.skip_total_count
         || q.virtual_rule.is_some()
         || q.is_played == Some(false)
@@ -550,7 +587,7 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
         candidates.and_where(filters::played_condition(plan, uid));
     }
     let (sql, mut values) = candidates.build(PostgresQueryBuilder);
-    let matched = representatives(&sql, false);
+    let matched = representatives(&sql, VERSION_ORDER);
     let user = bind(&mut values, uid);
     let mut flags = String::new();
     if q.is_played == Some(true) && !folders {

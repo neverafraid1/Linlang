@@ -12,15 +12,7 @@ pub struct ForgotPasswordPinBody {
     pin: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase", deny_unknown_fields)]
-struct StoredPasswordResetPin {
-    pin: String,
-    user_ids: [Uuid; 1],
-    expiration_date: chrono::DateTime<chrono::Utc>,
-    #[serde(default)]
-    failed_attempts: u8,
-}
+use emby_db::repo::users::StoredPasswordResetPin;
 
 // Exceeds a single IP's 5-attempt lockout threshold (`LOGIN_ACCOUNT_MAX_FAILURES`)
 // so one brute-forcing remote IP receives `429 Too Many Requests` without burning
@@ -44,13 +36,8 @@ fn password_reset_pin_matches(expected: &str, entered: &str) -> bool {
 }
 
 fn parse_stored(raw: &str) -> AppResult<StoredPasswordResetPin> {
-    let entry: StoredPasswordResetPin = serde_json::from_str(raw)
-        .map_err(|_| AppError::InternalError("Invalid password reset record".into()))?;
-    if entry.pin.len() != 6
-        || !entry.pin.bytes().all(|b| b.is_ascii_digit())
-        || entry.user_ids[0].is_nil()
-        || entry.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS
-    {
+    let entry = StoredPasswordResetPin::decode(raw)?;
+    if entry.failed_attempts >= PASSWORD_RESET_MAX_ATTEMPTS {
         return Err(AppError::InternalError(
             "Invalid password reset record".into(),
         ));
@@ -76,17 +63,23 @@ pub async fn redeem_forgot_password_pin(
 ) -> AppResult<Value> {
     run(state, ip, ResetAction::Redeem(body)).await
 }
+pub(super) async fn owner(state: &Users) -> AppResult<tokio::sync::SemaphorePermit<'_>> {
+    state
+        .reset_owner
+        .acquire()
+        .await
+        .map_err(|_| AppError::ServiceUnavailable("Password reset unavailable".into()))
+}
+
 async fn run(state: Users, rate_limit_ip: Option<IpAddr>, action: ResetAction) -> AppResult<Value> {
     state
+        .accounts
         .jobs
         .clone()
         .run_owned(async move {
             // The service has one reset record and one corresponding file. Keep their
             // mutation order identical, including after an HTTP disconnect.
-            let _owner =
-                state.reset_owner.acquire().await.map_err(|_| {
-                    AppError::ServiceUnavailable("Password reset unavailable".into())
-                })?;
+            let _owner = owner(&state).await?;
             if let Some(ip) = rate_limit_ip {
                 state
                     .login_rate_limiter
@@ -172,9 +165,18 @@ async fn issue(state: &Users, body: ForgotPasswordBody) -> AppResult<Value> {
         "Linlang password reset PIN: {pin}\nExpires: {}\n",
         emby_date(expiration)
     );
-    tokio::fs::write(&pin_file, contents)
-        .await
-        .map_err(|e| AppError::InternalError(format!("Write password reset PIN failed: {e}")))?;
+    // Publish one complete, private file; never follow an existing symlink.
+    let dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(contents.as_bytes())?;
+        temp.persist(pin_file)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("Password reset file task failed: {e}")))?
+    .map_err(|e| AppError::InternalError(format!("Write password reset PIN failed: {e}")))?;
 
     Ok(json!({
         "Action": "PinCode",
@@ -188,7 +190,7 @@ async fn redeem(
     body: ForgotPasswordPinBody,
 ) -> AppResult<Value> {
     let entered_pin = body.pin.as_deref().map(str::trim).unwrap_or_default();
-    let mut reset_user_ids: Vec<Uuid> = Vec::new();
+    let mut reset_user = None;
     let result = emby_db::repo::users::redeem_password_reset_pin_state(
         &state.accounts.db,
         |raw| -> AppResult<_> {
@@ -209,14 +211,14 @@ async fn redeem(
                     emby_db::repo::users::PasswordResetRedeemDecision::FailedUpdate(encoded),
                 );
             }
-            let target_ids = stored.user_ids.to_vec();
-            reset_user_ids = target_ids.clone();
-            Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPasswords(target_ids))
+            let [target] = stored.user_ids;
+            reset_user = Some(target);
+            Ok(emby_db::repo::users::PasswordResetRedeemDecision::ClearPassword(target))
         },
     )
     .await;
     // A lost commit acknowledgement also requires cache eviction.
-    for user_id in reset_user_ids {
+    if let Some(user_id) = reset_user {
         evict_cached_user_sessions(state, user_id).await;
     }
     match result? {
@@ -238,7 +240,7 @@ async fn redeem(
             remove_password_reset_file(state).await;
             Ok(json!({ "Success": false, "UsersReset": [] }))
         }
-        emby_db::repo::users::PasswordResetRedeemResult::ResetUsers(users_reset) => {
+        emby_db::repo::users::PasswordResetRedeemResult::ResetUser(name) => {
             if let Some(ip) = rate_limit_ip {
                 state
                     .login_rate_limiter
@@ -247,12 +249,12 @@ async fn redeem(
             remove_password_reset_file(state).await;
             Ok(json!({
                 "Success": true,
-                "UsersReset": users_reset
+                "UsersReset": [name]
             }))
         }
     }
 }
-async fn remove_password_reset_file(state: &Users) {
+pub(super) async fn remove_password_reset_file(state: &Users) {
     let path = state.data_dir.join("passwordreset.txt");
     if let Err(error) = tokio::fs::remove_file(&path).await
         && error.kind() != std::io::ErrorKind::NotFound

@@ -130,64 +130,101 @@ pub async fn generate_and_apply_cover(
     let overrides = params.overrides.validated()?;
     let rendered = render_for_descriptor(state, &descriptor, cfg, Some(&overrides)).await?;
 
-    apply_rendered_cover(
-        state,
-        &descriptor,
-        rendered,
-        params.save_config.then_some(&overrides),
-    )
-    .await
+    let action = CoverAction::Generate(params.save_config.then(|| Box::new(overrides)));
+    match apply_rendered_cover(state, &descriptor, rendered, action).await? {
+        CoverPublication::Generated(result) => Ok(result),
+        CoverPublication::Skipped(..) => Err(AppError::InternalError(
+            "Unexpected skipped single cover".into(),
+        )),
+    }
+}
+
+pub(crate) enum CoverAction {
+    Generate(Option<Box<CoverOverrideParams>>),
+    Batch { force: bool },
+}
+
+pub(crate) enum CoverPublication {
+    Generated(GeneratedCoverOutcome),
+    Skipped(BatchItemStatus, Option<String>),
 }
 
 pub(crate) async fn apply_rendered_cover(
     state: &ImageStore,
     descriptor: &TargetDescriptor,
     rendered: RenderedCover,
-    save_overrides: Option<&CoverOverrideParams>,
-) -> AppResult<GeneratedCoverOutcome> {
+    action: CoverAction,
+) -> AppResult<CoverPublication> {
     let owner_type = match descriptor.kind {
         CoverTargetKind::Library => "Library",
         CoverTargetKind::Collection => "Collection",
     };
-
-    // Do not replace the image if settings became unreadable during rendering.
+    let id = descriptor.target_id;
+    let target_key = descriptor.target_key.clone();
+    // Reject malformed settings before creating a blob. Concurrent edits are
+    // checked again at publication, under the same lock as config changes.
     load_config(state).await?;
-    let image_tag = crate::image_store::save_imported_image_with_tag(
-        state,
-        owner_type,
-        descriptor.target_id,
-        "Primary",
-        Some(0),
-        &rendered.bytes,
-        Some(rendered.content_type),
-    )
-    .await?;
-
-    let generated_at = Utc::now().to_rfc3339();
-    save_config(state, |latest_cfg| {
-        let entry = latest_cfg
-            .targets
-            .entry(descriptor.target_key.clone())
-            .or_default();
-        if let Some(ov) = save_overrides {
-            merge_override_params_into_target_config(entry, ov);
+    let jobs = state.jobs.clone();
+    let state = state.clone();
+    jobs.run_owned(async move {
+        let image = state
+            .stage_primary_image(&rendered.bytes, rendered.content_type)
+            .await?;
+        let previous = {
+            let _guard = config_lock().lock().await;
+            let tx = emby_db::begin_tx(&state.db).await?;
+            let raw =
+                emby_db::repo::settings::get_locked_tx(&tx, COVER_GENERATOR_SETTING_KEY).await?;
+            let mut cfg = parse_persisted_config(raw.as_deref())?;
+            let previous =
+                emby_db::repo::images::lock_owner_image_tx(&tx, owner_type, id, &image).await?;
+            if let CoverAction::Batch { force } = action
+                && let Some(status) = cfg.batch_skip_status(
+                    &target_key,
+                    previous.as_ref().map(|(_, tag)| tag.as_str()),
+                    force,
+                )
+            {
+                tx.rollback().await?;
+                return Ok(CoverPublication::Skipped(
+                    status,
+                    previous.map(|(_, tag)| tag),
+                ));
+            }
+            let entry = cfg.targets.entry(target_key.clone()).or_default();
+            if let CoverAction::Generate(Some(overrides)) = action {
+                merge_override_params_into_target_config(entry, &overrides);
+            }
+            entry.last_generated_tag = Some(image.tag.clone());
+            entry.last_generated_at = Some(Utc::now().to_rfc3339());
+            let serialized = encode_config(&cfg.normalized())?;
+            if !previous
+                .as_ref()
+                .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag)
+            {
+                emby_db::repo::images::replace_locked_owner_image_tx(&tx, owner_type, id, &image)
+                    .await?;
+            }
+            emby_db::repo::settings::set_tx(&tx, COVER_GENERATOR_SETTING_KEY, &serialized).await?;
+            tx.commit().await?;
+            previous
+        };
+        state.media_cache.invalidate_media_read_cache().await;
+        state.broadcast_image_change(id);
+        if let Some((path, _)) = previous
+            && path != image.path
+        {
+            crate::image_store::remove_unreferenced_image_paths(&state, &[path]).await;
         }
-        entry.last_generated_tag = Some(image_tag.clone());
-        entry.last_generated_at = Some(generated_at);
-        Ok(true)
+        Ok(CoverPublication::Generated(GeneratedCoverOutcome {
+            target_key,
+            image_tag: image.tag,
+            width: rendered.width,
+            height: rendered.height,
+            palette_hex: rendered.palette_hex,
+        }))
     })
-    .await?;
-
-    state.media_cache.invalidate_media_read_cache().await;
-    state.broadcast_image_change(descriptor.target_id);
-
-    Ok(GeneratedCoverOutcome {
-        target_key: descriptor.target_key.clone(),
-        image_tag,
-        width: rendered.width,
-        height: rendered.height,
-        palette_hex: rendered.palette_hex,
-    })
+    .await
 }
 
 fn merge_override_params_into_target_config(

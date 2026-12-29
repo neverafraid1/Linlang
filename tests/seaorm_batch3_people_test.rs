@@ -212,7 +212,14 @@ async fn check_writes(pool: PgPool) -> Result<()> {
         .await?,
         ConditionalLocalImageUpdate::Updated(Some("upload".into()))
     );
-    people::clear_missing_local_image(&pool, "actor", "upload").await?;
+    let fresh = people::get_by_id(&pool, id).await?.unwrap();
+    assert!(
+        !people::clear_missing_local_image(&pool, "actor", "upload", fresh.date_modified).await?
+    );
+    people::set_local_image_by_id(&pool, id, "fresh", "new").await?;
+    assert!(
+        !people::clear_missing_local_image(&pool, "actor", "fresh", fresh.date_modified).await?
+    );
     assert_eq!(
         people::clear_local_image_by_id(&pool, id).await?.as_deref(),
         Some("fresh")
@@ -227,6 +234,7 @@ async fn check_writes(pool: PgPool) -> Result<()> {
 
     let original = items::get_by_id(&pool, version).await?.unwrap();
     assert!(original.people[1].get("PrimaryImageTag").is_none());
+    check_superseded_person_refresh(&pool, &stale[0], writer.id).await?;
     // A contradictory provider binding must leave both title and credits intact.
     let bad = items::MediaItemUpdate {
         name: Some("Changed".into()),
@@ -239,6 +247,60 @@ async fn check_writes(pool: PgPool) -> Result<()> {
     ));
     let after = items::get_by_id(&pool, version).await?.unwrap();
     assert_eq!((after.name, after.people), (original.name, original.people));
+    Ok(())
+}
+
+async fn check_superseded_person_refresh(
+    pool: &PgPool,
+    first: &people::PortraitSnapshot,
+    id: i64,
+) -> Result<()> {
+    let claimed = people::get_by_id(pool, id).await?.unwrap();
+    sqlx::query("UPDATE people SET metadata_refresh_attempted_at = NOW() - INTERVAL '2 hours' WHERE id = $1")
+        .bind(id).execute(pool).await?;
+    let retry =
+        people::claim_metadata_refreshes(pool, std::slice::from_ref(&first.identity_key)).await?;
+    assert_eq!(retry.len(), 1);
+    let empty = json!([]);
+    let late_ids = json!({"Other":"late"});
+    let late = || PersonMetadataRefresh {
+        name: "Stale",
+        overview: None,
+        provider_ids: &late_ids,
+        external_urls: &empty,
+        premiere_date: None,
+        production_locations: &empty,
+        image_url: Some("late"),
+        image_path: None,
+        primary_image_tag: None,
+    };
+    // The older lookup loses ownership immediately, even before the retry succeeds.
+    people::complete_claimed_metadata_refresh(pool, first, late()).await?;
+    let row = people::get_by_id(pool, id).await?.unwrap();
+    assert_eq!(row.date_modified, claimed.date_modified);
+    assert_eq!(row.name, claimed.name);
+    assert_eq!(row.provider_ids, claimed.provider_ids);
+    // A completed import also invalidates the outstanding remote response.
+    people::complete_metadata_refresh(
+        pool,
+        &first.identity_key,
+        "Imported",
+        Some("current"),
+        &json!({}),
+        &empty,
+        None,
+        &empty,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    people::complete_claimed_metadata_refresh(pool, &retry[0], late()).await?;
+    let row = people::get_by_id(pool, id).await?.unwrap();
+    assert_eq!(row.name, "Imported");
+    assert_eq!(row.overview.as_deref(), Some("current"));
+    assert_eq!(row.provider_ids, claimed.provider_ids);
+    assert_eq!(row.image_url, claimed.image_url);
     Ok(())
 }
 

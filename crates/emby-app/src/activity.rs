@@ -135,17 +135,12 @@ fn activity_overview(context: &ActivityContext, detail: Option<&str>) -> String 
 }
 
 fn activity_item_name(item: &emby_db::models::MediaItemRow) -> String {
-    if item.r#type.eq_ignore_ascii_case("Episode") {
-        let series_name = item
-            .extra_data
-            .get("SeriesName")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty());
-        if let Some(series_name) = series_name {
-            let season = item.parent_index_number.unwrap_or(0);
-            let episode = item.index_number.unwrap_or(0);
-            return format!("{series_name} - S{season}, Ep{episode} - {}", item.name);
-        }
+    if item.r#type.eq_ignore_ascii_case("Episode")
+        && let Some(series_name) = &item.series_name
+    {
+        let season = item.parent_index_number.unwrap_or(0);
+        let episode = item.index_number.unwrap_or(0);
+        return format!("{series_name} - S{season}, Ep{episode} - {}", item.name);
     }
     item.name.clone()
 }
@@ -318,13 +313,23 @@ impl<'a> ActivityLog<'a> {
         client_name: Option<&str>,
         user_id: Uuid,
         item_id: i64,
+        loaded: Option<&emby_db::models::MediaItemRow>,
         started: bool,
     ) -> AppResult<Option<emby_db::repo::playstate::PlaybackActivity>> {
-        let Some(user) = emby_db::repo::users::get_by_id(self.db, user_id).await? else {
+        let Some(user) = emby_db::repo::users::get_name_by_id(self.db, user_id).await? else {
             return Ok(None);
         };
-        let Some(item) = emby_db::repo::items::get_by_id(self.db, item_id).await? else {
-            return Ok(None);
+        // Sibling versions share the title and episode metadata. A cached
+        // Stop without ItemId may have no fresh row, so read only its projection.
+        let item_name = if let Some(item) = loaded {
+            activity_item_name(item)
+        } else {
+            let Some(item) =
+                emby_db::repo::items::get_by_id_projected(self.db, item_id, true).await?
+            else {
+                return Ok(None);
+            };
+            activity_item_name(&item)
         };
         let session = emby_db::repo::sessions::get_by_id(self.db, session_id).await?;
         let device = session
@@ -332,18 +337,17 @@ impl<'a> ActivityLog<'a> {
             .and_then(|session| session.device_name.as_deref())
             .or(client_name)
             .unwrap_or("Unknown device");
-        let item_name = activity_item_name(&item);
         let context = self.activity_context().await?;
         let name = if context.chinese {
             if started {
-                format!("{} 在 {device} 上开始播放 {item_name}", user.name)
+                format!("{user} 在 {device} 上开始播放 {item_name}")
             } else {
-                format!("{device} 上 {} 已停止播放 {item_name}", user.name)
+                format!("{device} 上 {user} 已停止播放 {item_name}")
             }
         } else if started {
-            format!("{} started playing {item_name} on {device}", user.name)
+            format!("{user} started playing {item_name} on {device}")
         } else {
-            format!("{} stopped playing {item_name} on {device}", user.name)
+            format!("{user} stopped playing {item_name} on {device}")
         };
 
         Ok(Some(emby_db::repo::playstate::PlaybackActivity {

@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 emby-core = { path = "../emby-core" }
+tempfile.workspace = true
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -22,9 +23,10 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
-anyhow = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 image = { workspace = true }
 urlencoding = { workspace = true }
 
+[dev-dependencies]
+anyhow = { workspace = true }

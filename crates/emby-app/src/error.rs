@@ -179,3 +179,43 @@ impl From<emby_metadata::MetadataError> for AppError {
         }
     }
 }
+
+pub(crate) fn transient_http_status(status: reqwest::StatusCode) -> bool {
+    emby_core::outbound::transient_http_status(status.as_u16())
+}
+
+/// A connection failure can also mean an invalid certificate or proxy.
+/// Retry only explicit network faults, never a decoding or request-build error.
+pub(crate) fn transient_http_transport(error: &reqwest::Error) -> bool {
+    if error.is_builder() || error.is_decode() || error.is_redirect() {
+        return false;
+    }
+    error.is_timeout() || emby_core::outbound::transient_network_cause(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transient_http_statuses_are_retried() -> anyhow::Result<()> {
+        for code in 400..600 {
+            let expected = matches!(code, 408 | 429 | 500 | 502 | 503 | 504);
+            assert_eq!(
+                transient_http_status(reqwest::StatusCode::from_u16(code)?),
+                expected,
+                "HTTP {code}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_http_request_is_permanent() {
+        let error = reqwest::Client::new()
+            .post("not a URL")
+            .build()
+            .unwrap_err();
+        assert!(!transient_http_transport(&error));
+    }
+}

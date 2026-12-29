@@ -9,6 +9,7 @@ use emby_catalog::{
     access::{CatalogAccess, require_item_with_permissions},
     item_dto::playback_media_sources_for_row,
 };
+use emby_db::{models::MediaItemRow, repo::items};
 use emby_dto::{
     enums::MediaStreamType,
     media_source::{MediaSourceInfo, MediaStream},
@@ -56,6 +57,67 @@ impl crate::runtime::ServiceFactory {
 }
 
 impl PlaybackInfo {
+    async fn sources(
+        &self,
+        row: MediaItemRow,
+        q: &PlaybackInfoQuery,
+    ) -> AppResult<Vec<(i64, MediaSourceInfo)>> {
+        let mut versions = if items::MULTI_VERSION_ITEM_TYPES.contains(&row.r#type.as_str()) {
+            items::get_by_entity_ids(&self.db, &[row.entity_id]).await?
+        } else {
+            vec![row]
+        };
+        // A detail response combines every version, but an explicit playback
+        // selection must only perform disk I/O and writes for that version.
+        let mut selected = None;
+        if let Some(id) = q.media_source_id.as_deref() {
+            let mut matches = versions
+                .iter()
+                .position(|v| format!("mediasource_{}", v.id) == id);
+            if matches.is_none() {
+                let mut aliases = versions.iter().enumerate().filter(|(_, version)| {
+                    version.media_sources.as_array().is_some_and(|sources| {
+                        sources
+                            .iter()
+                            .skip(1)
+                            .any(|s| s.get("Id").and_then(Value::as_str) == Some(id))
+                    })
+                });
+                matches = aliases.next().map(|(index, _)| index);
+                if aliases.next().is_some() {
+                    return Err(AppError::Conflict(
+                        "Media source ID belongs to multiple versions".into(),
+                    ));
+                }
+            }
+            if let Some(index) = matches {
+                selected = Some((index, id));
+            } else if q.media_source_id_from_body {
+                return Ok(Vec::new());
+            }
+        }
+        self.probes
+            .hydrate(&mut versions, selected.map(|(index, _)| index))
+            .await?;
+        if let Some((index, id)) = selected {
+            let version = &versions[index];
+            return Ok(playback_media_sources_for_row(version)
+                .into_iter()
+                .find(|source| source.id.as_deref() == Some(id))
+                .map(|source| (version.id, source))
+                .into_iter()
+                .collect());
+        }
+        Ok(versions
+            .iter()
+            .flat_map(|version| {
+                playback_media_sources_for_row(version)
+                    .into_iter()
+                    .map(move |source| (version.id, source))
+            })
+            .collect())
+    }
+
     pub async fn build(
         &self,
         auth: &AuthenticatedUser,
@@ -88,31 +150,18 @@ impl PlaybackInfo {
 
         let play_session_id = uuid::Uuid::new_v4().to_string();
         let pool = &state.db;
-        let mut version_rows = match row.r#type.as_str() {
-            "Movie" | "Episode" => {
-                emby_db::repo::items::get_by_entity_ids(pool, &[row.entity_id]).await?
-            }
-            _ => vec![row.clone()],
-        };
-        state.probes.hydrate(&mut version_rows).await;
-        let mut media_sources = version_rows
-            .iter()
-            .flat_map(playback_media_sources_for_row)
-            .collect::<Vec<_>>();
-
-        if let Some(requested_media_source_id) = q.media_source_id.as_deref() {
-            if let Some(index) = media_sources
-                .iter()
-                .position(|source| source.id.as_deref() == Some(requested_media_source_id))
-            {
-                media_sources = vec![media_sources.remove(index)];
-            } else if q.media_source_id_from_body {
-                return Ok(json!({
-                    "MediaSources": [],
-                    "ErrorCode": "NoCompatibleStream",
-                }));
-            }
+        let (version_id, library_id, series_id) = (row.id, row.library_id, row.series_id);
+        let media_sources = self.sources(row, &q).await?;
+        if media_sources.is_empty() && q.media_source_id_from_body {
+            return Ok(json!({ "MediaSources": [], "ErrorCode": "NoCompatibleStream" }));
         }
+        let target_version = match q.media_source_id.as_deref() {
+            Some(id) => media_sources
+                .iter()
+                .find(|(_, s)| s.id.as_deref() == Some(id))
+                .map(|(id, _)| *id),
+            None => Some(version_id),
+        };
 
         let (enable_subtitle_extraction, global_track_prefs) = {
             let rt = state.runtime_config.read().await;
@@ -121,8 +170,17 @@ impl PlaybackInfo {
                 rt.playback_track_preferences.clone()?,
             )
         };
-        let (effective_prefs, remembered) =
-            load_track_selection_context(pool, user_id, &row, &global_track_prefs).await?;
+        use emby_playback::track_selection::{
+            ClassifiedTracks, EffectiveTrackPreferences, RememberedTracks, SelectedTracks,
+        };
+        let effective_prefs =
+            EffectiveTrackPreferences::load(pool, user_id, &global_track_prefs).await?;
+        let mut version_ids: Vec<_> = media_sources.iter().map(|(id, _)| *id).collect();
+        version_ids.dedup();
+        let by_version =
+            RememberedTracks::load(pool, user_id, &version_ids, series_id, &effective_prefs)
+                .await?;
+        let empty = RememberedTracks::default();
         let source_ctx = PlaybackSourceConfigContext {
             fallback_item_id: id,
             play_session_id: &play_session_id,
@@ -136,45 +194,33 @@ impl PlaybackInfo {
             video_transcoding_allowed,
             audio_transcoding_allowed,
         };
-        use emby_playback::track_selection::{
-            ClassifiedTracks, SelectedTracks, load_track_selection_context,
-            persist_track_selections,
-        };
-        let remember = q.is_playback == Some(true)
+        let target = if q.is_playback == Some(true)
             && ((q.audio_stream_index.is_some() && effective_prefs.remember_audio_selections)
                 || (q.subtitle_stream_index.is_some()
-                    && effective_prefs.remember_subtitle_selections));
-        let target = remember.then(|| {
-            let id = row.id.to_string();
+                    && effective_prefs.remember_subtitle_selections))
+        {
             media_sources
                 .iter()
-                .position(|source| {
-                    source
-                        .item_id
-                        .as_deref()
-                        .unwrap_or(source_ctx.fallback_item_id)
-                        == id
-                })
-                .unwrap_or(0)
-        });
-        for (index, source) in media_sources.iter_mut().enumerate() {
+                .position(|(id, _)| Some(*id) == target_version)
+        } else {
+            None
+        };
+        let mut sources = Vec::with_capacity(media_sources.len());
+        for (index, (version_id, mut source)) in media_sources.into_iter().enumerate() {
+            let remembered = by_version.get(&version_id).unwrap_or(&empty);
             let tracks = ClassifiedTracks::new(&source.media_streams, source.path.as_deref());
             let selected = tracks.select(
                 &effective_prefs,
-                &remembered,
+                remembered,
                 q.audio_stream_index,
                 q.subtitle_stream_index,
             );
             let baseline = (target == Some(index))
-                .then(|| tracks.select(&effective_prefs, &remembered, None, None));
-            let allow = source_allows_embedded_subtitle_extraction(
-                state,
-                row.library_id,
-                source,
-                &source_ctx,
-            )
-            .await;
-            configure_media_source_for_playback(source, &source_ctx, allow, selected);
+                .then(|| tracks.select(&effective_prefs, remembered, None, None));
+            let allow =
+                source_allows_embedded_subtitle_extraction(state, library_id, &source, &source_ctx)
+                    .await;
+            configure_media_source_for_playback(&mut source, &source_ctx, allow, selected);
             if let Some(default) = baseline {
                 let changed = SelectedTracks {
                     audio_index: q.audio_stream_index.filter(|_| {
@@ -186,21 +232,21 @@ impl PlaybackInfo {
                             && selected.subtitle_index != default.subtitle_index
                     }),
                 };
-                persist_track_selections(
-                    pool,
+                if let Some(write) = changed.to_write(
                     user_id,
-                    row.id,
-                    row.series_id,
+                    version_id,
+                    series_id,
                     &source.media_streams,
                     source.path.as_deref(),
-                    changed,
-                )
-                .await;
+                ) {
+                    write.save(pool).await?;
+                }
             }
+            sources.push(source);
         }
 
         Ok(json!({
-            "MediaSources": media_sources,
+            "MediaSources": sources,
             "PlaySessionId": play_session_id,
         }))
     }

@@ -15,6 +15,21 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 pub use emby_catalog::access::*;
 
+/// Close the HTTP upgrade window for both session and live-log sockets.
+pub(crate) async fn is_ws_auth_still_active(
+    accounts: &Accounts,
+    auth: &AuthenticatedUser,
+    device_id: &str,
+) -> bool {
+    match accounts.socket_active(auth, device_id).await {
+        Ok(active) => active,
+        Err(error) => {
+            tracing::warn!(%error,"WebSocket authorization check failed");
+            false
+        }
+    }
+}
+
 pub(crate) async fn feature_policy_denial(
     access: emby_catalog::access::AccessService<'_>,
     auth: &AuthenticatedUser,

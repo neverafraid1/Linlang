@@ -11,9 +11,9 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use emby_app::authentication::Accounts;
+use emby_app::authentication::users::Users;
 use serde::{Deserialize, Serialize};
-pub fn router() -> Router<Accounts> {
+pub fn router() -> Router<Users> {
     Router::new()
         .route("/Setup/Status", get(get_setup_status))
         .route("/Setup/InitialAdmin", post(create_initial_administrator))
@@ -32,14 +32,14 @@ struct InitialAdminBody {
     password: Option<String>,
 }
 
-async fn get_setup_status(State(state): State<Accounts>) -> ApiResult<impl IntoResponse> {
+async fn get_setup_status(State(state): State<Users>) -> ApiResult<impl IntoResponse> {
     Ok(Json(SetupStatus {
         needs_initial_admin: state.needs_initial_admin().await?,
     }))
 }
 
 async fn create_initial_administrator(
-    State(state): State<Accounts>,
+    State(state): State<Users>,
     Json(body): Json<InitialAdminBody>,
 ) -> ApiResult<impl IntoResponse> {
     let username = body

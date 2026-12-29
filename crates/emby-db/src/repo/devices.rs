@@ -6,8 +6,8 @@ use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, Condition, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
     sea_query::{Expr, NullOrdering, OnConflict},
 };
 use serde_json::Value as JsonValue;
@@ -36,27 +36,24 @@ fn model_to_row(m: Model) -> DeviceRow {
     }
 }
 
-/// Look up a device by its client-reported string ID, falling back to its
-/// numeric `internal_id` when the identifier parses as an integer.
+/// Device.Id is numeric; some Emby clients send ReportedDeviceId instead.
+/// They can collide. Resolve both in one snapshot, never two different rows.
 pub async fn find_by_identifier(pool: &PgPool, identifier: &str) -> DbResult<Option<DeviceRow>> {
-    let db = orm_db(pool);
-    if let Some(reported) = Devices::find_by_id(identifier)
-        .one(&db)
-        .await
-        .map_err(orm_err)?
-    {
-        return Ok(Some(model_to_row(reported)));
+    let mut matches = Condition::any().add(Column::Id.eq(identifier));
+    if let Ok(id) = identifier.trim().parse::<i64>() {
+        matches = matches.add(Column::InternalId.eq(id));
     }
-
-    let Ok(internal_id) = identifier.trim().parse::<i64>() else {
-        return Ok(None);
-    };
-    let row = Devices::find()
-        .filter(Column::InternalId.eq(internal_id))
-        .one(&db)
+    let mut devices = Devices::find()
+        .filter(matches)
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(row.map(model_to_row))
+    if devices.len() > 1 {
+        return Err(crate::DbError::Conflict(
+            "Ambiguous device identifier".into(),
+        ));
+    }
+    Ok(devices.pop().map(model_to_row))
 }
 
 pub async fn count_all(pool: &PgPool) -> DbResult<i64> {
@@ -79,38 +76,48 @@ pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> DbResult<Vec<D
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub async fn delete_with_sessions(pool: &PgPool, reported_device_id: &str) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    super::locks::lock_id_exists(
-        &tx,
-        Devices,
-        Column::Id,
-        reported_device_id.to_owned(),
-        sea_orm::sea_query::LockType::Update,
-    )
-    .await?;
-    super::sessions::delete_for_device_tx(&tx, reported_device_id).await?;
-    Devices::delete_many()
-        .filter(Column::Id.eq(reported_device_id))
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(())
+pub enum DeviceChange {
+    Rename(Option<String>),
+    Delete,
 }
 
-pub async fn update_custom_name(
+/// Target the immutable registration, even if the same reported ID is re-paired
+/// between lookup and write. Only deletion must also remove dependent sessions.
+pub async fn change(
     pool: &PgPool,
-    reported_device_id: &str,
-    custom_name: Option<&str>,
-) -> DbResult<()> {
-    Devices::update_many()
-        .col_expr(Column::CustomName, Expr::val(custom_name))
-        .filter(Column::Id.eq(reported_device_id))
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+    identifier: &str,
+    action: DeviceChange,
+) -> DbResult<Option<String>> {
+    let Some(device) = find_by_identifier(pool, identifier).await? else {
+        return Ok(None);
+    };
+    let registration = Column::InternalId.eq(device.internal_id);
+    let db = orm_db(pool);
+    let changed = match action {
+        DeviceChange::Rename(name) => {
+            Devices::update_many()
+                .col_expr(Column::CustomName, Expr::val(name))
+                .filter(registration)
+                .exec(&db)
+                .await
+                .map_err(orm_err)?
+                .rows_affected
+        }
+        DeviceChange::Delete => {
+            let tx = db.begin().await.map_err(orm_err)?;
+            let deleted = Devices::delete_many()
+                .filter(registration)
+                .exec(&tx)
+                .await
+                .map_err(orm_err)?;
+            if deleted.rows_affected != 0 {
+                super::sessions::delete_for_device_tx(&tx, &device.id).await?;
+            }
+            tx.commit().await.map_err(orm_err)?;
+            deleted.rows_affected
+        }
+    };
+    Ok((changed != 0).then_some(device.id))
 }
 
 pub async fn internal_id_by_reported_id(
@@ -234,7 +241,7 @@ pub(super) async fn upsert_session_device_on(
         )
         .value(
             Column::LastUserName,
-            Expr::cust("COALESCE(EXCLUDED.last_user_name, devices.last_user_name)"),
+            Expr::cust("CASE WHEN EXCLUDED.last_user_id IS NULL THEN devices.last_user_name ELSE EXCLUDED.last_user_name END"),
         )
         .value(Column::DateLastActivity, Expr::current_timestamp());
     if update_options {

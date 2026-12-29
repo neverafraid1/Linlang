@@ -36,14 +36,18 @@ pub(super) async fn save_config(
             return Ok((None, cfg));
         }
         let normalized = cfg.normalized();
-        let serialized = serde_json::to_string(&normalized).map_err(|error| {
-            AppError::InternalError(format!(
-                "Failed to serialize cover generator config: {error}"
-            ))
-        })?;
+        let serialized = encode_config(&normalized)?;
         Ok((Some(serialized), normalized))
     })
     .await
+}
+
+pub(super) fn encode_config(cfg: &CoverGeneratorConfig) -> AppResult<String> {
+    serde_json::to_string(cfg).map_err(|error| {
+        AppError::InternalError(format!(
+            "Failed to serialize cover generator config: {error}"
+        ))
+    })
 }
 
 pub async fn update_config(

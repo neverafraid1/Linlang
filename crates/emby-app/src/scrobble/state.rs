@@ -35,10 +35,12 @@ impl CachedAccountPolicy {
     pub(super) fn request_context<'a>(
         &self,
         state: &'a ScrobbleContext,
+        scrobble: &'a ScrobbleState,
         rate_wait_budget: Duration,
     ) -> ScrobbleRequestContext<'a> {
         ScrobbleRequestContext {
             state,
+            scrobble,
             user_id: self.user_id,
             provider: self.provider,
             expected_binding_version: self.binding_version,
@@ -62,10 +64,50 @@ impl CachedAccountPolicy {
 
 #[derive(Default)]
 struct CachedAccountsSnapshot {
-    /// Per-(user_id, provider) policy generation so reloading/editing User A
-    /// NEVER drops queued events belonging to User B or another provider.
-    account_generations: HashMap<AccountKey, u64>,
-    by_user: HashMap<Uuid, Vec<CachedAccountPolicy>>,
+    revision: u64,
+    by_user: HashMap<Uuid, Vec<(u64, CachedAccountPolicy)>>,
+}
+
+impl CachedAccountsSnapshot {
+    /// A DB read that overlapped a newer publication cannot restore a
+    /// disconnected account, even when it was absent from the old cache.
+    fn publish(
+        &mut self,
+        observed: u64,
+        user: Option<Uuid>,
+        mut next: HashMap<Uuid, Vec<(u64, CachedAccountPolicy)>>,
+    ) -> bool {
+        if self.revision != observed {
+            return false;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        for (id, policies) in &mut next {
+            let current = self.by_user.get(id);
+            for (generation, policy) in policies {
+                // Keep already-queued events for an unaffected provider.
+                *generation = current
+                    .and_then(|list| list.iter().find(|(_, p)| p == policy))
+                    .map_or(self.revision, |(old, _)| *old);
+            }
+        }
+        if let Some(id) = user {
+            self.by_user.remove(&id);
+            self.by_user.extend(next);
+        } else {
+            self.by_user = next;
+        }
+        true
+    }
+
+    fn remove(&mut self, id: Uuid, provider: Option<ScrobbleProvider>) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(list) = self.by_user.get_mut(&id) {
+            list.retain(|(_, p)| provider.is_some_and(|key| p.provider != key));
+            if list.is_empty() {
+                self.by_user.remove(&id);
+            }
+        }
+    }
 }
 
 /// Process-wide singleton shared across HTTP routes (`HTTP services`), the real-time
@@ -136,104 +178,72 @@ impl ScrobbleState {
             .or_insert(until);
     }
 
-    /// Reloads active scrobble bindings from PostgreSQL, bumping the generation
-    /// ONLY for accounts whose policy changed, were added, or were removed.
-    pub async fn reload(&self, app_state: &ScrobbleContext) -> AppResult<()> {
-        let rows = emby_db::repo::scrobble::list_enabled_active(&app_state.db).await?;
-        let mut by_user: HashMap<Uuid, Vec<CachedAccountPolicy>> = HashMap::new();
-        let mut next_by_key: HashMap<AccountKey, CachedAccountPolicy> = HashMap::new();
-        for row in &rows {
-            if let Some(policy) = CachedAccountPolicy::from_row(row) {
-                next_by_key.insert((policy.user_id, policy.provider), policy.clone());
-                by_user.entry(policy.user_id).or_default().push(policy);
-            }
-        }
-        let active_user_ids: Vec<Uuid> = by_user.keys().copied().collect();
-        {
-            let mut guard = self.accounts.write().await;
-            let mut old_by_key: HashMap<AccountKey, CachedAccountPolicy> = HashMap::new();
-            for list in guard.by_user.values() {
-                for p in list {
-                    old_by_key.insert((p.user_id, p.provider), p.clone());
-                }
-            }
-            for (key, old_policy) in &old_by_key {
-                if next_by_key.get(key) != Some(old_policy) {
-                    let generation = guard.account_generations.entry(*key).or_insert(0);
-                    *generation = generation.wrapping_add(1);
-                }
-            }
-            for key in next_by_key.keys() {
-                if !old_by_key.contains_key(key) {
-                    let generation = guard.account_generations.entry(*key).or_insert(0);
-                    *generation = generation.wrapping_add(1);
-                }
-            }
-            guard.by_user = by_user;
-        }
-        app_state.sync_scrobble_active_users(active_user_ids);
-        Ok(())
+    pub async fn reload(&self, state: &ScrobbleContext) -> AppResult<()> {
+        self.reload_scope(state, None).await
     }
 
-    /// Immediately evicts one `(user_id, provider)` policy from memory (e.g.
-    /// after `invalid_grant` auto-disables that account) without affecting any
-    /// other provider or user.
-    pub async fn evict_account(
+    pub(crate) async fn reload_user(&self, state: &ScrobbleContext, user: Uuid) -> AppResult<()> {
+        self.reload_scope(state, Some(user)).await
+    }
+
+    async fn reload_scope(&self, state: &ScrobbleContext, user: Option<Uuid>) -> AppResult<()> {
+        use emby_db::repo::scrobble;
+        loop {
+            let observed = self.accounts.read().await.revision;
+            let rows = match user {
+                Some(id) => scrobble::list_enabled_active_by_user(&state.db, id).await?,
+                None => scrobble::list_enabled_active(&state.db).await?,
+            };
+            let mut next = HashMap::<_, Vec<_>>::new();
+            for row in rows {
+                let policy = CachedAccountPolicy::from_row(&row).ok_or_else(|| {
+                    crate::AppError::InternalError("Unknown saved scrobble provider".into())
+                })?;
+                next.entry(row.user_id).or_default().push((0, policy));
+            }
+            let mut cache = self.accounts.write().await;
+            if !cache.publish(observed, user, next) {
+                continue;
+            }
+            match user {
+                Some(id) => state.set_user_active(id, cache.by_user.contains_key(&id)),
+                None => state.sync_scrobble_active_users(cache.by_user.keys().copied()),
+            }
+            return Ok(());
+        }
+    }
+
+    /// Caller holds the account's existing mutation lock through publication.
+    pub(super) async fn remove_account(
         &self,
+        state: &ScrobbleContext,
         user_id: Uuid,
         provider: ScrobbleProvider,
-        expected_binding_version: i64,
     ) {
-        let mut guard = self.accounts.write().await;
-        let Some(list) = guard.by_user.get_mut(&user_id) else {
-            return;
-        };
-        let Some(index) = list
-            .iter()
-            .position(|p| p.provider == provider && p.binding_version == expected_binding_version)
-        else {
-            return;
-        };
-        list.remove(index);
-        if list.is_empty() {
-            guard.by_user.remove(&user_id);
-        }
-        let generation = guard
-            .account_generations
-            .entry((user_id, provider))
-            .or_insert(0);
-        *generation = generation.wrapping_add(1);
+        let mut cache = self.accounts.write().await;
+        cache.remove(user_id, Some(provider));
+        state.set_user_active(user_id, cache.by_user.contains_key(&user_id));
+        self.progress_backoff_until.remove(&(user_id, provider));
     }
 
     pub async fn current_account_generation(&self, key: AccountKey) -> Option<u64> {
-        let guard = self.accounts.read().await;
-        let is_active = guard
+        self.accounts
+            .read()
+            .await
             .by_user
-            .get(&key.0)
-            .is_some_and(|list| list.iter().any(|p| p.provider == key.1));
-        if !is_active {
-            return None;
-        }
-        Some(guard.account_generations.get(&key).copied().unwrap_or(0))
+            .get(&key.0)?
+            .iter()
+            .find(|(_, policy)| policy.provider == key.1)
+            .map(|(generation, _)| *generation)
     }
 
     pub async fn user_policies(&self, user_id: Uuid) -> Vec<(u64, CachedAccountPolicy)> {
-        let guard = self.accounts.read().await;
-        guard
+        self.accounts
+            .read()
+            .await
             .by_user
             .get(&user_id)
-            .map(|list| {
-                list.iter()
-                    .map(|policy| {
-                        let generation = guard
-                            .account_generations
-                            .get(&(policy.user_id, policy.provider))
-                            .copied()
-                            .unwrap_or(0);
-                        (generation, policy.clone())
-                    })
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default()
     }
 
@@ -275,11 +285,52 @@ impl ScrobbleState {
         self.logs.remove(&(user_id, provider));
     }
 
-    pub fn cleanup_user(&self, user_id: Uuid) {
+    pub(crate) async fn cleanup_user(&self, state: &ScrobbleContext, user_id: Uuid) {
+        let mut cache = self.accounts.write().await;
+        cache.remove(user_id, None);
+        state.set_user_active(user_id, false);
+        drop(cache);
         self.client.clear_user_memory(user_id);
         for provider in ScrobbleProvider::ALL {
             self.logs.remove(&(user_id, provider));
             self.progress_backoff_until.remove(&(user_id, provider));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_read_cannot_resurrect_a_removed_binding_or_user() {
+        let user = Uuid::new_v4();
+        let original = CachedAccountPolicy {
+            user_id: user,
+            provider: ScrobbleProvider::Trakt,
+            binding_version: 1,
+            scrobble_enabled: true,
+            sync_manual_playstate: true,
+            sync_favorites: false,
+            excluded_library_ids: HashSet::new(),
+        };
+        let other = CachedAccountPolicy {
+            provider: ScrobbleProvider::DuckLog,
+            ..original.clone()
+        };
+        let fetched = HashMap::from([(user, vec![(0, original), (0, other.clone())])]);
+        let mut cache = CachedAccountsSnapshot::default();
+        assert!(cache.publish(0, None, fetched.clone()));
+        let old = cache.revision;
+        cache.remove(user, Some(ScrobbleProvider::Trakt));
+        assert!(!cache.publish(old, Some(user), fetched.clone()));
+        assert_eq!(cache.by_user[&user], [(old, other)]);
+        assert!(cache.publish(cache.revision, Some(user), fetched.clone()));
+        assert_ne!(cache.by_user[&user][0].0, old);
+        assert_eq!(cache.by_user[&user][1].0, old);
+        let in_flight = cache.revision;
+        cache.remove(user, None);
+        assert!(!cache.publish(in_flight, None, fetched));
+        assert!(cache.by_user.is_empty());
     }
 }

@@ -470,6 +470,15 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let saved: Value = serde_json::from_str(&saved_text).unwrap();
     assert_eq!(saved["HasApiToken"], true);
 
+    for path in ["/Linlang/CloudDrive/Test", "/Linlang/CloudDrive/Config"] {
+        let bad = app
+            .post_auth(path, &admin_token)
+            .json(&json!({"PathPrefixOverrides": "/CloudNAS=>/wrong\nbad"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
+    }
     let patched: Value = app
         .post("/Linlang/CloudDrive/Config")
         .header("X-Emby-Authorization", emby_auth_header(&admin_token))
@@ -481,6 +490,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         .await
         .unwrap();
     assert_eq!(patched["HasApiToken"], true);
+    assert_eq!(patched["PathPrefixOverrides"], "/CloudNAS=>/media");
     assert_eq!(patched["PrefetchHeadMegabytes"], 32);
 
     // 3. Verify Emby-compatible /CloudDrive/* endpoints against live mock CD2
@@ -601,7 +611,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.prefetched_paths.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     assert_eq!(
         mock_state.prefetched_paths.lock().unwrap()[0],
@@ -621,7 +631,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.prefetched_paths.lock().unwrap().len() < 2 {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     assert_eq!(
         mock_state.prefetched_paths.lock().unwrap()[1],
@@ -641,7 +651,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.closed_paths.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     assert_eq!(
         mock_state.cancelled_paths.lock().unwrap().as_slice(),
@@ -667,9 +677,17 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.prefetched_paths.lock().unwrap().len() < 3 {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     let closed_before_direct = mock_state.closed_paths.lock().unwrap().len();
+
+    let invalid = app
+        .post_auth("/CloudDrive/PlaybackDirect", &admin_token)
+        .json(&json!({"Path": ep_server_path, "Direct":"invalid"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
 
     let direct_res: Value = app
         .post(&format!(
@@ -716,7 +734,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "pf={pf}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 
     // Stop Admin's active session cleanly
@@ -734,7 +752,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.closed_paths.lock().unwrap().len() <= closed_before_direct {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
 
     // 6. Multi-version MediaSourceId prefetch selects the exact chosen physical version
@@ -805,7 +823,7 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while mock_state.prefetched_paths.lock().unwrap().len() <= count_before_4k {
         assert!(tokio::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
     }
     assert_eq!(
         mock_state
@@ -840,8 +858,27 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
 
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
-async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_and_subtitles() {
-    let _app = TestApp::spawn().await;
+async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_and_subtitles()
+-> anyhow::Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use emby_app::indexing::{PendingScanQueue, handle_renamed_fs_event, take_scan_request};
+    use emby_db::repo::images;
+
+    let app = TestApp::spawn().await;
+    let root = tempfile::tempdir()?;
+    let from = root.path().join("盗梦_100%");
+    let to = root.path().join("盗梦空间 (2010)");
+    tokio::fs::create_dir(&from).await?;
+    let old = from.join("Inception.mkv");
+    let movie_name = "Inception (2010) 4K.mkv";
+    let renamed = from.join(movie_name);
+    tokio::fs::write(&old, b"video").await?;
+    tokio::fs::write(from.join("old.srt"), b"subtitle").await?;
+    let png = STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )?;
+    let poster = from.join("poster.png");
+    tokio::fs::write(&poster, &png).await?;
     let pool = test_pool().await;
     let (user_id, token) = create_test_user_key(&pool, true).await;
 
@@ -850,15 +887,13 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
         "INSERT INTO libraries (name, type, paths) VALUES ($1, 'movies', $2) RETURNING id",
     )
     .bind(format!("rename_preserve_{suffix}"))
-    .bind(json!(["/media/Movies"]))
+    .bind(json!([root.path()]))
     .fetch_one(&pool)
     .await
     .unwrap();
 
-    let old_path = "/media/Movies/Inception/Inception.mkv";
-    let new_file_path = "/media/Movies/Inception/Inception (2010) 4K.mkv";
-    let new_dir_path = "/media/Movies/Inception (2010)/Inception (2010) 4K.mkv";
-
+    let old_path = old.to_str().unwrap();
+    let new_file_path = renamed.to_str().unwrap();
     let version_id = items::insert(
         &pool,
         &MediaItemInsert {
@@ -874,7 +909,7 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
             people: json!([]),
             media_streams: json!([
                 {"Index": 0, "Type": "Video", "Codec": "hevc"},
-                {"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": "/media/Movies/Inception/old.srt"}
+                {"Index": 1, "Type": "Subtitle", "IsExternal": true, "Path": from.join("old.srt")}
             ]),
             media_sources: json!([{"Id": "src-1", "Path": old_path, "MediaStreams": []}]),
             chapters: json!([]),
@@ -885,19 +920,41 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     .await
     .unwrap();
 
+    let owner = items::entity_id_for_version(&pool, version_id)
+        .await?
+        .unwrap();
+    images::upsert_owner_image(
+        &pool,
+        "Entity",
+        owner,
+        "Primary",
+        0,
+        poster.to_str().unwrap(),
+        "poster",
+        Some(1),
+        Some(1),
+        png.len() as i64,
+        "png",
+    )
+    .await?;
+    let original = images::get_owner_image(&pool, "Entity", owner, "Primary", 0)
+        .await?
+        .unwrap();
+
     // Record user watch progress & favorite
     emby_db::repo::playstate::update_from_user_data(
         &pool,
         user_id,
         version_id,
-        12_345_000,
-        true,
+        Some(12_345_000),
+        Some(true),
         Some(2),
     )
     .await
     .unwrap();
 
     // 1. In-place file rename preserves version ID & user_item_data
+    tokio::fs::rename(&old, &renamed).await?;
     let file_rename = items::migrate_renamed_file_path(&pool, library_id, old_path, new_file_path)
         .await
         .unwrap();
@@ -912,19 +969,54 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     assert!(user_data.played);
     assert_eq!(user_data.playback_position_ticks, 12_345_000);
 
-    // 2. In-place directory rename preserves version ID & user_item_data
-    let dir_rename = items::migrate_renamed_directory_paths(
-        &pool,
+    // 2. A native watcher and a same-library CloudDrive rename both enter
+    // this handler. The new paths must be usable even before the rescan.
+    tokio::fs::rename(&from, &to).await?;
+    let pending = tokio::sync::Mutex::new(PendingScanQueue::new());
+    let (tx, mut deleted) = tokio::sync::mpsc::channel(1);
+    let mut retries = std::collections::VecDeque::new();
+    handle_renamed_fs_event(
+        &app.state.indexer(),
         library_id,
-        "/media/Movies/Inception",
-        "/media/Movies/Inception (2010)",
+        &from,
+        &to,
+        &pending,
+        &tokio::sync::Notify::new(),
+        &tx,
+        &mut retries,
+        &Default::default(),
+        &mut std::time::Instant::now(),
     )
-    .await
-    .unwrap();
-    assert_eq!(dir_rename.migrated_count, 1);
-    assert!(!dir_rename.conflicted);
-    let after_dir = items::get_by_id(&pool, version_id).await.unwrap().unwrap();
-    assert_eq!(after_dir.path.as_deref(), Some(new_dir_path));
+    .await;
+    assert!(retries.is_empty() && deleted.try_recv().is_err());
+    let scan = take_scan_request(&pending).await.unwrap();
+    assert_eq!(scan.library_id, Some(library_id));
+    assert!(scan.incremental_paths.unwrap().contains(&to));
+    let after_dir = items::get_by_id(&pool, version_id).await?.unwrap();
+    assert_eq!(after_dir.path.as_deref(), to.join(movie_name).to_str());
+    assert_eq!(
+        after_dir.media_streams[1]["Path"],
+        json!(to.join("old.srt"))
+    );
+
+    // A delayed cleanup captured the old path before the move.
+    assert_eq!(
+        images::delete_missing_file_records(&pool, "Entity", owner, [(original.id, original.path)])
+            .await?,
+        0
+    );
+    let saved = images::get_owner_image(&pool, "Entity", owner, "Primary", 0)
+        .await?
+        .unwrap();
+    assert_eq!(saved.id, original.id);
+    assert_eq!(saved.tag, original.tag);
+    assert_eq!(std::path::Path::new(&saved.path), to.join("poster.png"));
+    let response = app
+        .get_auth(&format!("/Items/{version_id}/Images/Primary"), &token)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await?.as_ref(), png.as_slice());
     let user_data_after_dir = emby_db::repo::playstate::get(&pool, user_id, version_id)
         .await
         .unwrap()
@@ -932,6 +1024,8 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     assert_eq!(user_data_after_dir.playback_position_ticks, 12_345_000);
 
     // 3. External subtitle sync updates external streams while preserving embedded video stream
+    let moved_sub = to.join(movie_name).with_extension("zh.srt");
+    tokio::fs::rename(to.join("old.srt"), &moved_sub).await?;
     let changed = items::sync_external_subtitles(
         &pool,
         version_id,
@@ -940,7 +1034,7 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
             "Type": "Subtitle",
             "Codec": "srt",
             "IsExternal": true,
-            "Path": "/media/Movies/Inception (2010)/Inception (2010) 4K.zh.srt"
+            "Path": moved_sub
         })],
     )
     .await
@@ -950,10 +1044,7 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     let streams = after_sub.media_streams.as_array().unwrap();
     assert_eq!(streams.len(), 2);
     assert_eq!(streams[0]["Type"], "Video");
-    assert_eq!(
-        streams[1]["Path"],
-        "/media/Movies/Inception (2010)/Inception (2010) 4K.zh.srt"
-    );
+    assert_eq!(streams[1]["Path"], json!(moved_sub));
 
     // 4. Atomic orphan TV container pruning deletes empty synthetic Season/Series only
     let tv_lib_id: i64 = sqlx::query_scalar(
@@ -1032,6 +1123,7 @@ async fn test_rename_path_migration_preserves_watch_history_and_atomic_orphan_an
     let _ = emby_db::repo::libraries::delete(&pool, tv_lib_id).await;
     let _ = emby_db::repo::libraries::delete(&pool, library_id).await;
     cleanup_user(&pool, user_id, &token).await;
+    Ok(())
 }
 
 #[tokio::test]

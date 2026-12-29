@@ -1,12 +1,14 @@
 //! Device registration reads and revocation.
 use crate::{AppResult, runtime::SessionRegistry, sessions::SessionUpdates};
 use emby_catalog::presentation::emby_date;
+pub use emby_db::repo::devices::DeviceChange;
 use emby_media::transcode::TranscodeManager;
 use serde_json::{Value, json};
 use std::sync::Arc;
 #[derive(Clone)]
 pub struct Devices {
     db: emby_db::PgPool,
+    jobs: crate::runtime::JobRuntime,
     session_cache: SessionRegistry,
     updates: Arc<SessionUpdates>,
     transcode_manager: Arc<TranscodeManager>,
@@ -19,6 +21,7 @@ impl crate::runtime::ServiceFactory {
     ) -> Devices {
         Devices {
             db: self.db.clone(),
+            jobs: self.jobs.clone(),
             session_cache: self.session_cache.clone(),
             updates,
             transcode_manager,
@@ -124,25 +127,31 @@ pub async fn list(
     };
     Ok(json!({ "Items": items, "TotalRecordCount": total_record_count }))
 }
-pub async fn delete(state: &Devices, id: &str) -> AppResult<()> {
-    let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
-        return Ok(());
-    };
-    let reported_id = device.id;
-    emby_db::repo::devices::delete_with_sessions(&state.db, &reported_id).await?;
-
+pub async fn change(state: Devices, id: String, action: DeviceChange) -> AppResult<bool> {
     state
-        .session_cache
-        .remove_cached_device_sessions(&reported_id)
-        .await;
-    state.transcode_manager.cancel_by_device(&reported_id);
-    state
-        .session_cache
-        .remove_cached_device_disabled(&reported_id)
-        .await;
-    state.updates.invalidate();
-
-    Ok(())
+        .jobs
+        .clone()
+        .run_owned(async move {
+            let deleting = matches!(action, DeviceChange::Delete);
+            let Some(reported_id) = emby_db::repo::devices::change(&state.db, &id, action).await?
+            else {
+                return Ok(false);
+            };
+            if deleting {
+                state
+                    .session_cache
+                    .remove_cached_device_sessions(&reported_id)
+                    .await;
+                state.transcode_manager.cancel_by_device(&reported_id);
+                state
+                    .session_cache
+                    .remove_cached_device_disabled(&reported_id)
+                    .await;
+            }
+            state.updates.invalidate();
+            Ok(true)
+        })
+        .await
 }
 
 pub struct Options {
@@ -154,14 +163,6 @@ pub async fn options(state: &Devices, id: &str) -> AppResult<Option<Options>> {
         .map(|row| Options {
             custom_name: row.custom_name,
         }))
-}
-pub async fn rename(state: &Devices, id: &str, name: Option<&str>) -> AppResult<bool> {
-    let Some(device) = emby_db::repo::devices::find_by_identifier(&state.db, id).await? else {
-        return Ok(false);
-    };
-    emby_db::repo::devices::update_custom_name(&state.db, &device.id, name).await?;
-    state.updates.invalidate();
-    Ok(true)
 }
 pub async fn info(state: &Devices, id: &str) -> AppResult<Option<Value>> {
     match emby_db::repo::devices::find_by_identifier(&state.db, id).await? {

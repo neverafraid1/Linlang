@@ -4,115 +4,142 @@ use crate::{AppError, AppResult};
 use emby_catalog::{item_dto::normalize_people_for_item, presentation::parse_emby_datetime};
 use emby_dto::base_item::BaseItemPerson;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+/// Only submitted fields participate in a manual edit. A null list means
+/// omitted in Emby. An explicit empty list removes all values.
+fn field<'a, T: serde::Deserialize<'a>>(body: &'a Value, key: &str) -> AppResult<Option<T>> {
+    body.get(key)
+        .filter(|v| !v.is_null())
+        .map(|v| T::deserialize(v).map_err(|_| AppError::ValidationError(format!("Invalid {key}"))))
+        .transpose()
+}
+
+fn list_field<'a>(body: &'a Value, key: &str) -> AppResult<Option<&'a Value>> {
+    let Some(value) = body.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(values) = value.as_array() else {
+        return Err(AppError::ValidationError(format!("{key} must be an array")));
+    };
+    if matches!(key, "Tags" | "Genres" | "LockedFields") && !values.iter().all(Value::is_string) {
+        return Err(AppError::ValidationError(format!(
+            "{key} must contain strings"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn date_field(body: &Value, key: &str) -> AppResult<Option<chrono::DateTime<chrono::Utc>>> {
+    field::<&str>(body, key)?
+        .map(|raw| {
+            parse_emby_datetime(raw)
+                .ok_or_else(|| AppError::ValidationError(format!("Invalid {key}")))
+        })
+        .transpose()
+}
 
 pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()> {
-    let provider_ids = body.get("ProviderIds").filter(|value| value.is_object());
-    if emby_db::repo::collections::get_by_id(&state.db, uid)
-        .await?
-        .is_some()
-    {
-        let name = body.get("Name").and_then(|value| value.as_str());
-        let overview = body.get("Overview").and_then(|value| value.as_str());
-        // Emby accepts LockData in the generic item-update DTO, but BoxSet
-        // updates do not persist it through this endpoint.
-        let lock_data = None;
-        emby_db::repo::collections::update_manual_metadata(
-            &state.db,
-            uid,
-            name,
-            overview,
-            body.get("Overview").is_some(),
-            provider_ids,
-            lock_data,
-        )
-        .await?;
-        state.media_cache.invalidate_media_read_cache().await;
-        return Ok(());
+    use emby_core::state::MediaResourceKind;
+    let kind = crate::resource_ids::resource_kind(&state.db, &state.media_cache, uid).await?;
+    let name = field::<&str>(&body, "Name")?;
+    let overview = field::<&str>(&body, "Overview")?;
+    let provider_ids = body.get("ProviderIds").filter(|value| !value.is_null());
+    if provider_ids.is_some_and(|v| !v.is_object()) {
+        return Err(AppError::ValidationError(
+            "ProviderIds must be an object".into(),
+        ));
     }
-    let current = emby_db::repo::items::get_by_id(&state.db, uid)
-        .await?
-        .ok_or(AppError::MissingObject)?;
-    let people = if let Some(incoming) = body.get("People").and_then(Value::as_array) {
-        let ids: Vec<_> = incoming.iter().filter_map(decimal_person_id).collect();
-        let identities = emby_db::repo::people::identity_keys_by_ids(&state.db, &ids).await?;
-        Some(restore_item_credits(
-            &current.r#type,
-            &current.people,
-            incoming,
-            &identities,
-        )?)
-    } else {
-        None
-    };
-    let tagline = body
-        .get("Tagline")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .or_else(|| {
-            body.get("Taglines")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .find(|s| !s.is_empty())
-                })
-                .map(String::from)
-        });
-    let extra_data = extra_data_update_from_item_body(&body);
-    let update = emby_db::repo::items::MediaItemUpdate {
-        name: body.get("Name").and_then(|v| v.as_str()).map(String::from),
-        original_title: body
-            .get("OriginalTitle")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        sort_name: body
-            .get("SortName")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        overview: body
-            .get("Overview")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        tagline,
-        production_year: optional_i32_field(&body, "ProductionYear")?,
-        clear_production_year: body.get("ProductionYear").is_some_and(Value::is_null),
-        community_rating: body
-            .get("CommunityRating")
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32),
-        clear_community_rating: body.get("CommunityRating").is_some_and(Value::is_null),
-        official_rating: body
-            .get("OfficialRating")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        premiere_date: body
-            .get("PremiereDate")
-            .and_then(|v| v.as_str())
-            .and_then(parse_emby_datetime),
-        end_date: body
-            .get("EndDate")
-            .and_then(|v| v.as_str())
-            .and_then(parse_emby_datetime),
-        run_time_ticks: body.get("RunTimeTicks").and_then(|v| v.as_i64()),
-        index_number: optional_i32_field(&body, "IndexNumber")?,
-        parent_index_number: optional_i32_field(&body, "ParentIndexNumber")?,
-        genres: body.get("Genres").cloned(),
-        studios: body.get("Studios").cloned(),
-        people,
-        tags: body.get("Tags").cloned(),
-        provider_ids: provider_ids.cloned(),
-        replace_provider_ids: provider_ids.is_some(),
-        external_urls: body.get("ExternalUrls").cloned(),
-        remote_trailers: body.get("RemoteTrailers").cloned(),
-        locked_fields: body.get("LockedFields").cloned(),
-        extra_data,
-        is_locked: body.get("LockData").and_then(Value::as_bool),
-        ..Default::default()
-    };
-    emby_db::repo::items::update_metadata(&state.db, uid, &update).await?;
+    match kind {
+        Some(MediaResourceKind::Playlist) => {
+            let Some(name) = name else { return Ok(()) };
+            if name.trim().is_empty() {
+                return Err(AppError::ValidationError("Name is required".into()));
+            }
+            if !emby_db::repo::playlists::rename(&state.db, uid, name).await? {
+                return Ok(());
+            }
+        }
+        Some(MediaResourceKind::Collection) => {
+            // BoxSet updates do not persist LockData through this endpoint.
+            emby_db::repo::collections::update_manual_metadata(
+                &state.db,
+                uid,
+                name,
+                overview,
+                body.get("Overview").is_some(),
+                provider_ids,
+                None,
+            )
+            .await?;
+        }
+        Some(MediaResourceKind::MediaVersion) => {
+            let mut update = media_fields(&body)?;
+            update.name = name.map(str::to_owned);
+            update.overview = overview.map(str::to_owned);
+            update.provider_ids = provider_ids.cloned();
+            update.replace_provider_ids = provider_ids.is_some();
+            if let Some(incoming) = list_field(&body, "People")?.and_then(Value::as_array) {
+                let (item_type, current) = emby_db::repo::items::credits_for_edit(&state.db, uid)
+                    .await?
+                    .ok_or(AppError::MissingObject)?;
+                let ids: Vec<_> = incoming.iter().filter_map(decimal_person_id).collect();
+                let identities =
+                    emby_db::repo::people::identity_keys_by_ids(&state.db, &ids).await?;
+                update.people = Some(restore_item_credits(
+                    &item_type,
+                    &current,
+                    incoming,
+                    &identities,
+                )?);
+            }
+            emby_db::repo::items::update_metadata(&state.db, uid, &update).await?;
+        }
+        _ => return Err(AppError::MissingObject),
+    }
     state.media_cache.invalidate_media_read_cache().await;
     Ok(())
+}
+
+fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate> {
+    let community_rating = field::<f32>(body, "CommunityRating")?;
+    if community_rating.is_some_and(|rating| !(0.0..=10.0).contains(&rating)) {
+        return Err(AppError::ValidationError(
+            "CommunityRating must be between 0 and 10".into(),
+        ));
+    }
+    // Emby sends a list. Clearing it has the same meaning as Tagline: "".
+    let tagline =
+        field(body, "Tagline")?.or(field::<Vec<String>>(body, "Taglines")?.map(|values| {
+            values
+                .into_iter()
+                .find(|s| !s.trim().is_empty())
+                .unwrap_or_default()
+        }));
+    Ok(emby_db::repo::items::MediaItemUpdate {
+        original_title: field(body, "OriginalTitle")?,
+        sort_name: field(body, "SortName")?,
+        tagline,
+        production_year: field(body, "ProductionYear")?,
+        clear_production_year: body.get("ProductionYear").is_some_and(Value::is_null),
+        community_rating,
+        clear_community_rating: body.get("CommunityRating").is_some_and(Value::is_null),
+        official_rating: field(body, "OfficialRating")?,
+        premiere_date: date_field(body, "PremiereDate")?,
+        end_date: date_field(body, "EndDate")?,
+        run_time_ticks: field(body, "RunTimeTicks")?,
+        index_number: field(body, "IndexNumber")?,
+        parent_index_number: field(body, "ParentIndexNumber")?,
+        genres: list_field(body, "Genres")?.cloned(),
+        studios: list_field(body, "Studios")?.cloned(),
+        tags: list_field(body, "Tags")?.cloned(),
+        external_urls: list_field(body, "ExternalUrls")?.cloned(),
+        remote_trailers: list_field(body, "RemoteTrailers")?.cloned(),
+        locked_fields: list_field(body, "LockedFields")?.cloned(),
+        extra_data: extra_data_update_from_item_body(body),
+        is_locked: field(body, "LockData")?,
+        ..Default::default()
+    })
 }
 
 fn decimal_person_id(credit: &Value) -> Option<i64> {
@@ -270,17 +297,6 @@ pub fn restore_item_credits(
     Ok(Value::Array(result))
 }
 
-pub(super) fn optional_i32_field(body: &Value, field: &str) -> AppResult<Option<i32>> {
-    body.get(field)
-        .and_then(Value::as_i64)
-        .map(|value| {
-            i32::try_from(value).map_err(|_| {
-                AppError::ValidationError(format!("{field} is outside the supported range"))
-            })
-        })
-        .transpose()
-}
-
 pub(super) fn extra_data_update_from_item_body(body: &Value) -> Option<Value> {
     let mut object = Map::new();
     for key in [
@@ -304,35 +320,26 @@ pub enum MergeOutcome {
 }
 
 pub async fn merge(state: &LibraryAdmin, parsed: Vec<i64>) -> AppResult<MergeOutcome> {
-    let mut existing_ids = emby_db::repo::items::existing_version_ids(&state.db, &parsed)
-        .await?
-        .into_iter()
-        .collect::<HashSet<_>>();
-
-    let ids: Vec<_> = parsed
-        .into_iter()
-        .filter(|id| existing_ids.remove(id))
-        .collect();
-    if ids.len() < 2 {
+    let Some((&primary, others)) = parsed.split_first() else {
+        return Ok(MergeOutcome::TooFew);
+    };
+    if others.iter().all(|id| *id == primary) {
         return Ok(MergeOutcome::TooFew);
     }
-    // A manual merge is explicitly a presentation merge. Validate, lock, and
-    // move only the selected playable versions inside one DB transaction so
-    // concurrent metadata updates or deletes cannot cause TOCTOU corruption.
-    let removed_image_paths =
-        match emby_db::repo::items::merge_versions_into_primary(&state.db, ids[0], &ids[1..])
-            .await?
-        {
-            emby_db::repo::items::MergeVersionsResult::Merged(paths) => paths,
-            emby_db::repo::items::MergeVersionsResult::MissingItem(id) => {
-                return Err(AppError::InternalError(format!(
-                    "Merged item {id} disappeared"
-                )));
-            }
-            emby_db::repo::items::MergeVersionsResult::Incompatible => {
-                return Ok(MergeOutcome::Incompatible);
-            }
-        };
+    // Never silently promote a secondary when a requested ID has disappeared.
+    let removed_image_paths = match emby_db::repo::items::merge_versions_into_primary(
+        &state.db, primary, others,
+    )
+    .await?
+    {
+        emby_db::repo::items::MergeVersionsResult::Merged(paths) => paths,
+        emby_db::repo::items::MergeVersionsResult::MissingItem(_) => {
+            return Ok(MergeOutcome::TooFew);
+        }
+        emby_db::repo::items::MergeVersionsResult::Incompatible => {
+            return Ok(MergeOutcome::Incompatible);
+        }
+    };
     crate::image_store::remove_unreferenced_image_paths(&state.images, &removed_image_paths).await;
     state.media_cache.invalidate_media_read_cache().await;
     Ok(MergeOutcome::Merged)
@@ -343,4 +350,34 @@ pub async fn separate(state: &LibraryAdmin, item_id: i64) -> AppResult<()> {
         state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::media_fields;
+    use serde_json::json;
+
+    #[test]
+    fn scalar_edits_distinguish_omission_clear_and_invalid_values() -> crate::AppResult<()> {
+        let omitted = media_fields(&json!({"Tags":null,"Taglines":null}))?;
+        assert!(!omitted.clear_community_rating && !omitted.clear_production_year);
+        assert!(omitted.tags.is_none());
+        assert!(omitted.tagline.is_none());
+        let clear = media_fields(
+            &json!({"ProductionYear":null,"CommunityRating":null,"Tags":[],"Taglines":[]}),
+        )?;
+        assert!(clear.clear_community_rating && clear.clear_production_year);
+        assert_eq!(clear.tags, Some(json!([])));
+        assert_eq!(clear.tagline.as_deref(), Some(""));
+        let values = media_fields(
+            &json!({"ProductionYear":2020,"CommunityRating":0,"Taglines":["", "first"]}),
+        )?;
+        assert_eq!(values.community_rating, Some(0.0));
+        assert_eq!(values.production_year, Some(2020));
+        assert_eq!(values.tagline.as_deref(), Some("first"));
+        assert!(media_fields(&json!({"ProductionYear":i64::MAX})).is_err());
+        assert!(media_fields(&json!({"Tags":["private",null]})).is_err());
+        assert!(media_fields(&json!({"Taglines":[42]})).is_err());
+        Ok(())
+    }
 }

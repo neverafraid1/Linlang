@@ -1,6 +1,6 @@
 //! Media item projections, version selection, and detail payload caching.
 
-use emby_db::{DbError, DbResult};
+use emby_db::{DbError, DbResult, repo::items};
 use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType, media_source::MediaSourceInfo};
 use serde_json::Value;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use crate::tv_metadata::attach_tv_folder_metadata;
 
 /// The caller owns the background probe queue and deduplicates pending work.
 pub trait MediaProbeQueue: Sync {
-    fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]);
+    fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow], cached_sources: &[Value]);
 }
 
 pub struct DetailContext<'a> {
@@ -77,14 +77,14 @@ pub async fn dto_with_playable_versions(
     row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
 ) -> DbResult<BaseItemDto> {
-    if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+    if !items::MULTI_VERSION_ITEM_TYPES.contains(&row.r#type.as_str()) {
         return Ok(row_to_dto_with_server_id(row, server_id));
     }
-    let versions = emby_db::repo::items::get_by_entity_ids(state.db, &[row.entity_id]).await?;
+    let versions = items::get_by_entity_ids(state.db, &[row.entity_id]).await?;
     // Do not make a detail view wait for cloud-drive I/O. Missing probe facts
     // are filled in the background; the next detail or PlaybackInfo request
     // observes the persisted result.
-    state.probes.queue_missing(&versions);
+    state.probes.queue_missing(&versions, &[]);
     Ok(playable_item_dto_with_server_id(row, versions, server_id))
 }
 
@@ -107,8 +107,13 @@ pub fn local_user_item_detail_cache_key(user_id: Uuid, item_id: i64) -> String {
     format!("item-detail:local:user:{user_id}:{item_id}")
 }
 
-pub fn supports_shared_item_detail_cache(item_type: &str) -> bool {
-    matches!(item_type, "Movie" | "Episode" | "Video" | "Trailer")
+pub fn supports_shared_item_detail_cache(
+    item_type: &str,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+) -> bool {
+    // An episode can be visible while its parent's title or artwork is private.
+    matches!(item_type, "Movie" | "Video" | "Trailer")
+        || (item_type == "Episode" && !policy.is_restricted())
 }
 
 async fn cached_shared_item_detail(
@@ -132,7 +137,13 @@ async fn cached_shared_item_detail(
     // A cached metadata projection must not suppress a later retry of an
     // incomplete technical probe. The queue is single-flight, so this is only
     // bookkeeping while another probe is already active.
-    state.probes.queue_missing(std::slice::from_ref(row));
+    let sources = value
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    state
+        .probes
+        .queue_missing(std::slice::from_ref(row), sources);
     Some(value)
 }
 
@@ -141,7 +152,7 @@ pub async fn item_detail_payload(
     cache_epoch: u64,
     row: emby_db::models::MediaItemRow,
 ) -> DbResult<Value> {
-    if !supports_shared_item_detail_cache(&row.r#type) {
+    if !supports_shared_item_detail_cache(&row.r#type, state.policy) {
         return build_item_detail_payload(state, row).await;
     }
     let cache_key = shared_item_detail_cache_key(row.id);
@@ -227,8 +238,23 @@ mod tests {
         let second = cache.read_lock(local_user_item_detail_cache_key(Uuid::from_u128(2), 11));
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &lock));
-        assert!(supports_shared_item_detail_cache("Episode"));
-        assert!(!supports_shared_item_detail_cache("Series"));
-        assert!(!supports_shared_item_detail_cache("Season"));
+        let unrestricted = emby_db::repo::VisibilityPolicy::default();
+        assert!(supports_shared_item_detail_cache("Episode", unrestricted));
+        assert!(!supports_shared_item_detail_cache("Series", unrestricted));
+        assert!(!supports_shared_item_detail_cache("Season", unrestricted));
+        let tags = ["blocked".to_owned()];
+        for policy in [
+            emby_db::repo::VisibilityPolicy {
+                blocked_tags: Some(&tags),
+                ..unrestricted
+            },
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: Some(5),
+                ..unrestricted
+            },
+        ] {
+            assert!(!supports_shared_item_detail_cache("Episode", policy));
+            assert!(supports_shared_item_detail_cache("Movie", policy));
+        }
     }
 }

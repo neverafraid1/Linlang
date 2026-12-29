@@ -101,6 +101,32 @@ pub async fn resolve_media_item_id_cached(
     Ok((kind == MediaResourceKind::MediaVersion).then_some(id))
 }
 
+/// Configuration fields accept library IDs only. Check current rows in a
+/// single batch and keep the order of the first occurrence.
+pub(crate) async fn requested_libraries(
+    db: &emby_db::PgPool,
+    values: &[String],
+) -> AppResult<Vec<(i64, String)>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for raw in values.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let id = parse_media_id(raw)
+            .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{raw}'")))?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    let mut kinds = emby_db::repo::libraries::kinds_by_ids(db, &ids).await?;
+    ids.into_iter()
+        .map(|id| {
+            kinds
+                .remove(&id)
+                .map(|kind| (id, kind))
+                .ok_or_else(|| AppError::ValidationError(format!("Unknown library ID '{id}'")))
+        })
+        .collect()
+}
+
 struct MediaIdStringVisitor;
 
 impl<'de> Visitor<'de> for MediaIdStringVisitor {

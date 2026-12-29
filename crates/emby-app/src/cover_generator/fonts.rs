@@ -1,7 +1,7 @@
 //! Discovery, caching, upload and removal of cover fonts.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
@@ -173,26 +173,28 @@ fn evict_expired_entries(map: &mut HashMap<FontCacheKey, CachedFontEntry>, now: 
     evict_expired_entries_with_ttl(map, now, FONT_CACHE_IDLE_TTL);
 }
 
-fn ensure_font_cache_sweeper_for(
+pub(super) fn ensure_font_cache_sweeper_for(
     cache: &'static Mutex<HashMap<FontCacheKey, CachedFontEntry>>,
     running: &'static AtomicBool,
     idle_ttl: Duration,
     min_sleep: Duration,
-) {
+) -> Option<std::thread::JoinHandle<()>> {
     if running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return;
+        return None;
     }
     // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
     let spawn_result = std::thread::Builder::new()
         .name("linlang-font-cache-evict".into())
         .spawn(move || run_font_cache_sweeper_loop(cache, running, idle_ttl, min_sleep));
-    if let Err(error) = spawn_result {
-        running.store(false, Ordering::Release);
-        warn!(%error, "Failed to spawn cover font cache eviction thread");
-    }
+    spawn_result
+        .map_err(|error| {
+            running.store(false, Ordering::Release);
+            warn!(%error, "Failed to spawn cover font cache eviction thread");
+        })
+        .ok()
 }
 
 fn run_font_cache_sweeper_loop(
@@ -646,6 +648,8 @@ pub async fn list_fonts(data_dir: &Path) -> AppResult<Vec<CoverFontInfo>> {
         .map_err(|error| AppError::InternalError(format!("Font listing task failed: {error}")))
 }
 
+static FONT_UPDATES: LazyLock<KeyedAsyncLocks<PathBuf>> = LazyLock::new(KeyedAsyncLocks::default);
+
 pub async fn save_custom_font(
     data_dir: &Path,
     raw_filename: &str,
@@ -657,23 +661,24 @@ pub async fn save_custom_font(
         .acquire_owned()
         .await
         .map_err(|_| AppError::InternalError("Cover render semaphore closed".into()))?;
-    let bytes = tokio::task::spawn_blocking(move || {
+    let fonts_dir = data_dir.join("fonts");
+    let final_path = fonts_dir.join(&clean_name);
+    let guard = FONT_UPDATES.lock_for(final_path.clone()).lock_owned().await;
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        use std::io::Write;
+        let _guard = guard;
         let _permit = permit;
-        validate_font_bytes(&bytes).map(|()| bytes)
+        validate_font_bytes(&bytes).map_err(AppError::ValidationError)?;
+        // runtime-guard: allow-blocking(spawn_blocking-cover-fonts)
+        std::fs::create_dir_all(&fonts_dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&fonts_dir)?;
+        temp.write_all(&bytes)?;
+        temp.persist(&final_path).map_err(|error| error.error)?;
+        evict_cached_font(&final_path);
+        Ok(())
     })
     .await
-    .map_err(|error| AppError::InternalError(format!("Font validation task failed: {error}")))?
-    .map_err(AppError::ValidationError)?;
-
-    let fonts_dir = data_dir.join("fonts");
-    tokio::fs::create_dir_all(&fonts_dir).await?;
-    let final_path = fonts_dir.join(&clean_name);
-    let temp_path = fonts_dir.join(format!(".{}.tmp", Uuid::new_v4()));
-    let mut temp_guard = crate::temp_file::TempFileGuard::new(temp_path.clone());
-    tokio::fs::write(&temp_path, &bytes).await?;
-    tokio::fs::rename(&temp_path, &final_path).await?;
-    temp_guard.disarm();
-    evict_cached_font(&final_path);
+    .map_err(|error| AppError::InternalError(format!("Font upload task failed: {error}")))??;
 
     let display_name = Path::new(&clean_name)
         .file_stem()
@@ -692,22 +697,46 @@ pub async fn save_custom_font(
     })
 }
 
-pub async fn delete_custom_font(data_dir: &Path, raw_filename_or_id: &str) -> AppResult<String> {
+pub async fn delete_custom_font(state: &ImageStore, raw_filename_or_id: &str) -> AppResult<()> {
     let clean_name = parse_deletable_custom_font_filename(raw_filename_or_id)?;
-    let path: PathBuf = data_dir.join("fonts").join(&clean_name);
-    match tokio::fs::remove_file(&path).await {
-        Ok(()) => {
-            evict_cached_font(&path);
-            Ok(format!("{CUSTOM_FONT_PREFIX}{clean_name}"))
+    let path = state.data_dir().join("fonts").join(&clean_name);
+    let jobs = state.jobs.clone();
+    let state = state.clone();
+    jobs.run_owned(async move {
+        let _guard = FONT_UPDATES.lock_for(path.clone()).lock_owned().await;
+        let missing = || AppError::NotFound(format!("Custom font '{clean_name}' not found"));
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(missing()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Err(missing()),
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Err(AppError::NotFound(format!(
-            "Custom font '{clean_name}' not found"
-        ))),
-        Err(error) => Err(AppError::IoError(error)),
-    }
+        // Keep the original available for rollback until every saved reference
+        // has been cleared. A failed settings edit must leave the font usable.
+        let pending = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
+        tokio::fs::rename(&path, &pending).await?;
+        let id = format!("{CUSTOM_FONT_PREFIX}{clean_name}");
+        if let Err(error) = cleanup_deleted_font_references(&state, &id).await {
+            tokio::fs::rename(&pending, &path)
+                .await
+                .map_err(|restore| {
+                    AppError::InternalError(format!(
+                        "Font settings edit failed ({error}), cannot restore {}: {restore}",
+                        pending.display()
+                    ))
+                })?;
+            return Err(error);
+        }
+        evict_cached_font(&path);
+        crate::temp_file::TempFileGuard::new(pending)
+            .remove_now()
+            .await;
+        Ok(())
+    })
+    .await
 }
 
-pub async fn cleanup_deleted_font_references(state: &ImageStore, font_id: &str) -> AppResult<()> {
+async fn cleanup_deleted_font_references(state: &ImageStore, font_id: &str) -> AppResult<()> {
     save_config(state, |cfg| {
         let mut changed = false;
 

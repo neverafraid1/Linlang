@@ -15,7 +15,6 @@ pub struct Model {
     pub policy: Json,
     #[sea_orm(column_type = "JsonBinary")]
     pub configuration: Json,
-    pub is_disabled: bool,
     pub created_at: DateTimeWithTimeZone,
     pub last_login_at: Option<DateTimeWithTimeZone>,
     pub last_activity_at: Option<DateTimeWithTimeZone>,
@@ -149,15 +148,6 @@ impl Related<super::collections::Entity> for Entity {
     }
     fn via() -> Option<RelationDef> {
         Some(super::user_collection_data::Relation::Users.def().rev())
-    }
-}
-
-impl Related<super::content_identities::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::user_item_data::Relation::ContentIdentities.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(super::user_item_data::Relation::Users.def().rev())
     }
 }
 

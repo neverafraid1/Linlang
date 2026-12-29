@@ -227,6 +227,7 @@ async fn run_two_phase_media<O: MediaPhaseOps>(
 struct PostScanState {
     missing_parents: HashSet<PathBuf>,
     pending_new_entities: HashSet<i64>,
+    deferred_edits: HashSet<i64>,
     scrape_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
@@ -235,6 +236,7 @@ impl PostScanState {
         std::sync::Mutex::new(Self {
             pending_new_entities,
             missing_parents: HashSet::new(),
+            deferred_edits: HashSet::new(),
             scrape_guard: None,
         })
     }
@@ -389,16 +391,20 @@ impl PostScan {
             let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock_owned()).await else {
                 return Ok(());
             };
-            work.persist_scrapes(
-                &state.db,
-                self.scan.lib.id,
-                self.scan
-                    .provider_bundle
-                    .has_effective_sources_for_library(&self.scan.opts, &self.scan.lib.r#type),
-                cancel_rx.as_ref(),
-            )
-            .await?;
-            lock_unpoisoned(&self.tracking).scrape_guard = Some(guard);
+            let local_edits = work
+                .persist_scrapes(
+                    &state.db,
+                    self.scan.lib.id,
+                    self.scan
+                        .provider_bundle
+                        .has_effective_sources_for_library(&self.scan.opts, &self.scan.lib.r#type),
+                    &self.scan.changed_sidecars,
+                    cancel_rx.as_ref(),
+                )
+                .await?;
+            let mut tracking = lock_unpoisoned(&self.tracking);
+            tracking.deferred_edits = local_edits;
+            tracking.scrape_guard = Some(guard);
         }
         self.process_hierarchy(&work.hierarchy_items).await;
         let media_result = self.process_media(work.media_items, work.spool).await;
@@ -649,44 +655,57 @@ impl PostScan {
         let mut scrape_opts =
             emby_scraping::scraper::ScrapeOptions::from_library_options(&self.scan.opts, item_type);
         scrape_opts.library_name = Some(self.scan.lib.name.clone());
-        scrape_opts.force_title_search = queued.force_title_search;
         scrape_opts.defer_collection_sync =
             defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
-        scrape_opts.replace_local_image_paths = queued.replace_local_image_paths.clone();
-        let has_effective_remote = queued.metadata == MetadataPlan::Scrape
+
+        // Explicit edits must be read even if the canonical work is complete.
+        // A due scrape reads them once alongside any missing metadata. During
+        // remote backoff only the changed paths participate in the import.
+        let edited_nfo = queued
+            .nfo_path
+            .as_deref()
+            .filter(|path| self.scan.changed_sidecars.contains(*path));
+        let edited_images = &queued.replace_local_image_paths;
+        let edited = edited_nfo.is_some() || !edited_images.is_empty();
+        let automatic = queued.metadata == MetadataPlan::Scrape
+            && !(edited
+                && lock_unpoisoned(&self.tracking)
+                    .deferred_edits
+                    .contains(&item_id));
+        let (scrape_mode, nfo_path, image_paths) = if automatic {
+            scrape_opts.force_title_search = queued.force_title_search;
+            scrape_opts.reuse_existing_canonical = !edited;
+            (
+                ScrapeMode::Queued,
+                queued.nfo_path.as_deref(),
+                &queued.image_paths,
+            )
+        } else {
+            scrape_opts.save_local_metadata = false;
+            scrape_opts.read_local_metadata &= edited_nfo.is_some();
+            (ScrapeMode::LocalSidecarOnly, edited_nfo, edited_images)
+        };
+        scrape_opts
+            .replace_local_image_paths
+            .clone_from(edited_images);
+        let sources = if automatic
             && self
                 .scan
                 .provider_bundle
-                .has_effective_sources_for_options(&scrape_opts);
-        if !has_effective_remote && queued.nfo_path.is_none() && queued.image_paths.is_empty() {
-            debug!("No providers or local metadata configured, skipping scrape for '{name}'");
-            return;
-        }
-        let sources = if has_effective_remote {
+                .has_effective_sources_for_options(&scrape_opts)
+        {
             self.scan.provider_bundle.scrape_sources()
         } else {
             Vec::new()
         };
+        if sources.is_empty() && nfo_path.is_none() && image_paths.is_empty() {
+            debug!("No providers or local metadata configured, skipping scrape for '{name}'");
+            return;
+        }
         let mpath = queued
             .media_path
             .as_deref()
             .or_else(|| stored_row.path.as_deref().map(Path::new));
-        let scrape_mode = if queued.metadata == MetadataPlan::LocalSidecars {
-            scrape_opts.local_sidecar_only = true;
-            scrape_opts.reuse_existing_canonical = false;
-            scrape_opts.save_local_metadata = false;
-            // Keep `replace_metadata = false` so partial NFO edits update present
-            // fields without wiping previously scraped TMDB cast/genres/studios/tags.
-            scrape_opts.replace_metadata = false;
-            if queued.nfo_path.is_none() {
-                scrape_opts.read_local_metadata = false;
-            }
-            ScrapeMode::LocalSidecarOnly
-        } else {
-            scrape_opts.reuse_existing_canonical = true;
-            ScrapeMode::Queued
-        };
-
         let request = ScrapeRequest {
             item_id,
             name,
@@ -694,8 +713,8 @@ impl PostScan {
             item_type,
             sources: &sources,
             media_path: mpath,
-            nfo_path: queued.nfo_path.as_deref(),
-            image_paths: &queued.image_paths,
+            nfo_path,
+            image_paths,
             language: &self.scan.metadata_lang,
             proxy_url: self.scan.proxy_url.as_deref(),
             options: &scrape_opts,

@@ -34,7 +34,7 @@ impl crate::runtime::ServiceFactory {
 
 use crate::runtime::ENHANCEMENTS_SETTING_KEY;
 use emby_core::{
-    library_options::effective_library_options,
+    library_options::library_option_bool,
     settings::{EnhancementConfig, MediaInfoPersistMode},
 };
 use emby_dto::admin::{
@@ -65,26 +65,121 @@ fn global_to_dto(config: EnhancementConfig) -> EnhancementGlobalConfig {
     }
 }
 
-fn build_library_entry(lib: &emby_db::models::LibraryRow) -> LibraryEnhancementEntry {
-    let opts = effective_library_options(&lib.options, &lib.r#type);
-    let get_bool =
-        |key: &str, default: bool| opts.get(key).and_then(Value::as_bool).unwrap_or(default);
-    let interval = opts
-        .get("ThumbnailImagesIntervalSeconds")
-        .and_then(Value::as_i64)
-        .unwrap_or(10);
-    LibraryEnhancementEntry {
+/// Virtual folders and Emby imports can both supply a full LibraryOptions object.
+/// Only validate fields owned by the enhancements editor.
+pub(crate) fn validate_library_enhancements(options: &Value) -> AppResult<()> {
+    let opts = options
+        .as_object()
+        .ok_or_else(|| AppError::ValidationError("LibraryOptions must be an object".into()))?;
+    for key in [
+        "LinlangExtractMediaInfoDuringLibraryScan",
+        "LinlangRefreshMetadataDuringLibraryScan",
+        "EnableMarkerDetection",
+        "EnableMarkerDetectionDuringLibraryScan",
+        "EnableChapterImageExtraction",
+        "ExtractChapterImagesDuringLibraryScan",
+    ] {
+        if opts.get(key).is_some_and(|value| !value.is_boolean()) {
+            return Err(AppError::ValidationError(format!(
+                "{key} must be a boolean"
+            )));
+        }
+    }
+    if let Some(value) = opts.get("ThumbnailImagesIntervalSeconds") {
+        validate_thumbnail_interval("ThumbnailImagesIntervalSeconds", value.as_i64())?;
+    }
+    Ok(())
+}
+
+fn validate_thumbnail_interval(key: &str, seconds: Option<i64>) -> AppResult<()> {
+    match seconds {
+        Some(-1 | 10) => Ok(()),
+        _ => Err(AppError::ValidationError(format!("{key} must be -1 or 10"))),
+    }
+}
+
+fn build_library_entry(lib: &emby_db::models::LibraryRow) -> AppResult<LibraryEnhancementEntry> {
+    let opts = &lib.options;
+    validate_library_enhancements(opts).map_err(|error| {
+        AppError::InternalError(format!(
+            "Invalid stored options for library {}: {error}",
+            lib.id
+        ))
+    })?;
+    let flag = |key, default| library_option_bool(opts, key, default);
+    Ok(LibraryEnhancementEntry {
         id: lib.id.to_string(),
         name: lib.name.clone(),
         collection_type: lib.r#type.clone(),
-        extract_media_info: get_bool("LinlangExtractMediaInfoDuringLibraryScan", false),
-        refresh_metadata: get_bool("LinlangRefreshMetadataDuringLibraryScan", true),
-        marker_detection: get_bool("EnableMarkerDetection", false),
-        marker_detection_on_scan: get_bool("EnableMarkerDetectionDuringLibraryScan", false),
-        chapter_image_extraction: get_bool("EnableChapterImageExtraction", false),
-        chapter_image_extraction_on_scan: get_bool("ExtractChapterImagesDuringLibraryScan", false),
-        thumbnail_interval_seconds: if interval == 10 { 10 } else { -1 },
+        extract_media_info: flag("LinlangExtractMediaInfoDuringLibraryScan", false),
+        refresh_metadata: flag("LinlangRefreshMetadataDuringLibraryScan", true),
+        marker_detection: flag("EnableMarkerDetection", false),
+        marker_detection_on_scan: flag("EnableMarkerDetectionDuringLibraryScan", false),
+        chapter_image_extraction: flag("EnableChapterImageExtraction", false),
+        chapter_image_extraction_on_scan: flag("ExtractChapterImagesDuringLibraryScan", false),
+        thumbnail_interval_seconds: opts
+            .get("ThumbnailImagesIntervalSeconds")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1),
+    })
+}
+
+fn patch_library_options(
+    library: &emby_db::models::LibraryRow,
+    current: &LibraryEnhancementEntry,
+    patch: LibraryEnhancementPatch,
+) -> AppResult<Value> {
+    // Only write explicitly patched keys and dependent switches. Preserve all
+    // inherited defaults and library-owned metadata exactly as stored.
+    let mut options = library.options.clone();
+    let fields = options.as_object_mut().ok_or_else(|| {
+        AppError::InternalError(format!("Invalid stored options for library {}", library.id))
+    })?;
+    for (key, value) in [
+        (
+            "LinlangExtractMediaInfoDuringLibraryScan",
+            patch.extract_media_info,
+        ),
+        (
+            "LinlangRefreshMetadataDuringLibraryScan",
+            patch.refresh_metadata,
+        ),
+    ] {
+        if let Some(on) = value {
+            fields.insert(key.into(), Value::Bool(on));
+        }
     }
+    for (key, during_scan, enabled, change, on_scan) in [
+        (
+            "EnableMarkerDetection",
+            "EnableMarkerDetectionDuringLibraryScan",
+            current.marker_detection,
+            patch.marker_detection,
+            patch.marker_detection_on_scan,
+        ),
+        (
+            "EnableChapterImageExtraction",
+            "ExtractChapterImagesDuringLibraryScan",
+            current.chapter_image_extraction,
+            patch.chapter_image_extraction,
+            patch.chapter_image_extraction_on_scan,
+        ),
+    ] {
+        if let Some(value) = change {
+            fields.insert(key.into(), Value::Bool(value));
+        }
+        if change == Some(false) || on_scan.is_some() {
+            fields.insert(
+                during_scan.into(),
+                Value::Bool(change.unwrap_or(enabled) && on_scan == Some(true)),
+            );
+        }
+    }
+    if let Some(seconds) = patch.thumbnail_interval_seconds {
+        validate_thumbnail_interval("ThumbnailIntervalSeconds", Some(seconds))?;
+        fields.insert("ThumbnailImagesIntervalSeconds".into(), json!(seconds));
+    }
+    Ok(options)
 }
 
 fn parse_global(raw: Option<&str>) -> AppResult<EnhancementConfig> {
@@ -102,7 +197,7 @@ pub async fn load_enhancements_payload(state: &Enhancements) -> AppResult<Enhanc
         .iter()
         .filter(|lib| !lib.is_virtual())
         .map(build_library_entry)
-        .collect();
+        .collect::<AppResult<_>>()?;
     Ok(EnhancementsPayload {
         global: global_to_dto(global),
         libraries,
@@ -153,134 +248,96 @@ pub async fn apply_enhancements_update(
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
+    if global_patch.is_none() && resolved_patches.is_empty() {
+        return load_enhancements_payload(state).await;
+    }
+    let mut patches = std::collections::BTreeMap::new();
+    for (id, patch) in resolved_patches {
+        if patches.insert(id, patch).is_some() {
+            return Err(AppError::ValidationError(format!("Duplicate library {id}")));
+        }
+    }
     let owner = state.clone();
     let tasks = tasks.clone();
     state
         .jobs
         .run_owned(async move {
+            use emby_db::repo::{libraries, settings};
             let state = &owner;
             let _config_guard = state.runtime_config.lock_updates().await;
             let tx = emby_db::begin_tx(&state.db).await?;
-            let raw = emby_db::repo::settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
-            let current_global = parse_global(raw.as_deref())?;
-            let global_update = match global_patch {
-                Some(patch) => {
-                    let sanitized = merge_enhancement_global_patch(&current_global, patch)?;
-                    let serialized = serde_json::to_string(&sanitized).map_err(|e| {
-                        AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
-                    })?;
-                    Some((sanitized, serialized))
-                }
-                None => None,
+            let raw = if global_patch.is_some() {
+                settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?
+            } else {
+                settings::get_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?
             };
+            let current = parse_global(raw.as_deref())?;
+            let global = match global_patch {
+                Some(patch) => merge_enhancement_global_patch(&current, patch)?,
+                None => current.clone(),
+            };
+            let global_changed = global != current;
+            let schedule_changed =
+                global.enable_episode_catch_up != current.enable_episode_catch_up;
 
-            if let Some((ref sanitized, ref serialized)) = global_update {
-                emby_db::repo::settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, serialized).await?;
-                crate::tasks::sync_catch_up_default_trigger_tx(
-                    &tx,
-                    sanitized.enable_episode_catch_up,
-                )
-                .await?;
-            }
-
-            let mut libraries_changed = false;
-            for (lib_id, patch) in resolved_patches {
-                let updated = emby_db::repo::libraries::update_locked_with_tx(&tx, lib_id, |row| {
-                    if row.is_virtual() {
+            // The response lists all physical libraries. Reuse these exact rows as
+            // the precondition for a single batch update and validate before commit.
+            let rows = libraries::get_all_tx(&tx).await?;
+            let mut entries = Vec::with_capacity(rows.len());
+            let mut updates = Vec::with_capacity(patches.len());
+            for mut row in rows {
+                if row.is_virtual() {
+                    if patches.contains_key(&row.id) {
                         return Err(AppError::ValidationError(
                             "虚拟媒体库不支持媒体增强扫描配置".into(),
                         ));
                     }
-                    // Read effective defaults only for dependent-flag checks, and write
-                    // back ONLY `row.options` + explicitly patched keys so libraries
-                    // that inherit global defaults do not get unrelated defaults baked in.
-                    let effective = effective_library_options(&row.options, &row.r#type);
-                    let mut opts = row.options.clone();
-                    let obj = opts.as_object_mut().ok_or_else(|| {
-                        AppError::InternalError(format!(
-                            "Invalid stored options for library {lib_id}"
-                        ))
-                    })?;
-                    if let Some(v) = patch.extract_media_info {
-                        obj.insert("LinlangExtractMediaInfoDuringLibraryScan".into(), json!(v));
-                    }
-                    if let Some(v) = patch.refresh_metadata {
-                        obj.insert("LinlangRefreshMetadataDuringLibraryScan".into(), json!(v));
-                    }
-                    if let Some(v) = patch.marker_detection {
-                        obj.insert("EnableMarkerDetection".into(), json!(v));
-                        if !v {
-                            obj.insert(
-                                "EnableMarkerDetectionDuringLibraryScan".into(),
-                                json!(false),
-                            );
-                        }
-                    }
-                    if let Some(v) = patch.marker_detection_on_scan {
-                        let marker_enabled = obj
-                            .get("EnableMarkerDetection")
-                            .or_else(|| effective.get("EnableMarkerDetection"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        obj.insert(
-                            "EnableMarkerDetectionDuringLibraryScan".into(),
-                            json!(marker_enabled && v),
-                        );
-                    }
-                    if let Some(v) = patch.chapter_image_extraction {
-                        obj.insert("EnableChapterImageExtraction".into(), json!(v));
-                        if !v {
-                            obj.insert(
-                                "ExtractChapterImagesDuringLibraryScan".into(),
-                                json!(false),
-                            );
-                        }
-                    }
-                    if let Some(v) = patch.chapter_image_extraction_on_scan {
-                        let chapter_enabled = obj
-                            .get("EnableChapterImageExtraction")
-                            .or_else(|| effective.get("EnableChapterImageExtraction"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        obj.insert(
-                            "ExtractChapterImagesDuringLibraryScan".into(),
-                            json!(chapter_enabled && v),
-                        );
-                    }
-                    if let Some(interval) = patch.thumbnail_interval_seconds {
-                        let normalized = if interval == 10 { 10 } else { -1 };
-                        obj.insert("ThumbnailImagesIntervalSeconds".into(), json!(normalized));
-                    }
-                    Ok(Some((None, Some(opts))))
-                })
-                .await?;
-                match updated {
-                    Some(true) => libraries_changed = true,
-                    Some(false) => {}
-                    None => {
-                        return Err(AppError::NotFound(format!("Library {lib_id} not found")));
+                    continue;
+                }
+                let mut entry = build_library_entry(&row)?;
+                if let Some(patch) = patches.remove(&row.id) {
+                    let options = patch_library_options(&row, &entry, patch)?;
+                    if options != row.options {
+                        let original = std::mem::replace(&mut row.options, options);
+                        entry = build_library_entry(&row)?;
+                        updates.push((row.id, original, row.options));
                     }
                 }
+                entries.push(entry);
             }
+            if let Some((id, _)) = patches.first_key_value() {
+                return Err(AppError::NotFound(format!("Library {id} not found")));
+            }
+            if global_changed {
+                let encoded = serde_json::to_string(&global).map_err(|e| {
+                    AppError::InternalError(format!("Failed to serialize enhancements: {e}"))
+                })?;
+                settings::set_tx(&tx, ENHANCEMENTS_SETTING_KEY, &encoded).await?;
+            }
+            if schedule_changed {
+                crate::tasks::sync_catch_up_default_trigger_tx(&tx, global.enable_episode_catch_up)
+                    .await?;
+            }
+            libraries::update_physical_options_if_current_tx(&tx, &updates).await?;
             tx.commit().await?;
 
-            let global_changed = if let Some((sanitized, _)) = global_update {
-                state.budget.sync_enhancement_gates(&sanitized);
-                state.runtime_config.write().await.enhancements = sanitized;
+            if global_changed {
+                state.budget.sync_enhancement_gates(&global);
+                state.runtime_config.write().await.enhancements = global.clone();
+            }
+            if schedule_changed {
                 tasks.notify();
-                true
-            } else {
-                false
-            };
-
-            if libraries_changed {
+            }
+            if !updates.is_empty() {
                 state.indexing.library_watchers_notify.notify_one();
             }
-            if libraries_changed || global_changed {
+            if !updates.is_empty() || global_changed {
                 state.media_cache.invalidate_media_read_cache().await;
             }
-
-            load_enhancements_payload(state).await
+            Ok(EnhancementsPayload {
+                global: global_to_dto(global),
+                libraries: entries,
+            })
         })
         .await
 }

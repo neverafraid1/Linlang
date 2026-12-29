@@ -7,8 +7,8 @@ use crate::{
     entities::sessions::{Column, Entity as Sessions},
     orm::orm_err,
     repo::{
-        activity, locks::pin_users_ordered,
-        user_data_key::resolve_single_version_content_id_locked_in_tx,
+        activity, locks::pin_users_ordered, track_selections::TrackSelectionWrite,
+        user_data_key::resolve_version_content_ids_locked_orm,
     },
 };
 use chrono::{DateTime, Utc};
@@ -22,6 +22,7 @@ pub struct ReportWrite<'a> {
     pub now_playing: NowPlaying<'a>,
     pub history: Option<HistoryWrite>,
     pub activity: Option<PlaybackActivity>,
+    pub tracks: Option<TrackSelectionWrite>,
 }
 
 pub enum NowPlaying<'a> {
@@ -46,6 +47,7 @@ pub enum HistoryWrite {
     },
     Progress {
         user_id: Uuid,
+        version_id: i64,
         position: i64,
         duration: Option<i64>,
         completed: Option<bool>,
@@ -61,6 +63,7 @@ pub struct PlaybackActivity {
 
 struct HistoryChange {
     user_id: Uuid,
+    version_id: i64,
     at: DateTime<Utc>,
     // Only a Start increments play count. Progress carries the normalized
     // (position, played) pair used by both single and batch persistence.
@@ -68,23 +71,26 @@ struct HistoryChange {
 }
 
 impl HistoryWrite {
-    fn prepare(self) -> Option<HistoryChange> {
-        let (user_id, at, progress) = match self {
-            Self::Start { user_id, at } => (user_id, at, None),
+    fn prepare(self, item_id: i64) -> Option<HistoryChange> {
+        let (user_id, version_id, at, progress) = match self {
+            Self::Start { user_id, at } => (user_id, item_id, at, None),
             Self::Progress {
                 user_id,
+                version_id,
                 position,
                 duration,
                 completed,
                 at,
             } => (
                 user_id,
+                version_id,
                 at,
                 Some(normalized_playback_state(position, duration, completed)?),
             ),
         };
         Some(HistoryChange {
             user_id,
+            version_id,
             at,
             progress,
         })
@@ -151,25 +157,39 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         now_playing,
         history,
         activity,
+        tracks,
     } = report;
-    let history = history.and_then(HistoryWrite::prepare);
+    let history = history.and_then(|change| change.prepare(item_id));
     if now_playing.is_empty() && history.is_none() && activity.is_none() {
+        if let Some(tracks) = tracks {
+            tracks.save(pool).await?;
+        }
         return Ok(false);
     }
     let tx = begin_tx(pool).await?;
     // Follow the batch writer's lock order: version, entity, users, history.
     // Pin activity owners before touching sessions to avoid inverting login
     // and user-deletion transactions, which take the user lock first.
-    let key = if history.is_some() {
-        resolve_single_version_content_id_locked_in_tx(&tx, item_id).await?
-    } else {
-        None
-    };
-    let history = history.zip(key);
+    let mut ids = Vec::new();
+    if let Some(change) = &history {
+        ids.push(item_id);
+        if change.version_id != item_id {
+            ids.push(change.version_id);
+        }
+    }
+    if let Some(tracks) = &tracks {
+        ids.push(tracks.version_id);
+        ids.extend(tracks.series_id);
+    }
+    let keys = resolve_version_content_ids_locked_orm(tx.conn(), &ids).await?;
+    let history = history
+        .zip(keys.get(&item_id).copied())
+        .filter(|(change, key)| keys.get(&change.version_id) == Some(key));
     let users: Vec<_> = history
         .iter()
         .map(|(change, _)| change.user_id)
         .chain(activity.iter().map(|event| event.user_id))
+        .chain(tracks.iter().map(|tracks| tracks.user_id))
         .collect();
     let pinned = pin_users_ordered(tx.conn(), &users).await?;
     if let Some(missing) = users.iter().find(|user| !pinned.contains(user)) {
@@ -182,6 +202,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
                     tx.conn(),
                     change.user_id,
                     key,
+                    change.version_id,
                     position,
                     played,
                     change.at,
@@ -192,6 +213,9 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         }
     }
     let updated = now_playing.apply(&tx, session_id, item_id).await?;
+    if let Some(tracks) = tracks {
+        tracks.write(tx.conn()).await?;
+    }
     if let Some(event) = activity {
         activity::insert_tx(
             &tx,
@@ -221,6 +245,7 @@ mod tests {
             None,
             Some(HistoryWrite::Progress {
                 user_id: Uuid::new_v4(),
+                version_id: 7,
                 position: 1,
                 duration: Some(72_000_000_000),
                 completed: None,
@@ -236,6 +261,7 @@ mod tests {
                 },
                 history,
                 activity: None,
+                tracks: None,
             };
             assert!(!commit_report(&pool, report).await.unwrap());
         }

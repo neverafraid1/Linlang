@@ -4,7 +4,7 @@ use super::people::*;
 use super::projection::*;
 use super::query::*;
 use crate::library_admin::edits::restore_item_credits;
-use emby_catalog::feeds::{latest_item_types, requested_resource_positions};
+use emby_catalog::feeds::latest_item_types;
 use emby_catalog::item_dto::{
     normalize_people_for_item, public_person_id, rewrite_person_public_id,
 };
@@ -346,8 +346,8 @@ fn mixed_page_sorts_before_slicing_and_applies_each_projection() {
 
 #[test]
 fn virtual_people_apply_provider_presence_and_exact_provider_filters() {
-    let person = BaseItemDto {
-        provider_ids: Some(HashMap::from([("tmdb".into(), "123".into())])),
+    let person = emby_db::repo::people::PersonPageCandidate {
+        provider_ids: Some(json!({"tmdb": "123"})),
         ..Default::default()
     };
     let tmdb_present = ItemQuery {
@@ -499,11 +499,8 @@ fn hd_state_uses_video_width_not_height() {
 
 #[test]
 fn virtual_people_follow_the_observed_state_filter_rules() {
-    let person = BaseItemDto {
-        premiere_date: Some(
-            (chrono::Utc::now() - chrono::Duration::days(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-        ),
+    let person = emby_db::repo::people::PersonPageCandidate {
+        premiere_date: Some(chrono::Utc::now() - chrono::Duration::days(1)),
         ..Default::default()
     };
 
@@ -780,11 +777,10 @@ fn disabled_download_policy_overrides_item_download_capability() {
 
 #[test]
 fn requested_resource_positions_keep_the_first_duplicate() {
-    let first = 10_i64;
-    let second = 11_i64;
-    let positions = requested_resource_positions(&[first, second, first]);
-    assert_eq!(positions.get(&first), Some(&0));
-    assert_eq!(positions.get(&second), Some(&1));
+    let requested = parse_requested_item_ids(Some("10,11,10")).unwrap();
+    let positions = requested_item_positions_with_virtual_entries(&requested.entries, &[]);
+    assert_eq!(positions.get("10"), Some(&0));
+    assert_eq!(positions.get("11"), Some(&1));
 }
 
 #[test]

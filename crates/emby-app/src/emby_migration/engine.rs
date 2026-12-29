@@ -6,7 +6,6 @@ pub(super) struct ImportContext<'a> {
     pub(super) source: &'a SourceEmby,
     pub(super) source_server_id: &'a str,
     pub(super) mappings: &'a [PathMapping],
-    pub(super) job_id: Uuid,
 }
 
 pub fn is_cancelled(cancel_rx: &ImportCancellation) -> bool {
@@ -34,21 +33,11 @@ pub async fn until_cancelled<T>(
 
 async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelReason) {
     let state = reporter.state;
-    let job_id = reporter.job_id;
-    reporter.progress.cancel(reason);
-    let summary_json =
-        serde_json::to_value(&reporter.progress.summary).unwrap_or_else(|_| json!({}));
-    let update = reporter.snapshot(&summary_json);
-    match import_jobs::finish_cancelled_with_progress(&state.db, job_id, &update).await {
-        Ok(true) => reporter.broadcast(summary_json),
-        Ok(false) => {}
-        Err(error) => {
-            tracing::error!(%job_id, %error, "Cannot persist Emby import cancellation");
-        }
-    }
     reporter.pending_hierarchy.cleanup(&state.db).await;
     state.invalidate_all_visible_library_ids().await;
     state.media_cache.invalidate_media_read_cache().await;
+    reporter.progress.cancel(reason);
+    reporter.report_progress(true).await;
 }
 
 async fn begin_import_job(
@@ -105,27 +94,18 @@ pub(super) async fn run_import_job(
         return;
     }
 
-    // Manual cancellation uses the existing cooperative cleanup points. During
-    // shutdown even a stalled upstream request must yield to the terminal write.
-    let mut shutdown_rx = state.jobs.subscribe_job_shutdown();
-    let forced_shutdown = tokio::select! {
-        biased;
-        Ok(_) = shutdown_rx.wait_for(|&shutting_down| shutting_down) => true,
-        () = execute_import_job(
-            &state,
-            &source,
-            &request,
-            &mappings,
-            job_id,
-            &mut cancel_rx,
-            &mut reporter,
-        ) => false,
-    };
-    if forced_shutdown {
-        let reason = cancel_rx.borrow().unwrap_or(CancelReason::ServerShutdown);
-        finish_cancelled(&mut reporter, reason).await;
-        return;
-    }
+    // The registry sends both shutdown and user cancellation to this run.
+    // Race upstream waits at their call sites so cancellation cannot drop an
+    // in-flight database mutation or its final status write.
+    execute_import_job(
+        &state,
+        &source,
+        &request,
+        &mappings,
+        &mut cancel_rx,
+        &mut reporter,
+    )
+    .await;
 
     if !reporter.completed {
         let reason = *cancel_rx.borrow();
@@ -231,7 +211,6 @@ async fn prepare_import_job<'a>(
     state: &MigrationService,
     source_preview: &'a MigrationPreview,
     request: &MigrationRequest,
-    job_id: Uuid,
     reporter: &mut ProgressReporter<'_>,
 ) -> Option<PreparedImportJob<'a>> {
     let (selected_libraries, selected_users, user_mapping_by_source) =
@@ -256,6 +235,7 @@ async fn prepare_import_job<'a>(
             collection_type,
         })
         .collect();
+    let job_id = reporter.job_id;
     if let Err(error) = import_jobs::register_libraries(&state.db, job_id, &tracked_libraries).await
     {
         tracing::error!(%job_id, %error, "Cannot register Emby import library status");
@@ -290,9 +270,16 @@ async fn prepare_import_job<'a>(
     })
 }
 
-async fn finish_import_job(state: &MigrationService, reporter: &mut ProgressReporter<'_>) {
+async fn finish_import_job(
+    state: &MigrationService,
+    cancel_rx: &ImportCancellation,
+    reporter: &mut ProgressReporter<'_>,
+) {
     state.invalidate_all_visible_library_ids().await;
     state.media_cache.invalidate_media_read_cache().await;
+    if is_cancelled(cancel_rx) {
+        return;
+    }
     reporter.progress.phase = "complete".into();
     reporter.progress.current_name = None;
     reporter.progress.current_type = None;
@@ -317,17 +304,18 @@ async fn execute_import_job(
     source: &SourceEmby,
     request: &MigrationRequest,
     mappings: &[PathMapping],
-    job_id: Uuid,
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
     reporter.report_progress(true).await;
+    if reporter.completed {
+        return;
+    }
 
     let Some(source_preview) = import_preview(source, request, cancel_rx, reporter).await else {
         return;
     };
-    let Some(mut prepared) =
-        prepare_import_job(state, &source_preview, request, job_id, reporter).await
+    let Some(mut prepared) = prepare_import_job(state, &source_preview, request, reporter).await
     else {
         return;
     };
@@ -336,38 +324,43 @@ async fn execute_import_job(
         source,
         source_server_id: &source_preview.server_id,
         mappings,
-        job_id,
     };
     let mut import_cache = MigrationImportCache::default();
 
-    for source_library in prepared.media_libraries {
-        if is_cancelled(cancel_rx) {
+    // Media must precede collections so membership can be resolved. Both
+    // stages have exactly the same admission and terminal-state checks.
+    for library in prepared
+        .media_libraries
+        .into_iter()
+        .chain(prepared.collection_libraries)
+    {
+        if is_cancelled(cancel_rx) || !reporter.begin_library(library).await {
             return;
         }
-        import_media_library(
-            context,
-            source_library,
-            &mut prepared.source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
-    }
-
-    for source_library in prepared.collection_libraries {
-        if is_cancelled(cancel_rx) {
+        if library.collection_type == "boxsets" {
+            import_collection_library(
+                context,
+                library,
+                &prepared.source_library_targets,
+                &mut import_cache,
+                cancel_rx,
+                reporter,
+            )
+            .await;
+        } else {
+            import_media_library(
+                context,
+                library,
+                &mut prepared.source_library_targets,
+                &mut import_cache,
+                cancel_rx,
+                reporter,
+            )
+            .await;
+        }
+        if reporter.completed || reporter.progress.done {
             return;
         }
-        import_collection_library(
-            context,
-            source_library,
-            &prepared.source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
     }
 
     if is_cancelled(cancel_rx) {
@@ -408,5 +401,5 @@ async fn execute_import_job(
         }
     }
 
-    finish_import_job(state, reporter).await;
+    finish_import_job(state, cancel_rx, reporter).await;
 }

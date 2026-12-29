@@ -76,6 +76,7 @@ enum OfflineProvider {
     Timeout,
     Invalid,
     Cancelled,
+    Poster(String),
 }
 
 #[async_trait::async_trait]
@@ -101,19 +102,36 @@ impl MetadataProvider for OfflineProvider {
 
     async fn get_metadata(
         &self,
-        _: &str,
+        id: &str,
         _: MediaType,
         _: Option<&str>,
     ) -> ProviderResult<MetadataResult> {
-        Err(match self {
-            Self::Timeout => MetadataError::GatewayTimeout("detail timed out".into()),
-            Self::Invalid => MetadataError::BadGateway("invalid payload".into()),
-            Self::Cancelled => MetadataError::Cancelled("stopped".into()),
-        })
+        match self {
+            Self::Timeout => Err(MetadataError::GatewayTimeout("detail timed out".into())),
+            Self::Invalid => Err(MetadataError::BadGateway("invalid payload".into())),
+            Self::Cancelled => Err(MetadataError::Cancelled("stopped".into())),
+            Self::Poster(_) => Ok(MetadataResult {
+                provider_ids: [("Tmdb".to_owned(), id.to_owned())].into(),
+                ..Default::default()
+            }),
+        }
     }
 
     async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
-        Ok(Vec::new())
+        let Self::Poster(url) = self else {
+            return Ok(Vec::new());
+        };
+        Ok(vec![RemoteImageResult {
+            url: url.clone(),
+            thumbnail_url: None,
+            image_type: "Primary".into(),
+            width: None,
+            height: None,
+            language: None,
+            provider_name: self.name().into(),
+            rating: None,
+            vote_count: None,
+        }])
     }
 }
 
@@ -231,14 +249,87 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     let success = wait_for_status(pool, id, "ok").await?;
     assert!(success.error.is_none() && success.next_retry_at.is_none());
     assert!(!tracking::is_scrape_in_backoff(pool, entity).await?);
-    verify_failed_detail_queue(&app, lib).await?;
+    verify_queued_sidecar_after_rescan(&app, lib).await?;
+    verify_failed_scrape_queue(&app, lib).await?;
     libraries::delete(pool, lib).await?;
     users::delete(pool, admin).await?;
     Ok(())
 }
 
-async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
+async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<()> {
     let pool = &app.state.db;
+    let mut job = movie(pool, lib, "Sidecar", false).await?;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join("old.nfo");
+    let latest = dir.path().join("new.nfo");
+    for (path, plot) in [(&first, "old plot"), (&latest, "current plot")] {
+        tokio::fs::write(
+            path,
+            format!("<movie><title>Sidecar</title><plot>{plot}</plot></movie>"),
+        )
+        .await?;
+        job.nfo_path = Some(path.to_string_lossy().into_owned());
+        tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    }
+    let opts = ScrapeOptions {
+        read_local_metadata: true,
+        ..Default::default()
+    };
+    let request = ScrapeRequest {
+        item_id: job.item_id,
+        name: &job.name,
+        year: None,
+        item_type: "Movie",
+        sources: &[],
+        media_path: None,
+        nfo_path: Some(&first),
+        image_paths: &[],
+        language: "en",
+        proxy_url: None,
+        options: &opts,
+    };
+    let result = app
+        .state
+        .scraping()
+        .run(request, ScrapeMode::Queued, None)
+        .await?;
+    assert!(matches!(result, Some(ScrapeOutcome::Updated { .. })));
+    let saved = items::get_by_id(pool, job.item_id)
+        .await?
+        .context("movie")?;
+    assert_eq!(saved.overview.as_deref(), Some("current plot"));
+    assert!(!tracking::scrape_queue_item_due(pool, job.item_id).await?);
+    Ok(())
+}
+
+async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    // Only this connection sees the injected serialization failure. Other
+    // tests and the HTTP server continue to use the real images table.
+    let mut service = app.state.scraping();
+    service.db = crate::common::test_pool_with_size(1).await;
+    let pool = &service.db;
+    for ddl in [
+        "CREATE TEMP TABLE images (LIKE public.images INCLUDING ALL)",
+        "CREATE FUNCTION pg_temp.fail_image() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'poster write failed' USING ERRCODE = '40001'; END; $$",
+        "CREATE TRIGGER fail_image BEFORE INSERT ON pg_temp.images
+             FOR EACH ROW EXECUTE FUNCTION pg_temp.fail_image()",
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
+    let png = STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/poster.png", listener.local_addr()?);
+    let router = axum::Router::new().route(
+        "/poster.png",
+        axum::routing::get(move || async move { ([("content-type", "image/png")], png) }),
+    );
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+
     let item = movie(pool, lib, "Detail failure", true).await?;
     let id = item.item_id;
     let jobs = std::slice::from_ref(&item);
@@ -247,6 +338,7 @@ async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
     for provider in [
         OfflineProvider::Cancelled,
         OfflineProvider::Timeout,
+        OfflineProvider::Poster(url),
         OfflineProvider::Invalid,
     ] {
         let sources = [ScrapeSource {
@@ -268,8 +360,7 @@ async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
             options: &options,
         };
         assert!(
-            app.state
-                .scraping()
+            service
                 .run(request, ScrapeMode::Queued, None)
                 .await
                 .is_err()
@@ -281,17 +372,17 @@ async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
                 assert!(tracking::scrape_queue_item_due(pool, id).await?);
                 continue;
             }
-            OfflineProvider::Timeout => {
+            OfflineProvider::Timeout | OfflineProvider::Poster(_) => {
+                let failure = if matches!(provider, OfflineProvider::Poster(_)) {
+                    "poster write failed"
+                } else {
+                    "detail timed out"
+                };
                 assert_eq!(
                     state.next_retry_at,
                     state.attempted_at.map(|t| t + Duration::minutes(5))
                 );
-                assert!(
-                    state
-                        .error
-                        .as_deref()
-                        .is_some_and(|s| s.contains("detail timed out"))
-                );
+                assert!(state.error.as_deref().is_some_and(|s| s.contains(failure)));
                 assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (1, 1, 0));
             }
             OfflineProvider::Invalid => {
@@ -318,6 +409,7 @@ async fn verify_failed_detail_queue(app: &TestApp, lib: i64) -> Result<()> {
         );
         assert!(tracking::scrape_queue_item_due(pool, id).await?);
     }
+    server.abort();
     Ok(())
 }
 
@@ -347,9 +439,13 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     assert!(saved.is_new && saved.force_title_search);
     assert!(tracking::count_pending_scrape_queue(&reopened).await? > 0);
 
-    let retry = Utc::now() + Duration::minutes(5);
-    tracking::defer_scrape_queue_item(&pool, id, 2, retry, "token=hidden\0").await?;
-    tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
+    tracking::finish_scrape_attempt(
+        &pool,
+        id,
+        tracking::ScrapeResult::RetryableFailure("token=hidden\0"),
+    )
+    .await?;
+    assert_eq!(tracking::enqueue_scrape_queue_items(&pool, jobs).await?, 0);
     assert!(!tracking::scrape_queue_item_due(&reopened, id).await?);
     let (attempts, last_error): (i32, String) = sqlx::query_as(
         "SELECT attempts, last_error FROM metadata_scrape_queue WHERE version_id = $1",
@@ -362,12 +458,50 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     let entity = items::entity_id_for_version(&pool, id)
         .await?
         .context("entity")?;
-    tracking::record_scrape_outcome(&pool, entity, "failed", Some("offline"), Some(retry)).await?;
-    tracking::defer_scrape_queue_item(&pool, id, 2, retry, "offline").await?;
+    for (attempt, minutes) in [5, 15, 60, 360, 1440].into_iter().enumerate() {
+        let failed = history(&pool, id).await?;
+        assert_eq!(
+            failed.next_retry_at,
+            failed.attempted_at.map(|t| t + Duration::minutes(minutes))
+        );
+        let queued: (i32, chrono::DateTime<Utc>) = sqlx::query_as(
+            "SELECT attempts, next_retry_at FROM metadata_scrape_queue WHERE version_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(queued.0 as usize, attempt + 1);
+        assert_eq!(Some(queued.1), failed.next_retry_at);
+        tracking::finish_scrape_attempt(
+            &pool,
+            id,
+            tracking::ScrapeResult::RetryableFailure("offline"),
+        )
+        .await?;
+    }
+    let terminal = history(&pool, id).await?;
+    assert_eq!(terminal.status.as_deref(), Some("failed"));
+    assert!(terminal.next_retry_at.is_none());
+    assert!(tracking::is_scrape_in_backoff(&pool, entity).await?);
+    assert_eq!(tracking::enqueue_scrape_queue_items(&pool, jobs).await?, 0);
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 1, 0));
-    assert_eq!(history(&pool, id).await?.status.as_deref(), Some("failed"));
-
-    tracking::record_scrape_outcome(&pool, entity, "ok", Some("stale"), Some(retry)).await?;
+    assert_eq!(
+        tracking::retry_failed_scrapes(&pool, Some(lib), Some("failed")).await?,
+        1
+    );
+    assert!(tracking::scrape_queue_item_due(&pool, id).await?);
+    tracking::finish_scrape_attempt(
+        &pool,
+        id,
+        tracking::ScrapeResult::RetryableFailure("after manual retry"),
+    )
+    .await?;
+    let restarted = history(&pool, id).await?;
+    assert_eq!(
+        restarted.next_retry_at,
+        restarted.attempted_at.map(|t| t + Duration::minutes(5))
+    );
+    tracking::finish_scrape_attempt(&pool, id, tracking::ScrapeResult::Ok).await?;
     let state = history(&pool, id).await?;
     assert!(state.error.is_none() && state.next_retry_at.is_none());
     tracking::enqueue_scrape_queue_items(&pool, jobs).await?;

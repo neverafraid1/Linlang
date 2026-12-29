@@ -328,6 +328,7 @@ pub(super) async fn update_typed_setting(
     State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id, key)): Path<(String, String)>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let uid = parse_user_uuid(&user_id)?;
@@ -335,8 +336,20 @@ pub(super) async fn update_typed_setting(
     let setting_value = if body.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice::<Value>(&body)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()))
+        let text = std::str::from_utf8(&body)
+            .map_err(|_| ApiError::ValidationError("Typed setting must be UTF-8".into()))?;
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"));
+        match serde_json::from_str(text) {
+            Ok(value) => value,
+            Err(_) if is_json => {
+                return Err(ApiError::ValidationError("Invalid JSON setting".into()));
+            }
+            Err(_) => Value::String(text.to_owned()),
+        }
     };
     users::set_typed_setting(state, uid, key, setting_value).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -61,6 +61,13 @@ impl DbError {
         }
     }
 
+    pub(crate) fn constraint_name(&self) -> Option<&str> {
+        match self {
+            Self::Driver(error) => error.0.as_database_error()?.constraint(),
+            _ => None,
+        }
+    }
+
     pub fn is_db_not_found(&self) -> bool {
         matches!(self, Self::Driver(error) if matches!(*error.0, sqlx::Error::RowNotFound))
     }

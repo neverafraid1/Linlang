@@ -9,7 +9,7 @@ pub struct Model {
     pub playlist_id: i64,
     pub content_id: i64,
     pub sort_order: i32,
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(primary_key)]
     pub entry_id: i64,
 }
 

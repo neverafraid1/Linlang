@@ -39,9 +39,8 @@ use crate::{
     projections::person::apply_person_projection,
     repo::{
         PagedResult, SortKey, SortSpec, VisibilityPolicy, can_use_bigram_index,
-        escape_like_substring, items::ItemQuery, normalize_policy_tags,
-        pagination::derived_total_from_page, seaorm_visibility_condition,
-        search_index::person_search_text, search_patterns,
+        escape_like_substring, items::ItemQuery, pagination::derived_total_from_page,
+        seaorm_visibility_condition, search_index::person_search_text, search_patterns,
     },
 };
 
@@ -98,10 +97,6 @@ fn person_col(col: Col) -> Expr {
     Expr::col((Alias::new("person"), col))
 }
 
-fn has_entity_policy(policy: VisibilityPolicy<'_>) -> bool {
-    policy.parental_rating_limit.is_some() || normalize_policy_tags(policy.blocked_tags).is_some()
-}
-
 fn favorite_condition(user_id: Uuid) -> Condition {
     Condition::all()
         .add(UserCol::UserId.eq(user_id))
@@ -146,11 +141,11 @@ fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
     scope
 }
 
-fn visible_credit(
+fn visible_people(
     library_ids: Option<&[i64]>,
     policy: VisibilityPolicy<'_>,
-    favorite: Option<&PeopleFavoriteFilter<'_>>,
-) -> Expr {
+    entity_filter: Condition,
+) -> SelectStatement {
     let entity = Alias::new("entity");
     let mut credit = Query::select();
     credit
@@ -168,10 +163,11 @@ fn visible_credit(
     if let Some(ids) = library_ids {
         credit.and_where(alias_col_eq_any(entity, EntityCol::LibraryId, ids.to_vec()));
     }
-    if let Some(filter) = favorite {
-        credit.cond_where(entity_scope(filter));
-    }
-    Expr::exists(credit)
+    credit.cond_where(entity_filter);
+    Query::select()
+        .from_as("person_profiles", Alias::new("person"))
+        .and_where(Expr::exists(credit))
+        .take()
 }
 
 pub(super) fn person_search(term: &str, chinese: bool) -> Condition {
@@ -216,10 +212,11 @@ fn scoped_people(
     search_term: Option<&str>,
     enable_chinese_search: bool,
 ) -> SelectStatement {
-    let mut select = Query::select();
-    select
-        .from_as("person_profiles", Alias::new("person"))
-        .and_where(visible_credit(library_ids, policy, favorite));
+    let mut select = visible_people(
+        library_ids,
+        policy,
+        favorite.map_or_else(Condition::all, entity_scope),
+    );
     if let Some(fav) = favorite {
         let exists = person_favorite(fav.user_id);
         select.and_where(if fav.is_favorite {
@@ -386,7 +383,7 @@ pub async fn people_page(
         0
     } else if let Some(total) = derived_total_from_page(start, Some(limit), rows.len()) {
         total
-    } else if favorite.is_none() && term.is_none() && !has_entity_policy(policy) {
+    } else if favorite.is_none() && term.is_none() && !policy.is_restricted() {
         count_people(&db, &identity_count(library_ids)).await?
     } else {
         let mut count = scope();
@@ -501,9 +498,9 @@ query_result! {
     /// Fields used by the Rust filters and ordering for mixed item lists.
     /// Provider IDs, overview presence and favourite state are populated
     /// only when the query needs them for filtering or sorting.
+    #[derive(Default)]
     pub struct PersonPageCandidate {
         pub id: i64,
-        pub identity_key: String,
         pub name: String,
         pub date_created: DateTime<Utc>,
         pub date_modified: DateTime<Utc>,
@@ -533,12 +530,44 @@ pub async fn filtered_people_page(
         });
     }
     let db = orm_db(pool);
-    let mut scope = scoped_people(Some(library_ids), policy, None, None, false);
+    // Library and parent restrictions must apply to the SAME visible credit.
+    let entity_filter = Condition::all()
+        .add_option(
+            query
+                .library_id
+                .map(|id| Expr::col(("entity", EntityCol::LibraryId)).eq(id)),
+        )
+        .add_option(
+            query
+                .parent_id
+                .map(|id| Expr::col(("entity", Catalog::ParentId)).eq(id)),
+        )
+        .add_option(
+            query
+                .series_id
+                .map(|id| Expr::col(("entity", Catalog::SeriesId)).eq(id)),
+        )
+        .add_option(
+            query
+                .season_id
+                .map(|id| Expr::col(("entity", Catalog::SeasonId)).eq(id)),
+        );
+    let mut scope = visible_people(Some(library_ids), policy, entity_filter);
+    if let Some(ids) = &query.ids {
+        scope.and_where(alias_col_eq_any(Alias::new("person"), Col::Id, ids.clone()));
+    }
+    if let Some(term) = query
+        .name_contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        scope.cond_where(person_search(term, query.enable_chinese_search));
+    }
     let mut select = scope.clone();
     select.columns(
         [
             Col::Id,
-            Col::IdentityKey,
             Col::Name,
             Col::DateCreated,
             Col::DateModified,
@@ -573,7 +602,9 @@ pub async fn filtered_people_page(
         .expr_as(overview, "has_overview")
         .expr_as(favorite, "is_favorite");
     // Preserve the original tie order when a client sort compares equal.
-    order_people(&mut select, false, false, false);
+    if !query.order_by_ids || query.ids.is_none() {
+        order_people(&mut select, false, false, false);
+    }
     let mut candidates: Vec<PersonPageCandidate> =
         fetch_rows::<PersonPageCandidateQueryRow>(&db, &select)
             .await?
@@ -584,13 +615,13 @@ pub async fn filtered_people_page(
     let total_count = candidates.len() as i64;
     let start = query.start_index.clamp(0, total_count) as usize;
     let take = query.limit.unwrap_or(total_count).clamp(0, total_count) as usize;
-    let keys: Vec<_> = candidates
+    let ids: Vec<_> = candidates
         .into_iter()
         .skip(start)
         .take(take)
-        .map(|candidate| candidate.identity_key)
+        .map(|candidate| candidate.id)
         .collect();
-    if keys.is_empty() {
+    if ids.is_empty() {
         return Ok(PagedResult {
             items: Vec::new(),
             total_count,
@@ -598,17 +629,13 @@ pub async fn filtered_people_page(
     }
 
     // Recheck visibility at hydration time and restore the Rust sort order.
-    scope.and_where(alias_col_eq_any(
-        Alias::new("person"),
-        Col::IdentityKey,
-        keys.clone(),
-    ));
+    scope.and_where(alias_col_eq_any(Alias::new("person"), Col::Id, ids.clone()));
     let mut rows: HashMap<_, _> = person_rows(&db, scope)
         .await?
         .into_iter()
-        .map(|row| (row.identity_key.clone(), row))
+        .map(|row| (row.id, row))
         .collect();
-    let items = keys.iter().filter_map(|key| rows.remove(key)).collect();
+    let items = ids.iter().filter_map(|id| rows.remove(id)).collect();
     Ok(PagedResult { items, total_count })
 }
 
@@ -716,6 +743,8 @@ query_result! {
     pub struct PortraitSnapshot {
         pub identity_key: String,
         person_id: Option<i64>,
+        metadata_refresh_attempted_at: Option<DateTime<Utc>>,
+        metadata_refreshed_at: Option<DateTime<Utc>>,
         image_path: Option<String>,
         image_url: Option<String>,
         primary_image_tag: Option<String>,
@@ -749,10 +778,12 @@ pub async fn claim_metadata_refreshes(
                FOR UPDATE SKIP LOCKED
            )
            UPDATE people AS person
-           SET metadata_refresh_attempted_at = NOW(), date_modified = NOW()
+           SET metadata_refresh_attempted_at = NOW()
            FROM eligible
            WHERE person.id = eligible.id
-           RETURNING person.identity_key, person.id AS person_id, person.image_path,
+           RETURNING person.identity_key, person.id AS person_id,
+                     person.metadata_refresh_attempted_at, person.metadata_refreshed_at,
+                     person.image_path,
                      person.image_url, person.primary_image_tag"#,
         [identity_keys.to_vec().into()],
     );
@@ -813,10 +844,18 @@ pub async fn complete_claimed_metadata_refresh(
     refresh: PersonMetadataRefresh<'_>,
 ) -> DbResult<()> {
     let trimmed_name = refresh.name.trim();
-    // A deleted and recreated identity must not inherit an old claim.
-    let target = Condition::all()
-        .add_option(observed.person_id.map(|id| Col::Id.eq(id)))
-        .add(Col::IdentityKey.eq(&observed.identity_key));
+    let mut target = Condition::all().add(Col::IdentityKey.eq(&observed.identity_key));
+    if let Some(id) = observed.person_id {
+        // A retry must be at least an hour newer than the last attempt. A
+        // completed import or refresh also supersedes the outstanding lookup.
+        target = target
+            .add(Col::Id.eq(id))
+            .add(Col::MetadataRefreshAttemptedAt.eq(observed.metadata_refresh_attempted_at))
+            .add(match observed.metadata_refreshed_at {
+                Some(previous) => Col::MetadataRefreshedAt.eq(previous),
+                None => Col::MetadataRefreshedAt.is_null(),
+            });
+    }
     let mut update = People::update_many()
         .filter(target)
         .col_expr(Col::Name, Expr::val(trimmed_name))
@@ -824,7 +863,7 @@ pub async fn complete_claimed_metadata_refresh(
         .col_expr(Col::Overview, Expr::val(refresh.overview))
         .col_expr(Col::ExternalUrls, Expr::val(refresh.external_urls.clone()))
         .col_expr(Col::MetadataRefreshedAt, Expr::current_timestamp())
-        .col_expr(Col::DateModified, Expr::current_timestamp());
+        .col_expr(Col::DateModified, Expr::cust(super::NEXT_MODIFIED));
     if let Some(date) = refresh.premiere_date {
         update = update.col_expr(Col::PremiereDate, Expr::val(date));
     }
@@ -867,24 +906,25 @@ pub async fn complete_claimed_metadata_refresh(
     tx.commit().await.map_err(orm_err)
 }
 
-/// Clear a stale local image reference only if it still points at the path
-/// that was found missing. This avoids erasing an image replaced by another
-/// concurrent metadata refresh.
+/// A re-upload can restore exactly the same path and tag. Only clear the
+/// reference from the snapshot whose file the reader actually checked.
 pub async fn clear_missing_local_image(
     pool: &PgPool,
     identity_key: &str,
     missing_path: &str,
-) -> DbResult<()> {
-    People::update_many()
+    observed_modified: DateTime<Utc>,
+) -> DbResult<bool> {
+    let result = People::update_many()
         .filter(Col::IdentityKey.eq(identity_key))
         .filter(Col::ImagePath.eq(missing_path))
+        .filter(Col::DateModified.eq(observed_modified))
         .col_expr(Col::ImagePath, Expr::val(None::<String>))
         .col_expr(Col::PrimaryImageTag, Expr::val(None::<String>))
-        .col_expr(Col::DateModified, Expr::current_timestamp())
+        .col_expr(Col::DateModified, Expr::cust(super::NEXT_MODIFIED))
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(())
+    Ok(result.rows_affected == 1)
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<PersonRow>> {
@@ -934,7 +974,7 @@ async fn update_local_image(
         .table(People)
         .value(Col::ImagePath, image.map(|(path, _)| path))
         .value(Col::PrimaryImageTag, image.map(|(_, tag)| tag))
-        .value(Col::DateModified, Expr::current_timestamp())
+        .value(Col::DateModified, Expr::cust(super::NEXT_MODIFIED))
         .cond_where(filter)
         .returning_col((Alias::new("old"), Col::ImagePath));
     if image.is_none() {

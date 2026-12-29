@@ -469,8 +469,7 @@ pub async fn preview_virtual_library(
         .into_iter()
         .map(|row| {
             let run_time_minutes = row
-                .media_source_run_time_ticks
-                .or(row.run_time_ticks)
+                .run_time_ticks
                 .filter(|&ticks| ticks > 0)
                 .map(|ticks| ((ticks + TICKS_PER_MINUTE / 2) / TICKS_PER_MINUTE) as i32);
             let primary_image_tag = row

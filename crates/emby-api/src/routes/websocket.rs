@@ -9,6 +9,7 @@
 //! 连接 URL: /socket?api_key=TOKEN&deviceId=xxx
 //! 或通过 Header: X-Emby-Authorization
 
+use crate::access::is_ws_auth_still_active;
 use axum::{
     Router,
     extract::{
@@ -111,7 +112,7 @@ async fn handle_socket(
 
     // Re-verify token and device active status after registration so revocations
     // that raced the HTTP 101 WebSocket upgrade window terminate immediately.
-    if !is_ws_auth_still_active(&state, &auth, &device_id).await {
+    if !is_ws_auth_still_active(&state.accounts, &auth, &device_id).await {
         info!("WebSocket token revoked during upgrade window: device={device_id}");
         send_ws_close(&mut socket).await;
         return;
@@ -234,30 +235,6 @@ async fn send_ws_message(socket: &mut WebSocket, message: Message) -> bool {
 
 async fn send_ws_close(socket: &mut WebSocket) {
     let _ = tokio::time::timeout(WS_CLOSE_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
-}
-
-async fn is_ws_auth_still_active(
-    state: &Sockets,
-    auth: &AuthenticatedUser,
-    device_id: &str,
-) -> bool {
-    match state
-        .accounts
-        .socket_active(
-            &auth.token,
-            &auth.device_id,
-            device_id,
-            auth.is_api_key,
-            auth.user_id,
-        )
-        .await
-    {
-        Ok(active) => active,
-        Err(error) => {
-            warn!(%error,"WebSocket authorization check failed");
-            false
-        }
-    }
 }
 
 /// 处理客户端发来的消息；发送超时或断开时返回 `false` 以便主循环及时退出。
@@ -393,7 +370,12 @@ mod tests {
                 },
             )
             .await;
-        assert!(is_ws_auth_still_active(&state, &auth, "tv-1").await);
+        assert!(is_ws_auth_still_active(&state.accounts, &auth, "tv-1").await);
+        let stale_admin = AuthenticatedUser {
+            is_admin: true,
+            ..auth.clone()
+        };
+        assert!(!is_ws_auth_still_active(&state.accounts, &stale_admin, "tv-1").await);
         // Mismatched query `?deviceId=` must NOT short-circuit on `cached_session`
         // (must verify against DB user device policy instead).
         state
@@ -401,10 +383,11 @@ mod tests {
             .session_cache
             .cache_device_disabled("other-tv".into(), false)
             .await;
-        assert!(!is_ws_auth_still_active(&state, &auth, "other-tv").await);
+        assert!(!is_ws_auth_still_active(&state.accounts, &auth, "other-tv").await);
 
         // Multi-device API key cached per-(token, device_id) short-circuits cleanly.
         let api_auth = AuthenticatedUser {
+            is_admin: true,
             is_api_key: true,
             token: "api-key-1".into(),
             ..auth.clone()
@@ -432,8 +415,8 @@ mod tests {
             .session_cache
             .cache_device_disabled("script-dev-2".into(), false)
             .await;
-        assert!(is_ws_auth_still_active(&state, &api_auth, "script-dev-2").await);
-        assert!(!is_ws_auth_still_active(&state, &api_auth, "other-tv").await);
+        assert!(is_ws_auth_still_active(&state.accounts, &api_auth, "script-dev-2").await);
+        assert!(!is_ws_auth_still_active(&state.accounts, &api_auth, "other-tv").await);
 
         // Device disabled during upgrade window -> rejected immediately.
         state
@@ -441,7 +424,7 @@ mod tests {
             .session_cache
             .cache_device_disabled("tv-1".into(), true)
             .await;
-        assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
+        assert!(!is_ws_auth_still_active(&state.accounts, &auth, "tv-1").await);
         state
             .sessions
             .session_cache
@@ -454,6 +437,6 @@ mod tests {
             .session_cache
             .remove_cached_session("live-token")
             .await;
-        assert!(!is_ws_auth_still_active(&state, &auth, "tv-1").await);
+        assert!(!is_ws_auth_still_active(&state.accounts, &auth, "tv-1").await);
     }
 }

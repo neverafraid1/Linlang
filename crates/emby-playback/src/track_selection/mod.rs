@@ -17,13 +17,13 @@ mod variants;
 use classify::*;
 use fingerprint::*;
 use language::*;
-pub use persistence::*;
 use preferences::*;
 use selection::*;
 use variants::*;
 
 mod config;
 pub use config::*;
+#[cfg(test)]
 use emby_db::repo::track_selections::UserTrackSelectionRow;
 use emby_dto::{enums::MediaStreamType, media_source::MediaStream};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ const DEFAULT_CHINESE_SUBTITLE_ORDER: [&str; 5] = [
 /// Semantic identity of a chosen audio or subtitle track that stays stable
 /// across episodes even when stream indices shift and episode filenames change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TrackFingerprint {
     pub disabled: bool,
     pub language: Option<String>,
@@ -84,26 +85,6 @@ pub struct RememberedTracks {
     pub series_audio: Option<TrackFingerprint>,
     pub item_subtitle: Option<TrackFingerprint>,
     pub series_subtitle: Option<TrackFingerprint>,
-}
-
-impl RememberedTracks {
-    pub fn from_rows(rows: &[UserTrackSelectionRow]) -> Self {
-        let mut out = Self::default();
-        for row in rows {
-            let Ok(fingerprint) = serde_json::from_value::<TrackFingerprint>(row.selection.clone())
-            else {
-                continue;
-            };
-            match (row.scope_type.as_str(), row.track_type.as_str()) {
-                ("item", "audio") => out.item_audio = Some(fingerprint),
-                ("series", "audio") => out.series_audio = Some(fingerprint),
-                ("item", "subtitle") => out.item_subtitle = Some(fingerprint),
-                ("series", "subtitle") => out.series_subtitle = Some(fingerprint),
-                _ => {}
-            }
-        }
-        out
-    }
 }
 
 /// Effective track selection preferences after merging global defaults with

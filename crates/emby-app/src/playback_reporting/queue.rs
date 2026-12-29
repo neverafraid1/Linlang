@@ -9,7 +9,9 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use emby_core::concurrency::lock_unpoisoned;
-use emby_core::playback_reporting::{DEFAULT_PLAYBACK_QUEUE_CAPACITY, STALE_PLAYBACK_TIMEOUT_SECS};
+use emby_core::playback_reporting::{
+    DEFAULT_PLAYBACK_QUEUE_CAPACITY, PlaybackReportingConfig, STALE_PLAYBACK_TIMEOUT_SECS,
+};
 #[derive(Debug)]
 pub enum PlaybackReportingEvent {
     Start {
@@ -56,10 +58,9 @@ pub enum PlaybackReportingEvent {
         play_session_id: Option<String>,
         occurred_at: DateTime<Utc>,
     },
-    /// Ordered toggle for playback statistics collection so events queued
-    /// before a disable/enable change are processed under the prior mode in
-    /// strict FIFO order.
-    SetEnabled(bool),
+    /// A policy change is an ordering boundary. Earlier reports use the
+    /// previous minimum duration even if the worker is processing a backlog.
+    SetPolicy(PlaybackReportingConfig),
     /// Persists in-flight tracker snapshots to PostgreSQL without terminating
     /// active playback sessions (used by deterministic tests and maintenance).
     Flush(oneshot::Sender<crate::AppResult<()>>),
@@ -71,7 +72,7 @@ impl PlaybackReportingEvent {
     }
 
     pub fn is_control(&self) -> bool {
-        matches!(self, Self::SetEnabled(_) | Self::Flush(_))
+        matches!(self, Self::SetPolicy(_) | Self::Flush(_))
     }
 
     fn session_id(&self) -> Option<&str> {
@@ -80,7 +81,7 @@ impl PlaybackReportingEvent {
             | Self::Progress { session_id, .. }
             | Self::Ping { session_id, .. }
             | Self::Stop { session_id, .. } => Some(session_id.as_str()),
-            Self::SetEnabled(_) | Self::Flush(_) => None,
+            Self::SetPolicy(_) | Self::Flush(_) => None,
         }
     }
 
@@ -161,6 +162,7 @@ impl PlaybackReportingEvent {
 struct QueueInner {
     state: StdMutex<QueueState>,
     notify: Notify,
+    space: Notify,
     capacity: usize,
     dropped_heartbeats: AtomicU64,
     dropped_critical: AtomicU64,
@@ -174,8 +176,7 @@ struct QueueState {
 
 /// Non-blocking, bounded playback-reporting queue that coalesces redundant
 /// plain heartbeats per playback instance while preserving ordering and
-/// delivery of critical lifecycle transitions (`Start`, pause/method changes,
-/// `Stop`, `DisableAndFinalize`, `Flush`).
+/// prioritizing lifecycle transitions over plain heartbeats.
 #[derive(Clone)]
 pub struct PlaybackReportingQueue {
     inner: Arc<QueueInner>,
@@ -193,6 +194,7 @@ impl PlaybackReportingQueue {
             inner: Arc::new(QueueInner {
                 state: StdMutex::new(QueueState::default()),
                 notify: Notify::new(),
+                space: Notify::new(),
                 capacity: capacity.max(1),
                 dropped_heartbeats: AtomicU64::new(0),
                 dropped_critical: AtomicU64::new(0),
@@ -205,9 +207,6 @@ impl PlaybackReportingQueue {
     pub fn enqueue(&self, event: PlaybackReportingEvent) -> bool {
         let mut guard = lock_unpoisoned(&self.inner.state);
         if guard.closed {
-            if let PlaybackReportingEvent::Flush(tx) = event {
-                let _ = tx.send(Ok(()));
-            }
             return false;
         }
 
@@ -226,22 +225,25 @@ impl PlaybackReportingQueue {
                     .fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            if !event.is_control() {
-                if let Some(pos) = guard.events.iter().position(|e| e.is_plain_heartbeat()) {
-                    guard.events.remove(pos);
-                    self.inner
-                        .dropped_heartbeats
-                        .fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.inner.dropped_critical.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(
-                        capacity = self.inner.capacity,
-                        "Playback reporting queue saturated with critical events; dropping oldest non-control event"
-                    );
-                    if let Some(pos) = guard.events.iter().position(|e| !e.is_control()) {
-                        guard.events.remove(pos);
-                    }
-                }
+            // Controls must not evict events they promise to flush or settle.
+            if event.is_control() {
+                return false;
+            }
+            if let Some(pos) = guard.events.iter().position(|e| e.is_plain_heartbeat()) {
+                guard.events.remove(pos);
+                self.inner
+                    .dropped_heartbeats
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.inner.dropped_critical.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    capacity = self.inner.capacity,
+                    "Playback reporting queue saturated with critical events"
+                );
+                let Some(pos) = guard.events.iter().position(|e| !e.is_control()) else {
+                    return false;
+                };
+                guard.events.remove(pos);
             }
         }
 
@@ -249,6 +251,17 @@ impl PlaybackReportingQueue {
         drop(guard);
         self.inner.notify.notify_one();
         true
+    }
+
+    /// Only the serialized settings writer can wait for space. Playback HTTP
+    /// requests remain non-blocking. Closure ends admission for all producers.
+    pub(super) async fn publish_policy(&self, policy: &PlaybackReportingConfig) {
+        while !self.enqueue(PlaybackReportingEvent::SetPolicy(policy.clone())) {
+            if lock_unpoisoned(&self.inner.state).closed {
+                return;
+            }
+            self.inner.space.notified().await;
+        }
     }
 
     fn try_coalesce_trailing_heartbeat(
@@ -276,6 +289,10 @@ impl PlaybackReportingQueue {
             }
         }
         let closed_and_empty = guard.closed && guard.events.is_empty();
+        drop(guard);
+        if take > 0 {
+            self.inner.space.notify_one();
+        }
         (out, closed_and_empty)
     }
 
@@ -287,7 +304,10 @@ impl PlaybackReportingQueue {
         let mut guard = lock_unpoisoned(&self.inner.state);
         guard.closed = true;
         drop(guard);
-        self.inner.notify.notify_waiters();
+        // Retain the wake-up if the sole consumer or policy writer has not
+        // yet reached its await between the state check and registration.
+        self.inner.notify.notify_one();
+        self.inner.space.notify_one();
     }
 
     pub fn dropped_heartbeats(&self) -> u64 {
@@ -326,6 +346,51 @@ mod tests {
             first_occurred_at: occurred_at,
             occurred_at,
         }
+    }
+
+    #[tokio::test]
+    async fn controls_are_bounded_and_policy_waits_without_displacing_playback() {
+        let queue = PlaybackReportingQueue::with_capacity(1);
+        let (tx, rx) = oneshot::channel();
+        assert!(queue.enqueue(PlaybackReportingEvent::Flush(tx)));
+        let (rejected, result) = oneshot::channel();
+        assert!(!queue.enqueue(PlaybackReportingEvent::Flush(rejected)));
+        assert!(result.await.is_err());
+        assert!(!queue.enqueue(progress_event(
+            "s",
+            Uuid::new_v4(),
+            42,
+            Some(true),
+            Utc::now()
+        )));
+        assert_eq!(queue.dropped_critical(), 1);
+        let policy = PlaybackReportingConfig::default();
+        let publish = queue.publish_policy(&policy);
+        tokio::pin!(publish);
+        assert!(futures_util::poll!(&mut publish).is_pending());
+        let (batch, _) = queue.pop_batch(10);
+        assert!(matches!(
+            batch.as_slice(),
+            [PlaybackReportingEvent::Flush(_)]
+        ));
+        drop(batch);
+        assert!(rx.await.is_err());
+        assert!(futures_util::poll!(&mut publish).is_ready());
+        assert!(matches!(
+            queue.pop_batch(10).0.as_slice(),
+            [PlaybackReportingEvent::SetPolicy(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn close_wakes_a_late_consumer_and_never_acknowledges_a_discarded_flush() {
+        let queue = PlaybackReportingQueue::default();
+        assert!(!queue.pop_batch(1).1);
+        queue.close();
+        assert!(futures_util::poll!(std::pin::pin!(queue.notified())).is_ready());
+        let (reply, result) = oneshot::channel();
+        assert!(!queue.enqueue(PlaybackReportingEvent::Flush(reply)));
+        assert!(result.await.is_err());
     }
 
     #[test]

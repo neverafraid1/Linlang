@@ -18,8 +18,8 @@ WITH episode_parents AS (
       AND uid.last_played_date IS NOT NULL
       AND media_items.parent_index_number > 0
     ORDER BY uid.last_played_date DESC,
-             COALESCE(media_items.parent_index_number, 0) ASC,
-             COALESCE(media_items.index_number, 0) ASC,
+             COALESCE(media_items.parent_index_number, 0) DESC,
+             COALESCE(media_items.index_number, 0) DESC,
              media_items.primary_version_id ASC
     LIMIT 1
 )

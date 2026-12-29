@@ -1,211 +1,93 @@
+//! Stage only changes reported by the client. No database access on an
+//! unchanged heartbeat. Publish the observed indices with the committed report.
 use super::*;
-struct ItemTrackContext {
-    item_id: i64,
-    series_id: Option<i64>,
-    media_path: Option<String>,
-    streams: Vec<emby_dto::media_source::MediaStream>,
-}
+use emby_playback::track_selection::{
+    EffectiveTrackPreferences, RememberedTracks, SelectedTracks, select_default_tracks,
+};
 
-async fn load_effective_track_preferences(
+pub(super) async fn prepare(
     state: &PlaybackService,
-    user_id: Uuid,
-) -> Option<emby_playback::track_selection::EffectiveTrackPreferences> {
-    let user = match emby_db::repo::users::get_by_id(&state.db, user_id).await {
-        Ok(Some(user)) => user,
-        Ok(None) => return None,
-        Err(error) => {
-            tracing::warn!(%user_id, %error, "Failed to read user track memory preferences");
-            return None;
-        }
+    runtime: &mut PlaybackRuntimeSnapshot,
+    report: &PlaybackProgressInfo,
+    resolved: Option<MediaItemRow>,
+) -> AppResult<Option<TrackSelectionWrite>> {
+    let Some(user_id) = runtime.playback_user() else {
+        return Ok(None);
     };
-    let global_prefs = match state
+    let mut selection = SelectedTracks {
+        audio_index: report
+            .audio_stream_index
+            .filter(|&index| Some(index) != runtime.last_audio_stream_index),
+        subtitle_index: report
+            .subtitle_stream_index
+            .filter(|&index| Some(index) != runtime.last_subtitle_stream_index),
+    };
+    if selection.audio_index.is_none() && selection.subtitle_index.is_none() {
+        return Ok(None);
+    }
+    let first_audio = runtime.last_audio_stream_index.is_none();
+    let first_subtitle = runtime.last_subtitle_stream_index.is_none();
+    runtime.last_audio_stream_index = report
+        .audio_stream_index
+        .or(runtime.last_audio_stream_index);
+    runtime.last_subtitle_stream_index = report
+        .subtitle_stream_index
+        .or(runtime.last_subtitle_stream_index);
+
+    let global = state
         .runtime_config
         .read()
         .await
         .playback_track_preferences
-        .clone()
+        .clone()?;
+    let prefs = EffectiveTrackPreferences::load(&state.db, user_id, &global).await?;
+    if !prefs.remember_audio_selections {
+        selection.audio_index = None;
+    }
+    if !prefs.remember_subtitle_selections {
+        selection.subtitle_index = None;
+    }
+    if selection.audio_index.is_none() && selection.subtitle_index.is_none() {
+        return Ok(None);
+    }
+
+    let version_id = runtime.resolved_item_id;
+    // A cached instance may have reauthorized the logical item, while
+    // the player still uses the streams of a different physical version.
+    let item = match resolved.filter(|row| row.id == version_id) {
+        Some(item) => item,
+        None => require_item_access(state.catalog_access(), user_id, version_id).await?,
+    };
+    let sources = emby_catalog::item_dto::playback_media_sources_for_row(&item);
+    let source = match runtime.media_source_id.as_deref() {
+        Some(id) if parse_media_id(id) != Some(version_id) => sources
+            .iter()
+            .find(|source| source.id.as_deref() == Some(id)),
+        _ => sources.first(),
+    };
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let streams = &source.media_streams;
+    let path = source.path.as_deref();
+    // A player's first report usually echoes the defaults from PlaybackInfo.
+    // Only a later explicit switch, or a different first choice, is a preference.
+    if first_audio && selection.audio_index.is_some()
+        || first_subtitle && selection.subtitle_index.is_some()
     {
-        Ok(prefs) => prefs,
-        Err(error) => {
-            tracing::warn!(%error,"Skipping track memory update with invalid global preferences");
-            return None;
+        let mut by_version =
+            RememberedTracks::load(&state.db, user_id, &[version_id], item.series_id, &prefs)
+                .await?;
+        let remembered = by_version.remove(&version_id).unwrap_or_default();
+        let default = select_default_tracks(streams, path, &prefs, &remembered, None, None);
+        if first_audio && selection.audio_index == default.audio_index {
+            selection.audio_index = None;
         }
-    };
-    Some(
-        emby_playback::track_selection::EffectiveTrackPreferences::resolve(
-            &global_prefs,
-            &user.configuration,
-        ),
-    )
-}
-
-fn item_media_streams(
-    row: &emby_db::models::MediaItemRow,
-) -> Vec<emby_dto::media_source::MediaStream> {
-    let stored_streams: Vec<emby_dto::media_source::MediaStream> =
-        emby_catalog::item_dto::decode_jsonb_or_default(
-            row.id,
-            "media_streams",
-            &row.media_streams,
-        );
-    if !stored_streams.is_empty() {
-        return emby_catalog::item_dto::normalize_media_streams(stored_streams);
-    }
-    let stored_sources: Vec<emby_dto::media_source::MediaSourceInfo> =
-        emby_catalog::item_dto::decode_jsonb_or_default(
-            row.id,
-            "media_sources",
-            &row.media_sources,
-        );
-    stored_sources
-        .into_iter()
-        .find(|source| !source.media_streams.is_empty())
-        .map(|source| emby_catalog::item_dto::normalize_media_streams(source.media_streams))
-        .unwrap_or_default()
-}
-
-async fn load_item_track_context(
-    state: &PlaybackService,
-    user_id: Uuid,
-    runtime: &PlaybackRuntimeSnapshot,
-) -> Option<ItemTrackContext> {
-    let item = match emby_db::repo::items::get_by_id(&state.db, runtime.resolved_item_id).await {
-        Ok(item) => item,
-        Err(error) => {
-            tracing::warn!(
-                %user_id,
-                item_id = runtime.resolved_item_id,
-                %error,
-                "Failed to load media item while remembering track selection"
-            );
-            return None;
-        }
-    };
-    let series_id = item
-        .as_ref()
-        .and_then(|row| row.series_id)
-        .or(runtime.series_id);
-    let media_path = item
-        .as_ref()
-        .and_then(|row| row.play_path().map(str::to_owned));
-    let streams = item.as_ref().map(item_media_streams).unwrap_or_default();
-    Some(ItemTrackContext {
-        item_id: runtime.item_id,
-        series_id,
-        media_path,
-        streams,
-    })
-}
-
-async fn compute_default_selected_tracks(
-    state: &PlaybackService,
-    user_id: Uuid,
-    ctx: &ItemTrackContext,
-    effective_prefs: &emby_playback::track_selection::EffectiveTrackPreferences,
-) -> emby_db::DbResult<emby_playback::track_selection::SelectedTracks> {
-    let remembered_rows = emby_db::repo::track_selections::get_for_playback(
-        &state.db,
-        user_id,
-        ctx.item_id,
-        ctx.series_id,
-    )
-    .await?;
-    let remembered = emby_playback::track_selection::RememberedTracks::from_rows(&remembered_rows);
-    Ok(emby_playback::track_selection::select_default_tracks(
-        &ctx.streams,
-        ctx.media_path.as_deref(),
-        effective_prefs,
-        &remembered,
-        None,
-        None,
-    ))
-}
-
-async fn persist_reported_tracks(
-    state: &PlaybackService,
-    user_id: Uuid,
-    ctx: &ItemTrackContext,
-    audio_index: Option<i32>,
-    subtitle_index: Option<i32>,
-) {
-    emby_playback::track_selection::persist_track_selections(
-        &state.db,
-        user_id,
-        ctx.item_id,
-        ctx.series_id,
-        &ctx.streams,
-        ctx.media_path.as_deref(),
-        emby_playback::track_selection::SelectedTracks {
-            audio_index,
-            subtitle_index,
-        },
-    )
-    .await;
-}
-
-pub(super) async fn maybe_remember_track_selections(
-    state: &PlaybackService,
-    user_id: Uuid,
-    runtime: &mut PlaybackRuntimeSnapshot,
-    report: &PlaybackProgressInfo,
-) {
-    let audio_changed = report.audio_stream_index.is_some()
-        && report.audio_stream_index != runtime.last_audio_stream_index;
-    let subtitle_changed = report.subtitle_stream_index.is_some()
-        && report.subtitle_stream_index != runtime.last_subtitle_stream_index;
-    if !audio_changed && !subtitle_changed {
-        return;
-    }
-    let audio_initial = runtime.last_audio_stream_index.is_none();
-    let subtitle_initial = runtime.last_subtitle_stream_index.is_none();
-    if audio_changed {
-        runtime.last_audio_stream_index = report.audio_stream_index;
-    }
-    if subtitle_changed {
-        runtime.last_subtitle_stream_index = report.subtitle_stream_index;
-    }
-    let Some(effective_prefs) = load_effective_track_preferences(state, user_id).await else {
-        return;
-    };
-    let mut audio_index = audio_changed
-        .then_some(report.audio_stream_index)
-        .flatten()
-        .filter(|_| effective_prefs.remember_audio_selections);
-    let mut subtitle_index = subtitle_changed
-        .then_some(report.subtitle_stream_index)
-        .flatten()
-        .filter(|_| effective_prefs.remember_subtitle_selections);
-    if audio_index.is_none() && subtitle_index.is_none() {
-        return;
-    }
-    let Some(ctx) = load_item_track_context(state, user_id, runtime).await else {
-        return;
-    };
-    let check_audio_initial = audio_index.is_some() && audio_initial;
-    let check_subtitle_initial = subtitle_index.is_some() && subtitle_initial;
-    if check_audio_initial || check_subtitle_initial {
-        let default_selected = match compute_default_selected_tracks(
-            state,
-            user_id,
-            &ctx,
-            &effective_prefs,
-        )
-        .await
+        if first_subtitle
+            && selection.subtitle_index.filter(|&index| index >= 0) == default.subtitle_index
         {
-            Ok(selected) => selected,
-            Err(error) => {
-                tracing::warn!(%user_id, %error, "Skipping track memory update after failed selection read");
-                return;
-            }
-        };
-        if check_audio_initial && audio_index == default_selected.audio_index {
-            audio_index = None;
-        }
-        if check_subtitle_initial
-            && subtitle_index.filter(|&index| index >= 0) == default_selected.subtitle_index
-        {
-            subtitle_index = None;
+            selection.subtitle_index = None;
         }
     }
-    persist_reported_tracks(state, user_id, &ctx, audio_index, subtitle_index).await;
+    Ok(selection.to_write(user_id, version_id, item.series_id, streams, path))
 }

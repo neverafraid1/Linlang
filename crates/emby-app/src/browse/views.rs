@@ -399,6 +399,7 @@ pub async fn update_library_display_preferences(
                 ),
             );
             configuration.insert("LinlangLibraryDisplayConfigured".into(), Value::Bool(true));
+            Ok(())
         })
         .await?;
     if !updated {

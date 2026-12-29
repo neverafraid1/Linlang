@@ -1,4 +1,4 @@
--- 仅在 全部 PG19 迁移刚刚创建的隔离空库中执行。任何断言失败均停止。
+-- 仅在用 PG19 建库脚本初始化的隔离空库中执行。任何断言失败均停止。
 BEGIN;
 SET LOCAL search_path = public, pg_catalog;
 DO $$
@@ -34,8 +34,11 @@ INSERT INTO content_keys VALUES ('movie:tmdb:100',1),('movie:imdb:tt100',1);
 INSERT INTO media_entities(id,library_id,content_id,name,type,tv_parent_id,tv_parent_type) VALUES
     (1,10,1,'甲','Movie',NULL,NULL),(2,10,2,'乙','Movie',NULL,NULL),
     (3,11,1,'甲·库B','Movie',NULL,NULL),(4,10,3,'剧','Series',NULL,NULL),
-    (5,10,4,'第一季','Season',4,'Series'),(6,10,5,'第一集','Episode',5,'Season'),
-    (7,10,6,'第二集','Episode',5,'Season');
+    (5,10,4,'第一季','Season',4,'Series'),(6,10,5,'第一集','Episode',5,'Season');
+INSERT INTO media_entities(id,library_id,content_id,name,type,tv_parent_id,tv_parent_type,extra_data)
+    VALUES (7,10,6,'第二集','Episode',5,'Season','{"SeriesName":"剧","SeasonName":"第一季","ParsedName":"又名"}');
+SELECT pg_temp.require((SELECT search_text = E'第二集\n又名' FROM media_entities WHERE id=7),
+    'insert search keys are local to the episode');
 INSERT INTO media_presentations(id,entity_id,library_id,source_group)
     SELECT id,id,library_id,'/same' FROM media_entities;
 INSERT INTO media_versions(id,presentation_id,entity_id,library_id,path) VALUES
@@ -55,12 +58,32 @@ INSERT INTO person_credits(entity_id,ordinal,person_id,credited_name,person_type
     (1,0,110,'张三','Actor','甲'),(1,1,110,'张三','Actor','乙'),
     (1,2,110,'张三','Director',''),(2,0,111,'张三','Actor','丙'),(3,0,110,'别名','Actor','甲');
 INSERT INTO users(id,name,password_hash) VALUES ('00000000-0000-0000-0000-000000000001','demo','fixture');
+UPDATE users SET policy='{"IsDisabled":true}';
+SELECT pg_temp.require((SELECT is_disabled FROM users),'disable account by policy');
+SELECT pg_temp.reject($q$UPDATE users SET is_disabled=false$q$,'428C9');
+SELECT pg_temp.reject($q$UPDATE users SET policy='{"IsDisabled":"false"}'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE users SET policy='{"EnabledDevices":["phone",null]}'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE users SET policy='[]'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE users SET configuration='[]'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE users SET configuration='{"TypedSettings":false}'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE users SET configuration='{"DisplayPreferences":null}'$q$,'23514');
+UPDATE users SET policy='{}';
+SELECT pg_temp.require((SELECT NOT is_disabled FROM users),'omitted disable flag uses Emby default');
+INSERT INTO api_keys(key,name) VALUES ('sample','sample');
+INSERT INTO sessions(id,device_id,api_key_id) SELECT 'client','phone',id FROM api_keys WHERE key='sample';
+INSERT INTO sessions(id,device_id,user_id) SELECT 'login','phone',id FROM users;
+DELETE FROM api_keys WHERE key='sample';
+SELECT pg_temp.require(NOT EXISTS(SELECT FROM sessions WHERE id='client')
+    AND EXISTS(SELECT FROM sessions WHERE id='login'),'key revocation preserves login');
 INSERT INTO user_item_data(user_id,content_id,playback_position_ticks) SELECT id,1,12345 FROM users;
 INSERT INTO user_track_selections(user_id,version_id,track_type,selection) SELECT id,101,'audio','{}' FROM users;
 INSERT INTO user_series_track_selections(user_id,series_entity_id,track_type,selection)
     SELECT id,4,'subtitle','{}' FROM users;
 INSERT INTO playlists(id,user_id,name) SELECT 112,id,'片单' FROM users;
-INSERT INTO playlist_items(playlist_id,entry_id,content_id,sort_order) VALUES (112,1,1,0),(112,2,1,1);
+INSERT INTO playlist_items(playlist_id,content_id,sort_order) VALUES (112,1,0),(112,1,1);
+DELETE FROM playlist_items WHERE playlist_id=112 AND entry_id=2;
+INSERT INTO playlist_items(playlist_id,content_id,sort_order) VALUES (112,1,1);
+DELETE FROM playlist_items WHERE playlist_id=112 AND entry_id=2;
 INSERT INTO collections(id,name,management) VALUES (113,'手动','manual'),(114,'智能','smart'),(115,'外部','external');
 INSERT INTO collection_items(collection_id,content_id) VALUES (113,1);
 INSERT INTO smart_collections(collection_id) VALUES (114);
@@ -70,8 +93,20 @@ INSERT INTO external_list_sources VALUES(1,10);
 INSERT INTO external_list_pins VALUES(1,1,0);
 INSERT INTO images(entity_id,image_type,path,tag) VALUES (1,'Primary','/cover','t');
 INSERT INTO metadata_scrape_queue(version_id,name,observed_type) VALUES (101,'甲','Movie');
+UPDATE media_entities SET locked_fields = '["Name","CustomExtension"]' WHERE id=1;
+SELECT pg_temp.reject($q$UPDATE media_entities SET locked_fields='{}' WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET locked_fields='["Name",["Cast"]]' WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET image_paths='null' WHERE version_id=101$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET image_paths='["/a.jpg",1]' WHERE version_id=101$q$,'23514');
+SELECT pg_temp.require((SELECT locked_fields='["Name","CustomExtension"]' FROM media_entities WHERE id=1),'field locks survive bad writes');
 SET CONSTRAINTS ALL IMMEDIATE;
 
+UPDATE media_entities SET name='新剧名' WHERE id=4;
+UPDATE media_entities SET name='新季名' WHERE id=5;
+SELECT pg_temp.require((SELECT count(*)=2 FROM catalog_entries
+    WHERE id IN (6,7) AND series_name='新剧名' AND season_name='新季名')
+    AND (SELECT extra_data->>'SeriesName'='剧' AND extra_data->>'SeasonName'='第一季'
+         FROM media_entities WHERE id=7),'current TV names without writing child labels');
 SELECT pg_temp.require((SELECT array_agg(parent_entity_id ORDER BY parent_entity_id) = ARRAY[4,5]::bigint[]
     FROM tv_folder_scope WHERE folder_id=108 AND folder_type='Series'),'series scope');
 SELECT pg_temp.require((SELECT array_agg(parent_entity_id) = ARRAY[5]::bigint[]
@@ -118,7 +153,12 @@ SELECT pg_temp.reject('UPDATE external_lists SET target_collection_id=115 WHERE 
 SELECT pg_temp.reject('INSERT INTO smart_collections(collection_id) VALUES(115)','23503');
 SELECT pg_temp.reject('INSERT INTO collection_items(collection_id,content_id) VALUES(113,1)','23505');
 SELECT pg_temp.reject('DELETE FROM content_identities WHERE id=1','23001');
-SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,name,state) VALUES('t','T','Running')$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,key,name,state) VALUES('t','work','T','Running')$q$,'23514');
+INSERT INTO scheduled_tasks(id,key,name) VALUES ('t','work','T');
+SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,key,name) VALUES('t2','work','Other')$q$,'23505');
+SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,key,name) VALUES('t3',' ','Other')$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO scheduled_tasks(id,name) VALUES('t4','Other')$q$,'23502');
+SELECT pg_temp.reject($q$UPDATE scheduled_tasks SET triggers='{}' WHERE key='work'$q$,'23514');
 SELECT pg_temp.reject($q$INSERT INTO content_keys VALUES ('movie:tmdb:100',2)$q$,'23505');
 SELECT pg_temp.reject('INSERT INTO external_list_sources VALUES (1,999)','23503');
 SELECT pg_temp.reject('INSERT INTO external_list_pins VALUES (1,2,0)','23505');
@@ -131,15 +171,19 @@ DELETE FROM user_scrobble_accounts WHERE provider='trakt';
 SELECT pg_temp.require(NOT EXISTS(SELECT FROM scrobble_excluded_libraries),'exclusions follow account');
 UPDATE media_versions SET media_streams='[{"Type":"Subtitle"}]',media_sources='[{"RunTimeTicks":4321}]'
  WHERE id=102;
-SELECT pg_temp.require((SELECT has_subtitles AND media_source_run_time_ticks=4321
-    FROM media_versions WHERE id=102),'generated probe fields');
+SELECT pg_temp.require((SELECT has_subtitles AND run_time_ticks=4321
+    FROM media_versions WHERE id=102),'probe fields');
 
 -- 事务中移动版本和解除误识别。业务重扫是否尊重 manual 由调用方另外验证。
 SET CONSTRAINTS ALL DEFERRED;
 INSERT INTO media_presentations(id,entity_id,library_id,grouping_mode) VALUES(8,1,10,'manual');
 UPDATE media_versions SET presentation_id=8,path='/other/甲.mkv',run_time_ticks=3000 WHERE id=102;
 SET CONSTRAINTS ALL IMMEDIATE;
-SELECT pg_temp.require((SELECT primary_version_id=102 FROM media_entities WHERE id=1),'promote timed version');
+SELECT pg_temp.require((SELECT primary_version_id=102 FROM media_entities WHERE id=1)
+    AND (SELECT run_time_ticks=4321 FROM media_versions WHERE id=102),'promote and retain measured duration');
+UPDATE user_item_data SET resume_version_id=102 WHERE content_id=1;
+SELECT pg_temp.reject('UPDATE user_item_data SET played=true WHERE content_id=1','23514');
+SELECT pg_temp.reject('UPDATE user_item_data SET resume_version_id=999 WHERE content_id=1','23503');
 UPDATE media_entities SET content_id=7 WHERE id=3;
 SELECT pg_temp.require(NOT EXISTS(SELECT FROM user_item_data WHERE content_id=7),'no stolen progress');
 UPDATE media_entities SET content_id=1 WHERE id=3;
@@ -147,7 +191,9 @@ DELETE FROM media_versions WHERE id=108;
 SELECT pg_temp.require((SELECT tv_parent_id=4 FROM media_entities WHERE id=5)
     AND EXISTS(SELECT FROM remote_episode_catalog),'series independent of synthetic version');
 DELETE FROM media_versions WHERE id=102;
-SELECT pg_temp.require((SELECT primary_version_id=101 FROM media_entities WHERE id=1),'promote sibling');
+SELECT pg_temp.require((SELECT primary_version_id=101 FROM media_entities WHERE id=1)
+    AND (SELECT resume_version_id IS NULL AND playback_position_ticks=12345
+           FROM user_item_data WHERE content_id=1),'promote sibling and retain resume point');
 DELETE FROM media_versions WHERE id=101;
 SELECT pg_temp.require((SELECT primary_version_id IS NULL FROM media_entities WHERE id=1)
     AND NOT EXISTS(SELECT FROM metadata_scrape_queue) AND NOT EXISTS(SELECT FROM user_track_selections)
@@ -155,9 +201,31 @@ SELECT pg_temp.require((SELECT primary_version_id IS NULL FROM media_entities WH
 DELETE FROM collections WHERE id=115;
 SELECT pg_temp.require((SELECT target_collection_id IS NULL FROM external_lists WHERE id=1),'unbind only');
 DELETE FROM media_entities WHERE id IN (1,3);
-SELECT pg_temp.require((SELECT array_agg(entry_id ORDER BY sort_order)=ARRAY[1,2]::bigint[] FROM playlist_items)
+SELECT pg_temp.require((SELECT array_agg(entry_id ORDER BY sort_order)=ARRAY[1,3]::bigint[] FROM playlist_items)
     AND EXISTS(SELECT FROM collection_items WHERE content_id=1)
     AND EXISTS(SELECT FROM user_item_data WHERE content_id=1 AND playback_position_ticks=12345)
     AND NOT EXISTS(SELECT FROM images) AND NOT EXISTS(SELECT FROM external_list_pins),'retain shared state');
+INSERT INTO emby_import_jobs(scope,source_url) VALUES ('Libraries','https://source.invalid/');
+INSERT INTO emby_import_job_libraries(job_id,source_library_id,name,collection_type)
+    SELECT id,'lib','Movies','movies' FROM emby_import_jobs;
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET scope='Unknown'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET state='Unknown'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET started_at=now()$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET state='Running'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET state='Completed',completed_at=now()$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET state='Cancelled'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET completed_at=now()$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_jobs SET summary_json='[]'$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE emby_import_job_libraries SET state='Queued'$q$,'23514');
+UPDATE emby_import_jobs SET state='Running',started_at=now();
+UPDATE emby_import_job_libraries SET state='Completed';
+UPDATE emby_import_jobs SET state='Completed',completed_at=now();
+INSERT INTO emby_import_jobs(scope,source_url,state,completed_at) VALUES
+    ('Users','https://source.invalid/','Failed',now()),
+    ('Full','https://source.invalid/','Cancelled',now());
+SELECT pg_temp.require((SELECT count(*)=2 FROM emby_import_jobs WHERE started_at IS NULL AND completed_at IS NOT NULL),
+    'import may fail or be cancelled before the worker starts');
+DELETE FROM emby_import_jobs WHERE state='Completed';
+SELECT pg_temp.require(NOT EXISTS(SELECT FROM emby_import_job_libraries),'deleting import history removes tracked libraries');
 ROLLBACK;
 SELECT 'schema checks passed';

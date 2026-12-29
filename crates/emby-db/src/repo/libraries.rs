@@ -2,6 +2,8 @@
 
 mod deletion;
 
+use std::collections::HashMap;
+
 pub use deletion::{LibraryDeleteScope, delete, delete_checked};
 pub(super) use deletion::{delete_checked_on, delete_unbound_target, lock_library};
 
@@ -86,20 +88,101 @@ pub async fn physical_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
         .column(Column::Id)
         .filter(Column::Kind.eq("physical"))
         .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
         .into_tuple::<i64>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)
 }
 
+/// Source restrictions and the viewer's grants are independent. An empty
+/// selection on either side must stay empty even when the other is unbounded.
+pub async fn physical_sources(
+    pool: &PgPool,
+    sources: Option<&[i64]>,
+    visible: Option<&[i64]>,
+) -> DbResult<Vec<(i64, String)>> {
+    let mut query = Libraries::find()
+        .select_only()
+        .columns([Column::Id, Column::Type])
+        .filter(Column::Kind.eq("physical"));
+    for ids in [sources, visible].into_iter().flatten() {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(crate::orm::col_in_scope(Column::Id, ids.iter().copied()));
+    }
+    query
+        .order_by_asc(Column::Id)
+        .into_tuple::<(i64, String)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
+    get_all_on(&orm_db(pool)).await
+}
+
+pub async fn get_all_tx(tx: &DbTransaction) -> DbResult<Vec<LibraryRow>> {
+    get_all_on(tx.conn()).await
+}
+
+async fn get_all_on(db: &impl ConnectionTrait) -> DbResult<Vec<LibraryRow>> {
     let rows = library_query()
         .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
         .into_model::<LibrarySnapshot>()
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(snapshot_row).collect())
+}
+
+/// Compare the complete old options so concurrent edits to inherited paths,
+/// importer markers or other settings cannot be overwritten by a stale patch.
+pub async fn update_physical_options_if_current_tx(
+    tx: &DbTransaction,
+    updates: &[(i64, JsonValue, JsonValue)],
+) -> DbResult<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let batch = updates.iter().map(|(id, previous, replacement)| {
+        serde_json::json!({"id": id, "previous": previous, "replacement": replacement})
+    }).collect();
+    // arch-guard: allow-raw-sql(PG UPDATE FROM jsonb_to_recordset conditionally applies independent library option edits as one batch)
+    let stmt = sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        r#"UPDATE libraries l SET options = p.replacement
+             FROM jsonb_to_recordset($1) AS p(id bigint, previous jsonb, replacement jsonb)
+            WHERE l.id = p.id AND l.kind = 'physical' AND l.options = p.previous"#,
+        [JsonValue::Array(batch).into()],
+    );
+    let result = tx.conn().execute_raw(stmt).await.map_err(orm_err)?;
+    if result.rows_affected() != updates.len() as u64 {
+        return Err(crate::DbError::Conflict(
+            "Library options changed while saving enhancements".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve only the requested libraries, including their current management kind.
+pub async fn kinds_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(Libraries::find()
+        .select_only()
+        .columns([Column::Id, Column::Kind])
+        .filter(crate::orm::col_eq_any(Column::Id, ids.to_vec()))
+        .into_tuple::<(i64, String)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .collect())
 }
 
 pub async fn list_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
@@ -107,6 +190,7 @@ pub async fn list_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
         .select_only()
         .column(Column::Id)
         .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
         .into_tuple::<i64>()
         .all(&orm_db(pool))
         .await
@@ -126,6 +210,7 @@ pub async fn list_ids_and_types(pool: &PgPool) -> DbResult<Vec<(i64, bool)>> {
             "is_system_boxsets",
         )
         .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
         .into_tuple::<(i64, bool)>()
         .all(&orm_db(pool))
         .await
@@ -392,17 +477,21 @@ where
     let Some((paths, options)) = mutate(&row)? else {
         return Ok(Some(false));
     };
-    let options = options.map(|replacement| merge_library_options(&row.options, replacement));
-    if paths.is_some() || options.is_some() {
-        let mut upd = Libraries::update_many().filter(Column::Id.eq(id));
-        if let Some(paths) = paths {
-            upd = upd.col_expr(Column::Paths, Expr::val(paths));
-        }
-        if let Some(options) = options {
-            upd = upd.col_expr(Column::Options, Expr::val(options));
-        }
-        upd.exec(conn).await.map_err(orm_err)?;
+    let paths = paths.filter(|v| v != &row.paths);
+    let options = options
+        .map(|replacement| merge_library_options(&row.options, replacement))
+        .filter(|v| v != &row.options);
+    if paths.is_none() && options.is_none() {
+        return Ok(Some(false));
     }
+    let mut upd = Libraries::update_many().filter(Column::Id.eq(id));
+    if let Some(paths) = paths {
+        upd = upd.col_expr(Column::Paths, Expr::val(paths));
+    }
+    if let Some(options) = options {
+        upd = upd.col_expr(Column::Options, Expr::val(options));
+    }
+    upd.exec(conn).await.map_err(orm_err)?;
     Ok(Some(true))
 }
 

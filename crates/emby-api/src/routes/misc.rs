@@ -12,9 +12,9 @@ use axum::{
 use emby_app::branding::Branding;
 use emby_app::browse::{
     Browse,
-    taxonomy::{self, DictionaryKind, TagQuery, TrailersQuery},
+    taxonomy::{self, DictionaryKind, TaxonomyQuery, TrailersQuery},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 #[derive(Clone)]
 pub(crate) struct MiscRoutes {
@@ -101,15 +101,12 @@ struct BrandingConfigResponse<'a> {
 }
 
 fn branding_config_response(login_disclaimer: &str, custom_css: &str) -> Response {
-    let body = serde_json::to_string(&BrandingConfigResponse {
-        login_disclaimer,
-        custom_css,
-    })
-    .unwrap_or_else(|_| r#"{"LoginDisclaimer":"","CustomCss":""}"#.to_string());
     (
-        StatusCode::OK,
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-        body,
+        Json(BrandingConfigResponse {
+            login_disclaimer,
+            custom_css,
+        }),
     )
         .into_response()
 }
@@ -133,16 +130,12 @@ async fn get_branding_css(State(state): State<Branding>) -> ApiResult<Response> 
     Ok(branding_css_response(&css))
 }
 
+fn static_json(payload: &'static str) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], payload).into_response()
+}
+
 async fn serve_openapi() -> Response {
-    // The client-visible contract must not depend on the container working
-    // directory. Embedding the checked-in specification also avoids a disk
-    // read for this public endpoint.
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
-        OPENAPI_PUBLIC,
-    )
-        .into_response()
+    static_json(OPENAPI_PUBLIC)
 }
 
 async fn list_item_types(Extension(_auth): Extension<AuthenticatedUser>) -> impl IntoResponse {
@@ -159,7 +152,7 @@ async fn list_item_types(Extension(_auth): Extension<AuthenticatedUser>) -> impl
 async fn list_tag_dictionary(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<TagQuery>,
+    Query(q): Query<TaxonomyQuery>,
     kind: DictionaryKind,
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(
@@ -173,26 +166,16 @@ async fn find_trailers(
 ) -> ApiResult<impl IntoResponse> {
     Ok(Json(taxonomy::find_trailers(state, auth, q).await?))
 }
-fn localization_payload(payload: &str) -> Value {
-    serde_json::from_str(payload).unwrap_or_else(|_| json!([]))
+async fn list_countries(Extension(_auth): Extension<AuthenticatedUser>) -> Response {
+    static_json(crate::localization_data::COUNTRIES_JSON)
 }
 
-async fn list_countries(Extension(_auth): Extension<AuthenticatedUser>) -> impl IntoResponse {
-    Json(localization_payload(
-        crate::localization_data::COUNTRIES_JSON,
-    ))
+async fn list_cultures(Extension(_auth): Extension<AuthenticatedUser>) -> Response {
+    static_json(crate::localization_data::CULTURES_JSON)
 }
 
-async fn list_cultures(Extension(_auth): Extension<AuthenticatedUser>) -> impl IntoResponse {
-    Json(localization_payload(
-        crate::localization_data::CULTURES_JSON,
-    ))
-}
-
-async fn list_localization_options(
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> impl IntoResponse {
-    Json(localization_payload(crate::localization_data::OPTIONS_JSON))
+async fn list_localization_options(Extension(_auth): Extension<AuthenticatedUser>) -> Response {
+    static_json(crate::localization_data::OPTIONS_JSON)
 }
 
 async fn list_parental_ratings(
@@ -233,7 +216,25 @@ mod tests {
         http::{StatusCode, header},
     };
 
-    use super::{branding_config_response, branding_css_response};
+    use super::{branding_config_response, branding_css_response, static_json};
+
+    #[tokio::test]
+    async fn embedded_localization_responses_are_complete_json_arrays() {
+        use crate::localization_data::{COUNTRIES_JSON, CULTURES_JSON, OPTIONS_JSON};
+        for (payload, key) in [
+            (COUNTRIES_JSON, "TwoLetterISORegionName"),
+            (CULTURES_JSON, "TwoLetterISOLanguageName"),
+            (OPTIONS_JSON, "Value"),
+        ] {
+            let response = static_json(payload);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(bytes, payload.as_bytes());
+            let options: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            assert!(!options.is_empty());
+            assert!(options.iter().any(|item| item[key].is_string()));
+        }
+    }
 
     #[tokio::test]
     async fn branding_configuration_matches_the_default_emby_response() {

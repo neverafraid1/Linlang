@@ -149,7 +149,8 @@ fn json_facet_source(column: &'static str, scope: &str) -> String {
                       WHEN jsonb_typeof(value) = 'object' THEN COALESCE(value->>'Name', value->>'name', '')
                       ELSE ''
                   END) AS taxonomy_name,
-                  media_items.date_created, media_items.sort_name, media_items.name, source.ordinality
+                  media_items.date_created, media_items.sort_name, media_items.name,
+                  source.ordinality, media_items.id AS source_id
              FROM catalog_entries media_items
              CROSS JOIN LATERAL jsonb_array_elements(
                  CASE WHEN jsonb_typeof(media_items.{column}) = 'array'
@@ -167,6 +168,52 @@ async fn fetch_values<T: TryGetableMany>(pool: &PgPool, stmt: Statement) -> DbRe
         .into_iter()
         .map(|row| row.try_get_many_by_index().map_err(orm_err))
         .collect()
+}
+
+fn facet_source(kind: TaxonomyKind, scope: &str) -> String {
+    match kind {
+        TaxonomyKind::People => format!(
+            r#"SELECT BTRIM(credit.credited_name) AS taxonomy_name,
+                      media_items.sort_name, media_items.name, credit.sort_order AS ordinality,
+                      media_items.id AS source_id
+                 FROM person_credits credit
+                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
+                WHERE {scope}"#
+        ),
+        TaxonomyKind::Genres => json_facet_source("genres", scope),
+        TaxonomyKind::Studios => json_facet_source("studios", scope),
+    }
+}
+
+/// A detail chip hashes the spelling on the title. Keep every spelling for
+/// reverse lookups even when the dictionary displays a single label.
+pub async fn visible_facet_spellings(
+    pool: &PgPool,
+    kind: TaxonomyKind,
+    types: &[&str],
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<String>> {
+    if libraries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (scope, values) = FacetScope {
+        visible_library_ids: libraries,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        parental_rating_limit: policy.parental_rating_limit,
+        policy_tags: policy.blocked_tags,
+        policy_inclusive: policy.tag_blocking_mode_inclusive,
+        scoped_entity_ids: None,
+    }
+    .video_sql(types);
+    let source = facet_source(kind, &scope);
+    // arch-guard: allow-raw-sql(DISTINCT over scoped LATERAL JSONB spellings preserves existing case-sensitive Emby chip IDs)
+    let sql =
+        format!("SELECT DISTINCT taxonomy_name FROM ({source}) facet WHERE taxonomy_name <> ''");
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
+    fetch_values(pool, stmt).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,17 +273,7 @@ pub async fn list_values_scoped(
         return Ok(Vec::new());
     }
     let (scope, values) = facets.video_sql(video_item_types);
-    let values_source = match kind {
-        TaxonomyKind::People => format!(
-            r#"SELECT BTRIM(credit.credited_name) AS taxonomy_name,
-                      media_items.sort_name, media_items.name, credit.sort_order + 1 AS ordinality
-                 FROM person_credits credit
-                 JOIN catalog_entries media_items ON media_items.id = credit.entity_id
-                WHERE {scope}"#
-        ),
-        TaxonomyKind::Genres => json_facet_source("genres", &scope),
-        TaxonomyKind::Studios => json_facet_source("studios", &scope),
-    };
+    let values_source = facet_source(kind, &scope);
     let sql = format!(
         r#"WITH values_with_source AS (
                {values_source}
@@ -244,7 +281,7 @@ pub async fn list_values_scoped(
            SELECT DISTINCT ON (LOWER(taxonomy_name)) taxonomy_name
              FROM values_with_source
             WHERE taxonomy_name <> ''
-            ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality"#,
+            ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality, source_id, taxonomy_name"#,
     );
     // arch-guard: allow-raw-sql(DISTINCT ON selects the first credit or JSONB element by source order and ordinality)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
@@ -319,17 +356,13 @@ pub async fn find_visible_value_scoped(
             )
         }
         TaxonomyKind::Genres | TaxonomyKind::Studios => {
-            let column = if matches!(kind, TaxonomyKind::Genres) {
-                "genres"
-            } else {
-                "studios"
-            };
-            let source = json_facet_source(column, &scope);
+            let source = facet_source(kind, &scope);
+            // Pick the list spelling even when another title was created first.
             format!(
-                r#"SELECT taxonomy_name, date_created AS source_created
+                r#"SELECT taxonomy_name, MIN(date_created) OVER () AS source_created
                      FROM ({source}) AS matches
-                    WHERE LOWER(taxonomy_name) = LOWER($10)
-                    ORDER BY date_created ASC, sort_name, name, ordinality
+                    WHERE taxonomy_name <> '' AND LOWER(taxonomy_name) = LOWER(BTRIM($10))
+                    ORDER BY sort_name, name, ordinality, source_id, taxonomy_name
                     LIMIT 1"#
             )
         }
@@ -354,39 +387,86 @@ pub async fn ensure_genre_rows(pool: &PgPool, names: &[String]) -> DbResult<Vec<
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY keeps the first spelling for the LOWER expression index)
-    let insert = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"INSERT INTO taxonomy_items (item_type, name)
+    let lookup = async || {
+        // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY restores duplicate input positions after the case-insensitive join)
+        let select = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"SELECT item.id, item.item_type, item.name, item.created_at, item.date_modified
+           FROM unnest($1::text[]) WITH ORDINALITY AS source(name, ordinality)
+           JOIN taxonomy_items item
+             ON item.item_type = 'Genre'
+            AND lower(item.name) = lower(source.name)
+           ORDER BY source.ordinality"#,
+            [names.clone().into()],
+        );
+        TaxonomyItems::find()
+            .from_raw_sql(select)
+            .all(&db)
+            .await
+            .map_err(orm_err)
+    };
+    let mut rows = lookup().await?;
+    if rows.len() != names.len() {
+        // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY keeps the first spelling for the LOWER expression index)
+        let insert = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"INSERT INTO taxonomy_items (item_type, name)
            SELECT 'Genre', source.name
            FROM (
                SELECT DISTINCT ON (lower(n)) n AS name
                FROM unnest($1::text[]) WITH ORDINALITY AS t(n, ord)
                ORDER BY lower(n), ord
            ) AS source
+           WHERE NOT EXISTS (SELECT 1 FROM taxonomy_items item
+                             WHERE item.item_type='Genre' AND lower(item.name)=lower(source.name))
            ON CONFLICT (item_type, lower(name)) DO NOTHING"#,
-        [names.clone().into()],
-    );
-    db.execute_raw(insert).await.map_err(orm_err)?;
+            [names.clone().into()],
+        );
+        db.execute_raw(insert).await.map_err(orm_err)?;
 
-    // Read again after conflict resolution so concurrent winners are visible, in input order.
-    // arch-guard: allow-raw-sql(UNNEST WITH ORDINALITY restores duplicate input positions after the case-insensitive join)
-    let select = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"SELECT item.id, item.item_type, item.name, item.created_at, item.date_modified
-           FROM unnest($1::text[]) WITH ORDINALITY AS source(name, ordinality)
-           JOIN taxonomy_items item
-             ON item.item_type = 'Genre'
-            AND lower(item.name) = lower(source.name)
-           ORDER BY source.ordinality"#,
-        [names.into()],
-    );
-    let rows = TaxonomyItems::find()
+        // A concurrent creator may have won the insert. Read the committed
+        // spelling and ID in input order using a fresh statement snapshot.
+        rows = lookup().await?;
+    }
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Genre IDs are global dictionary keys. A detail or image read still
+/// needs at least one visible title using the name.
+pub async fn visible_genre_by_id(
+    pool: &PgPool,
+    id: i64,
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+    types: &[&str],
+) -> DbResult<Option<GenreRow>> {
+    if libraries.is_empty() {
+        return Ok(None);
+    }
+    let (scope, mut values) = FacetScope {
+        visible_library_ids: libraries,
+        include_item_types: None,
+        parent_id: None,
+        recursive: true,
+        parental_rating_limit: policy.parental_rating_limit,
+        policy_tags: policy.blocked_tags,
+        policy_inclusive: policy.tag_blocking_mode_inclusive,
+        scoped_entity_ids: None,
+    }
+    .video_sql(types);
+    let source = json_facet_source("genres", &scope);
+    values.push(id.into());
+    // arch-guard: allow-raw-sql(Correlated EXISTS reuses the scoped JSONB facet expansion for a single public genre ID)
+    let select = Statement::from_sql_and_values(DbBackend::Postgres,
+        format!("SELECT g.* FROM taxonomy_items g WHERE g.item_type='Genre' AND g.id=$10
+                 AND EXISTS (SELECT 1 FROM ({source}) visible WHERE LOWER(visible.taxonomy_name)=LOWER(g.name))"),
+        values);
+    let row = TaxonomyItems::find()
         .from_raw_sql(select)
-        .all(&db)
+        .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(rows.into_iter().map(Into::into).collect())
+    Ok(row.map(Into::into))
 }
 
 pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> DbResult<Option<GenreRow>> {
@@ -478,45 +558,6 @@ fn person_page_sql(dir: &str, offset: usize) -> String {
     )
 }
 
-enum PersonPageProjection {
-    Names,
-    Rows,
-}
-
-impl PersonPageProjection {
-    fn statement(self, library_ids: &[i64], descending: bool, start: i64, limit: i64) -> Statement {
-        let dir = if descending { "DESC" } else { "ASC" };
-        let distinct = distinct_people_sql(&format!(
-            "SELECT p.id, p.name, p.identity_key FROM people p WHERE {VISIBLE_CREDIT}"
-        ));
-        let page = person_page_sql(dir, 2);
-        let sql = match self {
-            Self::Names => format!(
-                "WITH distinct_people AS ({distinct}) SELECT taxonomy_name FROM ({page}) page ORDER BY sort_key {dir}, identity_key {dir}"
-            ),
-            Self::Rows => {
-                let person_cols = person_select_list_sql("person");
-                format!(
-                    r#"WITH distinct_people AS ({distinct}), page AS MATERIALIZED ({page})
-                       SELECT {person_cols}
-                         FROM page JOIN person_profiles person ON person.id = page.id
-                        ORDER BY page.sort_key {dir}, page.identity_key {dir}"#
-                )
-            }
-        };
-        // arch-guard: allow-raw-sql(PostgreSQL DISTINCT ON one visible profile per folded name before paged hydration)
-        Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            sql,
-            [
-                library_ids.to_vec().into(),
-                Ord::max(start, 0).into(),
-                limit.into(),
-            ],
-        )
-    }
-}
-
 /// Hydrate only the page, choosing the lowest visible identity per name
 /// independently of the requested display direction.
 pub async fn list_person_rows_page_fast(
@@ -529,23 +570,29 @@ pub async fn list_person_rows_page_fast(
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let stmt = PersonPageProjection::Rows.statement(visible_library_ids, descending, start, limit);
+    let dir = if descending { "DESC" } else { "ASC" };
+    let distinct = distinct_people_sql(&format!(
+        "SELECT p.id, p.name, p.identity_key FROM people p WHERE {VISIBLE_CREDIT}"
+    ));
+    let page = person_page_sql(dir, 2);
+    let person_cols = person_select_list_sql("person");
+    let sql = format!(
+        r#"WITH distinct_people AS ({distinct}), page AS MATERIALIZED ({page})
+           SELECT {person_cols}
+             FROM page JOIN person_profiles person ON person.id = page.id
+            ORDER BY page.sort_key {dir}, page.identity_key {dir}"#
+    );
+    // arch-guard: allow-raw-sql(PostgreSQL DISTINCT ON one visible profile per folded name before paged hydration)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [
+            visible_library_ids.to_vec().into(),
+            Ord::max(start, 0).into(),
+            limit.into(),
+        ],
+    );
     fetch_person_rows_from_statement(&orm_db(pool), stmt).await
-}
-
-/// Indexed, unfiltered, library-scoped `/Persons` name pagination.
-pub async fn list_person_page_fast(
-    pool: &PgPool,
-    visible_library_ids: &[i64],
-    descending: bool,
-    start: i64,
-    limit: i64,
-) -> DbResult<Vec<String>> {
-    if visible_library_ids.is_empty() || limit <= 0 {
-        return Ok(Vec::new());
-    }
-    let stmt = PersonPageProjection::Names.statement(visible_library_ids, descending, start, limit);
-    fetch_values(pool, stmt).await
 }
 
 const VISIBLE_CREDIT: &str = "EXISTS (

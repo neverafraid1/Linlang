@@ -81,17 +81,4 @@ impl Related<super::playlists::Entity> for Entity {
     }
 }
 
-impl Related<super::users::Entity> for Entity {
-    fn to() -> RelationDef {
-        super::user_item_data::Relation::Users.def()
-    }
-    fn via() -> Option<RelationDef> {
-        Some(
-            super::user_item_data::Relation::ContentIdentities
-                .def()
-                .rev(),
-        )
-    }
-}
-
 impl ActiveModelBehavior for ActiveModel {}

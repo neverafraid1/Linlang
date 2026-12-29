@@ -7,7 +7,7 @@ pub use super::rate_limit::KeyedRateLimiter;
 use super::response::*;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
-use emby_core::concurrency::KeyedAsyncLocks;
+use emby_core::concurrency::{InflightClaimSet, KeyedAsyncLocks};
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::BindingWriteError;
 pub use emby_dto::admin::ScrobbleDeviceCodeStart as DeviceCodeStartDto;
@@ -16,10 +16,12 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
+use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::error::{transient_http_status, transient_http_transport};
 use crate::scrobble::provider::{
     ExternalMediaIds, ScrobbleProvider, ScrobbleRuntimeOverrides, parse_remote_ids,
 };
@@ -53,6 +55,7 @@ pub enum ScrobbleClientError {
         message: String,
     },
     Database(emby_db::DbError),
+    Runtime(crate::AppError),
 }
 
 impl std::fmt::Display for ScrobbleClientError {
@@ -84,7 +87,14 @@ impl std::fmt::Display for ScrobbleClientError {
                 message,
             } => write!(f, "上游网络请求失败: {message}"),
             Self::Database(err) => write!(f, "数据库错误: {err}"),
+            Self::Runtime(err) => std::fmt::Display::fmt(err, f),
         }
+    }
+}
+
+impl From<crate::AppError> for ScrobbleClientError {
+    fn from(error: crate::AppError) -> Self {
+        Self::Runtime(error)
     }
 }
 
@@ -120,7 +130,7 @@ impl ScrobbleClientError {
 }
 
 pub fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
-    cancel_rx.is_some_and(|rx| *rx.borrow())
+    cancel_rx.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
 }
 
 pub async fn sleep_cancellable(
@@ -131,21 +141,10 @@ pub async fn sleep_cancellable(
         return Ok(());
     }
     match cancel_rx {
-        Some(rx) => {
-            if *rx.borrow() {
-                return Err(ScrobbleClientError::Cancelled);
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(duration) => Ok(()),
-                changed = rx.changed() => {
-                    if changed.is_ok() && *rx.borrow() {
-                        Err(ScrobbleClientError::Cancelled)
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-        }
+        Some(rx) => tokio::select! {
+            _ = tokio::time::sleep(duration) => Ok(()),
+            _ = rx.wait_for(|cancelled| *cancelled) => Err(ScrobbleClientError::Cancelled),
+        },
         None => {
             tokio::time::sleep(duration).await;
             Ok(())
@@ -166,8 +165,6 @@ pub(super) struct UpstreamTokenResponse {
 pub(super) struct UpstreamOAuthError {
     #[serde(default)]
     pub(super) error: String,
-    #[serde(default)]
-    pub(super) error_description: Option<String>,
 }
 
 pub(super) fn is_progress_too_low_response(text: &str) -> bool {
@@ -271,9 +268,10 @@ pub(super) async fn load_enabled_account(
     user_id: Uuid,
     provider: ScrobbleProvider,
 ) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
-    let account = emby_db::repo::scrobble::get(&state.db, user_id, provider.as_str())
-        .await?
-        .ok_or(ScrobbleClientError::AccountDisconnected)?;
+    let account =
+        emby_db::repo::scrobble::get_for_active_user(&state.db, user_id, provider.as_str())
+            .await?
+            .ok_or(ScrobbleClientError::AccountDisconnected)?;
     if !account.enabled {
         return Err(ScrobbleClientError::ReauthRequired(
             "账号同步已暂停或授权已失效".into(),
@@ -286,6 +284,7 @@ pub(super) async fn load_enabled_account(
 #[derive(Clone, Copy)]
 pub(crate) struct ScrobbleRequestContext<'a> {
     pub(super) state: &'a ScrobbleContext,
+    pub(super) scrobble: &'a super::ScrobbleState,
     pub(super) user_id: Uuid,
     pub(super) provider: ScrobbleProvider,
     pub(super) expected_binding_version: i64,
@@ -364,6 +363,7 @@ pub struct ScrobbleClient {
     pub rate_limiter: KeyedRateLimiter,
     pub account_locks: KeyedAsyncLocks<(Uuid, ScrobbleProvider)>,
     pub(super) pending_flows: DashMap<(Uuid, ScrobbleProvider), PendingDeviceFlow>,
+    pub(super) polls: InflightClaimSet<Uuid>,
 }
 
 impl ScrobbleClient {
@@ -379,6 +379,7 @@ impl ScrobbleClient {
             rate_limiter: KeyedRateLimiter::new(write_spacing, device_code_spacing),
             account_locks: KeyedAsyncLocks::default(),
             pending_flows: DashMap::new(),
+            polls: InflightClaimSet::new(),
         }
     }
 
@@ -449,7 +450,7 @@ impl ScrobbleClient {
     ///
     /// - If `failed_access_token` is `Some(used)` and the DB already holds a
     ///   different `access_token`, another concurrent coroutine already refreshed
-    ///   it—simply return the fresh DB row without issuing a second refresh.
+    ///   it. The caller will read the new row after acquiring a permit.
     /// - If `failed_access_token` is `Some(used)` and matches the DB row,
     ///   refresh unconditionally even if local `token_expires_at > now` (handles
     ///   revoked/unexpired 401s).
@@ -460,7 +461,7 @@ impl ScrobbleClient {
         ctx: ScrobbleRequestContext<'_>,
         failed_access_token: Option<&str>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
-    ) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+    ) -> Result<(), ScrobbleClientError> {
         let ScrobbleRequestContext {
             state,
             user_id,
@@ -480,7 +481,7 @@ impl ScrobbleClient {
             }
         };
         if !refresh_needed {
-            return Ok(current);
+            return Ok(());
         }
 
         // Respect any active 429 cooldown before hitting `/oauth/token`.
@@ -492,116 +493,81 @@ impl ScrobbleClient {
 
         let client = self.http_client(state).await?;
         let url = format!("{}/oauth/token", self.auth_base_url(provider));
-        let max_attempts = if provider.supports_refresh_token_replay() {
-            2
-        } else {
-            1
-        };
-
-        let mut last_net_err = None;
-        let mut response_parts: Option<(StatusCode, reqwest::header::HeaderMap, String)> = None;
-        for attempt in 0..max_attempts {
-            if attempt > 0 {
-                sleep_cancellable(DUCKLOG_REFRESH_REPLAY_DELAY, cancel_rx.as_deref_mut()).await?;
+        let client_id = self.require_client_id(provider)?;
+        let mut can_replay = provider.supports_refresh_token_replay();
+        let (status, headers, body_text) = loop {
+            let permit = self
+                .http_semaphore
+                .acquire()
+                .await
+                .map_err(|_| ScrobbleClientError::Cancelled)?;
+            // An administrator may disable the user during a rate-limit or permit wait.
+            let binding = ctx.load_bound_account().await?;
+            if binding.refresh_token != current.refresh_token {
+                return Ok(());
             }
             if is_cancelled(cancel_rx.as_deref()) {
                 return Err(ScrobbleClientError::Cancelled);
             }
-            let send_and_read = {
-                let client_id = self.require_client_id(provider)?;
-                let _permit = self
-                    .http_semaphore
-                    .acquire()
-                    .await
-                    .map_err(|_| ScrobbleClientError::Cancelled)?;
-                match client
+            let response = async {
+                let resp = client
                     .post(&url)
-                    .header("Content-Type", "application/json")
                     .json(&json!({
                         "refresh_token": current.refresh_token,
                         "client_id": client_id,
                         "grant_type": "refresh_token",
                     }))
                     .send()
-                    .await
-                {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let headers = resp.headers().clone();
-                        match resp.text().await {
-                            Ok(body_text) => Ok((status, headers, body_text)),
-                            Err(err) => Err(err.without_url().to_string()),
-                        }
-                    }
-                    Err(err) => Err(err.without_url().to_string()),
-                }
-            };
-            match send_and_read {
-                Ok(parts) => {
-                    response_parts = Some(parts);
-                    break;
-                }
-                Err(err_msg) => {
-                    last_net_err = Some(err_msg);
-                }
+                    .await?;
+                Ok::<_, reqwest::Error>((resp.status(), resp.headers().clone(), resp.text().await?))
             }
-        }
-
-        let Some((status, headers, body_text)) = response_parts else {
-            return Err(ScrobbleClientError::Upstream {
-                status: None,
-                message: last_net_err.unwrap_or_else(|| "token refresh request failed".into()),
-            });
+            .await;
+            drop(permit);
+            match response {
+                Ok(parts) => break parts,
+                Err(error) if can_replay && transient_http_transport(&error) => {
+                    can_replay = false;
+                    sleep_cancellable(DUCKLOG_REFRESH_REPLAY_DELAY, cancel_rx.as_deref_mut())
+                        .await?;
+                }
+                Err(error) => return Err(ScrobbleClientError::transport(error)),
+            }
         };
 
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let retry_after = parse_retry_after(&headers);
+            let retry_after = parse_retry_after(&headers)?;
             self.rate_limiter
                 .record_retry_after(&rate_key, retry_after)
                 .await;
             return Err(ScrobbleClientError::RateLimited { retry_after });
         }
 
-        if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {
-            let oauth_err = serde_json::from_str::<UpstreamOAuthError>(&body_text).ok();
-            let err_code = oauth_err
-                .as_ref()
-                .map(|e| e.error.as_str())
-                .unwrap_or_default();
-            if err_code == "invalid_grant" || status == StatusCode::UNAUTHORIZED {
-                let msg = oauth_err
-                    .and_then(|e| e.error_description)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "refresh_token 已失效".into());
+        if !status.is_success() {
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED)
+                && serde_json::from_str::<UpstreamOAuthError>(&body_text)
+                    .is_ok_and(|response| response.error == "invalid_grant")
+            {
+                // Provider error descriptions can contain tokens. Store only a local message.
+                let msg = "授权已失效，请重新连接";
                 emby_db::repo::scrobble::disable_with_error(
                     &state.db,
                     user_id,
                     provider.as_str(),
                     current.binding_version,
                     &current.refresh_token,
-                    &format!("授权已失效，请重新连接（{msg}）"),
+                    msg,
                 )
                 .await?;
-                if let Ok(active_users) =
-                    emby_db::repo::scrobble::list_active_user_ids(&state.db).await
-                {
-                    state.sync_scrobble_active_users(active_users);
-                }
-                return Err(ScrobbleClientError::ReauthRequired(msg));
+                ctx.scrobble.remove_account(state, user_id, provider).await;
+                return Err(ScrobbleClientError::ReauthRequired(msg.into()));
             }
+            return Err(ScrobbleClientError::http_failure(
+                status,
+                "OAuth token refresh rejected",
+            ));
         }
 
-        if !status.is_success() {
-            return Err(ScrobbleClientError::http_failure(status, &body_text));
-        }
-
-        let token: UpstreamTokenResponse =
-            serde_json::from_str(&body_text).map_err(|err| ScrobbleClientError::Upstream {
-                status: Some(status.as_u16()),
-                message: format!("Invalid refreshed token payload: {err}"),
-            })?;
-        let new_expires_at = compute_token_expiry(token.created_at, token.expires_in);
-
+        let (token, new_expires_at) = parse_oauth_token(&body_text, status)?;
         emby_db::repo::scrobble::update_tokens_if_refresh_matches(
             &state.db,
             user_id,
@@ -655,23 +621,12 @@ impl ScrobbleClient {
         let provider = binding.provider();
         let rate_wait_budget = binding.rate_wait_budget();
         let is_write = method != Method::GET;
-        let mut account = binding.load_bound_account().await?;
-
-        if account.token_expires_at
-            <= Utc::now() + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
-            && let Some(ctx) = binding.db_context()
-        {
-            account = self
-                .refresh_account_token(ctx, None, cancel_rx.as_deref_mut())
-                .await?;
-        }
-
         let client_id = self.require_client_id(provider)?;
         let url = format!("{}{}", self.api_base_url(provider), path_and_query);
         let mut refreshed_on_401 = false;
         let mut transient_retries = 0usize;
         let mut rate_limit_retries = 0usize;
-        let mut must_reverify_binding = false;
+        let mut refreshed_for_expiry = false;
 
         loop {
             if is_cancelled(cancel_rx.as_deref()) {
@@ -680,56 +635,50 @@ impl ScrobbleClient {
 
             let wait_deadline = Instant::now() + rate_wait_budget;
 
-            // Acquire the HTTP concurrency permit FIRST, then atomically check
-            // and reserve the per-account rate-limit slot. If a wait is needed,
-            // drop the permit before sleeping so saturated permits can NEVER
-            // allow multiple queued writes for the same account to burst at once.
-            let permit = loop {
-                if is_cancelled(cancel_rx.as_deref()) {
-                    return Err(ScrobbleClientError::Cancelled);
-                }
+            // Never retain credentials across a concurrency or rate-limit wait.
+            // Release the HTTP slot before waiting for an account refresh.
+            let (permit, account, rate_key) = loop {
                 let permit = self
                     .http_semaphore
                     .acquire()
                     .await
                     .map_err(|_| ScrobbleClientError::Cancelled)?;
+                let account = binding.load_bound_account().await?;
                 if is_cancelled(cancel_rx.as_deref()) {
                     return Err(ScrobbleClientError::Cancelled);
                 }
-                let rate_key = KeyedRateLimiter::rate_key(
+                if !refreshed_for_expiry
+                    && account.token_expires_at
+                        <= Utc::now()
+                            + ChronoDuration::seconds(TOKEN_PREEMPTIVE_REFRESH_MARGIN_SECS)
+                    && let Some(ctx) = binding.db_context()
+                {
+                    drop(permit);
+                    self.refresh_account_token(ctx, None, cancel_rx.as_deref_mut())
+                        .await?;
+                    refreshed_for_expiry = true;
+                    continue;
+                }
+                let key = KeyedRateLimiter::rate_key(
                     provider,
                     user_id,
                     account.remote_username.as_deref(),
                 );
-                let needed_wait = if is_write {
+                let wait = if is_write {
                     self.rate_limiter
-                        .try_reserve_write_now(&rate_key, wait_deadline)
+                        .try_reserve_write_now(&key, wait_deadline)
                         .await?
                 } else {
                     self.rate_limiter
-                        .check_read_cooldown_now(&rate_key, wait_deadline)
+                        .check_read_cooldown_now(&key, wait_deadline)
                         .await?
                 };
-                match needed_wait {
-                    None => break permit,
-                    Some(wait) => {
-                        drop(permit);
-                        sleep_cancellable(wait, cancel_rx.as_deref_mut()).await?;
-                        // Re-verify account binding after sleeping on rate-limit
-                        // or 429 Retry-After cooldown before reserving or sending.
-                        account = binding.load_bound_account().await?;
-                        must_reverify_binding = false;
-                    }
-                }
+                let Some(wait) = wait else {
+                    break (permit, account, key);
+                };
+                drop(permit);
+                sleep_cancellable(wait, cancel_rx.as_deref_mut()).await?;
             };
-
-            if must_reverify_binding {
-                account = binding.load_bound_account().await?;
-                must_reverify_binding = false;
-            }
-            let rate_key =
-                KeyedRateLimiter::rate_key(provider, user_id, account.remote_username.as_deref());
-
             let mut req = client
                 .request(method.clone(), &url)
                 .header("trakt-api-key", client_id)
@@ -752,11 +701,12 @@ impl ScrobbleClient {
             let resp = match send_result {
                 Ok(resp) => resp,
                 Err(err) => {
-                    if transient_retries < TRANSIENT_RETRY_DELAYS.len() {
+                    if transient_retries < TRANSIENT_RETRY_DELAYS.len()
+                        && transient_http_transport(&err)
+                    {
                         let delay = TRANSIENT_RETRY_DELAYS[transient_retries];
                         transient_retries += 1;
                         sleep_cancellable(delay, cancel_rx.as_deref_mut()).await?;
-                        must_reverify_binding = true;
                         continue;
                     }
                     return Err(ScrobbleClientError::transport(err));
@@ -771,35 +721,36 @@ impl ScrobbleClient {
                 && let Some(ctx) = binding.db_context()
             {
                 refreshed_on_401 = true;
-                let failed_token = account.access_token.clone();
-                account = self
-                    .refresh_account_token(ctx, Some(&failed_token), cancel_rx.as_deref_mut())
-                    .await?;
+                refreshed_for_expiry = true;
+                self.refresh_account_token(
+                    ctx,
+                    Some(&account.access_token),
+                    cancel_rx.as_deref_mut(),
+                )
+                .await?;
                 continue;
             }
 
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let retry_after = parse_retry_after(&headers);
+                let retry_after = parse_retry_after(&headers)?;
                 self.rate_limiter
                     .record_retry_after(&rate_key, retry_after)
                     .await;
                 if rate_limit_retries < 2 && retry_after <= rate_wait_budget {
                     rate_limit_retries += 1;
-                    must_reverify_binding = true;
                     continue;
                 }
                 return Err(ScrobbleClientError::RateLimited { retry_after });
             }
 
-            if status.is_server_error() && transient_retries < TRANSIENT_RETRY_DELAYS.len() {
+            if transient_http_status(status) && transient_retries < TRANSIENT_RETRY_DELAYS.len() {
                 let delay = TRANSIENT_RETRY_DELAYS[transient_retries];
                 transient_retries += 1;
                 sleep_cancellable(delay, cancel_rx.as_deref_mut()).await?;
-                must_reverify_binding = true;
                 continue;
             }
 
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.text().await.map_err(ScrobbleClientError::transport)?;
             return Ok((status, headers, text));
         }
     }
@@ -1201,21 +1152,51 @@ impl ScrobbleClient {
     }
 }
 
-pub(super) fn compute_token_expiry(created_at: Option<i64>, expires_in: i64) -> DateTime<Utc> {
-    let base = created_at
-        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
-        .unwrap_or_else(Utc::now);
-    base + ChronoDuration::seconds(expires_in.max(60))
+pub(super) fn parse_oauth_token(
+    body: &str,
+    status: StatusCode,
+) -> Result<(UpstreamTokenResponse, DateTime<Utc>), ScrobbleClientError> {
+    let invalid = || ScrobbleClientError::http_failure(status, "Invalid OAuth token response");
+    let token: UpstreamTokenResponse = serde_json::from_str(body).map_err(|_| invalid())?;
+    if token.access_token.trim().is_empty()
+        || token.refresh_token.trim().is_empty()
+        || token.expires_in <= 0
+    {
+        return Err(invalid());
+    }
+    let base = match token.created_at {
+        None => Utc::now(),
+        Some(time) => DateTime::from_timestamp(time, 0).ok_or_else(invalid)?,
+    };
+    let expires_at = ChronoDuration::try_seconds(token.expires_in)
+        .and_then(|ttl| base.checked_add_signed(ttl))
+        .filter(|expires_at| *expires_at > Utc::now())
+        .ok_or_else(invalid)?;
+    Ok((token, expires_at))
 }
 
-pub(super) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&secs| secs > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_RETRY_AFTER)
+pub(super) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+) -> Result<Duration, ScrobbleClientError> {
+    let Some(raw) = headers.get(reqwest::header::RETRY_AFTER) else {
+        return Ok(DEFAULT_RETRY_AFTER);
+    };
+    let invalid =
+        || ScrobbleClientError::http_failure(StatusCode::TOO_MANY_REQUESTS, "Invalid Retry-After");
+    let value = raw.to_str().map_err(|_| invalid())?.trim();
+    let seconds = match value.parse::<u64>() {
+        Ok(seconds) => seconds,
+        Err(_) => {
+            let until = DateTime::parse_from_rfc2822(value).map_err(|_| invalid())?;
+            until
+                .timestamp()
+                .saturating_sub(Utc::now().timestamp())
+                .max(0) as u64
+        }
+    };
+    let delay = Duration::from_secs(seconds.max(1));
+    Instant::now().checked_add(delay).ok_or_else(invalid)?;
+    Ok(delay)
 }
 
 fn ensure_success(status: StatusCode, body: &str) -> Result<(), ScrobbleClientError> {
@@ -1244,35 +1225,102 @@ fn sanitize_error_snippet(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rate_limiter_serializes_concurrent_writes_without_overlap() {
-        let limiter = Arc::new(KeyedRateLimiter::new(
-            Duration::from_millis(80),
-            Duration::from_millis(10),
-        ));
-        async fn reserve(limiter: Arc<KeyedRateLimiter>) -> Result<(), ScrobbleClientError> {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match limiter.try_reserve_write_now("k", deadline).await? {
-                    None => return Ok(()),
-                    Some(wait) => tokio::time::sleep(wait).await,
-                }
-            }
+        let spacing = Duration::from_millis(80);
+        let limiter = KeyedRateLimiter::new(spacing, Duration::from_millis(10));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reserve = || limiter.try_reserve_write_now("k", deadline);
+        let (first, second, third) = tokio::join!(reserve(), reserve(), reserve());
+        let waits = [first.unwrap(), second.unwrap(), third.unwrap()];
+        assert_eq!(waits.iter().filter(|wait| wait.is_none()).count(), 1);
+        assert!(waits.into_iter().flatten().all(|wait| wait == spacing));
+        tokio::time::advance(spacing).await;
+        assert_eq!(reserve().await.unwrap(), None);
+        assert_eq!(reserve().await.unwrap(), Some(spacing));
+    }
+
+    #[test]
+    fn invalid_retry_after_cannot_shorten_the_cooldown_or_overflow() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(parse_retry_after(&headers).unwrap(), DEFAULT_RETRY_AFTER);
+        for invalid in ["invalid", "18446744073709551615"] {
+            headers.insert(reqwest::header::RETRY_AFTER, invalid.parse().unwrap());
+            assert!(parse_retry_after(&headers).is_err());
         }
-        let start = Instant::now();
-        let (r1, r2, r3) = tokio::join!(
-            reserve(Arc::clone(&limiter)),
-            reserve(Arc::clone(&limiter)),
-            reserve(Arc::clone(&limiter)),
+        headers.insert(reqwest::header::RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers).unwrap(),
+            Duration::from_secs(120)
         );
-        r1.unwrap();
-        r2.unwrap();
-        r3.unwrap();
-        // 3 writes at 80ms spacing require at least ~150ms elapsed between 1st and 3rd.
-        assert!(start.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[test]
+    fn oauth_rejects_bad_tokens_without_echoing_credentials() {
+        for body in [
+            json!({"access_token":"secret", "refresh_token":"", "expires_in":60}),
+            json!({"access_token":"secret","refresh_token":"rotating","expires_in":-1}),
+            json!({"access_token":"secret","refresh_token":"rotating","expires_in":i64::MAX}),
+            json!({"access_token":"secret","refresh_token":"rotating","created_at":0,"expires_in":1}),
+            json!({"access_token":"secret","refresh_token":"rotating","expires_in":"secret"}),
+        ] {
+            let err = parse_oauth_token(&body.to_string(), StatusCode::OK).unwrap_err();
+            assert!(!err.to_string().contains("secret"));
+        }
     }
 
     #[tokio::test]
+    async fn a_request_waiting_for_a_permit_does_not_keep_disconnected_credentials() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut overrides = ScrobbleRuntimeOverrides::default();
+        overrides.endpoints.insert(
+            ScrobbleProvider::Trakt,
+            crate::scrobble::ScrobbleEndpointOverride {
+                api_base_url: "http://127.0.0.1:1".into(),
+                auth_base_url: "http://127.0.0.1:1".into(),
+                client_id: Some("mock-client".into()),
+            },
+        );
+        let client = ScrobbleClient::new(overrides);
+        let permits = client
+            .http_semaphore
+            .acquire_many(MAX_CONCURRENT_HTTP as u32)
+            .await
+            .unwrap();
+        let disconnected = AtomicBool::new(false);
+        let load = || {
+            assert!(
+                disconnected.load(Ordering::SeqCst),
+                "credentials loaded before admission"
+            );
+            Err(ScrobbleClientError::AccountDisconnected)
+        };
+        let binding = AccountBindingSource::Mock {
+            user_id: Uuid::new_v4(),
+            provider: ScrobbleProvider::Trakt,
+            rate_wait_budget: Duration::from_secs(1),
+            load: &load,
+        };
+        let http = reqwest::Client::new();
+        let mut request = std::pin::pin!(client.authorized_request_with_source(
+            &http,
+            binding,
+            Method::GET,
+            "/sync/last_activities",
+            None,
+            None,
+            None,
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        disconnected.store(true, Ordering::SeqCst);
+        drop(permits);
+        assert!(matches!(
+            request.await,
+            Err(ScrobbleClientError::AccountDisconnected)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn rate_limiter_preserves_unclamped_retry_after_120s() {
         let limiter = KeyedRateLimiter::new(Duration::from_millis(10), Duration::from_millis(10));
         limiter

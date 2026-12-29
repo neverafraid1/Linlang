@@ -1205,65 +1205,90 @@ async fn remove_redundant_synthetic_hierarchy_version(
     cleanup::delete_entity_if_unused(transaction, source_entity_id).await
 }
 
+/// Only these item types expose sibling versions in detail and playback responses.
+pub const MULTI_VERSION_ITEM_TYPES: [&str; 2] = ["Movie", "Episode"];
+
 pub enum MergeVersionsResult {
     Merged(Vec<String>),
     MissingItem(i64),
     Incompatible,
 }
 
-#[derive(FromQueryResult)]
-struct MergeVersionQueryRow {
-    id: i64,
-    entity_id: i64,
-    presentation_id: i64,
-    library_id: i64,
-    item_type: String,
-    is_folder: bool,
+/// Keep the requested file on the canonical item, including its provider
+/// bindings. Detach the other files that the detail endpoint lists as sources.
+/// Legacy inline alternatives on the selected file are removed atomically.
+pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> DbResult<bool> {
+    let (tx, family) = locks::begin_version_change(&orm_db(pool), &[id]).await?;
+    let Some(selected) = family.iter().find(|v| v.id == id) else {
+        tx.rollback().await.map_err(orm_err)?;
+        return Ok(false);
+    };
+    let mut detached = Vec::new();
+    if family.len() > 1
+        && !selected.is_synthetic
+        && MediaEntities::find_by_id(selected.entity_id)
+            .filter(EntCol::Type.is_in(MULTI_VERSION_ITEM_TYPES))
+            .filter(EntCol::IsFolder.eq(false))
+            .select_only()
+            .column(EntCol::Id)
+            .into_tuple::<i64>()
+            .one(&tx)
+            .await
+            .map_err(orm_err)?
+            .is_some()
+    {
+        for sibling in family.iter().filter(|v| v.id != id && !v.is_synthetic) {
+            locks::split_version_into_singleton_presentation(
+                &tx,
+                sibling.id,
+                sibling.presentation_id,
+                sibling.entity_id,
+            )
+            .await?;
+            detached.push(sibling.presentation_id);
+        }
+    }
+    let changed = !detached.is_empty();
+    if changed && !detached.contains(&selected.presentation_id) {
+        locks::mark_manual(&tx, vec![selected.presentation_id]).await?;
+    }
+    cleanup::delete_empty_presentations(&tx, detached).await?;
+    let update = Query::update()
+        .table(MediaVersions)
+        .value(
+            VerCol::MediaSources,
+            Expr::cust("jsonb_build_array(media_sources->0)"),
+        )
+        .value(VerCol::DateModified, Expr::current_timestamp())
+        .and_where(VerCol::Id.eq(id))
+        .and_where(Expr::cust("jsonb_typeof(media_sources) = 'array'"))
+        .and_where(Expr::cust("media_sources->1 IS NOT NULL"))
+        .take();
+    let trimmed = tx.execute(&update).await.map_err(orm_err)?.rows_affected() > 0;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(changed || trimmed)
 }
 
-/// Manually merge selected playable versions into a primary version's
-/// canonical entity and presentation group inside one transaction.
-///
-/// Obeys the global bottom-up lock order (`media_versions` ->
-/// `media_presentations` -> `media_entities`, ascending by `id`) and validates
-/// live ownership after locking so concurrent metadata updates or deletes
-/// cannot cause TOCTOU corruption or AB-BA deadlocks.
+/// Validate all requested IDs against the same locked membership snapshot
+/// used to move the files. The primary is always the first requested ID.
 pub async fn merge_versions_into_primary(
     pool: &PgPool,
     primary_version_id: i64,
     secondary_version_ids: &[i64],
 ) -> DbResult<MergeVersionsResult> {
-    let mut requested_ids = Vec::with_capacity(secondary_version_ids.len() + 1);
-    requested_ids.push(primary_version_id);
-    for &id in secondary_version_ids {
-        if id != primary_version_id && !requested_ids.contains(&id) {
-            requested_ids.push(id);
-        }
-    }
+    let mut seen = HashSet::new();
+    let requested_ids = std::iter::once(primary_version_id)
+        .chain(secondary_version_ids.iter().copied())
+        .filter(|id| seen.insert(*id))
+        .collect::<Vec<_>>();
     if requested_ids.len() < 2 {
         return Ok(MergeVersionsResult::Merged(Vec::new()));
     }
-
-    let tx = locks::begin_version_change(&orm_db(pool), &requested_ids).await?;
-    let by_id: HashMap<_, _> = MediaVersions::find()
-        .select_only()
-        .columns([
-            VerCol::Id,
-            VerCol::EntityId,
-            VerCol::PresentationId,
-            VerCol::LibraryId,
-        ])
-        .column_as(EntCol::Type, "item_type")
-        .column(EntCol::IsFolder)
-        .join(JoinType::InnerJoin, VerRel::MediaEntities.def())
-        .filter(col_eq_any(VerCol::Id, requested_ids.clone()))
-        .order_by_asc(VerCol::Id)
-        .into_model::<MergeVersionQueryRow>()
-        .all(&tx)
-        .await
-        .map_err(orm_err)?
+    let (tx, family) = locks::begin_version_change(&orm_db(pool), &requested_ids).await?;
+    let by_id: HashMap<_, _> = family
         .into_iter()
-        .map(|row| (row.id, row))
+        .filter(|v| seen.contains(&v.id))
+        .map(|v| (v.id, v))
         .collect();
     for &id in &requested_ids {
         if !by_id.contains_key(&id) {
@@ -1271,13 +1296,30 @@ pub async fn merge_versions_into_primary(
             return Ok(MergeVersionsResult::MissingItem(id));
         }
     }
-
     let primary = &by_id[&primary_version_id];
     let primary_entity_id = primary.entity_id;
     let primary_presentation_id = primary.presentation_id;
-    if by_id.values().any(|row| {
-        row.library_id != primary.library_id || row.item_type != primary.item_type || row.is_folder
-    }) {
+    let types = MediaEntities::find()
+        .select_only()
+        .columns([EntCol::Type, EntCol::IsFolder])
+        .filter(col_eq_any(
+            EntCol::Id,
+            by_id.values().map(|v| v.entity_id).collect::<Vec<_>>(),
+        ))
+        .distinct()
+        .into_tuple::<(String, bool)>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    let compatible = matches!(
+        types.as_slice(),
+        [(kind, false)] if MULTI_VERSION_ITEM_TYPES.contains(&kind.as_str())
+    );
+    if !compatible
+        || by_id
+            .values()
+            .any(|v| v.library_id != primary.library_id || v.is_synthetic)
+    {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(MergeVersionsResult::Incompatible);
     }
@@ -1288,13 +1330,7 @@ pub async fn merge_versions_into_primary(
         .values()
         .map(|v| v.presentation_id)
         .collect::<Vec<_>>();
-    let protect = Query::update()
-        .table(Presentations)
-        .value(PresCol::GroupingMode, "manual")
-        .value(PresCol::DateModified, Expr::current_timestamp())
-        .and_where(col_eq_any(PresCol::Id, groups))
-        .take();
-    tx.execute(&protect).await.map_err(orm_err)?;
+    locks::mark_manual(&tx, groups).await?;
 
     let secondary_ids = &requested_ids[1..];
     let secondary_presentation_ids: Vec<i64> = secondary_ids

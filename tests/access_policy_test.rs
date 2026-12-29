@@ -4,7 +4,6 @@
 
 use chrono::Utc;
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use crate::common::{TestApp, test_pool};
@@ -233,24 +232,7 @@ async fn revoked_or_disabled_session_closes_active_websocket() {
         .unwrap();
     assert_eq!(logout_resp.status(), 204);
 
-    let mut buf = [0u8; 64];
-    let closed_a = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            match ws_a.read(&mut buf).await {
-                Ok(0) => return true,
-                // RFC 6455 Close frame opcode 0x8 (FIN+Close = 0x88)
-                Ok(n) if n >= 2 && (buf[0] & 0x0f) == 0x8 => return true,
-                Ok(_) => continue,
-                Err(_) => return true,
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(
-        closed_a,
-        "Active WebSocket must close immediately after POST /Sessions/Logout"
-    );
+    ws_a.assert_closed().await;
 
     // Case B: Admin disabling user closes active WebSocket immediately
     let admin_token = app
@@ -275,22 +257,7 @@ async fn revoked_or_disabled_session_closes_active_websocket() {
         .unwrap();
     assert_eq!(disable_resp.status(), 204);
 
-    let closed_b = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            match ws_b.read(&mut buf).await {
-                Ok(0) => return true,
-                Ok(n) if n >= 2 && (buf[0] & 0x0f) == 0x8 => return true,
-                Ok(_) => continue,
-                Err(_) => return true,
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-    assert!(
-        closed_b,
-        "Active WebSocket must close immediately when admin disables the user"
-    );
+    ws_b.assert_closed().await;
 
     // Cleanup
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
@@ -359,7 +326,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
     let series_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
-            name: format!("Policy Show {suffix}"),
+            name: format!("Policy Show {suffix} 三体"),
             sort_name: Some(format!("policy show {suffix}")),
             item_type: "Series".into(),
             library_id: tv_lib_id,
@@ -388,7 +355,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
     let season_id = emby_db::repo::items::insert(
         &pool,
         &emby_db::repo::items::MediaItemInsert {
-            name: "Season 1".into(),
+            name: "Season 1 春夜".into(),
             sort_name: Some("season 1".into()),
             item_type: "Season".into(),
             library_id: tv_lib_id,
@@ -409,7 +376,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
             external_urls: json!([]),
             remote_trailers: json!([]),
             locked_fields: json!([]),
-            extra_data: json!({ "SeriesName": format!("Policy Show {suffix}") }),
+            extra_data: json!({ "SeriesName": format!("Policy Show {suffix} 三体") }),
             ..Default::default()
         },
     )
@@ -420,6 +387,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
         let suffix = suffix.clone();
         emby_db::repo::items::MediaItemInsert {
             name: format!("Episode {idx}"),
+            original_title: (idx == 3).then(|| "月光".into()),
             sort_name: Some(format!("episode {idx:02}")),
             item_type: "Episode".into(),
             library_id: tv_lib_id,
@@ -441,7 +409,11 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
             external_urls: json!([]),
             remote_trailers: json!([]),
             locked_fields: json!([]),
-            extra_data: json!({}),
+            extra_data: if idx == 3 {
+                json!({"SeriesName":format!("Policy Show {suffix} 三体"),"SeasonName":"Season 1 春夜"})
+            } else {
+                json!({})
+            },
             ..Default::default()
         }
     };
@@ -458,7 +430,135 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
 
     let ep1_pub = ep1_id;
     let ep3_pub = ep3_id;
+    let full_name = format!("nu-full-{suffix}");
+    let full_id = emby_db::repo::users::insert(
+        &pool,
+        &full_name,
+        "",
+        &json!({"EnableAllFolders":true}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    let full_token = app
+        .authenticate_token(&full_name, &format!("nu-f-{suffix}"))
+        .await;
+    crate::common::set_artwork(
+        &pool,
+        series_id,
+        &[("Primary", "series-private"), ("Logo", "series-logo")],
+    )
+    .await;
+    crate::common::set_artwork(&pool, ep3_id, &[("Primary", "episode-own")]).await;
+    // Alternate cold and warm requests across a shared and a restricted viewer.
+    for (ep, first_inclusive) in [(ep1_id, true), (ep3_id, false)] {
+        for inclusive in [
+            first_inclusive,
+            !first_inclusive,
+            first_inclusive,
+            !first_inclusive,
+        ] {
+            let (uid, token) = if inclusive {
+                (incl_user_id, &incl_token)
+            } else {
+                (full_id, &full_token)
+            };
+            let detail: Value = app
+                .get(&format!("/Users/{uid}/Items/{ep}"))
+                .header("X-Emby-Token", token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(detail["Id"], ep.to_string());
+            assert_eq!(detail["SeriesId"], series_id.to_string());
+            if inclusive {
+                for field in [
+                    "SeriesName",
+                    "SeasonName",
+                    "ParentLogoImageTag",
+                    "ParentLogoItemId",
+                    "SeriesPrimaryImageTag",
+                ] {
+                    assert!(detail[field].is_null(), "{field}: {detail}");
+                }
+            } else {
+                assert_eq!(detail["SeriesName"], format!("Policy Show {suffix} 三体"));
+                assert_eq!(detail["SeriesPrimaryImageTag"], "series-private");
+                assert_eq!(detail["ParentLogoImageTag"], "series-logo");
+            }
+            if ep == ep3_id {
+                assert_eq!(detail["ImageTags"]["Primary"], "episode-own");
+            }
+        }
+    }
 
+    // An episode's own title stays searchable. Its linked labels may only
+    // contribute matches when the caller could see those same parents in detail.
+    for (user, token, see_parents) in [
+        (full_id, &full_token, true),
+        (incl_user_id, &incl_token, false),
+        (excl_user_id, &excl_token, true),
+    ] {
+        // Latest must never broaden a hidden folder or an episode to all libraries.
+        for parent in [series_id, season_id, ep3_id] {
+            for grouped in [true, false] {
+                let url =
+                    format!("/Users/{user}/Items/Latest?ParentId={parent}&GroupItems={grouped}");
+                let values = app
+                    .get_auth(&url, token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Vec<Value>>()
+                    .await
+                    .unwrap();
+                if !see_parents || parent == ep3_id {
+                    assert!(values.is_empty(), "{url}: {values:?}");
+                } else if grouped {
+                    assert_eq!(values.len(), 1, "{url}");
+                    assert_eq!(values[0]["Id"], series_id.to_string());
+                } else {
+                    let visible_episode = ep3_id.to_string();
+                    let restricted_episode = ep2_id.to_string();
+                    assert!(
+                        values.iter().any(|item| item["Id"] == visible_episode),
+                        "{url}: {values:?}"
+                    );
+                    assert_eq!(
+                        values.iter().any(|item| item["Id"] == restricted_episode),
+                        user == full_id,
+                        "{url}"
+                    );
+                }
+            }
+        }
+        for term in ["月光", "yueguang", "Policy", "三体", "santi", "chunye"] {
+            let expected = see_parents || matches!(term, "月光" | "yueguang");
+            let url = format!(
+                "/Users/{user}/Items?Recursive=true&ParentId={tv_lib_id}&IncludeItemTypes=Episode&SearchTerm={term}&Limit=1"
+            );
+            let response = app.get_auth(&url, token).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{url}");
+            let page = response.json::<Value>().await.unwrap();
+            assert_eq!(
+                page["TotalRecordCount"],
+                usize::from(expected),
+                "{url} -> {page}"
+            );
+            if expected {
+                assert_eq!(page["Items"][0]["Id"], ep3_id.to_string());
+            } else {
+                assert_eq!(page["Items"], json!([]));
+            }
+        }
+    }
     // Both users finished Ep 1
     assert_eq!(
         app.post(&format!("/Users/{excl_user_id}/PlayedItems/{ep1_pub}"))
@@ -560,6 +660,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
         let _ = emby_db::repo::items::delete(&pool, id).await;
     }
     let _ = emby_db::repo::libraries::delete(&pool, tv_lib_id).await;
+    let _ = emby_db::repo::users::delete(&pool, full_id).await;
     let _ = emby_db::repo::users::delete(&pool, excl_user_id).await;
     let _ = emby_db::repo::users::delete(&pool, incl_user_id).await;
 }
@@ -811,17 +912,27 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     );
 
     // 3. /Playlists/{id}/Items must exclude blocked movies
-    let playlist_items: Value = app
-        .get(&format!(
-            "/Playlists/{playlist_pub}/Items?UserId={restricted_id}"
+    let load_playlist = async |bounds: &str| {
+        app.get(&format!(
+            "/Playlists/{playlist_pub}/Items?UserId={restricted_id}{bounds}"
         ))
         .header("X-Emby-Token", &restricted_token)
         .send()
         .await
         .unwrap()
-        .json()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
         .await
-        .unwrap();
+        .unwrap()
+    };
+    let playlist_items = load_playlist("").await;
+    for bounds in ["&StartIndex=1&Limit=1", "&StartIndex=7&Limit=3", "&Limit=0"] {
+        assert_eq!(
+            load_playlist(bounds).await,
+            json!({"TotalRecordCount": 1, "Items": []})
+        );
+    }
     assert_eq!(
         playlist_items["TotalRecordCount"], 1,
         "Playlist items must exclude tag-blocked and rating-blocked entries (got {playlist_items})"
@@ -830,6 +941,30 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         playlist_items["Items"][0]["Id"].as_str(),
         Some(safe_movie_pub.to_string().as_str())
     );
+
+    let check_add = async |ids: &str, duplicates: bool, count: i32| {
+        let info: Value = app
+            .get(&format!(
+                "/Playlists/{playlist_pub}/AddToPlaylistInfo?Ids={ids}"
+            ))
+            .header("X-Emby-Token", &restricted_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            info,
+            json!({"ContainsDuplicates": duplicates, "ItemCount": count})
+        );
+    };
+    let repeated = format!("{safe_movie_id},{safe_movie_id}");
+    check_add("", false, 0).await;
+    check_add(&safe_movie_id.to_string(), true, 1).await;
+    check_add(&repeated, true, 2).await;
 
     // A write must enforce the same policy as playback and visible paging.
     for blocked in [tag_blocked_id, rating_blocked_id] {
@@ -849,6 +984,45 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
             .unwrap()
             .len(),
         3
+    );
+
+    // Remove by occurrence, preview and append by media ID. Repetition
+    // within the request alone does not count as a pre-existing duplicate.
+    let entry = playlist_items["Items"][0]["PlaylistItemId"]
+        .as_str()
+        .unwrap();
+    app.delete(&format!("/Playlists/{playlist_pub}/Items?EntryIds={entry}"))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    check_add(&repeated, false, 2).await;
+    let added: Value = app
+        .post(&format!("/Playlists/{playlist_pub}/Items?Ids={repeated}"))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(added["ItemAddedCount"], 2);
+    check_add(&repeated, true, 2).await;
+
+    let reopened = load_playlist("").await;
+    assert_eq!(reopened["TotalRecordCount"], 2);
+    let items = reopened["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(item["Id"], safe_movie_pub.to_string());
+    }
+    assert_ne!(
+        items[0]["PlaylistItemId"].as_str().unwrap(),
+        items[1]["PlaylistItemId"].as_str().unwrap()
     );
 
     // 4. Browse hides fully blocked collections. Among visible collections,
@@ -1161,6 +1335,7 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
             "IsAdministrator": false,
             "EnableAllFolders": false,
             "EnabledFolders": [lib_id.to_string(), tv_lib_id.to_string()],
+            "EnableContentDeletion": true,
             "MaxParentalRating": 5,
             "BlockedTags": ["restricted-tag"]
         }),
@@ -1567,6 +1742,75 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
     assert_eq!(
         restricted_lib["ChildCount"], 1,
         "Restricted user's library ChildCount must exclude blocked movies and never reuse admin's cached count"
+    );
+
+    // A visible folder is not authorization to change hidden descendants.
+    let mark = format!("/Users/{restricted_id}/PlayedItems/{series_id}");
+    for request in [app.delete(&mark), app.post(&mark)] {
+        request
+            .header("X-Emby-Token", &restricted_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(
+            emby_db::repo::playstate::get(&pool, restricted_id, ep_blocked)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    emby_db::repo::playstate::mark_played(&pool, restricted_id, ep_blocked, now)
+        .await
+        .unwrap();
+    app.delete(&format!("/Users/{restricted_id}/PlayedItems/{season_id}"))
+        .header("X-Emby-Token", &restricted_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        emby_db::repo::playstate::get(&pool, restricted_id, ep_blocked)
+            .await
+            .unwrap()
+            .unwrap()
+            .played
+    );
+    assert!(
+        !emby_db::repo::playstate::get(&pool, restricted_id, ep_safe)
+            .await
+            .unwrap()
+            .is_some_and(|s| s.played)
+    );
+    for request in [
+        app.get(&format!("/Items/{series_id}/DeleteInfo")),
+        app.delete(&format!("/Items/{series_id}")),
+        app.post(&format!(
+            "/Items/{series_id}/DeleteVersion?DeleteParent=true"
+        )),
+        app.post(&format!("/Items/{series_id}/DeleteVersion")),
+    ] {
+        let response = request
+            .header("X-Emby-Token", &restricted_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.text().await.unwrap(), "Item cannot be deleted");
+    }
+    assert!(
+        emby_db::repo::items::get_by_id(&pool, ep_safe)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        emby_db::repo::items::get_by_id(&pool, ep_blocked)
+            .await
+            .unwrap()
+            .is_some()
     );
 
     // Cleanup

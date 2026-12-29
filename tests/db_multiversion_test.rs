@@ -151,8 +151,8 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
         &pool,
         user_id,
         m2_v1,
-        15_000_000_000,
-        false,
+        Some(15_000_000_000),
+        Some(false),
         None,
     )
     .await
@@ -323,9 +323,16 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
     let v2 = emby_db::repo::items::insert(&pool, &v2_in).await.unwrap();
 
     // Record user_item_data on V1 (primary)
-    emby_db::repo::playstate::update_from_user_data(&pool, user_id, v1, 300_000_000, true, Some(3))
-        .await
-        .unwrap();
+    emby_db::repo::playstate::update_from_user_data(
+        &pool,
+        user_id,
+        v1,
+        Some(300_000_000),
+        Some(true),
+        Some(3),
+    )
+    .await
+    .unwrap();
     emby_db::repo::playstate::set_favorite(&pool, user_id, v1, true)
         .await
         .unwrap();
@@ -340,9 +347,16 @@ async fn deleting_primary_version_migrates_userdata_collections_and_playlists_to
     assert!(shared_before_delete.is_favorite);
     assert_eq!(shared_before_delete.play_count, 3);
 
-    emby_db::repo::playstate::update_from_user_data(&pool, user_id, v2, 20_000_000, false, None)
-        .await
-        .unwrap();
+    emby_db::repo::playstate::update_from_user_data(
+        &pool,
+        user_id,
+        v2,
+        Some(20_000_000),
+        Some(false),
+        None,
+    )
+    .await
+    .unwrap();
     let latest = emby_db::repo::playstate::get(&pool, user_id, v2)
         .await
         .unwrap()
@@ -832,7 +846,10 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
 
     // 3. live counts remain accurate after Videos/MergeVersions and DELETE /Items/{id}
     let mut m2_in = empty_media_insert(format!("Merge Movie A {suffix}"), "Movie", lib_id);
+    m2_in.original_title = Some("SplitSourceAlias".into());
     m2_in.path = Some(format!("/tmp/m5-lib/m2-{suffix}.mkv"));
+    m2_in.tags = json!(["mature"]);
+    m2_in.official_rating = Some("R".into());
     let m2 = emby_db::repo::items::insert(&pool, &m2_in).await.unwrap();
     let mut m3_in = empty_media_insert(format!("Merge Movie B {suffix}"), "Movie", lib_id);
     m3_in.path = Some(format!("/tmp/m5-lib/m3-{suffix}.mkv"));
@@ -848,6 +865,24 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
         .await
         .unwrap();
     assert_eq!(counts_initial["MovieCount"], 3);
+
+    // Losing the requested primary (or one secondary) cannot turn a
+    // three-file selection into a different two-file merge.
+    for ids in [
+        format!("{},{m2},{m3}", i64::MAX),
+        format!("{m2},{m3},{}", i64::MAX),
+    ] {
+        let stale = app
+            .post_auth(&format!("/Videos/MergeVersions?Ids={ids}"), &admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), 400);
+        let keys = emby_db::repo::items::content_ids_for_versions(&pool, &[m2, m3])
+            .await
+            .unwrap();
+        assert_ne!(keys[&m2], keys[&m3]);
+    }
 
     // Merge m2 and m3 -> MovieCount must drop from 3 to 2 immediately
     let merge_resp = app
@@ -896,6 +931,17 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
         "DELETE /Items/{{id}} must change the live count immediately"
     );
 
+    check_split_video_sources(
+        &app,
+        &pool,
+        &admin_token,
+        viewer_id,
+        &viewer_token,
+        [m2, m3],
+    )
+    .await;
+    check_video_merge_rejected(&app, &pool, &admin_token, lib_id).await;
+
     // 4. tasks::request_cancel returns NotFound for unknown ID and NotRunning for Idle task
     assert!(matches!(
         emby_db::repo::tasks::request_cancel(&pool, &format!("missing-task-{suffix}"))
@@ -930,6 +976,119 @@ async fn metadata_reset_chapters_intros_counts_refresh_and_task_cancel_contracts
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     let _ = emby_db::repo::users::delete(&pool, viewer_id).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+async fn check_video_merge_rejected(app: &TestApp, pool: &sqlx::PgPool, admin: &str, library: i64) {
+    use emby_db::repo::items;
+
+    let insert = async |name: &str| {
+        let mut item = empty_media_insert(name.into(), "Video", library);
+        item.path = Some(format!("/tmp/m5-lib/{name}-{library}.mkv"));
+        items::insert(pool, &item).await.unwrap()
+    };
+    let first = insert("Clip A").await;
+    let second = insert("Clip B").await;
+    let snapshot = async |id| {
+        let row = items::get_by_id(pool, id).await.unwrap().unwrap();
+        (
+            row.entity_id,
+            row.presentation_id,
+            row.content_id,
+            row.name,
+            row.path,
+        )
+    };
+    let before = [snapshot(first).await, snapshot(second).await];
+    assert_ne!(before[0].0, before[1].0);
+    let response = app
+        .post_auth(
+            &format!("/Videos/MergeVersions?Ids={first},{second}"),
+            admin,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!([snapshot(first).await, snapshot(second).await], before);
+    items::delete_many(pool, &[first, second]).await.unwrap();
+}
+
+async fn check_split_video_sources(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    viewer: Uuid,
+    token: &str,
+    [first, second]: [i64; 2],
+) {
+    use emby_db::repo::items;
+    let detail = |id: i64| app.get_auth(&format!("/Users/{viewer}/Items/{id}"), token);
+    let original = items::get_by_id(pool, first).await.unwrap().unwrap();
+    let merged: Value = detail(first)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(merged["MediaSources"].as_array().unwrap().len(), 2);
+    let endpoint = format!("/Videos/{first}/AlternateSources");
+    for request in [
+        app.delete_auth(&endpoint, admin),
+        app.post_auth(&format!("{endpoint}/Delete"), admin),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 204);
+        let keys = items::content_ids_for_versions(pool, &[first, second])
+            .await
+            .unwrap();
+        assert_ne!(keys[&first], keys[&second]);
+        for id in [first, second] {
+            let row = items::get_by_id(pool, id).await.unwrap().unwrap();
+            assert_eq!(row.official_rating, original.official_rating);
+            assert_eq!(row.tags, original.tags);
+            assert_eq!(row.entity_id == original.entity_id, id == first);
+            let body: Value = detail(id)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(body["Id"], id.to_string());
+            assert_eq!(body["MediaSources"].as_array().unwrap().len(), 1);
+            assert_eq!(body["MediaSources"][0]["ItemId"], id.to_string());
+            assert_eq!(body["MediaSources"][0]["Path"], json!(row.path));
+        }
+        let counts: Value = app
+            .get_auth(&format!("/Items/Counts?UserId={viewer}"), token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(counts["MovieCount"], 2);
+    }
+    // Splitting keeps the original title only on the selected entity.
+    let results: Value = app
+        .get_auth(
+            &format!("/Users/{viewer}/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm=SplitSourceAlias"),
+            token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(results["TotalRecordCount"], 1);
+    assert_eq!(results["Items"][0]["Id"], first.to_string());
 }
 
 #[tokio::test]
@@ -973,11 +1132,29 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     let strm_id = items::insert(&pool, &movie).await.unwrap();
     let mut snapshot = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
     assert!(snapshot.strm_target.is_none());
+    let read_scan = || {
+        items::get_scanner_items_by_paths(
+            &pool,
+            lib_id,
+            std::slice::from_ref(movie.path.as_ref().unwrap()),
+        )
+    };
+    let stale_target = || items::ScanUpdate {
+        new_target: Some("https://example.test/stale".into()),
+        ..Default::default()
+    };
     for token in ["a", "b"] {
+        let mut scan = read_scan().await.unwrap().pop().unwrap();
         let target = format!("https://example.test/v?token={token}");
         items::update_strm_target(&pool, strm_id, &target)
             .await
             .unwrap();
+        assert!(
+            scan.apply_scan(&pool, stale_target())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(
             !items::persist_probed_media(&pool, &snapshot, &fields)
                 .await
@@ -994,6 +1171,38 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
             .unwrap()
     );
 
+    let mut scan = read_scan().await.unwrap().pop().unwrap();
+    // Bad field locks must be rejected at the source, even on direct writes.
+    for bad in [json!({}), json!(["Name", 1]), json!([null])] {
+        let error = sqlx::query("UPDATE media_entities SET locked_fields=$2 WHERE id=$1")
+            .bind(scan.entity_id)
+            .bind(bad)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("media_entities_locked_fields_strings")
+        );
+    }
+    // An invalid PostgreSQL text value at the last step must roll back
+    // the preceding content invalidation and target change too.
+    assert!(
+        scan.apply_scan(
+            &pool,
+            items::ScanUpdate {
+                display_name: Some("blocked\0title".into()),
+                replace_content: true,
+                ..stale_target()
+            }
+        )
+        .await
+        .is_err()
+    );
+    let after = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
+    assert_eq!(after.content_revision, snapshot.content_revision);
+    assert_eq!(after.strm_target, snapshot.strm_target);
+    assert!(after.video_codec.is_some());
     // After A -> B -> A the path and target both match the stale snapshot.
     // Only the content revision distinguishes this result from a fresh one.
     for target in [
@@ -1007,6 +1216,12 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     let restored = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
     assert_eq!(restored.strm_target, snapshot.strm_target);
     assert_eq!(restored.content_revision, snapshot.content_revision + 2);
+    assert!(
+        scan.apply_scan(&pool, stale_target())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(
         !items::persist_probed_media(&pool, &snapshot, &fields)
             .await
@@ -1029,16 +1244,21 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     );
     let observed = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(observed.content_revision, previous.content_revision + 1);
+    let stale = items::edit_media_streams(&pool, &previous, |_| -> emby_db::DbResult<()> {
+        panic!("an old subtitle edit must not be applied to replacement media")
+    })
+    .await;
+    assert!(matches!(stale, Err(emby_db::DbError::Conflict(_))));
     assert!(observed.video_codec.is_none());
     let (probe, upload, deletion) = tokio::join!(
         items::persist_probed_media(&pool, &observed, &fields),
-        items::edit_media_streams(&pool, id, |streams| -> emby_db::DbResult<_> {
+        items::edit_media_streams(&pool, &observed, |streams| -> emby_db::DbResult<_> {
             streams.push(json!({
                 "Type": "Subtitle", "Index": 2, "IsExternal": true, "Path": "upload.srt"
             }));
             Ok(())
         }),
-        items::edit_media_streams(&pool, id, |streams| -> emby_db::DbResult<_> {
+        items::edit_media_streams(&pool, &observed, |streams| -> emby_db::DbResult<_> {
             streams.retain(|stream| stream["Path"] != "sidecar.srt");
             Ok(())
         }),
@@ -1073,7 +1293,9 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     episode.source_group = Some("/media/Show_1".into());
     episode.media_streams = json!([
         {"Type": "Subtitle", "IsExternal": true, "Path": "/media/Show_1/S01E01.zh.srt"},
-        {"Type": "Subtitle", "IsExternal": true, "Path": "/media/Show_10/shared.srt"}
+        {"Type": "Subtitle", "IsExternal": true, "Path": "/media/Show_10/shared.srt"},
+        {"Type": "Subtitle", "IsExternal": true, "LinlangManaged": true, "Path": "/media/Show_1/data/subtitles/upload.srt"},
+        {"Type": "Subtitle", "IsExternal": false, "Path": "/media/Show_1/embedded.srt"}
     ]);
     episode.media_sources = json!([{"Path": episode.path, "MediaStreams": episode.media_streams}]);
     let id = items::insert(&pool, &episode).await.unwrap();
@@ -1146,6 +1368,9 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
         renamed.media_streams[1]["Path"],
         "/media/Show_10/shared.srt"
     );
+    for index in [2, 3] {
+        assert_eq!(renamed.media_streams[index], episode.media_streams[index]);
+    }
     assert_eq!(
         renamed.media_sources[0]["MediaStreams"],
         renamed.media_streams
@@ -1217,9 +1442,100 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     assert_eq!(updated.intro_start_ticks, Some(11));
     assert_eq!(updated.intro_end_ticks, Some(21));
     assert_eq!(updated.credits_start_ticks, Some(91));
+    secondary_folder_move_keeps_shared_artwork_and_queue(&pool, lib_id)
+        .await
+        .unwrap();
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();
+}
+
+/// The primary series folder is on another mount. Only the images and
+/// queued companions refer to the folder being moved.
+async fn secondary_folder_move_keeps_shared_artwork_and_queue(
+    pool: &sqlx::PgPool,
+    library: i64,
+) -> anyhow::Result<()> {
+    use emby_db::models::ScrapeQueueItem;
+    use emby_db::repo::{images, items, libraries, scrape_tracking};
+    let other =
+        crate::common::insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+    let mut runs = Vec::new();
+    for lib in [library, other] {
+        let mut show = empty_media_insert("Split Show".into(), "Series", lib);
+        show.path = Some("/primary/Split".into());
+        show.is_folder = true;
+        show.is_synthetic = true;
+        let id = items::insert(pool, &show).await?;
+        let owner = items::entity_id_for_version(pool, id).await?.unwrap();
+        let paths = [
+            "/second_100%/Split/fanart1.jpg",
+            "/cache/images/blobs/managed.jpg",
+            "/second_100%2/Split/fanart.jpg",
+            "/second_100%/Split/fanart.jpg",
+        ];
+        for (index, path) in paths.iter().enumerate() {
+            images::upsert_owner_image(
+                pool,
+                "Entity",
+                owner,
+                "Backdrop",
+                index as i32,
+                path,
+                &format!("tag{index}"),
+                None,
+                None,
+                100,
+                "jpg",
+            )
+            .await?;
+        }
+        let before = images::list_owner_images_ordered(pool, "Entity", owner).await?;
+        let job = ScrapeQueueItem {
+            item_id: id,
+            library_id: lib,
+            item_type: show.item_type,
+            name: show.name,
+            observed_version_path: show.path.clone(),
+            media_path: show.path,
+            nfo_path: Some("/primary/Split/tvshow.nfo".into()),
+            image_paths: paths.into_iter().map(String::from).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            scrape_tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?,
+            1
+        );
+        runs.push((owner, job, before));
+    }
+    let moved =
+        items::migrate_renamed_directory_paths(pool, library, "/second_100%/", "/renamed/").await?;
+    assert_eq!(moved.migrated_count, 0);
+    assert!(!moved.conflicted);
+    for (owner, job, before) in runs {
+        let queued = scrape_tracking::due_scrape_queue_item(pool, job.item_id)
+            .await?
+            .unwrap();
+        assert_eq!(queued.media_path, job.media_path);
+        assert_eq!(queued.nfo_path, job.nfo_path);
+        let after = images::list_owner_images_ordered(pool, "Entity", owner).await?;
+        assert_eq!(after.len(), before.len());
+        for (index, (old, new)) in before.into_iter().zip(after).enumerate() {
+            let path = if job.library_id == library && matches!(index, 0 | 3) {
+                old.path.replacen("/second_100%/", "/renamed/", 1)
+            } else {
+                old.path
+            };
+            assert_eq!(queued.image_paths[index], path);
+            assert_eq!(new.path, path);
+            assert_eq!(
+                (new.id, new.image_index, new.tag),
+                (old.id, old.image_index, old.tag)
+            );
+        }
+    }
+    libraries::delete(pool, other).await?;
+    Ok(())
 }
 
 #[tokio::test]

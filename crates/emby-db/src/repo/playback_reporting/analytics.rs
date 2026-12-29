@@ -69,7 +69,7 @@ fn stats_filter_condition(filter: &PlaybackStatsFilter) -> Condition {
     if let Some(end) = filter.end_utc {
         condition = condition.add(Column::StartedAt.lt(end));
     }
-    if let Some(uid) = filter.user_id_raw.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(uid) = filter.user_id_raw.as_deref() {
         condition = condition.add(Column::UserIdRaw.eq(uid));
     }
     if !filter.item_types.is_empty() {
@@ -333,7 +333,7 @@ async fn query_top_media_ranking(
            SELECT m.media_label AS label, m.item_id, g.count, g.time_secs
            FROM grouped g
            JOIN latest_meta m ON m.group_key = g.group_key
-           ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC"#,
+           ORDER BY g.time_secs DESC, g.count DESC, m.media_label ASC, g.group_key"#,
         limit.map(|n| Ord::max(n, 1)),
     );
     let rows = fetch_all::<super::MediaRankingQueryRow>(&orm_db(pool), stmt).await?;
@@ -405,7 +405,7 @@ pub async fn query_user_activity_summary_with_limit(
     let order = if limit.is_some() {
         "a.total_time_secs DESC, a.latest_date DESC, a.user_id_raw"
     } else {
-        "a.latest_date DESC"
+        "a.latest_date DESC, a.user_id_raw"
     };
     let ranking = format!(
         r#"agg AS (

@@ -1,6 +1,6 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, ExprTrait,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, ExprTrait, QuerySelect,
+    TransactionTrait,
     sea_query::{Expr, Func, LockType, Query, UpdateStatement},
 };
 
@@ -36,7 +36,7 @@ async fn lock_media_streams(
     tx: &DatabaseTransaction,
     id: i64,
     write: StreamWrite,
-) -> DbResult<Option<(JsonValue, Vec<JsonValue>)>> {
+) -> DbResult<Option<(JsonValue, Vec<JsonValue>, i64)>> {
     let query = MediaVersions::find_by_id(id)
         .select_only()
         .column(VerCol::MediaStreams);
@@ -51,16 +51,17 @@ async fn lock_media_streams(
             .lock(LockType::NoKeyUpdate),
     };
     let current = query
-        .into_tuple::<(JsonValue, JsonValue)>()
+        .column(VerCol::ContentRevision)
+        .into_tuple::<(JsonValue, JsonValue, i64)>()
         .one(tx)
         .await
         .map_err(orm_err)?;
-    Ok(current.map(|(streams, sources)| {
+    Ok(current.map(|(streams, sources, revision)| {
         let streams = match streams {
             JsonValue::Array(streams) => streams,
             _ => Vec::new(),
         };
-        (sources, streams)
+        (sources, streams, revision)
     }))
 }
 
@@ -155,7 +156,7 @@ fn is_scanner_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<
 
 /// Compare the batch projection before taking a lock, then check the current
 /// row again under FOR UPDATE. Uploads and probes can occur between the two.
-fn existing_external_subtitles_differ(
+pub(super) fn existing_external_subtitles_differ(
     existing: &[JsonValue],
     desired: &[JsonValue],
     managed_subtitles_dir: Option<&Path>,
@@ -243,34 +244,16 @@ pub(super) fn reconcile_external_subtitle_streams(
     Some(result)
 }
 
-impl super::super::ScannerMediaItemRow {
-    /// Sync sibling subtitles only when their paths or indices need reconciliation.
-    pub async fn sync_external_subtitles(
-        &self,
-        pool: &PgPool,
-        desired: &[JsonValue],
-        managed_subtitles_dir: &Path,
-    ) -> DbResult<bool> {
-        let existing = self
-            .media_streams
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let dir = Some(managed_subtitles_dir);
-        if !existing_external_subtitles_differ(existing, desired, dir) {
-            return Ok(false);
-        }
-        sync_scanner_subtitles(&orm_db(pool), self.id, desired, dir).await
-    }
-}
-
 /// Compatibility entry point for callers without a scanner projection.
 pub async fn sync_external_subtitles(
     pool: &PgPool,
     version_id: i64,
     desired: &[JsonValue],
 ) -> DbResult<bool> {
-    sync_scanner_subtitles(&orm_db(pool), version_id, desired, None).await
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let changed = sync_scanner_subtitles(&tx, version_id, desired, None).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(changed)
 }
 
 fn stream_update(id: i64, sources: JsonValue, streams: JsonValue) -> UpdateStatement {
@@ -300,39 +283,40 @@ async fn save_stream_edit(
 /// Run the edit against the current version row, serialized with probes.
 pub async fn edit_media_streams<T, E: From<DbError>>(
     pool: &PgPool,
-    version_id: i64,
+    observed: &crate::models::MediaItemRow,
     edit: impl FnOnce(&mut Vec<JsonValue>) -> Result<T, E>,
 ) -> Result<T, E> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let (sources, mut streams) = lock_media_streams(&tx, version_id, StreamWrite::Edit)
+    let version_id = observed.id;
+    let (sources, mut streams, revision) = lock_media_streams(&tx, version_id, StreamWrite::Edit)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {version_id} not found")))?;
+    if revision != observed.content_revision {
+        return Err(DbError::Conflict("Media content changed during stream edit".into()).into());
+    }
     let result = edit(&mut streams)?;
     save_stream_edit(&tx, version_id, sources, streams).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(result)
 }
 
-async fn sync_scanner_subtitles(
-    db: &DatabaseConnection,
+pub(super) async fn sync_scanner_subtitles(
+    tx: &DatabaseTransaction,
     version_id: i64,
     desired: &[JsonValue],
     managed_subtitles_dir: Option<&Path>,
 ) -> DbResult<bool> {
-    let tx = db.begin().await.map_err(orm_err)?;
-    let Some((sources, existing)) = lock_media_streams(&tx, version_id, StreamWrite::Edit).await?
+    let Some((sources, existing, _)) =
+        lock_media_streams(tx, version_id, StreamWrite::Edit).await?
     else {
-        tx.commit().await.map_err(orm_err)?;
         return Ok(false);
     };
     let Some(updated_streams) =
         reconcile_external_subtitle_streams(&existing, desired, managed_subtitles_dir)
     else {
-        tx.commit().await.map_err(orm_err)?;
         return Ok(false);
     };
-    save_stream_edit(&tx, version_id, sources, updated_streams).await?;
-    tx.commit().await.map_err(orm_err)?;
+    save_stream_edit(tx, version_id, sources, updated_streams).await?;
     Ok(true)
 }
 
@@ -392,7 +376,7 @@ async fn write_media_info(
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_item_for_edit(&tx, id).await?;
-    let (_, existing) = lock_media_streams(&tx, id, StreamWrite::Probe)
+    let (_, existing, _) = lock_media_streams(&tx, id, StreamWrite::Probe)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
     let merged = merge_external_subtitles(&fields.media_streams, existing);
@@ -421,8 +405,11 @@ async fn write_media_info(
         .value(VerCol::Height, fields.height)
         .value(VerCol::AverageFrameRate, fields.frame_rate)
         .value(VerCol::Container, fields.container.as_deref())
-        .value(VerCol::Size, fields.size)
         .value(VerCol::RunTimeTicks, fields.run_time_ticks);
+    // A probe with no byte count cannot erase the scanner's size observation.
+    if let Some(size) = fields.size.filter(|size| *size > 0) {
+        update.value(VerCol::Size, size);
+    }
     let written = tx.execute(&update).await.map_err(orm_err)?.rows_affected() == 1;
     tx.commit().await.map_err(orm_err)?;
     Ok(written)
@@ -460,12 +447,22 @@ pub async fn replace_media_content(
 ) -> DbResult<()> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_item_for_edit(&tx, id).await?;
+    replace_media_content_tx(&tx, id, new_target, None).await?;
+    tx.commit().await.map_err(orm_err)
+}
+
+pub(super) async fn replace_media_content_tx(
+    tx: &DatabaseTransaction,
+    id: i64,
+    new_target: Option<&str>,
+    replacement_size: Option<i64>,
+) -> DbResult<()> {
     let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
         .select_only()
         .columns([VerCol::MediaStreams, VerCol::Chapters])
         .lock(LockType::NoKeyUpdate)
         .into_tuple::<(JsonValue, JsonValue)>()
-        .one(&tx)
+        .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
@@ -493,7 +490,7 @@ pub async fn replace_media_content(
         .value(VerCol::Height, None::<i32>)
         .value(VerCol::AverageFrameRate, None::<f32>)
         .value(VerCol::Container, None::<String>)
-        .value(VerCol::Size, None::<i64>)
+        .value(VerCol::Size, replacement_size)
         .value(VerCol::RunTimeTicks, None::<i64>)
         .value(
             VerCol::ExtraData,
@@ -503,19 +500,27 @@ pub async fn replace_media_content(
         update.value(VerCol::StrmTarget, target);
     }
     tx.execute(&update).await.map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
+    Ok(())
 }
 
 /// A signed URL refresh changes only the typed target. Source JSON is a
 /// probe snapshot, never the authority for a STRM item's current path.
 pub async fn update_strm_target(pool: &PgPool, id: i64, strm_target: &str) -> DbResult<()> {
+    update_strm_target_on(&orm_db(pool), id, strm_target).await
+}
+
+pub(super) async fn update_strm_target_on(
+    db: &impl ConnectionTrait,
+    id: i64,
+    strm_target: &str,
+) -> DbResult<()> {
     let update = Query::update()
         .table(MediaVersions)
         .value(VerCol::StrmTarget, strm_target)
         .value(VerCol::DateModified, Expr::current_timestamp())
         .and_where(VerCol::Id.eq(id))
         .take();
-    let result = orm_db(pool).execute(&update).await.map_err(orm_err)?;
+    let result = db.execute(&update).await.map_err(orm_err)?;
     if result.rows_affected() == 0 {
         return Err(DbError::NotFound(format!("Item {id} not found")));
     }

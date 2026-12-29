@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct ImageStore {
     pub(crate) db: emby_db::PgPool,
+    pub(crate) jobs: crate::runtime::JobRuntime,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     cache_dir: Arc<std::path::Path>,
     data_dir: Arc<std::path::Path>,
@@ -14,6 +15,7 @@ impl crate::runtime::ServiceFactory {
     pub fn image_store(&self) -> ImageStore {
         ImageStore {
             db: self.db.clone(),
+            jobs: self.jobs.clone(),
             media_cache: self.media_cache.clone(),
             cache_dir: self.config.cache_dir.as_path().into(),
             data_dir: self.config.data_dir.as_path().into(),
@@ -24,6 +26,32 @@ impl crate::runtime::ServiceFactory {
 impl ImageStore {
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+    /// Stage the content-addressed blob before the image and generation metadata are committed.
+    pub(crate) async fn stage_primary_image(
+        &self,
+        body: &[u8],
+        content_type: &str,
+    ) -> AppResult<emby_db::repo::images::StagedImage> {
+        validate_image_payload(body)?;
+        let (width, height) = measure_imported_image_header(body)?;
+        let stored = emby_metadata::images::store_image_blob(
+            &self.cache_dir,
+            body,
+            Some(content_type),
+            None,
+        )
+        .await?;
+        Ok(emby_db::repo::images::StagedImage {
+            image_type: "Primary".into(),
+            image_index: 0,
+            path: stored.path.to_string_lossy().into_owned(),
+            tag: stored.tag,
+            width,
+            height,
+            size: Some(stored.size),
+            format: stored.format,
+        })
     }
     pub fn broadcast_image_change(&self, id: i64) {
         crate::runtime::broadcast_library_changed(&self.ws, &[], &[], &[id.to_string()], &[]);
@@ -146,7 +174,7 @@ impl ImageInput<'_> {
 }
 
 enum StoredImage {
-    Unchanged(String),
+    Unchanged,
     Updated(StoredImageBlob, ImageDimensions),
 }
 
@@ -161,11 +189,11 @@ async fn store_changed_image(
     let image = emby_metadata::images::TaggedImage::new(body);
     if let Some((path, tag)) = existing
         && tag == image.tag()
-        && tokio::fs::metadata(path)
+        && tokio::fs::symlink_metadata(path)
             .await
-            .is_ok_and(|metadata| metadata.is_file())
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == body.len() as u64)
     {
-        return Ok(StoredImage::Unchanged(tag.clone()));
+        return Ok(StoredImage::Unchanged);
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
@@ -237,28 +265,6 @@ pub async fn save_imported_image_bytes(
     body: &[u8],
     content_type: Option<&str>,
 ) -> AppResult<()> {
-    save_imported_image_with_tag(
-        state,
-        owner_type,
-        owner_id,
-        image_type,
-        index,
-        body,
-        content_type,
-    )
-    .await
-    .map(|_| ())
-}
-
-pub async fn save_imported_image_with_tag(
-    state: &ImageStore,
-    owner_type: &'static str,
-    owner_id: i64,
-    image_type: &str,
-    index: impl Into<Option<i32>>,
-    body: &[u8],
-    content_type: Option<&str>,
-) -> AppResult<String> {
     save_image_bytes_inner(
         state,
         owner_type,
@@ -269,6 +275,7 @@ pub async fn save_imported_image_with_tag(
         content_type,
     )
     .await
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -280,7 +287,7 @@ pub(crate) async fn save_image_bytes_inner(
     index: Option<i32>,
     input: ImageInput<'_>,
     content_type: Option<&str>,
-) -> AppResult<String> {
+) -> AppResult<bool> {
     validate_image_payload(input.bytes())?;
     let scraped = matches!(input, ImageInput::Scraped(_));
     let header_only = matches!(input, ImageInput::Imported(_));
@@ -312,7 +319,7 @@ pub(crate) async fn save_image_bytes_inner(
     )
     .await?
     {
-        StoredImage::Unchanged(tag) => return Ok(tag),
+        StoredImage::Unchanged => return Ok(false),
         StoredImage::Updated(blob, dimensions) => (blob, dimensions),
     };
     let image_path_string = stored.path.to_string_lossy().into_owned();
@@ -333,7 +340,7 @@ pub(crate) async fn save_image_bytes_inner(
         .await?
         {
             remove_unreferenced_image_paths(state, &[image_path_string]).await;
-            return Ok(stored.tag);
+            return Ok(false);
         }
         existing.map(|(path, _)| path)
     } else if owner_type == "Person" {
@@ -367,7 +374,7 @@ pub(crate) async fn save_image_bytes_inner(
     if !header_only {
         state.media_cache.invalidate_media_read_cache().await;
     }
-    Ok(stored.tag)
+    Ok(true)
 }
 
 pub async fn save_user_image_bytes(

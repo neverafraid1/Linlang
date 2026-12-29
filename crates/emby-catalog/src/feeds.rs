@@ -1,6 +1,5 @@
 //! Resume, Next Up and latest selections.
 use crate::access::UserAccessContext;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 #[allow(clippy::too_many_arguments)]
@@ -251,23 +250,4 @@ pub fn latest_item_types(
         });
     }
     raw_types
-}
-
-pub fn requested_resource_positions(requested_ids: &[i64]) -> HashMap<i64, usize> {
-    let mut positions = HashMap::with_capacity(requested_ids.len());
-    for (position, id) in requested_ids.iter().enumerate() {
-        positions.entry(*id).or_insert(position);
-    }
-    positions
-}
-
-pub fn sort_media_rows_by_requested_ids(
-    rows: &mut [emby_db::models::MediaItemRow],
-    requested_ids: &[i64],
-) {
-    if requested_ids.is_empty() {
-        return;
-    }
-    let positions = requested_resource_positions(requested_ids);
-    rows.sort_by_key(|row| positions.get(&row.id).copied().unwrap_or(usize::MAX));
 }

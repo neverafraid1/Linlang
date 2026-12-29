@@ -183,10 +183,16 @@ fn tiny_mkv(luma: u8) -> Vec<u8> {
     bytes
 }
 
-async fn movie(library: i64, name: &str, path: &Path, luma: u8) -> items::MediaItemInsert {
+async fn local_video(
+    library: i64,
+    kind: &str,
+    name: &str,
+    path: &Path,
+    luma: u8,
+) -> items::MediaItemInsert {
     let bytes = tiny_mkv(luma);
     fs::write(path, &bytes).await.unwrap();
-    let mut row = empty_media_insert(name.into(), "Movie", library);
+    let mut row = empty_media_insert(name.into(), kind, library);
     row.path = Some(path.to_str().unwrap().into());
     row.container = Some("mkv".into());
     row.size = Some(bytes.len() as i64);
@@ -219,7 +225,7 @@ async fn subtitled_movie(
     line: &str,
     luma: u8,
 ) -> Version {
-    let mut row = movie(library, title, &path, luma).await;
+    let mut row = local_video(library, "Movie", title, &path, luma).await;
     let subtitle = path.with_extension("srt");
     let srt = format!("1\n00:00:00,000 --> 00:00:01,000\n{line}\n");
     fs::write(&subtitle, srt).await.unwrap();
@@ -250,6 +256,272 @@ async fn assert_playable(viewer: &Viewer<'_>, video: &Version, line: &str, forbi
     let text = ok(subtitles).await.text().await.unwrap();
     assert!(text.lines().any(|cue| cue == line));
     assert_hidden(&text, forbidden);
+}
+
+async fn scan_refresh_event(app: &TestApp, library: i64, event: emby_core::state::FsEvent) {
+    assert!(matches!(
+        event.kind,
+        emby_core::state::FsEventKind::ManualRefresh
+    ));
+    assert_eq!(event.library_id, Some(library));
+    emby_app::indexing::run_library_scan(
+        &app.state.indexer(),
+        event.library_id,
+        None,
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+async fn shared_tv_folders_drop_only_detached_root_references(
+    catalog: &Catalog,
+    viewer: &Viewer<'_>,
+    events: &mut tokio::sync::mpsc::Receiver<emby_core::state::FsEvent>,
+) {
+    let pool = &catalog.pool;
+    let [a, b] = ["TV-A", "TV-B"].map(|name| catalog.dir.path().join(name));
+    let [show_a, show_b] = [&a, &b].map(|root| root.join("Fable"));
+    let [season_a, season_b] = [&show_a, &show_b].map(|show| show.join("Season 1"));
+    let first = season_a.join("Fable.S01E01.mkv");
+    let second = season_b.join("Fable.S01E02.mkv");
+    let poster = show_a.join("poster.png");
+    let banner = show_b.join("banner.png");
+    let nfo = show_a.join("tvshow.nfo");
+    for dir in [&season_a, &season_b] {
+        fs::create_dir_all(dir).await.unwrap();
+    }
+    fs::write(&first, tiny_mkv(44)).await.unwrap();
+    fs::write(&second, tiny_mkv(88)).await.unwrap();
+    fs::write(&poster, primary_png()).await.unwrap();
+    fs::write(&banner, primary_png()).await.unwrap();
+    let metadata = "<tvshow><title>Fable</title></tvshow>";
+    fs::write(&nfo, metadata).await.unwrap();
+    let types = ["Series", "Season", "Episode"]
+        .map(|kind| json!({"Type":kind, "MetadataFetchers":[], "ImageFetchers":[]}));
+    let library = libraries::insert(
+        pool,
+        "Fable",
+        "tvshows",
+        &json!([a]),
+        &json!({"TypeOptions":types, "LocalMetadataReaderOrder":["Nfo"]}),
+    )
+    .await
+    .unwrap();
+    let post = |url: &str| viewer.app.post_auth(url, &viewer.token);
+    let refresh = format!("/Library/Refresh?LibraryId={library}");
+    let scan = async |event| scan_refresh_event(&catalog.app, library, event).await;
+    let by_path = async |path: &Path| {
+        items::get_by_path_in_library(pool, library, path.to_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let by_id = async |id| items::get_by_id(pool, id).await.unwrap().unwrap();
+    let image = async |owner, kind: &str| {
+        images::get_owner_image(pool, "Entity", owner, kind, 0)
+            .await
+            .unwrap()
+            .map(|row| PathBuf::from(row.path))
+    };
+
+    // Discover A first so the shared folders have an unambiguous original path.
+    assert_eq!(post(&refresh).send().await.unwrap().status(), 204);
+    scan(events.try_recv().unwrap()).await;
+    let original = by_path(&first).await;
+    let series = by_id(original.series_id.unwrap()).await;
+    let season = by_id(original.season_id.unwrap()).await;
+    let add = post("/Library/VirtualFolders/Paths")
+        .json(&json!({"Id":library, "Path":b, "RefreshLibrary":true}));
+    assert_eq!(add.send().await.unwrap().status(), 204);
+    scan(events.try_recv().unwrap()).await;
+    let retained = by_path(&second).await;
+    assert_eq!(retained.series_id, Some(series.id));
+    assert_eq!(retained.season_id, Some(season.id));
+    assert_eq!(by_id(series.id).await.path.as_deref(), show_a.to_str());
+    assert_eq!(by_id(season.id).await.path.as_deref(), season_a.to_str());
+    assert_eq!(
+        image(series.entity_id, "Primary").await.as_ref(),
+        Some(&poster)
+    );
+    assert_eq!(
+        image(series.entity_id, "Banner").await.as_ref(),
+        Some(&banner)
+    );
+
+    // A single pending folder refresh can combine companions from both roots.
+    let retry_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "INSERT INTO metadata_scrape_queue
+         (version_id, observed_type, name, media_path, nfo_path, image_paths, attempts, next_retry_at)
+         VALUES ($1, 'Series', 'Fable', $2, $3, $4, 2, now() + interval '1 hour')
+         RETURNING next_retry_at",
+    ).bind(series.id).bind(show_b.to_str().unwrap()).bind(nfo.to_str().unwrap())
+        .bind(json!([poster, banner])).fetch_one(pool).await.unwrap();
+    let remove = post("/Library/VirtualFolders/Paths/Delete")
+        .json(&json!({"Id":library, "Path":a, "RefreshLibrary":false}));
+    assert_eq!(remove.send().await.unwrap().status(), 204);
+    assert!(items::get_by_id(pool, original.id).await.unwrap().is_none());
+    assert_eq!(fs::read(&first).await.unwrap(), tiny_mkv(44));
+    assert_eq!(fs::read(&poster).await.unwrap(), primary_png());
+    assert_eq!(fs::read_to_string(&nfo).await.unwrap(), metadata);
+    assert!(image(series.entity_id, "Primary").await.is_none());
+    assert_eq!(
+        image(series.entity_id, "Banner").await.as_ref(),
+        Some(&banner)
+    );
+    let kept: bool = sqlx::query_scalar(
+        "SELECT media_path = $2 AND nfo_path IS NULL AND image_paths = $3
+                AND attempts = 2 AND next_retry_at = $4
+           FROM metadata_scrape_queue WHERE version_id = $1",
+    )
+    .bind(series.id)
+    .bind(show_b.to_str().unwrap())
+    .bind(json!([banner]))
+    .bind(retry_at)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        kept,
+        "detaching A must preserve B's queued assets and retry budget"
+    );
+
+    let verify = async |rescanned: bool| {
+        let episode = by_path(&second).await;
+        assert_eq!(
+            (episode.id, episode.entity_id, episode.content_id),
+            (retained.id, retained.entity_id, retained.content_id)
+        );
+        assert_eq!(
+            (episode.series_id, episode.season_id),
+            (Some(series.id), Some(season.id))
+        );
+        for (parent, expected) in [(&series, &show_b), (&season, &season_b)] {
+            let current = by_id(parent.id).await;
+            assert_eq!(
+                (current.entity_id, current.content_id),
+                (parent.entity_id, parent.content_id)
+            );
+            if rescanned || current.path.is_some() {
+                assert_eq!(current.path.as_deref(), expected.to_str());
+            }
+        }
+    };
+    verify(false).await;
+    assert_eq!(post(&refresh).send().await.unwrap().status(), 204);
+    scan(events.try_recv().unwrap()).await;
+    verify(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn library_refresh_restores_curated_items_and_user_data_after_directory_reattach() {
+    with_catalog(|mut catalog| async move {
+        let mut events = catalog.app.take_fs_events();
+        let viewer = catalog.admin().await;
+        let user = viewer.id;
+        let post = |url: &str| viewer.app.post_auth(url, &viewer.token);
+        let save = async |request: RequestBuilder| {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), 204, "{}", response.url());
+        };
+
+        let root = catalog.dir.path().join("Movies");
+        fs::create_dir(&root).await.unwrap();
+        let video = root.join("Feature.mkv");
+        let nfo = root.join("Feature.nfo");
+        let tmdb = unique_tmdb_id().to_string();
+        let metadata = format!(
+            "<movie><title>Local Feature</title><runtime>120</runtime><tmdbid>{tmdb}</tmdbid></movie>"
+        );
+        fs::write(&video, tiny_mkv(90)).await.unwrap();
+        fs::write(&nfo, &metadata).await.unwrap();
+        save(post("/Library/VirtualFolders").json(&json!({
+            "Name": "Movies", "CollectionType": "movies", "Paths": [root], "RefreshLibrary": true,
+            "LibraryOptions": {
+                "PathInfos": [{"Path": root}],
+                "LinlangRefreshMetadataDuringLibraryScan": true,
+                "LinlangExtractMediaInfoDuringLibraryScan": false,
+                "EnableMarkerDetection": false, "EnableChapterImageExtraction": false,
+                "LocalMetadataReaderOrder": ["Nfo"],
+                "TypeOptions": [{"Type": "Movie", "MetadataFetchers": [], "ImageFetchers": []}]
+            }
+        }))).await;
+        let folders = json_ok(viewer.get("/Library/VirtualFolders/Query")).await;
+        let library = folders["Items"].as_array().unwrap().iter()
+            .find(|row| row["Name"] == "Movies").unwrap();
+        assert_eq!(library["Locations"], json!([root]));
+        let library_id = library["Id"].as_str().unwrap().parse::<i64>().unwrap();
+        let movies = format!("ParentId={library_id}&Recursive=true&IncludeItemTypes=Movie");
+        // The handler awaits send before returning, so every scan must have its
+        // own queued event. Never substitute an unconditional test-side scan.
+        let refresh = async |event: emby_core::state::FsEvent| {
+            scan_refresh_event(&catalog.app, library_id, event).await;
+            let page = viewer.items(&movies).await;
+            let ids = page_ids(&page);
+            assert_eq!(ids.len(), 1, "{page}");
+            ids[0]
+        };
+        let first = refresh(events.try_recv().unwrap()).await;
+        let collection = json_ok(post(&format!("/Collections?Name=Collection&Ids={first}"))).await;
+        let playlist = json_ok(post(&format!("/Playlists?Name=Playlist&Ids={first}"))).await;
+        let collection_id = collection["Id"].as_str().unwrap();
+        let playlist_id = playlist["Id"].as_str().unwrap();
+        let pages = [
+            format!("/Users/{user}/Items?{movies}"),
+            format!("/Users/{user}/Items?{movies}&IsFavorite=true"),
+            format!("/Users/{user}/Items?ParentId={collection_id}"),
+            format!("/Playlists/{playlist_id}/Items?UserId={user}"),
+        ];
+        let ticks = 6_000_000_000_i64;
+        save(post(&format!("/Users/{user}/Items/{first}/UserData"))
+            .json(&json!({"PlaybackPositionTicks":ticks, "Played":false}))).await;
+        let favorite = json_ok(post(&format!("/Users/{user}/FavoriteItems/{first}"))).await;
+        assert_eq!(favorite["IsFavorite"], true);
+
+        let check_visible = async |id: i64| {
+            let check_data = |item: &Value| {
+                assert_eq!(item["UserData"]["IsFavorite"], true, "{item}");
+                assert_eq!(item["UserData"]["PlaybackPositionTicks"], ticks, "{item}");
+            };
+            let detail = json_ok(viewer.get(&format!("/Users/{user}/Items/{id}"))).await;
+            assert_eq!(detail["Name"], "Local Feature");
+            assert_eq!(detail["ProviderIds"]["Tmdb"], tmdb);
+            check_data(&detail);
+            let mut entry = None;
+            for url in &pages {
+                let page = json_ok(viewer.get(url)).await;
+                assert_eq!(page_ids(&page), [id], "{url}");
+                let item = &page["Items"][0];
+                check_data(item);
+                if let Some(value) = item.get("PlaylistItemId") {
+                    entry = value.as_str().map(str::to_owned);
+                }
+            }
+            entry.expect("playlist entry")
+        };
+        let entry = check_visible(first).await;
+        save(post("/Library/VirtualFolders/Paths/Delete").json(&json!({
+            "Id": library_id, "Path": root, "RefreshLibrary": true
+        }))).await;
+        assert_concealed(viewer.get(&format!("/Users/{user}/Items/{first}")), &["Local Feature"]).await;
+        for url in &pages {
+            assert!(page_ids(&json_ok(viewer.get(url)).await).is_empty(), "{url}");
+        }
+        assert_eq!(fs::read(&video).await.unwrap(), tiny_mkv(90));
+        assert_eq!(fs::read_to_string(&nfo).await.unwrap(), metadata);
+        assert!(matches!(events.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        save(post("/Library/VirtualFolders/Paths").json(&json!({
+            "Id": library_id, "Path": root, "PathInfo": {"Path":root}, "RefreshLibrary": true
+        }))).await;
+        let restored = refresh(events.try_recv().unwrap()).await;
+        assert_ne!(restored, first);
+        assert_eq!(check_visible(restored).await, entry);
+        shared_tv_folders_drop_only_detached_root_references(&catalog, &viewer, &mut events).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -351,7 +623,7 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
     with_catalog(|c| async move {
         let (library, dir) = c.library("Movies", "movies").await;
         let insert_part = async |title: &str, file: &str| {
-            let row = movie(library, title, &dir.join(file), 64).await;
+            let row = local_video(library, "Movie", title, &dir.join(file), 64).await;
             items::insert(&c.pool, &row).await.unwrap()
         };
         // Identical sort names and scrambled IDs force ordering by part number.
@@ -368,7 +640,7 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
         let mut canonical = None;
         for (height, luma) in [(2160, 48), (720, 96), (1080, 144)] {
             let path = dir.join(format!("Multi.2024.{height}p.mkv"));
-            let mut row = movie(library, "Multi", &path, luma).await;
+            let mut row = local_video(library, "Movie", "Multi", &path, luma).await;
             row.provider_ids = json!({ "Tmdb": tmdb });
             row.height = Some(height);
             row.width = Some(height * 16 / 9);
@@ -417,9 +689,9 @@ async fn seed_season(
     for index in 1..=episode_count {
         let name = format!("{season_name} Episode {index}");
         let path = dir.join(format!("{name}.mkv"));
-        fs::write(&path, tiny_mkv(64)).await.unwrap();
-        let mut episode = empty_media_insert(name, "Episode", library);
-        episode.path = Some(path.to_str().unwrap().into());
+        // Supply the stream and size up front so a background probe cannot
+        // change DateModified while we exercise the parent renames.
+        let mut episode = local_video(library, "Episode", &name, &path, 64).await;
         episode.parent_id = Some(season_id);
         episode.series_id = Some(series);
         episode.season_id = Some(season_id);
@@ -476,10 +748,10 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
 
         let family = movie_dir.join("pg.mkv");
         let drama = movie_dir.join("r.mkv");
-        let mut pg = movie(movies, &format!("{term} Family"), &family, 64).await;
+        let mut pg = local_video(movies, "Movie", &format!("{term} Family"), &family, 64).await;
         pg.official_rating = Some("PG".into());
         let pg_id = items::insert(&c.pool, &pg).await.unwrap();
-        let mut rated = movie(movies, &format!("{term} Drama"), &drama, 128).await;
+        let mut rated = local_video(movies, "Movie", &format!("{term} Drama"), &drama, 128).await;
         rated.official_rating = Some("R".into());
         rated.tags = json!(["restricted-tag"]);
         let rated_id = items::insert(&c.pool, &rated).await.unwrap();
@@ -533,6 +805,30 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         assert_eq!(cross_user.status(), 403);
         let body = cross_user.text().await.unwrap();
         assert_hidden(&body, &["MovieCount", "MovieLib"]);
+
+        // Episode labels must reflect manual renames of their parents.
+        let episode = format!("/emby/Users/{}/Items/{}", tv_user.id, ep_a1[0]);
+        let mut detail = json_ok(tv_user.get(&episode)).await;
+        assert_eq!(detail["SeasonName"], format!("{name_a} Season 1"));
+        assert!(detail["Etag"].is_string());
+        for (id, name) in [(a1, "RenamedSeason"), (a, "RenamedShow")] {
+            let response = c
+                .app
+                .post_auth(&format!("/emby/Items/{id}"), &admin.token)
+                .json(&json!({ "Name": name }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 204);
+            assert_search(&tv_user, a1, name, &ep_a1).await;
+            let updated = json_ok(tv_user.get(&episode)).await;
+            assert_ne!(updated["Etag"], detail["Etag"]);
+            assert_eq!(updated["DateModified"], detail["DateModified"]);
+            detail = updated;
+        }
+        assert_eq!(detail["SeasonName"], "RenamedSeason");
+        assert_eq!(detail["SeriesName"], "RenamedShow");
+        assert_eq!(json_ok(tv_user.get(&episode)).await["Etag"], detail["Etag"]);
     })
     .await;
 }
@@ -580,7 +876,7 @@ async fn test_http_gzip_and_etag_304_contract_on_json_and_binary_routes() {
         let mut movies = Vec::new();
         for n in 0..15 {
             let path = dir.join(format!("movie-{n}.mkv"));
-            let mut row = movie(library, &format!("Movie {n}"), &path, 64 + n).await;
+            let mut row = local_video(library, "Movie", &format!("Movie {n}"), &path, 64 + n).await;
             row.overview = Some(overview.clone());
             let (id, entity, _) = items::insert_with_status(&c.pool, &row).await.unwrap();
             movies.push((id, entity));

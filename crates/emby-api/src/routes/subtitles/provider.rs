@@ -53,9 +53,10 @@ pub(super) async fn download_remote_subtitle(
     .map_err(emby_app::AppError::from)?;
     let client = build_opensubtitles_client(&state).await?;
     let downloaded = client.download(&subtitle_id).await?;
+    let version_id = row.id;
     let (path, next_index) = save_managed_subtitle(
         &state,
-        row.id,
+        row,
         ManagedSubtitle {
             data: downloaded.data,
             display_title: downloaded.file_name,
@@ -69,8 +70,8 @@ pub(super) async fn download_remote_subtitle(
 
     Ok(Json(json!({
         "Result": "Success",
-        "ItemId": row.id.to_string(),
-        "MediaSourceId": q.media_source_id.unwrap_or_else(|| row.id.to_string()),
+        "ItemId": version_id.to_string(),
+        "MediaSourceId": q.media_source_id.unwrap_or_else(|| version_id.to_string()),
         "SubtitleStreamIndex": next_index,
         "Path": path.to_string_lossy(),
     })))

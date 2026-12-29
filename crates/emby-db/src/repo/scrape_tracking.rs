@@ -163,8 +163,17 @@ pub async fn get_entity_scrape_states(
 /// Only persist live versions eligible for automatic scraping. A rescan may
 /// supply newer paths but must retain any retry deadline and attempt count.
 pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]) -> DbResult<u64> {
+    Ok(enqueue_scan_scrapes(pool, items).await?.0)
+}
+
+/// Report backoff separately from deletion, a changed path or a lock. A watcher
+/// can apply edits to those live versions without spending a provider retry.
+pub async fn enqueue_scan_scrapes<'a>(
+    pool: &PgPool,
+    items: &'a [ScrapeQueueItem],
+) -> DbResult<(u64, Vec<&'a ScrapeQueueItem>)> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
 
     let mut candidates = BTreeMap::new();
@@ -182,22 +191,27 @@ pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]
         .filter_map(|(&id, item)| pinned.contains(&item.library_id).then_some(id))
         .collect::<Vec<_>>();
     let versions = super::items::lock_version_owners(&tx, &ids).await?;
-    let eligible: HashMap<_, _> = MediaEntities::find()
+    let can_scrape: Expr = Expr::case(entity_not_in_backoff_condition(), true)
+        .finally(false)
+        .into();
+    let unlocked: HashMap<_, _> = MediaEntities::find()
         .select_only()
         .columns([EntCol::Id, EntCol::Type])
+        .column_as(can_scrape, "can_scrape")
         .filter(col_in_scope(
             EntCol::Id,
             versions.iter().map(|v| v.entity_id),
         ))
         .filter(EntCol::IsLocked.eq(false))
-        .filter(entity_not_in_backoff_condition())
-        .into_tuple::<(i64, String)>()
+        .into_tuple::<(i64, String, bool)>()
         .all(&tx)
         .await
         .map_err(orm_err)?
         .into_iter()
+        .map(|(id, kind, ready)| (id, (kind, ready)))
         .collect();
 
+    let mut deferred = Vec::new();
     let mut batch = Vec::with_capacity(versions.len());
     let mut stale = Vec::new();
     for version in versions {
@@ -205,17 +219,25 @@ pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]
         let path = version.path;
         let is_synthetic = version.is_synthetic;
         let item = candidates[&id];
-        if version.library_id != item.library_id
-            || eligible.get(&version.entity_id) != Some(&item.item_type)
-        {
+        let Some((kind, ready)) = unlocked.get(&version.entity_id) else {
+            continue;
+        };
+        if version.library_id != item.library_id || kind != &item.item_type {
             continue;
         }
-        let mut item = item.clone();
         // Only physical items can use the discovery path as a fallback snapshot.
         let expected_version_path = item.observed_version_path.as_ref().or((!is_synthetic)
             .then_some(&item.media_path)
             .and_then(|p| p.as_ref()));
-        if expected_version_path.is_some_and(|exp| Some(exp.as_str()) != path.as_deref()) {
+        let moved = expected_version_path.is_some_and(|exp| Some(exp.as_str()) != path.as_deref());
+        if !ready {
+            if !moved {
+                deferred.push(item);
+            }
+            continue;
+        }
+        let mut item = item.clone();
+        if moved {
             // The scanner captured pre-rename companions. Drop them for new
             // rows and retain the queue's already rewritten paths on conflict.
             stale.push(id);
@@ -232,7 +254,7 @@ pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]
     }
     if batch.is_empty() {
         tx.commit().await.map_err(orm_err)?;
-        return Ok(0);
+        return Ok((0, deferred));
     }
     let payload = serde_json::to_value(batch)
         .map_err(|e| DbError::InternalError(format!("serialize scrape queue items: {e}")))?;
@@ -264,7 +286,7 @@ pub async fn enqueue_scrape_queue_items(pool: &PgPool, items: &[ScrapeQueueItem]
         .await
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(result.rows_affected())
+    Ok((result.rows_affected(), deferred))
 }
 
 // A failed entity with no deadline is terminal until an explicit retry.
@@ -304,23 +326,7 @@ pub async fn list_due_scrapes_excluding_libraries(
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
-    let mut query = MetadataScrapeQueue::find()
-        .join(JoinType::InnerJoin, QueueRel::MediaVersions.def())
-        .join(
-            JoinType::InnerJoin,
-            media_versions::Relation::MediaEntities.def(),
-        )
-        .filter(
-            Expr::col((QueueCol::NextRetryAt.entity_name(), QueueCol::NextRetryAt))
-                .lte(Expr::current_timestamp()),
-        )
-        .filter(EntCol::IsLocked.eq(false))
-        .filter(
-            Expr::col((MediaEntities, EntCol::Type))
-                .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
-        )
-        .filter(entity_not_in_backoff_condition());
-
+    let mut query = due_scrapes();
     if !busy.is_empty() {
         query = query.filter(col_ne_all(VerCol::LibraryId, busy.to_vec()));
     }
@@ -329,8 +335,6 @@ pub async fn list_due_scrapes_excluding_libraries(
         .order_by_asc(QueueCol::NextRetryAt)
         .order_by_asc(VerCol::LibraryId)
         .order_by_asc(QueueCol::VersionId)
-        .column(VerCol::LibraryId)
-        .column_as(VerCol::Path, "version_path")
         .limit(clamped)
         .into_model::<PendingVersion>()
         .all(&db)
@@ -339,11 +343,8 @@ pub async fn list_due_scrapes_excluding_libraries(
     rows.into_iter().map(queue_model_to_item).collect()
 }
 
-/// Recheck after waiting on the concurrency gate. A manual refresh may
-/// already have completed the queued version or deferred its entity.
-pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> DbResult<bool> {
-    let db = orm_db(pool);
-    let hit = MetadataScrapeQueue::find_by_id(item_id)
+fn due_scrapes() -> sea_orm::Select<MetadataScrapeQueue> {
+    MetadataScrapeQueue::find()
         .join(JoinType::InnerJoin, QueueRel::MediaVersions.def())
         .join(
             JoinType::InnerJoin,
@@ -359,13 +360,28 @@ pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> DbResult<bool
                 .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
         )
         .filter(entity_not_in_backoff_condition())
-        .select_only()
-        .column(QueueCol::VersionId)
-        .into_tuple::<i64>()
-        .one(&db)
+        .column(VerCol::LibraryId)
+        .column_as(VerCol::Path, "version_path")
+}
+
+/// A page read before waiting for a library or version may have obsolete
+/// paths or options. Read the actual work and eligibility in one statement.
+pub async fn due_scrape_queue_item(
+    pool: &PgPool,
+    item_id: i64,
+) -> DbResult<Option<ScrapeQueueItem>> {
+    due_scrapes()
+        .filter(QueueCol::VersionId.eq(item_id))
+        .into_model::<PendingVersion>()
+        .one(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(hit.is_some())
+        .map_err(orm_err)?
+        .map(queue_model_to_item)
+        .transpose()
+}
+
+pub async fn scrape_queue_item_due(pool: &PgPool, item_id: i64) -> DbResult<bool> {
+    Ok(due_scrape_queue_item(pool, item_id).await?.is_some())
 }
 
 pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
@@ -382,48 +398,6 @@ pub(crate) async fn complete_scrape_queue_item_on<C: ConnectionTrait>(
 pub async fn complete_scrape_queue_item(pool: &PgPool, item_id: i64) -> DbResult<()> {
     let db = orm_db(pool);
     complete_scrape_queue_item_on(&db, item_id).await
-}
-
-pub(crate) async fn defer_scrape_queue_item_on<C: ConnectionTrait>(
-    conn: &C,
-    item_id: i64,
-    max_attempts: i32,
-    next_retry_at: DateTime<Utc>,
-    error: &str,
-) -> DbResult<()> {
-    // Decide from the locked attempt count, even after a concurrent defer.
-    // arch-guard: allow-raw-sql(PostgreSQL writable CTE routes the locked queue row to either DELETE or UPDATE)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"WITH target AS (
-               SELECT version_id, attempts + 1 AS attempt
-               FROM metadata_scrape_queue WHERE version_id = $1 FOR UPDATE
-           ), exhausted AS (
-               DELETE FROM metadata_scrape_queue q USING target t
-               WHERE q.version_id = t.version_id AND t.attempt >= $2
-           )
-           UPDATE metadata_scrape_queue q
-           SET attempts = t.attempt, next_retry_at = $3, last_error = $4, updated_at = NOW()
-           FROM target t WHERE q.version_id = t.version_id AND t.attempt < $2"#,
-        [
-            item_id.into(),
-            max_attempts.into(),
-            next_retry_at.into(),
-            sanitize_scrape_error(error).into(),
-        ],
-    );
-    conn.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
-}
-
-pub async fn defer_scrape_queue_item(
-    pool: &PgPool,
-    item_id: i64,
-    max_attempts: i32,
-    next_retry_at: DateTime<Utc>,
-    error: &str,
-) -> DbResult<()> {
-    defer_scrape_queue_item_on(&orm_db(pool), item_id, max_attempts, next_retry_at, error).await
 }
 
 pub async fn count_pending_scrape_queue(pool: &PgPool) -> DbResult<i64> {
@@ -474,10 +448,9 @@ pub enum ScrapeResult<'a> {
     Locked,
 }
 
-// One initial attempt followed by up to five retries.
-const MAX_ATTEMPTS: i32 = 6;
-
-fn retry_delay(attempts: Option<i32>, previous_minutes: Option<i64>) -> Duration {
+// One initial attempt followed by at most one retry per interval.
+// Exhaustion must close the entity AND remove the pending version.
+fn retry_delay(attempts: Option<i32>, previous_minutes: Option<i64>) -> Option<Duration> {
     const MINUTES: [i64; 5] = [5, 15, 60, 360, 1440];
     // Manual and catch-up attempts may have no queued version. Their last
     // failed interval still identifies the next step until an explicit reset.
@@ -485,7 +458,7 @@ fn retry_delay(attempts: Option<i32>, previous_minutes: Option<i64>) -> Duration
         Some(n) => std::cmp::Ord::max(n, 0) as usize,
         None => MINUTES.partition_point(|&delay| delay <= previous_minutes.unwrap_or_default()),
     };
-    Duration::minutes(MINUTES.get(index).copied().unwrap_or(1440))
+    MINUTES.get(index).copied().map(Duration::minutes)
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -542,9 +515,23 @@ pub async fn finish_scrape_attempt(
             .one(&tx)
             .await
             .map_err(orm_err)?;
-        let retry = now + retry_delay(attempts, target.previous_minutes);
-        defer_scrape_queue_item_on(&tx, item_id, MAX_ATTEMPTS, retry, error).await?;
-        Some(retry)
+        let retry = retry_delay(attempts, target.previous_minutes).map(|delay| now + delay);
+        if attempts.is_some() {
+            if let Some(at) = retry {
+                MetadataScrapeQueue::update_many()
+                    .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
+                    .col_expr(QueueCol::NextRetryAt, Expr::val(at))
+                    .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
+                    .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+                    .filter(QueueCol::VersionId.eq(item_id))
+                    .exec(&tx)
+                    .await
+                    .map_err(orm_err)?;
+            } else {
+                complete_scrape_queue_item_on(&tx, item_id).await?;
+            }
+        }
+        retry
     } else {
         complete_scrape_queue_item_on(&tx, item_id).await?;
         matches!(result, ScrapeResult::NoMatch).then(|| now + Duration::hours(24))
@@ -716,15 +703,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failure_delays_grow_to_one_day_with_or_without_a_queue_entry() {
+    fn automatic_retries_end_after_five_delays_with_or_without_a_queue_entry() {
         let mut previous = None;
-        for (attempts, minutes) in (0..).zip([5, 15, 60, 360, 1440, 1440]) {
-            let expected = Duration::minutes(minutes);
+        for (attempts, minutes) in (0..).zip([5, 15, 60, 360, 1440]) {
+            let expected = Some(Duration::minutes(minutes));
             assert_eq!(retry_delay(Some(attempts), None), expected);
             assert_eq!(retry_delay(None, previous), expected);
             previous = Some(minutes);
         }
-        assert_eq!(retry_delay(Some(0), previous), Duration::minutes(5));
+        assert_eq!(retry_delay(Some(5), previous), None);
+        assert_eq!(retry_delay(None, previous), None);
+        assert_eq!(retry_delay(Some(0), previous), Some(Duration::minutes(5)));
     }
 
     #[test]

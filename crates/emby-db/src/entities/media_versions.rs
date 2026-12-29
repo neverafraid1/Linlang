@@ -64,6 +64,8 @@ pub enum Relation {
     MediaPresentations,
     #[sea_orm(has_one = "super::metadata_scrape_queue::Entity")]
     MetadataScrapeQueue,
+    #[sea_orm(has_many = "super::user_item_data::Entity")]
+    UserItemData,
     #[sea_orm(has_many = "super::user_track_selections::Entity")]
     UserTrackSelections,
 }
@@ -83,6 +85,12 @@ impl Related<super::media_presentations::Entity> for Entity {
 impl Related<super::metadata_scrape_queue::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::MetadataScrapeQueue.def()
+    }
+}
+
+impl Related<super::user_item_data::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::UserItemData.def()
     }
 }
 

@@ -93,7 +93,7 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     assert!(!all.contains_key(&k2));
     settings::apply_batch(&pool, &[(&k1, None)]).await.unwrap();
 
-    // 2. api_keys (insert, count_all, list_page, get_by_key, touch_last_used, delete_by_id, delete_by_key)
+    // 2. api_keys (insert, count_all, list_page, get_by_key, touch_last_used, numeric revocation, delete_by_key)
     let key_a = format!("key_a_{suffix}");
     let key_b = format!("key_b_{suffix}");
     api_keys::insert(
@@ -123,13 +123,19 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     assert!(api_keys::count_all(&pool).await.unwrap() >= 2);
     assert!(api_keys::get_by_key(&pool, &key_a).await.unwrap().is_some());
     assert!(api_keys::get_by_key(&pool, &key_b).await.unwrap().is_some());
-    api_keys::touch_last_used(&pool, &key_a).await.unwrap();
+    let before = api_keys::get_by_key(&pool, &key_a).await.unwrap().unwrap();
+    assert!(api_keys::touch_last_used(&pool, &before).await.unwrap());
     let fetched_a = api_keys::get_by_key(&pool, &key_a).await.unwrap().unwrap();
     assert!(fetched_a.last_used_at.is_some());
     let page = api_keys::list_page(&pool, 0, 1000).await.unwrap();
     assert!(page.iter().any(|r| r.key == key_a));
-    let removed_keys = api_keys::delete_by_id(&pool, fetched_a.id).await.unwrap();
-    assert_eq!(removed_keys, vec![key_a.clone()]);
+    let resolved = api_keys::token_for_revocation(&pool, &fetched_a.id.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved, key_a);
+    assert_eq!(api_keys::delete_by_key(&pool, &resolved).await.unwrap(), 1);
+    assert!(!api_keys::touch_last_used(&pool, &before).await.unwrap());
     assert_eq!(api_keys::delete_by_key(&pool, &key_b).await.unwrap(), 1);
     assert!(api_keys::get_by_key(&pool, &key_a).await.unwrap().is_none());
     assert!(api_keys::get_by_key(&pool, &key_b).await.unwrap().is_none());
@@ -156,27 +162,19 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         &[(1, 1, "Pilot")],
     )
     .await;
-    track_selections::upsert_for_item_and_series(
-        &pool,
-        uid,
-        episodes[0],
-        Some(show),
-        "subtitle",
-        &json!({"lang": "chi"}),
-    )
-    .await
-    .unwrap();
-    track_selections::upsert_for_item_and_series(
-        &pool,
-        uid,
-        episodes[0],
-        None,
-        "subtitle",
-        &json!({"lang": "eng"}),
-    )
-    .await
-    .unwrap();
-    let tracks = track_selections::get_for_playback(&pool, uid, episodes[0], Some(show))
+    for (series_id, language) in [(Some(show), "chi"), (None, "eng")] {
+        track_selections::TrackSelectionWrite {
+            user_id: uid,
+            version_id: episodes[0],
+            series_id,
+            audio: None,
+            subtitle: Some(json!({"lang":language})),
+        }
+        .save(&pool)
+        .await
+        .unwrap();
+    }
+    let tracks = track_selections::get_for_playback(&pool, uid, &episodes[..1], Some(show))
         .await
         .unwrap();
     assert_eq!(tracks.len(), 2);
@@ -351,6 +349,26 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     )
     .await
     .unwrap();
+    // An empty successful lookup would clear the previous catalogue. A
+    // changed identity or a user lock must reject it before the delete.
+    let external = format!("9911_{suffix}");
+    let publish = async |id: &str| {
+        episode_catalog::publish_scraped_catalog(&pool, series_eid, "TheMovieDb", "Tmdb", id, &[])
+            .await
+    };
+    assert!(matches!(
+        publish(&external).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    sqlx::query("UPDATE media_entities SET is_locked=FALSE WHERE id=$1")
+        .bind(series_eid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        publish("other").await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
     let cat_rows = episode_catalog::get_for_series_ids(&pool, &[series_vid])
         .await
         .unwrap();
@@ -368,6 +386,13 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     .unwrap();
     assert_eq!(missing_page.total_count, 1);
     assert_eq!(missing_page.items[0].episode.episode_number, 1);
+    publish(&external).await.unwrap();
+    assert!(
+        episode_catalog::get_for_series_ids(&pool, &[series_vid])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = libraries::delete(&pool, lib_id).await;
     let _ = users::delete(&pool, uid).await;
@@ -378,7 +403,7 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
 async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
     use emby_db::repo::{devices, sessions, users};
 
-    let _app = crate::common::TestApp::spawn().await;
+    let app = crate::common::TestApp::spawn().await;
     let pool = crate::common::test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
 
@@ -465,7 +490,8 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
     assert_eq!(row2.app_name.as_deref(), Some("Infuse"));
     assert_eq!(row2.options, json!({"a": 1, "b": 99, "c": 3}));
 
-    // Session + access token roundtrip, touch_batch, and delete_with_sessions
+    assert_device_identifiers_and_options(&app, &dev_id, row.internal_id).await;
+    // Session + access token roundtrip, touch_batch, and device deletion.
     let sess_id = format!("sess_{suffix}");
     let tok = format!("tok_{suffix}");
     sessions::upsert_with_access_token(
@@ -503,7 +529,10 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
             .is_some()
     );
 
-    devices::delete_with_sessions(&pool, &dev_id).await.unwrap();
+    let removed = devices::change(&pool, &dev_id, devices::DeviceChange::Delete)
+        .await
+        .unwrap();
+    assert_eq!(removed.as_deref(), Some(dev_id.as_str()));
     assert!(
         devices::find_by_identifier(&pool, &dev_id)
             .await
@@ -516,7 +545,163 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
             .unwrap()
             .is_none()
     );
+    // Re-pairing under the same reported ID creates a different registration.
+    devices::upsert_session_device(
+        &pool,
+        &dev_id,
+        Some("New TV"),
+        None,
+        None,
+        Some(uid),
+        None,
+        &json!({}),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let stale = row.internal_id.to_string();
+    assert!(
+        devices::change(
+            &pool,
+            &stale,
+            devices::DeviceChange::Rename(Some("Old name".into()))
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        devices::change(&pool, &stale, devices::DeviceChange::Delete)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fresh = devices::find_by_identifier(&pool, &dev_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(fresh.internal_id, row.internal_id);
+    assert_eq!(fresh.custom_name, None);
+    devices::change(&pool, &dev_id, devices::DeviceChange::Delete)
+        .await
+        .unwrap();
     let _ = users::delete(&pool, uid).await;
+}
+
+async fn assert_device_identifiers_and_options(
+    app: &crate::common::TestApp,
+    reported: &str,
+    internal: i64,
+) {
+    use emby_db::repo::{devices, users};
+    let pool = &app.state.db;
+    let (uid, token, _) = app
+        .create_and_login_user(pool, &format!("owner-{reported}"), true)
+        .await;
+    let numeric = internal.to_string();
+    let options = format!("/Devices/Options?Id={numeric}");
+    let rename = |name: &str| {
+        app.post_auth(&options, &token)
+            .json(&json!({"CustomName":name}))
+            .send()
+    };
+    assert_eq!(rename("Den").await.unwrap().status(), 204);
+    let view = async |path: &str| {
+        app.get_auth(path, &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        view(&format!("/Devices/Info?Id={reported}")).await["Name"],
+        "Den"
+    );
+    assert_eq!(view(&options).await["CustomName"], "Den");
+    devices::upsert_session_device(
+        pool,
+        &numeric,
+        Some("Phone"),
+        None,
+        None,
+        Some(uid),
+        Some("Phone user"),
+        &json!({}),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let phone = devices::internal_id_by_reported_id(pool, &numeric)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(phone, internal);
+    devices::upsert_session_device(
+        pool,
+        reported,
+        None,
+        None,
+        None,
+        Some(uid),
+        None,
+        &json!({}),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    let changed = devices::find_by_identifier(pool, reported)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed.last_user_id, Some(uid));
+    assert!(changed.last_user_name.is_none());
+    assert_eq!(rename("Wrong registration").await.unwrap().status(), 409);
+    assert_eq!(
+        app.delete_auth(&format!("/Devices?Id={numeric}"), &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        view(&format!("/Devices/Info?Id={reported}")).await["Name"],
+        "Den"
+    );
+    assert_eq!(
+        view(&format!("/Devices/Info?Id={phone}")).await["Name"],
+        "Phone"
+    );
+    assert_eq!(
+        app.post_auth(&format!("/Devices/Delete?Id={phone}"), &token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(
+        app.post_auth(&options, &token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(view(&options).await, json!({}));
+    assert_eq!(
+        view(&format!("/Devices/Info?Id={reported}")).await["Name"],
+        "Apple TV Living Room"
+    );
+    users::delete(pool, uid).await.unwrap();
 }
 
 #[tokio::test]
@@ -679,8 +864,12 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
         assert_eq!(stored.1, format!("{folder}/tvshow.nfo"));
         assert_eq!(stored.2, json!([format!("{folder}/poster.jpg")]));
     }
-    let deadline = Utc::now() + Duration::hours(1);
-    scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "retry").await?;
+    scrape_tracking::finish_scrape_attempt(
+        &pool,
+        item_id,
+        scrape_tracking::ScrapeResult::RetryableFailure("retry"),
+    )
+    .await?;
     let attempt: i32 = sqlx::query_scalar(
         "SELECT attempts FROM metadata_scrape_queue WHERE version_id = $1 AND last_error = 'retry'",
     )
@@ -688,7 +877,12 @@ async fn synthetic_series_preserves_secondary_folder_scrape_assets() -> anyhow::
     .fetch_one(&pool)
     .await?;
     assert_eq!(attempt, 1);
-    scrape_tracking::defer_scrape_queue_item(&pool, item_id, 2, deadline, "stop").await?;
+    scrape_tracking::finish_scrape_attempt(
+        &pool,
+        item_id,
+        scrape_tracking::ScrapeResult::PermanentFailure("stop"),
+    )
+    .await?;
     let remaining: Option<i32> =
         sqlx::query_scalar("SELECT attempts FROM metadata_scrape_queue WHERE version_id = $1")
             .bind(item_id)
@@ -1024,7 +1218,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     import_jobs::update(
         &pool,
         job_id,
-        import_jobs::ProgressUpdate {
+        &import_jobs::ProgressUpdate {
             phase: "importing",
             current_name: Some("Film A"),
             current_type: Some("Movie"),
@@ -1059,12 +1253,12 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
         summary_json: None,
     };
     assert!(
-        import_jobs::finish_cancelled_with_progress(&pool, job_id, &cancel_progress)
+        import_jobs::update(&pool, job_id, &cancel_progress)
             .await
             .unwrap()
     );
     assert!(
-        !import_jobs::finish_cancelled_with_progress(&pool, job_id, &cancel_progress)
+        !import_jobs::update(&pool, job_id, &cancel_progress)
             .await
             .unwrap()
     );
@@ -1104,6 +1298,60 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     );
     assert!(import_jobs::delete_finished(&pool, job_id).await.unwrap());
 
+    // Both worker-reported failure and unexpected exit settle only unfinished libraries.
+    for worker_snapshot in [true, false] {
+        let failed = Uuid::new_v4();
+        import_jobs::create_with_id(&pool, failed, "Libraries", "https://emby.invalid")
+            .await
+            .unwrap();
+        import_jobs::register_libraries(&pool, failed, &tracked_libs)
+            .await
+            .unwrap();
+        import_jobs::mark_library_running(&pool, failed, "lib_running")
+            .await
+            .unwrap();
+        import_jobs::mark_library_completed(&pool, failed, "lib_done")
+            .await
+            .unwrap();
+        if worker_snapshot {
+            let snapshot = import_jobs::ProgressUpdate {
+                phase: "error",
+                error: Some("import failed"),
+                message: "import failed",
+                cancelled: false,
+                ..cancel_progress.clone()
+            };
+            assert!(import_jobs::update(&pool, failed, &snapshot).await.unwrap());
+        } else {
+            assert!(
+                import_jobs::mark_failed(&pool, failed, "import failed")
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            !import_jobs::update(&pool, failed, &cancel_progress)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !import_jobs::mark_failed(&pool, failed, "late")
+                .await
+                .unwrap()
+        );
+        let libs = import_jobs::list_libraries(&pool, &[failed]).await.unwrap();
+        assert_eq!(libs.len(), 3);
+        for lib in libs {
+            if lib.source_library_id == "lib_done" {
+                assert_eq!(lib.state, "Completed");
+            } else {
+                assert_eq!(lib.state, "Failed");
+                assert_eq!(lib.error.as_deref(), Some("import failed"));
+            }
+        }
+        assert!(import_jobs::delete_finished(&pool, failed).await.unwrap());
+    }
+
     // Run `cancel_interrupted` (startup-wide sweep of all Queued/Running jobs)
     // and malformed `metadata_scrape_queue.image_paths` error propagation against
     // an isolated disposable `*_test` database.
@@ -1134,14 +1382,27 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             crate::common::empty_media_insert("CorruptQueueMovie".into(), "Movie", bad_lib);
         bad_movie.path = Some("/tmp/corrupt_q/bad.mkv".into());
         let bad_vid = items::insert(&iso_pool, &bad_movie).await.unwrap();
-        sqlx::query(
+        let corrupt =
             "INSERT INTO metadata_scrape_queue (version_id, observed_type, name, image_paths)
-             VALUES ($1, 'Movie', 'CorruptQueueMovie', '[\"/tmp/ok.jpg\", 123]'::jsonb)",
-        )
-        .bind(bad_vid)
-        .execute(&iso_pool)
-        .await
-        .unwrap();
+             VALUES ($1, 'Movie', 'CorruptQueueMovie', '[\"/tmp/ok.jpg\", 123]'::jsonb)";
+        let error = sqlx::query(corrupt)
+            .bind(bad_vid)
+            .execute(&iso_pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("metadata_scrape_queue_image_paths_strings")
+        );
+        // Inject a corrupt row in this test's private database to verify that
+        // the read path also rejects malformed data.
+        sqlx::query("ALTER TABLE metadata_scrape_queue DROP CONSTRAINT metadata_scrape_queue_image_paths_strings")
+            .execute(&iso_pool).await.unwrap();
+        sqlx::query(corrupt)
+            .bind(bad_vid)
+            .execute(&iso_pool)
+            .await
+            .unwrap();
         let decode_err = scrape_tracking::list_due_scrape_queue_items(&iso_pool, 10)
             .await
             .unwrap_err();
@@ -1477,7 +1738,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         Err(BindingWriteError::StaleBinding)
     ));
 
-    let rotated = scrobble::update_tokens_if_refresh_matches(
+    scrobble::update_tokens_if_refresh_matches(
         &pool,
         uid,
         "trakt",
@@ -1489,6 +1750,8 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     )
     .await
     .unwrap();
+    let rotated = scrobble::get(&pool, uid, "trakt").await.unwrap().unwrap();
+    assert_eq!(rotated.binding_version, acc2.binding_version);
     assert_eq!(rotated.access_token, "acc_3");
 
     let opted = scrobble::update_options(
@@ -1507,7 +1770,6 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
             skip_unwatched_import: false,
             excluded_library_ids: vec![],
         },
-        false,
     )
     .await
     .unwrap();

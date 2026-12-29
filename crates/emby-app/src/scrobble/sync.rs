@@ -60,11 +60,13 @@ fn claim_sync(
 
 fn sync_request<'a>(
     state: &'a ScrobbleContext,
+    scrobble: &'a ScrobbleState,
     provider: ScrobbleProvider,
     account: &UserScrobbleAccountRow,
 ) -> ScrobbleRequestContext<'a> {
     ScrobbleRequestContext {
         state,
+        scrobble,
         user_id: account.user_id,
         provider,
         expected_binding_version: account.binding_version,
@@ -95,7 +97,7 @@ pub async fn import_user(
 ) -> Result<ImportSyncReport, ScrobbleClientError> {
     let _inflight = claim_sync(scrobble_state, user_id, provider)?;
     let account = load_enabled_account(app_state, user_id, provider).await?;
-    let ctx = sync_request(app_state, provider, &account);
+    let ctx = sync_request(app_state, scrobble_state, provider, &account);
     let binding_version = account.binding_version;
 
     if !account.import_watched_enabled && !account.import_playback_progress {
@@ -117,14 +119,10 @@ pub async fn import_user(
         });
     }
 
-    let next_activities: Map<String, Value> = account
-        .last_activities
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    let next_etags: Map<String, Value> =
-        account.last_etags.as_object().cloned().unwrap_or_default();
-    let saved_etags_for_cond = (!force_full).then_some(next_etags.clone());
+    let next_activities = saved_activities(&account.last_activities)?;
+    let saved_etags = saved_etags(&account.last_etags)?;
+    let saved_etags_for_cond = (!force_full).then_some(saved_etags);
+    let next_etags = saved_etags.clone();
 
     // Always capture the current `last_activities` snapshot (even on
     // `force_full = true`) so every category that succeeds advances the
@@ -177,7 +175,7 @@ pub async fn import_user(
             user_id,
             provider.as_str(),
             binding_version,
-            &Value::Object(next_activities),
+            &json!(next_activities),
             &Value::Object(next_etags),
             Utc::now(),
             None,
@@ -226,7 +224,6 @@ pub async fn import_user(
 
     let mut run = ImportRun {
         ctx,
-        scrobble_state,
         skip_unwatched_import: account.skip_unwatched_import,
         next_activities,
         next_etags,
@@ -291,13 +288,8 @@ pub async fn import_user(
     }
 
     let error = match outcome {
-        Err(err @ ScrobbleClientError::ReauthRequired(_)) => {
-            scrobble_state
-                .evict_account(user_id, provider, binding_version)
-                .await;
-            return Err(err);
-        }
-        Err(err @ ScrobbleClientError::StaleBinding)
+        Err(err @ ScrobbleClientError::ReauthRequired(_))
+        | Err(err @ ScrobbleClientError::StaleBinding)
         | Err(err @ ScrobbleClientError::AccountDisconnected) => return Err(err),
         Err(err) => Some(err),
         Ok(()) => None,
@@ -308,7 +300,7 @@ pub async fn import_user(
         user_id,
         provider.as_str(),
         binding_version,
-        &Value::Object(next_activities),
+        &json!(next_activities),
         &Value::Object(next_etags),
         Utc::now(),
         message.as_deref(),
@@ -335,11 +327,10 @@ pub async fn import_user(
 /// watched timestamps collected during this same import.
 struct ImportRun<'a> {
     ctx: ScrobbleRequestContext<'a>,
-    scrobble_state: &'a ScrobbleState,
     skip_unwatched_import: bool,
-    next_activities: Map<String, Value>,
+    next_activities: SavedActivities,
     next_etags: Map<String, Value>,
-    saved_etags: Option<Map<String, Value>>,
+    saved_etags: Option<&'a Map<String, Value>>,
     watched_at_by_content_id: HashMap<i64, DateTime<Utc>>,
     report: ImportSyncReport,
 }
@@ -369,12 +360,12 @@ impl ImportRun<'_> {
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
-        let scrobble_state = self.scrobble_state;
+        let scrobble_state = self.ctx.scrobble;
         let mut pending = PendingWatched::default();
         if movies_watched_changed {
             let fetched = scrobble_state
                 .client
-                .get_watched_movies(ctx, self.saved_etags.as_ref(), cancel_rx.as_deref_mut())
+                .get_watched_movies(ctx, self.saved_etags, cancel_rx.as_deref_mut())
                 .await?;
             let cursor = WatchedCursor {
                 section: "movies",
@@ -395,7 +386,7 @@ impl ImportRun<'_> {
         if episodes_watched_changed {
             let fetched = scrobble_state
                 .client
-                .get_watched_shows(ctx, self.saved_etags.as_ref(), cancel_rx.as_deref_mut())
+                .get_watched_shows(ctx, self.saved_etags, cancel_rx.as_deref_mut())
                 .await?;
             let cursor = WatchedCursor {
                 section: "episodes",
@@ -508,15 +499,10 @@ impl ImportRun<'_> {
         ) -> Vec<RemoteResumeUpdate>,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
-        let fetched = self
-            .scrobble_state
+        let fetched = ctx
+            .scrobble
             .client
-            .get_playback_items(
-                ctx,
-                category,
-                self.saved_etags.as_ref(),
-                cancel_rx.as_deref_mut(),
-            )
+            .get_playback_items(ctx, category, self.saved_etags, cancel_rx.as_deref_mut())
             .await?;
         if is_cancelled(cancel_rx.as_deref()) {
             return Err(ScrobbleClientError::Cancelled);
@@ -551,7 +537,7 @@ pub async fn export_user(
 ) -> Result<ExportSyncReport, ScrobbleClientError> {
     let _inflight = claim_sync(scrobble_state, user_id, provider)?;
     let account = load_enabled_account(app_state, user_id, provider).await?;
-    let ctx = sync_request(app_state, provider, &account);
+    let ctx = sync_request(app_state, scrobble_state, provider, &account);
     let binding_version = account.binding_version;
 
     let access = sync_access(ctx, &account).await?;
@@ -584,25 +570,15 @@ pub async fn export_user(
         scrobble_state
             .client
             .get_watched_movies(ctx, None, cancel_rx.as_deref_mut())
-            .await,
-        scrobble_state,
-        user_id,
-        provider,
-        binding_version,
-    )
-    .await?;
+            .await?,
+    )?;
 
     let remote_episodes = unwrap_full_snapshot(
         scrobble_state
             .client
             .get_watched_shows(ctx, None, cancel_rx.as_deref_mut())
-            .await,
-        scrobble_state,
-        user_id,
-        provider,
-        binding_version,
-    )
-    .await?;
+            .await?,
+    )?;
 
     let missing_movies = missing_movie_history(&local_movies, remote_movies);
     let missing_episodes = missing_episode_history(&local_episodes, remote_episodes);
@@ -905,9 +881,7 @@ async fn import_for_single_account(
         return Ok(());
     }
     let LibraryAccount {
-        user_id,
-        provider,
-        binding_version,
+        user_id, provider, ..
     } = account;
     let Some(_inflight) = state.sync_inflight.try_claim((user_id, provider)) else {
         debug!(%user_id, %provider, "Deferring busy scrobble account until the next debounce");
@@ -917,11 +891,6 @@ async fn import_for_single_account(
     match importer.import(account, &mut pending, shutdown_rx).await {
         Ok(()) => {}
         Err(ScrobbleClientError::Cancelled) => return Err(ScrobbleClientError::Cancelled),
-        Err(ScrobbleClientError::ReauthRequired(_)) => {
-            state
-                .evict_account(user_id, provider, binding_version)
-                .await;
-        }
         Err(ScrobbleClientError::Database(error)) if error.is_retryable_db_error() => {
             warn!(
                 %user_id, %provider, %error,
@@ -971,7 +940,7 @@ async fn import_newly_identified_for_account(
     if !account.import_watched_enabled && !account.import_playback_progress {
         return Ok(());
     }
-    let ctx = sync_request(app_state, provider, &account);
+    let ctx = sync_request(app_state, scrobble_state, provider, &account);
     let access = sync_access(ctx, &account).await?;
     if access.visible_library_ids.is_empty() {
         return Ok(());
@@ -1269,26 +1238,14 @@ pub async fn run_scheduled_provider_sync(
     }
 }
 
-async fn unwrap_full_snapshot<T>(
-    fetched: Result<ConditionalFetch<WatchedSnapshot<T>>, ScrobbleClientError>,
-    scrobble_state: &ScrobbleState,
-    user_id: Uuid,
-    provider: ScrobbleProvider,
-    binding_version: i64,
+fn unwrap_full_snapshot<T>(
+    fetched: ConditionalFetch<WatchedSnapshot<T>>,
 ) -> Result<Vec<T>, ScrobbleClientError> {
     match fetched {
-        Ok(ConditionalFetch::Data { items, .. }) if items.complete => Ok(items.records),
-        Ok(_) => Err(ScrobbleClientError::IncompleteSnapshot(
+        ConditionalFetch::Data { items, .. } if items.complete => Ok(items.records),
+        _ => Err(ScrobbleClientError::IncompleteSnapshot(
             "导出对比需要完整的远端已看记录".into(),
         )),
-        Err(err) => {
-            if matches!(err, ScrobbleClientError::ReauthRequired(_)) {
-                scrobble_state
-                    .evict_account(user_id, provider, binding_version)
-                    .await;
-            }
-            Err(err)
-        }
     }
 }
 
@@ -1308,35 +1265,62 @@ fn should_fetch_category(
     }
 }
 
+type SavedActivities = HashMap<String, HashMap<String, String>>;
+
+fn invalid_cursor(field: &str) -> ScrobbleClientError {
+    crate::AppError::InternalError(format!("Invalid persisted scrobble {field}")).into()
+}
+
+fn saved_activities(raw: &Value) -> Result<SavedActivities, ScrobbleClientError> {
+    let activities = <SavedActivities as serde::Deserialize>::deserialize(raw)
+        .map_err(|_| invalid_cursor("last_activities"))?;
+    for (section, values) in &activities {
+        if !matches!(section.as_str(), "movies" | "episodes")
+            || values.iter().any(|(key, timestamp)| {
+                !matches!(key.as_str(), "watched_at" | "paused_at") || timestamp.trim().is_empty()
+            })
+        {
+            return Err(invalid_cursor("last_activities"));
+        }
+    }
+    Ok(activities)
+}
+
+fn saved_etags(raw: &Value) -> Result<&Map<String, Value>, ScrobbleClientError> {
+    let etags = raw
+        .as_object()
+        .ok_or_else(|| invalid_cursor("last_etags"))?;
+    for (path, value) in etags {
+        if path.trim().is_empty()
+            || value.as_str().is_none_or(|tag| {
+                tag.trim().is_empty() || reqwest::header::HeaderValue::from_str(tag).is_err()
+            })
+        {
+            return Err(invalid_cursor("last_etags"));
+        }
+    }
+    Ok(etags)
+}
+
 fn saved_activity<'a>(
-    activities: &'a Map<String, Value>,
+    activities: &'a SavedActivities,
     section: &str,
     field: &str,
 ) -> Option<&'a str> {
-    activities
-        .get(section)
-        .and_then(|v| v.get(field))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    activities.get(section)?.get(field).map(String::as_str)
 }
 
 fn set_saved_activity(
-    activities: &mut Map<String, Value>,
+    activities: &mut SavedActivities,
     section: &str,
     field: &str,
     value: Option<&str>,
 ) {
-    let Some(ts) = value.filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let entry = activities
-        .entry(section.to_string())
-        .or_insert_with(|| json!({}));
-    if !entry.is_object() {
-        *entry = json!({});
-    }
-    if let Some(obj) = entry.as_object_mut() {
-        obj.insert(field.to_string(), json!(ts));
+    if let Some(ts) = value.filter(|s| !s.is_empty()) {
+        activities
+            .entry(section.to_owned())
+            .or_default()
+            .insert(field.to_owned(), ts.to_owned());
     }
 }
 
@@ -1354,6 +1338,29 @@ fn replace_etags_for_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_cursors_never_get_replaced_by_a_fresh_sync() {
+        let raw = json!({"movies": {"watched_at": "2026-12-21T03:00:00Z"}});
+        assert_eq!(json!(saved_activities(&raw).unwrap()), raw);
+        for invalid in [
+            json!([]),
+            json!({"movies":null}),
+            json!({"movies":{"paused_at":true}}),
+            json!({"shows":{}}),
+            json!({"episodes":{"unknown":"opaque"}}),
+        ] {
+            assert!(saved_activities(&invalid).is_err());
+        }
+        for invalid in [
+            json!(null),
+            json!({"path":false}),
+            json!({"path":"a\nb"}),
+            json!({"path":""}),
+        ] {
+            assert!(saved_etags(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn incremental_category_check_respects_force_full_and_activity_changes() {

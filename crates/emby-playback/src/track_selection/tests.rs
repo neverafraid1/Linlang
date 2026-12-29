@@ -572,7 +572,10 @@ fn cross_episode_fingerprint_matches_across_index_shift_and_episode_rename() {
         selection: serde_json::to_value(&fp).unwrap(),
         updated_at: Utc::now(),
     }];
-    let remembered = RememberedTracks::from_rows(&rows);
+    let remembered = RememberedTracks::from_rows(&[9], &rows)
+        .unwrap()
+        .remove(&9)
+        .unwrap();
     let prefs = default_effective_prefs();
 
     let selected = select_default_tracks(&ep2_streams, ep2_path, &prefs, &remembered, None, None);
@@ -918,5 +921,23 @@ fn remembered_track_rejects_language_and_variant_conflicts_with_generic_titles()
         )
         .subtitle_index,
         None
+    );
+}
+
+#[test]
+fn track_overrides_must_not_lose_invalid_values() {
+    for bad in [
+        json!({"SubtitleMode":"wat"}),
+        json!({"RememberSubtitleSelections":"true"}),
+        json!({"LinlangAudioLanguageOrder":["eng","eng"]}),
+        json!({"LinlangSubtitleLanguageOrder":["jpn",true]}),
+    ] {
+        assert!(validate_user_tracks(&bad).is_err());
+    }
+    assert!(
+        validate_user_tracks(
+            &json!({"LinlangAudioLanguageOrder":null,"SubtitleMode":"OnlyForced"})
+        )
+        .is_ok()
     );
 }

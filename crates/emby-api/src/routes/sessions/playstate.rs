@@ -242,31 +242,34 @@ pub(super) async fn update_user_data(
     let user_id = parse_user_uuid(&user_id_str)?;
     let item_id = parse_session_media_id(&state, &item_id_str).await?;
     require_user_scope(&auth, user_id, "update")?;
-    let explicit_played = body.get("Played").and_then(|value| value.as_bool());
-    let playback_position = body
-        .get("PlaybackPositionTicks")
-        .and_then(|value| value.as_i64())
-        .unwrap_or(0)
-        .max(0);
-    let play_count = body
-        .get("PlayCount")
-        .and_then(|value| value.as_i64())
-        .and_then(|value| i32::try_from(value).ok())
-        .map(|count| count.max(0));
-
+    let change = parse_user_data_change(&body)?;
     state
         .playback
         .clone()
-        .change_user_data(
-            caller(&auth),
-            user_id,
-            item_id,
-            UserDataChange::Update {
-                position: playback_position,
-                played: explicit_played,
-                play_count,
-            },
-        )
+        .change_user_data(caller(&auth), user_id, item_id, change)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) fn parse_user_data_change(body: &Value) -> ApiResult<UserDataChange> {
+    let fields = body
+        .as_object()
+        .ok_or_else(|| ApiError::ValidationError("Expected a UserData object".into()))?;
+    let invalid = |name: &str| ApiError::ValidationError(format!("Invalid {name}"));
+    let number = |name: &str| {
+        fields
+            .get(name)
+            .map(|value| value.as_i64().ok_or_else(|| invalid(name)))
+            .transpose()
+    };
+    Ok(UserDataChange::Update {
+        played: fields
+            .get("Played")
+            .map(|value| value.as_bool().ok_or_else(|| invalid("Played")))
+            .transpose()?,
+        position: number("PlaybackPositionTicks")?,
+        play_count: number("PlayCount")?
+            .map(|count| i32::try_from(count.max(0)).map_err(|_| invalid("PlayCount")))
+            .transpose()?,
+    })
 }

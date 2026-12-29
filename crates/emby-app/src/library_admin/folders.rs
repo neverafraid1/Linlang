@@ -4,13 +4,12 @@ use crate::error::{AppError, AppResult};
 use emby_core::state::{FsEvent, FsEventKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
 
 use crate::library_helpers::{
-    create_library_options, duplicate_locations, options_with_path_infos, stored_path_info,
-    updated_library_options, validate_library_paths,
-};
-use crate::library_helpers::{
-    update_path_info, validate_added_library_path, virtual_folder_library_options,
+    create_library_options, library_paths, options_with_path_infos, stored_path_info,
+    stored_path_infos, update_path_info, updated_library_options, valid_mount_fields,
+    validate_added_library_path, validate_library_paths, virtual_folder_library_options,
 };
 #[cfg(test)]
 use emby_catalog::presentation::emby_date;
@@ -23,10 +22,8 @@ use emby_catalog::libraries::{collection_folder_items, library_primary_image_tag
 #[serde(rename_all = "PascalCase", default)]
 pub struct RefreshLibraryQuery {
     directory: Option<String>,
-    // Clients receive a library's stable public numeric ID. Accept UUIDs too
-    // for internal callers, then resolve both forms through the shared lookup.
-    // Deserializing directly as UUID used to silently discard a numeric ID and
-    // turn a single-library refresh into an accidental full refresh.
+    // Keep the original input so an invalid ID cannot turn a targeted
+    // refresh into an accidental full refresh.
     library_id: Option<String>,
 }
 
@@ -50,7 +47,7 @@ pub async fn refresh_library(state: &LibraryAdmin, query: RefreshLibraryQuery) -
         .await?;
     } else if let Some(directory) = directory {
         let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-        for library_id in libraries_for_media_path(&libraries, &directory) {
+        for library_id in libraries_for_media_path(&media_roots(&libraries)?, &directory) {
             enqueue_library_refresh(state, Some(library_id), directory.clone()).await?;
         }
     } else {
@@ -89,7 +86,7 @@ pub async fn media_updated(
     user_id: uuid::Uuid,
     body: Value,
 ) -> AppResult<()> {
-    let libraries = load_visible_libraries(state, user_id).await?;
+    let libraries = media_roots(&load_visible_libraries(state, user_id).await?)?;
 
     if let Some(updates) = body.get("Updates").and_then(|v| v.as_array()) {
         for update in updates {
@@ -132,23 +129,23 @@ fn media_update_kind(update_type: Option<&str>) -> FsEventKind {
     }
 }
 
+fn media_roots(libraries: &[emby_db::models::LibraryRow]) -> AppResult<Vec<(i64, Vec<String>)>> {
+    libraries
+        .iter()
+        .filter(|library| !library.is_virtual())
+        .map(|library| Ok((library.id, library_paths(library)?)))
+        .collect()
+}
+
 fn libraries_for_media_path(
-    libraries: &[emby_db::models::LibraryRow],
+    libraries: &[(i64, Vec<String>)],
     media_path: &std::path::Path,
 ) -> Vec<i64> {
-    let mut matches = std::collections::HashSet::new();
-    for library in libraries {
-        let Some(paths) = library.paths.as_array() else {
-            continue;
-        };
-        if paths.iter().filter_map(Value::as_str).any(|root| {
-            let root = root.trim();
-            !root.is_empty() && media_path.starts_with(std::path::Path::new(root))
-        }) {
-            matches.insert(library.id);
-        }
-    }
-    let mut matches: Vec<_> = matches.into_iter().collect();
+    let mut matches = libraries
+        .iter()
+        .filter(|(_, paths)| paths.iter().any(|root| media_path.starts_with(root)))
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
     matches.sort_unstable();
     matches
 }
@@ -164,54 +161,31 @@ pub async fn get_physical_paths(state: &LibraryAdmin) -> AppResult<Vec<String>> 
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
     let mut paths: Vec<String> = Vec::new();
     for lib in &libs {
-        if let Some(arr) = lib.paths.as_array() {
-            for p in arr {
-                if let Some(s) = p.as_str() {
-                    paths.push(s.to_string());
-                }
-            }
-        }
+        paths.extend(library_paths(lib)?);
     }
     Ok(paths)
 }
 
 pub async fn get_selectable_folders(state: &LibraryAdmin) -> AppResult<Vec<Value>> {
     let libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    let items: Vec<Value> = libs
-        .iter()
+    libs.iter()
         .map(|lib| {
-            let sub_folders: Vec<Value> = lib
-                .paths
-                .as_array()
-                .map(|paths| {
-                    paths
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, path)| {
-                            let path = path.as_str()?;
-                            Some(json!({
-                                "Name": std::path::Path::new(path)
-                                    .file_name()
-                                    .and_then(|v| v.to_str())
-                                    .unwrap_or(path),
-                                "Id": format!("{}:{idx}", lib.id),
-                                "Path": path,
-                                "IsUserAccessConfigurable": true,
-                            }))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            json!({
+            let paths = library_paths(lib)?;
+            let sub_folders: Vec<_> = paths.iter().enumerate().map(|(idx,path)| json!({
+            "Name": std::path::Path::new(path).file_name().and_then(|v| v.to_str()).unwrap_or(path),
+            "Id": format!("{}:{idx}", lib.id),
+            "Path": path,
+            "IsUserAccessConfigurable": true,
+        })).collect();
+            Ok(json!({
                 "Name": lib.name,
                 "Id": lib.id.to_string(),
                 "Guid": lib.id.to_string(),
                 "SubFolders": sub_folders,
                 "IsUserAccessConfigurable": true,
-            })
+            }))
         })
-        .collect();
-    Ok(items)
+        .collect()
 }
 
 async fn build_virtual_folder_items(state: &LibraryAdmin) -> AppResult<Vec<Value>> {
@@ -239,18 +213,11 @@ async fn build_virtual_folder_items(state: &LibraryAdmin) -> AppResult<Vec<Value
         folder.insert("Id".into(), json!(lib.id.to_string()));
         folder.insert("Guid".into(), json!(lib.id.to_string()));
         folder.insert("CollectionType".into(), json!(lib.r#type));
-        folder.insert(
-            "Locations".into(),
-            json!(
-                lib.paths
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
-                    .unwrap_or_default()
-            ),
-        );
+        let (paths, infos) = library_locations(lib)?;
+        folder.insert("Locations".into(), json!(paths));
         folder.insert(
             "LibraryOptions".into(),
-            virtual_folder_library_options(&lib.options, &lib.r#type, &lib.paths),
+            virtual_folder_library_options(&lib.options, &lib.r#type, &infos),
         );
         folder.insert("ItemId".into(), json!(lib.id.to_string()));
         if lib.is_virtual() || emby_db::repo::libraries::is_boxsets_library(lib) {
@@ -317,15 +284,26 @@ pub struct CreateVirtualFolderQuery {
     refresh_library: Option<bool>,
 }
 
+fn folder_name(value: Option<&str>) -> AppResult<&str> {
+    value
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| AppError::ValidationError("Name is required".into()))
+}
+
+fn library_options(body: &Value) -> AppResult<Option<&Value>> {
+    let options = body.get("LibraryOptions");
+    if let Some(value) = options {
+        crate::enhancements::validate_library_enhancements(value)?;
+    }
+    Ok(options)
+}
+
 pub async fn create_virtual_folder(
     state: &LibraryAdmin,
     q: CreateVirtualFolderQuery,
     body: Value,
 ) -> AppResult<()> {
-    let name = q
-        .name
-        .or_else(|| body.get("Name").and_then(|v| v.as_str()).map(String::from))
-        .ok_or_else(|| AppError::ValidationError("Name is required".into()))?;
+    let name = folder_name(q.name.as_deref().or_else(|| body.get("Name")?.as_str()))?;
     let collection_type = q
         .collection_type
         .or_else(|| {
@@ -344,18 +322,16 @@ pub async fn create_virtual_folder(
             "合集媒体库不支持管理物理目录".into(),
         ));
     }
+    let supplied = library_options(&body)?;
+    let options = create_library_options(supplied, &collection_type);
+    let infos = stored_path_infos(&paths, &options)
+        .ok_or_else(|| AppError::ValidationError("PathInfos must match Paths".into()))?;
     validate_library_paths(&paths).await?;
-    let options = options_with_path_infos(
-        &create_library_options(body.get("LibraryOptions"), &collection_type),
-        paths
-            .iter()
-            .map(|path| stored_path_info(path, None))
-            .collect(),
-    );
+    let options = options_with_path_infos(&options, infos);
     let refresh_library = refresh_requested(q.refresh_library, &body);
     let id = emby_db::repo::libraries::insert(
         &state.db,
-        &name,
+        name,
         &collection_type,
         &json!(paths),
         &options,
@@ -393,28 +369,26 @@ pub async fn delete_virtual_folder(
 
 pub async fn rename_virtual_folder(state: &LibraryAdmin, body: Value) -> AppResult<()> {
     let id_str = body_id_string(&body).ok_or(AppError::InvalidMediaId)?;
+    let new_name = folder_name(body.get("NewName").and_then(Value::as_str))?;
     let library = virtual_folder_by_id(state, &id_str).await?;
-    if let Some(new_name) = body.get("NewName").and_then(Value::as_str) {
-        if let Some(id) = library
-            .virtual_library_config()?
-            .and_then(|config| config.external_list_id)
-        {
-            use crate::external_lists::{ListAction, execute};
-            execute(
-                state,
-                ListAction::RenameLibrary {
-                    id,
-                    library_id: library.id,
-                    name: new_name,
-                },
-            )
-            .await?;
-        } else {
-            emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None)
-                .await?;
-            state.media_cache.invalidate_media_read_cache().await;
-            state.indexing.notify_library_watchers();
-        }
+    if let Some(id) = library
+        .virtual_library_config()?
+        .and_then(|config| config.external_list_id)
+    {
+        use crate::external_lists::{ListAction, execute};
+        execute(
+            state,
+            ListAction::RenameLibrary {
+                id,
+                library_id: library.id,
+                name: new_name,
+            },
+        )
+        .await?;
+    } else {
+        emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
+        state.media_cache.invalidate_media_read_cache().await;
+        state.indexing.notify_library_watchers();
     }
     Ok(())
 }
@@ -425,41 +399,20 @@ enum PathAction {
     Update(Value),
 }
 
-/// PathInfos are positional. Never filter a malformed entry and shift its
-/// credentials to a different mount during a read-modify-write.
-fn locked_locations(library: &emby_db::models::LibraryRow) -> AppResult<(Vec<String>, Vec<Value>)> {
-    let invalid =
-        || AppError::InternalError(format!("Invalid stored paths for library {}", library.id));
-    let paths: Vec<String> =
-        serde_json::from_value(library.paths.clone()).map_err(|_| invalid())?;
-    if duplicate_locations(&paths) {
-        return Err(invalid());
-    }
-    let options = library.options.as_object().ok_or_else(invalid)?;
-    let infos = match options.get("PathInfos") {
-        Some(value) => value.as_array().ok_or_else(invalid)?.as_slice(),
-        None => &[],
-    };
-    // Empty PathInfos is the Emby default for libraries without mount metadata.
-    if infos.is_empty() {
-        let infos = paths.iter().map(|p| stored_path_info(p, None)).collect();
-        return Ok((paths, infos));
-    }
-    if infos.len() != paths.len()
-        || infos.iter().zip(&paths).any(|(info, path)| {
-            info.get("Path").and_then(Value::as_str) != Some(path.as_str())
-                || ["Username", "Password", "NetworkPath"].iter().any(|key| {
-                    info.get(*key)
-                        .is_some_and(|v| !v.is_string() && !v.is_null())
-                })
-        })
-    {
-        return Err(invalid());
-    }
-    Ok((paths, infos.to_vec()))
+fn library_locations(
+    library: &emby_db::models::LibraryRow,
+) -> AppResult<(Vec<String>, Vec<Value>)> {
+    let paths = library_paths(library)?;
+    let infos = stored_path_infos(&paths, &library.options).ok_or_else(|| {
+        AppError::InternalError(format!(
+            "Invalid stored PathInfos for library {}",
+            library.id
+        ))
+    })?;
+    Ok((paths, infos))
 }
 
-type LocationEdit = Option<(Option<Value>, Option<Value>)>;
+type LocationEdit = Option<(Option<Vec<String>>, Value)>;
 
 impl PathAction {
     fn validate_library(library: &emby_db::models::LibraryRow) -> AppResult<()> {
@@ -477,18 +430,26 @@ impl PathAction {
     }
     fn apply(&self, library: &emby_db::models::LibraryRow, path: &str) -> AppResult<LocationEdit> {
         Self::validate_library(library)?;
-        let (mut paths, mut infos) = locked_locations(library)?;
+        let (mut paths, mut infos) = library_locations(library)?;
+        if let Self::Add(Some(patch)) | Self::Update(patch) = self
+            && !valid_mount_fields(patch)
+        {
+            return Err(AppError::ValidationError("Invalid PathInfo field".into()));
+        }
         match self {
             Self::Add(info) => {
-                if paths.iter().any(|p| p == path) {
+                if paths.iter().any(|p| Path::new(p) == Path::new(path)) {
                     return Err(AppError::ValidationError("Duplicate library path".into()));
                 }
                 paths.push(path.to_owned());
                 infos.push(stored_path_info(path, info.as_ref()));
             }
             Self::Remove => {
-                paths.retain(|existing| existing != path);
-                infos.retain(|info| info["Path"] != path);
+                let Some(index) = paths.iter().position(|p| p == path) else {
+                    return Ok(None);
+                };
+                paths.remove(index);
+                infos.remove(index);
             }
             Self::Update(patch) => {
                 let Some(index) = paths.iter().position(|p| p == path) else {
@@ -497,10 +458,9 @@ impl PathAction {
                 update_path_info(&mut infos[index], patch);
             }
         }
-        let new_paths = (!matches!(self, Self::Update(_))).then(|| json!(paths));
         Ok(Some((
-            new_paths,
-            Some(options_with_path_infos(&library.options, infos)),
+            (!matches!(self, Self::Update(_))).then_some(paths),
+            options_with_path_infos(&library.options, infos),
         )))
     }
 }
@@ -517,8 +477,8 @@ async fn change_path(
         PathAction::validate_library(&library)?;
         validate_added_library_path(&path).await?;
     }
-    let scan = refresh.then(|| path.clone());
-    commit_locations(state, library.id, scan, move |locked| {
+    let removed = matches!(action, PathAction::Remove).then(|| path.clone());
+    commit_locations(state, library.id, removed, refresh, move |locked| {
         action.apply(locked, &path)
     })
     .await
@@ -527,22 +487,68 @@ async fn change_path(
 async fn commit_locations(
     state: &LibraryAdmin,
     id: i64,
-    refresh_path: Option<String>,
+    removed: Option<String>,
+    refresh: bool,
     edit: impl FnOnce(&emby_db::models::LibraryRow) -> AppResult<LocationEdit> + Send + 'static,
 ) -> AppResult<()> {
     let owner = state.clone();
     state
         .jobs
         .run_owned(async move {
+            // An earlier discovery can still insert files from its snapshot. Finish it
+            // before opening a transaction, in the same order as a scan or rename.
+            let mutation = if removed.is_some() {
+                Some(owner.indexing.library_scan_lock(id).lock_owned().await)
+            } else {
+                None
+            };
             let tx = emby_db::begin_tx(&owner.db).await?;
-            let changed = emby_db::repo::libraries::update_locked_with_tx(&tx, id, edit)
-                .await?
-                .ok_or(AppError::MissingObject)?;
+            let mut updated_paths = None;
+            let changed = emby_db::repo::libraries::update_locked_with_tx(&tx, id, |locked| {
+                let Some((paths, options)) = edit(locked)? else {
+                    return Ok::<_, AppError>(None);
+                };
+                if removed.is_some() && owner.indexing.is_library_import_active(id) {
+                    return Err(AppError::Conflict(
+                        "媒体库正在导入，请在导入完成后移除目录".into(),
+                    ));
+                }
+                updated_paths = paths;
+                Ok(Some((
+                    updated_paths.as_ref().map(|paths| json!(paths)),
+                    Some(options),
+                )))
+            })
+            .await?
+            .ok_or(AppError::MissingObject)?;
+            let detached = if let (Some(root), Some(retained)) = (&removed, &updated_paths) {
+                Some(
+                    emby_db::repo::items::detach_library_root(
+                        &tx,
+                        id,
+                        root,
+                        retained,
+                        owner.removals.events.has_deleted_webhook_subscribers(),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
             tx.commit().await?;
+            drop(mutation);
             if changed {
                 owner.indexing.notify_library_watchers();
-                owner.media_cache.invalidate_media_read_cache().await;
-                if let Some(path) = refresh_path {
+                if let Some((cleanup, summaries)) = detached {
+                    owner
+                        .removals
+                        .publish(&owner.db, &owner.media_cache, id, &cleanup, summaries)
+                        .await;
+                } else {
+                    owner.media_cache.invalidate_media_read_cache().await;
+                }
+                if refresh && let Some(path) = updated_paths.as_ref().and_then(|paths| paths.last())
+                {
                     enqueue_library_refresh(&owner, Some(id), path).await?;
                 }
             }
@@ -612,9 +618,10 @@ pub async fn update_virtual_folder_path(state: &LibraryAdmin, body: Value) -> Ap
     let info = body
         .get("PathInfo")
         .ok_or_else(|| required_path_error("path"))?;
-    let Some(path) = info.get("Path").and_then(Value::as_str) else {
-        return Ok(());
-    };
+    let path = info
+        .get("Path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| required_path_error("path"))?;
     change_path(
         state,
         &id,
@@ -628,15 +635,15 @@ pub async fn update_virtual_folder_path(state: &LibraryAdmin, body: Value) -> Ap
 pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppResult<()> {
     let id_str = body_id_string(&body).ok_or(AppError::InvalidMediaId)?;
     let library = virtual_folder_by_id(state, &id_str).await?;
-    let Some(options) = body.get("LibraryOptions").cloned() else {
+    let Some(options) = library_options(&body)?.cloned() else {
         return Ok(());
     };
-    commit_locations(state, library.id, None, move |locked| {
+    commit_locations(state, library.id, None, false, move |locked| {
         let persisted_options = updated_library_options(&options, &locked.r#type);
-        let (_, infos) = locked_locations(locked)?;
+        let (_, infos) = library_locations(locked)?;
         Ok(Some((
             None,
-            Some(options_with_path_infos(&persisted_options, infos)),
+            options_with_path_infos(&persisted_options, infos),
         )))
     })
     .await
@@ -649,7 +656,7 @@ mod tests {
         libraries_for_media_path, media_update_kind, options_with_path_infos, refresh_requested,
         update_path_info, updated_library_options, virtual_folder_library_options,
     };
-    use crate::library_helpers::{public_path_infos, stored_path_infos};
+    use crate::library_helpers::stored_path_infos;
     use chrono::{TimeZone, Timelike, Utc};
     use emby_core::state::FsEventKind;
     use emby_db::models::LibraryRow;
@@ -672,7 +679,7 @@ mod tests {
     #[test]
     fn fresh_library_options_use_embys_empty_provider_response_shape() {
         let persisted = create_library_options(None, "movies");
-        let response = virtual_folder_library_options(&persisted, "movies", &json!([]));
+        let response = virtual_folder_library_options(&persisted, "movies", &[]);
         let internal = emby_core::library_options::effective_library_options(&persisted, "movies");
 
         assert_eq!(response["TypeOptions"], json!([]));
@@ -685,7 +692,7 @@ mod tests {
     fn partial_library_options_update_uses_embys_fresh_option_shape() {
         let persisted =
             updated_library_options(&json!({ "EnableRealtimeMonitor": false }), "movies");
-        let response = virtual_folder_library_options(&persisted, "movies", &json!([]));
+        let response = virtual_folder_library_options(&persisted, "movies", &[]);
 
         assert_eq!(response["EnableRealtimeMonitor"], json!(false));
         assert_eq!(response["TypeOptions"], json!([]));
@@ -702,15 +709,24 @@ mod tests {
         let removed = PathAction::Remove.apply(&row, "/a")?;
         assert_eq!(
             removed,
-            Some((Some(json!(["/b"])), Some(json!({"PathInfos":[secret]}))))
+            Some((Some(vec!["/b".to_owned()]), json!({"PathInfos":[secret]})))
         );
         let renamed = PathAction::Update(json!({"NetworkPath":"mapped"})).apply(&row, "/b")?;
         let opts = renamed
-            .and_then(|(_, opts)| opts)
+            .map(|(_, opts)| opts)
             .ok_or(crate::AppError::MissingObject)?;
         assert_eq!(opts["PathInfos"][1]["Password"], "secret");
         assert_eq!(opts["PathInfos"][1]["Extra"], 1);
         assert!(PathAction::Add(None).apply(&row, "/b").is_err());
+        assert!(PathAction::Add(None).apply(&row, "/b/.").is_err());
+        let legacy = library(2, json!(["/a", "/a/"]));
+        assert_eq!(
+            PathAction::Remove.apply(&legacy, "/a/")?,
+            Some((
+                Some(vec!["/a".to_owned()]),
+                json!({"PathInfos":[{"Path":"/a"}]})
+            ))
+        );
         let duplicate = library(2, json!(["/a", "/a"]));
         assert!(PathAction::Remove.apply(&duplicate, "/a").is_err());
         assert!(
@@ -726,32 +742,57 @@ mod tests {
     }
 
     #[test]
-    fn media_path_infos_follow_locations_and_redact_credentials() {
-        let paths = vec!["/tmp".to_owned(), "/tmp".to_owned(), "/var".to_owned()];
+    fn media_path_infos_follow_locations_and_redact_credentials() -> crate::AppResult<()> {
+        let paths = vec!["/tmp".to_owned(), "/var".to_owned()];
         let options = json!({
             "PathInfos": [
-                { "Path": "/wrong", "NetworkPath": "//first", "Username": "user", "Password": "secret" },
-                { "Path": "/wrong" },
-                { "Path": "/wrong", "NetworkPath": "" }
+                { "Path": "/tmp", "NetworkPath": "//first", "Username": "user", "Password": "secret" },
+                { "Path": "/var", "NetworkPath": "" }
             ]
         });
-
-        let stored = stored_path_infos(&paths, &options);
-        assert_eq!(stored[0]["Path"], json!("/tmp"));
-        assert_eq!(stored[0]["Username"], json!("user"));
-        assert_eq!(stored[2]["NetworkPath"], json!(""));
+        let stored = stored_path_infos(&paths, &options).ok_or(crate::AppError::MissingObject)?;
+        assert_eq!(stored[0]["Username"], "user");
         assert_eq!(
-            json!(public_path_infos(&paths, &options)),
+            virtual_folder_library_options(&options, "movies", &stored)["PathInfos"],
             json!([
                 { "Path": "/tmp", "NetworkPath": "//first" },
-                { "Path": "/tmp" },
                 { "Path": "/var", "NetworkPath": "" }
             ])
         );
-
         let persisted = options_with_path_infos(&json!({ "Other": true }), stored);
-        assert_eq!(persisted["PathInfos"][1]["Path"], json!("/tmp"));
+        assert_eq!(persisted["PathInfos"], options["PathInfos"]);
         assert_eq!(persisted["Other"], json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn path_updates_reject_bad_credentials_and_never_reassign_them() -> crate::AppResult<()> {
+        let paths = vec!["/one".to_owned(), "/two".to_owned()];
+        let mut row = library(1, json!(paths));
+        assert!(PathAction::Remove.apply(&row, "/unknown")?.is_none());
+        for bad in [
+            json!({"Username": 42}),
+            json!({"Password": []}),
+            json!({"NetworkPath": false}),
+        ] {
+            assert!(
+                PathAction::Add(Some(bad.clone()))
+                    .apply(&row, "/three")
+                    .is_err()
+            );
+            assert!(PathAction::Update(bad).apply(&row, "/one").is_err());
+        }
+        for infos in [
+            json!([{"Path":"/two","Password":"secret"},{"Path":"/one"}]),
+            json!([{"Path":"/one"}]),
+            json!([{"Path":"/one","Password":42},{"Path":"/two"}]),
+            json!(null),
+        ] {
+            row.options = json!({"PathInfos": infos});
+            assert!(stored_path_infos(&paths, &row.options).is_none());
+            assert!(PathAction::Remove.apply(&row, "/two").is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -779,18 +820,18 @@ mod tests {
     }
 
     #[test]
-    fn media_update_path_targets_only_containing_libraries() {
+    fn media_update_path_targets_only_containing_libraries() -> crate::AppResult<()> {
         let movies = 10_i64;
         let shows = 11_i64;
         let duplicate_root = 12_i64;
-        let libraries = vec![
+        let libraries = super::media_roots(&[
             library(movies, json!(["/media/movies"])),
             library(shows, json!(["/media/shows"])),
             library(
                 duplicate_root,
                 json!(["/media/movies", "/media/movies/duplicates"]),
             ),
-        ];
+        ])?;
 
         assert_eq!(
             libraries_for_media_path(
@@ -807,6 +848,8 @@ mod tests {
             libraries_for_media_path(&libraries, std::path::Path::new("/unknown/file.mkv"))
                 .is_empty()
         );
+        assert!(super::media_roots(&[library(movies, json!(["/media", 42]))]).is_err());
+        Ok(())
     }
 
     #[test]

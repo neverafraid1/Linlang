@@ -5,13 +5,15 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     DerivePartialModel, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
     TransactionTrait,
-    sea_query::{Expr, LikeExpr, LockType},
+    sea_query::{Expr, LikeExpr, LockType, Query},
 };
 
 use super::{DbError, DbResult, JsonValue, PgPool, Uuid};
 use crate::{
     entities::{
+        images::{Column as ImgCol, Entity as Images},
         libraries::{Column as LibCol, Entity as Libraries},
+        media_entities::{Column as EntCol, Entity as MediaEntities},
         media_presentations::{Column as PresCol, Entity as MediaPresentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
@@ -69,6 +71,7 @@ impl Rename<'_> {
                     .and_then(JsonValue::as_str)
                     .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
                     && stream.get("IsExternal").and_then(JsonValue::as_bool) != Some(false)
+                    && stream.get("LinlangManaged").and_then(JsonValue::as_bool) != Some(true)
                     && let Some(path) = stream.get_mut("Path")
                 {
                     self.rewrite_json_path(path);
@@ -192,6 +195,7 @@ async fn apply_rename(
     let candidates = match rename {
         Rename::File { old, .. } => Condition::all().add(VerCol::Path.eq(old)),
         Rename::Directory { old, new } => {
+            rename_directory_images(tx, library_id, old, new).await?;
             rename_presentations(tx, library_id, old, new).await?;
             in_directory(VerCol::Path, old)
         }
@@ -207,10 +211,6 @@ async fn apply_rename(
         .all(tx)
         .await
         .map_err(orm_err)?;
-    if versions.is_empty() {
-        return Ok(RenamedPathOutcome::default());
-    }
-
     let mut affected_ids = Vec::new();
     let mut old_paths = HashSet::new();
     let mut new_paths = HashSet::new();
@@ -270,9 +270,14 @@ async fn apply_rename(
             return Err(err);
         }
     }
-    if !affected_ids.is_empty() {
-        rename_queued_paths(tx, &affected_ids, rename).await?;
-    }
+    let directory = match rename {
+        Rename::File { .. } => None,
+        Rename::Directory { old, .. } => Some(old),
+    };
+    edit_queued_paths(tx, library_id, &affected_ids, directory, |row| {
+        rewrite_queued_paths(row, rename)
+    })
+    .await?;
     Ok(RenamedPathOutcome {
         migrated_count: affected_ids.len(),
         affected_ids,
@@ -340,6 +345,58 @@ async fn update_renamed_versions(
     Ok(())
 }
 
+// A shared entity's poster may come from a secondary folder. Scope by the
+// image's own path and library, independently of the representative version.
+// Follow the same owner order as image edits before locking groups and files.
+async fn lock_image_owners(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    paths: &Condition,
+) -> DbResult<Vec<i64>> {
+    let owners = Query::select()
+        .column(ImgCol::EntityId)
+        .from(Images)
+        .cond_where(paths.clone())
+        .take();
+    MediaEntities::find()
+        .select_only()
+        .column(EntCol::Id)
+        .filter(EntCol::LibraryId.eq(library_id))
+        .filter(EntCol::Id.in_subquery(owners))
+        .order_by_asc(EntCol::Id)
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
+}
+
+async fn rename_directory_images(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    old: &str,
+    new: &str,
+) -> DbResult<()> {
+    let paths = in_directory(ImgCol::Path, old);
+    let ids = lock_image_owners(tx, library_id, &paths).await?;
+    if !ids.is_empty() {
+        Images::update_many()
+            .col_expr(
+                ImgCol::Path,
+                Expr::cust_with_values(
+                    "$1::text || substr(path, char_length($2::text) + 1)",
+                    [new, old],
+                ),
+            )
+            .filter(col_eq_any(ImgCol::EntityId, ids))
+            .filter(paths)
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
+}
+
 // A directory changes the matching hint once per group, before locking files.
 async fn rename_presentations(
     tx: &DatabaseTransaction,
@@ -386,14 +443,44 @@ struct QueuedPathQueryRow {
     image_paths: JsonValue,
 }
 
-async fn rename_queued_paths(
+async fn edit_queued_paths(
     tx: &DatabaseTransaction,
+    library_id: i64,
     ids: &[i64],
-    rename: Rename<'_>,
+    directory: Option<&str>,
+    edit: impl Fn(&mut QueuedPathQueryRow),
 ) -> DbResult<()> {
+    let mut targets = ids.to_vec();
+    if let Some(old) = directory {
+        // A synthetic season or series can collect companions from a second
+        // root. Its primary version need not be in the renamed directory.
+        let companion = Condition::any()
+            .add(in_directory(QueueCol::MediaPath, old))
+            .add(in_directory(QueueCol::NfoPath, old))
+            .add(Expr::cust_with_values(
+                "EXISTS (SELECT 1 FROM jsonb_array_elements_text(image_paths) AS img(path)
+                          WHERE starts_with(img.path, $1))",
+                [format!("{}/", old.trim_end_matches('/'))],
+            ));
+        let folders = MetadataScrapeQueue::find()
+            .select_only()
+            .column(QueueCol::VersionId)
+            .inner_join(MediaVersions)
+            .filter(VerCol::LibraryId.eq(library_id))
+            .filter(VerCol::IsSynthetic.eq(true))
+            .filter(companion)
+            .into_tuple::<i64>()
+            .all(tx)
+            .await
+            .map_err(orm_err)?;
+        targets.extend(folders);
+    }
+    if targets.is_empty() {
+        return Ok(());
+    }
     let queue = || {
         MetadataScrapeQueue::find()
-            .filter(col_eq_any(QueueCol::VersionId, ids.to_vec()))
+            .filter(col_eq_any(QueueCol::VersionId, targets.clone()))
             .order_by_asc(QueueCol::VersionId)
     };
 
@@ -432,16 +519,16 @@ async fn rename_queued_paths(
                 .await
                 .map_err(orm_err)?;
             for row in &mut rows {
-                rewrite_queued_paths(row, rename);
+                edit(row);
             }
             let payload = serde_json::to_value(rows)
-                .map_err(|e| DbError::InternalError(format!("serialize renamed paths: {e}")))?;
+                .map_err(|e| DbError::InternalError(format!("serialize queued paths: {e}")))?;
             // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset rewrites locked scrape queue paths in batches)
             let stmt = Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "UPDATE metadata_scrape_queue AS q
                     SET media_path = r.media_path, nfo_path = r.nfo_path,
-                        image_paths = COALESCE(r.image_paths, 'null'::jsonb),
+                        image_paths = r.image_paths,
                         updated_at = CURRENT_TIMESTAMP
                    FROM jsonb_to_recordset($1::jsonb) AS r(
                        version_id bigint, media_path text, nfo_path text, image_paths jsonb
@@ -455,7 +542,7 @@ async fn rename_queued_paths(
         return Ok(());
     }
     Err(DbError::InternalError(
-        "Scrape queue membership changed repeatedly while renaming paths".into(),
+        "Scrape queue membership changed repeatedly while editing paths".into(),
     ))
 }
 
@@ -473,6 +560,54 @@ fn rewrite_queued_paths(row: &mut QueuedPathQueryRow, rename: Rename<'_>) {
             rename.rewrite_json_path(image);
         }
     }
+}
+
+/// A shared parent can still point at an old folder, image or queued sidecar.
+/// Drop those references only. The next scan chooses a remaining folder.
+pub(super) async fn detach_directory_links(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    root: &str,
+    retained: &[String],
+) -> DbResult<()> {
+    fn detached(col: impl ColumnTrait, root: &str, retained: &[String]) -> Condition {
+        let mut paths = in_directory(col, root);
+        for keep in retained
+            .iter()
+            .filter(|dir| Path::new(dir).starts_with(root))
+        {
+            paths = paths.add(in_directory(col, keep).not());
+        }
+        paths
+    }
+    let paths = detached(ImgCol::Path, root, retained);
+    let owners = lock_image_owners(tx, library_id, &paths).await?;
+    crate::repo::images::detach_local_images(tx, owners, paths).await?;
+    MediaVersions::update_many()
+        .col_expr(VerCol::Path, Expr::val(Option::<String>::None))
+        .col_expr(VerCol::DateModified, Expr::current_timestamp())
+        .filter(VerCol::LibraryId.eq(library_id))
+        .filter(VerCol::IsSynthetic.eq(true))
+        .filter(detached(VerCol::Path, root, retained))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
+
+    let removed = |path: &str| {
+        let path = Path::new(path);
+        path.starts_with(root) && !retained.iter().any(|dir| path.starts_with(dir))
+    };
+    edit_queued_paths(tx, library_id, &[], Some(root), |row| {
+        for path in [&mut row.media_path, &mut row.nfo_path] {
+            if path.as_deref().is_some_and(removed) {
+                *path = None;
+            }
+        }
+        if let Some(images) = row.image_paths.as_array_mut() {
+            images.retain(|entry| !entry.as_str().is_some_and(removed));
+        }
+    })
+    .await
 }
 
 /// Update the stored path on a version row (e.g. binding a synthetic Series or

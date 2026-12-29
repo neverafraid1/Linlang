@@ -33,12 +33,38 @@ pub enum SourceChange {
 
 impl SourceChange {
     pub fn for_strm(old: Option<&str>, target: &str) -> Self {
-        fn asset(path: &str) -> &str {
-            if path.contains("://") {
-                path.split(['?', '#']).next().unwrap_or(path)
-            } else {
-                path
+        fn asset(path: &str) -> (&str, Vec<&str>) {
+            if !path.contains("://") {
+                return (path, Vec::new());
             }
+            let url = path.split_once('#').map_or(path, |(url, _)| url);
+            let Some((base, query)) = url.split_once('?') else {
+                return (url, Vec::new());
+            };
+            // Query parameters may choose the asset or edition. Only explicit
+            // authorization metadata can rotate without invalidating probes.
+            let params = query
+                .split('&')
+                .filter(|part| {
+                    let key = part.split_once('=').map_or(*part, |(key, _)| key);
+                    !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "sig"
+                            | "sign"
+                            | "signature"
+                            | "token"
+                            | "access_token"
+                            | "exp"
+                            | "expires"
+                            | "x-amz-signature"
+                            | "x-amz-date"
+                            | "x-amz-expires"
+                            | "x-amz-credential"
+                            | "x-amz-security-token"
+                    )
+                })
+                .collect();
+            (base, params)
         }
         match old.map(str::trim).filter(|s| !s.is_empty()) {
             Some(previous) if previous == target => Self::Unchanged,

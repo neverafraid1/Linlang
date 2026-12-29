@@ -34,6 +34,7 @@ mod accounts;
 pub use accounts::ScrobbleAccounts;
 #[derive(Clone)]
 pub struct ScrobbleContext {
+    pub(crate) jobs: crate::runtime::JobRuntime,
     pub(crate) db: emby_db::PgPool,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
     pub(crate) authorization: emby_catalog::AuthorizationCache,
@@ -48,10 +49,15 @@ impl ScrobbleContext {
             authorization: &self.authorization,
         }
     }
-    pub(super) fn sync_scrobble_active_users(
-        &self,
-        user_ids: impl IntoIterator<Item = uuid::Uuid>,
-    ) {
+    fn set_user_active(&self, user_id: uuid::Uuid, active: bool) {
+        if active {
+            self.scrobble_active_users.entry(user_id).or_default();
+        } else {
+            self.scrobble_active_users.remove(&user_id);
+        }
+    }
+
+    fn sync_scrobble_active_users(&self, user_ids: impl IntoIterator<Item = uuid::Uuid>) {
         let next: std::collections::HashSet<uuid::Uuid> = user_ids.into_iter().collect();
         self.scrobble_active_users
             .retain(|uid, _| next.contains(uid));

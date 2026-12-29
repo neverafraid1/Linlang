@@ -215,49 +215,40 @@ pub async fn prune_missing_files_for_entity(pool: &PgPool, entity_id: i64) -> Db
         .collect()
         .await;
 
-    if missing.is_empty() {
+    delete_missing_file_records(
+        pool,
+        "Entity",
+        entity_id,
+        missing.into_iter().map(|row| (row.id, row.path)),
+    )
+    .await
+}
+
+/// Recheck all observed slots under one owner lock and compact each affected
+/// image type once, whether the caller was a list request or a scraper.
+pub async fn delete_missing_file_records(
+    pool: &PgPool,
+    owner_type: &str,
+    owner_id: i64,
+    missing: impl IntoIterator<Item = (i64, String)>,
+) -> DbResult<u64> {
+    use sea_orm::Iden;
+    let owner = owner_column(owner_type)?.to_string();
+    let (image_ids, paths): (Vec<_>, Vec<_>) = missing.into_iter().unzip();
+    if image_ids.is_empty() {
         return Ok(0);
     }
-
-    let (image_ids, paths): (Vec<_>, Vec<_>) =
-        missing.into_iter().map(|row| (row.id, row.path)).unzip();
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let owner_exists = lock_image_owner_exists(&tx, "Entity", entity_id).await?;
+    let owner_exists = lock_image_owner_exists(&tx, owner_type, owner_id).await?;
     // arch-guard: allow-raw-sql(PostgreSQL DELETE USING paired UNNEST arrays rechecks each observed id and path atomically)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        "DELETE FROM images i USING UNNEST($1::bigint[], $2::text[]) AS missing(id, path)
-         WHERE i.id = missing.id AND i.path = missing.path AND i.entity_id = $3 RETURNING i.image_type",
-        [image_ids.into(), paths.into(), entity_id.into()],
+        format!("DELETE FROM images i USING UNNEST($1::bigint[], $2::text[]) AS missing(id, path)
+         WHERE i.id = missing.id AND i.path = missing.path AND i.{owner} = $3 RETURNING i.image_type"),
+        [image_ids.into(), paths.into(), owner_id.into()],
     );
     let types = string_column(tx.query_all_raw(stmt).await.map_err(orm_err)?)?;
     let removed = types.len() as u64;
-    if owner_exists {
-        finish_image_deletion(&tx, "Entity", entity_id, types).await?;
-    }
-    tx.commit().await.map_err(orm_err)?;
-    Ok(removed)
-}
-
-/// Delete one image record after its file was observed missing at request time.
-pub async fn delete_missing_file_record(
-    pool: &PgPool,
-    image_id: i64,
-    observed_path: &str,
-    owner_type: &str,
-    owner_id: i64,
-) -> DbResult<bool> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let owner_exists = lock_image_owner_exists(&tx, owner_type, owner_id).await?;
-    let types = delete_returning(
-        &tx,
-        owner_filter(owner_type, owner_id)?
-            .add(Col::Id.eq(image_id))
-            .add(Col::Path.eq(observed_path)),
-        Col::ImageType,
-    )
-    .await?;
-    let removed = !types.is_empty();
     if owner_exists {
         finish_image_deletion(&tx, owner_type, owner_id, types).await?;
     }
@@ -350,36 +341,86 @@ async fn finish_image_deletion(
     if types.is_empty() {
         return Ok(());
     }
-    let filter = owner_filter(owner_type, owner_id)?.add(col_eq_any(Col::ImageType, types));
-    compact_indices(tx, filter, Col::Id, Col::ImageType, Col::ImageIndex).await
+    let owner = owner_column(owner_type)?;
+    let filter = Condition::all()
+        .add(owner.eq(owner_id))
+        .add(col_eq_any(Col::ImageType, types));
+    compact_indices(tx, filter, owner, Col::Id, Col::ImageType, Col::ImageIndex).await
 }
 
-// Each move takes an already vacated slot. A single owner lock covers both the
-// ordered read and all writes, including for sparse explicitly numbered uploads.
+/// Only unregister local files under the removed root. The caller has locked
+/// their surviving owners. Never send these paths to filesystem cleanup.
+pub(super) async fn detach_local_images(
+    tx: &DatabaseTransaction,
+    owners: Vec<i64>,
+    paths: Condition,
+) -> DbResult<()> {
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let delete = Query::delete()
+        .from_table(Images)
+        .and_where(col_eq_any(Col::EntityId, owners))
+        .cond_where(paths)
+        .returning(Query::returning().columns([Col::EntityId, Col::ImageType]))
+        .take();
+    let mut affected = BTreeMap::<String, Vec<i64>>::new();
+    for row in tx.query_all(&delete).await.map_err(orm_err)? {
+        let (id, kind) = row
+            .try_get_many_by_index::<(i64, String)>()
+            .map_err(orm_err)?;
+        affected.entry(kind).or_default().push(id);
+    }
+    if affected.is_empty() {
+        return Ok(());
+    }
+    let mut slots = Condition::any();
+    for (kind, ids) in affected {
+        slots = slots.add(
+            Condition::all()
+                .add(Col::ImageType.eq(kind))
+                .add(col_eq_any(Col::EntityId, ids)),
+        );
+    }
+    compact_indices(
+        tx,
+        slots,
+        Col::EntityId,
+        Col::Id,
+        Col::ImageType,
+        Col::ImageIndex,
+    )
+    .await
+}
+
+// Compute the dense positions for each affected owner and type in one read.
+// Move slots in ascending order so the unique index never sees a collision.
 async fn compact_indices<C: ColumnTrait>(
     tx: &DatabaseTransaction,
     filter: Condition,
+    owner: C,
     id: C,
     kind: C,
     index: C,
 ) -> DbResult<()> {
     let query = Query::select()
-        .columns([id, kind, index])
+        .columns([id, index])
+        .expr(Expr::cust_with_exprs(
+            "ROW_NUMBER() OVER (PARTITION BY $1, $2 ORDER BY $3) - 1",
+            [owner.into_expr(), kind.into_expr(), index.into_expr()],
+        ))
         .from(id.entity_name())
         .cond_where(filter)
+        .order_by(owner, sea_orm::Order::Asc)
         .order_by(kind, sea_orm::Order::Asc)
         .order_by(index, sea_orm::Order::Asc)
         .take();
-    let mut previous = None;
-    let mut slot = 0_i32;
     for row in tx.query_all(&query).await.map_err(orm_err)? {
-        let (image_id, image_type, current): (i64, String, i32) =
+        let (image_id, current, target): (i64, i32, i64) =
             row.try_get_many_by_index().map_err(orm_err)?;
-        if previous.as_ref() != Some(&image_type) {
-            previous = Some(image_type);
-            slot = 0;
-        }
-        if slot != current {
+        if i64::from(current) != target {
+            let slot = i32::try_from(target)
+                .map_err(|_| DbError::ValidationError("Too many images".into()))?;
             let update = Query::update()
                 .table(id.entity_name())
                 .value(index, slot)
@@ -387,9 +428,6 @@ async fn compact_indices<C: ColumnTrait>(
                 .take();
             tx.execute(&update).await.map_err(orm_err)?;
         }
-        slot = slot
-            .checked_add(1)
-            .ok_or_else(|| DbError::ValidationError("Too many images".into()))?;
     }
     Ok(())
 }
@@ -646,7 +684,7 @@ async fn move_image_index_tx(
     image_type: &str,
     from: i32,
     to: i32,
-) -> DbResult<u64> {
+) -> DbResult<()> {
     let result = Images::update_many()
         .col_expr(Col::ImageIndex, Expr::val(to))
         .filter(owner_images(owner_type, owner_id, image_type)?)
@@ -654,7 +692,12 @@ async fn move_image_index_tx(
         .exec(tx)
         .await
         .map_err(orm_err)?;
-    Ok(result.rows_affected)
+    if result.rows_affected != 1 {
+        return Err(DbError::ValidationError(
+            "Image slot changed during swap".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub async fn swap_owner_image_index(
@@ -670,22 +713,35 @@ pub async fn swap_owner_image_index(
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
-    let temp_index = next_image_index(
-        &tx,
-        owner_images(owner_type, owner_id, image_type)?,
-        Col::ImageIndex,
-    )
-    .await?;
-    let updated =
-        move_image_index_tx(&tx, owner_type, owner_id, image_type, index, temp_index).await?;
-    if updated == 0 {
+    let slots = Images::find()
+        .select_only()
+        .column(Col::ImageIndex)
+        .filter(owner_images(owner_type, owner_id, image_type)?)
+        .order_by_asc(Col::ImageIndex)
+        .into_tuple::<i32>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    if !slots.contains(&index) || !slots.contains(&new_index) {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     }
     if index != new_index {
-        move_image_index_tx(&tx, owner_type, owner_id, image_type, new_index, index).await?;
+        // Both endpoints must exist. Use the first gap for the swap so a
+        // sparse explicit upload at i32::MAX cannot break other reorders.
+        let mut spare = 0_i32;
+        for slot in slots {
+            if slot != spare {
+                break;
+            }
+            spare = spare
+                .checked_add(1)
+                .ok_or_else(|| DbError::ValidationError("Too many images".into()))?;
+        }
+        move_image_index_tx(&tx, owner_type, owner_id, image_type, new_index, spare).await?;
+        move_image_index_tx(&tx, owner_type, owner_id, image_type, index, new_index).await?;
+        move_image_index_tx(&tx, owner_type, owner_id, image_type, spare, index).await?;
     }
-    move_image_index_tx(&tx, owner_type, owner_id, image_type, temp_index, new_index).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(true)
 }
@@ -750,13 +806,59 @@ pub async fn get_owner_image_path_and_tag(
     image_type: &str,
     image_index: i32,
 ) -> DbResult<Option<(String, String)>> {
+    owner_image_path_and_tag_on(&orm_db(pool), owner_type, owner_id, image_type, image_index).await
+}
+
+/// Serialize with uploads and deletions even when the requested slot is empty.
+pub async fn lock_owner_image_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_id: i64,
+    image: &StagedImage,
+) -> DbResult<Option<(String, String)>> {
+    lock_image_owner(tx.conn(), owner_type, owner_id).await?;
+    owner_image_path_and_tag_on(
+        tx.conn(),
+        owner_type,
+        owner_id,
+        &image.image_type,
+        image.image_index,
+    )
+    .await
+}
+
+/// Publish under the owner lock acquired by [`lock_owner_image_tx`].
+pub async fn replace_locked_owner_image_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_id: i64,
+    image: &StagedImage,
+) -> DbResult<()> {
+    insert_image_at(
+        tx.conn(),
+        owner_type,
+        owner_id,
+        image,
+        Some(image.image_index),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn owner_image_path_and_tag_on(
+    db: &impl ConnectionTrait,
+    owner_type: &str,
+    owner_id: i64,
+    image_type: &str,
+    image_index: i32,
+) -> DbResult<Option<(String, String)>> {
     Images::find()
         .select_only()
         .columns([Col::Path, Col::Tag])
         .filter(owner_images(owner_type, owner_id, image_type)?)
         .filter(Col::ImageIndex.eq(image_index))
         .into_tuple::<(String, String)>()
-        .one(&orm_db(pool))
+        .one(db)
         .await
         .map_err(orm_err)
 }
@@ -767,10 +869,7 @@ async fn next_image_index(
     column: impl ColumnTrait,
 ) -> DbResult<i32> {
     let query = Query::select()
-        .expr(Func::coalesce([
-            Func::max(Expr::col(column)).add(1),
-            Expr::val(0),
-        ]))
+        .expr(Func::max(Expr::col(column)))
         .from(column.entity_name())
         .cond_where(filter)
         .to_owned();
@@ -778,8 +877,11 @@ async fn next_image_index(
         .await
         .map_err(orm_err)?
         .ok_or_else(|| orm_err(sea_orm::DbErr::RecordNotFound("image index".into())))?
-        .try_get_by_index(0)
-        .map_err(orm_err)
+        .try_get_by_index::<Option<i32>>(0)
+        .map_err(orm_err)?
+        .unwrap_or(-1)
+        .checked_add(1)
+        .ok_or_else(|| DbError::ValidationError("No available image index".into()))
 }
 
 /// Passing None appends under the owner lock. Explicit indices replace only that slot.
@@ -866,6 +968,92 @@ pub async fn publish_scraped_image(
     Ok(allowed)
 }
 
+/// Publish only changed local files. Read slots under the same owner lock as
+/// manual reorder and deletion; all file I/O has already completed.
+pub async fn publish_local_images(
+    pool: &PgPool,
+    entity_id: i64,
+    images: &[StagedImage],
+    replacements: &[std::path::PathBuf],
+) -> DbResult<Option<(HashMap<String, String>, Vec<String>)>> {
+    if images.is_empty() {
+        return Ok(None);
+    }
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    lock_image_owner(&tx, "Entity", entity_id).await?;
+    if !accepts_scraped_images(&tx, "Entity", entity_id).await? {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(None);
+    }
+    let rows = Images::find()
+        .select_only()
+        .columns([Col::ImageType, Col::ImageIndex, Col::Path, Col::Tag])
+        .filter(Col::EntityId.eq(entity_id))
+        .order_by_asc(Col::ImageIndex)
+        .into_tuple::<(String, i32, String, String)>()
+        .all(&tx)
+        .await
+        .map_err(orm_err)?;
+    let mut tags = HashMap::new();
+    let mut backdrops = Vec::new();
+    for (kind, index, path, tag) in rows {
+        if kind == "Backdrop" {
+            backdrops.push((index, path, tag));
+        } else if index == 0 {
+            tags.insert(kind, tag);
+        }
+    }
+    let mut changed = false;
+    for image in images {
+        let index = if image.image_type == "Backdrop" {
+            let Some(index) = local_backdrop_slot(&mut backdrops, image)? else {
+                continue;
+            };
+            index
+        } else {
+            if let Some(tag) = tags.get(&image.image_type)
+                && (*tag == image.tag
+                    || !replacements
+                        .iter()
+                        .any(|path| path == std::path::Path::new(&image.path)))
+            {
+                continue;
+            }
+            tags.insert(image.image_type.clone(), image.tag.clone());
+            0
+        };
+        insert_image_at(&tx, "Entity", entity_id, image, Some(index)).await?;
+        changed = true;
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok(changed.then(|| (tags, backdrops.into_iter().map(|(_, _, tag)| tag).collect())))
+}
+
+fn local_backdrop_slot(
+    slots: &mut Vec<(i32, String, String)>,
+    image: &StagedImage,
+) -> DbResult<Option<i32>> {
+    if let Some((index, _, tag)) = slots.iter_mut().find(|(_, path, _)| *path == image.path) {
+        if *tag == image.tag {
+            return Ok(None);
+        }
+        tag.clone_from(&image.tag);
+        return Ok(Some(*index));
+    }
+    // A local copy of downloaded artwork shares its SHA-256 digest, shortened
+    // to 16 hex digits by the scanner. Do not append a duplicate of that blob.
+    if slots.iter().any(|(_, _, tag)| tag.starts_with(&image.tag)) {
+        return Ok(None);
+    }
+    let index = slots
+        .last()
+        .map_or(-1, |slot| slot.0)
+        .checked_add(1)
+        .ok_or_else(|| DbError::ValidationError("No available image index".into()))?;
+    slots.push((index, image.path.clone(), image.tag.clone()));
+    Ok(Some(index))
+}
+
 async fn insert_image_at(
     tx: &DatabaseTransaction,
     owner_type: &str,
@@ -895,6 +1083,9 @@ async fn insert_image_at(
             OnConflict::columns([owner, Col::ImageType, Col::ImageIndex])
                 .target_and_where(Expr::col(owner).is_not_null())
                 .update_columns([
+                    // A replacement is a new image even when repairing the same
+                    // path. Missing-file cleanup acts only on the observed ID.
+                    Col::Id,
                     Col::Path,
                     Col::Tag,
                     Col::Width,
@@ -1017,6 +1208,7 @@ async fn compact_user_image_indices(
     compact_indices(
         tx,
         user_images_filter(user_id, image_type),
+        UserCol::UserId,
         UserCol::Id,
         UserCol::ImageType,
         UserCol::ImageIndex,

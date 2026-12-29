@@ -20,7 +20,14 @@ use emby_catalog::{
     access::{AccessService, require_item_access},
     resource_ids::parse_media_id,
 };
-use emby_db::repo::playstate::{self, HistoryWrite, NowPlaying, ReportWrite};
+use emby_db::{
+    models::MediaItemRow,
+    repo::{
+        items,
+        playstate::{self, HistoryWrite, NowPlaying, PlaybackActivity, ReportWrite},
+        track_selections::TrackSelectionWrite,
+    },
+};
 use emby_dto::session::PlaybackProgressInfo;
 use emby_playback::{
     HeartbeatPositions, PauseTransition, PlaybackChange, PlaybackEvent, PlaybackRuntimeSnapshot,
@@ -76,6 +83,13 @@ struct PendingCapabilities {
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
+struct PendingReport {
+    action: Action,
+    activity: Option<PlaybackActivity>,
+    capabilities: Option<PendingCapabilities>,
+    tracks: Option<TrackSelectionWrite>,
+}
+
 impl ServiceFactory {
     pub fn playback_service(
         &self,
@@ -124,9 +138,6 @@ impl PlaybackService {
             (kind, _) => kind,
         };
         input.kind = kind;
-        if kind == PlaybackReportKind::Start && !input.legacy {
-            input.report.position_ticks.get_or_insert(0);
-        }
         let guard = self
             .playback
             .lifecycle_lock(&auth.session_id)
@@ -145,70 +156,85 @@ impl PlaybackService {
         let reauthorize = input.legacy
             || kind == PlaybackReportKind::Start
             || (kind == PlaybackReportKind::Stop && input.item_id.is_some());
-        let runtime = resolve_runtime(&self, user, target, &input.report, reauthorize).await?;
-        let action = self.plan(&auth, &input, &runtime, starting).await?;
-        let capabilities = self.stage_player_update(&auth.session_id, &input).await?;
-        // A time update only publishes in memory. Once a durable change can
-        // begin, keep its session guard even if the HTTP future is cancelled.
-        let durable = action.writes() || capabilities.is_some();
-        let jobs = self.jobs.clone();
-        let work = async move {
-            let _guard = guard;
-            self.apply(auth, input, runtime, action, capabilities).await
-        };
-        if durable {
-            jobs.run_owned(work).await
-        } else {
-            work.await
+        let (mut runtime, resolved) =
+            resolve_runtime(&self, user, target, &input.report, reauthorize).await?;
+        if kind == PlaybackReportKind::Start {
+            input.kind = plan::normalize_start(&runtime, &mut input.report, input.legacy);
         }
-    }
-
-    async fn apply(
-        &self,
-        auth: PlaybackCaller,
-        input: PlaybackReport,
-        mut runtime: PlaybackRuntimeSnapshot,
-        action: Action,
-        capabilities: Option<PendingCapabilities>,
-    ) -> AppResult<()> {
-        let id = &auth.session_id;
-        let history = action.history(&runtime, &input);
-        let writes_history = history.is_some();
-        let activity = match (runtime.playback_user(), input.kind) {
-            (Some(user_id), PlaybackReportKind::Start | PlaybackReportKind::Stop) => {
+        let action = self.plan(&auth, &input, &runtime, starting).await?;
+        let activity = match (runtime.playback_user(), action) {
+            (Some(user_id), Action::Start { .. } | Action::Stop { .. }) => {
                 crate::activity::ActivityLog::new(&self.db, &self.runtime_config)
                     .prepare_playback_activity(
-                        id,
+                        &auth.session_id,
                         auth.client_name.as_deref(),
                         user_id,
                         runtime.item_id,
+                        resolved.as_ref(),
                         input.kind == PlaybackReportKind::Start,
                     )
                     .await?
             }
             _ => None,
         };
-        let mut changed = false;
-        if action.writes() || capabilities.is_some() {
-            let written = playstate::commit_report(
-                &self.db,
-                ReportWrite {
-                    session_id: id,
-                    item_id: runtime.item_id,
-                    now_playing: action
-                        .now_playing(capabilities.as_ref().map(|pending| &pending.value)),
-                    history,
-                    activity,
-                },
-            )
-            .await?;
-            if let Some(pending) = capabilities
-                && written
-            {
-                self.sessions
-                    .cache_session_capabilities(id, pending.value.into());
-                changed = true;
-            }
+        let tracks = tracks::prepare(&self, &mut runtime, &input.report, resolved).await?;
+        let capabilities = self.stage_player_update(&auth.session_id, &input).await?;
+        // A time update only publishes in memory. Once a durable change can
+        // begin, keep its session guard even if the HTTP future is cancelled.
+        if !action.writes() && capabilities.is_none() && tracks.is_none() {
+            self.publish(&auth, input, runtime, action, false).await;
+            return Ok(());
+        }
+        let pending = PendingReport {
+            action,
+            activity,
+            capabilities,
+            tracks,
+        };
+        let jobs = self.jobs.clone();
+        jobs.run_owned(async move {
+            let _guard = guard;
+            self.apply(auth, input, runtime, pending).await
+        })
+        .await
+    }
+
+    async fn apply(
+        &self,
+        auth: PlaybackCaller,
+        input: PlaybackReport,
+        runtime: PlaybackRuntimeSnapshot,
+        pending: PendingReport,
+    ) -> AppResult<()> {
+        let PendingReport {
+            action,
+            activity,
+            capabilities,
+            tracks,
+        } = pending;
+        let id = &auth.session_id;
+        let history = action.history(&runtime, &input);
+        let writes_history = history.is_some();
+        let mut changed = tracks.is_some();
+        let written = playstate::commit_report(
+            &self.db,
+            ReportWrite {
+                session_id: id,
+                item_id: runtime.item_id,
+                now_playing: action
+                    .now_playing(capabilities.as_ref().map(|pending| &pending.value)),
+                history,
+                activity,
+                tracks,
+            },
+        )
+        .await?;
+        if let Some(pending) = capabilities
+            && written
+        {
+            self.sessions
+                .cache_session_capabilities(id, pending.value.into());
+            changed = true;
         }
         if action.replaces_progress() {
             self.playback.supersede_progress(id);
@@ -218,18 +244,6 @@ impl PlaybackService {
                 .invalidate_user_media_read_cache(user)
                 .await;
         }
-        let before = (
-            runtime.last_audio_stream_index,
-            runtime.last_subtitle_stream_index,
-        );
-        if let Some(user) = runtime.playback_user() {
-            tracks::maybe_remember_track_selections(self, user, &mut runtime, &input.report).await;
-        }
-        changed |= before
-            != (
-                runtime.last_audio_stream_index,
-                runtime.last_subtitle_stream_index,
-            );
         self.publish(&auth, input, runtime, action, changed).await;
         Ok(())
     }
@@ -269,50 +283,56 @@ impl PlaybackService {
     }
 }
 
-async fn resolve_playback_media_item(
-    state: &PlaybackService,
-    playback_user: Option<Uuid>,
-    item_id: i64,
+/// Start identifies the actual file. A late or omitted ID is compatible
+/// with the tracker, but only an explicit instance can suppress a play count.
+pub(crate) fn same_playback_start(
+    previous_file: i64,
+    previous_id: Option<&str>,
+    file: i64,
+    id: Option<&str>,
+) -> bool {
+    previous_file == file
+        && previous_id
+            .zip(id)
+            .is_none_or(|(previous, current)| previous == current)
+}
+
+async fn resolve_report_source(
+    db: &emby_db::PgPool,
+    item: MediaItemRow,
     media_source_id: Option<&str>,
-) -> AppResult<Option<emby_db::models::MediaItemRow>> {
-    let item = if let Some(user_id) = playback_user {
-        require_item_access(state.catalog_access(), user_id, item_id).await?
-    } else {
-        match emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-            Some(item) => item,
-            None => return Ok(None),
-        }
-    };
+) -> AppResult<MediaItemRow> {
     let Some(ms_id) = media_source_id
         .map(str::trim)
         .filter(|value| !value.is_empty())
     else {
-        return Ok(Some(item));
+        return Ok(item);
     };
+    // PlaybackInfo derives this source ID from the authorized version.
+    // A bare number can also be an explicit alias on another version.
+    if ms_id == format!("mediasource_{}", item.id) {
+        return Ok(item);
+    }
     // Resolve the exact physical version when MediaSourceId matches a sibling
     // version of this entity in the same library (either `mediasource_<id>` /
     // `media_sources[*].Id` or a direct decimal version ID). Fall back to the
     // authorized item rather than rejecting playback reports from clients that
     // send opaque or stale MediaSourceId values.
     if let Some(source_item) =
-        emby_db::repo::items::get_by_entity_media_source_id(&state.db, item.entity_id, ms_id)
-            .await?
+        items::get_by_entity_media_source_id(db, item.entity_id, ms_id).await?
         && source_item.library_id == item.library_id
     {
-        return Ok(Some(source_item));
+        return Ok(source_item);
     }
-    let alt_version = if let Some(alt_id) = parse_media_id(ms_id) {
-        emby_db::repo::items::get_by_id(&state.db, alt_id).await?
-    } else {
-        None
-    };
-    if let Some(source_item) = alt_version
+    if let Some(alt_id) = parse_media_id(ms_id)
+        && alt_id != item.id
+        && let Some(source_item) = items::get_by_id(db, alt_id).await?
         && source_item.entity_id == item.entity_id
         && source_item.library_id == item.library_id
     {
-        return Ok(Some(source_item));
+        return Ok(source_item);
     }
-    Ok(Some(item))
+    Ok(item)
 }
 
 /// Only a new Start may reassign an active instance. An administrator can
@@ -345,7 +365,7 @@ async fn resolve_runtime(
     target: PlaybackTarget,
     report: &PlaybackProgressInfo,
     reauthorize: bool,
-) -> AppResult<PlaybackRuntimeSnapshot> {
+) -> AppResult<(PlaybackRuntimeSnapshot, Option<MediaItemRow>)> {
     let PlaybackTarget { item_id, cached } = target;
     let source = report
         .media_source_id
@@ -358,10 +378,18 @@ async fn resolve_runtime(
         user_id: user_id.unwrap_or_default(),
         ..Default::default()
     });
-    if !reuse {
-        let item = resolve_playback_media_item(state, user_id, item_id, source).await?;
+    let resolved = if !reuse {
+        let item = match user_id {
+            Some(user) => Some(require_item_access(state.catalog_access(), user, item_id).await?),
+            None => items::get_by_id(&state.db, item_id).await?,
+        };
+        let item = match item {
+            Some(row) => Some(resolve_report_source(&state.db, row, source).await?),
+            None => None,
+        };
         runtime.item_id = item_id;
         runtime.resolved_item_id = item.as_ref().map_or(item_id, |row| row.id);
+        runtime.content_id = item.as_ref().map(|row| row.content_id);
         runtime.series_id = item.as_ref().and_then(|row| row.series_id);
         runtime.run_time_ticks = item.as_ref().and_then(|row| row.run_time_ticks);
         runtime.library_id = item.as_ref().map(|row| row.library_id);
@@ -373,11 +401,14 @@ async fn resolve_runtime(
         runtime.media_source_id = source.map(str::to_owned);
         runtime.last_audio_stream_index = None;
         runtime.last_subtitle_stream_index = None;
+        item
     } else if reauthorize && let Some(user_id) = user_id {
-        require_item_access(state.catalog_access(), user_id, item_id).await?;
-    }
+        Some(require_item_access(state.catalog_access(), user_id, item_id).await?)
+    } else {
+        None
+    };
     runtime.play_session_id = runtime
         .play_session_id
         .or_else(|| report.play_session_id.clone());
-    Ok(runtime)
+    Ok((runtime, resolved))
 }

@@ -1,14 +1,16 @@
 //! Image download and local cache management.
 
-use std::io::{self, BufRead, Seek, SeekFrom};
+use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use crate::error::{MetadataError, ProviderResult};
+use emby_core::concurrency::KeyedAsyncLocks;
 use image::GenericImageView;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use tracing::debug;
-use uuid::Uuid;
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 // Each seek past a JPEG segment discards the reader's prefetched bytes.
@@ -236,6 +238,65 @@ pub async fn store_image_blob(
         .await
 }
 
+// The blob name includes the content hash and format. Use it across both
+// configured and canonical cache paths, including symlinked cache roots.
+static BLOB_WRITES: LazyLock<KeyedAsyncLocks<std::ffi::OsString>> =
+    LazyLock::new(KeyedAsyncLocks::default);
+
+// runtime-guard: allow-blocking(spawn_blocking-blob-publication)
+fn publish_blob(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(directory)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "image cache target is not a regular file",
+            ));
+        }
+        Ok(meta) if meta.len() == bytes.len() as u64 => {
+            // Reuse and pruning check the same file under the same owner.
+            let file = std::fs::OpenOptions::new().write(true).open(path)?;
+            file.set_modified(SystemTime::now())?;
+            return Ok(true);
+        }
+        Ok(_) => {} // Repair a truncated blob.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".image-")
+        .suffix(".tmp")
+        .tempfile_in(directory)?;
+    temp.write_all(bytes)?;
+    temp.flush()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(false)
+}
+
+/// Called by the blocking orphan sweep after excluding referenced paths.
+/// A publisher takes precedence. Recheck age under its lock before unlinking.
+// runtime-guard: allow-blocking(spawn_blocking-orphaned-image-pruner)
+pub fn prune_unreferenced_image(path: &Path, cutoff: SystemTime) -> io::Result<Option<u64>> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let Ok(_guard) = BLOB_WRITES.lock_for(name.to_owned()).try_lock_owned() else {
+        return Ok(None);
+    };
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() || meta.modified()? >= cutoff {
+        return Ok(None);
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(Some(meta.len())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Keep the SHA-256 tied to the exact bytes that will be published.
 pub struct TaggedImage<'a> {
     bytes: &'a [u8],
@@ -263,52 +324,19 @@ impl<'a> TaggedImage<'a> {
         let Self { bytes, tag } = self;
         let format = normalized_image_format(content_type, format_hint, bytes).to_string();
         let directory = cache_dir.join("images").join("blobs").join(&tag[..2]);
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .map_err(|error| {
-                MetadataError::IoError(std::io::Error::new(
-                    error.kind(),
-                    format!("Cannot create image blob directory: {error}"),
-                ))
-            })?;
-        let path = directory.join(format!("{tag}.{format}"));
-        let already_existed = tokio::fs::metadata(&path)
-            .await
-            .is_ok_and(|metadata| metadata.is_file());
-        if already_existed {
-            // Refresh mtime when reusing an existing blob so the daily orphan
-            // pruner's grace window never unlinks a blob that was just re-referenced
-            // after its snapshot query completed.
-            let touch_path = path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                // runtime-guard: allow-blocking(spawn_blocking-blob-mtime)
-                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&touch_path) {
-                    let _ = file.set_modified(std::time::SystemTime::now());
-                }
-            })
-            .await;
-        } else {
-            let temporary = directory.join(format!(".{tag}.{}.tmp", Uuid::new_v4()));
-            tokio::fs::write(&temporary, bytes).await.map_err(|error| {
-                MetadataError::IoError(std::io::Error::new(
-                    error.kind(),
-                    format!("Cannot write image blob: {error}"),
-                ))
-            })?;
-            if let Err(error) = tokio::fs::rename(&temporary, &path).await {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                // A concurrent writer can publish the same content first.
-                if !tokio::fs::metadata(&path)
-                    .await
-                    .is_ok_and(|metadata| metadata.is_file())
-                {
-                    return Err(MetadataError::IoError(std::io::Error::new(
-                        error.kind(),
-                        format!("Cannot publish image blob: {error}"),
-                    )));
-                }
-            }
-        }
+        let name = format!("{tag}.{format}");
+        let path = directory.join(&name);
+        let guard = BLOB_WRITES.lock_for(name.into()).lock_owned().await;
+        let target = path.clone();
+        let owned = bytes.to_owned();
+        // A cancelled caller only drops the join handle. The worker owns
+        // both the path guard and the temporary file through publication.
+        let already_existed = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            publish_blob(&target, &owned)
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(StoredImageBlob {
             path,
             tag,
@@ -468,9 +496,9 @@ fn normalized_image_format(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, image_content_tag, image_extension,
-        read_image_dimensions_from_file_with_limits, read_image_dimensions_with_limits,
-        store_image_blob,
+        BLOB_WRITES, MAX_RENDER_DIMENSION, MAX_STORED_IMAGE_BYTES, SystemTime, image_content_tag,
+        image_extension, prune_unreferenced_image, read_image_dimensions_from_file_with_limits,
+        read_image_dimensions_with_limits, store_image_blob,
     };
 
     #[test]
@@ -517,6 +545,53 @@ mod tests {
         assert!(second.already_existed);
         assert_eq!(first.format, "png");
         tokio::fs::remove_dir_all(cache_dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publishing_repairs_truncation_and_excludes_pruning_for_this_blob_only() {
+        let cache = tempfile::tempdir().unwrap();
+        let bytes = b"test original image";
+        let store = || store_image_blob(cache.path(), bytes, None, Some("jpg"));
+        let (first, second) = tokio::join!(store(), store());
+        let first = first.unwrap();
+        assert_ne!(first.already_existed, second.unwrap().already_existed);
+        let path = first.path;
+        let other = store_image_blob(cache.path(), b"other", None, Some("jpg"))
+            .await
+            .unwrap();
+        let guard = BLOB_WRITES
+            .lock_for(path.file_name().unwrap().to_owned())
+            .lock_owned()
+            .await;
+        let cutoff = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(prune_unreferenced_image(&path, cutoff).unwrap(), None);
+        assert_eq!(
+            prune_unreferenced_image(&other.path, cutoff).unwrap(),
+            Some(5)
+        );
+        drop(guard);
+        tokio::fs::write(&path, b"partial").await.unwrap();
+        let repaired = store().await.unwrap();
+        assert!(!repaired.already_existed);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        assert_eq!(
+            prune_unreferenced_image(&path, SystemTime::UNIX_EPOCH).unwrap(),
+            None
+        );
+        assert_eq!(
+            prune_unreferenced_image(&path, cutoff).unwrap(),
+            Some(bytes.len() as u64)
+        );
+        assert_eq!(
+            tokio::fs::read_dir(path.parent().unwrap())
+                .await
+                .unwrap()
+                .next_entry()
+                .await
+                .unwrap()
+                .map(|e| e.path()),
+            None
+        );
     }
 
     #[tokio::test]

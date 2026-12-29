@@ -15,7 +15,7 @@ fn merge_playstate_sql() -> String {
     // - Do NOT pre-lock existing target rows before the UPSERT; instead let the
     //   ordered `INSERT ... ORDER BY user_id, new_key ON CONFLICT DO UPDATE`
     //   acquire and fuse target rows in strictly ascending `(user_id, content_id)`
-    //   order (identical to `mark_played_many` / `mark_unplayed_many`),
+    //   order (identical to `set_played_many`),
     //   eliminating cross-library missing-target-key deadlocks.
     // - Never resolve conflicting ratings or resume points by recency.
     //   Explicit local resets still suppress old imported history.
@@ -69,6 +69,7 @@ fn merge_playstate_sql() -> String {
                       user_id,
                       new_key,
                       playback_position_ticks,
+                      resume_version_id,
                       CASE WHEN {agg_reset} THEN 0 ELSE MAX(play_count) OVER siblings END AS play_count,
                       BOOL_OR(is_favorite) OVER siblings AS is_favorite,
                       played,
@@ -86,16 +87,17 @@ fn merge_playstate_sql() -> String {
            ),
            upserted AS (
                INSERT INTO user_item_data (
-                   user_id, content_id, playback_position_ticks, play_count, is_favorite,
+                   user_id, content_id, playback_position_ticks, resume_version_id, play_count, is_favorite,
                    played, last_played_date, rating, hide_from_resume, playback_position_updated_at
                )
-               SELECT user_id, new_key, playback_position_ticks, play_count, is_favorite,
+               SELECT user_id, new_key, playback_position_ticks, resume_version_id, play_count, is_favorite,
                       played, last_played_date, rating, hide_from_resume, playback_position_updated_at
                  FROM aggregated a
                 WHERE NOT EXISTS (SELECT FROM conflicts c WHERE c.user_id=a.user_id AND c.new_key=a.new_key)
                 ORDER BY user_id, new_key
                ON CONFLICT (user_id, content_id) DO UPDATE SET
                    playback_position_ticks = CASE WHEN {excluded_wins} THEN EXCLUDED.playback_position_ticks ELSE user_item_data.playback_position_ticks END,
+                   resume_version_id = CASE WHEN {excluded_wins} THEN EXCLUDED.resume_version_id ELSE user_item_data.resume_version_id END,
                    played = CASE WHEN {excluded_wins} THEN EXCLUDED.played ELSE user_item_data.played END,
                    hide_from_resume = CASE WHEN {excluded_wins} THEN EXCLUDED.hide_from_resume ELSE user_item_data.hide_from_resume END,
                    playback_position_updated_at = GREATEST(

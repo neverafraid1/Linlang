@@ -41,6 +41,35 @@ pub(super) fn prepare_media_info(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // GroupItems=false returns one item per file. Some servers also include
+    // other versions in MediaSources. Never turn those into aliases of this file.
+    if media_sources.len() > 1 {
+        let id = string_field(source_item, "Id");
+        let path = string_field(source_item, "Path");
+        // A STRM source can name the wrapper or its resolved URL. Only a
+        // unique wrapper match identifies the file when ItemId is absent.
+        let strm = path
+            .as_deref()
+            .is_some_and(|file| emby_scanner::formats::is_strm_file(Path::new(file)));
+        let unique_wrapper = strm
+            && media_sources
+                .iter()
+                .filter(|source| string_field(source, "Path") == path)
+                .count()
+                == 1;
+        media_sources.retain(|source| {
+            if let (Some(id), Some(owner)) = (&id, string_field(source, "ItemId")) {
+                return *id == owner;
+            }
+            if strm {
+                return !unique_wrapper || string_field(source, "Path") == path;
+            }
+            match (&path, string_field(source, "Path")) {
+                (Some(file), Some(source)) => *file == source,
+                _ => true,
+            }
+        });
+    }
     if imported_media_info_is_incomplete(source_item, &media_sources) {
         return None;
     }
@@ -122,10 +151,34 @@ pub(super) fn prepare_media_info(
             .or_else(|| i64_field(source_item, "Size")),
         run_time_ticks: first_source
             .and_then(|value| i64_field(value, "RunTimeTicks"))
-            .or_else(|| i64_field(source_item, "RunTimeTicks")),
+            .filter(|ticks| *ticks > 0)
+            .or_else(|| i64_field(source_item, "RunTimeTicks").filter(|ticks| *ticks > 0)),
         sources,
         streams,
     })
+}
+
+pub(super) async fn fill_file_fields(
+    row: &mut items::MediaItemInsert,
+    source: &Value,
+    path: &str,
+    mappings: &[PathMapping],
+) {
+    let file = Path::new(path);
+    let media = media_info_for_insert(source, file, mappings);
+    row.strm_target = resolve_strm_target_if_applicable(file).await;
+    row.chapters = extract_sanitized_chapters(source).unwrap_or_else(|| json!([]));
+    row.path = Some(path.to_owned());
+    row.run_time_ticks = media.run_time_ticks;
+    row.video_codec = media.video_codec;
+    row.audio_codec = media.audio_codec;
+    row.width = media.width;
+    row.height = media.height;
+    row.average_frame_rate = media.average_frame_rate;
+    row.container = media.container;
+    row.size = media.size;
+    row.media_sources = media.sources;
+    row.media_streams = media.streams;
 }
 
 pub(super) fn media_info_for_insert(
@@ -191,7 +244,7 @@ pub(super) async fn resolve_strm_target_if_applicable(target_path: &Path) -> Opt
     })
 }
 
-pub(in crate::emby_migration) async fn import_media_info(
+pub(super) async fn import_media_info(
     state: &MigrationService,
     source_item: &Value,
     target_id: i64,
@@ -264,6 +317,51 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ungrouped_import_keeps_only_the_current_files_streams() {
+        let row = json!({"Id":"8", "Path":"/movies/UHD.mkv", "RunTimeTicks":72_000_000_000_i64, "MediaSources":[
+            {"ItemId":"7","Path":"/movies/HD.mkv","Size":10,"Bitrate":10,
+             "MediaStreams":[{"Type":"Video","Codec":"h264"}]},
+            {"ItemId":"8","Path":"/movies/UHD.mkv","Size":20,"Bitrate":20,"RunTimeTicks":0,
+             "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
+        ]});
+        let info = prepare_media_info(&row, Some(42), &[]).unwrap();
+        assert_eq!(info.sources.as_array().unwrap().len(), 1);
+        assert_eq!(info.sources[0]["ItemId"], "42");
+        assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        assert_eq!(info.size, Some(20));
+        assert_eq!(info.run_time_ticks, Some(72_000_000_000));
+    }
+
+    #[test]
+    fn strm_import_uses_the_unique_wrapper_path_without_item_ids() {
+        let item = json!({"Id":"8", "Path":"/movies/UHD.strm", "MediaSources":[
+            {"Path":"/movies/HD.strm","Size":10,"Bitrate":10,
+             "MediaStreams":[{"Type":"Video","Codec":"h264"}]},
+            {"Path":"/movies/UHD.strm","Size":20,"Bitrate":20,
+             "MediaStreams":[{"Type":"Video","Codec":"hevc"}]}
+        ]});
+        for target in [None, Some(42)] {
+            let info = prepare_media_info(&item, target, &[]).unwrap();
+            assert_eq!(info.sources.as_array().unwrap().len(), 1);
+            assert_eq!(info.sources[0]["Path"], "/movies/UHD.strm");
+            assert_eq!(info.size, Some(20));
+            assert_eq!(info.video_codec.as_deref(), Some("hevc"));
+        }
+    }
+
+    #[test]
+    fn strm_import_keeps_a_single_resolved_url() {
+        let url = "https://cdn.example.invalid/movie.mkv";
+        let item = json!({"Id":"8", "Path":"/movies/Movie.strm", "MediaSources":[{
+            "Path":url,"Size":10,"Bitrate":10,"MediaStreams":[{"Type":"Video","Codec":"h264"}]
+        }]});
+        let info = prepare_media_info(&item, Some(42), &[]).unwrap();
+        assert_eq!(info.sources[0]["Path"], url);
+        assert_eq!(info.sources[0]["ItemId"], "42");
+        assert_eq!(info.size, Some(10));
+    }
 
     #[test]
     fn nested_stream_fallback_applies_root_mapping_exactly_once() {

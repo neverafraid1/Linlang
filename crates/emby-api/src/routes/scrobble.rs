@@ -15,9 +15,8 @@ use axum::{
     routing::{get, post},
 };
 use emby_dto::admin::{
-    ScrobbleDeviceCodeStart, ScrobbleDevicePollResult, ScrobbleDevicePollStatus,
-    ScrobbleExportReport, ScrobbleImportQuery, ScrobbleImportReport, ScrobbleLogEntry,
-    ScrobbleOptionsPayload, ScrobbleStatus,
+    ScrobbleDeviceCodeStart, ScrobbleDevicePollResult, ScrobbleExportReport, ScrobbleImportQuery,
+    ScrobbleImportReport, ScrobbleLogEntry, ScrobbleOptionsPayload, ScrobbleStatus,
 };
 
 use uuid::Uuid;
@@ -25,7 +24,7 @@ use uuid::Uuid;
 use crate::middleware::auth::AuthenticatedUser;
 
 use emby_app::scrobble::ScrobbleAccounts;
-use emby_app::scrobble::{ScrobbleProvider, export_user, import_user};
+use emby_app::scrobble::ScrobbleProvider;
 
 pub fn router() -> Router<ScrobbleAccounts> {
     Router::new()
@@ -100,24 +99,7 @@ async fn poll_device_code(
 ) -> ApiResult<Json<ScrobbleDevicePollResult>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
-    let result = state
-        .scrobble
-        .client
-        .poll_device_flow(&state.context, user_id, provider)
-        .await?;
-    if result.status == ScrobbleDevicePollStatus::Authorized {
-        if let Err(err) = state.scrobble.reload(&state.context).await {
-            tracing::warn!(%err, "Failed to reload scrobble cache after authorization");
-        }
-        let detail = match result.remote_username.as_deref() {
-            Some(name) => format!("已连接账号 {name}"),
-            None => "账号授权成功".into(),
-        };
-        state
-            .scrobble
-            .push_log(user_id, provider, "oauth.connect", true, detail);
-    }
-    Ok(Json(result))
+    Ok(Json(state.poll_device_code(user_id, provider).await?))
 }
 
 async fn disconnect_account(
@@ -152,16 +134,7 @@ async fn trigger_import(
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
     let force_full = query.force_full.unwrap_or(false);
 
-    let report = import_user(
-        &state.context,
-        &state.scrobble,
-        user_id,
-        provider,
-        force_full,
-        None,
-    )
-    .await?;
-    Ok(Json(report))
+    Ok(Json(state.import(user_id, provider, force_full).await?))
 }
 
 async fn trigger_export(
@@ -171,8 +144,7 @@ async fn trigger_export(
 ) -> ApiResult<Json<ScrobbleExportReport>> {
     let (provider, user_id) = scrobble_context(&provider_raw, &auth)?;
 
-    let report = export_user(&state.context, &state.scrobble, user_id, provider, None).await?;
-    Ok(Json(report))
+    Ok(Json(state.export(user_id, provider).await?))
 }
 
 async fn get_logs(

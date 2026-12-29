@@ -20,10 +20,7 @@ pub use batch::*;
 pub use candidates::*;
 pub use config::*;
 pub use dto::*;
-pub use fonts::{
-    CoverFontInfo, cleanup_deleted_font_references, delete_custom_font, list_fonts,
-    save_custom_font,
-};
+pub use fonts::{CoverFontInfo, delete_custom_font, list_fonts, save_custom_font};
 pub use render::*;
 pub use settings::*;
 pub use targets::*;

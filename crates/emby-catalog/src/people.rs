@@ -3,13 +3,12 @@ use crate::{
     access::{AccessService, find_person_record_for_user},
     item_dto::public_person_id,
     ordering::{MixedItem, compare_optional, item_sort_clauses},
-    presentation::{emby_date, parse_emby_datetime, stable_tag},
-    projection::{ItemProjection, project_item_dto_with_image_options},
+    presentation::{emby_date, stable_tag},
 };
-use chrono::{DateTime, Datelike, Utc};
+use chrono::Datelike;
 use emby_db::repo::{SortKey, SortSpec, items::ItemQuery, people::PersonPageCandidate};
 use emby_db::repo::{VisibilityPolicy, people};
-use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType};
+use emby_dto::base_item::BaseItemDto;
 use emby_dto::{base_item::BaseItemPerson, media_source::ExternalUrl};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -139,7 +138,8 @@ pub fn person_record_to_dto(record: PersonRecord, server_id: Option<&str>) -> Ba
         etag: id
             .as_deref()
             .or(record.person.name.as_deref())
-            .map(stable_tag),
+            .zip(date_modified.as_deref())
+            .map(|(key, modified)| stable_tag(&format!("{key}:{modified}"))),
         provider_ids: person_provider_ids_for_emby(record.provider_ids),
         date_created: date_created.clone(),
         date_modified,
@@ -193,69 +193,34 @@ pub fn person_provider_ids_for_emby(
     Some(provider_ids)
 }
 
-/// Shared metadata predicate for explicit Ids and the narrow fallback page.
-struct PersonFilterFields<'a> {
-    name: Option<&'a str>,
-    sort_name: Option<&'a str>,
-    production_year: Option<i32>,
-    premiere_date: Option<DateTime<Utc>>,
-    provider_ids: Option<&'a HashMap<String, String>>,
-    has_overview: bool,
-    has_official_rating: bool,
-    has_subtitles: bool,
-}
-
-pub fn virtual_person_matches_item_query(person: &BaseItemDto, query: &ItemQuery) -> bool {
-    let present = |text: Option<&str>| text.is_some_and(|value| !value.trim().is_empty());
-    matches_person_metadata(
-        PersonFilterFields {
-            name: person.name.as_deref(),
-            sort_name: person.sort_name.as_deref(),
-            production_year: person.production_year,
-            premiere_date: person
-                .premiere_date
-                .as_deref()
-                .and_then(parse_emby_datetime),
-            provider_ids: person.provider_ids.as_ref(),
-            has_overview: present(person.overview.as_deref()),
-            has_official_rating: present(person.official_rating.as_deref()),
-            has_subtitles: person
-                .media_streams
-                .iter()
-                .any(|stream| stream.stream_type == Some(MediaStreamType::Subtitle)),
-        },
-        query,
-    )
-}
-
-fn matches_person_metadata(person: PersonFilterFields<'_>, query: &ItemQuery) -> bool {
-    if let Some(year) = query.production_year
-        && person.production_year != Some(year)
+/// Explicit IDs and ordinary lists share the exact same profile filters.
+pub fn virtual_person_matches_item_query(person: &PersonPageCandidate, query: &ItemQuery) -> bool {
+    let year = person.premiere_date.map(|date| date.year());
+    if query
+        .production_year
+        .is_some_and(|value| year != Some(value))
+        || query.production_years.as_ref().is_some_and(|years| {
+            !years.is_empty() && !year.is_some_and(|value| years.contains(&value))
+        })
     {
         return false;
     }
-    if let Some(years) = query.production_years.as_ref()
-        && !years.is_empty()
-        && !person
-            .production_year
-            .is_some_and(|year| years.contains(&year))
-    {
-        return false;
-    }
-
-    let provider_ids = person.provider_ids;
+    let provider_ids = person.provider_ids.as_ref().and_then(Value::as_object);
     let provider_matches = |provider_name: &str, provider_id: &str| {
         provider_ids.is_some_and(|provider_ids| {
             provider_ids.iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case(provider_name)
-                    && value.trim().eq_ignore_ascii_case(provider_id.trim())
+                    && value
+                        .as_str()
+                        .is_some_and(|id| id.trim().eq_ignore_ascii_case(provider_id.trim()))
             })
         })
     };
     let provider_present = |provider_name: &str| {
         provider_ids.is_some_and(|provider_ids| {
             provider_ids.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case(provider_name) && !value.trim().is_empty()
+                key.eq_ignore_ascii_case(provider_name)
+                    && value.as_str().is_some_and(|id| !id.trim().is_empty())
             })
         })
     };
@@ -278,12 +243,8 @@ fn matches_person_metadata(person: PersonFilterFields<'_>, query: &ItemQuery) ->
     if query
         .has_overview
         .is_some_and(|expected| person.has_overview != expected)
-        || query
-            .has_official_rating
-            .is_some_and(|expected| person.has_official_rating != expected)
-        || query
-            .has_subtitles
-            .is_some_and(|expected| person.has_subtitles != expected)
+        || query.has_official_rating == Some(true)
+        || query.has_subtitles == Some(true)
     {
         return false;
     }
@@ -320,24 +281,16 @@ fn matches_person_metadata(person: PersonFilterFields<'_>, query: &ItemQuery) ->
     {
         return false;
     }
-    if let Some(prefix) = query.name_starts_with.as_deref() {
-        let lower = prefix.to_lowercase();
-        if ![person.name, person.sort_name]
-            .into_iter()
-            .flatten()
-            .any(|name| name.to_lowercase().starts_with(&lower))
-        {
-            return false;
-        }
+    if let Some(prefix) = query.name_starts_with.as_deref()
+        && !person
+            .name
+            .to_lowercase()
+            .starts_with(&prefix.to_lowercase())
+    {
+        return false;
     }
     if query.name_starts_with_or_greater.is_some() || query.name_less_than.is_some() {
-        let sort_text = person
-            .sort_name
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .or(person.name)
-            .unwrap_or_default()
-            .to_lowercase();
+        let sort_text = person.name.trim().to_lowercase();
         if query
             .name_starts_with_or_greater
             .as_ref()
@@ -371,11 +324,6 @@ fn matches_person_metadata(person: PersonFilterFields<'_>, query: &ItemQuery) ->
             .as_ref()
             .is_some_and(|studios| !studios.is_empty())
         || query.tags.as_ref().is_some_and(|tags| !tags.is_empty())
-        || (query.policy_tag_blocking_mode_inclusive
-            && query
-                .policy_blocked_tags
-                .as_ref()
-                .is_some_and(|tags| !tags.is_empty()))
     {
         return false;
     }
@@ -396,6 +344,7 @@ pub fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
     });
 
     sql_supported_sort
+        && query.ids.is_none()
         && query.production_year.is_none()
         && query.production_years.is_none()
         && query.any_provider_id_equals.is_none()
@@ -420,33 +369,11 @@ pub fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
         && query.genres.as_ref().is_none_or(Vec::is_empty)
         && query.studios.as_ref().is_none_or(Vec::is_empty)
         && query.tags.as_ref().is_none_or(Vec::is_empty)
-        && !(query.policy_tag_blocking_mode_inclusive
-            && query
-                .policy_blocked_tags
-                .as_ref()
-                .is_some_and(|tags| !tags.is_empty()))
-}
-
-fn person_matches_query(
-    name: &str,
-    search_term: Option<&str>,
-    enable_chinese_search: bool,
-) -> bool {
-    let Some(term) = search_term else {
-        return true;
-    };
-    if enable_chinese_search {
-        emby_core::chinese::matches_chinese_search(&[Some(name)], term)
-    } else {
-        name.to_ascii_lowercase()
-            .contains(&term.to_ascii_lowercase())
-    }
 }
 
 fn filter_and_sort_people(
     candidates: &mut Vec<PersonPageCandidate>,
     query: &ItemQuery,
-    search_term: Option<&str>,
     exclude_tokens: &[String],
 ) {
     // Only the decimal public ID (without padding) is a Person exclusion.
@@ -459,36 +386,19 @@ fn filter_and_sort_people(
                 .filter(|id| id.to_string() == *token)
         })
         .collect();
-    candidates.retain_mut(|row| {
-        if excluded.contains(&row.id)
-            || query
+    candidates.retain(|row| {
+        !excluded.contains(&row.id)
+            && query
                 .is_favorite
-                .is_some_and(|wanted| row.is_favorite != wanted)
-            || !person_matches_query(&row.name, search_term, query.enable_chinese_search)
-        {
-            return false;
-        }
-        let providers = person_provider_ids_for_emby(
-            row.provider_ids
-                .take()
-                .and_then(|value| decode_provider_ids(row.id, value)),
-        );
-        matches_person_metadata(
-            PersonFilterFields {
-                name: Some(&row.name),
-                sort_name: Some(&row.name),
-                production_year: row.premiere_date.map(|date| date.year()),
-                premiere_date: row.premiere_date,
-                provider_ids: providers.as_ref(),
-                has_overview: row.has_overview,
-                has_official_rating: false,
-                has_subtitles: false,
-            },
-            query,
-        )
+                .is_none_or(|wanted| row.is_favorite == wanted)
+            && virtual_person_matches_item_query(row, query)
     });
+    if query.order_by_ids && query.ids.is_some() {
+        // Mixed ID pages apply the requested order once after merging.
+        return;
+    }
 
-    // Only identity keys survive paging. Fold names once, after matching, to
+    // Only public IDs survive paging. Fold names once, after matching, to
     // reproduce the ASCII ordering of the unprojected DTOs without allocating
     // strings in the comparator.
     for row in candidates.iter_mut() {
@@ -541,6 +451,9 @@ pub async fn virtual_people_page(
     exclude_tokens: &[String],
     mixed: bool,
 ) -> emby_db::DbResult<(Vec<MixedItem>, i64)> {
+    if query.force_empty {
+        return Ok((Vec::new(), 0));
+    }
     let user_id = *query.user_id.get_or_insert(visibility_user_id);
     let library_ids = query.library_ids.as_deref().unwrap_or_default();
     let policy = emby_db::repo::VisibilityPolicy {
@@ -589,7 +502,7 @@ pub async fn virtual_people_page(
             policy,
             &query,
             |candidates| {
-                filter_and_sort_people(candidates, &query, search_term, exclude_tokens);
+                filter_and_sort_people(candidates, &query, exclude_tokens);
                 // The candidate query has already resolved favorites for this
                 // sort, including when the wire projection omits UserData.
                 if mixed && query.is_favorite.is_none() {
@@ -618,44 +531,4 @@ pub async fn virtual_people_page(
         })
         .collect();
     Ok((people, total))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn projected_requested_virtual_people(
-    context: PeopleContext<'_>,
-    user_id: Uuid,
-    requested_ids: &[i64],
-    item_query: &ItemQuery,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
-) -> emby_db::DbResult<Vec<Value>> {
-    if requested_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let access = crate::access::UserAccessContext::load(context.access, user_id).await?;
-    let server_id = context.server_id;
-    Ok(people::get_by_ids_in_libraries(
-        context.access.db,
-        requested_ids,
-        &access.visible_library_ids,
-        access.visibility_policy(),
-    )
-    .await?
-    .into_iter()
-    .map(person_record_from_stored)
-    .map(|record| person_record_to_dto(record, Some(server_id)))
-    .filter(|dto| virtual_person_matches_item_query(dto, item_query))
-    .map(|dto| {
-        project_item_dto_with_image_options(
-            dto,
-            ItemProjection::Person,
-            fields,
-            enable_images,
-            enable_image_types,
-            image_type_limit,
-        )
-    })
-    .collect())
 }

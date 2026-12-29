@@ -180,6 +180,25 @@ impl<'a> ItemListOptions<'a> {
     }
 }
 
+/// Every cached home feed projects items for one viewer. Include the same
+/// visibility and download policy regardless of how the feed selected rows.
+fn feed_cache_key(
+    name: &str,
+    user_id: Uuid,
+    access: &UserAccessContext,
+    query: impl serde::Serialize,
+) -> AppResult<String> {
+    use sha2::Digest;
+    let scope = params::catalog_cache_key_fragment(access, None, false, None);
+    let bytes = serde_json::to_vec(&(scope, access.can_download, query)).map_err(|error| {
+        AppError::InternalError(format!("Cannot encode {name} cache key: {error}"))
+    })?;
+    Ok(format!(
+        "{name}:{user_id}:{}",
+        hex::encode(sha2::Sha256::digest(bytes))
+    ))
+}
+
 pub(crate) fn hash_id_list(ids: &[i64]) -> String {
     use sha2::Digest;
     let mut digest = sha2::Sha256::new();
@@ -205,6 +224,7 @@ use emby_core::concurrency::DynamicGate;
 use std::sync::Arc;
 #[derive(Clone)]
 pub struct Browse {
+    jobs: crate::runtime::JobRuntime,
     db: emby_db::PgPool,
     server_id: String,
     events: crate::runtime::LibraryEvents,
@@ -217,6 +237,7 @@ pub struct Browse {
 impl crate::runtime::ServiceFactory {
     pub fn browse(&self) -> Browse {
         Browse {
+            jobs: self.jobs.clone(),
             events: self.library_events(),
             db: self.db.clone(),
             server_id: self.config.server_id.clone(),

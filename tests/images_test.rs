@@ -4,7 +4,7 @@ use reqwest::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::common::{TestApp, empty_media_insert, insert_test_library, test_pool};
@@ -49,6 +49,21 @@ async fn listing_after_missing_backdrop_returns_compacted_deletion_indices() {
         [0, 1, 2]
     );
     tokio::fs::remove_file(&missing.path).await.unwrap();
+    images::upsert_owner_image(
+        &pool,
+        "Entity",
+        entity,
+        "Backdrop",
+        3,
+        &format!("/missing/{suffix}/other.png"),
+        "missing",
+        None,
+        None,
+        42,
+        "png",
+    )
+    .await
+    .unwrap();
 
     let response = app.get_auth(&endpoint, &token).send().await.unwrap();
     assert_eq!(response.status(), 200);
@@ -77,8 +92,98 @@ async fn listing_after_missing_backdrop_returns_compacted_deletion_indices() {
     assert_eq!(remaining[0].path, b.path);
     assert!(tokio::fs::try_exists(&b.path).await.unwrap());
 
+    verify_local_backdrop_edits(&app, &token, library)
+        .await
+        .unwrap();
+
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, admin).await.unwrap();
+}
+
+async fn verify_local_backdrop_edits(
+    app: &TestApp,
+    token: &str,
+    library: i64,
+) -> anyhow::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use emby_scraping::execution::ScrapeMode;
+    use emby_scraping::scraper::{ScrapeOptions, ScrapeRequest};
+    use std::path::PathBuf;
+
+    let pool = &app.state.db;
+    let dir = tempfile::tempdir()?;
+    let media = dir.path().join("Local.mkv");
+    let first = dir.path().join("fanart.png");
+    let second = dir.path().join("fanart1.png");
+    tokio::fs::write(&first, STANDARD.decode(POSTER)?).await?;
+    tokio::fs::write(&second, STANDARD.decode(RESTRICTED)?).await?;
+    let mut movie = empty_media_insert("Local".into(), "Movie", library);
+    movie.path = Some(media.to_string_lossy().into_owned());
+    let (id, entity, _) = items::insert_with_status(pool, &movie).await?;
+    let scan = async |paths: &[PathBuf], replace: bool| -> anyhow::Result<Vec<ImageRow>> {
+        let mut opts = ScrapeOptions::default();
+        if replace {
+            opts.replace_local_image_paths = paths.to_vec();
+        }
+        app.state
+            .scraping()
+            .run(
+                ScrapeRequest {
+                    item_id: id,
+                    name: "Local",
+                    year: None,
+                    item_type: "Movie",
+                    sources: &[],
+                    media_path: Some(&media),
+                    nfo_path: None,
+                    image_paths: paths,
+                    language: "en",
+                    proxy_url: None,
+                    options: &opts,
+                },
+                ScrapeMode::LocalSidecarOnly,
+                None,
+            )
+            .await?;
+        Ok(images::list_owner_images_ordered(pool, "Entity", entity).await?)
+    };
+    let initial = scan(&[second.clone(), first.clone()], false).await?;
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial[0].path, first.to_string_lossy());
+    assert_eq!(initial[1].path, second.to_string_lossy());
+
+    tokio::fs::write(&second, STANDARD.decode(LEGACY)?).await?;
+    let updated = scan(std::slice::from_ref(&second), true).await?;
+    assert_eq!(updated[0].id, initial[0].id);
+    assert_ne!(updated[1].tag, initial[1].tag);
+    let unchanged = scan(std::slice::from_ref(&second), true).await?;
+    assert_eq!(unchanged[1].id, updated[1].id);
+
+    let reorder = app
+        .post_auth(
+            &format!("/Items/{id}/Images/Backdrop/1/Index?NewIndex=0"),
+            token,
+        )
+        .send()
+        .await?;
+    assert_eq!(reorder.status(), 204);
+    // The first file is now the second slot. A watcher update follows its path.
+    tokio::fs::write(&first, STANDARD.decode(GENRE)?).await?;
+    let reordered = scan(std::slice::from_ref(&first), true).await?;
+    assert_eq!(reordered[0].id, updated[1].id);
+    assert_eq!(reordered[1].path, first.to_string_lossy());
+    assert_ne!(reordered[1].tag, initial[0].tag);
+
+    sqlx::query("UPDATE media_entities SET locked_fields = $2 WHERE id = $1")
+        .bind(entity)
+        .bind(json!(["Images"]))
+        .execute(pool)
+        .await?;
+    tokio::fs::write(&second, STANDARD.decode(PERSON)?).await?;
+    let locked = scan(std::slice::from_ref(&second), true).await?;
+    assert_eq!(locked[0].id, reordered[0].id);
+    assert_eq!(locked[1].id, reordered[1].id);
+    Ok(())
 }
 
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
@@ -237,7 +342,7 @@ async fn assert_poster_access(
                     }
                 }
             }
-            sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -270,13 +375,14 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
     let url = format!("{url}?maxWidth=100");
     let first = app.get_auth(&url, token).send().await.unwrap();
     let etag = variant_etag(&first, &row.tag, REVALIDATE);
-    timeout(Duration::from_secs(5), async {
-        while dimensions().await.unwrap() != (Some(204), Some(306)) {
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dimensions().await.unwrap() != (Some(204), Some(306)) {
+        assert!(
+            Instant::now() < deadline,
+            "image dimensions were not published"
+        );
+        tokio::task::yield_now().await;
+    }
     let second = app.get_auth(&url, token).send().await.unwrap();
     assert_eq!(variant_etag(&second, &row.tag, REVALIDATE), etag);
     assert!(
@@ -312,25 +418,9 @@ async fn assert_lazy_backfill(app: &TestApp, pool: &sqlx::PgPool, token: &str, l
         .await
         .unwrap();
     variant_etag(&response, &old_tag, REVALIDATE);
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                    SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
-                )",
-            )
-            .bind(blocker)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    crate::common::wait_for_blocked_query(&mut replacement, blocker)
+        .await
+        .unwrap();
     replacement.commit().await.unwrap();
     // Queue behind the writer before checking what it committed.
     let after: (Option<i32>, Option<i32>) =

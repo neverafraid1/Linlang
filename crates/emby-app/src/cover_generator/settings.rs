@@ -220,6 +220,23 @@ impl CoverGeneratorConfig {
         self
     }
 
+    pub(super) fn is_excluded(&self, key: &str) -> bool {
+        self.targets.get(key).is_some_and(|cfg| cfg.excluded)
+            || self
+                .excluded_target_keys
+                .iter()
+                .any(|excluded| excluded == key)
+    }
+
+    pub(super) fn is_manual_cover(&self, key: &str, tag: Option<&str>) -> bool {
+        tag.is_some()
+            && self
+                .targets
+                .get(key)
+                .and_then(|cfg| cfg.last_generated_tag.as_deref())
+                != tag
+    }
+
     pub fn resolve_target(
         &self,
         kind: CoverTargetKind,
@@ -254,11 +271,7 @@ impl CoverGeneratorConfig {
             .and_then(normalize_hex_color)
             .or_else(|| normalize_hex_color(&self.default_bg_color))
             .unwrap_or_else(|| DEFAULT_COVER_BG_COLOR.to_string());
-        let excluded = override_cfg.is_some_and(|cfg| cfg.excluded)
-            || self
-                .excluded_target_keys
-                .iter()
-                .any(|key| key == &target_key);
+        let excluded = self.is_excluded(&target_key);
 
         ResolvedCoverTargetConfig {
             target_key,

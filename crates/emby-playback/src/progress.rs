@@ -43,6 +43,7 @@ pub struct PlaybackProgressUpdate {
     pub session_id: String,
     pub user_id: Uuid,
     pub item_id: i64,
+    pub version_id: i64,
     pub position_ticks: i64,
     pub run_time_ticks: Option<i64>,
     pub played_to_completion: Option<bool>,
@@ -113,7 +114,7 @@ impl Buffer {
                 batch.resumes.push((
                     u.session_id.clone(),
                     u.user_id,
-                    u.item_id,
+                    (u.item_id, u.version_id),
                     u.position_ticks,
                     u.run_time_ticks,
                     u.played_to_completion,
@@ -258,6 +259,7 @@ mod tests {
             session_id: id.into(),
             user_id: Uuid::from_u128(1),
             item_id: 10,
+            version_id: 11,
             position_ticks: ticks,
             run_time_ticks: None,
             played_to_completion: None,
@@ -338,6 +340,8 @@ mod tests {
             .unwrap();
         pending.accept(update(&other, 1));
         pending.accept(update("a", 2));
+        assert_eq!(pending.batch(slot).sessions[0].1, 10);
+        assert_eq!(pending.batch(slot).resumes[0].2, (10, 11));
         let transient = DbError::test_sqlstate("40001");
         let permanent = DbError::test_sqlstate("57014");
         pending.settle(slot, Some(&transient), None);

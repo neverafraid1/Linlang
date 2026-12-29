@@ -342,22 +342,7 @@ pub async fn get_similar_items(
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let cache_key = if state.media_cache.has_store() {
-        let payload = serde_json::to_vec(&json!({
-            "SourceId": uid,
-            "SourceType": &item.r#type,
-            "Query": &q,
-            "Libraries": crate::browse::hash_sorted_id_list(&access.visible_library_ids),
-            "RatingLimit": access.parental_rating_limit,
-            "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
-            "CanDownload": access.can_download,
-        }))
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode similar-items cache key: {error}"))
-        })?;
-        format!(
-            "similar-items:{user_id}:{}",
-            hex::encode(sha2::Sha256::digest(payload))
-        )
+        crate::browse::feed_cache_key("similar-items", user_id, &access, (uid, &item.r#type, &q))?
     } else {
         String::new()
     };
@@ -395,57 +380,45 @@ pub async fn get_similar_items(
     Ok(value)
 }
 
-fn extract_tag_names(body: &serde_json::Value) -> Option<Vec<String>> {
-    let tags = body
-        .get("Tags")
-        .or_else(|| body.get("tags"))
-        .and_then(Value::as_array)?;
-    let names = tags
-        .iter()
-        .filter_map(|v| {
-            v.as_str().or_else(|| {
-                v.get("Name")
-                    .or_else(|| v.get("name"))
-                    .and_then(Value::as_str)
-            })
+pub use emby_db::repo::items::TagAction;
+
+#[derive(Deserialize)]
+struct TagEdit {
+    #[serde(rename = "Tags", alias = "tags")]
+    tags: Vec<TagName>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TagName {
+    Text(String),
+    Pair {
+        #[serde(rename = "Name", alias = "name")]
+        name: String,
+    },
+}
+
+/// POST /Items/{id}/Tags/{Add,Delete}
+pub async fn update_item_tags(
+    state: Browse,
+    auth: AuthenticatedUser,
+    id: String,
+    action: TagAction,
+    body: Value,
+) -> AppResult<()> {
+    require_admin(&auth)?;
+    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
+    let request: TagEdit = serde_json::from_value(body).map_err(|_| {
+        AppError::ValidationError("Tags must contain names or NameIdPair objects".into())
+    })?;
+    let tags = request
+        .tags
+        .into_iter()
+        .map(|tag| match tag {
+            TagName::Text(name) | TagName::Pair { name } => name,
         })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    Some(names)
-}
-
-/// POST /Items/{id}/Tags/Add
-pub async fn add_item_tags(
-    state: Browse,
-    auth: AuthenticatedUser,
-    id: String,
-    body: serde_json::Value,
-) -> AppResult<()> {
-    require_admin(&auth)?;
-    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-
-    if let Some(new_tags) = extract_tag_names(&body) {
-        // Merge with existing tags
-        emby_db::repo::items::add_entity_tags_for_version(&state.db, uid, &new_tags).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
-    Ok(())
-}
-
-/// POST /Items/{id}/Tags/Delete
-pub async fn delete_item_tags(
-    state: Browse,
-    auth: AuthenticatedUser,
-    id: String,
-    body: serde_json::Value,
-) -> AppResult<()> {
-    require_admin(&auth)?;
-    let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-
-    if let Some(del_tags) = extract_tag_names(&body) {
-        emby_db::repo::items::remove_entity_tags_for_version(&state.db, uid, &del_tags).await?;
+        .collect::<Vec<_>>();
+    if emby_db::repo::items::update_item_tags(&state.db, uid, action, &tags).await? {
         state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(())

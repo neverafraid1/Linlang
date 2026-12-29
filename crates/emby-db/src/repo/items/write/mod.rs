@@ -14,6 +14,8 @@ mod paths;
 pub use paths::*;
 mod hierarchy;
 pub use hierarchy::*;
+mod scan;
+pub use scan::*;
 mod deletion;
 pub use deletion::*;
 
@@ -21,9 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::{DbError, DbResult};
+use crate::repo::NEXT_MODIFIED;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, DbErr, EntityTrait, ExprTrait, QueryFilter,
-    QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
     sea_query::{Expr, LockType, Query, SelectStatement, UnionType},
 };
 use serde_json::Value as JsonValue;
@@ -281,60 +284,6 @@ fn merge_entity_extra_data(
     JsonValue::Object(obj)
 }
 
-/// Update the scanner-derived display name without touching scraped metadata.
-///
-/// This is used when a pre-existing `.strm` filename was URL-escaped before
-/// Linlang learned to decode it during library discovery.
-pub async fn update_scanned_display_name(pool: &PgPool, id: i64, name: &str) -> DbResult<()> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let entity_id = lock_item_for_edit(&tx, id).await?;
-    let current = MediaEntities::find_by_id(entity_id)
-        .select_only()
-        .columns([EntCol::OriginalTitle, EntCol::ExtraData])
-        .into_tuple::<(Option<String>, JsonValue)>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?;
-    if let Some((original_title, extra_data)) = current {
-        let sort_name = name.to_lowercase();
-        let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
-            name,
-            original_title.as_deref(),
-            Some(&sort_name),
-            &extra_data,
-        );
-        let update = Query::update()
-            .table(MediaEntities)
-            .value(EntCol::Name, name)
-            .value(EntCol::SortName, sort_name)
-            .value(EntCol::SearchText, search_text)
-            .value(EntCol::PinyinSortName, pinyin_sort_name)
-            .value(EntCol::DateModified, Expr::current_timestamp())
-            .and_where(EntCol::Id.eq(entity_id))
-            .take();
-        tx.execute(&update).await.map_err(orm_err)?;
-    }
-    tx.commit().await.map_err(orm_err)
-}
-
-/// Trim the current JSON in one statement so a concurrent probe or subtitle
-/// edit cannot be undone by a stale copy of the primary media source.
-pub async fn remove_alternate_media_sources(pool: &PgPool, id: i64) -> DbResult<bool> {
-    let update = Query::update()
-        .table(MediaVersions)
-        .value(
-            VerCol::MediaSources,
-            Expr::cust("jsonb_build_array(media_sources->0)"),
-        )
-        .value(VerCol::DateModified, Expr::current_timestamp())
-        .and_where(VerCol::Id.eq(id))
-        .and_where(Expr::cust("jsonb_typeof(media_sources) = 'array'"))
-        .and_where(Expr::cust("media_sources->1 IS NOT NULL"))
-        .take();
-    let result = orm_db(pool).execute(&update).await.map_err(orm_err)?;
-    Ok(result.rows_affected() > 0)
-}
-
 async fn version_reset_scope(
     tx: &sea_orm::DatabaseTransaction,
     item_ids: &[i64],
@@ -429,105 +378,97 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
     tx.commit().await.map_err(orm_err)
 }
 
-pub async fn set_item_public(pool: &PgPool, version_id: i64, is_public: bool) -> DbResult<()> {
-    let update = Query::update()
-        .table(MediaEntities)
-        .value(
+pub async fn set_item_public(pool: &PgPool, version_id: i64, is_public: bool) -> DbResult<bool> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let entity = lock_item_for_edit(&tx, version_id).await?;
+    let changed = MediaEntities::update_many()
+        .filter(EntCol::Id.eq(entity))
+        .filter(Expr::cust_with_values(
+            "extra_data->'IsPublic' IS DISTINCT FROM to_jsonb($1::boolean)",
+            [is_public],
+        ))
+        .col_expr(
             EntCol::ExtraData,
             Expr::cust_with_values(
-                "jsonb_set( \
-                    CASE WHEN jsonb_typeof(extra_data) = 'object' THEN extra_data ELSE '{}'::jsonb END, \
-                    '{IsPublic}', to_jsonb($1::boolean), true \
-                )",
+                "jsonb_set(extra_data, '{IsPublic}', to_jsonb($1::boolean), true)",
                 [is_public],
             ),
         )
-        .value(EntCol::DateModified, Expr::current_timestamp())
-        .and_where(EntCol::Id.in_subquery(version_entity(version_id)))
-        .take();
-    orm_db(pool).execute(&update).await.map_err(orm_err)?;
-    Ok(())
+        .col_expr(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
+        .exec(&tx)
+        .await
+        .map_err(orm_err)?
+        .rows_affected
+        > 0;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(changed)
 }
 
-pub async fn add_entity_tags_for_version(
-    pool: &PgPool,
-    version_id: i64,
-    new_tags: &[String],
-) -> DbResult<()> {
-    let trimmed: Vec<String> = new_tags
-        .iter()
-        .map(|tag| tag.trim().to_string())
-        .filter(|tag| !tag.is_empty())
-        .collect();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    // arch-guard: allow-raw-sql(DISTINCT ON and UNNEST WITH ORDINALITY keep first tag spelling)
-    let update = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"UPDATE media_entities entity SET
-               tags = (
-                   SELECT COALESCE(
-                       jsonb_agg(deduped.display_tag ORDER BY deduped.source_priority, deduped.ord),
-                       '[]'::jsonb
-                   )
-                   FROM (
-                       SELECT DISTINCT ON (LOWER(BTRIM(raw.t)))
-                              BTRIM(raw.t) AS display_tag,
-                              raw.source_priority,
-                              raw.ord
-                         FROM (
-                             SELECT existing.t, 0 AS source_priority, existing.ord
-                               FROM jsonb_array_elements_text(
-                                   CASE WHEN jsonb_typeof(entity.tags) = 'array' THEN entity.tags ELSE '[]'::jsonb END
-                               ) WITH ORDINALITY AS existing(t, ord)
-                             UNION ALL
-                             SELECT incoming.t, 1 AS source_priority, incoming.ord
-                               FROM UNNEST($2::text[]) WITH ORDINALITY AS incoming(t, ord)
-                         ) raw
-                        WHERE BTRIM(raw.t) <> ''
-                        ORDER BY LOWER(BTRIM(raw.t)), raw.source_priority ASC, raw.ord ASC
-                   ) deduped
-               ),
-               date_modified = NOW()
-           WHERE entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)"#,
-        [version_id.into(), trimmed.into()],
-    );
-    orm_db(pool).execute_raw(update).await.map_err(orm_err)?;
-    Ok(())
+#[derive(Clone, Copy)]
+pub enum TagAction {
+    Add,
+    Delete,
 }
 
-pub async fn remove_entity_tags_for_version(
+impl TagAction {
+    fn apply(self, tags: &mut Vec<String>, input: &[String]) -> bool {
+        let original_len = tags.len();
+        let names = input
+            .iter()
+            .map(|tag| tag.trim())
+            .filter(|tag| !tag.is_empty());
+        match self {
+            Self::Add => {
+                let mut seen: HashSet<_> =
+                    tags.iter().map(|tag| tag.trim().to_lowercase()).collect();
+                tags.extend(
+                    names
+                        .filter(|tag| seen.insert(tag.to_lowercase()))
+                        .map(str::to_owned),
+                );
+            }
+            Self::Delete => {
+                let remove: HashSet<_> = names.map(str::to_lowercase).collect();
+                tags.retain(|tag| !remove.contains(&tag.trim().to_lowercase()));
+            }
+        }
+        original_len != tags.len()
+    }
+}
+
+/// Tag edits follow the version through a concurrent merge or split. Reuse
+/// the same membership check as other metadata edits and read just this field.
+pub async fn update_item_tags(
     pool: &PgPool,
     version_id: i64,
-    del_tags: &[String],
-) -> DbResult<()> {
-    let normalized: Vec<String> = del_tags
-        .iter()
-        .map(|tag| tag.trim().to_lowercase())
-        .filter(|tag| !tag.is_empty())
-        .collect();
-    if normalized.is_empty() {
-        return Ok(());
+    action: TagAction,
+    input: &[String],
+) -> DbResult<bool> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let entity = lock_item_for_edit(&tx, version_id).await?;
+    let stored = MediaEntities::find_by_id(entity)
+        .select_only()
+        .column(EntCol::Tags)
+        .into_tuple::<JsonValue>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| DbError::NotFound(format!("Item {version_id} not found")))?;
+    let mut tags: Vec<String> = serde_json::from_value(stored).map_err(|err| {
+        DbError::InternalError(format!("Invalid tags on item {version_id}: {err}"))
+    })?;
+    let changed = action.apply(&mut tags, input);
+    if changed {
+        MediaEntities::update_many()
+            .filter(EntCol::Id.eq(entity))
+            .col_expr(EntCol::Tags, Expr::val(serde_json::json!(tags)))
+            .col_expr(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
     }
-    // arch-guard: allow-raw-sql(JSONB WITH ORDINALITY preserves the order of surviving tags)
-    let update = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"UPDATE media_entities entity SET
-               tags = (
-                   SELECT COALESCE(jsonb_agg(existing.t ORDER BY existing.ord), '[]'::jsonb)
-                   FROM jsonb_array_elements_text(
-                       CASE WHEN jsonb_typeof(entity.tags) = 'array' THEN entity.tags ELSE '[]'::jsonb END
-                   ) WITH ORDINALITY AS existing(t, ord)
-                   WHERE BTRIM(existing.t) <> ''
-                     AND NOT (LOWER(BTRIM(existing.t)) = ANY($2::text[]))
-               ),
-               date_modified = NOW()
-           WHERE entity.id = (SELECT entity_id FROM media_versions WHERE id = $1)"#,
-        [version_id.into(), normalized.into()],
-    );
-    orm_db(pool).execute_raw(update).await.map_err(orm_err)?;
-    Ok(())
+    tx.commit().await.map_err(orm_err)?;
+    Ok(changed)
 }
 
 // Parameter structs
@@ -677,7 +618,19 @@ pub struct MediaItemUpdate {
 }
 
 #[cfg(test)]
-mod rename_and_subtitle_tests {
+mod tests {
+    #[test]
+    fn tag_edits_preserve_other_labels_and_report_real_changes_only() {
+        use super::TagAction;
+        let mut tags = vec![" Drama ".to_owned(), "偏好".into()];
+        assert!(!TagAction::Add.apply(&mut tags, &["DRAMA".into(), "  ".into()]));
+        assert!(TagAction::Add.apply(&mut tags, &[" SF ".into(), "sf".into()]));
+        assert_eq!(tags, [" Drama ", "偏好", "SF"]);
+        assert!(!TagAction::Delete.apply(&mut tags, &["missing".into()]));
+        assert!(TagAction::Delete.apply(&mut tags, &[" drAMA".into()]));
+        assert_eq!(tags, ["偏好", "SF"]);
+    }
+
     use serde_json::json;
 
     use super::{reconcile_external_subtitle_streams, rewrite_directory_child_path};

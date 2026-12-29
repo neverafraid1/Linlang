@@ -20,20 +20,7 @@ pub async fn get_resume_items(
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let cache_key = if state.media_cache.has_store() {
-        let payload = serde_json::to_vec(&json!({
-            "Query": &q,
-            "Libraries": crate::browse::hash_sorted_id_list(&access.visible_library_ids),
-            "RatingLimit": access.parental_rating_limit,
-            "TagPolicy": access.tag_visibility_policy.as_ref().map(|p| (p.inclusive, &p.tags)),
-            "CanDownload": access.can_download,
-        }))
-        .map_err(|error| {
-            AppError::InternalError(format!("Cannot encode resume-items cache key: {error}"))
-        })?;
-        format!(
-            "resume-items:{user_id}:{}",
-            hex::encode(sha2::Sha256::digest(payload))
-        )
+        crate::browse::feed_cache_key("resume-items", user_id, &access, &q)?
     } else {
         String::new()
     };

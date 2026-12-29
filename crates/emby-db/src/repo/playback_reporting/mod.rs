@@ -12,7 +12,7 @@ use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    EntityTrait, FromQueryResult, QueryOrder, QuerySelect, QueryTrait,
+    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
     sea_query::OnConflict,
 };
 use serde::Serialize;
@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     entities::playback_reporting_ignored_users::{ActiveModel, Column, Entity as IgnoredUsers},
-    orm::{fetch_values, orm_db, orm_err},
+    orm::{col_ne_all, fetch_values, orm_db, orm_err},
     repo::escape_like,
 };
 
@@ -328,7 +328,7 @@ pub struct ImportPlaybackHistoryResult {
     pub conflict_skipped: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ActivityDurationUpdate {
     pub id: i64,
     pub play_duration_secs: i32,
@@ -402,14 +402,22 @@ fn build_playlist_name_like_pattern(raw: &str) -> Option<String> {
 // ── Ignored Users (Emby `UserList`) ─────────────────────────────
 
 pub async fn list_ignored_users(pool: &PgPool) -> DbResult<Vec<String>> {
+    ignored_users_on(&orm_db(pool)).await
+}
+
+pub async fn list_ignored_users_tx(tx: &crate::DbTransaction) -> DbResult<Vec<String>> {
+    ignored_users_on(tx.conn()).await
+}
+
+async fn ignored_users_on(conn: &impl sea_orm::ConnectionTrait) -> DbResult<Vec<String>> {
     let query = IgnoredUsers::find()
         .select_only()
         .column(Column::UserIdRaw)
         .order_by_asc(Column::UserIdRaw);
-    fetch_values(&orm_db(pool), query.as_query()).await
+    fetch_values(conn, query.as_query()).await
 }
 
-fn validated_user_id(raw: &str) -> DbResult<String> {
+pub fn validated_user_id(raw: &str) -> DbResult<String> {
     let normalized = normalize_user_id_raw(raw);
     if normalized.is_empty() {
         return Err(DbError::ValidationError("Invalid user ID".into()));
@@ -444,37 +452,41 @@ pub async fn remove_ignored_user(pool: &PgPool, user_id_raw: &str) -> DbResult<(
 pub async fn replace_ignored_users_tx(
     tx: &crate::DbTransaction,
     user_ids: &[String],
-) -> DbResult<()> {
+) -> DbResult<Vec<String>> {
+    // Legacy lists allow blank separators. Only an explicitly empty list clears all exclusions.
+    let mut normalized = user_ids
+        .iter()
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| validated_user_id(id))
+        .collect::<DbResult<Vec<_>>>()?;
+    if !user_ids.is_empty() && normalized.is_empty() {
+        return Err(DbError::ValidationError("Invalid ignored user list".into()));
+    }
+    normalized.sort();
+    normalized.dedup();
+
+    // Keep membership timestamps for unchanged users. <> ALL('{}') clears the list.
     IgnoredUsers::delete_many()
+        .filter(col_ne_all(Column::UserIdRaw, normalized.clone()))
         .exec(tx.conn())
         .await
         .map_err(orm_err)?;
-    let mut normalized: Vec<String> = user_ids
-        .iter()
-        .map(|id| normalize_user_id_raw(id))
-        .filter(|id| !id.is_empty())
-        .collect();
-    normalized.sort();
-    normalized.dedup();
     if !normalized.is_empty() {
-        let models: Vec<ActiveModel> = normalized
-            .into_iter()
-            .map(|raw| ActiveModel {
-                user_id_raw: Set(raw),
-                created_at: NotSet,
-            })
-            .collect();
+        let models = normalized.iter().map(|raw| ActiveModel {
+            user_id_raw: Set(raw.clone()),
+            created_at: NotSet,
+        });
         IgnoredUsers::insert_many(models)
             .on_conflict(
                 OnConflict::column(Column::UserIdRaw)
                     .do_nothing()
                     .to_owned(),
             )
-            .exec(tx.conn())
+            .exec_without_returning(tx.conn())
             .await
             .map_err(orm_err)?;
     }
-    Ok(())
+    Ok(normalized)
 }
 
 #[cfg(test)]

@@ -15,12 +15,12 @@ pub(super) async fn list_person_images(
     else {
         return Err(ApiError::NotFound(format!("Item {person_id} not found")));
     };
-    let mut path = record.image_url;
+    let mut path = record.image_url.as_deref();
     if let (Some(local), Some(_)) = (&record.image_path, &record.person.primary_image_tag) {
         match probe_local_file(FsPath::new(local)).await {
             LocalFileProbe::File(_) => path = None,
             LocalFileProbe::Missing if path.is_none() => {
-                clear_missing_portrait(&state.assets, record.person.id.as_deref(), local).await;
+                clear_missing_portrait(&state.assets, &record).await;
             }
             LocalFileProbe::Missing => {}
             LocalFileProbe::Unavailable(error) => {
@@ -32,7 +32,9 @@ pub(super) async fn list_person_images(
             }
         }
     }
-    let path = path.unwrap_or_else(|| format!("/Items/{person_id}/Images/Primary"));
+    let path = path
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("/Items/{person_id}/Images/Primary"));
     Ok(Json(vec![json!({
         "ImageType": "Primary",
         "Path": path,
@@ -43,24 +45,17 @@ pub(super) async fn list_person_images(
 pub(crate) async fn serve_person_image(
     state: &ArtworkRoutes,
     user_id: Uuid,
-    person_id: &str,
+    mut record: emby_catalog::people::PersonRecord,
     include_body: bool,
     q: &ImageQuery,
     request_headers: &HeaderMap,
 ) -> Response {
-    // A stale download releases its lock before we resolve the current portrait.
-    // Bound retries if another writer keeps changing the remote source.
-    for _ in 0..2 {
-        let record =
-            match find_person_record_for_user(state.assets.catalog_access(), user_id, person_id)
-                .await
-            {
-                Ok(Some(record)) => record,
-                Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
-                Err(error) => {
-                    return crate::ApiError::from(emby_app::AppError::from(error)).into_response();
-                }
-            };
+    let Some(person_id) = record.person.public_id.clone() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    // Only a concurrent portrait change needs a second read. Pin the selected
+    // identity even when the original route used a historical credit name.
+    for attempt in 0..2 {
         if let (Some(path), Some(tag)) = (
             record.image_path.as_deref(),
             record.person.primary_image_tag.as_deref(),
@@ -88,7 +83,7 @@ pub(crate) async fn serve_person_image(
                     return image_unavailable_response(path, "portrait_read", &error);
                 }
                 LocalImageOutcome::Missing if record.image_url.is_none() => {
-                    clear_missing_portrait(&state.assets, record.person.id.as_deref(), path).await;
+                    clear_missing_portrait(&state.assets, &record).await;
                 }
                 LocalImageOutcome::Missing => {}
             }
@@ -100,7 +95,7 @@ pub(crate) async fn serve_person_image(
                 .id
                 .as_deref()
                 .or(record.person.name.as_deref())
-                .unwrap_or(person_id);
+                .unwrap_or(&person_id);
             let tag = stable_tag(&format!("person-primary:{seed}"));
             return person_placeholder_image_response(
                 state,
@@ -122,7 +117,23 @@ pub(crate) async fn serve_person_image(
         match serve_remote_portrait(state, user_id, &remote, include_body, q, request_headers).await
         {
             Ok(Some(response)) => return response,
-            Ok(None) => continue,
+            Ok(None) if attempt == 0 => {
+                record = match find_person_record_for_user(
+                    state.assets.catalog_access(),
+                    user_id,
+                    &person_id,
+                )
+                .await
+                {
+                    Ok(Some(current)) => current,
+                    Ok(None) => return (StatusCode::NOT_FOUND, "Image not found").into_response(),
+                    Err(error) => {
+                        return crate::ApiError::from(emby_app::AppError::from(error))
+                            .into_response();
+                    }
+                };
+            }
+            Ok(None) => break,
             Err(error) => return error.into_response(),
         }
     }

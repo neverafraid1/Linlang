@@ -100,16 +100,19 @@ impl Mapping {
         graph.add(user_series_track_selections::Entity);
         graph.add(user_track_selections::Entity);
         graph.add(users::Entity);
+        graph.columns.insert((
+            users::Entity.table_name().into(),
+            crate::repo::users::UserComputed::IsDisabled.to_string(),
+            false,
+            true,
+        ));
 
-        for (col, nullable) in [
-            (VersionComputed::HasSubtitles, false),
-            (VersionComputed::MediaSourceRunTimeTicks, true),
-        ] {
-            let table = media_versions::Entity.table_name();
-            graph
-                .columns
-                .insert((table.into(), col.to_string(), nullable, true));
-        }
+        graph.columns.insert((
+            media_versions::Entity.table_name().into(),
+            VersionComputed::HasSubtitles.to_string(),
+            false,
+            true,
+        ));
         graph
     }
 
@@ -155,8 +158,8 @@ impl Mapping {
 fn target_mapping_cardinality() {
     let graph = Mapping::entities();
     assert_eq!(graph.primary.len(), 45);
-    assert_eq!(graph.columns.len(), 439);
-    assert_eq!(graph.foreign.len(), 55);
+    assert_eq!(graph.columns.len(), 441);
+    assert_eq!(graph.foreign.len(), 57);
 }
 
 async fn check_catalog(db: &DatabaseConnection) -> TestResult {
@@ -220,7 +223,7 @@ async fn check_catalog(db: &DatabaseConnection) -> TestResult {
             )))
             .expr(Expr::col((
                 media_versions::Entity,
-                VersionComputed::MediaSourceRunTimeTicks,
+                media_versions::Column::RunTimeTicks,
             )))
             .into_tuple::<(bool, Option<i64>)>()
             .one(db)
@@ -344,13 +347,42 @@ async fn target_schema_roundtrip() -> TestResult {
         .execute(&mut admin)
         .await?;
     let result = std::panic::AssertUnwindSafe(async {
-        let pool = PgPool::connect_with(options.database(&name)).await?;
+        let options = options.database(&name);
+        let pool = PgPool::connect_with(options.clone()).await?;
         let actual: String = sqlx::query_scalar("SELECT current_database()")
             .fetch_one(&pool)
             .await?;
         assert_eq!(actual, name);
+
+        // An unrecognized database must survive a refused first start intact.
+        sqlx::query("CREATE TABLE public.unrelated AS SELECT 42 AS value")
+            .execute(&pool)
+            .await?;
+        let error = crate::pool::run_migrations(&pool)
+            .await
+            .err()
+            .ok_or("unexpectedly initialized a non-empty database")?;
+        assert!(
+            error.to_string().contains("requires a new empty database"),
+            "{error}"
+        );
+        let value: i32 = sqlx::query_scalar("SELECT value FROM public.unrelated")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(value, 42);
+        sqlx::query("DROP TABLE public.unrelated")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+
+        let pool = PgPool::connect_with(options).await?;
         crate::pool::run_migrations(&pool).await?;
         crate::pool::run_migrations(&pool).await?;
+        let installed: Vec<(i64, bool)> =
+            sqlx::query_as("SELECT version, success FROM public._sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(installed, [(1, true)]);
         let mapping = Mapping::entities();
         let catalog = Mapping::catalog(&pool).await?;
         assert_eq!(mapping.primary, catalog.primary);

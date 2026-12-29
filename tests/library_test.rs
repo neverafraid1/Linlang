@@ -317,6 +317,7 @@ async fn concurrent_user_and_library_jsonb_updates_preserve_all_fields() {
                     .as_object_mut()
                     .unwrap()
                     .insert(format!("key_{idx}"), serde_json::json!(idx));
+                Ok(())
             })
             .await
             .unwrap()
@@ -2251,6 +2252,30 @@ async fn test_stage4_consolidation_regressions() {
         series_pub.to_string()
     );
 
+    // One bulk mark writes the same timestamp to all episodes.
+    let series_key = series_pub.to_string();
+    for scope in [format!("&SeriesId={series_pub}"), String::new()] {
+        let next: serde_json::Value = app
+            .get(&format!("/Shows/NextUp?UserId={admin_id}{scope}"))
+            .header("X-Emby-Token", &admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            next["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|ep| ep["SeriesId"].as_str() != Some(series_key.as_str())),
+            "{next}"
+        );
+    }
+
     // Mark Series unplayed -> cascades back to all episodes
     assert_eq!(
         app.delete(&format!("/Users/{admin_id}/PlayedItems/{series_pub}"))
@@ -2317,7 +2342,7 @@ async fn test_stage4_consolidation_regressions() {
         &[(
             admin_session_id.clone(),
             admin_id,
-            movie_id,
+            (movie_id, movie_id),
             5_000_000_000,
             Some(72_000_000_000),
             None,
@@ -2376,7 +2401,7 @@ async fn test_stage4_consolidation_regressions() {
         &[(
             admin_session_id,
             admin_id,
-            movie_id,
+            (movie_id, movie_id),
             4_000_000_000,
             Some(72_000_000_000),
             None,
@@ -2464,6 +2489,24 @@ async fn test_stage4_consolidation_regressions() {
             .any(|v| v["Name"] == unique_genre),
         "Taxonomy /Genres must exclude genres belonging solely to tag-blocked items"
     );
+
+    let genre_id =
+        emby_db::repo::taxonomy::ensure_genre_rows(&pool, std::slice::from_ref(&unique_genre))
+            .await
+            .unwrap()[0]
+            .id;
+    for path in [
+        format!("/Users/{restricted_id}/Items/{genre_id}"),
+        format!("/Items/{genre_id}/Images"),
+    ] {
+        let denied = app
+            .get(&path)
+            .header("X-Emby-Token", &restricted_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 404, "{path}");
+    }
 
     // ── 5. JSON+Base64 Subtitle upload + PlaybackInfo TranscodingUrl + HLS master.m3u8 forwarding ──
     let sub_upload = app

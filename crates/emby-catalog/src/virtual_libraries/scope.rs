@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use emby_db::DbResult;
 
 use crate::access::UserAccessContext;
@@ -24,36 +22,17 @@ pub async fn physical_library_ids(
     access: Option<&UserAccessContext>,
     automatic_type: Option<&str>,
 ) -> DbResult<Vec<i64>> {
-    let visible = access.map(|ctx| {
-        ctx.visible_library_ids
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>()
-    });
-    if visible.as_ref().is_some_and(HashSet::is_empty) {
-        return Ok(Vec::new());
-    }
-    if source_ids.is_some_and(<[i64]>::is_empty) {
-        return Ok(Vec::new());
-    }
-    let requested: HashSet<_> = source_ids.into_iter().flatten().copied().collect();
-    let mut ids: Vec<_> = emby_db::repo::libraries::get_all(pool)
-        .await?
+    let visible = access.map(|ctx| ctx.visible_library_ids.as_slice());
+    let libraries = emby_db::repo::libraries::physical_sources(pool, source_ids, visible).await?;
+    Ok(libraries
         .into_iter()
-        .filter(|lib| visible.as_ref().is_none_or(|ids| ids.contains(&lib.id)))
-        .filter(|lib| {
-            if requested.is_empty() {
-                automatic_type
-                    .is_none_or(|kind| physical_library_matches_collection_type(&lib.r#type, kind))
-            } else {
-                requested.contains(&lib.id)
-            }
+        .filter(|(_, kind)| {
+            source_ids.is_some()
+                || automatic_type
+                    .is_none_or(|ty| physical_library_matches_collection_type(kind, ty))
         })
-        .filter(|lib| !lib.is_virtual())
-        .map(|lib| lib.id)
-        .collect();
-    ids.sort_unstable();
-    Ok(ids)
+        .map(|(id, _)| id)
+        .collect())
 }
 
 pub async fn visible_physical_library_ids(

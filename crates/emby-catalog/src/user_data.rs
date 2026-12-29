@@ -53,6 +53,9 @@ pub async fn build_user_item_data_json(
     let Some(row) = emby_db::repo::playstate::get(pool, user_id, item_id).await? else {
         return Ok(default_user_data_json());
     };
+    if row.playback_position_ticks == 0 {
+        return Ok(user_data_json(&row, None));
+    }
     let runtime_ticks = emby_db::repo::items::get_by_id(pool, item_id)
         .await?
         .and_then(|item| item.run_time_ticks);

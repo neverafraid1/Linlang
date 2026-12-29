@@ -890,7 +890,32 @@ def build_bench_queries(
         """
     )
 
+    # Keep the historical probes comparable across schema versions. Only
+    # databases with 016 can execute the live TV folder scope query.
+    scope_queries = []
+    if sample_ids.get("has_tv_scope"):
+        scope_queries.append(("series_episodes", f"""
+            SELECT m.primary_version_id, m.name FROM catalog_entries m
+            WHERE m.tv_parent_id IN (
+                SELECT parent_entity_id FROM tv_folder_scope
+                WHERE folder_id = {series_ver} AND folder_type = 'Series')
+              AND m.type = 'Episode' AND m.primary_version_id IS NOT NULL
+            ORDER BY m.parent_index_number, m.index_number, m.sort_name, m.id
+        """))
+
     return [
+        *scope_queries,
+        (
+            "library_root_counts",
+            f"""
+                SELECT library_id, count(*) FILTER (WHERE type='Movie'),
+                       count(*) FILTER (WHERE type='Series'), count(*) FILTER (WHERE browse_parent_id IS NULL)
+                FROM media_entities
+                WHERE primary_version_id IS NOT NULL AND tv_parent_id IS NULL
+                  AND library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                GROUP BY library_id
+            """,
+        ),
         (
             "views_counts",
             f"SELECT library_id,type AS item_type,count(*) AS item_count FROM media_entities WHERE primary_version_id IS NOT NULL AND library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[]) GROUP BY library_id,type",
@@ -969,7 +994,10 @@ def build_bench_queries(
                 SELECT version.id, media_items.name
                 FROM catalog_entries media_items
                 JOIN media_versions version ON version.id = media_items.primary_version_id
-                WHERE media_items.series_id = {series_ver}
+                WHERE media_items.tv_parent_id = (
+                    SELECT v.entity_id FROM media_versions v JOIN media_entities p
+                        ON p.id = v.entity_id AND p.primary_version_id = v.id
+                    WHERE v.id = {series_ver} AND p.type = 'Series')
                   AND media_items.type = 'Season'
                 ORDER BY media_items.index_number ASC NULLS LAST, media_items.id ASC
             """,
@@ -980,7 +1008,10 @@ def build_bench_queries(
                 SELECT version.id, media_items.name
                 FROM catalog_entries media_items
                 JOIN media_versions version ON version.id = media_items.primary_version_id
-                WHERE media_items.season_id = {season_ver}
+                WHERE media_items.tv_parent_id = (
+                    SELECT v.entity_id FROM media_versions v JOIN media_entities p
+                        ON p.id = v.entity_id AND p.primary_version_id = v.id
+                    WHERE v.id = {season_ver} AND p.type = 'Season')
                   AND media_items.type = 'Episode'
                 ORDER BY media_items.index_number ASC NULLS LAST, media_items.id ASC
             """,
@@ -1241,6 +1272,7 @@ def detect_schema_and_samples(
     sql = """
     SELECT json_build_object(
         'pg_version', version(),
+        'has_tv_scope', to_regclass('public.tv_folder_scope') IS NOT NULL,
         'has_subtitles_col', EXISTS (
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'media_versions' AND column_name = 'has_subtitles'

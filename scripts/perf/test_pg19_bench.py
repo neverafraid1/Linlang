@@ -95,7 +95,10 @@ class Pg19BenchTests(unittest.TestCase):
             "emby_item_id": "movie-10",
         }
         before = dict(pg19_bench.build_bench_queries(False, True, samples))
-        after = dict(pg19_bench.build_bench_queries(True, False, samples))
+        after = dict(pg19_bench.build_bench_queries(True, False, {**samples, "has_tv_scope": True}))
+        self.assertNotIn("series_episodes", before)
+        self.assertIn("tv_folder_scope", after["series_episodes"])
+        self.assertIn("tv_parent_id IS NULL", after["library_root_counts"])
 
         self.assertIn("media_streams @>", before["has_subtitles_true"])
         self.assertIn("version.has_subtitles = TRUE", after["has_subtitles_true"])

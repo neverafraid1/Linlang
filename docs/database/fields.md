@@ -1,6 +1,6 @@
 # 目标数据字典
 
-从 [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 和 [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) 在 PostgreSQL 19.0 空库建成后的系统目录提取。共 45 张表、439 列。参见[设计说明](README.md)了解每张表的取舍。
+从 [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 和 [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) 在 PostgreSQL 19.0 空库建成后的系统目录提取。共 45 张表、439 列。[016](../../migrations/pg19/016_tv_folder_scope.sql) 仅添加普通视图和部分索引，表字段保持不变。参见[设计说明](README.md)了解每张表的取舍。
 
 “必填”指数据库列声明 NOT NULL。有默认值或由数据库生成的列可省略。破折号表示没有默认表达式。外键未写删除动作时为 NO ACTION，未写延迟属性时不可延迟。表达式和条件唯一索引另列，普通索引、序列和触发器见 SQL。
 

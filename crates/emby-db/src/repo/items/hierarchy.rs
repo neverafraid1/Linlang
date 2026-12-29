@@ -55,26 +55,19 @@ pub async fn get_tv_folder_child_paths(
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"SELECT target.id AS item_id,
-                  (
-                      SELECT version.path FROM media_versions version
-                      JOIN catalog_entries entity ON entity.id = version.entity_id
-                      WHERE entity.series_id = target.id AND entity.type = 'Episode'
-                        AND version.path IS NOT NULL AND version.path <> ''
-                      ORDER BY entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST, entity.sort_name ASC
-                      LIMIT 1
-                  ) AS child_path
-           FROM unnest($1::bigint[]) AS target(id)
-           UNION ALL
-           SELECT target.id AS item_id,
-                  (
-                      SELECT version.path FROM media_versions version
-                      JOIN catalog_entries entity ON entity.id = version.entity_id
-                      WHERE entity.type = 'Episode' AND (entity.season_id = target.id OR entity.parent_id = target.id)
-                        AND version.path IS NOT NULL AND version.path <> ''
-                      ORDER BY entity.index_number NULLS LAST, entity.sort_name ASC
-                      LIMIT 1
-                  ) AS child_path
-           FROM unnest($2::bigint[]) AS target(id)"#,
+                (SELECT version.path
+                 FROM tv_folder_scope scope
+                 JOIN catalog_entries entity ON entity.type = 'Episode'
+                   AND (entity.tv_parent_id = scope.parent_entity_id
+                     OR (scope.folder_type = 'Season' AND entity.browse_parent_id = scope.parent_entity_id))
+                 JOIN media_versions version ON version.entity_id = entity.id
+                 WHERE scope.folder_id = target.id AND scope.folder_type = target.kind
+                   AND version.path IS NOT NULL AND version.path <> ''
+                 ORDER BY CASE WHEN target.kind = 'Series' THEN entity.parent_index_number END NULLS LAST,
+                          entity.index_number NULLS LAST, entity.sort_name, version.id
+                 LIMIT 1) AS child_path
+           FROM (SELECT unnest($1::bigint[]) AS id, 'Series' AS kind
+                 UNION ALL SELECT unnest($2::bigint[]), 'Season') target"#,
         [series_ids.to_vec().into(), season_ids.to_vec().into()],
     );
     orm_db(pool)
@@ -129,17 +122,21 @@ pub async fn get_series_child_people(
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"WITH ranked AS (
-               SELECT entity.series_id AS item_id, entity.people,
+               SELECT scope.folder_id AS item_id, entity.id,
                       row_number() OVER (
-                        PARTITION BY entity.series_id
+                        PARTITION BY scope.folder_id
                         ORDER BY CASE WHEN entity.type = 'Season' THEN 0 ELSE 1 END,
-                                 entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST
+                                 entity.parent_index_number NULLS LAST, entity.index_number NULLS LAST,
+                                 entity.id
                       ) AS row_number
-               FROM catalog_entries entity
-               WHERE entity.series_id = ANY($1) AND entity.type IN ('Episode', 'Season')
-                 AND jsonb_typeof(entity.people) = 'array' AND jsonb_array_length(entity.people) > 0
+               FROM tv_folder_scope scope
+               JOIN catalog_entries entity ON entity.tv_parent_id = scope.parent_entity_id
+               WHERE scope.folder_type = 'Series' AND scope.folder_id = ANY($1)
+                 AND EXISTS (SELECT 1 FROM person_credits c WHERE c.entity_id = entity.id)
            )
-           SELECT item_id, people FROM ranked WHERE row_number <= 25 ORDER BY item_id, row_number"#,
+           SELECT ranked.item_id, entry.people FROM ranked
+           JOIN catalog_entries entry ON entry.id = ranked.id
+           WHERE ranked.row_number <= 25 ORDER BY ranked.item_id, ranked.row_number"#,
         [series_ids.to_vec().into()],
     );
     orm_db(pool)
@@ -165,16 +162,11 @@ pub async fn get_tv_folder_avg_runtimes(
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
-           FROM unnest($1::bigint[]) AS target(id)
-           LEFT JOIN catalog_entries entity
-             ON entity.type = 'Episode' AND entity.series_id = target.id
-           LEFT JOIN media_versions version ON version.entity_id = entity.id
-           GROUP BY target.id
-           UNION ALL
-           SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
-           FROM unnest($2::bigint[]) AS target(id)
-           LEFT JOIN catalog_entries entity
-             ON entity.type = 'Episode' AND entity.season_id = target.id
+           FROM (SELECT unnest($1::bigint[]) AS id, 'Series' AS kind
+                 UNION ALL SELECT unnest($2::bigint[]), 'Season') target
+           LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = target.kind
+           LEFT JOIN media_entities entity
+             ON entity.type = 'Episode' AND entity.tv_parent_id = scope.parent_entity_id
            LEFT JOIN media_versions version ON version.entity_id = entity.id
            GROUP BY target.id"#,
         [series_ids.to_vec().into(), season_ids.to_vec().into()],
@@ -230,8 +222,9 @@ pub async fn get_tv_folder_counts(
                             )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::bigint[]) AS target(id)
-               LEFT JOIN catalog_entries entity
-                 ON entity.series_id = target.id
+               LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = 'Series'
+               LEFT JOIN media_entities entity
+                 ON entity.tv_parent_id = scope.parent_entity_id
                 AND {policy_filter}
                GROUP BY target.id"#
             ),
@@ -268,9 +261,10 @@ pub async fn get_tv_folder_counts(
                           )
                       )::BIGINT AS unplayed_item_count
                FROM unnest($1::bigint[]) AS target(id)
-               LEFT JOIN catalog_entries entity
+               LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = 'Season'
+               LEFT JOIN media_entities entity
                  ON entity.type = 'Episode'
-                AND (entity.parent_id = target.id OR entity.season_id = target.id)
+                AND (entity.browse_parent_id = scope.parent_entity_id OR entity.tv_parent_id = scope.parent_entity_id)
                 AND {policy_filter}
                GROUP BY target.id"#
             ),
@@ -305,9 +299,11 @@ pub async fn get_library_root_entity_counts(
         .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Movie')"))
         .expr(Expr::cust("COUNT(*) FILTER (WHERE type = 'Series')"))
         .expr(Expr::cust(
-            "COUNT(*) FILTER (WHERE browse_parent_id IS NULL AND tv_parent_id IS NULL)",
+            "COUNT(*) FILTER (WHERE browse_parent_id IS NULL)",
         ))
         .from(MediaEntities)
+        // tv_direction only permits Season and Episode to have a TV parent.
+        .and_where(EntCol::TvParentId.is_null())
         .and_where(EntCol::PrimaryVersionId.is_not_null())
         .and_where(col_eq_any(EntCol::LibraryId, library_ids.to_vec()))
         .cond_where(seaorm_visibility_condition("media_entities", policy))
@@ -319,15 +315,6 @@ pub async fn get_library_root_entity_counts(
         .map(|(library, movies, series, roots)| (library, (movies, series, roots)))
         .collect())
 }
-
-// Both direct episodes and season children use media_entities_tv_idx. Filtering
-// the view's computed series_id instead requires resolving every episode first.
-const EPISODE_PARENTS: &str = "
-    SELECT series.id AS id
-    UNION ALL
-    SELECT season.id FROM media_entities season
-    WHERE season.tv_parent_id = series.id AND season.type = 'Season'
-";
 
 /// Emby's Next Up feed for a single explicitly selected series: returns every
 /// regular episode after the most recently played regular episode.
@@ -395,12 +382,8 @@ pub async fn get_next_up_for_series_projected(
     let series_cte = format!(
         r#"
         WITH episode_parents AS (
-            SELECT parent.id
-            FROM media_versions selected
-            JOIN media_entities series ON series.id = selected.entity_id
-            CROSS JOIN LATERAL ({EPISODE_PARENTS}) parent
-            WHERE selected.id = $2 AND series.primary_version_id = selected.id
-              AND series.type = 'Series'
+            SELECT parent_entity_id AS id FROM tv_folder_scope
+            WHERE folder_id = $2 AND folder_type = 'Series'
         ), latest_watched AS (
             SELECT
                 COALESCE(media_items.parent_index_number, 0) AS watched_season,
@@ -595,14 +578,11 @@ pub async fn get_next_up_global_scoped_projected(
                      m.primary_version_id ASC
         ),
         matched_series AS (
-            SELECT latest_watched.*, parent.id AS episode_parent_id
+            SELECT latest_watched.*, scope.parent_entity_id AS episode_parent_id
             FROM latest_watched
-            JOIN media_entities series ON series.content_id = latest_watched.series_key
-            CROSS JOIN LATERAL ({EPISODE_PARENTS}) parent
-            WHERE series.type = 'Series'
-              AND series.primary_version_id IS NOT NULL
-              AND series.library_id = ANY($2)
-              AND ($3::bigint[] IS NULL OR series.primary_version_id = ANY($3))
+            JOIN tv_folder_scope scope ON scope.content_id = latest_watched.series_key
+            WHERE scope.folder_type = 'Series' AND scope.library_id = ANY($2)
+              AND ($3::bigint[] IS NULL OR scope.folder_id = ANY($3))
         ),
         candidates AS (
             SELECT DISTINCT ON (matched_series.series_key)

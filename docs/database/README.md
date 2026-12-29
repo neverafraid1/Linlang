@@ -8,7 +8,7 @@
 |---|---|
 | 旧库每张表负责什么、哪些列有问题、为什么改 | [42 张表逐表审阅](baseline.md) |
 | 目标字段、类型、必填、默认值、主外键、唯一性和检查条件 | [45 张表的数据字典](fields.md) |
-| 目标库如何建表、建索引、定义序列和触发器 | [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 和 [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) |
+| 目标库如何建表、建索引、定义序列和触发器 | [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) · [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) · [016_tv_folder_scope.sql](../../migrations/pg19/016_tv_folder_scope.sql) |
 | 关系如何验证、查询耗时如何复测 | [约束验收](verify.sql) · [计数实验](counts.sql) · [隔离运行脚本](verify.sh) |
 
 本次改造的并发问题、修复和验证范围见[分支复核记录](review-2026-12-29.md)。
@@ -145,13 +145,13 @@ bash docs/database/verify.sh 19 --counts
 bash docs/database/verify.sh 18
 ```
 
-[verify.sql](verify.sql) 包含 14 次结果断言与 31 次预期拒绝，逐项核对 SQLSTATE，样本事务最终回滚。PG19.0 和 PG18.7 均已执行空库建表与断言。包括同目录多版本与多集、重复角色、跨库可见范围、错误类型与归属、删除代表版本和末版本、图片归属、合集互斥、历史进度留存、整剧偏好、同步排除和运行状态。
+[verify.sql](verify.sql) 包含 16 次结果断言与 32 次预期拒绝，逐项核对 SQLSTATE，样本事务最终回滚。含 016 的版本已在 PG19.0 执行空库建表与断言。PG18.7 的验证记录仅覆盖旧版。包括同目录多版本与多集、重复角色、跨库可见范围、错误类型与归属、删除代表版本和末版本、图片归属、合集互斥、历史进度留存、整剧偏好、同步排除和运行状态。
 
 **验收边界。** SQL 证明特定行及事务的行为。跨请求授权、人工分组在重扫后保持、并发事务锁顺序、Emby 协议响应以及不同后端对路径的解释，都需要应用执行相应规则。应用层回归测试覆盖这些规则，运行时请使用隔离测试库。
 
 ## 七、SeaORM 实体
 
-[45 张表的实体](../../crates/emby-db/src/entities/mod.rs) 由运行时建库 SQL 生成。普通视图 `catalog_entries` 和 `person_profiles` 用于组合层级、外部标识、演职员和图片等读模型。两者按查询读取底表，不保留重复副本。生成脚本跳过视图，写入直接指向对应关系表。
+[45 张表的实体](../../crates/emby-db/src/entities/mod.rs) 由运行时建库 SQL 生成。普通视图 `catalog_entries` 和 `person_profiles` 用于组合层级、外部标识、演职员和图片等读模型。普通视图 [`tv_folder_scope`](tv-folder-scope.md) 将剧和季的公开 ID 映射到可查找子条目的父实体。三个视图均按查询读取底表，不保留重复副本。生成脚本跳过视图，写入直接指向对应关系表。
 
 在隔离 PG19 环境中，将 `DATABASE_URL` 和 `TEST_DATABASE_URL` 都指向同一个独立的 `linlang_db_unit_test`。生成脚本要求 SeaORM CLI 2.0.4 和建库权限，每次生成使用独立临时库。执行顺序如下。
 

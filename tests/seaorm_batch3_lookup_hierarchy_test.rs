@@ -592,6 +592,25 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             .execute(&pool)
             .await?;
             assert_eq!(moved.rows_affected(), 1);
+            // The new membership must be visible immediately to every reader.
+            let changed =
+                items::get_tv_folder_counts(&pool, &series, &seasons, user, policy).await?;
+            assert_eq!(changed[&a.series].series_episode_count, 2);
+            assert_eq!(changed[&a.season].child_count, 1);
+            assert_eq!(changed[&a.season].unplayed_item_count, 0);
+            let playlist = items::playlist_targets(&pool, &[a.series, a.season]).await?;
+            assert_eq!(playlist[&a.series].item_ids, a.episodes);
+            assert_eq!(playlist[&a.season].item_ids, [a.episodes[0], a.episodes[2]]);
+            let visible = items::get_tv_folder_counts(
+                &pool,
+                &[a.series],
+                &[a.season],
+                user,
+                VisibilityPolicy::default(),
+            )
+            .await?;
+            assert_eq!(visible[&a.season].child_count, 2);
+            assert_eq!(visible[&a.series].series_episode_count, 3);
         }
     }
     Ok(())

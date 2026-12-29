@@ -95,7 +95,7 @@ done
 # Stage and validate before changing any checked-in entity.
 unset DATABASE_SCHEMA
 sea-orm-cli generate entity --output-dir "$work/entities" \
-  --ignore-tables "catalog_entries,person_profiles" --with-prelude none --with-serde none --date-time-crate chrono >/dev/null
+  --ignore-tables "catalog_entries,person_profiles,tv_folder_scope" --with-prelude none --with-serde none --date-time-crate chrono >/dev/null
 generated=("$work/entities"/*.rs)
 rustfmt --edition 2024 "$work/entities/mod.rs"
 sed -n 's/^pub mod \([a-z0-9_]*\);$/\1/p' "$work/entities/mod.rs" | LC_ALL=C sort > "$work/modules"

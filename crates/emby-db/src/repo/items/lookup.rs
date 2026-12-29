@@ -940,7 +940,7 @@ pub async fn get_episode_ids_by_series(
     pool: &PgPool,
     series_ids: &[i64],
 ) -> DbResult<HashMap<i64, Vec<i64>>> {
-    ordered_episode_ids(&orm_db(pool), series_ids, EpisodeParent::Series).await
+    ordered_episode_ids(&orm_db(pool), series_ids, "Series").await
 }
 
 /// Ordered primary episode version IDs grouped by `season_id` (one entry per
@@ -949,26 +949,24 @@ pub async fn get_episode_ids_by_seasons(
     pool: &PgPool,
     season_ids: &[i64],
 ) -> DbResult<HashMap<i64, Vec<i64>>> {
-    ordered_episode_ids(&orm_db(pool), season_ids, EpisodeParent::Season).await
-}
-
-enum EpisodeParent {
-    Series,
-    Season,
+    ordered_episode_ids(&orm_db(pool), season_ids, "Season").await
 }
 
 async fn ordered_episode_ids(
     db: &DatabaseConnection,
     parent_ids: &[i64],
-    parent: EpisodeParent,
+    kind: &str,
 ) -> DbResult<HashMap<i64, Vec<i64>>> {
     if parent_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let sql = episode_groups_sql(parent, "= ANY($1)");
+    let sql = episode_groups_sql("scope.folder_id = ANY($1) AND scope.folder_type = $2");
     // arch-guard: allow-raw-sql(DISTINCT ON picks one logical episode per parent before ordered aggregation)
-    let stmt =
-        Statement::from_sql_and_values(DbBackend::Postgres, sql, [parent_ids.to_vec().into()]);
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [parent_ids.to_vec().into(), kind.into()],
+    );
     db.query_all_raw(stmt)
         .await
         .map_err(orm_err)?
@@ -977,40 +975,26 @@ async fn ordered_episode_ids(
         .collect()
 }
 
-// The parent column and predicate are fixed SQL fragments. All IDs are bound.
-fn episode_groups_sql(parent: EpisodeParent, predicate: &'static str) -> String {
-    let (column, season_projection, season_order) = match parent {
-        EpisodeParent::Series => (
-            "series_id",
-            "entity.parent_index_number,",
-            "parent_index_number NULLS LAST,",
-        ),
-        EpisodeParent::Season => ("season_id", "", ""),
-    };
+// Both standalone expansion and playlist edits group by the public folder ID.
+fn episode_groups_sql(predicate: &'static str) -> String {
     format!(
         r#"WITH logical_episodes AS (
-               SELECT DISTINCT ON (entity.{column}, entity.content_id)
-                      entity.{column},
+               SELECT DISTINCT ON (scope.folder_id, entity.content_id)
+                      scope.folder_id,
                       entity.primary_version_id,
-                      {season_projection}
-                      entity.index_number,
-                      entity.sort_name,
-                      entity.name,
-                      entity.id
-                 FROM catalog_entries entity
-                WHERE entity.type = 'Episode'
-                  AND entity.{column} {predicate}
+                      CASE WHEN scope.folder_type = 'Series' THEN entity.parent_index_number END AS season_number,
+                      entity.index_number, entity.sort_name, entity.name, entity.id
+                 FROM tv_folder_scope scope
+                 JOIN catalog_entries entity ON entity.tv_parent_id = scope.parent_entity_id
+                WHERE entity.type = 'Episode' AND {predicate}
                   AND entity.primary_version_id IS NOT NULL
-                ORDER BY entity.{column}, entity.content_id, entity.date_created ASC, entity.id ASC
+                ORDER BY scope.folder_id, entity.content_id, entity.date_created ASC, entity.id ASC
            )
-           SELECT {column} AS parent_id, ARRAY_AGG(primary_version_id ORDER BY
-                    {season_order}
-                    index_number NULLS LAST,
-                    sort_name NULLS LAST,
-                    name,
-                    id) AS episode_ids
+           SELECT folder_id AS parent_id, ARRAY_AGG(primary_version_id ORDER BY
+                    season_number NULLS LAST, index_number NULLS LAST,
+                    sort_name NULLS LAST, name, id) AS episode_ids
              FROM logical_episodes
-            GROUP BY {column}"#
+            GROUP BY folder_id"#
     )
 }
 
@@ -1030,15 +1014,8 @@ pub async fn playlist_targets(
     pool: &PgPool,
     ids: &[i64],
 ) -> DbResult<HashMap<i64, PlaylistTarget>> {
-    let series = episode_groups_sql(
-        EpisodeParent::Series,
-        "IN (SELECT id FROM targets WHERE type = 'Series')",
-    );
-    let seasons = episode_groups_sql(
-        EpisodeParent::Season,
-        "IN (SELECT id FROM targets WHERE type = 'Season')",
-    );
-    // arch-guard: allow-raw-sql(Playlist expansion joins two DISTINCT ON episode groups in one snapshot)
+    let children = episode_groups_sql("scope.folder_id IN (SELECT id FROM targets)");
+    // arch-guard: allow-raw-sql(Playlist expansion groups all requested TV folders in one snapshot)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
@@ -1046,7 +1023,7 @@ pub async fn playlist_targets(
                SELECT version.id, media_items.type, media_items.library_id
                FROM media_versions version JOIN catalog_entries media_items ON media_items.id = version.entity_id
                WHERE version.id = ANY($1)
-           ), children AS (({series}) UNION ALL ({seasons}))
+           ), children AS ({children})
            SELECT t.id, t.library_id,
                   CASE WHEN t.type IN ('Series', 'Season')
                        THEN COALESCE(c.episode_ids, ARRAY[]::bigint[])

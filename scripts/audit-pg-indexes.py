@@ -410,37 +410,57 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="series_seasons_lookup",
         source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="item(Catalog::SeriesId).eq(id)",
+        sql_anchor='children(id, "Series")',
         sql="""
             SELECT version.id, media_items.name
             FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
-            WHERE media_items.series_id = {series_ver}
+            WHERE media_items.tv_parent_id = (
+                SELECT v.entity_id FROM media_versions v JOIN media_entities p
+                  ON p.id = v.entity_id AND p.primary_version_id = v.id
+                WHERE v.id = {series_ver} AND p.type = 'Series')
               AND media_items.type = 'Season'
             ORDER BY media_items.index_number ASC NULLS LAST, media_items.id ASC
         """,
     ),
     CorpusEntry(
         name="series_episodes_ordered",
-        source_file="crates/emby-db/src/repo/items/hierarchy.rs",
-        sql_anchor="FROM catalog_entries media_items",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor="SELECT parent_entity_id FROM tv_folder_scope",
         sql="""
             SELECT version.id, media_items.name
             FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
-            WHERE media_items.series_id = {series_ver}
+            WHERE media_items.tv_parent_id IN (
+                SELECT parent_entity_id FROM tv_folder_scope WHERE folder_id={series_ver} AND folder_type='Series')
               AND media_items.type = 'Episode'
             ORDER BY media_items.parent_index_number ASC NULLS LAST, media_items.index_number ASC NULLS LAST, media_items.sort_name ASC, media_items.id ASC
         """,
     ),
     CorpusEntry(
+        name="library_root_counts",
+        source_file="crates/emby-db/src/repo/items/hierarchy.rs",
+        sql_anchor="EntCol::TvParentId.is_null()",
+        sql="""
+            SELECT library_id, count(*) FILTER (WHERE type='Movie'),
+                   count(*) FILTER (WHERE type='Series'), count(*) FILTER (WHERE browse_parent_id IS NULL)
+            FROM media_entities
+            WHERE primary_version_id IS NOT NULL AND tv_parent_id IS NULL
+              AND library_id = ANY(ARRAY[{movie_lib},{tv_lib}]::bigint[])
+            GROUP BY library_id
+        """,
+    ),
+    CorpusEntry(
         name="season_episodes_created",
-        source_file="crates/emby-db/src/repo/items/lookup.rs",
-        sql_anchor="FROM catalog_entries entity",
+        source_file="crates/emby-db/src/repo/items/query/filters.rs",
+        sql_anchor='children(id, "Season")',
         sql="""
             SELECT entity.id
             FROM catalog_entries entity
-            WHERE entity.season_id = {season_ver}
+            WHERE entity.tv_parent_id = (
+                SELECT v.entity_id FROM media_versions v JOIN media_entities p
+                  ON p.id = v.entity_id AND p.primary_version_id = v.id
+                WHERE v.id = {season_ver} AND p.type = 'Season')
               AND entity.type = 'Episode'
             ORDER BY entity.date_created DESC
         """,

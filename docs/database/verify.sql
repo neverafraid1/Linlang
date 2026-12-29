@@ -72,6 +72,10 @@ INSERT INTO images(entity_id,image_type,path,tag) VALUES (1,'Primary','/cover','
 INSERT INTO metadata_scrape_queue(version_id,name,observed_type) VALUES (101,'甲','Movie');
 SET CONSTRAINTS ALL IMMEDIATE;
 
+SELECT pg_temp.require((SELECT array_agg(parent_entity_id ORDER BY parent_entity_id) = ARRAY[4,5]::bigint[]
+    FROM tv_folder_scope WHERE folder_id=108 AND folder_type='Series'),'series scope');
+SELECT pg_temp.require((SELECT array_agg(parent_entity_id) = ARRAY[5]::bigint[]
+    FROM tv_folder_scope WHERE folder_id=109 AND folder_type='Season'),'season scope');
 SELECT pg_temp.require((SELECT count(*)=2 FROM media_entities
     WHERE library_id=10 AND type='Movie' AND primary_version_id IS NOT NULL),'movies');
 SELECT pg_temp.require((SELECT count(DISTINCT e.id)=2 AND count(*)=3 FROM media_entities e

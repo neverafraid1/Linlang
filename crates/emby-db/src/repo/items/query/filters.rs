@@ -352,7 +352,10 @@ pub(in crate::repo::items) fn hierarchy_scope(q: &ItemQuery) -> Condition {
             if q.item_type.as_deref() == Some("Season") {
                 children(id, "Series")
             } else {
-                item(Catalog::SeriesId).eq(id)
+                Expr::cust_with_values(
+                    "media_items.tv_parent_id IN (SELECT parent_entity_id FROM tv_folder_scope WHERE folder_id=$1 AND folder_type='Series')",
+                    [id],
+                )
             }
         }))
         .add_option(
@@ -824,25 +827,22 @@ fn user_exists(alias: &'static str, uid: Uuid, predicate: &'static str) -> Expr 
 }
 
 // A folder must contain at least one visible episode and no visible unplayed episode.
-fn folder_played(plan: &QueryPlan<'_>, uid: Uuid, season: bool) -> Expr {
+fn folder_played(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
     let key = if plan.entity {
         ("media_items", "primary_version_id")
     } else {
         ("version", "id")
     };
-    let scope = if season {
-        Expr::col(("ep", "season_id"))
-            .equals(key)
-            .or(Expr::col(("ep", "parent_id")).equals(key))
-    } else {
-        Expr::col(("ep", "series_id")).equals(key)
-    };
     let mut visible = Query::select();
     visible
         .expr(Expr::cust("1"))
-        .from_as(Catalog::Table, "ep")
+        .from_as("tv_folder_scope", "scope")
+        .join_as(
+            JoinType::InnerJoin, MediaEntities, "ep",
+            Expr::cust("ep.tv_parent_id = scope.parent_entity_id OR (scope.folder_type = 'Season' AND ep.browse_parent_id = scope.parent_entity_id)"),
+        )
         .and_where(Expr::cust("ep.type = 'Episode'"))
-        .and_where(scope)
+        .and_where(Expr::col(("scope", "folder_id")).equals(key))
         .cond_where(seaorm_visibility_condition("ep", visibility(plan.q)));
     let exists = Expr::exists(visible.clone());
     let unplayed = visible
@@ -857,12 +857,8 @@ pub(super) fn played_condition(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
         return played;
     }
     Expr::case(
-        Expr::cust("media_items.type = 'Series'"),
-        folder_played(plan, uid, false),
-    )
-    .case(
-        Expr::cust("media_items.type = 'Season'"),
-        folder_played(plan, uid, true),
+        Expr::cust("media_items.type IN ('Series', 'Season')"),
+        folder_played(plan, uid),
     )
     .finally(played)
     .into()

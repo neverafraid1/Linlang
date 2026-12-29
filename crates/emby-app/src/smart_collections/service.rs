@@ -1,7 +1,7 @@
 //! Rule mutations and materialization share the same owner for HTTP and scheduled work.
 use super::sync::{
     evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
-    parse_smart_collection_config, sync_smart_collection_members_locked,
+    parse_smart_collection_config,
 };
 use crate::{AppError, AppResult, library_admin::LibraryAdmin};
 use emby_catalog::library_admin::{
@@ -108,15 +108,18 @@ pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<
             }
             Ok(target)
         }
-        RuleAction::Sync(id) => sync_rule(&state.db, &state.media_cache, id).await,
+        RuleAction::Sync(id) => {
+            sync_rule(&state.db, &state.media_cache, id).await?;
+            reload_collection(&state.db, id).await
+        }
     }
 }
 pub(super) async fn sync_rule(
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
     id: i64,
-) -> AppResult<RuleTarget> {
-    let guard = lock_smart_collection_sync(id).await;
+) -> AppResult<()> {
+    let _guard = lock_smart_collection_sync(id).await;
     let Some(current) = smart_collections::get_by_collection_id(pool, id).await? else {
         if let Some(lib) = libraries::get_by_id(pool, id).await? {
             let message = if lib.virtual_library_config()?.is_some() {
@@ -130,8 +133,18 @@ pub(super) async fn sync_rule(
             "Virtual library or smart collection {id} not found"
         )));
     };
-    sync_smart_collection_members_locked(pool, cache, &current, &guard).await?;
-    reload_collection(pool, id).await
+    let config = parse_smart_collection_config(&current.config)?;
+    let ordered_version_ids = evaluate_smart_collection_matched_ids(
+        pool,
+        current.collection_id,
+        &current.collection_type,
+        &config,
+    )
+    .await?;
+    if smart_collections::refresh_members(pool, &current, &ordered_version_ids).await? {
+        cache.invalidate_media_read_cache().await;
+    }
+    Ok(())
 }
 
 async fn save_library(

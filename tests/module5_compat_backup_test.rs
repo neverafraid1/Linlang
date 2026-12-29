@@ -5,6 +5,7 @@
 //! SupportsRemoteControl, Collection child EnableUserData & IncludeItemTypes).
 
 use chrono::Utc;
+use emby_db::repo::collections::CollectionEdit;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -635,7 +636,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         emby_db::repo::collections::insert(&pool, &format!("M5 Col {suffix}"), None, false)
             .await
             .unwrap();
-    emby_db::repo::collections::add_items(&pool, col_id, &[movie_a1])
+    emby_db::repo::collections::change_members(&pool, col_id, CollectionEdit::Add, &[movie_a1])
         .await
         .unwrap();
     let col_row = emby_db::repo::collections::get_by_id(&pool, col_id)
@@ -679,7 +680,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         "Collection children must honor IncludeItemTypes filter"
     );
 
-    emby_db::repo::collections::add_items(&pool, col_id, &[movie_a2])
+    emby_db::repo::collections::change_members(&pool, col_id, CollectionEdit::Add, &[movie_a2])
         .await
         .unwrap();
     emby_db::repo::playstate::set_favorite(&pool, admin_id, movie_a2, true)

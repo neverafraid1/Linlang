@@ -1,6 +1,7 @@
 //! SeaORM Batch 2 Task 6 (`collections`, `smart_collections`, `external_lists`) PostgreSQL 19 integration regressions.
 
 use crate::common::{empty_media_insert, insert_test_library, test_pool, unique_tmdb_id};
+use emby_db::repo::collections::CollectionEdit;
 use emby_db::repo::{
     VisibilityPolicy, collections, external_lists as lists, images, items, libraries,
     smart_collections, users,
@@ -183,6 +184,9 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert_eq!(rule.overview.as_deref(), Some("smart"));
     assert_eq!(rule.matched_count, matched);
     assert!(rule.last_synced_at.is_some());
+    check_smart_membership_refresh(&pool, &rule, v3, v2)
+        .await
+        .unwrap();
 
     let input = lists::NewExternalList {
         name: &name,
@@ -359,17 +363,41 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     assert_eq!(synced.matched_entries, 2);
     assert!(synced.last_synced_at.is_some());
     assert!(matches!(
-        collections::add_items(&pool, target, &[v2]).await,
+        collections::change_members(&pool, target, CollectionEdit::Add, &[v2]).await,
         Err(emby_db::DbError::Conflict(_))
     ));
     assert!(matches!(
-        collections::remove_items(&pool, target, &[v3]).await,
+        collections::change_members(&pool, target, CollectionEdit::Remove, &[v3]).await,
         Err(emby_db::DbError::Conflict(_))
     ));
     assert!(matches!(
         collections::replace_items_ordered(&pool, target, &[]).await,
         Err(emby_db::DbError::Conflict(_))
     ));
+    // A candidate can disappear after matching, before publication. Never
+    // publish a partial membership or change the list snapshot in that case.
+    assert!(matches!(
+        lists::publish_sync(
+            &pool,
+            &synced,
+            SyncChange::Fetched {
+                items: &initial,
+                matched: 2,
+                versions: Some(&[v2, i64::MAX]),
+                at: chrono::Utc::now()
+            }
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        collections::get_item_ids(&pool, target).await.unwrap(),
+        members
+    );
+    assert_eq!(
+        lists::get_by_id(&pool, list.id).await.unwrap().unwrap(),
+        synced
+    );
     // Stale success and stale error paths must not overwrite a newer result.
     assert!(matches!(
         lists::publish_sync(
@@ -515,6 +543,58 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     collections::delete(&pool, other).await.unwrap();
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, user).await.unwrap();
+}
+
+async fn check_smart_membership_refresh(
+    pool: &PgPool,
+    rule: &emby_db::models::SmartCollectionRow,
+    first: i64,
+    second: i64,
+) -> anyhow::Result<()> {
+    let id = rule.collection_id;
+    assert!(smart_collections::list_ids(pool).await?.contains(&id));
+    let modified = collections::get_by_id(pool, id)
+        .await?
+        .unwrap()
+        .date_modified;
+    // A lost candidate must not publish a partial replacement or a sync timestamp.
+    assert!(matches!(
+        smart_collections::refresh_members(pool, rule, &[second, i64::MAX]).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert_eq!(collections::get_item_ids(pool, id).await?, [first, second]);
+    let unchanged = smart_collections::get_by_collection_id(pool, id)
+        .await?
+        .unwrap();
+    assert_eq!(unchanged.updated_at, rule.updated_at);
+    assert_eq!(unchanged.last_synced_at, rule.last_synced_at);
+    // The same ordered keys, including duplicates, are a membership no-op.
+    assert!(!smart_collections::refresh_members(pool, rule, &[first, second, first]).await?);
+    assert_eq!(
+        collections::get_by_id(pool, id)
+            .await?
+            .unwrap()
+            .date_modified,
+        modified
+    );
+    let current = smart_collections::get_by_collection_id(pool, id)
+        .await?
+        .unwrap();
+    assert!(smart_collections::refresh_members(pool, &current, &[second, first]).await?);
+    assert_eq!(collections::get_item_ids(pool, id).await?, [second, first]);
+    let current = smart_collections::get_by_collection_id(pool, id)
+        .await?
+        .unwrap();
+    assert!(smart_collections::refresh_members(pool, &current, &[]).await?);
+    assert!(collections::get_item_ids(pool, id).await?.is_empty());
+    assert_eq!(
+        smart_collections::get_by_collection_id(pool, id)
+            .await?
+            .unwrap()
+            .matched_count,
+        0
+    );
+    Ok(())
 }
 
 // Exercise both lock orders against live PG19 backends. A blocked statement,

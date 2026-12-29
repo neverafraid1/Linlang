@@ -143,7 +143,7 @@ async fn add_collection_items(
     let collection = state.actor(&auth).collection(uid).await?;
     let ids = csv_media_ids(q.ids.as_deref())?;
     collection
-        .edit(CollectionEdit::Add(&ids))
+        .edit(CollectionEdit::Add, &ids)
         .await
         .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)
@@ -159,7 +159,7 @@ async fn remove_collection_items(
     let collection = state.actor(&auth).collection(uid).await?;
     let ids = csv_media_ids(q.ids.as_deref())?;
     collection
-        .edit(CollectionEdit::Remove(&ids))
+        .edit(CollectionEdit::Remove, &ids)
         .await
         .map_err(emby_app::AppError::from)?;
     Ok(StatusCode::NO_CONTENT)

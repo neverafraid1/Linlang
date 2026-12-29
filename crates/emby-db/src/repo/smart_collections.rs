@@ -47,6 +47,19 @@ fn rules() -> Select<SmartCollections> {
         .columns([CollectionCol::Name, CollectionCol::Overview])
 }
 
+/// Scheduled work reloads each current rule after acquiring its sync guard.
+pub async fn list_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
+    SmartCollections::find()
+        .select_only()
+        .column(Col::CollectionId)
+        .order_by_asc(Col::CreatedAt)
+        .order_by_asc(Col::CollectionId)
+        .into_tuple::<i64>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 pub async fn list_all(pool: &PgPool) -> DbResult<Vec<SmartCollectionRow>> {
     rules()
         .order_by_asc(Col::CreatedAt)
@@ -152,27 +165,33 @@ async fn publish_on(
         ordered_version_ids,
     } = rule;
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
-    let content_ids = collections::resolve_ordered_unique_keys_orm(tx, ordered_version_ids).await?;
+    let content_ids = collections::resolve_rule_keys(tx, ordered_version_ids).await?;
     let updating = matches!(target, CollectionDestination::Update(_));
+    let creating = matches!(target, CollectionDestination::Create(_));
+    let smart = collections::ManagedCollection::Smart;
     match target {
-        CollectionDestination::Update(expected) => lock_current_rule(tx, &expected).await?,
-        CollectionDestination::Adopt(_) => {
-            collections::lock_adoptable_global_collection_orm(tx, collection_id).await?;
+        CollectionDestination::Update(expected) => {
+            lock_current_rule(tx, &expected).await?;
+            collections::update_manual_metadata_orm(
+                tx,
+                collection_id,
+                Some(name),
+                overview,
+                update_overview,
+                None,
+                Some(true),
+            )
+            .await?;
+        }
+        CollectionDestination::Adopt(id) => {
+            smart.adopt(tx, id, name, overview, update_overview).await?;
         }
         CollectionDestination::Create(_) => {
-            collections::insert_reserved_on(tx, collection_id, name).await?
+            smart
+                .create(tx, Some(collection_id), name, overview)
+                .await?;
         }
     }
-    collections::update_manual_metadata_orm(
-        tx,
-        collection_id,
-        Some(name),
-        overview,
-        update_overview,
-        None,
-        Some(true),
-    )
-    .await?;
     let matched_count = i32::try_from(content_ids.len()).unwrap_or(i32::MAX);
     if updating {
         SmartCollections::update_many()
@@ -186,7 +205,6 @@ async fn publish_on(
             .await
             .map_err(orm_err)?;
     } else {
-        collections::set_management(tx, collection_id, "smart").await?;
         // Adoption is insert-only. Use the transaction timestamp for the initial sync.
         let insert = Query::insert()
             .into_table(SmartCollections)
@@ -208,7 +226,11 @@ async fn publish_on(
             .to_owned();
         tx.execute(&insert).await.map_err(orm_err)?;
     }
-    collections::replace_locked_collection_items_orm(tx, collection_id, &content_ids).await?;
+    if creating {
+        collections::append_locked_items(tx, collection_id, &content_ids).await?;
+    } else {
+        collections::replace_locked_collection_items_orm(tx, collection_id, &content_ids).await?;
+    }
     Ok(matched_count)
 }
 
@@ -260,19 +282,16 @@ async fn upsert_on(
     matched_count: i32,
     last_synced_at: Option<DateTime<Utc>>,
 ) -> DbResult<()> {
-    collections::lock_global_collection_orm(conn, collection_id).await?;
-    if SmartCollections::find_by_id(collection_id)
-        .one(conn)
-        .await
-        .map_err(orm_err)?
-        .is_none()
-    {
-        if collections::is_collection_managed_orm(conn, collection_id).await? {
+    let owner = collections::lock_owner(conn, collection_id).await?;
+    owner.require_global()?;
+    match owner.management.as_str() {
+        "manual" => collections::set_management(conn, collection_id, "smart").await?,
+        "smart" => {}
+        _ => {
             return Err(crate::DbError::Conflict(
                 "Collection is already managed".into(),
             ));
         }
-        collections::set_management(conn, collection_id, "smart").await?;
     }
     SmartCollections::insert(smart_collections::ActiveModel {
         collection_id: Set(collection_id),
@@ -307,7 +326,8 @@ async fn lock_current_rule(
 ) -> DbResult<()> {
     let id = expected.collection_id;
     let missing = || crate::DbError::NotFound(format!("Smart collection {id} not found"));
-    collections::lock_global_collection_orm(tx, id).await?;
+    collections::lock_owner(tx, id).await?.require_global()?;
+    // The composite FK guarantees a rule can only reference a smart parent.
     let current = SmartCollections::find_by_id(id)
         .lock_exclusive()
         .one(tx)
@@ -317,12 +337,6 @@ async fn lock_current_rule(
     if current.config != expected.config
         || current.collection_type != expected.collection_type
         || current.updated_at != expected.updated_at
-        || crate::entities::external_lists::Entity::find()
-            .filter(crate::entities::external_lists::Column::TargetCollectionId.eq(id))
-            .one(tx)
-            .await
-            .map_err(orm_err)?
-            .is_some()
     {
         return Err(crate::DbError::Conflict(
             "Smart collection changed during operation".into(),
@@ -335,12 +349,12 @@ pub async fn refresh_members(
     pool: &PgPool,
     expected: &SmartCollectionRow,
     ids: &[i64],
-) -> DbResult<i32> {
+) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let keys = collections::resolve_ordered_unique_keys_orm(&tx, ids).await?;
+    let keys = collections::resolve_rule_keys(&tx, ids).await?;
     lock_current_rule(&tx, expected).await?;
     let id = expected.collection_id;
-    collections::replace_locked_collection_items_orm(&tx, id, &keys).await?;
+    let changed = collections::replace_locked_collection_items_orm(&tx, id, &keys).await?;
     let count = i32::try_from(keys.len()).unwrap_or(i32::MAX);
     SmartCollections::update_many()
         .filter(Col::CollectionId.eq(id))
@@ -351,7 +365,7 @@ pub async fn refresh_members(
         .await
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(count)
+    Ok(changed)
 }
 
 pub async fn delete(pool: &PgPool, expected: &SmartCollectionRow) -> DbResult<Vec<String>> {

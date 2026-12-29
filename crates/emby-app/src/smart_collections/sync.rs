@@ -68,6 +68,7 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
         start_index: 0,
         limit: Some(effective_max_items),
         collapse_media_versions: true,
+        group_virtual_pool_by_content: true,
         skip_total_count: true,
         ..Default::default()
     };
@@ -87,45 +88,23 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
         .map_err(Into::into)
 }
 
-pub(super) async fn sync_smart_collection_members_locked(
-    pool: &emby_db::PgPool,
-    cache: &emby_catalog::MediaReadCache,
-    current: &emby_db::models::SmartCollectionRow,
-    _guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> AppResult<i32> {
-    let config = parse_smart_collection_config(&current.config)?;
-    let ordered_version_ids = evaluate_smart_collection_matched_ids(
-        pool,
-        current.collection_id,
-        &current.collection_type,
-        &config,
-    )
-    .await?;
-    let matched_count =
-        emby_db::repo::smart_collections::refresh_members(pool, current, &ordered_version_ids)
-            .await?;
-    cache.invalidate_media_read_cache().await;
-    Ok(matched_count)
-}
-
 /// Re-evaluate and synchronize all rule-based smart collections (`BoxSet`s),
 /// returning the number of successfully synchronized collections.
 pub async fn refresh_all_smart_collections(
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
 ) -> AppResult<usize> {
-    let rows = emby_db::repo::smart_collections::list_all(pool).await?;
+    let ids = emby_db::repo::smart_collections::list_ids(pool).await?;
     let mut refreshed = 0usize;
     let mut first_failure = None;
-    for row in rows {
-        match super::service::sync_rule(pool, cache, row.collection_id).await {
+    for id in ids {
+        match super::service::sync_rule(pool, cache, id).await {
             Ok(_) => refreshed += 1,
-            // Another administrator can remove the rule after list_all.
+            // Another administrator can remove the rule after list_ids.
             Err(crate::AppError::NotFound(_)) => continue,
             Err(error) => {
                 tracing::warn!(
-                    collection_id = row.collection_id,
-                    name = %row.name,
+                    collection_id = id,
                     %error,
                     "Failed to refresh smart collection"
                 );

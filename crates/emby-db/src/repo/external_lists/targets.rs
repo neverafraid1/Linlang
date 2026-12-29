@@ -16,6 +16,7 @@ pub async fn insert(pool: &PgPool, input: &NewExternalList<'_>) -> DbResult<Exte
         ListScope::resolve(&tx, input.source_library_ids, input.pinned_item_ids, &[]).await?;
     if let Some(id) = input.target_collection_id {
         collections::lock_adoptable_global_collection_orm(&tx, id).await?;
+        collections::set_management(&tx, id, "external").await?;
     }
     let created = insert_on(&tx, input, scope).await?;
     tx.commit().await.map_err(orm_err)?;
@@ -277,7 +278,7 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
             None
         };
         let keys = if let Some(ids) = versions {
-            Some(collections::resolve_ordered_unique_keys_orm(&tx, ids).await?)
+            Some(collections::resolve_rule_keys(&tx, ids).await?)
         } else {
             None
         };
@@ -287,7 +288,8 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
             Action::Bind { collection, .. } => *collection,
             _ => None,
         };
-        let owners = lock_collection_owners(&tx, collection_id, destination).await?;
+        let owners =
+            collections::lock_owners(&tx, collection_id.into_iter().chain(destination)).await?;
         let locked = ExternalLists::find_by_id(id)
             .select_only()
             .column(Col::Id)
@@ -381,38 +383,8 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
     }
 }
 
-// The two management FKs exclude simultaneous smart and external ownership.
-// Read owner and mode in the same statement that locks both ends of a rebind.
-#[derive(FromQueryResult)]
-struct CollectionOwner {
-    id: i64,
-    user_id: Option<uuid::Uuid>,
-    management: String,
-}
-
-async fn lock_collection_owners(
-    tx: &DatabaseTransaction,
-    current: Option<i64>,
-    destination: Option<i64>,
-) -> DbResult<Vec<CollectionOwner>> {
-    use crate::entities::collections::{Column as C, Entity};
-    if current.is_none() && destination.is_none() {
-        return Ok(Vec::new());
-    }
-    Entity::find()
-        .select_only()
-        .columns([C::Id, C::UserId, C::Management])
-        .filter(C::Id.is_in(current.into_iter().chain(destination)))
-        .order_by_asc(C::Id)
-        .lock_exclusive()
-        .into_model::<CollectionOwner>()
-        .all(tx)
-        .await
-        .map_err(orm_err)
-}
-
 fn validate_target(
-    owners: &[CollectionOwner],
+    owners: &[collections::CollectionOwner],
     current: &ExternalListRow,
     action: &Action<'_>,
 ) -> DbResult<()> {
@@ -422,19 +394,13 @@ fn validate_target(
             .iter()
             .find(|row| row.id == id)
             .ok_or_else(|| DbError::NotFound(format!("Collection {id} not found")))?;
-        if owner.user_id.is_some() {
-            return Err(DbError::ValidationError(
-                "仅支持接管全局共享合集，不支持接管个人私有合集".into(),
-            ));
-        }
         if Some(id) == current.target_collection_id {
+            owner.require_global()?;
             if owner.management != "external" {
                 return Err(invalid());
             }
-        } else if owner.management != "manual" {
-            return Err(DbError::ValidationError(
-                "该合集已绑定智能编排规则或外部榜单".into(),
-            ));
+        } else {
+            owner.require_adoptable()?;
         }
         Ok(())
     };

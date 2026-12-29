@@ -20,10 +20,8 @@ pub struct OwnedCollection<'a> {
 
 impl<'a> ListActor<'a> {
     pub async fn collection(self, id: i64) -> Result<OwnedCollection<'a>, ListAccessError> {
-        let row = collections::get_by_id(self.service.db, id)
-            .await?
-            .ok_or_else(|| DbError::NotFound("Collection not found".into()))?;
-        if !self.is_admin && row.user_id != Some(self.user_id) {
+        let owner = collections::owner_id(self.service.db, id).await?;
+        if !self.is_admin && owner != Some(self.user_id) {
             return Err(ListAccessError::Forbidden(
                 "Cannot manage another user's collection",
             ));
@@ -51,21 +49,15 @@ impl<'a> ListActor<'a> {
     }
 }
 
-pub enum CollectionEdit<'a> {
-    Add(&'a [i64]),
-    Remove(&'a [i64]),
-}
+pub use emby_db::repo::collections::CollectionEdit;
 
 impl OwnedCollection<'_> {
-    pub async fn edit(&self, action: CollectionEdit<'_>) -> DbResult<()> {
-        let db = self.actor.service.db;
-        let changed = match action {
-            CollectionEdit::Add(ids) => {
-                require_items_access(self.actor.service, self.actor.user_id, ids).await?;
-                collections::add_items(db, self.id, ids).await?
-            }
-            CollectionEdit::Remove(ids) => collections::remove_items(db, self.id, ids).await?,
-        };
+    pub async fn edit(&self, action: CollectionEdit, ids: &[i64]) -> DbResult<()> {
+        if action == CollectionEdit::Add {
+            require_items_access(self.actor.service, self.actor.user_id, ids).await?;
+        }
+        let changed =
+            collections::change_members(self.actor.service.db, self.id, action, ids).await?;
         if changed {
             self.actor.media_cache.invalidate_media_read_cache().await;
         }
@@ -176,6 +168,21 @@ pub async fn browse(
     let row_ids: Vec<i64> = page.items.iter().map(|row| row.collection.id).collect();
     let mut image_tags = collection_image_tags_for_ids(service.db, &row_ids).await?;
     let child_count_requested = requested_fields(fields).contains("childcount");
+    // A library-scoped BoxSet page counts only members of that library.
+    let chart_counts = if (child_count_requested || matches!(projection, ItemProjection::Detail))
+        && extra.scope_library_ids.is_none()
+        && extra.scope_entity_ids.is_none()
+    {
+        let ids: Vec<_> = page
+            .items
+            .iter()
+            .filter(|row| row.management == "external")
+            .map(|row| row.collection.id)
+            .collect();
+        crate::charts::collection_chart_counts(service.db, &ids, &access).await?
+    } else {
+        HashMap::new()
+    };
     let mut items = Vec::with_capacity(page.items.len());
     for row in page.items {
         let collection = row.collection;
@@ -199,7 +206,10 @@ pub async fn browse(
             etag: Some(collection_etag),
             date_created: Some(emby_date(collection.created_at)),
             date_modified: Some(emby_date(collection.date_modified)),
-            can_delete: Some(is_admin || collection.user_id == Some(viewer_user_id)),
+            can_delete: Some(
+                row.management == "manual"
+                    && (is_admin || collection.user_id == Some(viewer_user_id)),
+            ),
             linlang_is_private_collection: Some(collection.user_id.is_some()),
             can_download: Some(false),
             supports_sync: Some(true),
@@ -208,7 +218,14 @@ pub async fn browse(
             forced_sort_name: Some(collection_name.clone()),
             sort_name: Some(collection_name),
             overview,
-            child_count: Some(row.visible_child_count.try_into().unwrap_or(i32::MAX)),
+            child_count: Some(
+                chart_counts
+                    .get(&collection.id)
+                    .copied()
+                    .unwrap_or(row.visible_child_count)
+                    .try_into()
+                    .unwrap_or(i32::MAX),
+            ),
             lock_data: Some(collection.is_locked),
             presentation_unique_key: Some(collection.id.to_string()),
             provider_ids: Some(provider_ids),
@@ -380,8 +397,8 @@ mod boxset_projection_tests {
         };
         let collection = OwnedCollection { actor, id: 9 };
         let epoch = media_cache.media_read_cache_epoch();
-        collection.edit(CollectionEdit::Add(&[])).await.unwrap();
-        collection.edit(CollectionEdit::Remove(&[])).await.unwrap();
+        collection.edit(CollectionEdit::Add, &[]).await.unwrap();
+        collection.edit(CollectionEdit::Remove, &[]).await.unwrap();
         assert_eq!(media_cache.media_read_cache_epoch(), epoch);
     }
 

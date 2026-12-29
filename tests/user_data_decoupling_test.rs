@@ -7,6 +7,7 @@ use crate::common::{empty_media_insert, test_pool, test_pool_with_size};
 use async_trait::async_trait;
 use chrono::Utc;
 use emby_db::error::DbResult;
+use emby_db::repo::collections::CollectionEdit;
 use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
     RemoteImageResult,
@@ -4189,7 +4190,7 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
         }
     }
 
-    // ── P1-10b: Concurrent `collections::add_items` & `upsert_imported` vs key migration (15 rounds)
+    // ── P1-10b: Concurrent `collections::change_members` & `upsert_imported` vs key migration (15 rounds)
     for round in 0..15 {
         let imdb_old = format!("tt{}", random_numeric_id(460 + round));
         let tmdb_new = random_numeric_id(460 + round);
@@ -4263,7 +4264,12 @@ async fn round2_deterministic_barriers_and_cross_library_concurrency() {
                 &keep_only_refs,
                 true,
             ),
-            emby_db::repo::collections::add_items(&pool, col_id, &add_keep),
+            emby_db::repo::collections::change_members(
+                &pool,
+                col_id,
+                CollectionEdit::Add,
+                &add_keep
+            ),
             emby_db::repo::items::update_metadata(&pool, old_m_id, &migrate_upd),
         );
         r_imp.expect("upsert_imported must not deadlock");
@@ -4460,7 +4466,7 @@ async fn wait_until_blocked_on_pid(pool: &sqlx::PgPool, barrier_pid: i32) {
 ///   update in Lib B sharing `episode:tmdb_id:900`) serializes on Tier 1d and migrates cleanly.
 /// - P1-G: Cross-provider source priority (`[tmdbid-111]` in path vs explicit NFO `<imdbid>tt222</imdbid>`)
 ///   reuses Movie B (`Imdb=tt222`), NEVER Movie A (`Tmdb=111`).
-/// - P1-H: Concurrent `collections::add_items` vs `collections::upsert_tmdb_collection` on existing BoxSet
+/// - P1-H: Concurrent `collections::change_members` vs `collections::upsert_tmdb_collection` on existing BoxSet
 ///   produces ZERO deadlock.
 /// - Arch 1: Manual Identify of Series A onto LOCKED Series B preserves B's `remote_episode_catalog`.
 #[tokio::test]
@@ -5168,7 +5174,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         assert_ne!(entity_c, entity_a);
     }
 
-    // ── P1-H: Concurrent `collections::add_items` vs `upsert_tmdb_collection` on existing BoxSet
+    // ── P1-H: Concurrent `collections::change_members` vs `upsert_tmdb_collection` on existing BoxSet
     {
         let col_tmdb = random_numeric_id(670);
         let mut m1 = empty_media_insert("TMDB Col M1".into(), "Movie", lib_a);
@@ -5192,7 +5198,12 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
             let col_name = format!("TMDB Box {suffix}");
             let ids = [mid];
             let (r_add, r_up) = tokio::join!(
-                emby_db::repo::collections::add_items(&pool, col_id, &ids),
+                emby_db::repo::collections::change_members(
+                    &pool,
+                    col_id,
+                    CollectionEdit::Add,
+                    &ids
+                ),
                 emby_db::repo::collections::upsert_tmdb_collection(
                     &pool, &col_tmdb, &col_name, None, &ids,
                 ),

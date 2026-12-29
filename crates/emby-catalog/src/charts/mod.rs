@@ -6,9 +6,13 @@ mod projection;
 
 pub use access::{can_access_external_list_virtual_item, external_collection_scope};
 pub use evaluation::select_chart_page;
-use matching::{assemble_chart_entries, canonical_external_media_type};
-pub(crate) use matching::{cover_versions, matched_local_targets_for_library};
-pub use matching::{external_list_visible_count_for_library, resolve_external_list_for_library};
+use matching::canonical_external_media_type;
+pub(crate) use matching::{
+    collection_chart_counts, cover_versions, matched_local_targets_for_library,
+};
+pub use matching::{
+    external_list_visible_count_for_library, resolve_external_list_for_library, select_chart_window,
+};
 pub use projection::{
     build_virtual_external_item_json, external_item_backdrop_image_tag,
     external_item_primary_image_tag, virtual_item_detail_json,

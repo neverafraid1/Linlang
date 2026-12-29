@@ -156,53 +156,37 @@ struct StaticFilterContext<'a> {
     lowered_exclude_tags: Vec<String>,
 }
 
+impl ExternalListEvalFilters<'_> {
+    fn matches_rank(&self, item: &matching::RankedItem) -> bool {
+        let matches_type = |kind: &String| kind.eq_ignore_ascii_case(&item.media_type);
+        (!self.local_only || item.entity_id.is_some())
+            && self.ids.as_ref().is_none_or(|ids| ids.contains(&item.id))
+            && !self.exclude_ids.contains(&item.id)
+            && (self.include_item_types.is_empty()
+                || self.include_item_types.iter().any(matches_type))
+            && !self.exclude_item_types.iter().any(matches_type)
+    }
+
+    /// Slice ranks when they already determine membership and order, or the
+    /// filtered rows when selection depends on metadata or user data.
+    fn page<T>(&self, items: Vec<T>) -> (Vec<T>, i32) {
+        let total = i32::try_from(items.len()).unwrap_or(i32::MAX);
+        let start = self.start_index.max(0) as usize;
+        let take = self.limit.unwrap_or(i64::MAX).max(0) as usize;
+        (items.into_iter().skip(start).take(take).collect(), total)
+    }
+}
+
 fn entry_matches_static_filters(entry: &ChartEntry, ctx: &StaticFilterContext<'_>) -> bool {
     let filters = ctx.filters;
-    if filters.local_only && matches!(entry, ChartEntry::Virtual(_)) {
-        return false;
-    }
-    let (id, item_type, is_folder, year, rating) = match entry {
-        ChartEntry::Local(row) => (
-            row.id,
-            row.r#type.as_str(),
-            row.is_folder,
-            row.production_year,
-            row.community_rating,
+    let (is_folder, year, rating) = match entry {
+        ChartEntry::Local(row) => (row.is_folder, row.production_year, row.community_rating),
+        ChartEntry::Virtual(item) => (
+            canonical_external_media_type(&item.media_type) == "Series",
+            item.production_year,
+            item.community_rating,
         ),
-        ChartEntry::Virtual(item) => {
-            let kind = canonical_external_media_type(&item.media_type);
-            (
-                item.id,
-                kind,
-                kind == "Series",
-                item.production_year,
-                item.community_rating,
-            )
-        }
     };
-    if let Some(ref wanted_ids) = filters.ids
-        && !wanted_ids.contains(&id)
-    {
-        return false;
-    }
-    if filters.exclude_ids.contains(&id) {
-        return false;
-    }
-    if !filters.include_item_types.is_empty()
-        && !filters
-            .include_item_types
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(item_type))
-    {
-        return false;
-    }
-    if filters
-        .exclude_item_types
-        .iter()
-        .any(|excluded| excluded.eq_ignore_ascii_case(item_type))
-    {
-        return false;
-    }
     if filters.is_folder.is_some_and(|wanted| is_folder != wanted) {
         return false;
     }
@@ -611,8 +595,9 @@ pub async fn select_chart_page(
     flags: impl Future<Output = crate::SearchSortFlags>,
     visible_physical_ids: &[i64],
 ) -> emby_db::DbResult<(Vec<ChartEntry>, i32, Option<ListUserData>)> {
-    let mut entries = assemble_chart_entries(pool, list, access, visible_physical_ids).await?;
-    if entries.is_empty() {
+    let mut ranks = matching::ranked_items(pool, list, visible_physical_ids, Some(access)).await?;
+    ranks.retain(|item| filters.matches_rank(item));
+    if ranks.is_empty() {
         return Ok((Vec::new(), 0, None));
     }
 
@@ -621,12 +606,39 @@ pub async fn select_chart_page(
         .map(str::trim)
         .filter(|term| !term.is_empty())
         .map(str::to_lowercase);
-    let has_explicit_sort = filters.sort_by.is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_sort = filters.limit.is_none_or(|limit| limit > 0)
+        && filters.sort_by.is_some_and(|s| !s.trim().is_empty());
     let needs_flags = search_needle.is_some()
         || has_explicit_sort
         || filters.name_starts_with.is_some()
         || filters.name_starts_with_or_greater.is_some()
         || filters.name_less_than.is_some();
+    let explicit_sort_spec = has_explicit_sort
+        .then(|| emby_db::repo::items::SortSpec::parse(filters.sort_by, filters.sort_order));
+    let needs_user_state = filters.is_played.is_some()
+        || filters.is_favorite.is_some()
+        || filters.is_resumable.is_some()
+        || explicit_sort_spec
+            .as_ref()
+            .is_some_and(|spec| spec.needs_user_data());
+    let hydrate =
+        |items| matching::hydrate_items(pool, list.id, access, visible_physical_ids, items);
+    let needs_metadata = needs_flags
+        || filters.is_folder.is_some()
+        || filters
+            .years
+            .as_ref()
+            .is_some_and(|years| !years.is_empty())
+        || filters.min_community_rating.is_some()
+        || !filters.genres.is_empty()
+        || !filters.studios.is_empty()
+        || !filters.tags.is_empty()
+        || !filters.exclude_tags.is_empty();
+    if !needs_metadata && !needs_user_state {
+        let (page, total) = filters.page(ranks);
+        return Ok((hydrate(page).await?, total, None));
+    }
+    let mut entries = hydrate(ranks).await?;
     let (enable_chinese, enable_pinyin_sort) = if needs_flags {
         let flags = flags.await;
         (flags.enable_chinese_search, flags.enable_pinyin_sort)
@@ -671,14 +683,6 @@ pub async fn select_chart_page(
     };
     entries.retain(|entry| entry_matches_static_filters(entry, &filter_ctx));
 
-    let explicit_sort_spec = has_explicit_sort
-        .then(|| emby_db::repo::items::SortSpec::parse(filters.sort_by, filters.sort_order));
-    let needs_user_state = filters.is_played.is_some()
-        || filters.is_favorite.is_some()
-        || filters.is_resumable.is_some()
-        || explicit_sort_spec
-            .as_ref()
-            .is_some_and(|spec| spec.needs_user_data());
     let (user_states, preloaded) = if needs_user_state {
         let (states, data) = load_entries_user_state(pool, user_id, access, &entries).await?;
         (states, Some(data))
@@ -691,12 +695,47 @@ pub async fn select_chart_page(
         sort_chart_entries(&mut entries, sort_spec, &user_states, enable_pinyin_sort);
     }
 
-    let total = i32::try_from(entries.len()).unwrap_or(i32::MAX);
-    let start = filters.start_index.max(0) as usize;
-    let take = filters
-        .limit
-        .map(|limit| limit.max(0) as usize)
-        .unwrap_or_else(|| entries.len().saturating_sub(start));
-    let page_entries: Vec<ChartEntry> = entries.into_iter().skip(start).take(take).collect();
-    Ok((page_entries, total, preloaded))
+    let (page, total) = filters.page(entries);
+    Ok((page, total, preloaded))
+}
+
+#[cfg(test)]
+#[test]
+fn rank_filters_and_paging_preserve_missing_slots_before_hydration() {
+    let ranked_page = |start_index, limit, local_only| {
+        let filters = ExternalListEvalFilters {
+            include_item_types: vec!["movie".into()],
+            exclude_ids: vec![33],
+            start_index,
+            limit: Some(limit),
+            local_only,
+            ..Default::default()
+        };
+        let ranks = [
+            (11, Some(1), "Movie"),
+            (22, Some(2), "Series"),
+            (33, Some(3), "Movie"),
+            (42, None, "Movie"),
+        ]
+        .into_iter()
+        .map(|(id, entity_id, kind)| matching::RankedItem {
+            id,
+            entity_id,
+            media_type: kind.into(),
+        })
+        .filter(|item| filters.matches_rank(item))
+        .collect();
+        filters.page(ranks)
+    };
+    let (page, total) = ranked_page(1, 1, false);
+    assert_eq!(total, 2);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, 42);
+    assert!(page[0].entity_id.is_none());
+    let (empty, total) = ranked_page(0, 0, false);
+    assert_eq!(total, 2);
+    assert!(empty.is_empty());
+    let (local, total) = ranked_page(0, 1, true);
+    assert_eq!(total, 1);
+    assert_eq!(local[0].id, 11);
 }

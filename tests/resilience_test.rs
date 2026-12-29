@@ -2,6 +2,7 @@
 //! - Targeted gzip compression for large JSON API responses
 //! - `.strm` `-mediainfo.json` sidecar loading during `PlaybackInfo` without remote probing
 
+use emby_db::repo::collections::CollectionEdit;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde_json::json;
 
@@ -2560,7 +2561,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
         .execute(&pool)
         .await
         .unwrap();
-    emby_db::repo::collections::add_items(&pool, col_id, &[movie_id])
+    emby_db::repo::collections::change_members(&pool, col_id, CollectionEdit::Add, &[movie_id])
         .await
         .unwrap();
     let col_pub = col_id.to_string();

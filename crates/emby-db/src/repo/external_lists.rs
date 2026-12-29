@@ -227,14 +227,28 @@ pub async fn get_by_target_collection_id(
     pool: &PgPool,
     collection_id: i64,
 ) -> DbResult<Option<ExternalListRow>> {
-    let row = list_query()
-        .filter(Col::TargetCollectionId.eq(collection_id))
-        .order_by_asc(Col::Id)
+    Ok(get_by_target_collection_ids(pool, &[collection_id])
+        .await?
+        .pop())
+}
+
+pub async fn get_by_target_collection_ids(
+    pool: &PgPool,
+    collection_ids: &[i64],
+) -> DbResult<Vec<ExternalListRow>> {
+    if collection_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = list_query()
+        .filter(col_in_scope(
+            Col::TargetCollectionId,
+            collection_ids.iter().copied(),
+        ))
         .into_model::<ListSnapshot>()
-        .one(&orm_db(pool))
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    Ok(row.map(list_row))
+    Ok(rows.into_iter().map(list_row).collect())
 }
 
 /// Bind the list at insertion so a concurrent adoption cannot observe a partial target.
@@ -248,24 +262,15 @@ pub async fn insert_with_collection(
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let scope =
         ListScope::resolve(&tx, input.source_library_ids, input.pinned_item_ids, &[]).await?;
+    let external = collections::ManagedCollection::External;
     let id = if let Some(id) = adopt_id {
-        collections::lock_adoptable_global_collection_orm(&tx, id).await?;
+        external
+            .adopt(&tx, id, input.name, overview, update_overview)
+            .await?;
         id
     } else {
-        collections::insert_on_orm(&tx, input.name, None, false).await?
+        external.create(&tx, None, input.name, overview).await?
     };
-    if adopt_id.is_some() || update_overview {
-        collections::update_manual_metadata_orm(
-            &tx,
-            id,
-            Some(input.name),
-            overview,
-            update_overview,
-            None,
-            None,
-        )
-        .await?;
-    }
     let mut bound = input.clone();
     bound.target_library_id = None;
     bound.target_collection_id = Some(id);
@@ -279,9 +284,6 @@ async fn insert_on(
     input: &NewExternalList<'_>,
     scope: ListScope,
 ) -> DbResult<ExternalListRow> {
-    if let Some(id) = input.target_collection_id {
-        collections::set_management(conn, id, "external").await?;
-    }
     let row = ExternalLists::insert(external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
         provider: Set(input.provider.to_owned()),
@@ -486,7 +488,7 @@ async fn replace_items_on(
     list_id: i64,
     items: &[UpsertExternalListItem],
 ) -> DbResult<()> {
-    let existing = ordered_items(list_id)
+    let existing = ordered_items(&[list_id])
         .lock_exclusive()
         .into_partial_model::<ExistingItemSnapshot>()
         .all(tx)
@@ -535,15 +537,34 @@ async fn replace_items_on(
     Ok(())
 }
 
-fn ordered_items(list_id: i64) -> Select<ExternalListItems> {
+fn ordered_items(list_ids: &[i64]) -> Select<ExternalListItems> {
     ExternalListItems::find()
-        .filter(ItemCol::ListId.eq(list_id))
+        .filter(col_in_scope(ItemCol::ListId, list_ids.iter().copied()))
+        .order_by_asc(ItemCol::ListId)
         .order_by_asc(ItemCol::Position)
         .order_by_asc(ItemCol::Id)
 }
 
 pub async fn list_items(pool: &PgPool, list_id: i64) -> DbResult<Vec<ExternalListItemRow>> {
-    let rows = ordered_items(list_id)
+    let rows = ordered_items(&[list_id])
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(item_row).collect())
+}
+
+/// Fetch only the missing titles selected for display. The caller owns rank order.
+pub async fn list_items_by_ids(
+    pool: &PgPool,
+    list_id: i64,
+    ids: Vec<i64>,
+) -> DbResult<Vec<ExternalListItemRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = ExternalListItems::find()
+        .filter(ItemCol::ListId.eq(list_id))
+        .filter(col_eq_any(ItemCol::Id, ids))
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
@@ -586,6 +607,7 @@ pub async fn get_item_by_id(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalMatchTarget {
+    pub content_id: i64,
     pub entity_id: i64,
     pub version_id: i64,
 }
@@ -594,6 +616,7 @@ query_result! {
     #[derive(Debug, Clone)]
     pub struct ExternalListItemStub {
         pub id: i64,
+        pub list_id: i64,
         pub position: i32,
         pub media_type: String,
         pub tmdb_id: Option<String>,
@@ -606,7 +629,17 @@ query_result! {
 }
 
 pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> DbResult<Vec<ExternalListItemStub>> {
-    ordered_items(list_id)
+    list_item_stubs_for_lists(pool, &[list_id]).await
+}
+
+pub async fn list_item_stubs_for_lists(
+    pool: &PgPool,
+    list_ids: &[i64],
+) -> DbResult<Vec<ExternalListItemStub>> {
+    if list_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ordered_items(list_ids)
         .into_partial_model::<ExternalListItemStubQueryRow>()
         .all(&orm_db(pool))
         .await
@@ -617,6 +650,8 @@ pub async fn list_item_stubs(pool: &PgPool, list_id: i64) -> DbResult<Vec<Extern
 query_result! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct PinnedMatchTarget {
+        pub library_id: i64,
+        pub content_id: i64,
         pub entity_id: i64,
         pub version_id: i64,
         pub media_type: String,
@@ -644,6 +679,7 @@ pub async fn filter_visible_pinned_targets(
         .column_as(VerCol::Id, "version_id")
         .column_as(EntCol::Id, "entity_id")
         .column_as(EntCol::Type, "media_type")
+        .columns([EntCol::LibraryId, EntCol::ContentId])
         .join(JoinType::InnerJoin, VerRel::MediaEntities.def())
         .filter(col_eq_any(VerCol::Id, pinned_ids.to_vec()))
         .filter(col_in_scope(
@@ -677,13 +713,16 @@ fn normalized_non_empty_lower(raw: Option<&str>) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+type ProviderKey = (String, String);
+type ProviderTargets = HashMap<ProviderKey, Vec<(i64, LocalMatchTarget)>>;
+
 async fn query_indexed_provider_targets(
     pool: &PgPool,
     provider_lower: &str,
     external_ids_lower: &[String],
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> DbResult<HashMap<(String, String), LocalMatchTarget>> {
+) -> DbResult<ProviderTargets> {
     if external_ids_lower.is_empty() || allowed_library_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -697,31 +736,17 @@ async fn query_indexed_provider_targets(
             allowed_library_ids.iter().copied(),
         ))
         .filter(ProviderCol::Provider.eq(provider_lower));
-    let id = Expr::col((ProviderIds, ProviderCol::ExternalId));
-    local_provider_targets(
-        pool,
-        query,
-        id,
-        external_ids_lower,
-        allowed_library_ids,
-        policy,
-    )
-    .await
-}
-
-async fn local_provider_targets(
-    pool: &PgPool,
-    query: Select<MediaEntities>,
-    external_id: Expr,
-    external_ids_lower: &[String],
-    allowed_library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<HashMap<ProviderKey, LocalMatchTarget>> {
+    let external_id = Expr::col((ProviderIds, ProviderCol::ExternalId));
     let rows = query
         .select_only()
         .column(EntCol::Type)
         .column_as(external_id.clone(), "external_id")
-        .columns([EntCol::Id, EntCol::PrimaryVersionId])
+        .columns([
+            EntCol::LibraryId,
+            EntCol::ContentId,
+            EntCol::Id,
+            EntCol::PrimaryVersionId,
+        ])
         .filter(col_in_scope(
             EntCol::LibraryId,
             allowed_library_ids.iter().copied(),
@@ -730,17 +755,20 @@ async fn local_provider_targets(
         .filter(external_id.eq(PgFunc::any(external_ids_lower.to_vec())))
         .filter(seaorm_visibility_condition("media_entities", policy))
         .order_by_asc(EntCol::PrimaryVersionId)
-        .into_tuple::<(String, String, i64, i64)>()
+        .into_tuple::<(String, String, i64, i64, i64, i64)>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    let mut out = HashMap::with_capacity(rows.len());
-    for (media_type, external_id, entity_id, version_id) in rows {
-        out.entry((media_type, external_id))
-            .or_insert(LocalMatchTarget {
+    let mut out = ProviderTargets::with_capacity(rows.len());
+    for (media_type, external_id, library_id, content_id, entity_id, version_id) in rows {
+        out.entry((media_type, external_id)).or_default().push((
+            library_id,
+            LocalMatchTarget {
+                content_id,
                 entity_id,
                 version_id,
-            });
+            },
+        ));
     }
     Ok(out)
 }
@@ -784,15 +812,13 @@ impl MatchEntry for ExternalListItemRow {
     }
 }
 
-type ProviderKey = (String, String);
-
 async fn provider_targets(
     pool: &PgPool,
     provider: &'static str,
     keys: &HashSet<ProviderKey>,
     libraries: &[i64],
     policy: VisibilityPolicy<'_>,
-) -> DbResult<HashMap<ProviderKey, LocalMatchTarget>> {
+) -> DbResult<ProviderTargets> {
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
@@ -811,49 +837,62 @@ pub async fn match_items_to_local_targets(
     allowed_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> DbResult<HashMap<i64, LocalMatchTarget>> {
-    if allowed_library_ids.is_empty() || entries.is_empty() {
+    match_scoped_items_to_local_targets(
+        pool,
+        entries.iter().map(|entry| (entry, None)),
+        allowed_library_ids,
+        policy,
+    )
+    .await
+}
+
+/// Match one batch of ranked entries. A page can include several charts with
+/// different sources, so choose the first visible copy within each chart before
+/// considering its IMDb fallback. Persisted item IDs are unique across lists.
+pub async fn match_scoped_items_to_local_targets<'a, T: MatchEntry + Sync + 'a>(
+    pool: &PgPool,
+    entries: impl IntoIterator<Item = (&'a T, Option<&'a [i64]>)>,
+    allowed_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<HashMap<i64, LocalMatchTarget>> {
+    if allowed_library_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let keys: Vec<_> = entries
-        .iter()
-        .map(|entry| {
+        .into_iter()
+        .map(|(entry, scope)| {
             let (id, kind, tmdb, imdb) = entry.match_key();
             let key = |raw| normalized_non_empty_lower(raw).map(|id| (kind.to_owned(), id));
-            (id, key(tmdb), key(imdb))
+            (id, scope, [key(tmdb), key(imdb)])
         })
         .collect();
-    let tmdb = keys.iter().filter_map(|(_, key, _)| key.clone()).collect();
-    let primary = provider_targets(pool, "tmdb", &tmdb, allowed_library_ids, policy).await?;
-    let imdb = keys
-        .iter()
-        .filter(|(_, key, _)| !key.as_ref().is_some_and(|key| primary.contains_key(key)))
-        .filter_map(|(_, _, key)| key.clone())
-        .collect();
-    let secondary = provider_targets(pool, "imdb", &imdb, allowed_library_ids, policy).await?;
-    Ok(keys
-        .into_iter()
-        .filter_map(|(id, tmdb, imdb)| {
-            let target = tmdb
-                .and_then(|key| primary.get(&key))
-                .or_else(|| imdb.and_then(|key| secondary.get(&key)))?;
-            Some((id, *target))
-        })
-        .collect())
-}
-
-/// Match entries of an external list to locally available primary media version
-/// IDs inside `allowed_library_ids`, enforcing the caller's [`VisibilityPolicy`].
-pub async fn match_items_to_local_versions(
-    pool: &PgPool,
-    entries: &[impl MatchEntry + Sync],
-    allowed_library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-) -> DbResult<HashMap<i64, i64>> {
-    let targets = match_items_to_local_targets(pool, entries, allowed_library_ids, policy).await?;
-    Ok(targets
-        .into_iter()
-        .map(|(item_id, target)| (item_id, target.version_id))
-        .collect())
+    let mut matched = HashMap::new();
+    for (index, provider) in ["tmdb", "imdb"].into_iter().enumerate() {
+        let wanted = keys
+            .iter()
+            .filter(|(id, _, _)| !matched.contains_key(id))
+            .filter_map(|(_, _, ids)| ids[index].clone())
+            .collect();
+        let targets =
+            provider_targets(pool, provider, &wanted, allowed_library_ids, policy).await?;
+        for (id, scope, ids) in &keys {
+            if matched.contains_key(id) {
+                continue;
+            }
+            if let Some((_, target)) = ids[index]
+                .as_ref()
+                .and_then(|key| targets.get(key))
+                .and_then(|copies| {
+                    copies
+                        .iter()
+                        .find(|(library, _)| scope.is_none_or(|ids| ids.contains(library)))
+                })
+            {
+                matched.insert(*id, *target);
+            }
+        }
+    }
+    Ok(matched)
 }
 
 /// Bulk-check which `(media_type, tmdb_id)` and `(media_type, imdb_id_lower)`

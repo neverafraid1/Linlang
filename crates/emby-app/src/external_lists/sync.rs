@@ -1,7 +1,7 @@
 use super::*;
 use emby_db::repo::external_lists::SyncChange;
 
-use emby_catalog::virtual_libraries::physical_library_ids;
+use emby_catalog::{charts::select_chart_window, virtual_libraries::physical_library_ids};
 
 fn truncate_error_message(message: &str, max_chars: usize) -> String {
     let mut out: String = message.chars().take(max_chars).collect();
@@ -24,47 +24,54 @@ impl From<emby_db::DbError> for SyncStepError {
 
 pub(super) fn ordered_collection_version_ids(
     list: &ExternalListRow,
+    pins: &[external_lists::PinnedMatchTarget],
     entries: &[impl external_lists::MatchEntry],
-    matched_map: &HashMap<i64, i64>,
+    matches: &HashMap<i64, external_lists::LocalMatchTarget>,
 ) -> Vec<i64> {
-    let cap = resolve_max_items(list.max_items);
-    let mut ordered_ids = Vec::with_capacity(list.pinned_item_ids.len() + matched_map.len());
-    let mut seen = HashSet::with_capacity(list.pinned_item_ids.len() + matched_map.len());
-    for &pinned_id in &list.pinned_item_ids {
-        if ordered_ids.len() >= cap {
-            break;
-        }
-        if pinned_id > 0 && seen.insert(pinned_id) {
-            ordered_ids.push(pinned_id);
-        }
-    }
-    for item in entries {
-        if ordered_ids.len() >= cap {
-            break;
-        }
-        let (id, media_type, _, _) = item.match_key();
-        if !matches_collection_type(media_type, &list.collection_type) {
-            continue;
-        }
-        if let Some(&version_id) = matched_map.get(&id)
-            && seen.insert(version_id)
-        {
-            ordered_ids.push(version_id);
-        }
-    }
-    ordered_ids
+    let pinned = pins.iter().map(|pin| (pin.content_id, pin.version_id));
+    let ranked = entries.iter().filter_map(|entry| {
+        let target = matches.get(&entry.match_key().0)?;
+        Some((target.content_id, target.version_id))
+    });
+    let mut seen = HashSet::new();
+    pinned
+        .chain(ranked)
+        .filter_map(|(content, version)| seen.insert(content).then_some(version))
+        .take(resolve_max_items(list.max_items))
+        .collect()
 }
 
-fn planned_collection_replacement(
+/// Both an upstream sync and an edit of an existing list apply the same
+/// source, item-type and rank limits as browsing the chart.
+async fn match_window(
+    pool: &emby_db::PgPool,
     list: &ExternalListRow,
-    entries: &[impl external_lists::MatchEntry],
-    matched_map: &HashMap<i64, i64>,
-) -> Option<Vec<i64>> {
-    if list.output_mode != "collection" {
-        return None;
-    }
-    list.target_collection_id?;
-    Some(ordered_collection_version_ids(list, entries, matched_map))
+    libraries: &[i64],
+    entries: &[impl external_lists::MatchEntry + Sync],
+) -> emby_db::DbResult<external_lists::LocalMatches> {
+    let policy = VisibilityPolicy::default();
+    let matches =
+        external_lists::match_items_to_local_targets(pool, entries, libraries, policy).await?;
+    let versions = if list.output_mode == "collection" && list.target_collection_id.is_some() {
+        let pins = external_lists::filter_visible_pinned_targets(
+            pool,
+            &list.pinned_item_ids,
+            libraries,
+            &list.collection_type,
+            policy,
+        )
+        .await?;
+        Some(ordered_collection_version_ids(
+            list, &pins, entries, &matches,
+        ))
+    } else {
+        None
+    };
+    Ok(external_lists::LocalMatches {
+        total: i32::try_from(entries.len()).unwrap_or(i32::MAX),
+        matched: i32::try_from(matches.len()).unwrap_or(i32::MAX),
+        versions,
+    })
 }
 
 struct RuntimeSyncSnapshot {
@@ -177,18 +184,8 @@ async fn sync_external_list_inner(
     // The unique position keys are available before publication. Match once
     // without committing an intermediate list or holding row locks across I/O.
     fetched_items.sort_by_key(|item| item.position);
-    let entries = fetched_items;
-    let matched_map = external_lists::match_items_to_local_versions(
-        pool,
-        &entries,
-        &effective_library_ids,
-        VisibilityPolicy::default(),
-    )
-    .await?;
-
-    let total_entries = entries.len();
-    let matched_entries = matched_map.len();
-    let replacement = planned_collection_replacement(list, &entries, &matched_map);
+    let entries = select_chart_window(list, fetched_items);
+    let matches = match_window(pool, list, &effective_library_ids, &entries).await?;
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
     }
@@ -197,8 +194,8 @@ async fn sync_external_list_inner(
         list,
         SyncChange::Fetched {
             items: &entries,
-            matched: i32::try_from(matched_entries).unwrap_or(i32::MAX),
-            versions: replacement.as_deref(),
+            matched: matches.matched,
+            versions: matches.versions.as_deref(),
             at: Utc::now(),
         },
     )
@@ -208,8 +205,8 @@ async fn sync_external_list_inner(
 
     Ok(ListOutcome {
         list,
-        total_entries,
-        matched_entries,
+        total_entries: entries.len(),
+        matched_entries: matches.matched as usize,
         synced_collection_items,
     })
 }
@@ -223,24 +220,8 @@ pub(super) async fn local_matches(
     let pool = &state.db;
     let effective_library_ids =
         physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
-    let eligible_items: Vec<_> = external_lists::list_item_stubs(pool, list.id)
-        .await?
-        .into_iter()
-        .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
-        .take(resolve_max_items(list.max_items))
-        .collect();
-    let matched_map = external_lists::match_items_to_local_versions(
-        pool,
-        &eligible_items,
-        &effective_library_ids,
-        VisibilityPolicy::default(),
-    )
-    .await?;
-    Ok(external_lists::LocalMatches {
-        total: i32::try_from(eligible_items.len()).unwrap_or(i32::MAX),
-        matched: i32::try_from(matched_map.len()).unwrap_or(i32::MAX),
-        versions: planned_collection_replacement(list, &eligible_items, &matched_map),
-    })
+    let entries = select_chart_window(list, external_lists::list_item_stubs(pool, list.id).await?);
+    Ok(match_window(pool, list, &effective_library_ids, &entries).await?)
 }
 
 pub(super) async fn run_locked(

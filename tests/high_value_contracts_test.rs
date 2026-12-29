@@ -1,5 +1,6 @@
 //! End-to-end contracts for library visibility, playback, search and HTTP caching.
 
+use emby_db::repo::collections::CollectionEdit;
 use std::path::{Path, PathBuf};
 
 use emby_db::repo::{collections, images, items, libraries, users};
@@ -564,7 +565,7 @@ async fn test_cross_library_boxset_playback_and_subtitle_acl_isolation() {
         let boxset = collections::insert(&c.pool, "Shared movies", None, false)
             .await
             .unwrap();
-        collections::add_items(&c.pool, boxset, &[a1.id, a2.id, b.id])
+        collections::change_members(&c.pool, boxset, CollectionEdit::Add, &[a1.id, a2.id, b.id])
             .await
             .unwrap();
         let admin = c.admin().await;

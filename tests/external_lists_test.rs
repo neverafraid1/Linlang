@@ -385,6 +385,66 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
     assert_eq!(owned_items.len(), 1);
     assert_eq!(owned_items[0]["Id"], inception_id.to_string());
 
+    // Changing the depth without re-fetching must not promote rank 2
+    // over a missing rank 1. Pins consume the same visible result budget.
+    for (show_missing, pins, expected) in [
+        (false, vec![], None),
+        (true, vec![], Some("The Dark Knight")),
+        (false, vec![inception_id.to_string()], Some("Inception")),
+    ] {
+        let updated: Value = put_auth(
+            &app,
+            &format!("/Linlang/ExternalLists/{list_id}"),
+            &admin_token,
+        )
+        .json(&json!({
+            "Name": list_name, "Provider":"mdblist", "SourceUrl":mdblist_url,
+            "ShowMissingItems":show_missing, "MaxItems":1, "CollectionType":"movies",
+            "SourceLibraryIds":[lib_a.to_string()], "PinnedItemIds":pins,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(updated["TotalEntries"], 1);
+        assert_eq!(updated["MatchedEntries"], 0);
+        let page: Value = app
+            .get_auth(
+                &format!("/Users/{admin_id}/Items?ParentId={target_library_id}&Recursive=true"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let detail: Value = app
+            .get_auth(
+                &format!("/Users/{admin_id}/Items/{target_library_id}"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let count = usize::from(expected.is_some());
+        assert_eq!(page["TotalRecordCount"], count);
+        assert_eq!(page["Items"].as_array().unwrap().len(), count);
+        assert_eq!(page["Items"][0]["Name"].as_str(), expected);
+        assert_eq!(detail["ChildCount"], count);
+    }
+
     // A physical library can never be adopted. An explicitly detached list
     // must also refuse updates until a valid external target is restored.
     let chart = list_id.parse::<i64>().unwrap();
@@ -462,6 +522,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .create_and_login_user(&pool, &format!("el_col_admin_{suffix}"), true)
         .await;
     let lib_col = insert_test_library(&pool, &format!("ElColLib_{suffix}"), "movies").await;
+    let other_lib = insert_test_library(&pool, &format!("ElCopyLib_{suffix}"), "movies").await;
 
     let tmdb_a = unique_tmdb_id();
     let tmdb_b = unique_tmdb_id();
@@ -545,6 +606,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
             "Provider": "mdblist",
             "SourceUrl": col_url,
             "OutputMode": "collection",
+            "Overview":"外部榜单简介",
             "ShowMissingItems": false,
             "CollectionType": "movies",
             "SourceLibraryIds": [lib_col.to_string()],
@@ -561,6 +623,13 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .expect("TargetCollectionId")
         .to_owned();
     assert!(created["TargetLibraryId"].is_null());
+    let parent =
+        emby_db::repo::collections::get_by_id(&pool, target_collection_id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(parent.overview.as_deref(), Some("外部榜单简介"));
+    assert!(!parent.is_locked);
 
     // Sync collection
     let sync_resp = app
@@ -578,6 +647,23 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
     assert_eq!(sync_body["MatchedEntries"], 2);
     assert_eq!(sync_body["SyncedCollectionItems"], 3);
 
+    let detail_count = async || {
+        let detail: Value = app
+            .get_auth(
+                &format!("/Users/{admin_id}/Items/{target_collection_id}"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        detail["ChildCount"].clone()
+    };
+
     // 1. ShowMissingItems = false -> [PinnedMovie, MovieB, MovieA] in exact pinned + rank order
     let col_body: Value = app
         .get_auth(
@@ -591,6 +677,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .await
         .unwrap();
     assert_eq!(col_body["TotalRecordCount"], 3);
+    assert_eq!(detail_count().await, col_body["TotalRecordCount"]);
     let col_ids: Vec<&str> = col_body["Items"]
         .as_array()
         .unwrap()
@@ -619,7 +706,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         "ShowMissingItems": true,
         "CollectionType": "movies",
         "SourceLibraryIds": [lib_col.to_string()],
-        "PinnedItemIds": [pinned_id.to_string()]
+        "PinnedItemIds": [pinned_id.to_string(), movie_b_id.to_string()]
     }))
     .send()
     .await
@@ -638,6 +725,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .await
         .unwrap();
     assert_eq!(full_col_body["TotalRecordCount"], 4);
+    assert_eq!(detail_count().await, full_col_body["TotalRecordCount"]);
     let full_items = full_col_body["Items"].as_array().unwrap();
     assert_eq!(full_items.len(), 4);
     assert_eq!(full_items[0]["Id"], pinned_id.to_string());
@@ -649,6 +737,131 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
     );
     assert_eq!(full_items[2]["MediaSources"], json!([]));
     assert_eq!(full_items[3]["Id"], movie_a_id.to_string());
+
+    // A second chart pins a different copy of B. Both charts must de-duplicate
+    // their own pins against the ranks, even when projected in one BoxSet page.
+    let other_b = insert_movie_with_tmdb(
+        &pool,
+        other_lib,
+        "Other B",
+        &tmdb_b.to_string(),
+        None,
+        2022,
+        &format!("copy_{suffix}"),
+    )
+    .await;
+    let other: Value = app
+        .post_auth("/Linlang/ExternalLists", &admin_token)
+        .json(&json!({
+            "Name": format!("OtherBoxSet_{suffix}"), "Provider": "mdblist", "SourceUrl": col_url,
+            "OutputMode": "collection", "ShowMissingItems": true, "CollectionType": "movies",
+            "SourceLibraryIds": [other_lib.to_string()], "PinnedItemIds": [other_b.to_string()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let other_list = other["Id"].as_str().unwrap();
+    let other_collection = other["TargetCollectionId"].as_str().unwrap();
+    app.post_auth(
+        &format!("/Linlang/ExternalLists/{other_list}/Sync"),
+        &admin_token,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let page: Value = app.get_auth(
+        &format!("/Users/{admin_id}/Items?Recursive=true&IncludeItemTypes=BoxSet&Ids={target_collection_id},{other_collection}&Fields=ChildCount,CanDelete"),
+        &admin_token,
+    ).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let cards = page["Items"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    for (id, expected) in [(target_collection_id.as_str(), 4), (other_collection, 3)] {
+        let card = cards.iter().find(|item| item["Id"] == id).unwrap();
+        assert_eq!(card["ChildCount"], expected);
+        assert_eq!(card["CanDelete"], false);
+    }
+    // Expand to both sources. The ranked copy of B in the first library
+    // must not displace rank 2 when the user pins the other copy.
+    put_auth(
+        &app,
+        &format!("/Linlang/ExternalLists/{other_list}"),
+        &admin_token,
+    )
+    .json(&json!({
+        "Name": format!("OtherBoxSet_{suffix}"), "Provider": "mdblist", "SourceUrl": col_url,
+        "ShowMissingItems": true, "MaxItems": 2, "CollectionType": "movies",
+        "SourceLibraryIds": [lib_col.to_string(), other_lib.to_string()],
+        "PinnedItemIds": [other_b.to_string()]
+    }))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let capped: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={other_collection}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capped["TotalRecordCount"], 2);
+    assert_eq!(capped["Items"][0]["Id"], other_b.to_string());
+    assert_eq!(capped["Items"][1]["LocationType"], "Virtual");
+    assert_eq!(
+        capped["Items"][1]["ProviderIds"]["Tmdb"],
+        tmdb_missing.to_string()
+    );
+
+    app.delete_auth(
+        &format!("/Linlang/ExternalLists/{other_list}?DeleteTarget=false"),
+        &admin_token,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    // Unbinding restores ordinary collection ownership and local-only counts.
+    let manual: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Items/{other_collection}"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual["CanDelete"], true);
+    assert_eq!(manual["ChildCount"], 1);
+    assert_eq!(
+        app.delete_auth(&format!("/Items/{other_collection}"), &admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    emby_db::repo::libraries::delete(&pool, other_lib)
+        .await
+        .unwrap();
 
     // 3. Updating PinnedItemIds + ShowMissingItems=false via PUT immediately re-syncs
     //    the backing BoxSet collection without requiring a manual /Sync call
@@ -685,6 +898,7 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .await
         .unwrap();
     assert_eq!(resynced_col["TotalRecordCount"], 2);
+    assert_eq!(detail_count().await, resynced_col["TotalRecordCount"]);
     let resynced_ids: Vec<&str> = resynced_col["Items"]
         .as_array()
         .unwrap()
@@ -695,6 +909,56 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         resynced_ids,
         vec![movie_b_id.to_string(), movie_a_id.to_string()]
     );
+
+    // The configured pin survives type changes, but a movie pin cannot
+    // appear in a TV-only collection. Re-expansion reuses the stored chart.
+    for (kind, expected) in [("tvshows", vec![]), ("movies", vec![pinned_id, movie_b_id])] {
+        let updated: Value = put_auth(
+            &app,
+            &format!("/Linlang/ExternalLists/{list_id}"),
+            &admin_token,
+        )
+        .json(&json!({
+            "Name":list_name, "Provider":"mdblist", "SourceUrl":col_url,
+            "ShowMissingItems":false, "MaxItems":2, "CollectionType":kind,
+            "SourceLibraryIds":[lib_col.to_string()], "PinnedItemIds":[pinned_id.to_string()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(updated["PinnedItemIds"], json!([pinned_id.to_string()]));
+        assert_eq!(
+            emby_db::repo::collections::get_item_ids(&pool, target_collection_id.parse().unwrap(),)
+                .await
+                .unwrap(),
+            expected
+        );
+        let page: Value = app
+            .get_auth(
+                &format!("/Users/{admin_id}/Items?ParentId={target_collection_id}"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<_> = page["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["Id"].as_str().unwrap().parse::<i64>().unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
 
     // Cleanup
     app.state.runtime_config.write().await.http_proxy = None;
@@ -753,83 +1017,33 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
     .await;
 
     let tmdb_list_id = "8251";
-    let tmdb_payload = json!({
-        "id": 8251,
-        "name": "Mock TMDB Chart",
-        "page": 1,
-        "total_pages": 1,
-        "total_results": 2,
-        "items": [
-            {
-                "id": tmdb_a,
-                "media_type": "movie",
-                "title": format!("AclMovieA_{suffix}"),
-                "original_title": format!("AclMovieA_{suffix}"),
-                "release_date": "2023-05-01",
-                "overview": "Authorized movie in LibA.",
-                "vote_average": 8.4,
-                "poster_path": "/movie_a.jpg"
-            },
-            {
-                "id": tmdb_b,
-                "media_type": "movie",
-                "title": format!("AclMovieB_{suffix}"),
-                "original_title": format!("AclMovieB_{suffix}"),
-                "release_date": "2024-02-15",
-                "overview": "Unauthorized movie in LibB.",
-                "vote_average": 8.7,
-                "poster_path": "/movie_b.jpg"
-            }
-        ],
-        "results": [
-            {
-                "id": tmdb_a,
-                "media_type": "movie",
-                "title": format!("AclMovieA_{suffix}"),
-                "original_title": format!("AclMovieA_{suffix}"),
-                "release_date": "2023-05-01",
-                "overview": "Authorized movie in LibA.",
-                "vote_average": 8.4,
-                "poster_path": "/movie_a.jpg"
-            },
-            {
-                "id": tmdb_b,
-                "media_type": "movie",
-                "title": format!("AclMovieB_{suffix}"),
-                "original_title": format!("AclMovieB_{suffix}"),
-                "release_date": "2024-02-15",
-                "overview": "Unauthorized movie in LibB.",
-                "vote_average": 8.7,
-                "poster_path": "/movie_b.jpg"
-            }
-        ]
+    // Two identical movies fill the raw first page, and page two contains
+    // only TV. The second distinct movie must still be fetched from page three.
+    use axum::extract::Query;
+    use std::collections::HashMap;
+    let first = json!({
+        "id": tmdb_a, "media_type": "movie", "title": format!("AclMovieA_{suffix}"),
+        "original_title": format!("AclMovieA_{suffix}"), "release_date": "2023-05-01",
+        "overview": "Authorized movie in LibA.", "vote_average": 8.4, "poster_path": "/movie_a.jpg"
     });
-
-    let p1 = tmdb_payload.clone();
-    let p2 = tmdb_payload.clone();
-    let p3 = tmdb_payload;
-    let mock_router = Router::new()
-        .route(
-            "/3/list/{id}",
-            get(move || {
-                let body = p1.clone();
-                async move { Json(body) }
-            }),
-        )
-        .route(
-            "/4/list/{id}",
-            get(move || {
-                let body = p2.clone();
-                async move { Json(body) }
-            }),
-        )
-        .route(
-            "/list/{id}",
-            get(move || {
-                let body = p3.clone();
-                async move { Json(body) }
-            }),
-        );
+    let last = json!({
+        "id": tmdb_b, "media_type": "movie", "title": format!("AclMovieB_{suffix}"),
+        "original_title": format!("AclMovieB_{suffix}"), "release_date": "2024-02-15",
+        "overview": "Unauthorized movie in LibB.", "vote_average": 8.7, "poster_path": "/movie_b.jpg"
+    });
+    let mock_router = Router::new().route(
+        "/3/list/{id}",
+        get(move |Query(q): Query<HashMap<String, String>>| {
+            let page = q["page"].parse::<u32>().unwrap();
+            let items = match page {
+                1 => json!([first, first]),
+                2 => json!([{"id": 73, "media_type":"tv","name":"Filtered show"}]),
+                3 => json!([last]),
+                _ => panic!("unexpected TMDB list page {page}"),
+            };
+            async move { Json(json!({"id":8251, "page":page, "total_pages":3, "items":items})) }
+        }),
+    );
     let (mock_origin, mock_handle) = spawn_mock_router(mock_router).await;
     {
         let mut cfg = app.state.runtime_config.write().await;
@@ -849,6 +1063,7 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
             "SourceListId": tmdb_list_id,
             "OutputMode": "virtual_library",
             "ShowMissingItems": false,
+            "MaxItems": 2,
             "CollectionType": "movies",
             "SourceLibraryIds": [lib_a.to_string(), lib_b.to_string()]
         }))
@@ -2002,6 +2217,37 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
         .status(),
         200
     );
+
+    // Missing titles occupy their own rank between local titles, even on
+    // single-item pages. Count-only requests include those ranks too.
+    let chart_page = async |start: usize, limit: usize| {
+        let page: Value = app
+            .get_auth(
+                &format!(
+                    "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&StartIndex={start}&Limit={limit}"
+                ),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["TotalRecordCount"], 4, "{page}");
+        assert_eq!(page["Items"].as_array().unwrap().len(), limit);
+        page
+    };
+    assert_eq!(chart_page(0, 0).await["Items"], json!([]));
+    let missing = chart_page(1, 1).await;
+    assert_eq!(
+        missing["Items"][0]["Name"],
+        format!("DeltaMissing_{suffix}")
+    );
+    assert_eq!(missing["Items"][0]["LocationType"], "Virtual");
+    assert_eq!(chart_page(2, 1).await["Items"][0]["Id"], old_id.to_string());
 
     // 1. /Years, /Genres, /Studios, /Items/Prefixes scoped strictly to matched local items
     let years: Value = app

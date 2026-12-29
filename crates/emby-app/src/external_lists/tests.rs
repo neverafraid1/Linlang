@@ -261,6 +261,15 @@ fn parse_tmdb_list_page_parses_movies_tv_images_and_pagination() {
     let (single_items, pages) = parse_tmdb_list_page(&single_page, "movies").unwrap();
     assert_eq!(pages, 1);
     assert_eq!(single_items.len(), 1);
+
+    // A large count cannot wrap while inferring the legacy page count.
+    for (count, expected) in [(20, 1), (21, 2), (i64::MAX, i32::MAX)] {
+        let body =
+            json!({"item_count": count, "items": [{"media_type":"tv","name":"Series","id":42}]});
+        let (movies, pages) = parse_tmdb_list_page(&body.to_string(), "movies").unwrap();
+        assert!(movies.is_empty());
+        assert_eq!(pages, expected);
+    }
 }
 
 #[test]
@@ -492,7 +501,19 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         make_item(40, 4),
     ];
     // Item 2 is missing locally; items 1, 3, and 4 exist locally.
-    let matched = HashMap::from([(10_i64, 1001_i64), (30, 1003), (40, 1004)]);
+    let matched = [(10_i64, 1001_i64), (30, 1003), (40, 1004)]
+        .into_iter()
+        .map(|(id, version_id)| {
+            (
+                id,
+                external_lists::LocalMatchTarget {
+                    content_id: id,
+                    entity_id: id,
+                    version_id,
+                },
+            )
+        })
+        .collect();
     let list = ExternalListRow {
         id: 1,
         name: "Top Movies".to_owned(),
@@ -518,16 +539,23 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         updated_at: now,
     };
 
-    let cap = resolve_max_items(list.max_items);
-    let eligible: Vec<ExternalListItemRow> = persisted
-        .into_iter()
-        .filter(|item| matches_collection_type(&item.media_type, &list.collection_type))
-        .take(cap)
-        .collect();
-    let ordered = ordered_collection_version_ids(&list, &eligible, &matched);
+    let eligible = emby_catalog::charts::select_chart_window(&list, persisted);
+    let ordered = ordered_collection_version_ids(&list, &[], &eligible, &matched);
     // Lowering max_items to 2 must only include local matches from the top-2 window ([1001]),
     // never backfilling from rank 3 or 4 ([1003, 1004]).
     assert_eq!(ordered, vec![1001]);
+    // Pinning a copy from a different library still occupies one chart slot.
+    let pins = [external_lists::PinnedMatchTarget {
+        library_id: 1,
+        content_id: 10,
+        entity_id: 20,
+        version_id: 2001,
+        media_type: "Movie".into(),
+    }];
+    assert_eq!(
+        ordered_collection_version_ids(&list, &pins, &eligible, &matched),
+        vec![2001]
+    );
 }
 
 #[test]

@@ -128,13 +128,13 @@ pub fn parse_tmdb_list_page(
         i32::try_from(pages).unwrap_or(i32::MAX)
     } else if let Some(item_count) = obj
         .get("item_count")
-        .and_then(Value::as_i64)
+        .and_then(Value::as_u64)
         .filter(|&c| c > 0)
     {
-        if (raw_items.len() as i64) >= item_count || raw_items.is_empty() {
+        if (raw_items.len() as u64) >= item_count || raw_items.is_empty() {
             1
         } else {
-            i32::try_from((item_count + 19) / 20).unwrap_or(1).max(1)
+            i32::try_from(item_count.div_ceil(20)).unwrap_or(i32::MAX)
         }
     } else {
         1
@@ -212,12 +212,10 @@ pub(super) async fn fetch_tmdb_list_items(
         .map_err(SyncStepError::Failed)?;
     let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
     let endpoint = build_tmdb_endpoint(&api_base, &format!("list/{list_id}"));
-    let cap = resolve_max_items(list.max_items);
-    let mut collected = Vec::new();
-    let mut page = 1_i32;
-    let mut max_page = 1_i32;
+    let mut collector = DedupItemCollector::new(list.max_items);
+    let mut max_page = 1;
 
-    while page <= max_page && page <= MAX_TMDB_LIST_PAGES && collected.len() < cap {
+    for page in 1..=MAX_TMDB_LIST_PAGES {
         if is_cancelled(cancel_rx) {
             return Err(SyncStepError::Cancelled);
         }
@@ -252,16 +250,17 @@ pub(super) async fn fetch_tmdb_list_items(
             .map_err(AppError::BadGateway)
             .map_err(SyncStepError::Failed)?;
         if page == 1 {
-            max_page = total_pages.clamp(1, MAX_TMDB_LIST_PAGES);
+            max_page = total_pages;
         }
-        if page_items.is_empty() && page > 1 {
+        // A filtered page may contain no movies or only duplicates. Only the
+        // source's page boundary and the number of distinct matches end a scan.
+        collector.push_all(page_items);
+        if collector.is_full() || page >= max_page {
             break;
         }
-        collected.extend(page_items);
-        page += 1;
     }
 
-    Ok(deduplicate_and_cap_items(collected, list.max_items))
+    Ok(collector.finish())
 }
 
 fn has_non_empty_text(value: Option<&str>) -> bool {

@@ -42,7 +42,7 @@ pub fn user_data_json(
 
 pub fn played_percentage(position_ticks: i64, runtime_ticks: Option<i64>) -> Option<f64> {
     let runtime_ticks = runtime_ticks.filter(|ticks| *ticks > 0)?;
-    (position_ticks > 0).then(|| position_ticks as f64 / runtime_ticks as f64 * 100.0)
+    (position_ticks > 0).then_some(position_ticks as f64 / runtime_ticks as f64 * 100.0)
 }
 
 pub async fn build_user_item_data_json(

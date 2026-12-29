@@ -626,19 +626,17 @@ fn append_xml_general_ref(target: &mut String, reference: &quick_xml::events::By
         target.push(ch);
         return;
     }
-    if let Ok(name) = reference.decode() {
-        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name.as_ref()) {
-            target.push_str(resolved);
-        } else {
-            target.push('&');
-            target.push_str(name.as_ref());
-            target.push(';');
-        }
+    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(reference) {
+        target.push_str(resolved);
+    } else {
+        target.push('&');
+        target.push_str(reference);
+        target.push(';');
     }
 }
 
-fn is_xmlrpc_scalar_tag(name: &[u8]) -> bool {
-    matches!(name, b"string" | b"int" | b"i4" | b"double" | b"boolean")
+fn is_xmlrpc_scalar_tag(name: &str) -> bool {
+    matches!(name, "string" | "int" | "i4" | "double" | "boolean")
 }
 
 fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
@@ -650,7 +648,7 @@ fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
+            Ok(Event::Start(e)) if e.name().as_ref() == "name" => {
                 capture_name = true;
                 text_buf.clear();
             }
@@ -661,17 +659,15 @@ fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(e)) if capture_name || capture_value => {
-                if let Ok(text) = e.xml10_content() {
-                    text_buf.push_str(&text);
-                }
+                text_buf.push_str(&e.xml10_content());
             }
             Ok(Event::CData(e)) if capture_name || capture_value => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                text_buf.push_str(&e);
             }
             Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
                 append_xml_general_ref(&mut text_buf, &e);
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"name" && capture_name => {
+            Ok(Event::End(e)) if e.name().as_ref() == "name" && capture_name => {
                 current_name = Some(text_buf.trim().to_string());
                 text_buf.clear();
                 capture_name = false;
@@ -679,7 +675,7 @@ fn xmlrpc_struct_value(xml: &str, target: &str) -> Option<String> {
             Ok(Event::End(e)) if is_xmlrpc_scalar_tag(e.name().as_ref()) && capture_value => {
                 return Some(text_buf.trim().to_string());
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
+            Ok(Event::End(e)) if e.name().as_ref() == "member" => {
                 current_name = None;
                 capture_name = false;
                 capture_value = false;
@@ -709,7 +705,7 @@ fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) if e.name().as_ref() == b"name" => {
+            Ok(Event::Start(e)) if e.name().as_ref() == "name" => {
                 capture_name = true;
                 text_buf.clear();
             }
@@ -719,22 +715,20 @@ fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
                     text_buf.clear();
                 }
             }
-            Ok(Event::Start(e)) if e.name().as_ref() == b"struct" && in_result_data => {
+            Ok(Event::Start(e)) if e.name().as_ref() == "struct" && in_result_data => {
                 in_subtitle = true;
                 current = serde_json::Map::new();
             }
             Ok(Event::Text(e)) if capture_name || capture_value => {
-                if let Ok(text) = e.xml10_content() {
-                    text_buf.push_str(&text);
-                }
+                text_buf.push_str(&e.xml10_content());
             }
             Ok(Event::CData(e)) if capture_name || capture_value => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                text_buf.push_str(&e);
             }
             Ok(Event::GeneralRef(e)) if capture_name || capture_value => {
                 append_xml_general_ref(&mut text_buf, &e);
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"name" && capture_name => {
+            Ok(Event::End(e)) if e.name().as_ref() == "name" && capture_name => {
                 let name = text_buf.trim().to_string();
                 if name == "data" {
                     in_result_data = true;
@@ -750,13 +744,13 @@ fn xmlrpc_subtitles(xml: &str) -> Vec<Value> {
                 text_buf.clear();
                 capture_value = false;
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"member" => {
+            Ok(Event::End(e)) if e.name().as_ref() == "member" => {
                 current_name = None;
                 capture_name = false;
                 capture_value = false;
                 text_buf.clear();
             }
-            Ok(Event::End(e)) if e.name().as_ref() == b"struct" && in_subtitle => {
+            Ok(Event::End(e)) if e.name().as_ref() == "struct" && in_subtitle => {
                 if let Some(value) = xmlrpc_subtitle_info(&current) {
                     results.push(value);
                 }

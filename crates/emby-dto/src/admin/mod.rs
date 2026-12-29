@@ -97,10 +97,10 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // export_all_to includes each root's nested types and enums.
+    let config = ts_rs::Config::new().with_out_dir(&out_dir);
     macro_rules! export {
         ($($dto:ty),+ $(,)?) => {
-            $(<$dto as ts_rs::TS>::export_all_to(&out_dir)?;)+
+            $(<$dto as ts_rs::TS>::export_all(&config)?;)+
         };
     }
     export!(

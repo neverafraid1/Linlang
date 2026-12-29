@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
 # `release` is the publishing default. Use `debug` for fast local container
 # iterations: docker build --build-arg BUILD_MODE=debug ...
@@ -8,7 +8,7 @@ ARG FFMPEG_RUNTIME_IMAGE=ghcr.io/neverafraid1/linlang:latest
 # ============================================================
 # Stage 1: Build the bundled Web UI
 # ============================================================
-FROM node:24-trixie-slim AS web-builder
+FROM node:26-trixie-slim AS web-builder
 
 WORKDIR /app/admin-ui
 
@@ -27,7 +27,7 @@ FROM ${FFMPEG_RUNTIME_IMAGE} AS ffmpeg-runtime
 # ============================================================
 # Stage 2: Build the server
 # ============================================================
-FROM rust:1.100.1-slim-trixie AS builder
+FROM rust:1.101.0-slim-trixie AS builder
 
 ARG BUILD_MODE
 
@@ -46,21 +46,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=ffmpeg-runtime /opt/ffmpeg /opt/ffmpeg
 
-# Prepare the FFmpeg 9+ CUDA bindgen shim and, when building locally from a
-# headerless runtime image (e.g. `linlang:latest`), fetch only the matching
-# upstream public headers + generate `.pc` files for `/opt/ffmpeg/lib`.
-RUN printf '%s\n' \
-    'typedef struct CUarray_st *CUarray;' \
-    'typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {' \
-    '    unsigned long Width;' \
-    '    unsigned long Height;' \
-    '    unsigned long Depth;' \
-    '    int Format;' \
-    '    unsigned int NumChannels;' \
-    '    unsigned int Flags;' \
-    '} CUDA_ARRAY3D_DESCRIPTOR;' \
-    > /tmp/ff9_cuda_shim.h \
-    && if [ ! -d /opt/ffmpeg/include ]; then \
+# A runtime-only image lacks the SDK. Use its matching upstream public headers
+# and describe the bundled libraries to pkg-config.
+RUN if [ ! -d /opt/ffmpeg/include ]; then \
          ff_ver="$(grep -haoE 'FFmpeg version [0-9]+\.[0-9]+(\.[0-9]+)?' /opt/ffmpeg/lib/libavutil.so* | head -n 1 | awk '{print $3}')" && \
          test -n "$ff_ver" && \
          mkdir -p /tmp/ff-hdrs /opt/ffmpeg/include /opt/ffmpeg/lib/pkgconfig && \
@@ -94,8 +82,7 @@ RUN printf '%s\n' \
          done; \
        fi
 
-ENV BINDGEN_EXTRA_CLANG_ARGS="-include /tmp/ff9_cuda_shim.h" \
-    PKG_CONFIG_LIBDIR="/opt/ffmpeg/lib/pkgconfig" \
+ENV PKG_CONFIG_LIBDIR="/opt/ffmpeg/lib/pkgconfig" \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
@@ -161,11 +148,9 @@ ENV LINLANG_GIT_REVISION=${LINLANG_GIT_REVISION}
 
 # Pin the compiler used for the server build. Formatting belongs to local/CI
 # validation and is intentionally not installed into the image build stage.
-ENV RUSTUP_TOOLCHAIN=1.100.1
+ENV RUSTUP_TOOLCHAIN=1.101.0
 
-# Build against the Debian FFmpeg shared libraries installed in the runtime
-# stage. Keeping the binary and FFmpeg in the same image avoids brittle static
-# linking across every codec dependency while preserving the release profile.
+# Link the server against the same /opt/ffmpeg libraries copied into the runtime.
 # Optional BuildKit secrets inject compile-time OAuth client IDs without ever
 # embedding them into image build-arg history or Git source.
 # Bump this non-secret revision when rotating either ID to invalidate the layer.

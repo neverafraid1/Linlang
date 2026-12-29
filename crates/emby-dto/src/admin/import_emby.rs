@@ -312,7 +312,7 @@ mod tests {
     #[cfg(feature = "ts-bindings")]
     #[test]
     fn summary_bindings_expose_optional_failure_details() {
-        let declaration = <EmbyMigrationSummary as ts_rs::TS>::decl();
+        let declaration = <EmbyMigrationSummary as ts_rs::TS>::decl(&ts_rs::Config::new());
         assert!(declaration.contains("Failures?: Array<EmbyImportFailureItem>,"));
         assert!(declaration.contains("FailuresTruncated?: number,"));
     }

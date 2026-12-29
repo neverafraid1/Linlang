@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1
 
 # Isolated Rust development and evaluation toolchain image.
 # Installs latest stable Rust via rustup on debian:trixie-slim to avoid large

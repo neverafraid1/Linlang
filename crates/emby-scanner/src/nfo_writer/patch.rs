@@ -46,8 +46,7 @@ impl<'a> Document<'a> {
                         depth += 1;
                     } else if depth == 0 {
                         close = Some(after.checked_sub(2)?);
-                        empty_root =
-                            Some(String::from_utf8_lossy(tag.name().as_ref()).into_owned());
+                        empty_root = Some(tag.name().as_ref().to_owned());
                     } else if depth == 1 {
                         children.push(child(xml, start, after, tag.name().as_ref())?);
                     }
@@ -60,9 +59,7 @@ impl<'a> Document<'a> {
                         children.push(child(xml, start, after, tag.name().as_ref())?);
                     }
                 }
-                Event::Text(text)
-                    if depth == 0 && !text.xml10_content().ok()?.trim().is_empty() =>
-                {
+                Event::Text(text) if depth == 0 && !text.xml10_content().trim().is_empty() => {
                     return None;
                 }
                 Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return None,
@@ -97,9 +94,9 @@ impl<'a> Document<'a> {
     }
 }
 
-fn child<'a>(xml: &'a str, start: usize, end: usize, name: &[u8]) -> Option<Child<'a>> {
+fn child<'a>(xml: &'a str, start: usize, end: usize, name: &str) -> Option<Child<'a>> {
     Some(Child {
-        name: String::from_utf8_lossy(name).to_ascii_lowercase(),
+        name: name.to_ascii_lowercase(),
         start,
         xml: xml.get(start..end)?,
     })
@@ -151,11 +148,8 @@ fn is_managed_uniqueid_element(xml: &str) -> bool {
                 return tag
                     .attributes()
                     .flatten()
-                    .find(|attr| attr.key.as_ref().eq_ignore_ascii_case(b"type"))
-                    .is_some_and(|attr| {
-                        let provider = String::from_utf8_lossy(attr.value.as_ref());
-                        managed_provider(provider.trim()).is_some()
-                    });
+                    .find(|attr| attr.key.as_ref().eq_ignore_ascii_case("type"))
+                    .is_some_and(|attr| managed_provider(attr.value.trim()).is_some());
             }
             Ok(Event::Comment(_)) => continue,
             _ => return false,
@@ -257,7 +251,7 @@ fn replace_field(out: &mut String, original: &str, replacement: Option<&str>) {
             match event {
                 Event::Comment(comment) => {
                     out.push_str("<!--");
-                    out.push_str(&String::from_utf8_lossy(comment.as_ref()));
+                    out.push_str(&comment);
                     out.push_str("-->");
                 }
                 Event::Eof => break,

@@ -113,26 +113,17 @@ pub fn parse_str(content: &str) -> ScannerResult<NfoMetadata> {
     let mut meta = NfoMetadata::default();
     let mut reader = Reader::from_str(content);
 
-    let mut buf = Vec::new();
     let mut state = NfoParseState::default();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => state.start(&e),
             Ok(Event::End(_)) => state.end(&mut meta),
-            Ok(Event::Text(e)) => {
-                if !state.current_tag.is_empty()
-                    && let Ok(text) = e.xml10_content()
-                {
-                    state.current_text.push_str(&text);
-                }
+            Ok(Event::Text(e)) if !state.current_tag.is_empty() => {
+                state.current_text.push_str(&e.xml10_content());
             }
-            Ok(Event::CData(e)) => {
-                if !state.current_tag.is_empty() {
-                    state
-                        .current_text
-                        .push_str(&String::from_utf8_lossy(e.as_ref()));
-                }
+            Ok(Event::CData(e)) if !state.current_tag.is_empty() => {
+                state.current_text.push_str(&e);
             }
             Ok(Event::GeneralRef(e)) => {
                 if !state.current_tag.is_empty() {
@@ -147,7 +138,6 @@ pub fn parse_str(content: &str) -> ScannerResult<NfoMetadata> {
             }
             _ => {}
         }
-        buf.clear();
     }
 
     Ok(meta)
@@ -156,11 +146,11 @@ pub fn parse_str(content: &str) -> ScannerResult<NfoMetadata> {
 impl NfoParseState {
     fn start(&mut self, tag: &quick_xml::events::BytesStart<'_>) {
         self.depth += 1;
-        self.current_tag = String::from_utf8_lossy(tag.name().as_ref()).to_ascii_lowercase();
+        self.current_tag = tag.name().as_ref().to_ascii_lowercase();
         self.current_text.clear();
         if self.depth == 2 {
             self.section.clone_from(&self.current_tag);
-            self.unique_id_type = xml_attribute(tag, b"type");
+            self.unique_id_type = xml_attribute(tag, "type");
             if self.section == "actor" {
                 self.current_actor = NfoActor::default();
             }
@@ -168,7 +158,7 @@ impl NfoParseState {
         if self.depth == 3 && self.section == "ratings" && self.current_tag == "rating" {
             self.rating_value = None;
             self.rating_votes = None;
-            self.rating_is_default = xml_attribute(tag, b"default")
+            self.rating_is_default = xml_attribute(tag, "default")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         }
     }
@@ -230,23 +220,21 @@ fn append_xml_general_ref(target: &mut String, reference: &quick_xml::events::By
         target.push(ch);
         return;
     }
-    if let Ok(name) = reference.decode() {
-        if let Some(resolved) = quick_xml::escape::resolve_xml_entity(name.as_ref()) {
-            target.push_str(resolved);
-        } else {
-            target.push('&');
-            target.push_str(name.as_ref());
-            target.push(';');
-        }
+    if let Some(resolved) = quick_xml::escape::resolve_xml_entity(reference) {
+        target.push_str(resolved);
+    } else {
+        target.push('&');
+        target.push_str(reference);
+        target.push(';');
     }
 }
 
-fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &[u8]) -> Option<String> {
+fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
     event
         .attributes()
         .flatten()
         .find(|attribute| attribute.key.as_ref().eq_ignore_ascii_case(name))
-        .map(|attribute| String::from_utf8_lossy(attribute.value.as_ref()).into_owned())
+        .map(|attribute| attribute.value.into_owned())
 }
 
 fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {

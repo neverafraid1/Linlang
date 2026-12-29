@@ -40,7 +40,7 @@ jobs:
 
     steps:
       - name: Check out the requested release tag
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
@@ -119,7 +119,7 @@ jobs:
 
     steps:
       - name: Check out release source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
 
@@ -140,7 +140,7 @@ jobs:
           # and covers routes where git.ffmpeg.org is unreachable or throttled.
           # If neither endpoint responds, retain the version used by the last
           # successful release instead of blocking an unrelated Linlang release.
-          fallback_version="9.0"
+          fallback_version="9.1"
           version="$(resolve_version https://git.ffmpeg.org/ffmpeg.git || true)"
           if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
             version="$(resolve_version https://github.com/FFmpeg/FFmpeg.git || true)"
@@ -178,14 +178,14 @@ jobs:
 
     steps:
       - name: Check out release source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
           cache-dependency-path: admin-ui/package-lock.json
 
@@ -211,7 +211,7 @@ jobs:
       contents: read
     steps:
       - name: Check out release source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
           persist-credentials: false
@@ -253,7 +253,7 @@ jobs:
 
     steps:
       - name: Check out release source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
 
@@ -375,9 +375,9 @@ jobs:
             target/release/deps
             target/release/build
             target/release/.fingerprint
-          key: release-rust-1.100.1-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: release-rust-1.101.0-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            release-rust-1.100.1-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-
+            release-rust-1.101.0-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-
 
       - name: Extract FFmpeg SDK payload for Rust FFI build
         env:
@@ -411,9 +411,8 @@ jobs:
             -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro" \
             -w /app \
             -e CARGO_HOME=/cargo \
-            -e RUSTUP_TOOLCHAIN=1.100.1 \
+            -e RUSTUP_TOOLCHAIN=1.101.0 \
             -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig \
-            -e BINDGEN_EXTRA_CLANG_ARGS="-include /tmp/ff9_cuda_shim.h" \
             -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
             -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
             -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
@@ -424,23 +423,12 @@ jobs:
             -e LINLANG_DUCKLOG_CLIENT_ID \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
-            rust:1.100.1-slim-trixie \
+            rust:1.101.0-slim-trixie \
             bash -c '
               set -euo pipefail
               trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
               apt-get update && apt-get install -y --no-install-recommends \
                 pkg-config libclang-dev clang mold nasm cmake make
-              printf "%s\n" \
-                "typedef struct CUarray_st *CUarray;" \
-                "typedef struct CUDA_ARRAY3D_DESCRIPTOR_st {" \
-                "    unsigned long Width;" \
-                "    unsigned long Height;" \
-                "    unsigned long Depth;" \
-                "    int Format;" \
-                "    unsigned int NumChannels;" \
-                "    unsigned int Flags;" \
-                "} CUDA_ARRAY3D_DESCRIPTOR;" \
-                > /tmp/ff9_cuda_shim.h
               cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe
               install -m 755 target/release/linlang-server /out/linlang-server
             '

@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router'
 import { Film, Search, Star, Tv, UserRound, X } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import { formatRuntime, itemImageUrl } from '../lib/format'

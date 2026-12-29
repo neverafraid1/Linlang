@@ -3,7 +3,7 @@
 给不想折腾复杂反代、只想用**一个 115 Cookie** 快速在 Linlang 上开启 302 直链播放的用户准备的极简伴生网关。
 
 - **零第三方依赖**：纯 Python 3 标准库单文件（[gateway.py](gateway.py)），无需编译、无需安装依赖，代码透明可随时自查。
-- **开箱即用**：配合 [docker-compose.yml](docker-compose.yml) 直接使用官方 `python:3.13-alpine` 镜像秒启，同时支持 `amd64` / `arm64`。
+- **开箱即用**：配合 [docker-compose.yml](docker-compose.yml) 直接使用官方 `python:3.15-alpine` 镜像秒启，同时支持 `amd64` / `arm64`。
 - **安全与防风控内置**：
   - 按 `(路径, 客户端 User-Agent)` 缓存 302 直链，并免费缓存同目录兄弟文件 `pickcode`（追剧切集零额外列表请求）；
   - 请求并发去重（Single-Flight）+ 最小请求间隔节流（默认 `300ms`）；

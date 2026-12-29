@@ -1,5 +1,5 @@
 import { lazy, type ReactNode } from 'react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { Routes, Route, Navigate } from 'react-router'
 import { api } from './api'
 import { useCurrentUser } from './lib/useCurrentUser'
 import Layout from './components/Layout'

@@ -241,7 +241,10 @@ pub(super) fn codec_name_for_raw_id(codec_id: std::ffi::c_int) -> Option<String>
 }
 
 fn rational_frame_rate(rate: ffmpeg_sys_next::AVRational) -> Option<f32> {
-    (rate.den > 0 && rate.num > 0).then(|| rate.num as f32 / rate.den as f32)
+    if rate.den <= 0 || rate.num <= 0 {
+        return None;
+    }
+    Some(rate.num as f32 / rate.den as f32)
 }
 
 /// Synchronous probe implementation — runs in a blocking thread.

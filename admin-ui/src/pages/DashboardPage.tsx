@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link } from 'react-router'
 import { Activity, Clock3, Film, ListVideo, Pause, Play, RefreshCw, Server, Tv } from 'lucide-react'
 import { api, type ActivityEntry, type ItemCounts, type ScheduledTask, type Session, type SystemInfo } from '../api'
 import { useFeedback } from '../components/Feedback'

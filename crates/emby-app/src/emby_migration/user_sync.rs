@@ -656,15 +656,18 @@ pub(super) async fn sync_playback_history_for_user(
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
-    let tz_mins = source_tz_offset_minutes
-        .unwrap_or_else(|| Local::now().offset().local_minus_utc() / 60)
-        .clamp(-720, 840);
+    let now = Utc::now();
+    let tz_mins = match source_tz_offset_minutes {
+        Some(minutes) => minutes,
+        None => now.with_timezone(&Local).offset().local_minus_utc() / 60,
+    }
+    .clamp(-720, 840);
     let effective_days = if history_days <= 0 {
         3650
     } else {
         history_days.clamp(1, 3650)
     };
-    let today_local = (Utc::now() + ChronoDuration::minutes(i64::from(tz_mins))).date_naive();
+    let today_local = (now + ChronoDuration::minutes(i64::from(tz_mins))).date_naive();
     let earliest_local = today_local - ChronoDuration::days(i64::from(effective_days - 1));
     let windows =
         split_closed_date_windows(earliest_local, today_local, PLAYBACK_HISTORY_WINDOW_DAYS);

@@ -10,7 +10,7 @@
 services:
   directlink-115:
     container_name: linlang-115-gateway
-    image: python:3.13-alpine
+    image: python:3.15-alpine
     command: ["python3", "-u", "/app/gateway.py"]
     user: "65534:65534"
     read_only: true

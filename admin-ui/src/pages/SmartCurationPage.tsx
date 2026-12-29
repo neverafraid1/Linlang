@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
-import { useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router'
 import { Globe, Layers, RefreshCw, Sparkles, WandSparkles } from 'lucide-react'
 import { api, type ExternalList, type VirtualLibrary } from '../api'
 import { useFeedback } from '../components/Feedback'

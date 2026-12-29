@@ -114,6 +114,7 @@ pub fn fill_radial_gradient(
     let pt = Point::from_xy(center.0, center.1);
     let Some(shader) = RadialGradient::new(
         pt,
+        0.0,
         pt,
         radius.max(1.0),
         stops,
@@ -1238,6 +1239,26 @@ mod tests {
             line_height_factor: 1.15,
             align: TextAlign::Left,
         }
+    }
+
+    #[test]
+    fn radial_glow_fades_from_the_center_and_stops_at_the_radius() {
+        let mut canvas = Pixmap::new(11, 11).unwrap();
+        fill_radial_gradient(
+            &mut canvas,
+            (5.5, 5.5),
+            4.0,
+            vec![
+                GradientStop::new(0.0, Color::WHITE),
+                GradientStop::new(1.0, Color::TRANSPARENT),
+            ],
+        );
+        let alpha = |x, y| canvas.pixel(x, y).unwrap().alpha();
+        assert!(alpha(5, 5) > alpha(6, 5));
+        assert!(alpha(6, 5) > alpha(8, 5));
+        assert_eq!(alpha(8, 5), alpha(5, 2));
+        assert!(alpha(8, 5) > 0);
+        assert_eq!(alpha(10, 5), 0);
     }
 
     #[test]

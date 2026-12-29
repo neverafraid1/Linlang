@@ -1,5 +1,5 @@
 import { useCallback, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router'
 import { Film, Star } from 'lucide-react'
 import { api, type BaseItem } from '../api'
 import { formatRuntime, itemImageUrl } from '../lib/format'

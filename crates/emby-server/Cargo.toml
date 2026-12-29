@@ -56,6 +56,5 @@ libc = { workspace = true }
 
 [dev-dependencies]
 emby-app = { path="../emby-app",features=["test-support"] }
-argon2 = { workspace = true }
 sqlx = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

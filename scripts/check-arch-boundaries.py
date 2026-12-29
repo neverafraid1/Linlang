@@ -2791,7 +2791,7 @@ def cargo_test_roots(member: Path) -> set[Path]:
     return {target.path for target in cargo_test_targets(member)}
 
 
-# rustc 1.100.1 --test --print cfg on x86_64-unknown-linux-gnu.
+# rustc 1.101.0 --test --print cfg on x86_64-unknown-linux-gnu.
 PG19_TARGET_CFG = {
     "panic": "unwind",
     "target_os": "linux",

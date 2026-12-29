@@ -57,7 +57,7 @@ pub(super) fn parse_encoding_json_object(
 pub(super) async fn save_encoding_options(
     state: &CodecState,
     auth: &AuthenticatedUser,
-    setting_key: &str,
+    setting_key: &'static str,
     defaults: &Value,
     type_name: &str,
     parameter_name: &str,
@@ -75,9 +75,22 @@ pub(super) async fn save_encoding_options(
         .as_object()
         .into_iter()
         .flat_map(|fields| fields.keys().map(String::as_str));
-    let fields = filtered_encoding_fields(allowed_keys, &object);
+    let mut fields = filtered_encoding_fields(allowed_keys, &object);
+    strip_editor_capabilities(&mut fields);
     state.save_options(setting_key, defaults, &fields).await?;
     Ok(())
+}
+
+// Nested editor objects also carry server capabilities. Do not persist or
+// subsequently trust an echoed list of detected models or backend flags.
+pub(super) fn strip_editor_capabilities(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("OptionsVisibility");
+        fields.remove("OcrModels");
+        for nested in fields.values_mut() {
+            strip_editor_capabilities(nested);
+        }
+    }
 }
 
 fn encoding_type_error(type_name: &str, body: &[u8]) -> ApiError {

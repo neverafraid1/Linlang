@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::error::DbResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QuerySelect, Statement,
     sea_query::{Expr, OnConflict},
 };
 use sqlx::PgPool;
@@ -19,12 +19,19 @@ use crate::{
 
 /// Get a single setting value by key.
 pub async fn get(pool: &PgPool, key: &str) -> DbResult<Option<String>> {
-    let db = orm_db(pool);
+    get_on(&orm_db(pool), key).await
+}
+
+pub async fn get_tx(tx: &DbTransaction, key: &str) -> DbResult<Option<String>> {
+    get_on(tx.conn(), key).await
+}
+
+async fn get_on(db: &impl ConnectionTrait, key: &str) -> DbResult<Option<String>> {
     ServerSettings::find_by_id(key)
         .select_only()
         .column(Column::Value)
         .into_tuple::<String>()
-        .one(&db)
+        .one(db)
         .await
         .map_err(orm_err)
 }
@@ -143,28 +150,40 @@ pub async fn set_tx(tx: &DbTransaction, key: &str, value: &str) -> DbResult<()> 
     set_on(tx.conn(), key, value).await
 }
 
-/// Atomically upsert (`Some(value)`) and/or delete (`None`) settings in a
-/// single database transaction.
+/// Apply only the supplied keys. A null value deletes a key, while an empty
+/// string remains stored. The last occurrence of a duplicate key wins.
 pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> DbResult<()> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    apply_batch_on(&tx, updates).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(())
+    apply_batch_on(&orm_db(pool), updates).await
 }
 
 async fn apply_batch_on(
-    tx: &sea_orm::DatabaseTransaction,
+    db: &impl ConnectionTrait,
     updates: &[(&str, Option<&str>)],
 ) -> DbResult<()> {
-    for &(key, value) in updates {
-        if let Some(value) = value {
-            set_on(tx, key, value).await?;
-        } else {
-            delete_on(tx, key).await?;
-        }
+    match updates {
+        [] => return Ok(()),
+        [(key, Some(value))] => return set_on(db, key, value).await,
+        [(key, None)] => return delete_on(db, key).await,
+        _ => {}
     }
+    let patch: serde_json::Map<_, _> = updates
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), serde_json::Value::from(value)))
+        .collect();
+    // arch-guard: allow-raw-sql(PG data-modifying CTE applies disjoint deletes and upserts in one atomic statement)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH patch AS (SELECT key, value FROM jsonb_each_text($1)),
+                removed AS (
+                    DELETE FROM server_settings s USING patch p
+                     WHERE s.key = p.key AND p.value IS NULL
+                )
+           INSERT INTO server_settings (key, value)
+           SELECT key, value FROM patch WHERE value IS NOT NULL ORDER BY key
+           ON CONFLICT (key) DO UPDATE
+               SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP"#,
+        [serde_json::Value::Object(patch).into()],
+    );
+    db.execute_raw(stmt).await.map_err(orm_err)?;
     Ok(())
 }

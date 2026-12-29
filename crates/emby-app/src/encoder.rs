@@ -43,21 +43,31 @@ impl EncoderService {
         Ok(codecs.as_slice())
     }
     pub async fn options(&self, key: &str, defaults: &Value) -> AppResult<Value> {
-        let mut value = defaults.clone();
-        if let Some(saved) = emby_db::repo::settings::get(&self.pool, key).await? {
-            let fields = serde_json::from_str(&saved).map_err(|_| {
-                AppError::InternalError(format!("Invalid encoding options in {key}"))
-            })?;
-            merge_saved_encoding_options(&mut value, &fields).map_err(AppError::InternalError)?;
-        }
-        Ok(value)
+        let saved = emby_db::repo::settings::get(&self.pool, key).await?;
+        let mut effective = defaults.clone();
+        load_encoding_fields(&mut effective, defaults, saved.as_deref(), key)?;
+        Ok(effective)
     }
-    pub async fn save_options(&self, key: &str, defaults: &Value, fields: &Value) -> AppResult<()> {
-        merge_saved_encoding_options(&mut defaults.clone(), fields)
-            .map_err(AppError::ValidationError)?;
-        let encoded = serde_json::to_string(fields)
-            .map_err(|error| AppError::InternalError(error.to_string()))?;
-        Ok(emby_db::repo::settings::set(&self.pool, key, &encoded).await?)
+    pub async fn save_options(
+        &self,
+        key: &'static str,
+        defaults: &Value,
+        fields: &Value,
+    ) -> AppResult<()> {
+        // Use the same per-key ownership as the codec editor for concurrent first saves.
+        let lock = self.loads.lock_for(key);
+        let _guard = lock.lock().await;
+        emby_db::repo::settings::update_locked(&self.pool, key, |stored| {
+            let mut sparse = json!({});
+            load_encoding_fields(&mut sparse, defaults, stored, key)?;
+            merge_saved_encoding_options(&mut sparse, defaults, fields)
+                .map_err(AppError::ValidationError)?;
+            let encoded = serde_json::to_string(&sparse)
+                .map_err(|error| AppError::InternalError(error.to_string()))?;
+            let changed = stored != Some(encoded.as_str());
+            Ok((changed.then_some(encoded), ()))
+        })
+        .await
     }
 
     fn new(
@@ -145,22 +155,40 @@ pub fn apply_to(
     params.video_x264_options = settings.x264_options;
 }
 
-/// Older snapshots may omit fields. Never discard an unrecognized stored field.
-pub fn merge_saved_encoding_options(defaults: &mut Value, saved: &Value) -> Result<(), String> {
-    let target = defaults
-        .as_object_mut()
-        .ok_or("Invalid encoding defaults")?;
+fn load_encoding_fields(
+    target: &mut Value,
+    defaults: &Value,
+    raw: Option<&str>,
+    key: &str,
+) -> AppResult<()> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let invalid = || AppError::InternalError(format!("Invalid encoding options in {key}"));
+    let stored = serde_json::from_str(raw).map_err(|_| invalid())?;
+    merge_saved_encoding_options(target, defaults, &stored).map_err(|_| invalid())
+}
+
+/// Reads hydrate defaults; edits start from the sparse stored object. In
+/// both cases only keys and types present in the current schema are allowed.
+pub fn merge_saved_encoding_options(
+    target: &mut Value,
+    defaults: &Value,
+    saved: &Value,
+) -> Result<(), String> {
+    let target = target.as_object_mut().ok_or("Invalid encoding options")?;
     for (key, field) in saved
         .as_object()
         .ok_or("Expected an encoding options object")?
     {
-        let value = target
-            .get_mut(key)
+        let expected = defaults
+            .get(key)
             .ok_or_else(|| format!("Unknown encoding option {key}"))?;
-        if value.is_object() {
-            merge_saved_encoding_options(value, field)?;
-        } else if std::mem::discriminant(value) == std::mem::discriminant(field) {
-            *value = field.clone();
+        if expected.is_object() {
+            let nested = target.entry(key.clone()).or_insert_with(|| json!({}));
+            merge_saved_encoding_options(nested, expected, field)?;
+        } else if std::mem::discriminant(expected) == std::mem::discriminant(field) {
+            target.insert(key.clone(), field.clone());
         } else {
             return Err(format!("Invalid type for encoding option {key}"));
         }

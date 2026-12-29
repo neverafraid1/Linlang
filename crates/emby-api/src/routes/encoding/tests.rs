@@ -55,13 +55,14 @@ fn encoding_updates_only_keep_root_known_fields() {
 #[test]
 fn saved_encoding_options_preserve_new_nested_defaults() -> Result<(), String> {
     use emby_app::encoder::merge_saved_encoding_options;
-    let mut effective = tone_map_options_defaults();
+    let defaults = tone_map_options_defaults();
+    let mut effective = defaults.clone();
     let legacy_saved = json!({
         "EnableSoftwareToneMapping": true,
         "HardwareToneMapOptions": {},
         "SoftwareToneMapOptions": {"ToneMapSizeLimit": "720p"}
     });
-    merge_saved_encoding_options(&mut effective, &legacy_saved)?;
+    merge_saved_encoding_options(&mut effective, &defaults, &legacy_saved)?;
 
     assert_eq!(effective["EnableSoftwareToneMapping"], true);
     assert_eq!(
@@ -77,18 +78,23 @@ fn saved_encoding_options_preserve_new_nested_defaults() -> Result<(), String> {
         "Hable"
     );
 
-    let mut subtitles = subtitle_options_defaults();
+    let defaults = subtitle_options_defaults();
+    let mut subtitles = defaults.clone();
     assert!(
         merge_saved_encoding_options(
             &mut subtitles,
+            &defaults,
             &json!({"CensorCcWarning": false, "SubtitleOptionsAppearance": {}}),
         )
         .is_err()
     );
-    assert!(merge_saved_encoding_options(&mut subtitles, &json!({"unknown":true})).is_err());
+    assert!(
+        merge_saved_encoding_options(&mut subtitles, &defaults, &json!({"unknown":true})).is_err()
+    );
     assert!(
         merge_saved_encoding_options(
             &mut subtitles,
+            &defaults,
             &json!({"SubtitleOptionsAppearance":{"unknown":true}})
         )
         .is_err()

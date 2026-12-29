@@ -101,8 +101,10 @@ fn configured_secret(
     non_empty_config_value(settings.get(key).cloned())
 }
 
+const MASKED_SECRET: &str = "********";
+
 fn masked_secret(secret: &Option<String>) -> Option<&'static str> {
-    secret.as_ref().map(|_| "********")
+    secret.as_ref().map(|_| MASKED_SECRET)
 }
 
 fn read_scalar<T: std::str::FromStr>(
@@ -122,26 +124,11 @@ impl Configuration {
         let state = self;
         let port = state.config.server_port as i64;
 
-        // 读取运行时配置
-        let rt = state.runtime_config.read().await;
-        let server_name = rt
-            .server_name
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string());
-        let metadata_lang = rt
-            .preferred_metadata_language
-            .clone()
-            .unwrap_or_else(|| "zh-CN".into());
-        let metadata_country = rt
-            .metadata_country_code
-            .clone()
-            .unwrap_or_else(|| "US".into());
-        drop(rt);
-
-        // 从数据库读取其他持久化配置
+        // Read all editable fields from one snapshot. During publication the
+        // live cache may still contain values from the previous admin save.
         let db_settings = emby_db::repo::settings::get_all(&state.db).await?;
         let deletion = ScanDeleteSettings::from_settings(&db_settings)?;
-        let hardware = resolved_hardware_acceleration_setting(&db_settings);
+        let hardware = resolved_hardware_acceleration_setting(&db_settings)?;
         let playback_track_preferences = PlaybackTrackPreferences::parse_persisted(
             db_settings
                 .get(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY)
@@ -190,14 +177,14 @@ impl Configuration {
             "LogAllQueryTimes": bool_setting("log_all_query_times", false)?,
             "DisableOutgoingIPv6": bool_setting("disable_outgoing_ipv6", false)?,
             "EnableCaseSensitiveItemIds": bool_setting("enable_case_sensitive_item_ids", true)?,
-            "PreferredMetadataLanguage": metadata_lang,
-            "MetadataCountryCode": metadata_country,
+            "PreferredMetadataLanguage": str_setting("preferred_metadata_language", "zh-CN"),
+            "MetadataCountryCode": str_setting("metadata_country_code", "US"),
             "SortRemoveWords": list_setting("sort_remove_words", vec!["the", "a", "an", "das", "der", "el", "la"]),
             "LibraryMonitorDelaySeconds": num_setting("library_monitor_delay_seconds", 90)?,
             "EnableDashboardResponseCaching": bool_setting("enable_dashboard_response_caching", true)?,
             "ImageSavingConvention": str_setting("image_saving_convention", "Compatible"),
             "EnableAutomaticRestart": bool_setting("enable_automatic_restart", false)?,
-            "ServerName": server_name,
+            "ServerName": str_setting("server_name", DEFAULT_SERVER_NAME),
             "PreferredDetectedRemoteAddressFamily": str_setting("preferred_detected_remote_address_family", "InterNetwork"),
             "UICulture": str_setting("ui_culture", "zh-CN"),
             "RemoteClientBitrateLimit": num_setting("remote_client_bitrate_limit", 0)?,
@@ -215,30 +202,12 @@ impl Configuration {
             "EnableOriginalTrackTitles": bool_setting("enable_original_track_titles", false)?,
             "VacuumDatabaseOnStartup": bool_setting("vacuum_database_on_startup", false)?,
             "SimultaneousStreamLimit": num_setting("simultaneous_stream_limit", 0)?,
-            "MaxConcurrentTranscodes": num_setting(
-                "max_concurrent_transcodes",
-                DEFAULT_MAX_CONCURRENT_TRANSCODES as i64,
-            )?,
-            "ImageRenderConcurrency": num_setting(
-                "image_render_concurrency",
-                default_image_render_concurrency() as i64,
-            )?,
-            "ItemDetailCacheLimit": num_setting(
-                "item_detail_cache_limit",
-                DEFAULT_ITEM_DETAIL_CACHE_LIMIT as i64,
-            )?,
-            "ItemDtoConcurrency": num_setting(
-                "item_dto_concurrency",
-                default_item_dto_concurrency() as i64,
-            )?,
-            "PasswordVerificationConcurrency": num_setting(
-                "password_verification_concurrency",
-                default_password_verification_concurrency() as i64,
-            )?,
-            "DatabaseMaxConnections": num_setting(
-                "database_max_connections",
-                i64::from(state.config.database_max_connections),
-            )?,
+            "MaxConcurrentTranscodes": RuntimeLimit::TRANSCODES.read(&db_settings, DEFAULT_MAX_CONCURRENT_TRANSCODES)?,
+            "ImageRenderConcurrency": RuntimeLimit::IMAGES.read(&db_settings, default_image_render_concurrency())?,
+            "ItemDetailCacheLimit": RuntimeLimit::DETAIL_CACHE.read(&db_settings, DEFAULT_ITEM_DETAIL_CACHE_LIMIT)?,
+            "ItemDtoConcurrency": RuntimeLimit::ITEM_DTO.read(&db_settings, default_item_dto_concurrency())?,
+            "PasswordVerificationConcurrency": RuntimeLimit::PASSWORDS.read(&db_settings, default_password_verification_concurrency())?,
+            "DatabaseMaxConnections": RuntimeLimit::DATABASE.read(&db_settings, state.config.database_max_connections as usize)?,
             "ActiveDatabaseMaxConnections": i64::from(state.config.database_max_connections),
             "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
             "HardwareAcceleration": hardware,
@@ -280,7 +249,7 @@ impl Configuration {
             "EnableDebugLevelLogging": bool_setting("enable_debug_level_logging", false)?,
             "LogLevel": log_level,
             "EnableAutoUpdate": bool_setting("enable_auto_update", true)?,
-            "LogFileRetentionDays": num_setting("log_file_retention_days", 3)?,
+            "LogFileRetentionDays": RuntimeLimit::LOG_DAYS.read(&db_settings, crate::workers::DEFAULT_LOG_RETENTION_DAYS as usize)?,
             "RunAtStartup": bool_setting("run_at_startup", true)?,
             "IsStartupWizardCompleted": true,
             "PlaybackTrackPreferences": playback_track_preferences
@@ -293,7 +262,20 @@ impl Configuration {
         &self,
     ) -> AppResult<emby_dto::admin::MetadataProviderSettings> {
         let state = self;
-        let settings = emby_db::repo::settings::get_all(&state.db).await?;
+        let settings = emby_db::repo::settings::get_values(
+            &state.db,
+            &[
+                "tmdb_api_key",
+                "tvdb_api_key",
+                "fanart_api_key",
+                "bangumi_access_token",
+                "opensubtitles_api_key",
+                "opensubtitles_password",
+                "opensubtitles_username",
+                "http_proxy",
+            ],
+        )
+        .await?;
         let tmdb = configured_secret(&settings, "tmdb_api_key");
         let tvdb = configured_secret(&settings, "tvdb_api_key");
         let fanart = configured_secret(&settings, "fanart_api_key");
@@ -322,7 +304,108 @@ impl Configuration {
     }
 }
 
-pub(super) fn stage_bounded_i64(
+/// Keep the range checked by the settings editor, GET and startup identical.
+#[derive(Clone, Copy)]
+pub struct RuntimeLimit {
+    key: &'static str,
+    field: &'static str,
+    min: usize,
+    max: usize,
+}
+
+impl RuntimeLimit {
+    pub const TRANSCODES: Self = Self {
+        key: "max_concurrent_transcodes",
+        field: "MaxConcurrentTranscodes",
+        min: 1,
+        max: MAX_CONCURRENT_TRANSCODES_LIMIT,
+    };
+    pub const IMAGES: Self = Self {
+        key: "image_render_concurrency",
+        field: "ImageRenderConcurrency",
+        min: 1,
+        max: MAX_IMAGE_RENDER_CONCURRENCY,
+    };
+    pub const DETAIL_CACHE: Self = Self {
+        key: "item_detail_cache_limit",
+        field: "ItemDetailCacheLimit",
+        min: MIN_ITEM_DETAIL_CACHE_LIMIT,
+        max: MAX_ITEM_DETAIL_CACHE_LIMIT,
+    };
+    pub const ITEM_DTO: Self = Self {
+        key: "item_dto_concurrency",
+        field: "ItemDtoConcurrency",
+        min: 1,
+        max: MAX_ITEM_DTO_CONCURRENCY,
+    };
+    pub const PASSWORDS: Self = Self {
+        key: "password_verification_concurrency",
+        field: "PasswordVerificationConcurrency",
+        min: 1,
+        max: MAX_PASSWORD_VERIFICATION_CONCURRENCY,
+    };
+    pub const DATABASE: Self = Self {
+        key: "database_max_connections",
+        field: "DatabaseMaxConnections",
+        min: MIN_DATABASE_MAX_CONNECTIONS as usize,
+        max: MAX_DATABASE_MAX_CONNECTIONS as usize,
+    };
+    const LOG_DAYS: Self = Self {
+        key: "log_file_retention_days",
+        field: "LogFileRetentionDays",
+        min: 1,
+        max: crate::workers::MAX_LOG_RETENTION_DAYS as usize,
+    };
+
+    fn stage(
+        self,
+        body: &Value,
+        updates: &mut Vec<(&'static str, Option<String>)>,
+    ) -> AppResult<Option<usize>> {
+        Ok(stage_bounded_i64(
+            body,
+            updates,
+            self.key,
+            self.field,
+            self.min as i64,
+            self.max as i64,
+        )?
+        .map(|value| value as usize))
+    }
+
+    pub fn read(
+        self,
+        settings: &std::collections::HashMap<String, String>,
+        default: usize,
+    ) -> AppResult<usize> {
+        let value = read_scalar(settings, self.key, default)?;
+        if !(self.min..=self.max).contains(&value) {
+            return Err(AppError::InternalError(format!(
+                "Invalid stored configuration field {}",
+                self.key
+            )));
+        }
+        Ok(value)
+    }
+
+    /// Leave the admin API available for repair while limiting the affected
+    /// resource to its smallest supported budget until a valid setting is saved.
+    pub fn initial(
+        self,
+        settings: &std::collections::HashMap<String, String>,
+        default: usize,
+    ) -> usize {
+        match self.read(settings, default) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::error!(%error, minimum = self.min, "Invalid resource limit; restricting capacity");
+                self.min
+            }
+        }
+    }
+}
+
+fn stage_bounded_i64(
     body: &Value,
     db_updates: &mut Vec<(&'static str, Option<String>)>,
     key: &'static str,
@@ -347,17 +430,13 @@ fn hardware_preference(
     toggle: Option<bool>,
     current: &str,
 ) -> AppResult<Option<&'static str>> {
-    use emby_core::config::normalize_hardware_acceleration;
+    use emby_core::config::parse_hardware_acceleration;
     if let Some(raw) = explicit {
-        let normalized = normalize_hardware_acceleration(raw);
-        if normalized == "none" && !raw.trim().eq_ignore_ascii_case("none") {
-            return Err(AppError::ValidationError(
-                "Invalid HardwareAcceleration".into(),
-            ));
-        }
-        return Ok(Some(normalized));
+        return parse_hardware_acceleration(raw)
+            .map(Some)
+            .map_err(|_| AppError::ValidationError("Invalid HardwareAcceleration".into()));
     }
-    let selected = normalize_hardware_acceleration(current);
+    let selected = parse_hardware_acceleration(current)?;
     Ok(toggle.map(|enabled| match (enabled, selected) {
         (false, _) => "none",
         (true, "none") => "auto",
@@ -378,11 +457,17 @@ async fn commit_configuration(
         .find(|(key, _)| *key == HARDWARE_TOGGLE)
         .and_then(|(_, value)| *value)
         .map(|raw| raw == "true");
-    let hardware = hardware_preference(
-        explicit,
-        toggle,
-        &state.runtime_config.read().await.hardware_acceleration,
-    )?;
+    let current = if explicit.is_none() && toggle.is_some() {
+        let settings = emby_db::repo::settings::get_values(
+            &state.db,
+            &["hardware_acceleration", HARDWARE_TOGGLE],
+        )
+        .await?;
+        resolved_hardware_acceleration_setting(&settings)?
+    } else {
+        "none"
+    };
+    let hardware = hardware_preference(explicit, toggle, current)?;
     if let Some(preference) = hardware {
         updates.retain(|(key, _)| *key != HARDWARE_TOGGLE);
         updates.push(("hardware_acceleration", Some(preference)));
@@ -438,7 +523,10 @@ async fn commit_configuration(
 
 // Keep optional Emby fields typed. Omitted or differently typed fields
 // leave the stored value intact, including in a partial client update.
-fn stage_plain_settings(body: &Value, updates: &mut Vec<(&'static str, Option<String>)>) {
+fn stage_plain_settings(
+    body: &Value,
+    updates: &mut Vec<(&'static str, Option<String>)>,
+) -> AppResult<()> {
     for (field, key) in [
         ("UICulture", "ui_culture"),
         ("LoginDisclaimer", "login_disclaimer"),
@@ -499,19 +587,23 @@ fn stage_plain_settings(body: &Value, updates: &mut Vec<(&'static str, Option<St
         ("RemoteIPFilter", "remote_ip_filter"),
         ("SortRemoveWords", "sort_remove_words"),
     ] {
-        if let Some(value) = body.get(field).and_then(Value::as_array) {
-            updates.push((
-                key,
-                Some(
-                    value
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ));
+        if let Some(values) = body.get(field).and_then(Value::as_array) {
+            let mut entries = Vec::with_capacity(values.len());
+            for value in values {
+                let Some(entry) = value
+                    .as_str()
+                    .filter(|v| !v.trim().is_empty() && !v.contains(','))
+                else {
+                    return Err(AppError::ValidationError(format!(
+                        "{field} entries must be nonempty strings without commas"
+                    )));
+                };
+                entries.push(entry);
+            }
+            updates.push((key, Some(entries.join(","))));
         }
     }
+    Ok(())
 }
 
 fn stage_provider_settings(body: &Value, updates: &mut Vec<(&'static str, Option<String>)>) {
@@ -524,7 +616,7 @@ fn stage_provider_settings(body: &Value, updates: &mut Vec<(&'static str, Option
         ("OpenSubtitlesPassword", "opensubtitles_password"),
     ] {
         if let Some(raw) = body.get(field).and_then(Value::as_str)
-            && !raw.contains("***")
+            && raw != MASKED_SECRET
         {
             let trimmed = raw.trim();
             let value = if field == "OpenSubtitlesPassword" {
@@ -627,6 +719,11 @@ fn stage_configuration_updates(
     state: &Configuration,
     body: &Value,
 ) -> AppResult<StagedConfigurationUpdates> {
+    if !body.is_object() {
+        return Err(AppError::ValidationError(
+            "Configuration must be a JSON object".into(),
+        ));
+    }
     let mut db_updates: Vec<(&'static str, Option<String>)> = Vec::new();
 
     if let Some(name) = body.get("ServerName").and_then(Value::as_str) {
@@ -652,67 +749,13 @@ fn stage_configuration_updates(
         None => None,
     };
 
-    let max_concurrent_transcodes = stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "max_concurrent_transcodes",
-        "MaxConcurrentTranscodes",
-        1,
-        MAX_CONCURRENT_TRANSCODES_LIMIT as i64,
-    )?
-    .map(|value| value as usize);
-    let image_render_concurrency = stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "image_render_concurrency",
-        "ImageRenderConcurrency",
-        1,
-        MAX_IMAGE_RENDER_CONCURRENCY as i64,
-    )?
-    .map(|value| value as usize);
-    let item_detail_cache_limit = stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "item_detail_cache_limit",
-        "ItemDetailCacheLimit",
-        MIN_ITEM_DETAIL_CACHE_LIMIT as i64,
-        MAX_ITEM_DETAIL_CACHE_LIMIT as i64,
-    )?
-    .map(|value| value as usize);
-    let item_dto_concurrency = stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "item_dto_concurrency",
-        "ItemDtoConcurrency",
-        1,
-        MAX_ITEM_DTO_CONCURRENCY as i64,
-    )?
-    .map(|value| value as usize);
-    let password_verification_concurrency = stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "password_verification_concurrency",
-        "PasswordVerificationConcurrency",
-        1,
-        MAX_PASSWORD_VERIFICATION_CONCURRENCY as i64,
-    )?
-    .map(|value| value as usize);
-    stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "database_max_connections",
-        "DatabaseMaxConnections",
-        i64::from(MIN_DATABASE_MAX_CONNECTIONS),
-        i64::from(MAX_DATABASE_MAX_CONNECTIONS),
-    )?;
-    stage_bounded_i64(
-        body,
-        &mut db_updates,
-        "log_file_retention_days",
-        "LogFileRetentionDays",
-        1,
-        90,
-    )?;
+    let max_concurrent_transcodes = RuntimeLimit::TRANSCODES.stage(body, &mut db_updates)?;
+    let image_render_concurrency = RuntimeLimit::IMAGES.stage(body, &mut db_updates)?;
+    let item_detail_cache_limit = RuntimeLimit::DETAIL_CACHE.stage(body, &mut db_updates)?;
+    let item_dto_concurrency = RuntimeLimit::ITEM_DTO.stage(body, &mut db_updates)?;
+    let password_verification_concurrency = RuntimeLimit::PASSWORDS.stage(body, &mut db_updates)?;
+    RuntimeLimit::DATABASE.stage(body, &mut db_updates)?;
+    RuntimeLimit::LOG_DAYS.stage(body, &mut db_updates)?;
 
     stage_network_url_settings(body, &mut db_updates)?;
 
@@ -733,7 +776,7 @@ fn stage_configuration_updates(
         100,
     )?;
 
-    stage_plain_settings(body, &mut db_updates);
+    stage_plain_settings(body, &mut db_updates)?;
     stage_provider_settings(body, &mut db_updates);
 
     let branding_updated = body
@@ -841,12 +884,19 @@ fn decode_section_value(key: &str, expected: &Value, raw: &str) -> AppResult<Val
 }
 async fn read_config_section(state: &Configuration, key: &str) -> AppResult<Value> {
     let mut section = config_section_defaults(key).ok_or(AppError::UnknownConfigSection)?;
-    let settings = emby_db::repo::settings::get_all(&state.db).await?;
     let Some(fields) = section.as_object_mut() else {
         return Ok(section);
     };
-    for (field, value) in fields.iter_mut() {
-        let setting_key = config_section_setting_key(key, field);
+    let keys: Vec<_> = fields
+        .keys()
+        .map(|field| config_section_setting_key(key, field))
+        .collect();
+    let mut requested: Vec<_> = keys.iter().map(String::as_str).collect();
+    if key == "Encoding" {
+        requested.push("hardware_acceleration");
+    }
+    let settings = emby_db::repo::settings::get_values(&state.db, &requested).await?;
+    for (setting_key, value) in keys.into_iter().zip(fields.values_mut()) {
         let Some(raw) = settings.get(&setting_key) else {
             continue;
         };
@@ -855,7 +905,7 @@ async fn read_config_section(state: &Configuration, key: &str) -> AppResult<Valu
     if key == "Encoding" {
         fields.insert(
             "EnableHardwareEncoding".into(),
-            Value::Bool(resolved_hardware_acceleration_setting(&settings) != "none"),
+            Value::Bool(resolved_hardware_acceleration_setting(&settings)? != "none"),
         );
     }
     Ok(section)
@@ -931,27 +981,27 @@ mod tests {
     use std::collections::HashMap;
     #[test]
     fn hardware_acceleration_setting_resolves_explicit_and_legacy_values() {
+        let mut settings = HashMap::new();
         assert_eq!(
-            resolved_hardware_acceleration_setting(&HashMap::new()),
+            resolved_hardware_acceleration_setting(&settings).unwrap(),
             "none"
         );
+        settings.insert(HARDWARE_TOGGLE.into(), "true".into());
         assert_eq!(
-            resolved_hardware_acceleration_setting(&HashMap::from([(
-                "configuration_section_Encoding_EnableHardwareEncoding".into(),
-                "true".into()
-            )])),
+            resolved_hardware_acceleration_setting(&settings).unwrap(),
             "auto"
         );
+        settings.insert("hardware_acceleration".into(), "vaapi".into());
+        settings.insert(HARDWARE_TOGGLE.into(), "false".into());
         assert_eq!(
-            resolved_hardware_acceleration_setting(&HashMap::from([
-                ("hardware_acceleration".into(), "vaapi".into()),
-                (
-                    "configuration_section_Encoding_EnableHardwareEncoding".into(),
-                    "false".into()
-                )
-            ])),
+            resolved_hardware_acceleration_setting(&settings).unwrap(),
             "vaapi"
         );
+        settings.insert(HARDWARE_TOGGLE.into(), "broken".into());
+        assert!(resolved_hardware_acceleration_setting(&settings).is_err());
+        settings.clear();
+        settings.insert("hardware_acceleration".into(), "unsupported".into());
+        assert!(resolved_hardware_acceleration_setting(&settings).is_err());
     }
 
     #[test]
@@ -986,6 +1036,38 @@ mod tests {
                 ("limit", Some("90".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn resource_limits_validate_the_same_values_at_save_read_and_restart() {
+        for limit in [
+            RuntimeLimit::TRANSCODES,
+            RuntimeLimit::IMAGES,
+            RuntimeLimit::DETAIL_CACHE,
+            RuntimeLimit::ITEM_DTO,
+            RuntimeLimit::PASSWORDS,
+            RuntimeLimit::DATABASE,
+            RuntimeLimit::LOG_DAYS,
+        ] {
+            let mut settings = HashMap::new();
+            assert_eq!(limit.read(&settings, limit.max).unwrap(), limit.max);
+            for invalid in [limit.min - 1, limit.max + 1] {
+                let mut patch = vec![];
+                assert!(
+                    limit
+                        .stage(&json!({(limit.field): invalid}), &mut patch)
+                        .is_err()
+                );
+                assert!(patch.is_empty());
+                settings.insert(limit.key.to_owned(), invalid.to_string());
+                assert!(limit.read(&settings, limit.max).is_err());
+            }
+            settings.insert(limit.key.to_owned(), "oops".into());
+            assert!(limit.read(&settings, limit.max).is_err());
+            assert_eq!(limit.initial(&settings, limit.max), limit.min);
+            settings.insert(limit.key.to_owned(), limit.max.to_string());
+            assert_eq!(limit.read(&settings, limit.min).unwrap(), limit.max);
+        }
     }
 
     #[test]
@@ -1024,13 +1106,35 @@ mod tests {
                 "EnableSubtitleExtraction": "yes"
             }),
             &mut updates,
-        );
+        )
+        .unwrap();
         let stored: std::collections::HashMap<_, _> = updates.into_iter().collect();
         assert_eq!(stored.len(), 4);
         assert_eq!(stored["enable_remote_access"].as_deref(), Some("false"));
         assert_eq!(stored["public_port"].as_deref(), Some("0"));
         assert_eq!(stored["sort_remove_words"].as_deref(), Some("the,a"));
         assert_eq!(stored["local_network_addresses"].as_deref(), Some(""));
+    }
+
+    #[test]
+    fn malformed_list_patch_cannot_shrink_or_split_the_saved_filter() {
+        for entry in [
+            json!(false),
+            json!(""),
+            json!(" "),
+            json!("a,b"),
+            Value::Null,
+        ] {
+            let mut updates = vec![];
+            assert!(
+                stage_plain_settings(
+                    &json!({"RemoteIPFilter": ["127.0.0.1",entry]}),
+                    &mut updates
+                )
+                .is_err()
+            );
+            assert!(updates.is_empty());
+        }
     }
 
     #[test]
@@ -1056,7 +1160,7 @@ mod tests {
         stage_provider_settings(
             &json!({
                 "TmdbApiKey": "********", "TvdbApiKey": "  ",
-                "FanartApiKey": " foo ", "OpenSubtitlesPassword": " secret "
+                "FanartApiKey": " foo ", "OpenSubtitlesPassword": " se***cret "
             }),
             &mut updates,
         );
@@ -1065,7 +1169,7 @@ mod tests {
             vec![
                 ("tvdb_api_key", None),
                 ("fanart_api_key", Some("foo".into())),
-                ("opensubtitles_password", Some(" secret ".into())),
+                ("opensubtitles_password", Some(" se***cret ".into())),
             ]
         );
 

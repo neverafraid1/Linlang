@@ -376,27 +376,42 @@ pub fn auto_probe_concurrency() -> usize {
 pub const HARDWARE_TOGGLE: &str = "configuration_section_Encoding_EnableHardwareEncoding";
 
 /// Explicit backend preferences take precedence over the legacy Emby toggle.
+/// Validate both stored fields so a malformed record cannot silently disable
+/// hardware acceleration or be overwritten by an unrelated toggle.
 pub fn resolved_hardware_acceleration_setting(
     settings: &std::collections::HashMap<String, String>,
-) -> &'static str {
-    if let Some(raw) = settings.get("hardware_acceleration") {
-        return normalize_hardware_acceleration(raw);
+) -> crate::DomainResult<&'static str> {
+    let legacy = match settings.get(HARDWARE_TOGGLE).map(String::as_str) {
+        None | Some("false") => "none",
+        Some("true") => "auto",
+        Some(_) => {
+            return Err(crate::DomainError::InvalidConfiguration(
+                "Invalid persisted hardware encoding toggle".into(),
+            ));
+        }
+    };
+    match settings.get("hardware_acceleration") {
+        None => Ok(legacy),
+        Some(raw) => parse_hardware_acceleration(raw),
     }
-    if settings.get(HARDWARE_TOGGLE).is_some_and(|v| v == "true") {
-        return "auto";
+}
+
+pub fn parse_hardware_acceleration(value: &str) -> crate::DomainResult<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok("none"),
+        "auto" => Ok("auto"),
+        "vaapi" => Ok("vaapi"),
+        "qsv" => Ok("qsv"),
+        "nvenc" => Ok("nvenc"),
+        "videotoolbox" => Ok("videotoolbox"),
+        _ => Err(crate::DomainError::InvalidConfiguration(
+            "Invalid hardware acceleration backend".into(),
+        )),
     }
-    "none"
 }
 
 pub fn normalize_hardware_acceleration(value: &str) -> &'static str {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "auto" => "auto",
-        "vaapi" => "vaapi",
-        "qsv" => "qsv",
-        "nvenc" => "nvenc",
-        "videotoolbox" => "videotoolbox",
-        _ => "none",
-    }
+    parse_hardware_acceleration(value).unwrap_or("none")
 }
 
 fn default_server_id() -> String {

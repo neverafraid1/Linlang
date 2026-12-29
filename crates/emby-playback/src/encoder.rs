@@ -57,7 +57,14 @@ impl CodecParameterDefinition {
         &self,
         fields: &serde_json::Map<String, Value>,
     ) -> PlaybackResult<SoftwareEncoderSettings> {
-        let mut settings = self.defaults.clone();
+        self.patch(self.defaults.clone(), fields)
+    }
+
+    fn patch(
+        &self,
+        mut settings: SoftwareEncoderSettings,
+        fields: &serde_json::Map<String, Value>,
+    ) -> PlaybackResult<SoftwareEncoderSettings> {
         for (field, value) in fields {
             self.apply_parameter(&mut settings, field, value)?;
         }
@@ -96,14 +103,16 @@ impl CodecParameterDefinition {
         pool: &PgPool,
         fields: &serde_json::Map<String, Value>,
     ) -> PlaybackResult<()> {
-        let settings = self.resolve_update(fields)?;
-        let encoded = serde_json::to_string(&settings)
-            .map_err(|e| PlaybackError::InternalError(e.to_string()))?;
         emby_db::repo::settings::update_locked(pool, self.setting_key, |current| {
-            if let Some(raw) = current {
-                self.decode_saved(raw)?;
-            }
-            Ok((Some(encoded), ()))
+            let base = match current {
+                Some(raw) => self.decode_saved(raw)?,
+                None => self.defaults.clone(),
+            };
+            let updated = self.patch(base, fields)?;
+            let encoded = serde_json::to_string(&updated)
+                .map_err(|e| PlaybackError::InternalError(e.to_string()))?;
+            let changed = current != Some(encoded.as_str());
+            Ok((changed.then_some(encoded), ()))
         })
         .await
     }
@@ -119,8 +128,16 @@ impl CodecParameterDefinition {
         let x264 = self.defaults.x264_options.is_some();
         match field {
             // Nullable editor controls revert to the codec default when cleared.
-            "ConstantRateFactor" | "ThreadCount" | "ProfileLimit" | "X264Options"
-                if value.is_null() => {}
+            "ConstantRateFactor" if value.is_null() => {
+                settings.constant_rate_factor = self.defaults.constant_rate_factor;
+            }
+            "ThreadCount" if value.is_null() => settings.thread_count = self.defaults.thread_count,
+            "ProfileLimit" if value.is_null() => settings
+                .profile_limit
+                .clone_from(&self.defaults.profile_limit),
+            "X264Options" if value.is_null() => settings
+                .x264_options
+                .clone_from(&self.defaults.x264_options),
             "Preset" => {
                 let preset = value
                     .as_str()

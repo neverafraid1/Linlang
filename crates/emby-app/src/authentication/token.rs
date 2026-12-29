@@ -309,8 +309,12 @@ impl Accounts {
         if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
             return Ok(cached);
         }
-        let settings = emby_db::repo::settings::get_all(&self.db).await?;
-        let config = crate::runtime::ClientNetworkConfig::from_settings(&settings);
+        let settings = emby_db::repo::settings::get_values(
+            &self.db,
+            &crate::runtime::ClientNetworkConfig::KEYS,
+        )
+        .await?;
+        let config = crate::runtime::ClientNetworkConfig::from_settings(&settings)?;
         self.runtime_config.write().await.client_network = Some(config.clone());
         Ok(config)
     }

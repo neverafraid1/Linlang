@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn mapped_ipv4_peers_use_ipv4_lan_and_cidr_rules() -> Result<(), AddrParseError> {
+    fn mapped_ipv4_peers_use_ipv4_lan_and_cidr_rules() -> Result<(), Box<dyn std::error::Error>> {
         let headers = HeaderMap::new();
         let lan = Some("::ffff:192.168.1.50".parse()?);
         let wan = Some("::ffff:203.0.113.9".parse()?);
@@ -488,7 +488,7 @@ mod tests {
             ("local_network_addresses".into(), " 198.51.100.7, ".into()),
             ("local_network_subnets".into(), "203.0.113.0/24, ::1".into()),
         ]);
-        let networks = ClientNetworkConfig::from_settings(&settings).local_networks;
+        let networks = ClientNetworkConfig::from_settings(&settings)?.local_networks;
         assert_eq!(networks, ["198.51.100.7", "203.0.113.0/24", "::1"]);
         assert!(is_in_local_network(wan, &networks));
         assert!(is_in_local_network(wan, &["::ffff:203.0.113.0/120".into()]));

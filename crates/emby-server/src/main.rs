@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use emby_api::router::build_service;
 use emby_app::assembly::ServiceWiring;
+use emby_app::configuration::RuntimeLimit;
 use emby_app::runtime::ServiceFactory;
 use emby_app::runtime::cache::RedisCache;
 use emby_app::tasks::{TaskScheduler, TaskSupervisor};
@@ -33,10 +34,7 @@ use emby_app::types::ServerControl;
 use emby_core::{
     config::{
         AppConfig, DEFAULT_FS_WATCHER_CHANNEL_BUFFER, DEFAULT_ITEM_DETAIL_CACHE_LIMIT,
-        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME, MAX_CONCURRENT_TRANSCODES_LIMIT,
-        MAX_DATABASE_MAX_CONNECTIONS, MAX_IMAGE_RENDER_CONCURRENCY, MAX_ITEM_DETAIL_CACHE_LIMIT,
-        MAX_ITEM_DTO_CONCURRENCY, MAX_PASSWORD_VERIFICATION_CONCURRENCY,
-        MIN_DATABASE_MAX_CONNECTIONS, MIN_ITEM_DETAIL_CACHE_LIMIT, auto_probe_concurrency,
+        DEFAULT_MAX_CONCURRENT_TRANSCODES, DEFAULT_SERVER_NAME, auto_probe_concurrency,
         database_max_connections_env_override, default_image_render_concurrency,
         default_item_dto_concurrency, default_password_verification_concurrency,
         resolved_hardware_acceleration_setting,
@@ -184,16 +182,17 @@ async fn maybe_resize_database_pool(
     if database_max_connections_env_override().is_some() {
         return;
     }
-    let Some(configured_max) = settings
-        .get("database_max_connections")
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| {
-            (MIN_DATABASE_MAX_CONNECTIONS..=MAX_DATABASE_MAX_CONNECTIONS).contains(value)
-        })
-        .filter(|value| *value != config.database_max_connections)
-    else {
+    let configured_max =
+        match RuntimeLimit::DATABASE.read(settings, config.database_max_connections as usize) {
+            Ok(value) => value as u32,
+            Err(error) => {
+                error!(%error, "Invalid PostgreSQL pool size; keeping the active bootstrap pool");
+                return;
+            }
+        };
+    if configured_max == config.database_max_connections {
         return;
-    };
+    }
     match create_pool(&config.database_url, configured_max).await {
         Ok(resized_pool) => {
             pool.close().await;
@@ -434,11 +433,8 @@ async fn main() {
         .with_posterizarr_dispatch(poster_tx)
         .with_scrobble_sender(scrobble_tx)
         .with_playback_reporting_queue(playback_reporting_queue.clone());
-    let item_detail_cache_limit = settings
-        .get("item_detail_cache_limit")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (MIN_ITEM_DETAIL_CACHE_LIMIT..=MAX_ITEM_DETAIL_CACHE_LIMIT).contains(value))
-        .unwrap_or(DEFAULT_ITEM_DETAIL_CACHE_LIMIT);
+    let item_detail_cache_limit =
+        RuntimeLimit::DETAIL_CACHE.initial(&settings, DEFAULT_ITEM_DETAIL_CACHE_LIMIT);
     app_state
         .media_cache
         .set_item_detail_cache_limit(item_detail_cache_limit);
@@ -452,12 +448,15 @@ async fn main() {
         None
     };
 
-    let hardware_preference = resolved_hardware_acceleration_setting(&settings);
-    let max_concurrent_transcodes = settings
-        .get("max_concurrent_transcodes")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=MAX_CONCURRENT_TRANSCODES_LIMIT).contains(value))
-        .unwrap_or(DEFAULT_MAX_CONCURRENT_TRANSCODES);
+    let hardware_preference = match resolved_hardware_acceleration_setting(&settings) {
+        Ok(backend) => backend,
+        Err(error) => {
+            error!(%error, "Hardware acceleration disabled until configuration is repaired");
+            "none"
+        }
+    };
+    let max_concurrent_transcodes =
+        RuntimeLimit::TRANSCODES.initial(&settings, DEFAULT_MAX_CONCURRENT_TRANSCODES);
     info!(max_concurrent_transcodes, "Configured transcode capacity");
     let transcode_manager = Arc::new(TranscodeManager::with_max_concurrent(
         config.ffmpeg_path.clone(),
@@ -525,21 +524,12 @@ async fn main() {
             .map(String::as_str),
     )
     .await;
-    let image_render_concurrency = settings
-        .get("image_render_concurrency")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=MAX_IMAGE_RENDER_CONCURRENCY).contains(value))
-        .unwrap_or_else(default_image_render_concurrency);
-    let item_dto_concurrency = settings
-        .get("item_dto_concurrency")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=MAX_ITEM_DTO_CONCURRENCY).contains(value))
-        .unwrap_or_else(default_item_dto_concurrency);
-    let password_verification_concurrency = settings
-        .get("password_verification_concurrency")
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| (1..=MAX_PASSWORD_VERIFICATION_CONCURRENCY).contains(value))
-        .unwrap_or_else(default_password_verification_concurrency);
+    let image_render_concurrency =
+        RuntimeLimit::IMAGES.initial(&settings, default_image_render_concurrency());
+    let item_dto_concurrency =
+        RuntimeLimit::ITEM_DTO.initial(&settings, default_item_dto_concurrency());
+    let password_verification_concurrency =
+        RuntimeLimit::PASSWORDS.initial(&settings, default_password_verification_concurrency());
     wiring.set_image_render_concurrency(image_render_concurrency);
     wiring.set_item_dto_concurrency(item_dto_concurrency);
     wiring.set_password_verification_concurrency(password_verification_concurrency);

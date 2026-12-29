@@ -84,11 +84,29 @@ impl ScanDeleteSettings {
     }
 }
 
+fn persisted_flag(key: &str, value: Option<&str>, default: bool) -> DomainResult<bool> {
+    match value {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(DomainError::InvalidConfiguration(format!(
+            "Invalid persisted boolean {key}"
+        ))),
+    }
+}
+
 impl ClientNetworkConfig {
-    pub fn from_settings(settings: &HashMap<String, String>) -> Self {
-        Self {
-            is_behind_proxy: settings.get("is_behind_proxy").is_some_and(|v| v == "true"),
-            local_networks: ["local_network_addresses", "local_network_subnets"]
+    pub(crate) const KEYS: [&'static str; 3] = [
+        "is_behind_proxy",
+        "local_network_addresses",
+        "local_network_subnets",
+    ];
+
+    pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
+        let [proxy, addresses, subnets] = Self::KEYS;
+        Ok(Self {
+            is_behind_proxy: persisted_flag(proxy, settings.get(proxy).map(String::as_str), false)?,
+            local_networks: [addresses, subnets]
                 .into_iter()
                 .filter_map(|key| settings.get(key))
                 .flat_map(|value| value.split(','))
@@ -96,7 +114,7 @@ impl ClientNetworkConfig {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .collect(),
-        }
+        })
     }
 }
 
@@ -105,7 +123,8 @@ impl RuntimeConfig {
         self.delete_settings_ready = false;
         let mut invalid = None;
         for (key, value) in settings {
-            if !ScanDeleteSettings::KEYS.contains(&key.as_str())
+            if key != "hardware_acceleration"
+                && !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
             {
                 tracing::error!(%error, "Cannot load persisted runtime setting");
@@ -114,9 +133,14 @@ impl RuntimeConfig {
         }
         // A complete snapshot also resolves the legacy hardware toggle and
         // combines all three network keys. A patch may contain only one.
-        self.hardware_acceleration =
-            emby_core::config::resolved_hardware_acceleration_setting(settings).to_owned();
-        self.client_network = Some(ClientNetworkConfig::from_settings(settings));
+        match emby_core::config::resolved_hardware_acceleration_setting(settings) {
+            Ok(backend) => self.hardware_acceleration = backend.to_owned(),
+            Err(error) => {
+                self.hardware_acceleration = "none".into();
+                invalid.get_or_insert(error);
+            }
+        }
+        self.client_network = Some(ClientNetworkConfig::from_settings(settings)?);
         ScanDeleteSettings::from_settings(settings)?.publish(self);
         if let Some(error) = invalid {
             return Err(error);
@@ -132,7 +156,6 @@ impl RuntimeConfig {
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         };
-        let enabled = value == Some("true");
         match key {
             "tmdb_api_key" => self.tmdb_api_key = text(),
             "tvdb_api_key" => self.tvdb_api_key = text(),
@@ -152,22 +175,24 @@ impl RuntimeConfig {
             "http_proxy" => self.http_proxy = text(),
             "hardware_acceleration" => {
                 self.hardware_acceleration =
-                    emby_core::config::normalize_hardware_acceleration(value.unwrap_or_default())
+                    emby_core::config::parse_hardware_acceleration(value.unwrap_or("none"))?
                         .to_owned()
             }
             "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback" => {
-                self.allow_hw_transcode_software_fallback = enabled
+                self.allow_hw_transcode_software_fallback = persisted_flag(key, value, false)?
             }
             "configuration_section_Encoding_EnableSubtitleExtraction" => {
-                self.enable_subtitle_extraction = enabled
+                self.enable_subtitle_extraction = persisted_flag(key, value, false)?
             }
             "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction" => {
-                self.enable_on_the_fly_attachment_extraction = enabled
+                self.enable_on_the_fly_attachment_extraction = persisted_flag(key, value, false)?
             }
-            "is_behind_proxy" | "local_network_addresses" | "local_network_subnets" => {
-                self.client_network = None
+            "is_behind_proxy" => {
+                self.client_network = None;
+                persisted_flag(key, value, false)?;
             }
-            "discovery_enabled" => self.discovery_enabled = value.is_none() || enabled,
+            "local_network_addresses" | "local_network_subnets" => self.client_network = None,
+            "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
             "discovery_advertise_url" => {
                 self.discovery_advertise_url = value
                     .map(|v| v.trim().trim_end_matches('/'))
@@ -214,6 +239,22 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_persisted_flags_are_rejected_on_patch_and_restart() {
+        for key in [
+            "is_behind_proxy",
+            "discovery_enabled",
+            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
+            "configuration_section_Encoding_EnableSubtitleExtraction",
+            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
+        ] {
+            let mut live = RuntimeConfig::default();
+            assert!(live.apply_setting(key, Some("invalid")).is_err(), "{key}");
+            let settings = HashMap::from([(key.to_owned(), "invalid".to_owned())]);
+            assert!(live.load_settings(&settings).is_err(), "{key}");
+        }
+    }
 
     #[test]
     fn committed_patch_and_restart_agree_on_runtime_values() -> DomainResult<()> {

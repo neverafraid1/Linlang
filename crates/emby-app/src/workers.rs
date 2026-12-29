@@ -48,7 +48,14 @@ pub fn resolve_log_retention_days<E: std::fmt::Display>(
 ) -> Option<i64> {
     match setting {
         Ok(Some(value)) => match value.trim().parse::<i64>() {
-            Ok(days) => Some(days),
+            Ok(days) if (1..=MAX_LOG_RETENTION_DAYS).contains(&days) => Some(days),
+            Ok(days) => {
+                warn!(
+                    days,
+                    "Out-of-range log_file_retention_days; skipping log prune"
+                );
+                None
+            }
             Err(error) => {
                 warn!(%value, %error, "Invalid persisted log_file_retention_days; skipping log prune");
                 None
@@ -65,19 +72,19 @@ pub fn resolve_log_retention_days<E: std::fmt::Display>(
 /// Resolve persisted `activity_log` retention days fail-closed:
 /// - `Ok(None)` defaults to `DEFAULT_ACTIVITY_LOG_RETENTION_DAYS` (365 days);
 /// - `Ok(Some("0"))` returns `Some(0)` (keep forever, skip pruning);
-/// - `Ok(Some(positive))` returns `Some(days)`;
-/// - negative values, parse errors, or database errors return `None` (skip pruning).
+/// - positive values up to the retention limit are honored exactly;
+/// - out-of-range values, parse errors, or database errors skip pruning.
 pub(crate) fn resolve_activity_log_retention_days<E: std::fmt::Display>(
     setting: Result<Option<String>, E>,
 ) -> Option<i64> {
     match setting {
         Ok(Some(value)) => match value.trim().parse::<i64>() {
-            Ok(days) if days >= 0 => Some(days),
+            Ok(days) if (0..=MAX_ACTIVITY_LOG_RETENTION_DAYS).contains(&days) => Some(days),
             Ok(days) => {
                 warn!(
                     %value,
                     days,
-                    "Invalid negative activity_log_retention_days; skipping activity_log prune"
+                    "Out-of-range activity_log_retention_days; skipping activity_log prune"
                 );
                 None
             }
@@ -359,8 +366,7 @@ async fn run_activity_log_retention_prune(
     if retention_days == 0 {
         return 0;
     }
-    let cutoff = chrono::Utc::now()
-        - chrono::Duration::days(retention_days.min(MAX_ACTIVITY_LOG_RETENTION_DAYS));
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days);
     match emby_db::repo::activity::delete_older_than_batched(
         pool,
         cutoff,
@@ -946,7 +952,13 @@ pub(crate) fn prune_rendered_image_cache(
 
 // runtime-guard: allow-blocking(spawn_blocking-log-pruner)
 pub fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result<usize> {
-    let retention_days = retention_days.clamp(1, MAX_LOG_RETENTION_DAYS) as u64;
+    if !(1..=MAX_LOG_RETENTION_DAYS).contains(&retention_days) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Log retention days out of range",
+        ));
+    }
+    let retention_days = retention_days as u64;
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(retention_days * 86_400))
     else {
         return Ok(0);
@@ -956,7 +968,9 @@ pub fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name != "linlangserver.log" && !name.starts_with("linlangserver.log.") {
+        if (name != "linlangserver.log" && !name.starts_with("linlangserver.log."))
+            || !entry.file_type()?.is_file()
+        {
             continue;
         }
         let modified = entry.metadata()?.modified()?;
@@ -1439,6 +1453,29 @@ mod tests {
     }
 
     #[test]
+    fn invalid_log_file_retention_never_truncates_the_requested_window() {
+        let dir = cache_test_path("log-retention");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("linlangserver.log.2000-01-01");
+        let file = std::fs::File::create(&log).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        drop(file);
+        for days in [-1, 0, MAX_LOG_RETENTION_DAYS + 1, i64::MAX] {
+            assert_eq!(
+                resolve_log_retention_days(Ok::<_, &str>(Some(days.to_string()))),
+                None
+            );
+            assert_eq!(
+                prune_rolled_logs(&dir, days).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(log.exists());
+        }
+        assert_eq!(prune_rolled_logs(&dir, MAX_LOG_RETENTION_DAYS).unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn resolve_activity_log_retention_days_handles_defaults_zero_and_fail_closed() {
         assert_eq!(
             resolve_activity_log_retention_days(Ok::<Option<String>, &str>(None)),
@@ -1452,6 +1489,19 @@ mod tests {
             resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some(" 180 ".into()))),
             Some(180)
         );
+        for (days, expected) in [
+            (
+                MAX_ACTIVITY_LOG_RETENTION_DAYS,
+                Some(MAX_ACTIVITY_LOG_RETENTION_DAYS),
+            ),
+            (MAX_ACTIVITY_LOG_RETENTION_DAYS + 1, None),
+            (i64::MAX, None),
+        ] {
+            assert_eq!(
+                resolve_activity_log_retention_days(Ok::<_, &str>(Some(days.to_string()))),
+                expected
+            );
+        }
         assert_eq!(
             resolve_activity_log_retention_days(Ok::<Option<String>, &str>(Some("-7".into()))),
             None

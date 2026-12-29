@@ -370,7 +370,7 @@ export default function ServerSettingsPage() {
     if (!serverCfg || saving || !hasChanges) return
     const submitted = { ...draft }
     const submittedCredentials = { ...credentials }
-    if (Object.values(submittedCredentials).some(value => !value.trim() || value.includes('***'))) {
+    if (Object.values(submittedCredentials).some(value => !value.trim() || value === '********')) {
       toast.error('请填写有效凭据，留空可保留原值')
       return
     }

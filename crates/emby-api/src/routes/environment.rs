@@ -3,8 +3,9 @@
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
-    extract::{Extension, Query},
+    extract::{Extension, Query, Request},
     http::{StatusCode, header},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -29,6 +30,17 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .route("/Environment/Drives", get(list_drives))
         .route("/Environment/ParentPath", get(get_parent_path))
         .route("/Environment/NetworkDevices", get(list_network_devices))
+        .route_layer(from_fn(environment_admin))
+}
+
+// Enforce access before Axum parses a directory query or a JSON body.
+async fn environment_admin(
+    Extension(auth): Extension<AuthenticatedUser>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    require_admin(&auth)?;
+    Ok(next.run(request).await)
 }
 
 #[derive(Deserialize, Default)]
@@ -39,67 +51,58 @@ struct ValidatePathBody {
     validate_writable: Option<bool>,
 }
 
-async fn validate_path(
-    Extension(auth): Extension<AuthenticatedUser>,
-    Json(body): Json<ValidatePathBody>,
-) -> ApiResult<Response> {
-    require_admin(&auth)?;
+async fn validate_path(Json(body): Json<ValidatePathBody>) -> ApiResult<Response> {
     let Some(path) = body.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
     let expects_file = body.is_file.unwrap_or(false);
-    if path.is_empty() {
-        return Ok(if expects_file {
+    let not_found = || {
+        if expects_file {
             file_not_found_response(path)
         } else {
             directory_not_found_response(path)
-        });
+        }
+    };
+    if path.is_empty() {
+        return Ok(not_found());
     }
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(error) if is_missing(&error) => return Ok(not_found()),
+        Err(error) => return Err(path_error(path, error)),
+    };
+    let matches_kind = if expects_file {
+        metadata.is_file()
+    } else {
+        metadata.is_dir()
+    };
+    if !matches_kind {
+        return Ok(not_found());
+    }
+    if body.validate_writable == Some(true) {
+        verify_path_writable(path, expects_file, &metadata).await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
 
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => {
-            let matches_expected_type = if expects_file {
-                metadata.is_file()
-            } else {
-                metadata.is_dir()
-            };
-            if !matches_expected_type {
-                return Ok(if expects_file {
-                    file_not_found_response(path)
-                } else {
-                    directory_not_found_response(path)
-                });
-            }
-            if body.validate_writable == Some(true) {
-                verify_path_writable(path, expects_file, &metadata).await?;
-            }
-            Ok(StatusCode::NO_CONTENT.into_response())
-        }
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(if expects_file {
-                file_not_found_response(path)
-            } else {
-                directory_not_found_response(path)
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            Err(ApiError::PlainText {
-                status: StatusCode::FORBIDDEN,
-                message: format!(
-                    "Permission denied while accessing path: {path}. Check the container MEDIA_GID/group_add setting."
-                ),
-            })
-        }
-        Err(error) => {
-            tracing::warn!(path, kind = ?error.kind(), %error, "Filesystem error while validating path");
-            Err(ApiError::IoError(error))
-        }
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+fn path_error(path: &str, error: std::io::Error) -> ApiError {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return ApiError::PlainText {
+            status: StatusCode::FORBIDDEN,
+            message: format!(
+                "Permission denied while accessing path: {path}. Check the container MEDIA_GID/group_add setting."
+            ),
+        };
     }
+    tracing::warn!(path, kind = ?error.kind(), %error, "Filesystem operation failed");
+    ApiError::IoError(error)
 }
 
 async fn verify_path_writable(
@@ -114,46 +117,30 @@ async fn verify_path_writable(
     if metadata.permissions().readonly() {
         return Err(forbidden());
     }
-    if expects_file {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .await
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
-                    forbidden()
-                }
-                _ => ApiError::IoError(error),
-            })?;
+    let result = if expects_file {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        options.open(path).await.map(drop)
     } else {
-        let probe = std::path::Path::new(path)
-            .join(format!(".linlang-write-probe-{}", uuid::Uuid::new_v4()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
+        // The blocking owner creates and removes its unique file in a single
+        // operation. Disconnecting the HTTP client cannot abandon the probe.
+        let directory = std::path::PathBuf::from(path);
+        tokio::task::spawn_blocking(move || tempfile::NamedTempFile::new_in(directory)?.close())
             .await
-        {
-            Ok(_) => {
-                let _ = tokio::fs::remove_file(&probe).await;
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                return Err(forbidden());
-            }
-            Err(error) => return Err(ApiError::IoError(error)),
+            .map_err(|error| ApiError::InternalError(format!("Write probe failed: {error}")))?
+    };
+    result.map_err(|error| match error.kind() {
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => {
+            forbidden()
         }
-    }
-    Ok(())
+        _ => ApiError::IoError(error),
+    })
 }
 
-async fn get_default_browser(Extension(auth): Extension<AuthenticatedUser>) -> ApiResult<Response> {
-    require_admin(&auth)?;
-    Ok(json_text_response("{}"))
+async fn get_default_browser() -> Response {
+    json_text_response("{}")
 }
 
 #[derive(Deserialize, Default)]
@@ -164,11 +151,7 @@ struct DirectoryQuery {
     include_directories: Option<bool>,
 }
 
-async fn list_directory(
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<DirectoryQuery>,
-) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
+async fn list_directory(Query(q): Query<DirectoryQuery>) -> ApiResult<impl IntoResponse> {
     let Some(path) = q.path.as_deref() else {
         return Ok(missing_path_response());
     };
@@ -181,11 +164,9 @@ async fn list_directory(
 }
 
 async fn list_directory_post(
-    Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<DirectoryQuery>,
     Json(body): Json<DirectoryQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_admin(&auth)?;
     let Some(path) = q.path.as_deref().or(body.path.as_deref()) else {
         return Ok(missing_path_response());
     };
@@ -204,80 +185,59 @@ async fn list_directory_entries(
     include_files: bool,
     include_dirs: bool,
 ) -> ApiResult<Response> {
-    let mut entries = Vec::new();
     let mut dir = match tokio::fs::read_dir(path).await {
         Ok(directory) => directory,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(directory_not_found_response(path));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotADirectory => {
-            return Ok(directory_not_found_response(path));
-        }
-        Err(error) => {
-            return Err(ApiError::IoError(std::io::Error::new(
-                error.kind(),
-                format!("Cannot read directory '{path}': {error}"),
-            )));
-        }
+        Err(error) if is_missing(&error) => return Ok(directory_not_found_response(path)),
+        Err(error) => return Err(path_error(path, error)),
     };
-    while let Some(entry) = dir.next_entry().await.map_err(|error| {
-        ApiError::IoError(std::io::Error::new(
-            error.kind(),
-            format!("Cannot enumerate directory '{path}': {error}"),
-        ))
-    })? {
-        let entry_path = entry.path();
-        // Follow symlinks via `tokio::fs::metadata` (unlike `entry.metadata()`,
-        // which uses `lstat` and hides symlinked mount directories), and skip
-        // dangling/unreadable entries instead of failing the whole listing.
-        let metadata = match tokio::fs::metadata(&entry_path).await {
-            Ok(metadata) => metadata,
+    if !include_files && !include_dirs {
+        return Ok(json_text_response("[]"));
+    }
+    let mut entries = Vec::new();
+    while let Some(entry) = dir
+        .next_entry()
+        .await
+        .map_err(|error| path_error(path, error))?
+    {
+        let Ok(name) = entry.file_name().into_string() else {
+            // A lossy path can point at another, unrelated filename.
+            continue;
+        };
+        // Ordinary directory entries already carry their type. Only links
+        // require a target lookup, including links to media mounts.
+        let kind = match entry.file_type().await {
+            Ok(kind) if kind.is_symlink() => tokio::fs::metadata(entry.path())
+                .await
+                .map(|m| m.file_type()),
+            other => other,
+        };
+        let kind: std::fs::FileType = match kind {
+            Ok(kind) => kind,
             Err(error) => {
-                tracing::debug!(
-                    path = %entry_path.display(),
-                    kind = ?error.kind(),
-                    %error,
-                    "Skipping unreadable or dangling directory entry"
-                );
+                tracing::debug!(path, %name, %error, "Skipping unreadable or dangling directory entry");
                 continue;
             }
         };
-        let is_dir = metadata.is_dir();
-        let is_file = metadata.is_file();
-
-        if (is_dir && include_dirs) || (is_file && include_files) {
-            entries.push(json!({
-                "Name": entry.file_name().to_string_lossy(),
-                "Path": entry_path.to_string_lossy(),
-                "Type": if is_dir { "Directory" } else { "File" },
-            }));
+        if (kind.is_dir() && include_dirs) || (kind.is_file() && include_files) {
+            entries.push((kind.is_file(), name.to_ascii_lowercase(), name));
         }
     }
-    entries.sort_by(|left, right| {
-        let left_dir = left.get("Type").and_then(Value::as_str) == Some("Directory");
-        let right_dir = right.get("Type").and_then(Value::as_str) == Some("Directory");
-        let left_name = left
-            .get("Name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let right_name = right
-            .get("Name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        right_dir
-            .cmp(&left_dir)
-            .then_with(|| left_name.cmp(&right_name))
-    });
+    entries.sort_unstable();
+    let root = std::path::Path::new(path);
+    let entries = entries
+        .into_iter()
+        .map(|(file, _, name)| {
+            json!({
+                "Path": root.join(&name),
+                "Name": name,
+                "Type": if file { "File" } else { "Directory" },
+            })
+        })
+        .collect();
     Ok(json_text_response(Value::Array(entries).to_string()))
 }
 
-async fn list_network_shares(
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<ParentPathQuery>,
-) -> ApiResult<Response> {
-    require_admin(&auth)?;
+async fn list_network_shares(Query(q): Query<ParentPathQuery>) -> ApiResult<Response> {
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
@@ -292,8 +252,7 @@ async fn list_network_shares(
     Ok(Json(json!([])).into_response())
 }
 
-async fn list_drives(Extension(auth): Extension<AuthenticatedUser>) -> ApiResult<Response> {
-    require_admin(&auth)?;
+async fn list_drives() -> Response {
     // Return root on Unix, common drives on Windows
     let drives = if cfg!(windows) {
         vec![
@@ -303,7 +262,7 @@ async fn list_drives(Extension(auth): Extension<AuthenticatedUser>) -> ApiResult
     } else {
         vec![json!({ "Name": "/", "Path": "/", "Type": "Directory" })]
     };
-    Ok(json_text_response(Value::Array(drives).to_string()))
+    json_text_response(Value::Array(drives).to_string())
 }
 
 #[derive(Deserialize, Default)]
@@ -312,11 +271,7 @@ struct ParentPathQuery {
     path: Option<String>,
 }
 
-async fn get_parent_path(
-    Extension(auth): Extension<AuthenticatedUser>,
-    Query(q): Query<ParentPathQuery>,
-) -> ApiResult<Response> {
-    require_admin(&auth)?;
+async fn get_parent_path(Query(q): Query<ParentPathQuery>) -> ApiResult<Response> {
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
@@ -330,11 +285,8 @@ async fn get_parent_path(
     Ok(axum::Json(parent).into_response())
 }
 
-async fn list_network_devices(
-    Extension(auth): Extension<AuthenticatedUser>,
-) -> ApiResult<Response> {
-    require_admin(&auth)?;
-    Ok(json_text_response("[]"))
+async fn list_network_devices() -> Response {
+    json_text_response("[]")
 }
 
 fn json_text_response(body: impl Into<String>) -> Response {
@@ -394,9 +346,164 @@ fn file_not_found_response(path: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use axum::{body::to_bytes, http::StatusCode};
+    use axum::{
+        Extension, Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
 
-    use super::{directory_not_found_response, file_not_found_response};
+    use super::{AuthenticatedUser, directory_not_found_response, file_not_found_response};
+
+    fn routes(admin: bool) -> Router {
+        super::router().layer(Extension(AuthenticatedUser {
+            user_id: uuid::Uuid::new_v4(),
+            user_name: None,
+            is_admin: admin,
+            is_api_key: false,
+            device_id: String::new(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        }))
+    }
+
+    fn post(uri: &str, value: Value) -> Request<Body> {
+        Request::post(uri)
+            .header("Content-Type", "application/json")
+            .body(Body::from(value.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn environment_checks_admin_before_parsing_path_or_body() {
+        let app = routes(false);
+        for (method, path) in [
+            ("POST", "ValidatePath"),
+            ("GET", "DirectoryContents?IncludeFiles=bad"),
+            ("POST", "DirectoryContents"),
+            ("GET", "DefaultDirectoryBrowser"),
+            ("GET", "ParentPath"),
+            ("GET", "NetworkShares"),
+            ("GET", "NetworkDevices"),
+            ("GET", "Drives"),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/Environment/{path}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from("{"))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    }
+
+    async fn list(req: Request<Body>) -> Vec<Value> {
+        let response = routes(true).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/json; charset=utf-8"
+        );
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn directory_filters_keep_get_and_post_defaults_and_query_precedence() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        tokio::fs::create_dir(path.join("Films")).await.unwrap();
+        for file in ["Z.mkv", "a.mkv"] {
+            tokio::fs::write(path.join(file), b"video").await.unwrap();
+        }
+        let encoded = urlencoding::encode(path.to_str().unwrap());
+        let get = format!("/Environment/DirectoryContents?Path={encoded}");
+        let all = list(Request::get(get.as_str()).body(Body::empty()).unwrap()).await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0],
+            json!({"Name":"Films","Path":path.join("Films"),"Type":"Directory"})
+        );
+        assert_eq!(all[1]["Name"], "a.mkv");
+        assert_eq!(all[2]["Name"], "Z.mkv");
+        let directories = list(
+            Request::get(format!("{get}&IncludeFiles=false"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(directories, all[..1]);
+        let empty = list(post("/Environment/DirectoryContents", json!({"Path":path}))).await;
+        assert!(empty.is_empty());
+        let files = list(post(
+            &format!("{get}&IncludeDirectories=false"),
+            json!({"Path":path.join("missing"),"IncludeFiles":true,"IncludeDirectories":true}),
+        ))
+        .await;
+        assert_eq!(files, all[1..]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_listing_follows_mount_links_without_lossy_filename_aliases() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let mount = path.join("library");
+        tokio::fs::symlink(path, &mount).await.unwrap();
+        tokio::fs::symlink(path.join("missing"), path.join("dangling"))
+            .await
+            .unwrap();
+        tokio::fs::write(path.join(std::ffi::OsStr::from_bytes(b"file-\xff")), b"a")
+            .await
+            .unwrap();
+        tokio::fs::write(path.join("file-\u{fffd}"), b"b")
+            .await
+            .unwrap();
+        let entries = list(post(
+            "/Environment/DirectoryContents",
+            json!({
+                "Path":path,"IncludeFiles":true,"IncludeDirectories":true
+            }),
+        ))
+        .await;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0],
+            json!({"Name":"library","Path":mount,"Type":"Directory"})
+        );
+        assert_eq!(entries[1]["Name"], "file-\u{fffd}");
+    }
+
+    #[tokio::test]
+    async fn writable_probe_leaves_media_and_directory_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("movie");
+        tokio::fs::write(&file, b"keep").await.unwrap();
+        for (path, is_file, status) in [
+            (root, false, StatusCode::NO_CONTENT),
+            (file.as_path(), true, StatusCode::NO_CONTENT),
+            (file.as_path(), false, StatusCode::NOT_FOUND),
+            (root, true, StatusCode::NOT_FOUND),
+        ] {
+            let body = json!({"Path":path, "IsFile":is_file,"ValidateWritable":true});
+            let request = post("/Environment/ValidatePath", body);
+            assert_eq!(
+                routes(true).oneshot(request).await.unwrap().status(),
+                status
+            );
+        }
+        let mut entries = tokio::fs::read_dir(root).await.unwrap();
+        assert_eq!(entries.next_entry().await.unwrap().unwrap().path(), file);
+        assert!(entries.next_entry().await.unwrap().is_none());
+        assert_eq!(tokio::fs::read(file).await.unwrap(), b"keep");
+    }
 
     #[tokio::test]
     async fn not_found_responses_match_emby_literals() {

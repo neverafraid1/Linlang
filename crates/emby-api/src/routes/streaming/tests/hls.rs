@@ -401,12 +401,38 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     let seg_req = axum::http::Request::get(format!("/Videos/42/hls1/main/{seg_name}"))
         .body(Body::empty())
         .unwrap();
-    let seg_resp = routes.oneshot(seg_req).await.unwrap();
+    let seg_resp = routes.clone().oneshot(seg_req).await.unwrap();
     assert_eq!(seg_resp.status(), StatusCode::FORBIDDEN);
     assert!(
         !tm.has_hls_session("ps-head"),
         "revoked HLS session must be cleaned up on segment access denial"
     );
+
+    let seg = state
+        .seed_hls(&tm, &services.encoders, user_id, "ps-video", 42, None)
+        .await
+        .unwrap();
+    state
+        .accounts()
+        .invalidate_user_authorization_cache(user_id)
+        .await;
+    state
+        .authorization
+        .cache_user_policy(
+            user_id,
+            json!({
+                "EnableMediaPlayback":true, "EnableVideoPlaybackTranscoding":false,
+            }),
+        )
+        .await;
+    let req = axum::http::Request::get(format!("/Videos/42/hls1/main/{seg}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        routes.oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!tm.has_hls_session("ps-video"));
 
     let _ = tokio::fs::remove_dir_all(&root).await;
 }

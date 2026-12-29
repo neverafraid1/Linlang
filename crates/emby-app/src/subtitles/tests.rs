@@ -1,6 +1,7 @@
 use super::*;
 fn test_api_state_for_subtitles(
     cache_dir: std::path::PathBuf,
+    cloud_config: Result<emby_clouddrive::CloudDriveConfig, &'static str>,
 ) -> (
     SubtitleState,
     std::sync::Arc<emby_clouddrive::CloudDriveService>,
@@ -22,15 +23,11 @@ fn test_api_state_for_subtitles(
         web_dir: None,
     };
     let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
-    let transcode = emby_media::transcode::TranscodeManager::new(
-        config.ffmpeg_path.clone(),
-        config.transcode_dir.clone(),
-    );
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let (app, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx, None);
-    let wiring = crate::assembly::ServiceWiring::new(&app, std::sync::Arc::new(transcode));
-    let cloud = wiring.clouddrive.clone();
-    (wiring.finish().subtitles, cloud)
+    let cloud = emby_clouddrive::CloudDriveService::from_initial_config(cloud_config);
+    let delivery = app.delivery(Default::default(), cloud.clone());
+    (app.subtitles(delivery), cloud)
 }
 
 fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::DeliverySource {
@@ -45,7 +42,8 @@ fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::Del
 #[tokio::test]
 async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, cloud) = test_api_state_for_subtitles(dir.path().to_path_buf());
+    let (state, cloud) =
+        test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
     let local_row = test_media_row("/media/local.mkv", None);
     let remote_row = test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
 
@@ -93,7 +91,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     ));
     assert!(!dir.path().join("subtitles").exists());
 
-    let pre_cached = dir.path().join("subtitles/42/embedded-2.vtt");
+    let pre_cached = dir.path().join("subtitles/42/0-embedded-2.vtt");
     tokio::fs::create_dir_all(pre_cached.parent().unwrap())
         .await
         .unwrap();
@@ -104,19 +102,104 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
             .unwrap(),
         pre_cached
     );
+    let mut replacement = cd_row;
+    replacement.content_revision += 1;
+    assert!(matches!(
+        extract_embedded_subtitle_to_cache(&state, &replacement, 2, "vtt").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
+}
+
+#[tokio::test]
+async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extraction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, cloud) = test_api_state_for_subtitles(dir.path().to_path_buf(), Err("unreadable"));
+    state
+        .runtime_config
+        .write()
+        .await
+        .enable_subtitle_extraction = true;
+    let input = dir.path().join("movie.mkv");
+    tokio::fs::write(&input, b"media").await.unwrap();
+    let mut row = test_media_row(input.to_str().unwrap(), None);
+    let external = input.with_extension("srt");
+    tokio::fs::write(&external, b"external").await.unwrap();
+    row.media_streams = serde_json::json!([
+        {"Type":"Subtitle","Index":2,"Codec":"srt"},
+        {"Type":"Subtitle","Index":3,"Codec":"srt","Path":external,"IsExternal":true}
+    ]);
+    let extract = async || {
+        cached_extraction(
+            &state,
+            &row,
+            "subtitles",
+            "embedded-2.srt".into(),
+            |_, _| async {
+                panic!("configuration failures must not open a mounted subtitle source")
+            },
+        )
+        .await
+    };
+    assert!(matches!(
+        extract().await,
+        Err(AppError::ServiceUnavailable(_))
+    ));
+    cloud.reconfigure(Default::default());
+    assert!(
+        state
+            .delivery
+            .direct_link
+            .apply_persisted(Some("{"))
+            .is_err()
+    );
+    assert!(matches!(
+        extract().await,
+        Err(AppError::Playback(
+            emby_playback::PlaybackError::DirectLinkUnavailable
+        ))
+    ));
+    assert_eq!(
+        resolve_subtitle_path(&state, &row, None, 3, "srt")
+            .await
+            .unwrap(),
+        external.to_string_lossy()
+    );
+    let cached = dir.path().join("subtitles/42/0-embedded-2.srt");
+    tokio::fs::create_dir_all(cached.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&cached, b"cached").await.unwrap();
+    assert_eq!(extract().await.unwrap(), cached);
+
+    // A successful live reload with no policies enables ordinary local files.
+    state.delivery.direct_link.apply_persisted(None).unwrap();
+    let output = cached_extraction(
+        &state,
+        &row,
+        "subtitles",
+        "embedded-2.vtt".into(),
+        |_, temp| async move {
+            tokio::fs::write(temp, b"WEBVTT").await?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokio::fs::read(output).await.unwrap(), b"WEBVTT");
 }
 
 #[tokio::test]
 async fn cancelled_extraction_keeps_cache_lock_until_publish() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, _cloud) = test_api_state_for_subtitles(dir.path().to_path_buf());
+    let (state, _cloud) =
+        test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
     let row = test_media_row("/media/local.mkv", None);
     let path = dir
         .path()
         .join("attachments")
         .join(row.id.to_string())
-        .join("font.ttf");
-    let lock = state.media_extraction_lock("attachment-test".into());
+        .join("0-font.ttf");
+    let lock = state.media_extraction_lock(path.to_string_lossy().into_owned());
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, resume) = tokio::sync::oneshot::channel();
     let caller = tokio::spawn(async move {
@@ -125,7 +208,6 @@ async fn cancelled_extraction_keeps_cache_lock_until_publish() {
             &row,
             "attachments",
             "font.ttf".into(),
-            "attachment-test".into(),
             move |_, temp| async move {
                 tokio::fs::write(&temp, b"font").await?;
                 started.send(()).unwrap();

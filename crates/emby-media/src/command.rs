@@ -13,6 +13,8 @@ use crate::playback::plan::{Output, PlaybackPlan, TrackInventory, TrackPlan};
 pub struct TranscodeParams {
     /// Input path or URL
     pub input: String,
+    /// Replacing a file at the same path invalidates retained HLS output.
+    pub content_revision: i64,
     /// Complete source inventory when the selected input has been probed.
     pub tracks: TrackInventory,
     /// Target video codec (e.g. "h264", "hevc", "copy")

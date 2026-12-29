@@ -2,7 +2,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -14,7 +14,7 @@ use axum::{
     routing::post,
 };
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::{
     grpc_web::{TRAILER_FRAME_FLAG, encode_data_frame},
@@ -43,6 +43,37 @@ pub(crate) struct RecordedPrefetch {
     pub replace_existing: bool,
 }
 
+/// Hold a single mock request until the test explicitly releases it.
+#[derive(Default)]
+pub(crate) struct RpcPause {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+
+impl RpcPause {
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn pause_if_armed(&self) {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    pub async fn wait_for_call(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(3), self.entered.notified())
+            .await
+            .unwrap();
+    }
+
+    pub fn resume(&self) {
+        self.release.notify_one();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MockState {
     pub user_name: Mutex<String>,
@@ -63,13 +94,14 @@ pub(crate) struct MockState {
     /// or `None` to hold the stream open until dropped / channel closed).
     pub push_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     pub push_fail_auth_count: AtomicUsize,
+    pub push_unavailable_count: AtomicUsize,
     pub push_fail_auth_via_trailer_count: AtomicUsize,
-    pub push_header_delay_ms: AtomicUsize,
-    pub get_mount_points_delay_ms: AtomicUsize,
+    pub push_header_pause: RpcPause,
+    pub get_mount_points_pause: RpcPause,
     pub get_mount_points_fail_count: AtomicUsize,
     pub get_sub_files_empty_no_trailer: std::sync::atomic::AtomicBool,
-    pub find_file_delay_ms: AtomicUsize,
-    pub cancel_delay_ms: AtomicUsize,
+    pub find_file_pause: RpcPause,
+    pub cancel_pause: RpcPause,
 }
 
 impl MockState {
@@ -297,10 +329,7 @@ async fn handle_get_mount_points(
         return resp;
     }
     state.get_mount_points_calls.fetch_add(1, Ordering::SeqCst);
-    let delay_ms = state.get_mount_points_delay_ms.load(Ordering::SeqCst);
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-    }
+    state.get_mount_points_pause.pause_if_armed().await;
     let fail_left = state.get_mount_points_fail_count.load(Ordering::SeqCst);
     if fail_left > 0 {
         state
@@ -347,10 +376,7 @@ async fn handle_find_file_by_path(
         return resp;
     }
     state.find_file_calls.fetch_add(1, Ordering::SeqCst);
-    let delay_ms = state.find_file_delay_ms.load(Ordering::SeqCst);
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-    }
+    state.find_file_pause.pause_if_armed().await;
     let slice = unwrap_request_frame(&body);
     let mut r = ProtoReader::new(slice);
     let mut req = FindFileByPathRequest::default();
@@ -427,9 +453,13 @@ async fn handle_get_sub_files(
 
 async fn handle_push_message(State(state): State<Arc<MockState>>, headers: HeaderMap) -> Response {
     state.push_stream_calls.fetch_add(1, Ordering::SeqCst);
-    let delay_ms = state.push_header_delay_ms.load(Ordering::SeqCst);
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+    state.push_header_pause.pause_if_armed().await;
+    if state
+        .push_unavailable_count
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return grpc_error_header_response(14, "Service unavailable");
     }
     let fail_left = state.push_fail_auth_count.load(Ordering::SeqCst);
     if fail_left > 0 {
@@ -543,10 +573,7 @@ async fn handle_cancel_prefetch(
             }
         }
     }
-    let delay_ms = state.cancel_delay_ms.load(Ordering::SeqCst);
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
-    }
+    state.cancel_pause.pause_if_armed().await;
     state.cancelled_prefetches.lock().unwrap().push(req.path);
     grpc_ok_response(&[Vec::new()])
 }

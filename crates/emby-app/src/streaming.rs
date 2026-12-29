@@ -12,6 +12,36 @@ pub use params::{
 };
 pub use segments::{HlsSegments, SegmentLookup};
 use std::sync::Arc;
+/// The playlist, progressive stream and retained segments must agree on
+/// which encoder or remux operation is permitted.
+pub fn denied_transcode_feature(
+    permissions: &emby_catalog::access::MediaPermissions,
+    video: bool,
+    audio: bool,
+) -> Option<(&'static str, &'static str)> {
+    [
+        (
+            video,
+            "EnableVideoPlaybackTranscoding",
+            "VideoPlaybackTranscoding",
+        ),
+        (
+            audio,
+            "EnableAudioPlaybackTranscoding",
+            "AudioPlaybackTranscoding",
+        ),
+        (
+            !video && !audio,
+            "EnablePlaybackRemuxing",
+            "PlaybackRemuxing",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(needed, flag, feature)| {
+        (needed && !permissions.allows(flag)).then_some((flag, feature))
+    })
+}
+
 pub struct StreamTarget {
     pub session_id: String,
     pub device_id: String,

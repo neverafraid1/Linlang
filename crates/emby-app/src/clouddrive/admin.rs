@@ -49,8 +49,8 @@ impl CloudDriveAdmin {
     pub async fn notify(&self, path: &str) -> NotifyFolderResultDto {
         self.service.notify_folder_changed(path).await
     }
-    pub async fn direct(&self, id: &str, path: &str, direct: bool) -> DirectPlaybackResultDto {
-        self.service.mark_direct(id, path, direct).await
+    pub fn direct(&self, id: &str, path: &str, direct: bool) -> DirectPlaybackResultDto {
+        self.service.mark_direct(id, path, direct)
     }
     pub async fn config(
         &self,
@@ -166,6 +166,7 @@ pub(crate) fn merge_config_update(
             head_mb.clamp(MIN_PREFETCH_HEAD_MEGABYTES, MAX_PREFETCH_HEAD_MEGABYTES);
     }
     if let Some(overrides) = patch.path_prefix_overrides {
+        emby_clouddrive::path::parse_prefix_overrides(&overrides)?;
         next.path_prefix_overrides = overrides.trim().to_owned();
     }
 

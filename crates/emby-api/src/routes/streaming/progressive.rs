@@ -117,7 +117,8 @@ async fn direct_stream_head(
         None
     } else {
         match tokio::fs::metadata(path).await {
-            Ok(metadata) => Some(metadata.len()),
+            Ok(metadata) if metadata.is_file() => Some(metadata.len()),
+            Ok(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
             Err(error) => return media_io_error_response(path, "metadata", error),
         }
     };
@@ -244,6 +245,7 @@ async fn stream_item(
                 &direct_content_type,
                 headers,
                 None,
+                false,
             )
             .await;
         }
@@ -342,11 +344,7 @@ pub(crate) async fn serve_file_with_range(
     content_type: &str,
     headers: HeaderMap,
 ) -> Response {
-    let file_size = match tokio::fs::metadata(path).await {
-        Ok(metadata) => metadata.len(),
-        Err(error) => return media_io_error_response(path, "metadata", error),
-    };
-    crate::media_io::serve_local_media(path, file_size, content_type, headers, None)
+    crate::media_io::serve_local_media(path, content_type, headers, None)
         .await
         .unwrap_or_else(|(op, error)| {
             if op == "seek" {

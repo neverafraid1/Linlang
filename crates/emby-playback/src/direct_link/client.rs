@@ -66,6 +66,22 @@ impl DirectLinkService {
         self.snapshot().config.clone()
     }
 
+    /// Check the policy and its load status in the same snapshot. Playback
+    /// capability checks must not reload settings for every subtitle track.
+    pub fn manages_subtitle_path(
+        &self,
+        library_id: i64,
+        path: &str,
+    ) -> crate::PlaybackResult<bool> {
+        let snapshot = self.snapshot();
+        if snapshot.load_failure.is_some() {
+            return Err(crate::PlaybackError::DirectLinkUnavailable);
+        }
+        Ok(snapshot
+            .config
+            .manages_subtitle_path(Some(library_id), path))
+    }
+
     pub fn apply_config(&self, config: DirectLinkConfig) {
         let next = Snapshot {
             config: config.sanitized(),
@@ -360,6 +376,7 @@ mod tests {
         DirectLinkContext {
             request_type: DirectLinkRequestType::Stream,
             item_id: Some(12345),
+            content_revision: Some(1),
             item_name: Some("Example".into()),
             library_id: Some(1),
             user_id: uuid::Uuid::nil(),
@@ -580,6 +597,35 @@ mod tests {
         assert_eq!(service.resolve(range(a, 200)).await, first);
         assert_eq!(service.resolve(range(b, 200)).await, other);
         assert_eq!(mock.requests.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn signed_urls_are_scoped_to_device_and_content_even_during_concurrent_lookups() {
+        let body = json!({"url": SIGNED_URL, "ttl_seconds": 600});
+        let mock = MockResolver::start(200, &body.to_string(), false).await;
+        let service = DirectLinkService::new();
+        service.apply_config(mock.config());
+        let other_device = DirectLinkContext {
+            device_id: "device-2".into(),
+            ..context()
+        };
+        let replacement = DirectLinkContext {
+            content_revision: Some(2),
+            ..context()
+        };
+        let (first, other, replaced) = tokio::join!(
+            service.resolve(context()),
+            service.resolve(other_device.clone()),
+            service.resolve(replacement.clone()),
+        );
+        assert!(matches!(first, DirectLinkResolution::Redirect(_)));
+        assert_eq!(first, other);
+        assert_eq!(first, replaced);
+        assert_eq!(mock.requests.len(), 3);
+        for ctx in [context(), other_device, replacement] {
+            assert_eq!(service.resolve(ctx).await, first);
+        }
+        assert_eq!(mock.requests.len(), 3);
     }
 
     #[tokio::test]

@@ -112,6 +112,7 @@ pub(super) async fn serve_item_file(
             "application/octet-stream",
             headers,
             Some(attachment_header(&download_name)),
+            method == Method::HEAD,
         )
         .await);
     }
@@ -120,17 +121,6 @@ pub(super) async fn serve_item_file(
 }
 
 pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiResult<Response> {
-    let metadata = tokio::fs::metadata(path).await.map_err(|e| {
-        ApiError::IoError(std::io::Error::new(
-            e.kind(),
-            format!("Cannot open file: {e}"),
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(ApiError::NotFound("Item has no downloadable file".into()));
-    }
-    let file_size = metadata.len();
-
     let content_type = match std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -150,9 +140,12 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiR
         .filter(|name| !name.is_empty())
         .unwrap_or("download");
     let disposition = attachment_header(download_name);
-    crate::media_io::serve_local_media(path, file_size, content_type, headers, Some(disposition))
+    crate::media_io::serve_local_media(path, content_type, headers, Some(disposition))
         .await
         .map_err(|(op, error)| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return ApiError::NotFound("Item has no downloadable file".into());
+            }
             ApiError::IoError(std::io::Error::new(
                 error.kind(),
                 format!("Cannot {op} file: {error}"),

@@ -32,7 +32,13 @@ pub(super) async fn source_allows_embedded_subtitle_extraction(
     else {
         return true;
     };
-    !state.delivery.managed_subtitle(library_id, path).await
+    // A policy failure suppresses only the optional extraction URL. Direct
+    // playback and external subtitle delivery remain independently available.
+    state
+        .delivery
+        .check_subtitle_extraction(library_id, path)
+        .await
+        .is_ok()
 }
 
 pub(super) fn configure_media_source_for_playback(

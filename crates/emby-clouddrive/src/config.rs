@@ -106,6 +106,8 @@ impl CloudDriveConfig {
                 "Invalid persisted CloudDrive endpoint",
             ));
         }
+        crate::path::parse_prefix_overrides(&cfg.path_prefix_overrides)
+            .map_err(serde::de::Error::custom)?;
         Ok(cfg)
     }
 
@@ -302,6 +304,7 @@ mod tests {
             r#"{"CloudDriveUrl":"https://@host"}"#,
             r#"{"CloudDriveUrl":"https://host?token=x"}"#,
             r#"{"CloudDriveUrl":"https://host#frag"}"#,
+            r#"{"PathPrefixOverrides":"/nas=>/media\nbad"}"#,
             r#"{"PrefetchHeadMegabytes":0}"#,
             r#"{"PrefetchHeadMegabytes":257}"#,
         ] {

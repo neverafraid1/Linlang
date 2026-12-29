@@ -140,6 +140,7 @@ impl HlsSegments {
             meta,
             &user_id.to_string(),
             input,
+            owner.content_revision,
             epochs.0,
             epochs.1,
         ))
@@ -152,29 +153,37 @@ impl HlsSegments {
         meta: &HlsSegmentOwnerMeta,
     ) -> emby_db::DbResult<Option<emby_db::models::MediaItemRow>> {
         let access = self.catalog_access();
-        if !emby_catalog::access::policy_allows(access, user_id, "EnableMediaPlayback").await? {
-            return Ok(None);
-        }
-        let owner = emby_catalog::access::require_item_access(access, user_id, owner_id).await?;
-        if !owner.is_playable() {
-            return Ok(None);
-        }
-        // Re-resolve the original catalog entry and its selected media source.
-        let original = &meta.request_meta.requested_item_id;
-        if !original.is_empty() && original != &meta.item_id {
-            let Some(original_id) = parse_media_id(original) else {
-                return Ok(None);
-            };
-            let (version, _) = emby_catalog::access::require_media_source_with_permissions(
-                access,
-                user_id,
-                original_id,
-                meta.request_meta.media_source_id.as_deref(),
+        use emby_media::playback::plan::TrackPlan;
+        let permissions = emby_catalog::access::MediaPermissions::load(access, user_id).await?;
+        if !permissions.allows("EnableMediaPlayback")
+            || super::denied_transcode_feature(
+                &permissions,
+                matches!(meta.plan.video, TrackPlan::Encode(_)),
+                matches!(meta.plan.audio, TrackPlan::Encode(_)),
             )
-            .await?;
-            if !version.is_playable() || version.id != owner_id {
-                return Ok(None);
-            }
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        // Resolve the original item and selected version in one lookup path.
+        let original = &meta.request_meta.requested_item_id;
+        let original_id = if original.is_empty() {
+            owner_id
+        } else if let Some(id) = parse_media_id(original) {
+            id
+        } else {
+            return Ok(None);
+        };
+        let (owner, _) = emby_catalog::access::require_media_source_with_permissions(
+            access,
+            user_id,
+            original_id,
+            meta.request_meta.media_source_id.as_deref(),
+        )
+        .await?;
+        if !owner.is_playable() || owner.id != owner_id {
+            return Ok(None);
         }
         Ok(Some(owner))
     }

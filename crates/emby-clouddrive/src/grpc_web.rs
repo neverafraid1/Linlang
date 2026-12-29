@@ -75,6 +75,8 @@ impl GrpcStatus {
 pub enum GrpcWebError {
     #[error("invalid CloudDrive2 URL: {0}")]
     InvalidUrl(String),
+    #[error("{0}")]
+    InvalidMapping(String),
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("request timed out: {0}")]
@@ -90,9 +92,59 @@ pub enum GrpcWebError {
 }
 
 impl GrpcWebError {
+    /// Only retry failures with a concrete transport or overload signal.
+    pub(crate) fn is_transient(&self) -> bool {
+        match self {
+            Self::Timeout(_) => true,
+            Self::HttpStatus { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+            Self::Grpc { status, .. } => matches!(
+                status,
+                GrpcStatus::DeadlineExceeded
+                    | GrpcStatus::ResourceExhausted
+                    | GrpcStatus::Aborted
+                    | GrpcStatus::Unavailable
+            ),
+            Self::Http(error) => transient_transport(error),
+            Self::InvalidUrl(_) | Self::InvalidMapping(_) | Self::Framing(_) | Self::Proto(_) => {
+                false
+            }
+        }
+    }
+
     pub fn is_auth_failure(&self) -> bool {
         matches!(self, Self::Grpc { status, .. } if status.is_auth_failure())
     }
+}
+
+// This crate has no workspace dependencies. Keep the transport allowlist
+// aligned with the shared outbound HTTP policy.
+fn transient_transport(error: &reqwest::Error) -> bool {
+    use std::io::ErrorKind;
+    if error.is_builder() || error.is_decode() || error.is_redirect() {
+        return false;
+    }
+    if error.is_timeout() {
+        return true;
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::NotConnected
+            );
+        }
+        cause = source.source();
+    }
+    false
 }
 
 /// Encode a single protobuf payload into a gRPC-Web 5-byte-prefixed data frame.
@@ -556,6 +608,28 @@ mod tests {
     use super::*;
     use crate::proto::{CloudDriveSystemInfo, ProtoWriter};
 
+    #[test]
+    fn retry_policy_rejects_permission_protocol_and_unknown_errors() {
+        for code in 0..=17 {
+            let error = GrpcWebError::Grpc {
+                status: GrpcStatus::from_code(code),
+                message: String::new(),
+            };
+            assert_eq!(error.is_transient(), matches!(code, 4 | 8 | 10 | 14));
+        }
+        for status in 400..600 {
+            let error = GrpcWebError::HttpStatus {
+                status,
+                body: String::new(),
+            };
+            assert_eq!(
+                error.is_transient(),
+                matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+            );
+        }
+        assert!(!GrpcWebError::Framing("missing trailer".into()).is_transient());
+    }
+
     fn make_trailer_frame(trailers: &str) -> Vec<u8> {
         let bytes = trailers.as_bytes();
         let mut out = Vec::with_capacity(5 + bytes.len());
@@ -664,9 +738,7 @@ mod tests {
     #[tokio::test]
     async fn open_stream_times_out_when_server_stalls_before_headers() {
         let state = crate::test_mock::MockState::new();
-        state
-            .push_header_delay_ms
-            .store(300, std::sync::atomic::Ordering::SeqCst);
+        state.push_header_pause.arm();
         let server = crate::test_mock::MockServer::start(state).await;
         let channel = GrpcWebChannel::new(&server.url).unwrap();
         let err = channel

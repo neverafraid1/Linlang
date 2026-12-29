@@ -413,6 +413,38 @@ async fn stale_admin_credentials_cannot_overwrite_another_editors_resolver() {
             "Bearer editor-b-secret"
         );
         assert_eq!(call.headers["x-editor"], "editor-b-header-secret");
+
+        // Drop the requester while the policy update is queued on the settings row.
+        // Its owner must still commit and publish the same policy.
+        let delivery = f.app.state.isolated_wiring().finish().delivery;
+        let mut barrier = f.pool.begin().await.unwrap();
+        let pid = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM server_settings WHERE key = $1 FOR UPDATE",
+        )
+        .bind(DIRECT_LINK_SETTING_KEY)
+        .fetch_one(&mut *barrier)
+        .await
+        .unwrap();
+        let patch = serde_json::from_value(json!({"AllowFallback": false})).unwrap();
+        let mut caller = Box::pin(delivery.update(patch));
+        tokio::select! {
+            _ = &mut caller => panic!("save must wait for the locked settings row"),
+            blocked = crate::common::wait_for_blocked_query(&mut barrier, pid) => {
+                assert!(blocked.unwrap().1.contains("server_settings"));
+            }
+        }
+        drop(caller);
+        barrier.commit().await.unwrap();
+        assert!(
+            f.app
+                .state
+                .jobs
+                .wait_for_active_jobs(Duration::from_secs(5))
+                .await
+        );
+        let stored = reload_config(&f.pool).await;
+        assert!(!stored.allow_fallback);
+        assert_eq!(delivery.direct_link.config(), stored);
     })
     .await;
 }
@@ -475,6 +507,14 @@ async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
         assert_eq!(status["DirectPaths"], 1);
         assert_eq!(status["DirectSkips"], 1);
         assert_eq!(status["Starts"], 0);
+
+        // Replacing the file at the same path must not reuse the previous signature.
+        items::replace_media_content(&f.pool, f.id, None)
+            .await
+            .unwrap();
+        assert_redirect(f.stream(WAN)).await;
+        assert_redirect(f.stream(WAN).header(header::RANGE, "bytes=8-")).await;
+        assert_eq!(f.resolver.count(), 2);
     })
     .await;
 }
@@ -739,6 +779,16 @@ async fn fallback_policy_applies_to_204_500_and_unsafe_redirects_only_in_scope()
                 "fallback"
             ]
         );
+
+        // The admin's zero cache limit applies to failures as well as URLs.
+        f.configure(json!({
+            "ResolverUrl": f.resolver.url("error"), "AllowFallback": true,
+            "MaxCacheTtlSeconds": 0
+        }))
+        .await;
+        assert_local(f.stream(WAN)).await;
+        assert_local(f.stream(WAN)).await;
+        assert_eq!(f.resolver.count(), 8);
     })
     .await;
 }

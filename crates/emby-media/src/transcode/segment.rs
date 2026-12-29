@@ -46,6 +46,7 @@ impl TranscodeManager {
             session_id: output.session_id.clone(),
             item_id: output.access.item_id.clone(),
             request_meta: output.access.request_snapshot(),
+            plan: output.plan.clone(),
         })
     }
 
@@ -55,13 +56,17 @@ impl TranscodeManager {
         meta: &HlsSegmentOwnerMeta,
         user_id: &str,
         input: &str,
+        content_revision: i64,
         access_epoch: u64,
         catalog_epoch: u64,
     ) -> bool {
         let Some(session) = self.hls_sessions.get(&meta.session_id) else {
             return false;
         };
-        if session.storage_id != meta.storage_id || session.params.input != input {
+        if session.storage_id != meta.storage_id
+            || session.params.input != input
+            || session.params.content_revision != content_revision
+        {
             return false;
         }
         if let Some(output) = self.hls_outputs.get(&meta.storage_id)

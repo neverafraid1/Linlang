@@ -373,12 +373,28 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
             &owner,
             user,
             input,
+            params.content_revision,
             stale_meta.access_epoch,
             stale_meta.catalog_epoch,
         )
     };
     assert!(!refresh("user-b", &params.input));
     assert!(!refresh("user-a", "/media/changed.mkv"));
+    assert!(!manager.refresh_hls_output_epochs(
+        &owner,
+        "user-a",
+        &params.input,
+        params.content_revision + 1,
+        stale_meta.access_epoch,
+        stale_meta.catalog_epoch
+    ));
+    let mut replacement = params.clone();
+    replacement.content_revision += 1;
+    assert!(
+        manager
+            .peek_existing_hls_playlist(&replacement, "session-a", "device-a", "item-a", "user-a")
+            .is_none()
+    );
     assert!(
         manager
             .try_reuse_hls_session("session-a", "device-a", "user-a", &stale_meta, &candidate,)

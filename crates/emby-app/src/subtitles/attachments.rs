@@ -21,7 +21,6 @@ pub async fn extract_attachment_to_cache(
         row,
         "attachments",
         attachment_cache_name(index, filename),
-        format!("attachment:{}:{index}", row.id),
         move |input, temp_path| async move {
             let input = input.as_str();
             let temp_path = temp_path.as_path();

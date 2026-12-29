@@ -31,6 +31,7 @@ pub struct DeliverySource {
     pub name: String,
     pub path: Option<String>,
     pub etag: Option<String>,
+    pub content_revision: i64,
     pub size: Option<i64>,
     pub container: Option<String>,
     pub video_codec: Option<String>,
@@ -63,6 +64,7 @@ impl From<MediaItemRow> for DeliverySource {
             name: row.name,
             path: row.path,
             etag: row.etag,
+            content_revision: row.content_revision,
             size: row.size,
             container: row.container,
             video_codec: row.video_codec,
@@ -82,6 +84,7 @@ impl From<MediaItemRow> for DeliverySource {
 pub struct Delivery {
     pub accounts: Accounts,
     pub direct_link: Arc<DirectLinkService>,
+    jobs: crate::runtime::JobRuntime,
     clouddrive: Arc<emby_clouddrive::CloudDriveService>,
     relay: emby_media::strm::StrmRelayHandler,
 }
@@ -93,6 +96,7 @@ impl crate::runtime::ServiceFactory {
     ) -> Delivery {
         Delivery {
             accounts: self.accounts(),
+            jobs: self.jobs.clone(),
             direct_link,
             clouddrive,
             relay: emby_media::strm::StrmRelayHandler::new(),
@@ -100,18 +104,28 @@ impl crate::runtime::ServiceFactory {
     }
 }
 impl Delivery {
-    pub async fn managed_subtitle(&self, library_id: i64, path: &str) -> bool {
-        self.direct_link
-            .config()
-            .manages_subtitle_path(Some(library_id), path)
-            || self.clouddrive.is_managed_media_path(path).await
+    pub async fn check_subtitle_extraction(&self, library_id: i64, path: &str) -> AppResult<()> {
+        if self.direct_link.manages_subtitle_path(library_id, path)?
+            || self
+                .clouddrive
+                .is_managed_media_path(path)
+                .await
+                .map_err(|message| AppError::ServiceUnavailable(message.into()))?
+        {
+            return Err(AppError::NotFound(
+                "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
     pub async fn relay(
         &self,
         url: &str,
         range: Option<&str>,
+        head: bool,
     ) -> AppResult<emby_media::strm::RelayResponse> {
-        self.relay.relay(url,range).await.map_err(|error|{
+        self.relay.relay(url,range,head).await.map_err(|error|{
  tracing::warn!(url=%emby_media::strm::redact_media_url(url),%error,"Remote STRM direct relay failed");
  error.into()
  })
@@ -122,8 +136,14 @@ impl Delivery {
     pub async fn update(
         &self,
         patch: UpdateDirectLinkConfigPayload,
-    ) -> emby_playback::PlaybackResult<DirectLinkConfigView> {
-        self.direct_link.update(&self.accounts.db, patch).await
+    ) -> AppResult<DirectLinkConfigView> {
+        // A disconnected admin must not leave a committed policy paired with
+        // the old resolver and cache.
+        let service = Arc::clone(&self.direct_link);
+        let pool = self.accounts.db.clone();
+        self.jobs
+            .run_owned(async move { service.update(&pool, patch).await.map_err(AppError::from) })
+            .await
     }
     pub async fn username(&self, auth: &AuthenticatedUser) -> AppResult<String> {
         if auth.user_id.is_nil() {

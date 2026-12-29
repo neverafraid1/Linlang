@@ -42,3 +42,32 @@ pub fn validate_http_url(raw: &str) -> Result<url::Url, &'static str> {
     }
     Ok(parsed)
 }
+
+/// HTTP responses for which the caller can retry an idempotent operation.
+pub fn transient_http_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// A connection error may also be an invalid certificate. Require a concrete I/O fault.
+pub fn transient_network_cause(error: &dyn std::error::Error) -> bool {
+    use std::io::ErrorKind;
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionRefused
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::Interrupted
+                    | ErrorKind::WouldBlock
+                    | ErrorKind::NotConnected
+            );
+        }
+        cause = source.source();
+    }
+    false
+}

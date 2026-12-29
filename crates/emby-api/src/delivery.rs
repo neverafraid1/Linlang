@@ -62,6 +62,7 @@ fn build_context(
     DirectLinkContext {
         request_type: request.request_type,
         item_id: item.map(|row| row.id),
+        content_revision: item.map(|row| row.content_revision),
         item_name: item.map(|row| row.name.clone()),
         library_id: item.map(|row| row.library_id),
         user_id: auth.user_id,

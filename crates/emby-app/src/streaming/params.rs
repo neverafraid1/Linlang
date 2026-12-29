@@ -188,6 +188,7 @@ pub async fn build_transcode_params(
         params.hw_accel = None;
     }
     params.input = input;
+    params.content_revision = row.content_revision;
     params.source_video_codec = row.video_codec.clone();
     Ok(params)
 }

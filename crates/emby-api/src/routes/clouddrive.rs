@@ -1,7 +1,7 @@
 //! CloudDrive2 Emby-compatible `/CloudDrive/*` routes and Linlang admin
 //! configuration/diagnostic endpoints.
 
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -63,28 +63,39 @@ pub(crate) fn parse_bool_flag(value: &str) -> Option<bool> {
     }
 }
 
-fn parse_optional_json(body: &Bytes) -> Option<Value> {
+fn command_body(body: &Bytes) -> ApiResult<Value> {
     if body.is_empty() {
-        return None;
+        return Ok(Value::Null);
     }
-    serde_json::from_slice::<Value>(body).ok()
+    match serde_json::from_slice(body) {
+        Ok(object @ Value::Object(_)) => Ok(object),
+        _ => Err(ApiError::ValidationError("Expected a JSON object".into())),
+    }
 }
 
-fn json_string_ci(value: &Value, key: &str) -> Option<String> {
-    value.as_object()?.iter().find_map(|(k, v)| {
-        k.eq_ignore_ascii_case(key)
-            .then(|| v.as_str().map(str::to_string))
-            .flatten()
-    })
+fn field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
+    body.as_object()?
+        .iter()
+        .find_map(|(name, value)| name.eq_ignore_ascii_case(key).then_some(value))
 }
 
-fn json_bool_ci(value: &Value, key: &str) -> Option<bool> {
-    value.as_object()?.iter().find_map(|(k, v)| {
-        if !k.eq_ignore_ascii_case(key) {
-            return None;
-        }
-        v.as_bool().or_else(|| v.as_str().and_then(parse_bool_flag))
-    })
+fn command_path(raw_query: Option<&str>, body: &Value) -> String {
+    extract_query_param(raw_query, "path")
+        .or_else(|| field(body, "path")?.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn direct_flag(raw_query: Option<&str>, body: &Value) -> ApiResult<bool> {
+    let invalid = || ApiError::ValidationError("Invalid Direct flag".into());
+    if let Some(flag) = extract_query_param(raw_query, "direct") {
+        return parse_bool_flag(&flag).ok_or_else(invalid);
+    }
+    let Some(flag) = field(body, "direct") else {
+        return Ok(true);
+    };
+    flag.as_bool()
+        .or_else(|| flag.as_str().and_then(parse_bool_flag))
+        .ok_or_else(invalid)
 }
 
 async fn get_info(
@@ -136,12 +147,9 @@ async fn notify_folder_changed(
     Extension(_auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
-) -> Json<impl serde::Serialize> {
-    let json_body = parse_optional_json(&body);
-    let path = extract_query_param(raw_query.as_deref(), "path")
-        .or_else(|| json_body.as_ref().and_then(|v| json_string_ci(v, "path")))
-        .unwrap_or_default();
-    Json(state.notify(&path).await)
+) -> ApiResult<Json<impl serde::Serialize>> {
+    let path = command_path(raw_query.as_deref(), &command_body(&body)?);
+    Ok(Json(state.notify(&path).await))
 }
 
 async fn playback_direct(
@@ -149,17 +157,11 @@ async fn playback_direct(
     Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
-) -> Json<impl serde::Serialize> {
-    let json_body = parse_optional_json(&body);
-    let path = extract_query_param(raw_query.as_deref(), "path")
-        .or_else(|| json_body.as_ref().and_then(|v| json_string_ci(v, "path")))
-        .unwrap_or_default();
-    let direct = extract_query_param(raw_query.as_deref(), "direct")
-        .as_deref()
-        .and_then(parse_bool_flag)
-        .or_else(|| json_body.as_ref().and_then(|v| json_bool_ci(v, "direct")))
-        .unwrap_or(true);
-    Json(state.direct(&auth.session_id, &path, direct).await)
+) -> ApiResult<Json<impl serde::Serialize>> {
+    let body = command_body(&body)?;
+    let path = command_path(raw_query.as_deref(), &body);
+    let direct = direct_flag(raw_query.as_deref(), &body)?;
+    Ok(Json(state.direct(&auth.session_id, &path, direct)))
 }
 
 async fn get_config(
@@ -217,6 +219,17 @@ mod tests {
         );
         assert_eq!(parse_bool_flag("false"), Some(false));
         assert_eq!(parse_bool_flag("1"), Some(true));
+    }
+
+    #[test]
+    fn direct_defaults_only_when_omitted() -> ApiResult<()> {
+        assert!(direct_flag(None, &Value::Null)?);
+        assert!(!direct_flag(None, &serde_json::json!({"Direct":false}))?);
+        assert!(!direct_flag(Some("DIRECT=0"), &Value::Null)?);
+        assert!(direct_flag(Some("Direct=maybe"), &Value::Null).is_err());
+        assert!(direct_flag(None, &serde_json::json!({"Direct":"invalid"})).is_err());
+        assert!(command_body(&Bytes::from_static(b"{")).is_err());
+        Ok(())
     }
 
     #[test]

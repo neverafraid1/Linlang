@@ -43,7 +43,7 @@ struct MountCacheState {
     /// monitor events never drop back to an empty mount table.
     last_good: Option<(Vec<MountPoint>, Instant)>,
     /// Most recent refresh failure and timestamp used for error-retry cooldown.
-    last_failure: Option<(String, Instant)>,
+    last_failure: Option<(GrpcStatus, String, Instant)>,
 }
 
 pub struct CloudDriveClient {
@@ -60,7 +60,8 @@ impl CloudDriveClient {
     pub fn new(config: CloudDriveConfig) -> Result<Self, GrpcWebError> {
         let config = config.sanitized();
         let url = config.cloud_drive_url.clone();
-        let overrides = parse_prefix_overrides(&config.path_prefix_overrides);
+        let overrides = parse_prefix_overrides(&config.path_prefix_overrides)
+            .map_err(GrpcWebError::InvalidMapping)?;
         let channel = GrpcWebChannel::new(url)?;
         Ok(Self {
             config,
@@ -77,7 +78,12 @@ impl CloudDriveClient {
         &self.overrides
     }
 
+    pub(crate) fn uses_password_auth(&self) -> bool {
+        self.config.api_token.is_empty() && !self.config.username.is_empty()
+    }
+
     pub async fn invalidate_mount_cache(&self) {
+        let _refresh_guard = self.mount_refresh_lock.lock().await;
         *self.mount_cache.write().await = MountCacheState::default();
     }
 
@@ -314,14 +320,14 @@ impl CloudDriveClient {
         {
             return Some(Ok(mounts.clone()));
         }
-        if let Some((message, failed_at)) = guard.last_failure.as_ref()
+        if let Some((status, message, failed_at)) = guard.last_failure.as_ref()
             && failed_at.elapsed() < MOUNT_FAILURE_BACKOFF
         {
             if let Some((stale_mounts, _)) = guard.last_good.as_ref() {
                 return Some(Ok(stale_mounts.clone()));
             }
             return Some(Err(GrpcWebError::Grpc {
-                status: GrpcStatus::Unavailable,
+                status: *status,
                 message: message.clone(),
             }));
         }
@@ -356,7 +362,16 @@ impl CloudDriveClient {
             }
             Err(error) => {
                 let mut cache = self.mount_cache.write().await;
-                cache.last_failure = Some((error.to_string(), Instant::now()));
+                let transient = error.is_transient();
+                if !transient {
+                    cache.last_good = None;
+                }
+                let status = match &error {
+                    GrpcWebError::Grpc { status, .. } => *status,
+                    _ if transient => GrpcStatus::Unavailable,
+                    _ => GrpcStatus::Unknown,
+                };
+                cache.last_failure = Some((status, error.to_string(), Instant::now()));
                 Err(error)
             }
         }
@@ -730,7 +745,7 @@ mod tests {
                 }],
                 Instant::now() - DEFAULT_MOUNT_CACHE_TTL,
             )),
-            last_failure: Some(("offline".into(), Instant::now())),
+            last_failure: Some((GrpcStatus::Unavailable, "offline".into(), Instant::now())),
         };
         assert!(client.isolate_probe("/mnt/cd2/a").await);
         assert!(client.manages_path("/mnt/cd2/a").await);
@@ -945,7 +960,6 @@ mod tests {
     async fn mount_cache_coalesces_concurrent_misses_and_backs_off_failures() {
         let state = MockState::new();
         *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", "/")];
-        state.get_mount_points_delay_ms.store(50, Ordering::SeqCst);
         let server = MockServer::start(state.clone()).await;
 
         let client = std::sync::Arc::new(
@@ -974,7 +988,6 @@ mod tests {
         // Failure backoff: after invalidation + upstream failure, immediate cached retries
         // must not hammer GetMountPoints on every push event.
         client.invalidate_mount_cache().await;
-        state.get_mount_points_delay_ms.store(0, Ordering::SeqCst);
         state
             .get_mount_points_fail_count
             .store(10, Ordering::SeqCst);
@@ -985,6 +998,46 @@ mod tests {
             2,
             "consecutive mount lookup failures must back off instead of retrying every call"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidation_waits_for_refresh_and_rejected_credentials_clear_mounts() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", "/")];
+        let server = MockServer::start(state.clone()).await;
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        state.get_mount_points_pause.arm();
+        let mut first = std::pin::pin!(client.get_mount_points());
+        tokio::select! {
+            _ = &mut first => panic!("mount request must still be in flight"),
+            _ = state.get_mount_points_pause.wait_for_call() => {}
+        }
+        let mut invalidation = std::pin::pin!(client.invalidate_mount_cache());
+        tokio::select! {
+            biased;
+            _ = &mut invalidation => panic!("must not invalidate ahead of the active refresh"),
+            _ = std::future::ready(()) => {}
+        }
+        state.get_mount_points_pause.resume();
+        first.await.unwrap();
+        invalidation.await;
+        assert!(client.last_known_good_mounts().await.is_none());
+        client.get_mount_points().await.unwrap();
+        state.valid_tokens.lock().unwrap().clear();
+        assert!(
+            client
+                .get_mount_points_fresh()
+                .await
+                .unwrap_err()
+                .is_auth_failure()
+        );
+        assert!(client.last_known_good_mounts().await.is_none());
+        assert!(client.get_mount_points().await.is_err());
     }
 
     #[tokio::test]
@@ -1008,8 +1061,14 @@ mod tests {
         assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
 
         // Let TTL expire, then simulate a transient CloudDrive2 outage during concurrent refreshes.
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        state.get_mount_points_delay_ms.store(30, Ordering::SeqCst);
+        client
+            .mount_cache
+            .write()
+            .await
+            .last_good
+            .as_mut()
+            .unwrap()
+            .1 -= client.mount_cache_ttl;
         state
             .get_mount_points_fail_count
             .store(10, Ordering::SeqCst);
@@ -1038,7 +1097,6 @@ mod tests {
         assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 2);
 
         // Even an explicit fresh diagnostic failure must report its error without wiping last_good.
-        state.get_mount_points_delay_ms.store(0, Ordering::SeqCst);
         let mappings = client.get_path_mappings().await;
         assert!(mappings.error.is_some());
         assert_eq!(mappings.mappings.len(), 1);

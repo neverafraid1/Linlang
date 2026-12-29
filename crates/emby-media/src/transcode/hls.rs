@@ -98,6 +98,7 @@ impl TranscodeManager {
         }
         let mut normalized = candidate_params.clone();
         normalized.input = existing.params.input.clone();
+        normalized.content_revision = existing.params.content_revision;
         normalized.source_video_codec = existing.params.source_video_codec.clone();
         normalized.tracks = existing.params.tracks;
         if normalized.tracks == crate::playback::plan::TrackInventory::AudioOnly {

@@ -246,7 +246,12 @@ impl StrmRelayHandler {
 
     /// Relay a remote URL, forwarding an optional Range header.
     /// Returns (status_code, content_type, content_length, byte_stream).
-    pub async fn relay(&self, url: &str, range_header: Option<&str>) -> MediaResult<RelayResponse> {
+    pub async fn relay(
+        &self,
+        url: &str,
+        range_header: Option<&str>,
+        head: bool,
+    ) -> MediaResult<RelayResponse> {
         if !matches!(remote_media_protocol(url), Some(RemoteProtocol::Http)) {
             return Err(MediaError::ValidationError(
                 "Direct relay requires an HTTP(S) URL".into(),
@@ -259,7 +264,11 @@ impl StrmRelayHandler {
 
         let mut attempt = 1;
         loop {
-            let mut req = client.get(url);
+            let mut req = if head {
+                client.head(url)
+            } else {
+                client.get(url)
+            };
 
             if let Some(range) = range_header {
                 req = req.header("Range", range);
@@ -267,10 +276,16 @@ impl StrmRelayHandler {
 
             let response = req.send().await;
             let retryable = match &response {
-                Ok(resp) => resp.status().is_server_error(),
-                Err(_) => true,
+                Ok(resp) => emby_core::outbound::transient_http_status(resp.status().as_u16()),
+                Err(error) => {
+                    error.is_timeout()
+                        || (error.is_connect()
+                            && emby_core::outbound::transient_network_cause(error))
+                }
             };
             if retryable && attempt < 3 {
+                drop(response);
+                // Bounded backoff after a classified transient read failure.
                 tokio::time::sleep(std::time::Duration::from_millis(120 * attempt)).await;
                 attempt += 1;
                 continue;
@@ -282,7 +297,9 @@ impl StrmRelayHandler {
                     err.without_url()
                 ))
             })?;
-            if !resp.status().is_success() && resp.status().as_u16() != 206 {
+            if !resp.status().is_success()
+                && resp.status() != reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            {
                 return Err(MediaError::InternalError(format!(
                     "STRM remote returned HTTP {}",
                     resp.status()
@@ -307,9 +324,12 @@ impl StrmRelayHandler {
                 .and_then(|v| v.to_str().ok())
                 .map(String::from);
 
-            let stream = resp.bytes_stream().inspect_err(move |err| {
-                tracing::warn!("STRM remote stream failed for {safe_url}: {err}");
-            });
+            let stream = resp
+                .bytes_stream()
+                .map_err(reqwest::Error::without_url)
+                .inspect_err(move |err| {
+                    tracing::warn!("STRM remote stream failed for {safe_url}: {err}");
+                });
 
             return Ok(RelayResponse {
                 status,
@@ -512,7 +532,9 @@ mod tests {
         let handler = StrmRelayHandler {
             client: Err("simulated HTTP client build failure".to_string()),
         };
-        let result = handler.relay("http://127.0.0.1/movie.mkv", None).await;
+        let result = handler
+            .relay("http://127.0.0.1/movie.mkv", None, false)
+            .await;
         assert!(matches!(result, Err(MediaError::InternalError(_))));
     }
 
@@ -538,7 +560,7 @@ mod tests {
 
         let relay = StrmRelayHandler::new();
         let response = relay
-            .relay(&format!("http://{addr}/movie.mkv"), None)
+            .relay(&format!("http://{addr}/movie.mkv"), None, false)
             .await
             .unwrap();
         let body = response

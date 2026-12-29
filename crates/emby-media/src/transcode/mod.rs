@@ -234,6 +234,7 @@ pub struct HlsSegmentOwnerMeta {
     pub session_id: String,
     pub item_id: String,
     pub request_meta: HlsRequestMetadata,
+    pub plan: PlaybackPlan,
 }
 
 #[derive(Clone)]

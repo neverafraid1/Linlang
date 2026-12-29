@@ -87,20 +87,28 @@ pub struct PrefixOverride {
 
 /// Parse multi-line `cd2_prefix=>server_prefix` override rules.
 /// Sorted by descending canonical `from` length so the most specific rule wins.
-pub fn parse_prefix_overrides(raw: &str) -> Vec<PrefixOverride> {
+pub fn parse_prefix_overrides(raw: &str) -> Result<Vec<PrefixOverride>, String> {
     let mut rules = Vec::new();
-    for line in raw.lines() {
+    let mut sources = std::collections::HashSet::new();
+    for (index, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let Some((lhs, rhs)) = trimmed.split_once("=>") else {
-            continue;
+        let number = index + 1;
+        let invalid = || {
+            format!(
+                "Invalid CloudDrive path mapping on line {number}, expected CD2 path=>server path"
+            )
         };
+        let (lhs, rhs) = trimmed.split_once("=>").ok_or_else(invalid)?;
         let from = PathFormat::canonical(lhs.trim());
         let to = PathFormat::canonical(rhs.trim());
-        if from.is_empty() || to.is_empty() {
-            continue;
+        if from.is_empty() || to.is_empty() || rhs.contains("=>") {
+            return Err(invalid());
+        }
+        if !sources.insert(from.clone()) {
+            return Err(format!("Duplicate CloudDrive path prefix on line {number}"));
         }
         rules.push(PrefixOverride { from, to });
     }
@@ -110,7 +118,7 @@ pub fn parse_prefix_overrides(raw: &str) -> Vec<PrefixOverride> {
             .cmp(&a.from.len())
             .then_with(|| a.from.cmp(&b.from))
     });
-    rules
+    Ok(rules)
 }
 
 /// Apply the longest boundary-matching prefix override to `path`.
@@ -343,9 +351,26 @@ mod tests {
     }
 
     #[test]
-    fn prefix_overrides_use_longest_match_and_directory_boundary() {
+    fn prefix_overrides_reject_invalid_lines_and_duplicate_sources() -> Result<(), String> {
+        let valid = "# maps\n\n/CloudNAS=>/media";
+        assert_eq!(parse_prefix_overrides(valid)?.len(), 1);
+        for line in [
+            "bad",
+            "=>/media",
+            "/src=>",
+            "/src=>/dst=>/other",
+            "/CloudNAS/=>/other",
+        ] {
+            let result = parse_prefix_overrides(&format!("{valid}\n{line}"));
+            assert!(matches!(result, Err(ref error) if error.contains("line 4")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_overrides_use_longest_match_and_directory_boundary() -> Result<(), String> {
         // Shorter rule listed first MUST NOT shadow more specific nested rule.
-        let rules = parse_prefix_overrides("/mnt/cd=>/media\n/mnt/cd/115=>/media/fast115\n");
+        let rules = parse_prefix_overrides("/mnt/cd=>/media\n/mnt/cd/115=>/media/fast115\n")?;
         assert_eq!(
             apply_prefix_overrides("/mnt/cd/115/Movies/a.mkv", &rules),
             "/media/fast115/Movies/a.mkv"
@@ -360,16 +385,17 @@ mod tests {
             "/media/Movies/a.mkv"
         );
         assert_eq!(apply_prefix_overrides("/mnt/cd", &rules), "/media");
+        Ok(())
     }
 
     #[test]
-    fn server_to_cloud_picks_longest_matching_nested_mount() {
+    fn server_to_cloud_picks_longest_matching_nested_mount() -> Result<(), String> {
         let mounts = vec![
             mount("/CloudNAS", "/", true),
             mount("/CloudNAS/115", "/115open/Media", true),
             mount("/CloudNAS/disabled", "/disabled", false),
         ];
-        let overrides = parse_prefix_overrides("/CloudNAS=>/media");
+        let overrides = parse_prefix_overrides("/CloudNAS=>/media")?;
 
         // Nested mount wins even though `/CloudNAS` appeared first!
         assert_eq!(
@@ -391,16 +417,17 @@ mod tests {
             PathResolver::server_path_to_cloud_path("/media/disabled/a.mkv", &mounts, &overrides),
             Some("/disabled/a.mkv".into()) // falls through to mounted `/`
         );
+        Ok(())
     }
 
     #[test]
-    fn cloud_to_server_maps_all_matching_mounted_paths() {
+    fn cloud_to_server_maps_all_matching_mounted_paths() -> Result<(), String> {
         let mounts = vec![
             mount("/CloudNAS", "/", true),
             mount("/mnt/movies", "/115/Movies", true),
             mount("/mnt/unmounted", "/115/Movies", false),
         ];
-        let overrides = parse_prefix_overrides("/CloudNAS=>/volume1/CloudNAS");
+        let overrides = parse_prefix_overrides("/CloudNAS=>/volume1/CloudNAS")?;
 
         let paths = PathResolver::cloud_path_to_server_paths(
             "/115/Movies/Inception (2010)/Inception.mkv",
@@ -414,6 +441,7 @@ mod tests {
                 "/mnt/movies/Inception (2010)/Inception.mkv",
             ]
         );
+        Ok(())
     }
 
     #[test]
@@ -429,9 +457,9 @@ mod tests {
     }
 
     #[test]
-    fn subdirectory_prefix_overrides_work_bidirectionally_under_root_mount() {
+    fn subdirectory_prefix_overrides_work_bidirectionally_under_root_mount() -> Result<(), String> {
         let mounts = vec![mount("/CloudNAS", "/", true)];
-        let overrides = parse_prefix_overrides("/CloudNAS/115=>/media/115");
+        let overrides = parse_prefix_overrides("/CloudNAS/115=>/media/115")?;
         assert_eq!(
             PathResolver::cloud_path_to_server_paths("/115/Movies/a.mkv", &mounts, &overrides),
             vec!["/media/115/Movies/a.mkv"]
@@ -443,7 +471,7 @@ mod tests {
 
         let nested_mounts = vec![mount("/mnt/cd", "/", true)];
         let nested_overrides =
-            parse_prefix_overrides("/mnt/cd=>/media\n/mnt/cd/115=>/media/fast115\n");
+            parse_prefix_overrides("/mnt/cd=>/media\n/mnt/cd/115=>/media/fast115\n")?;
         assert_eq!(
             PathResolver::cloud_path_to_server_paths(
                 "/115/Movies/a.mkv",
@@ -460,6 +488,7 @@ mod tests {
             ),
             Some("/115/Movies/a.mkv".into())
         );
+        Ok(())
     }
 
     #[test]

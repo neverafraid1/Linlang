@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{DirectLinkConfig, DirectLinkContext, DirectLinkRequestType, Redirect, ResolverResult};
 
 const MAX_ENTRIES: usize = 2048;
-const TRANSIENT_FAILURE_TTL: Duration = Duration::from_secs(5);
+const FAILURE_TTL: Duration = Duration::from_secs(5);
 
 pub(super) fn clamped_ttl(config: &DirectLinkConfig, ttl: Option<u64>) -> u64 {
     ttl.unwrap_or(config.default_cache_ttl_seconds)
@@ -28,6 +28,9 @@ pub(super) fn fallback_negative_ttl(config: &DirectLinkConfig) -> Duration {
 pub(super) struct CacheKey {
     pub user_id: Uuid,
     item_id: Option<i64>,
+    content_revision: Option<i64>,
+    device_id: String,
+    is_lan: bool,
     path: String,
     request_type: DirectLinkRequestType,
     user_agent: Option<String>,
@@ -39,6 +42,11 @@ impl From<&DirectLinkContext> for CacheKey {
         Self {
             user_id: ctx.user_id,
             item_id: ctx.item_id,
+            // Range and PlaySessionId vary across aliases of one playback.
+            // Do not share a signed response across devices or file replacements.
+            content_revision: ctx.content_revision,
+            device_id: ctx.device_id.clone(),
+            is_lan: ctx.is_lan,
             path: ctx.path.clone(),
             request_type: ctx.request_type,
             user_agent: ctx.user_agent.clone(),
@@ -174,17 +182,18 @@ impl CacheState {
         self.insert_negative(key, Ok(None), ttl, now);
     }
 
-    fn record_transient_failure(
+    fn record_failure(
         &mut self,
         key: CacheKey,
-        allow_fallback: bool,
+        config: &DirectLinkConfig,
         message: String,
         now: Instant,
     ) {
-        if !allow_fallback {
+        if !config.allow_fallback {
             return;
         }
-        self.insert_negative(key, Err(message), TRANSIENT_FAILURE_TTL, now);
+        let ttl = FAILURE_TTL.min(Duration::from_secs(config.max_cache_ttl_seconds));
+        self.insert_negative(key, Err(message), ttl, now);
     }
 }
 
@@ -281,12 +290,7 @@ impl Cache {
                             state.insert_fallback(leader.key.clone(), config, now);
                         }
                         Err(message) => {
-                            state.record_transient_failure(
-                                leader.key.clone(),
-                                config.allow_fallback,
-                                message.clone(),
-                                now,
-                            );
+                            state.record_failure(leader.key.clone(), config, message.clone(), now);
                         }
                     }
                 }
@@ -308,6 +312,9 @@ mod tests {
         CacheKey {
             user_id: Uuid::nil(),
             item_id: Some(id),
+            content_revision: Some(0),
+            device_id: "device-1".into(),
+            is_lan: false,
             path: "/media/movie.mkv".into(),
             request_type: DirectLinkRequestType::Stream,
             user_agent: Some("player".into()),
@@ -379,6 +386,18 @@ mod tests {
         state.insert(key(1), redirect(60), now);
         for other in [
             key(2),
+            CacheKey {
+                device_id: "device-2".into(),
+                ..key(1)
+            },
+            CacheKey {
+                content_revision: Some(1),
+                ..key(1)
+            },
+            CacheKey {
+                is_lan: true,
+                ..key(1)
+            },
             CacheKey {
                 path: "/other".into(),
                 ..key(1)
@@ -464,10 +483,27 @@ mod tests {
         );
 
         // 2. Transient failure caches for 5s ONLY when allow_fallback == true.
-        state.record_transient_failure(key(11), false, "Resolver request timed out".into(), now);
+        let blocked = DirectLinkConfig {
+            allow_fallback: false,
+            ..DirectLinkConfig::default()
+        };
+        state.record_failure(key(11), &blocked, "Resolver request timed out".into(), now);
         assert!(state.lookup_cached(&key(11), now).is_none());
 
-        state.record_transient_failure(key(11), true, "Resolver request timed out".into(), now);
+        state.record_failure(key(11), &cfg_disabled, "down".into(), now);
+        assert!(state.lookup_cached(&key(11), now).is_none());
+        let short = DirectLinkConfig {
+            default_cache_ttl_seconds: 1,
+            max_cache_ttl_seconds: 2,
+            ..DirectLinkConfig::default()
+        };
+        state.record_failure(key(11), &short, "down".into(), now);
+        assert!(
+            state
+                .lookup_cached(&key(11), now + Duration::from_secs(2))
+                .is_none()
+        );
+        state.record_failure(key(11), &cfg_300, "Resolver request timed out".into(), now);
         assert!(matches!(
             state.lookup_cached(&key(11), now + Duration::from_secs(4)),
             Some(Err(msg)) if msg == "Resolver request timed out"
@@ -481,7 +517,7 @@ mod tests {
         // 3. `clear()` evicts both positive and negative entries simultaneously.
         state.insert(key(1), redirect(120), now);
         state.insert_fallback(key(2), &cfg_300, now);
-        state.record_transient_failure(key(3), true, "down".into(), now);
+        state.record_failure(key(3), &cfg_300, "down".into(), now);
         assert_eq!(state.entries.len(), 1);
         assert_eq!(state.negative_entries.len(), 2);
         state.clear();

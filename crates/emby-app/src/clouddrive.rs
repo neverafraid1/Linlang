@@ -7,7 +7,7 @@ pub struct CloudDriveObserver<'a>(pub &'a CloudDriveService);
 
 impl DirectPlayObserver for CloudDriveObserver<'_> {
     fn mark_direct(&self, session_id: &str, local_media_path: &str) {
-        self.0.spawn_mark_direct(session_id, local_media_path, true);
+        self.0.mark_direct(session_id, local_media_path, true);
     }
 }
 

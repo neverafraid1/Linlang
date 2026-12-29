@@ -128,7 +128,10 @@ fn only_embedded_subtitles_need_the_mount_guard() {
 async fn clouddrive_subtitle_guard_fails_closed_on_cold_error() {
     let cd = emby_clouddrive::CloudDriveService::new(Default::default());
     // 1. Unconfigured CloudDrive2 -> allows local embedded subtitle extraction.
-    assert!(!cd.is_managed_media_path("/srv/local/Movie.mkv").await);
+    assert_eq!(
+        cd.is_managed_media_path("/srv/local/Movie.mkv").await,
+        Ok(false)
+    );
 
     // 2. Configured CloudDrive2 with unreachable gRPC on cold start (no prior mounts):
     //    must fail closed (`true`) rather than pulling multi-GB files over FUSE.
@@ -145,7 +148,11 @@ async fn clouddrive_subtitle_guard_fails_closed_on_cold_error() {
         cd.is_managed_media_path("/CloudNAS/115/Movie.mkv"),
         cd.is_managed_media_path("/CloudNAS/115/Other.mkv"),
     );
-    assert!(c1 && c2, "cold-boot CD2 error must fail closed");
+    assert_eq!(
+        (c1, c2),
+        (Ok(true), Ok(true)),
+        "cold-boot CD2 error must fail closed"
+    );
 }
 
 #[test]

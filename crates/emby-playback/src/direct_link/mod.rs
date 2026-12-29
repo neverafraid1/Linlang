@@ -30,6 +30,8 @@ pub use crate::delivery::DirectLinkRequestType;
 pub struct DirectLinkContext {
     pub request_type: DirectLinkRequestType,
     pub item_id: Option<i64>,
+    /// Local version identity for the cache, never forwarded to the resolver.
+    pub content_revision: Option<i64>,
     pub item_name: Option<String>,
     pub library_id: Option<i64>,
     pub user_id: uuid::Uuid,

@@ -12,7 +12,8 @@ use chrono::Utc;
 use crate::{
     client::CloudDriveClient,
     config::CloudDriveConfig,
-    models::{DirectPlaybackResultDto, PrefetchStatusDto},
+    grpc_web::GrpcWebError,
+    models::PrefetchStatusDto,
     path::PathFormat,
     proto::{ByteRange, PrefetchFileRangesRequest},
 };
@@ -162,9 +163,9 @@ impl NextHint {
         true
     }
 
-    fn failed(&mut self) {
+    fn finish(&mut self, error: Option<&GrpcWebError>) {
         if let Self::InFlight(remaining) = *self {
-            *self = if remaining > 1 {
+            *self = if remaining > 1 && error.is_some_and(GrpcWebError::is_transient) {
                 Self::Ready(remaining - 1)
             } else {
                 Self::Done
@@ -240,12 +241,6 @@ impl PrefetchState {
         self.instances
             .get_mut(key)
             .filter(|inst| inst.generation == generation)
-    }
-
-    fn remove_instance_if_current(&mut self, key: &PlaybackInstanceKey, generation: u64) {
-        if self.is_current_instance(key, generation) {
-            self.instances.remove(key);
-        }
     }
 
     fn record(&mut self, entry: String) {
@@ -402,7 +397,6 @@ impl PrefetchState {
     }
 
     fn drain_all_cloud_paths(&mut self) -> Vec<String> {
-        self.direct.clear();
         let mut seen = HashSet::new();
         let mut clouds = Vec::new();
         for (_, inst) in self.instances.drain() {
@@ -486,30 +480,6 @@ impl PlaybackPrefetchService {
         Some(guard.release_session_instances(auth_session_id, Some(&canon)))
     }
 
-    pub async fn mark_direct(
-        &self,
-        client: Option<&CloudDriveClient>,
-        auth_session_id: &str,
-        server_path: &str,
-        direct: bool,
-    ) -> DirectPlaybackResultDto {
-        let Some(released) = self.begin_mark_direct(auth_session_id, server_path, direct) else {
-            return DirectPlaybackResultDto {
-                accepted: false,
-                direct,
-                error: Some("Path is required.".into()),
-            };
-        };
-        if let Some(client) = client {
-            self.complete_stopped(client, released).await;
-        }
-        DirectPlaybackResultDto {
-            accepted: true,
-            direct,
-            error: None,
-        }
-    }
-
     /// Synchronously register a playback start before spawning any async RPC,
     /// guaranteeing deterministic ordering against a subsequent Stop.
     pub(crate) fn begin_start(
@@ -543,6 +513,38 @@ impl PlaybackPrefetchService {
         })
     }
 
+    // Playing and progress-only clients share the same resolve and attachment
+    // rules. Stop, PlaybackDirect and reload all remove the active generation.
+    async fn resolve_active(
+        &self,
+        client: &CloudDriveClient,
+        key: &PlaybackInstanceKey,
+        generation: u64,
+        path: &str,
+    ) -> Option<(String, i64)> {
+        if !self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_current_instance(key, generation)
+        {
+            return None;
+        }
+        let resolved = client.resolve_path(path).await;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let inst = guard.current_instance_mut(key, generation)?;
+        let Some(cloud_path) = resolved.cloud_path.filter(|_| resolved.found) else {
+            // Repeated Playing may still own a reader from its first successful resolve.
+            if inst.cloud_path.is_none() {
+                guard.instances.remove(key);
+            }
+            return None;
+        };
+        inst.cloud_path = Some(cloud_path.clone());
+        inst.last_seen = Instant::now();
+        Some((cloud_path, resolved.size))
+    }
+
     pub(crate) async fn complete_start(
         &self,
         client: &CloudDriveClient,
@@ -554,30 +556,12 @@ impl PlaybackPrefetchService {
                 .await;
         }
 
-        let resolved = client.resolve_path(&token.canon_path).await;
-        let Some(cloud_path) = resolved.cloud_path.filter(|_| resolved.found) else {
-            // Remove unresolved instance if still same generation so failed resolves don't linger.
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.remove_instance_if_current(&token.key, token.generation);
+        let Some((cloud_path, size)) = self
+            .resolve_active(client, &token.key, token.generation, &token.canon_path)
+            .await
+        else {
             return;
         };
-
-        // Attach resolved cloud_path ONLY if this instance was not stopped or marked direct while resolving.
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            if guard.is_direct(&token.key.auth_session_id, &token.canon_path, now) {
-                guard.remove_instance_if_current(&token.key, token.generation);
-                guard.direct_skips += 1;
-                guard.record(format!("skip start (client-direct) {}", token.canon_path));
-                return;
-            }
-            let Some(inst) = guard.current_instance_mut(&token.key, token.generation) else {
-                return;
-            };
-            inst.cloud_path = Some(cloud_path.clone());
-            inst.last_seen = now;
-        }
 
         let path_lock = self.lock_for_cloud_path(&cloud_path);
         let _path_guard = path_lock.lock().await;
@@ -593,7 +577,7 @@ impl PlaybackPrefetchService {
         let head = head_bytes(cfg);
         let request = PrefetchFileRangesRequest {
             path: cloud_path.clone(),
-            ranges: build_start_ranges(resolved.size, head),
+            ranges: build_start_ranges(size, head),
             priority: PrefetchFileRangesRequest::PRIORITY_HIGH,
             ttl_seconds: HINT_TTL_SECONDS,
             replace_existing: true,
@@ -675,9 +659,14 @@ impl PlaybackPrefetchService {
 
         let inst = guard.instances.get_mut(&key)?;
         inst.last_seen = now;
+        // An existing unresolved instance already has a resolver in flight.
+        // Heartbeats touch it without sending a competing FindFileByPath.
+        if same_existing && inst.cloud_path.is_none() {
+            return None;
+        }
         let generation = inst.generation;
         let trigger_next_hint = past_threshold && inst.next_hint.begin();
-        if inst.cloud_path.is_some() && !trigger_next_hint && released_previous_cloud.is_none() {
+        if same_existing && !trigger_next_hint {
             return None;
         }
 
@@ -705,25 +694,12 @@ impl PlaybackPrefetchService {
         let cloud_path = match action.cached_cloud_path {
             Some(path) => path,
             None => {
-                let resolved = client.resolve_path(&action.canon_path).await;
-                let Some(path) = resolved.cloud_path.filter(|_| resolved.found) else {
-                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                        if action.trigger_next_hint {
-                            inst.next_hint.failed();
-                        }
-                        if inst.cloud_path.is_none() {
-                            guard.instances.remove(&action.key);
-                        }
-                    }
+                let Some((path, _)) = self
+                    .resolve_active(client, &action.key, action.generation, &action.canon_path)
+                    .await
+                else {
                     return;
                 };
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(inst) = guard.current_instance_mut(&action.key, action.generation) else {
-                    return;
-                };
-                inst.cloud_path = Some(path.clone());
-                inst.last_seen = Instant::now();
                 path
             }
         };
@@ -732,17 +708,13 @@ impl PlaybackPrefetchService {
             return;
         }
 
-        let finish_attempt = |err: Option<String>| {
+        let finish_attempt = |error: Option<GrpcWebError>| {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(inst) = guard.current_instance_mut(&action.key, action.generation) {
-                if err.is_none() {
-                    inst.next_hint = NextHint::Done;
-                } else {
-                    inst.next_hint.failed();
+                inst.next_hint.finish(error.as_ref());
+                if let Some(error) = error {
+                    guard.last_error = Some(format!("prefetch next: {error}"));
                 }
-            }
-            if let Some(message) = err {
-                guard.last_error = Some(message);
             }
         };
 
@@ -786,7 +758,7 @@ impl PlaybackPrefetchService {
             .await;
 
         if let Err(error) = stream_res {
-            finish_attempt(Some(format!("prefetch next: {error}")));
+            finish_attempt(Some(error));
             return;
         }
 
@@ -833,7 +805,7 @@ impl PlaybackPrefetchService {
                 guard.record(format!("next {next_path}"));
             }
             Err(error) => {
-                finish_attempt(Some(format!("prefetch next: {error}")));
+                finish_attempt(Some(error));
             }
         }
     }
@@ -983,13 +955,17 @@ mod tests {
     };
 
     #[test]
-    fn only_failed_hints_can_retry_and_the_budget_is_finite() {
+    fn only_transient_hint_failures_can_retry_and_the_budget_is_finite() {
         let mut hint = super::NextHint::Ready(3);
         for _ in 0..3 {
             assert!(hint.begin());
             assert!(!hint.begin());
-            hint.failed();
+            hint.finish(Some(&GrpcWebError::Timeout("timed out".into())));
         }
+        assert!(!hint.begin());
+        let mut hint = super::NextHint::Ready(3);
+        assert!(hint.begin());
+        hint.finish(Some(&GrpcWebError::Framing("missing status".into())));
         assert!(!hint.begin());
     }
 
@@ -1240,7 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_mark_direct_detaches_active_start_before_slow_reader_cleanup() {
+    async fn mark_direct_detaches_active_start_before_slow_reader_cleanup() {
         let state = base_state();
         let cloud_path = "/115/Movies/Race.mkv";
         state.files.lock().unwrap().push(MockCloudFile {
@@ -1250,7 +1226,7 @@ mod tests {
             is_dir: false,
             cloud_api: None,
         });
-        state.cancel_delay_ms.store(300, Ordering::SeqCst);
+        state.cancel_pause.arm();
         let server = MockServer::start(state.clone()).await;
         let service = crate::CloudDriveService::new(CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
@@ -1275,16 +1251,17 @@ mod tests {
             assert!(guard.instances.contains_key(&key));
         }
 
-        let started = Instant::now();
-        service.spawn_mark_direct("session", path, true);
-        assert!(started.elapsed() < Duration::from_millis(100));
+        let result = service.mark_direct("session", path, true);
+        assert!(result.accepted && result.direct);
+        state.cancel_pause.wait_for_call().await;
         assert_eq!(service.prefetch_status().direct_paths, 1);
         assert!(snap.prefetch.state.lock().unwrap().instances.is_empty());
         assert!(state.closed_readers.lock().unwrap().is_empty());
 
+        state.cancel_pause.resume();
         tokio::time::timeout(Duration::from_secs(3), async {
             while service.prefetch_status().readers_closed == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -1326,8 +1303,11 @@ mod tests {
             .await;
 
         // Session B declares client-direct playback on the same file
-        let res = svc.mark_direct(Some(&client), "sess-B", path, true).await;
-        assert!(res.accepted && res.direct);
+        assert!(
+            svc.begin_mark_direct("sess-B", path, true)
+                .unwrap()
+                .is_empty()
+        );
         // MUST NOT cancel/close Session A's reader!
         assert!(
             state.closed_readers.lock().unwrap().is_empty(),
@@ -1360,6 +1340,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabling_prefetch_releases_live_readers_and_cancels_pending_starts() {
+        let state = base_state();
+        let path = "/CloudNAS/115/Movies/Race.mkv";
+        let cloud = "/115/Movies/Race.mkv";
+        state.files.lock().unwrap().push(MockCloudFile {
+            name: "Race.mkv".into(),
+            full_path: cloud.into(),
+            size: 50 * 1024 * 1024,
+            is_dir: false,
+            cloud_api: None,
+        });
+        let server = MockServer::start(state.clone()).await;
+        let mut cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_playback_prefetch: true,
+            ..Default::default()
+        };
+        let service = crate::CloudDriveService::new(cfg.clone());
+        let snap = service.snapshot();
+        let client = snap.client.as_ref().unwrap();
+        snap.prefetch
+            .on_playback_start(client, &cfg, PlaybackInstanceKey::new("live", None), path)
+            .await;
+        let pending = snap
+            .prefetch
+            .begin_start(&cfg, PlaybackInstanceKey::new("pending", None), path)
+            .unwrap();
+        state.cancel_pause.arm();
+        cfg.enable_playback_prefetch = false;
+        service.reconfigure(cfg);
+        state.cancel_pause.wait_for_call().await;
+        assert!(snap.prefetch.state.lock().unwrap().instances.is_empty());
+        state.cancel_pause.resume();
+        snap.prefetch
+            .complete_start(client, &snap.config, pending)
+            .await;
+        service.spawn_playback_start("disabled".into(), None, path.into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while service.prefetch_status().readers_closed == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.closed_readers.lock().unwrap().as_slice(), &[cloud]);
+        assert_eq!(state.prefetches.lock().unwrap().len(), 1);
+        assert_eq!(state.find_file_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn fast_stop_during_resolve_cancels_start_and_fast_restart_prevents_stale_close() {
         let state = base_state();
         state.files.lock().unwrap().push(MockCloudFile {
@@ -1369,7 +1398,7 @@ mod tests {
             is_dir: false,
             cloud_api: None,
         });
-        state.find_file_delay_ms.store(80, Ordering::SeqCst);
+        state.find_file_pause.arm();
         let server = MockServer::start(state.clone()).await;
         let cfg = CloudDriveConfig {
             cloud_drive_url: server.url.clone(),
@@ -1390,9 +1419,18 @@ mod tests {
             let cfg = cfg.clone();
             async move { svc.complete_start(&client, &cfg, start_tok).await }
         });
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        state.find_file_pause.wait_for_call().await;
+        assert!(
+            svc.begin_progress(&cfg, fast_key.clone(), path, 10, Some(100))
+                .is_none()
+        );
+        assert!(
+            svc.begin_progress(&cfg, fast_key.clone(), path, 95, Some(100))
+                .is_none()
+        );
         let released = svc.begin_stopped(&fast_key, Some(path));
         assert!(released.is_empty());
+        state.find_file_pause.resume();
         start_handle.await.unwrap();
         assert!(
             state.prefetches.lock().unwrap().is_empty(),
@@ -1405,8 +1443,7 @@ mod tests {
 
         // 2. Fast restart: cancel_file_prefetch is slow; new playback starts during cancel ->
         //    stale stop must NOT call CloseFileReader!
-        state.find_file_delay_ms.store(0, Ordering::SeqCst);
-        state.cancel_delay_ms.store(80, Ordering::SeqCst);
+        state.cancel_pause.arm();
         let k1 = PlaybackInstanceKey::new("sess-1", Some("p1"));
         svc.on_playback_start(&client, &cfg, k1.clone(), path).await;
 
@@ -1417,10 +1454,22 @@ mod tests {
             let client = Arc::clone(&client);
             async move { svc.complete_stopped(&client, released).await }
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // New session starts while old cancel is in-flight
+        state.cancel_pause.wait_for_call().await;
+        // The restarted session attaches its cloud path before waiting for the old cancellation.
         let k2 = PlaybackInstanceKey::new("sess-2", Some("p2"));
-        svc.on_playback_start(&client, &cfg, k2.clone(), path).await;
+        let mut restart = std::pin::pin!(svc.on_playback_start(&client, &cfg, k2.clone(), path));
+        tokio::select! {
+            _ = &mut restart => panic!("restart must wait for the active cancellation"),
+            _ = async {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                while !svc.state.lock().unwrap().has_active_cloud_ref("/115/Movies/Race.mkv") {
+                    assert!(tokio::time::Instant::now() < deadline);
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        state.cancel_pause.resume();
+        restart.await;
         stop_handle.await.unwrap();
         assert!(
             state.closed_readers.lock().unwrap().is_empty(),
@@ -1507,7 +1556,11 @@ mod tests {
         let path = "/CloudNAS/115/Movies/Movie.mkv";
         svc.on_playback_start(&client, &cfg, key.clone(), path)
             .await;
-        svc.on_playback_start(&client, &cfg, key, path).await;
+        // A duplicate Playing can fail to resolve. Stop must still release the
+        // live reader previously attached to this same playback instance.
+        state.files.lock().unwrap().clear();
+        svc.on_playback_start(&client, &cfg, key.clone(), path)
+            .await;
 
         assert!(
             state.cancelled_prefetches.lock().unwrap().is_empty(),
@@ -1516,6 +1569,12 @@ mod tests {
         assert!(
             state.closed_readers.lock().unwrap().is_empty(),
             "duplicate Playing for same file must not close active reader mid-stream"
+        );
+        svc.on_playback_stopped(Some(&client), &key, Some(path))
+            .await;
+        assert_eq!(
+            state.closed_readers.lock().unwrap().as_slice(),
+            &["/115/Movies/Movie.mkv"]
         );
     }
 }

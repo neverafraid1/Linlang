@@ -139,7 +139,6 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
 
 pub(crate) async fn serve_local_media(
     path: &str,
-    file_size: u64,
     content_type: &str,
     headers: HeaderMap,
     disposition: Option<String>,
@@ -147,11 +146,24 @@ pub(crate) async fn serve_local_media(
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use tokio_util::io::ReaderStream;
 
-    let plan = match RangePlan::from_headers(&headers, file_size) {
+    // Derive the response length from the opened file. A scanner or another
+    // process can replace the directory entry while the request is in flight.
+    let mut options = tokio::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options.open(path).await.map_err(|e| ("open", e))?;
+    let metadata = file.metadata().await.map_err(|e| ("metadata", e))?;
+    if !metadata.is_file() {
+        return Err((
+            "open",
+            std::io::Error::new(ErrorKind::NotFound, "No regular media file"),
+        ));
+    }
+    let plan = match RangePlan::from_headers(&headers, metadata.len()) {
         Ok(plan) => plan,
         Err(error) => return Ok(error.into_response()),
     };
-    let mut file = tokio::fs::File::open(path).await.map_err(|e| ("open", e))?;
     if let Some(start) = plan.start {
         file.seek(std::io::SeekFrom::Start(start))
             .await
@@ -182,11 +194,22 @@ pub(crate) async fn relay_remote_media(
     fallback_content_type: &str,
     headers: HeaderMap,
     disposition: Option<String>,
+    head: bool,
 ) -> Response {
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    match relay.relay(url, range_header).await {
+    match relay.relay(url, range_header, head).await {
         Ok(remote) => {
-            let status = StatusCode::from_u16(remote.status).unwrap_or(StatusCode::OK);
+            let status = StatusCode::from_u16(remote.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                // Preserve the authoritative length without echoing a provider error document.
+                let mut response = Response::builder().status(status);
+                if let Some(range) = remote.content_range {
+                    response = response.header(header::CONTENT_RANGE, range);
+                }
+                return response
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
+            }
             let content_type = if remote.content_type.trim().is_empty() {
                 fallback_content_type.to_string()
             } else {
@@ -206,7 +229,11 @@ pub(crate) async fn relay_remote_media(
                 builder = builder.header(header::CONTENT_RANGE, range);
             }
             builder
-                .body(Body::from_stream(remote.stream))
+                .body(if head {
+                    Body::empty()
+                } else {
+                    Body::from_stream(remote.stream)
+                })
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(_) => (StatusCode::BAD_GATEWAY, "Remote STRM source unavailable").into_response(),

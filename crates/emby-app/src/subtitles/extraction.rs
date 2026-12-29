@@ -61,7 +61,6 @@ pub async fn extract_embedded_subtitle_to_cache(
         row,
         "subtitles",
         format!("embedded-{index}.{extension}"),
-        format!("subtitle:{}:{}:{}", row.id, index, extension),
         move |input, temp_path| async move {
             let input = input.as_str();
             let temp_path = temp_path.as_path();
@@ -91,7 +90,6 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
     row: &DeliverySource,
     folder: &str,
     filename: String,
-    lock_key: String,
     extract: impl FnOnce(String, PathBuf) -> F + Send + 'static,
 ) -> AppResult<PathBuf> {
     let subtitle = folder == "subtitles";
@@ -109,8 +107,9 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
         )));
     }
     let dir = state.config.cache_dir.join(folder).join(row.id.to_string());
-    let output_path = dir.join(filename);
-    let cache_lock = state.media_extraction_lock(lock_key);
+    // A replacement at the same path may reuse the same stream index.
+    let output_path = dir.join(format!("{}-{filename}", row.content_revision));
+    let cache_lock = state.media_extraction_lock(output_path.to_string_lossy().into_owned());
     let cache_guard = cache_lock.lock_owned().await;
     match tokio::fs::metadata(&output_path).await {
         Ok(metadata) if metadata.len() > 0 => return Ok(output_path),
@@ -119,14 +118,14 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
         Err(error) => return Err(AppError::IoError(error)),
     }
 
-    if subtitle && state.delivery.managed_subtitle(row.library_id, input).await {
-        return Err(AppError::NotFound(
-            "Embedded subtitle extraction is disabled for CloudDrive2 and 302 direct-link mounts"
-                .into(),
-        ));
-    }
-    if subtitle && !tokio::fs::try_exists(input).await? {
-        return Err(AppError::NotFound("Subtitle source file not found".into()));
+    if subtitle {
+        state
+            .delivery
+            .check_subtitle_extraction(row.library_id, input)
+            .await?;
+        if !tokio::fs::try_exists(input).await? {
+            return Err(AppError::NotFound("Subtitle source file not found".into()));
+        }
     }
     let permit = state.acquire_media_extraction_permit().await?;
     let input = input.to_owned();

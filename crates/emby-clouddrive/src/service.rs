@@ -35,6 +35,7 @@ pub struct TestConnectionResult {
 /// HTTP client, and prefetch state never skew across live reloads.
 pub(crate) struct RuntimeSnapshot {
     pub(crate) config: CloudDriveConfig,
+    pub(crate) config_loaded: bool,
     pub(crate) client: Result<Arc<CloudDriveClient>, String>,
     pub(crate) prefetch: Arc<PlaybackPrefetchService>,
 }
@@ -63,6 +64,7 @@ impl CloudDriveService {
     /// A failed initial read disables the client and retains a non-secret
     /// diagnostic until a successful reconfiguration.
     pub fn from_initial_config(config: Result<CloudDriveConfig, &'static str>) -> Arc<Self> {
+        let config_loaded = config.is_ok();
         let (sanitized, initial_client) = match config {
             Ok(config) => {
                 let config = config.sanitized();
@@ -73,6 +75,7 @@ impl CloudDriveService {
         };
         let initial_snapshot = Arc::new(RuntimeSnapshot {
             config: sanitized,
+            config_loaded,
             client: initial_client,
             prefetch: Arc::new(PlaybackPrefetchService::new()),
         });
@@ -101,7 +104,7 @@ impl CloudDriveService {
     pub fn reconfigure(&self, config: CloudDriveConfig) {
         let sanitized = config.sanitized();
 
-        let retired = {
+        let (old, released) = {
             let _guard = self
                 .reconfigure_lock
                 .lock()
@@ -111,48 +114,44 @@ impl CloudDriveService {
                 && old.config.is_configured()
                 && old.config.connection_identity() == sanitized.connection_identity();
 
-            let next_client = if same_endpoint
+            let reuse_client = same_endpoint
                 && old.config.api_token == sanitized.api_token
                 && old.config.username == sanitized.username
-                && old.config.password == sanitized.password
-            {
+                && old.config.password == sanitized.password;
+            let next_client = if reuse_client {
                 old.client.clone()
             } else {
                 build_client(&sanitized)
             };
-            let (next_prefetch, retired) = if same_endpoint {
-                (Arc::clone(&old.prefetch), None)
-            } else {
-                let old_clouds = old.prefetch.drain_all_cloud_paths();
-                let cleanup = match (&old.client, old_clouds.is_empty()) {
-                    (Ok(old_client), false) => Some((
-                        Arc::clone(&old.prefetch),
-                        Arc::clone(old_client),
-                        old_clouds,
-                    )),
-                    _ => None,
-                };
-                (Arc::new(PlaybackPrefetchService::new()), cleanup)
-            };
-
+            let retire_readers = !reuse_client
+                || (old.config.enable_playback_prefetch && !sanitized.enable_playback_prefetch);
+            // A reader belongs to a CloudDrive server and cloud path. Reuse
+            // its path locks across credential, mapping and prefetch changes.
+            let same_server = old.config.cloud_drive_url == sanitized.cloud_drive_url;
             let next_snapshot = Arc::new(RuntimeSnapshot {
                 config: sanitized,
+                config_loaded: true,
                 client: next_client,
-                prefetch: next_prefetch,
+                prefetch: if same_server {
+                    Arc::clone(&old.prefetch)
+                } else {
+                    Arc::new(PlaybackPrefetchService::new())
+                },
             });
-            self.snapshot_tx.send_replace(next_snapshot);
-            retired
+            let mut released = Vec::new();
+            // Pair publication and detachment with the watch borrow held by
+            // begin_start/progress. An old caller cannot attach after draining.
+            self.snapshot_tx.send_modify(|snapshot| {
+                if retire_readers {
+                    released = old.prefetch.drain_all_cloud_paths();
+                }
+                *snapshot = next_snapshot;
+            });
+            (old, released)
         };
 
-        // Release any active cloud readers from the previous CloudDrive2 instance
-        // using the OLD client so they are never sent to the newly configured server.
-        if let Some((old_prefetch, old_client, old_clouds)) = retired
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                old_prefetch.complete_stopped(&old_client, old_clouds).await;
-            });
-        }
+        // Old readers must be closed with the old server and credentials.
+        Self::spawn_cleanup(old, released);
     }
 
     pub fn start_monitor(
@@ -203,11 +202,14 @@ impl CloudDriveService {
         }
     }
 
-    pub async fn is_managed_media_path(&self, path: &str) -> bool {
+    /// A valid but empty configuration allows local files. With a working
+    /// client, unknown mounts stay guarded by the client's discovery policy.
+    pub async fn is_managed_media_path(&self, path: &str) -> Result<bool, &'static str> {
         let snap = self.snapshot();
         match &snap.client {
-            Ok(client) => client.manages_path(path).await,
-            Err(_) => snap.config.is_configured(),
+            Ok(client) => Ok(client.manages_path(path).await),
+            Err(_) if snap.config_loaded && !snap.config.is_configured() => Ok(false),
+            Err(_) => Err("CloudDrive2 configuration is unavailable"),
         }
     }
 
@@ -266,27 +268,30 @@ impl CloudDriveService {
         }
     }
 
-    pub async fn mark_direct(
+    /// Publish session intent before the HTTP response. Once detached, reader
+    /// cleanup belongs to the service even when the client disconnects.
+    pub fn mark_direct(
         &self,
         auth_session_id: &str,
         server_path: &str,
         direct: bool,
     ) -> DirectPlaybackResultDto {
-        let snap = self.snapshot();
-        let client = snap.client.as_deref().ok();
-        snap.prefetch
-            .mark_direct(client, auth_session_id, server_path, direct)
-            .await
-    }
-
-    /// Make the marker visible before a redirect returns, without waiting for reader RPCs.
-    pub fn spawn_mark_direct(&self, auth_session_id: &str, server_path: &str, direct: bool) {
-        let snap = self.snapshot();
-        if let Some(released) =
-            snap.prefetch
-                .begin_mark_direct(auth_session_id, server_path, direct)
-        {
-            Self::spawn_cleanup(snap, released);
+        let snap = self.snapshot_tx.borrow();
+        let Some(released) = snap
+            .prefetch
+            .begin_mark_direct(auth_session_id, server_path, direct)
+        else {
+            return DirectPlaybackResultDto {
+                accepted: false,
+                direct,
+                error: Some("Path is required.".into()),
+            };
+        };
+        Self::spawn_cleanup(Arc::clone(&snap), released);
+        DirectPlaybackResultDto {
+            accepted: true,
+            direct,
+            error: None,
         }
     }
 
@@ -298,7 +303,7 @@ impl CloudDriveService {
         play_session_id: Option<String>,
         server_path: String,
     ) {
-        let snap = self.snapshot();
+        let snap = self.snapshot_tx.borrow();
         if !snap.config.enable_playback_prefetch || !snap.config.is_configured() {
             return;
         }
@@ -309,6 +314,7 @@ impl CloudDriveService {
         let Some(token) = snap.prefetch.begin_start(&snap.config, key, &server_path) else {
             return;
         };
+        let snap = Arc::clone(&snap);
         tokio::spawn(async move {
             snap.prefetch
                 .complete_start(&client, &snap.config, token)
@@ -326,7 +332,7 @@ impl CloudDriveService {
         position_ticks: i64,
         run_time_ticks: Option<i64>,
     ) {
-        let snap = self.snapshot();
+        let snap = self.snapshot_tx.borrow();
         if !snap.config.enable_playback_prefetch || !snap.config.is_configured() {
             return;
         }
@@ -343,6 +349,7 @@ impl CloudDriveService {
         ) else {
             return;
         };
+        let snap = Arc::clone(&snap);
         tokio::spawn(async move {
             snap.prefetch
                 .complete_progress(&client, &snap.config, action)
@@ -358,10 +365,10 @@ impl CloudDriveService {
         play_session_id: Option<String>,
         server_path: Option<String>,
     ) {
-        let snap = self.snapshot();
+        let snap = self.snapshot_tx.borrow();
         let key = PlaybackInstanceKey::new(auth_session_id, play_session_id.as_deref());
         let released = snap.prefetch.begin_stopped(&key, server_path.as_deref());
-        Self::spawn_cleanup(snap, released);
+        Self::spawn_cleanup(Arc::clone(&snap), released);
     }
 
     fn spawn_cleanup(snap: Arc<RuntimeSnapshot>, released: Vec<String>) {
@@ -467,7 +474,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !service.monitor_status().connected {
             assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
 
         let mut disabled = live_cfg.clone();
@@ -477,7 +484,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while service.monitor_status().connected || service.monitor_status().running {
             assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
 
         assert_eq!(service.get_path_mappings().await.mappings.len(), 1);
@@ -555,7 +562,7 @@ mod tests {
                 tokio::time::Instant::now() < start_deadline,
                 "expected Server A prefetch start to complete"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
         assert_eq!(state_a.prefetches.lock().unwrap().len(), 1);
 
@@ -574,7 +581,7 @@ mod tests {
                 tokio::time::Instant::now() < deadline,
                 "expected old Server A reader to be closed on endpoint switch"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
         assert_eq!(
             state_a.closed_readers.lock().unwrap().as_slice(),
@@ -582,12 +589,12 @@ mod tests {
         );
 
         // Stopping the old session after switch MUST NOT send Server A's path to Server B!
-        service.spawn_playback_stopped(
-            "sess-1".into(),
-            Some("play-1".into()),
-            Some("/CloudNAS/115/Movies/A.mkv".into()),
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let key = PlaybackInstanceKey::new("sess-1", Some("play-1"));
+        let paths = service
+            .snapshot()
+            .prefetch
+            .begin_stopped(&key, Some("/CloudNAS/115/Movies/A.mkv"));
+        assert!(paths.is_empty());
         assert!(
             state_b.cancelled_prefetches.lock().unwrap().is_empty()
                 && state_b.closed_readers.lock().unwrap().is_empty(),

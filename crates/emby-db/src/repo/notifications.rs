@@ -1,11 +1,11 @@
 //! Persistence for Emby-compatible notification / webhook subscriptions.
 
-use crate::error::DbResult;
-use chrono::Utc;
+use crate::error::{DbError, DbResult};
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    sea_query::{Expr, OnConflict},
+    sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -18,8 +18,10 @@ use crate::{
 };
 
 #[derive(Debug, Clone)]
-pub struct UpsertUserNotification {
+pub struct SaveUserNotification {
     pub id: Uuid,
+    /// None creates a new ID. Edits must match the row used to resolve secrets.
+    pub expected_updated_at: Option<DateTime<Utc>>,
     pub notifier_key: String,
     pub friendly_name: String,
     pub enabled: bool,
@@ -95,12 +97,9 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<UserNotificat
     Ok(row.map(model_to_row))
 }
 
-pub async fn upsert(
-    pool: &PgPool,
-    entry: &UpsertUserNotification,
-) -> DbResult<UserNotificationRow> {
+pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserNotificationRow> {
     let model = ActiveModel {
-        id: Set(entry.id),
+        id: NotSet,
         notifier_key: Set(entry.notifier_key.clone()),
         friendly_name: Set(entry.friendly_name.clone()),
         enabled: Set(entry.enabled),
@@ -116,29 +115,30 @@ pub async fn upsert(
         created_at: NotSet,
         updated_at: NotSet,
     };
-    let saved = UserNotifications::insert(model)
-        .on_conflict(
-            OnConflict::column(Column::Id)
-                .update_columns([
-                    Column::NotifierKey,
-                    Column::FriendlyName,
-                    Column::Enabled,
-                    Column::UserId,
-                    Column::UserIds,
-                    Column::DeviceIds,
-                    Column::LibraryIds,
-                    Column::EventIds,
-                    Column::IsSelfNotification,
-                    Column::GroupItems,
-                    Column::Options,
-                    Column::CustomHeaders,
-                ])
-                .value(Column::UpdatedAt, Expr::current_timestamp())
-                .to_owned(),
-        )
-        .exec_with_returning(&orm_db(pool))
+    let db = orm_db(pool);
+    let saved = if let Some(expected) = entry.expected_updated_at {
+        UserNotifications::update_many()
+            .filter(Column::Id.eq(entry.id))
+            .filter(Column::UpdatedAt.eq(expected))
+            .set(model)
+            .col_expr(
+                Column::UpdatedAt,
+                Expr::cust("GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')"),
+            )
+            .exec_with_returning(&db)
+            .await
+            .map_err(orm_err)?
+            .pop()
+            .ok_or_else(|| DbError::Conflict("Webhook was changed or deleted".into()))?
+    } else {
+        UserNotifications::insert(ActiveModel {
+            id: Set(entry.id),
+            ..model
+        })
+        .exec_with_returning(&db)
         .await
-        .map_err(orm_err)?;
+        .map_err(orm_err)?
+    };
     Ok(model_to_row(saved))
 }
 

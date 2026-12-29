@@ -1,9 +1,9 @@
 //! Webhook configuration cache, URL/header security validation, GroupItems
 //! batching, per-endpoint FIFO ordered HTTP delivery, retries, and ring log.
 
-use crate::error::AppResult;
+use crate::error::{AppResult, transient_http_status, transient_http_transport};
 use crate::runtime::{LibraryEvents, RuntimeConfigStore};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use emby_core::webhook::{
     DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
     UserWebhookKind, WebhookEvent,
@@ -54,6 +54,7 @@ const FORBIDDEN_CUSTOM_HEADERS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct WebhookConfig {
     pub id: Uuid,
+    pub updated_at: DateTime<Utc>,
     pub friendly_name: String,
     pub enabled: bool,
     pub user_id: Option<Uuid>,
@@ -81,41 +82,57 @@ fn event_filter_dimensions(event_id: &str) -> (bool, bool) {
     (user_scoped, device_scoped)
 }
 
-impl WebhookConfig {
-    pub fn from_row(row: &UserNotificationRow) -> Option<Self> {
-        if !row.notifier_key.eq_ignore_ascii_case(NOTIFIER_KEY) {
-            return None;
-        }
-        let options = row.options.as_object();
-        let url = options
-            .and_then(|map| map.get("Url").or_else(|| map.get("url")))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())?
-            .to_string();
-        let enable_multipart_form_data = options
-            .and_then(|map| {
-                map.get("EnableMultipartFormData")
-                    .or_else(|| map.get("enableMultipartFormData"))
-            })
-            .map(|value| match value {
-                Value::Bool(b) => *b,
-                Value::String(s) => !s.eq_ignore_ascii_case("false"),
-                _ => true,
-            })
-            .unwrap_or(true);
-        let custom_headers = row
-            .custom_headers
-            .as_object()
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default();
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct StoredOptions {
+    #[serde(alias = "url")]
+    url: String,
+    #[serde(alias = "enableMultipartFormData", default = "default_multipart")]
+    enable_multipart_form_data: Value,
+}
 
-        Some(Self {
+fn default_multipart() -> Value {
+    Value::Bool(true)
+}
+
+impl WebhookConfig {
+    /// Validate one complete persisted endpoint before displaying it, copying
+    /// secrets on an edit, or publishing it to the delivery workers.
+    pub fn from_row(row: &UserNotificationRow) -> AppResult<Self> {
+        let invalid =
+            || crate::AppError::InternalError(format!("Invalid stored webhook {}", row.id));
+        if !row.options.is_object() {
+            return Err(invalid());
+        }
+        let options: StoredOptions =
+            serde_json::from_value(row.options.clone()).map_err(|_| invalid())?;
+        let url = options.url;
+        if row.notifier_key != NOTIFIER_KEY
+            || url.trim() != url
+            || validate_webhook_url(&url).is_err()
+            || row
+                .device_ids
+                .iter()
+                .chain(&row.event_ids)
+                .any(|v| v.trim().is_empty())
+        {
+            return Err(invalid());
+        }
+        let enable_multipart_form_data = match options.enable_multipart_form_data {
+            Value::Bool(value) => value,
+            Value::String(value) if value.eq_ignore_ascii_case("false") => false,
+            Value::String(value) if value.eq_ignore_ascii_case("true") => true,
+            _ => return Err(invalid()),
+        };
+        let custom_headers: HashMap<String, String> =
+            serde_json::from_value(row.custom_headers.clone()).map_err(|_| invalid())?;
+        if validate_custom_headers(&custom_headers).map_err(|_| invalid())? != custom_headers {
+            return Err(invalid());
+        }
+
+        Ok(Self {
             id: row.id,
+            updated_at: row.updated_at,
             friendly_name: row.friendly_name.clone(),
             enabled: row.enabled,
             user_id: row.user_id,
@@ -124,14 +141,12 @@ impl WebhookConfig {
                 .device_ids
                 .iter()
                 .map(|d| d.trim().to_ascii_lowercase())
-                .filter(|d| !d.is_empty())
                 .collect(),
             library_ids: row.library_ids.iter().copied().collect(),
             event_ids: row
                 .event_ids
                 .iter()
                 .map(|e| e.trim().to_ascii_lowercase())
-                .filter(|e| !e.is_empty())
                 .collect(),
             is_self_notification: row.is_self_notification,
             group_items: row.group_items,
@@ -166,10 +181,7 @@ impl WebhookConfig {
                 return false;
             }
         }
-        if let Some(ev_library_id) = library_id
-            && !self.library_ids.is_empty()
-            && !self.library_ids.contains(&ev_library_id)
-        {
+        if library_id.is_some_and(|id| !self.matches_library(id)) {
             return false;
         }
         let normalized_device = device_id
@@ -183,17 +195,61 @@ impl WebhookConfig {
                 .is_some_and(|ev_device| self.device_ids.contains(ev_device));
         !device_blocked
     }
+
+    fn matches_library(&self, library_id: i64) -> bool {
+        self.library_ids.is_empty() || self.library_ids.contains(&library_id)
+    }
 }
 
 #[derive(Default)]
 struct ConfigSnapshot {
+    // Only orders concurrent cache publications. Deliveries use each row's updated_at.
     generation: u64,
     endpoints: HashMap<Uuid, Arc<WebhookConfig>>,
 }
 
+impl ConfigSnapshot {
+    fn subscribers(&self, event: &WebhookEvent) -> Vec<Arc<WebhookConfig>> {
+        let (user_id, library_id, device_id) = match event {
+            WebhookEvent::LibraryNew { library_id, .. }
+            | WebhookEvent::LibraryDeleted { library_id, .. } => (None, Some(*library_id), None),
+            WebhookEvent::Playback {
+                user_id,
+                library_id,
+                device_id,
+                ..
+            } => (*user_id, *library_id, Some(device_id.as_str())),
+            WebhookEvent::ItemUserData {
+                user_id,
+                library_id,
+                device_id,
+                ..
+            } => (Some(*user_id), *library_id, Some(device_id.as_str())),
+            WebhookEvent::User {
+                user_id, device_id, ..
+            } => (*user_id, None, device_id.as_deref()),
+            WebhookEvent::ScheduledTask { .. }
+            | WebhookEvent::AdminNotification { .. }
+            | WebhookEvent::SystemStartup => (None, None, None),
+        };
+        let event_id = event.event_id();
+        self.endpoints
+            .values()
+            .filter(|cfg| cfg.matches_event(event_id, user_id, library_id, device_id))
+            .cloned()
+            .collect()
+    }
+
+    fn live(&self, id: Uuid, updated_at: DateTime<Utc>) -> Option<&Arc<WebhookConfig>> {
+        self.endpoints
+            .get(&id)
+            .filter(|cfg| cfg.updated_at == updated_at)
+    }
+}
+
 pub struct WebhookService {
+    pub(super) jobs: crate::runtime::JobRuntime,
     pub(super) db: emby_db::PgPool,
-    pub(super) media_cache: emby_catalog::MediaReadCache,
     runtime_config: Arc<RuntimeConfigStore>,
     server_id: String,
     events: LibraryEvents,
@@ -206,9 +262,9 @@ pub struct WebhookService {
 impl crate::runtime::ServiceFactory {
     pub fn webhooks(&self) -> WebhookService {
         WebhookService {
+            jobs: self.jobs.clone(),
             db: self.db.clone(),
             runtime_config: self.runtime_config.clone(),
-            media_cache: self.media_cache.clone(),
             server_id: self.config.server_id.clone(),
             events: self.library_events(),
             configs: Arc::new(RwLock::new(ConfigSnapshot::default())),
@@ -230,13 +286,12 @@ impl WebhookService {
             let mut endpoints = HashMap::new();
             let mut has_deleted = false;
             for row in &rows {
-                if let Some(cfg) = WebhookConfig::from_row(row)
-                    && validate_webhook_url(&cfg.url).is_ok()
-                {
-                    if cfg.event_ids.contains("library.deleted") {
-                        has_deleted = true;
+                match WebhookConfig::from_row(row) {
+                    Ok(cfg) => {
+                        has_deleted |= cfg.event_ids.contains("library.deleted");
+                        endpoints.insert(cfg.id, Arc::new(cfg));
                     }
-                    endpoints.insert(cfg.id, Arc::new(cfg));
+                    Err(error) => warn!(%error, "Disabled invalid webhook in delivery snapshot"),
                 }
             }
             let count = endpoints.len();
@@ -257,24 +312,40 @@ impl WebhookService {
         }
     }
 
-    async fn active_configs_with_gen(&self) -> (u64, Vec<Arc<WebhookConfig>>) {
-        let guard = self.configs.read().await;
-        (
-            guard.generation,
-            guard.endpoints.values().cloned().collect(),
-        )
+    pub(super) async fn snapshot_generation(&self) -> u64 {
+        self.configs.read().await.generation
     }
 
-    async fn resolve_live_config(
+    /// A successful mutation already returned its row. Only a racing publication
+    /// can make that result stale, in which case reconcile from the database.
+    pub(super) async fn publish_change(
         &self,
-        endpoint_id: Uuid,
-        expected_gen: u64,
-    ) -> Option<Arc<WebhookConfig>> {
-        let guard = self.configs.read().await;
-        if guard.generation != expected_gen {
-            return None;
+        before: u64,
+        id: Uuid,
+        saved: Option<&UserNotificationRow>,
+    ) -> AppResult<()> {
+        let config = saved
+            .filter(|row| row.enabled)
+            .map(WebhookConfig::from_row)
+            .transpose()?;
+        let mut snapshot = self.configs.write().await;
+        if snapshot.generation != before {
+            drop(snapshot);
+            return self.reload().await;
         }
-        guard.endpoints.get(&endpoint_id).cloned()
+        if let Some(cfg) = config {
+            snapshot.endpoints.insert(id, Arc::new(cfg));
+        } else {
+            snapshot.endpoints.remove(&id);
+        }
+        snapshot.generation = snapshot.generation.wrapping_add(1);
+        self.events.set_deleted_webhook_subscribers(
+            snapshot
+                .endpoints
+                .values()
+                .any(|cfg| cfg.event_ids.contains("library.deleted")),
+        );
+        Ok(())
     }
 
     pub async fn sample(&self, multipart: bool) -> super::NotificationSampleInfo {
@@ -338,7 +409,7 @@ impl WebhookService {
 
         let server_name = current_server_name(self).await;
         let payload = build_test_payload(&server_name, &self.server_id);
-        let record = deliver_once(&client, config, &payload, false).await;
+        let record = deliver_once(&client, config, &payload, None).await;
         let result = WebhookTestResult {
             ok: record.success,
             status_code: record.status_code,
@@ -386,7 +457,7 @@ impl WebhookService {
                 warn!(%error, "Failed to load initial webhook configurations");
             }
 
-            let mut pending_groups: HashMap<(Uuid, i64, i64), PendingSeriesGroup> = HashMap::new();
+            let mut pending_groups: HashMap<SeriesGroupKey, PendingSeriesGroup> = HashMap::new();
             let mut per_endpoint_queues: HashMap<Uuid, VecDeque<DeliveryBatch>> = HashMap::new();
             let mut inflight_endpoints: HashSet<Uuid> = HashSet::new();
             let mut inflight_tasks: HashMap<tokio::task::Id, Uuid> = HashMap::new();
@@ -405,7 +476,7 @@ impl WebhookService {
                             let all_keys: Vec<_> = pending_groups.keys().copied().collect();
                             for key in all_keys {
                                 if let Some(group) = pending_groups.remove(&key) {
-                                    self.flush_series_group(group, &mut per_endpoint_queues).await;
+                                    self.flush_series_group(key, group, &mut per_endpoint_queues).await;
                                 }
                             }
                         }
@@ -453,7 +524,7 @@ impl WebhookService {
                             .collect();
                         for key in due_keys {
                             if let Some(group) = pending_groups.remove(&key) {
-                                self.flush_series_group(group, &mut per_endpoint_queues).await;
+                                self.flush_series_group(key, group, &mut per_endpoint_queues).await;
                             }
                         }
                         self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
@@ -498,13 +569,19 @@ impl WebhookService {
                 break;
             };
             let popped = pop_next_payload(per_endpoint_queues, endpoint_id);
-            let Some((config_gen, payload)) = popped else {
+            let Some((updated_at, payload)) = popped else {
                 continue;
             };
             // Drop stale deliveries if the endpoint was disabled, deleted, or modified.
-            let Some(config) = self.resolve_live_config(endpoint_id, config_gen).await else {
-                discard_stale_batches(per_endpoint_queues, endpoint_id, config_gen);
-                debug!(%endpoint_id, config_gen, "Discarding stale queued webhook delivery after config reload");
+            let Some(config) = self
+                .configs
+                .read()
+                .await
+                .live(endpoint_id, updated_at)
+                .cloned()
+            else {
+                discard_stale_batches(per_endpoint_queues, endpoint_id, updated_at);
+                debug!(%endpoint_id, %updated_at, "Discarding stale queued webhook delivery after config reload");
                 continue;
             };
 
@@ -525,8 +602,9 @@ impl WebhookService {
                 }
             };
             inflight_endpoints.insert(endpoint_id);
+            let configs = Arc::clone(&self.configs);
             let handle = inflight.spawn(async move {
-                let record = deliver_once(&client, &config, &payload, true).await;
+                let record = deliver_once(&client, &config, &payload, Some(&configs)).await;
                 (endpoint_id, record)
             });
             inflight_tasks.insert(handle.id(), endpoint_id);
@@ -536,17 +614,17 @@ impl WebhookService {
     async fn handle_event(
         &self,
         event: WebhookEvent,
-        pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
+        pending_groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     ) {
-        let (config_gen, configs) = self.active_configs_with_gen().await;
-        if configs.is_empty() {
+        let mut subscribers = self.configs.read().await.subscribers(&event);
+        if subscribers.is_empty() {
             return;
         }
         let server_name = current_server_name(self).await;
         let server_id = &self.server_id;
 
-        match event {
+        let payload = match event {
             WebhookEvent::LibraryNew {
                 library_id,
                 item_ids,
@@ -555,19 +633,16 @@ impl WebhookService {
                     self,
                     library_id,
                     item_ids,
-                    (config_gen, configs),
+                    subscribers,
                     &server_name,
                     pending_groups,
                     per_endpoint_queues,
                 )
                 .await;
+                return;
             }
-            WebhookEvent::LibraryDeleted { library_id, items } => {
-                let matching: Vec<Arc<WebhookConfig>> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event("library.deleted", None, Some(library_id), None))
-                    .collect();
-                if matching.is_empty() || items.is_empty() {
+            WebhookEvent::LibraryDeleted { items, .. } => {
+                if items.is_empty() {
                     return;
                 }
                 let payloads: VecDeque<Arc<WebhookPayload>> = items
@@ -580,9 +655,15 @@ impl WebhookService {
                         ))
                     })
                     .collect();
-                for cfg in &matching {
-                    enqueue_batch(per_endpoint_queues, cfg.id, config_gen, payloads.clone());
+                for cfg in subscribers {
+                    enqueue_batch(
+                        per_endpoint_queues,
+                        cfg.id,
+                        cfg.updated_at,
+                        payloads.clone(),
+                    );
                 }
+                return;
             }
             WebhookEvent::Playback {
                 kind,
@@ -590,53 +671,53 @@ impl WebhookService {
                 item_id,
                 library_id,
                 session_id,
-                device_id,
                 position_ticks,
                 played_to_completion,
                 play_session_id,
                 media_source_id,
+                ..
             } => {
-                enqueue_playback_event(
-                    self,
-                    (config_gen, configs),
-                    &server_name,
-                    server_id,
+                let Some(row) = self
+                    .load_event_item(item_id, library_id, &mut subscribers)
+                    .await
+                else {
+                    return;
+                };
+                build_playback_payload(
                     kind,
-                    user_id,
-                    item_id,
-                    library_id,
-                    &session_id,
-                    &device_id,
+                    &row,
+                    load_user_dto(&self.db, user_id).await,
+                    load_session_dto(&self.db, &session_id).await,
                     position_ticks,
                     played_to_completion,
                     play_session_id,
                     media_source_id.as_deref(),
-                    per_endpoint_queues,
+                    &server_name,
+                    server_id,
                 )
-                .await;
             }
             WebhookEvent::ItemUserData {
                 kind,
                 user_id,
                 item_id,
                 library_id,
-                device_id,
                 is_favorite,
+                ..
             } => {
-                enqueue_user_data_event(
-                    self,
-                    (config_gen, configs),
+                let Some(row) = self
+                    .load_event_item(item_id, library_id, &mut subscribers)
+                    .await
+                else {
+                    return;
+                };
+                build_user_data_payload(
+                    kind,
+                    &row,
+                    load_user_dto(&self.db, Some(user_id)).await,
+                    is_favorite,
                     &server_name,
                     server_id,
-                    kind,
-                    user_id,
-                    item_id,
-                    library_id,
-                    &device_id,
-                    is_favorite,
-                    per_endpoint_queues,
                 )
-                .await;
             }
             WebhookEvent::User {
                 kind,
@@ -653,15 +734,7 @@ impl WebhookService {
                     debug!(user = %user_name, "Rate-limited repeated authentication failure webhook");
                     return;
                 }
-                let event_id = kind.event_id();
-                let matching: Vec<Arc<WebhookConfig>> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event(event_id, user_id, None, device_id.as_deref()))
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                let payload = build_user_event_payload(
+                build_user_event_payload(
                     kind,
                     user_id,
                     &user_name,
@@ -671,11 +744,7 @@ impl WebhookService {
                     remote_end_point,
                     &server_name,
                     server_id,
-                );
-                let payload = Arc::new(payload);
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
-                }
+                )
             }
             WebhookEvent::ScheduledTask {
                 kind,
@@ -684,27 +753,15 @@ impl WebhookService {
                 task_key,
                 error_message,
             } => {
-                let event_id = kind.event_id();
-                let matching: Vec<Arc<WebhookConfig>> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event(event_id, None, None, None))
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
                 let (title, severity) = match kind {
                     TaskWebhookKind::Completed => (format!("{task_name} completed"), "Info"),
                     TaskWebhookKind::Failed => (format!("{task_name} failed"), "Error"),
                     TaskWebhookKind::Cancelled => (format!("{task_name} cancelled"), "Warning"),
                 };
-                let payload = WebhookPayload {
+                WebhookPayload {
                     description: error_message.or_else(|| Some(format!("Task key: {task_key}"))),
                     severity: severity.to_string(),
-                    ..WebhookPayload::new(event_id, title, &server_name, server_id)
-                };
-                let payload = Arc::new(payload);
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
+                    ..WebhookPayload::new(kind.event_id(), title, &server_name, server_id)
                 }
             }
             WebhookEvent::AdminNotification {
@@ -714,236 +771,117 @@ impl WebhookService {
                 url,
                 level,
             } => {
-                let matching: Vec<Arc<WebhookConfig>> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event("notifications.admin", None, None, None))
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
                 let severity = match level.trim().to_ascii_lowercase().as_str() {
                     "error" => "Error",
                     "warning" | "warn" => "Warning",
                     _ => "Info",
                 };
-                let payload = WebhookPayload {
+                WebhookPayload {
                     description: (!description.trim().is_empty()).then_some(description),
                     url: url.filter(|u| !u.trim().is_empty()),
                     severity: severity.to_string(),
                     ..WebhookPayload::new("notifications.admin", name, &server_name, server_id)
-                };
-                let payload = Arc::new(payload);
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
                 }
             }
-            WebhookEvent::SystemStartup => {
-                let matching: Vec<Arc<WebhookConfig>> = configs
-                    .into_iter()
-                    .filter(|c| c.matches_event("system.serverstartup", None, None, None))
-                    .collect();
-                if matching.is_empty() {
-                    return;
-                }
-                let payload = WebhookPayload {
-                    description: Some(format!("{server_name} is now running.")),
-                    ..WebhookPayload::new(
-                        "system.serverstartup",
-                        format!("{server_name} started"),
-                        &server_name,
-                        server_id,
-                    )
-                };
-                let payload = Arc::new(payload);
-                for cfg in matching {
-                    enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
-                }
-            }
+            WebhookEvent::SystemStartup => WebhookPayload {
+                description: Some(format!("{server_name} is now running.")),
+                ..WebhookPayload::new(
+                    "system.serverstartup",
+                    format!("{server_name} started"),
+                    &server_name,
+                    server_id,
+                )
+            },
+        };
+        let payload = Arc::new(payload);
+        for cfg in subscribers {
+            enqueue_single(per_endpoint_queues, cfg.id, cfg.updated_at, payload.clone());
         }
+    }
+
+    async fn load_event_item(
+        &self,
+        item_id: i64,
+        library_id: Option<i64>,
+        subscribers: &mut Vec<Arc<WebhookConfig>>,
+    ) -> Option<MediaItemRow> {
+        let row = match emby_db::repo::items::get_by_id(&self.db, item_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                warn!(%error, %item_id, "Failed to load item for webhook");
+                return None;
+            }
+        };
+        // An event can omit the library or refer to a title that has moved
+        // since publication. Only the current row may authorize delivery.
+        retain_item_subscribers(subscribers, library_id, row.library_id);
+        (!subscribers.is_empty()).then_some(row)
     }
 
     async fn flush_series_group(
         &self,
+        key: SeriesGroupKey,
         group: PendingSeriesGroup,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     ) {
-        if group.item_ids.is_empty() {
+        let Some(&first) = group.item_ids.first() else {
             return;
-        }
-        // Re-verify the endpoint is still enabled and unchanged before emitting.
+        };
         if self
-            .resolve_live_config(group.endpoint_id, group.config_gen)
+            .configs
+            .read()
             .await
+            .live(key.endpoint_id, key.updated_at)
             .is_none()
         {
-            debug!(
-                endpoint_id = %group.endpoint_id,
-                config_gen = group.config_gen,
-                "Discarding stale grouped library.new batch after config reload"
-            );
+            debug!(endpoint_id = %key.endpoint_id, "Discarding stale grouped library.new batch");
             return;
         }
+        let count = group.item_ids.len();
+        let item_id = if count == 1 { first } else { key.series_id };
+        let row = match emby_db::repo::items::get_by_id(&self.db, item_id).await {
+            Ok(Some(row)) if row.library_id == key.library_id => row,
+            Ok(_) => return,
+            Err(error) => {
+                warn!(%error, %item_id, "Failed to load grouped item for library.new webhook");
+                return;
+            }
+        };
         let server_name = current_server_name(self).await;
         let server_id = &self.server_id;
-
-        if group.item_ids.len() == 1 {
-            if let Ok(Some(row)) =
-                emby_db::repo::items::get_by_id(&self.db, group.item_ids[0]).await
-            {
-                let payload = build_library_new_item_payload(&row, &server_name, server_id);
-                enqueue_single(
-                    per_endpoint_queues,
-                    group.endpoint_id,
-                    group.config_gen,
-                    payload,
-                );
-            }
-            return;
-        }
-
-        let count = group.item_ids.len();
-        let series_row = emby_db::repo::items::get_by_id(&self.db, group.series_id)
-            .await
-            .ok()
-            .flatten();
-        if let Some(series) = series_row {
-            let mut dto = row_to_dto_with_server_id(series.clone(), Some(server_id));
-            sanitize_item_for_webhook(&mut dto, series.path.as_deref());
+        let payload = if count == 1 {
+            build_library_new_item_payload(&row, &server_name, server_id)
+        } else {
+            let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
+            sanitize_item_for_webhook(&mut dto, row.path.as_deref());
             let title = format!(
                 "{} added {} new episodes on {}",
-                series.name, count, server_name
+                row.name, count, server_name
             );
-            let payload = WebhookPayload {
-                description: series.overview.clone(),
+            WebhookPayload {
+                description: row.overview,
                 item: Some(item_dto_to_webhook_value(&dto)),
                 ..WebhookPayload::new("library.new", title, &server_name, server_id)
-            };
-            enqueue_single(
-                per_endpoint_queues,
-                group.endpoint_id,
-                group.config_gen,
-                payload,
-            );
-        } else if let Ok(Some(first)) =
-            emby_db::repo::items::get_by_id(&self.db, group.item_ids[0]).await
-        {
-            let payload = build_library_new_item_payload(&first, &server_name, server_id);
-            enqueue_single(
-                per_endpoint_queues,
-                group.endpoint_id,
-                group.config_gen,
-                payload,
-            );
-        }
+            }
+        };
+        enqueue_single(
+            per_endpoint_queues,
+            key.endpoint_id,
+            key.updated_at,
+            payload,
+        );
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn enqueue_playback_event(
-    state: &WebhookService,
-    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
-    server_name: &str,
-    server_id: &str,
-    kind: PlaybackWebhookKind,
-    user_id: Option<Uuid>,
-    item_id: i64,
-    library_id: Option<i64>,
-    session_id: &str,
-    device_id: &str,
-    position_ticks: Option<i64>,
-    played_to_completion: bool,
-    play_session_id: Option<String>,
-    media_source_id: Option<&str>,
-    per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
+fn retain_item_subscribers(
+    subscribers: &mut Vec<Arc<WebhookConfig>>,
+    event_library_id: Option<i64>,
+    actual_library_id: i64,
 ) {
-    let event_id = kind.event_id();
-    let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return,
-        Err(error) => {
-            warn!(%error, %item_id, "Failed to load item for playback webhook");
-            return;
-        }
-    };
-    let effective_library_id = library_id.unwrap_or(row.library_id);
-    let matching: Vec<Arc<WebhookConfig>> = configs
-        .into_iter()
-        .filter(|c| {
-            c.matches_event(
-                event_id,
-                user_id,
-                Some(effective_library_id),
-                Some(device_id),
-            )
-        })
-        .collect();
-    if matching.is_empty() {
-        return;
-    }
-    let user_dto = load_user_dto(&state.db, user_id).await;
-    let session_dto = load_session_dto(&state.db, session_id).await;
-    let payload = build_playback_payload(
-        kind,
-        &row,
-        user_dto,
-        session_dto,
-        position_ticks,
-        played_to_completion,
-        play_session_id,
-        media_source_id,
-        server_name,
-        server_id,
-    );
-    let payload = Arc::new(payload);
-    for cfg in matching {
-        enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn enqueue_user_data_event(
-    state: &WebhookService,
-    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
-    server_name: &str,
-    server_id: &str,
-    kind: ItemUserDataWebhookKind,
-    user_id: Uuid,
-    item_id: i64,
-    library_id: Option<i64>,
-    device_id: &str,
-    is_favorite: Option<bool>,
-    per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
-) {
-    let event_id = kind.event_id();
-    let row = match emby_db::repo::items::get_by_id(&state.db, item_id).await {
-        Ok(Some(row)) => row,
-        Ok(None) => return,
-        Err(error) => {
-            warn!(%error, %item_id, "Failed to load item for user-data webhook");
-            return;
-        }
-    };
-    let effective_library_id = library_id.unwrap_or(row.library_id);
-    let matching: Vec<Arc<WebhookConfig>> = configs
-        .into_iter()
-        .filter(|c| {
-            c.matches_event(
-                event_id,
-                Some(user_id),
-                Some(effective_library_id),
-                Some(device_id),
-            )
-        })
-        .collect();
-    if matching.is_empty() {
-        return;
-    }
-    let user_dto = load_user_dto(&state.db, Some(user_id)).await;
-    let payload =
-        build_user_data_payload(kind, &row, user_dto, is_favorite, server_name, server_id);
-    let payload = Arc::new(payload);
-    for cfg in matching {
-        enqueue_single(per_endpoint_queues, cfg.id, config_gen, payload.clone());
+    match event_library_id {
+        Some(id) if id != actual_library_id => subscribers.clear(),
+        Some(_) => {}
+        None => subscribers.retain(|cfg| cfg.matches_library(actual_library_id)),
     }
 }
 
@@ -951,17 +889,13 @@ async fn enqueue_new_items(
     state: &WebhookService,
     library_id: i64,
     item_ids: Vec<i64>,
-    (config_gen, configs): (u64, Vec<Arc<WebhookConfig>>),
+    subscribers: Vec<Arc<WebhookConfig>>,
     server_name: &str,
-    pending_groups: &mut HashMap<(Uuid, i64, i64), PendingSeriesGroup>,
+    pending_groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
     per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
 ) {
     let server_id = &state.server_id;
-    let matching: Vec<Arc<WebhookConfig>> = configs
-        .into_iter()
-        .filter(|c| c.matches_event("library.new", None, Some(library_id), None))
-        .collect();
-    if matching.is_empty() || item_ids.is_empty() {
+    if item_ids.is_empty() {
         return;
     }
     let rows = match emby_db::repo::items::get_by_ids(&state.db, &item_ids).await {
@@ -971,37 +905,38 @@ async fn enqueue_new_items(
             return;
         }
     };
-    let mut per_endpoint_direct: HashMap<Uuid, VecDeque<Arc<WebhookPayload>>> = HashMap::new();
+    let mut per_endpoint_direct: HashMap<_, VecDeque<Arc<WebhookPayload>>> = HashMap::new();
     for row in rows {
-        if !matches!(row.r#type.as_str(), "Movie" | "Episode") {
+        if row.library_id != library_id || !matches!(row.r#type.as_str(), "Movie" | "Episode") {
             continue;
         }
         let mut direct_payload = None;
-        for cfg in &matching {
+        for cfg in &subscribers {
             if cfg.group_items
                 && row.r#type == "Episode"
                 && let Some(series_id) = row.series_id
             {
-                let key = (cfg.id, library_id, series_id);
+                let key = SeriesGroupKey {
+                    endpoint_id: cfg.id,
+                    updated_at: cfg.updated_at,
+                    library_id,
+                    series_id,
+                };
                 let flush_at = tokio::time::Instant::now() + GROUP_ITEMS_DEBOUNCE;
                 let entry = pending_groups
                     .entry(key)
                     .or_insert_with(|| PendingSeriesGroup {
-                        endpoint_id: cfg.id,
-                        config_gen,
-                        series_id,
                         item_ids: Vec::new(),
                         seen: HashSet::new(),
                         flush_at,
                     });
-                entry.config_gen = config_gen;
                 if entry.seen.insert(row.id) {
                     entry.item_ids.push(row.id);
                 }
                 entry.flush_at = flush_at;
             } else {
                 per_endpoint_direct
-                    .entry(cfg.id)
+                    .entry((cfg.id, cfg.updated_at))
                     .or_default()
                     .push_back(Arc::clone(direct_payload.get_or_insert_with(|| {
                         Arc::new(build_library_new_item_payload(&row, server_name, server_id))
@@ -1009,40 +944,46 @@ async fn enqueue_new_items(
             }
         }
     }
-    for (endpoint_id, payloads) in per_endpoint_direct {
-        enqueue_batch(per_endpoint_queues, endpoint_id, config_gen, payloads);
+    for ((endpoint_id, updated_at), payloads) in per_endpoint_direct {
+        enqueue_batch(per_endpoint_queues, endpoint_id, updated_at, payloads);
     }
 }
 
-struct PendingSeriesGroup {
+// A later edit must never attach pending episode IDs to a new destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct SeriesGroupKey {
     endpoint_id: Uuid,
-    config_gen: u64,
+    updated_at: DateTime<Utc>,
+    library_id: i64,
     series_id: i64,
+}
+
+struct PendingSeriesGroup {
     item_ids: Vec<i64>,
     seen: HashSet<i64>,
     flush_at: tokio::time::Instant,
 }
 
 struct DeliveryBatch {
-    config_gen: u64,
+    updated_at: DateTime<Utc>,
     payloads: VecDeque<Arc<WebhookPayload>>,
 }
 
 fn enqueue_single(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
-    config_gen: u64,
+    updated_at: DateTime<Utc>,
     payload: impl Into<Arc<WebhookPayload>>,
 ) {
     let mut batch = VecDeque::with_capacity(1);
     batch.push_back(payload.into());
-    enqueue_batch(queues, endpoint_id, config_gen, batch);
+    enqueue_batch(queues, endpoint_id, updated_at, batch);
 }
 
 fn enqueue_batch(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
-    config_gen: u64,
+    updated_at: DateTime<Utc>,
     payloads: VecDeque<Arc<WebhookPayload>>,
 ) {
     if payloads.is_empty() {
@@ -1058,7 +999,7 @@ fn enqueue_batch(
         queue.pop_front();
     }
     queue.push_back(DeliveryBatch {
-        config_gen,
+        updated_at,
         payloads,
     });
 }
@@ -1066,18 +1007,18 @@ fn enqueue_batch(
 fn pop_next_payload(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
-) -> Option<(u64, Arc<WebhookPayload>)> {
+) -> Option<(DateTime<Utc>, Arc<WebhookPayload>)> {
     let queue = queues.get_mut(&endpoint_id)?;
     while let Some(front) = queue.front_mut() {
         if let Some(payload) = front.payloads.pop_front() {
-            let config_gen = front.config_gen;
+            let updated_at = front.updated_at;
             if front.payloads.is_empty() {
                 queue.pop_front();
             }
             if queue.is_empty() {
                 queues.remove(&endpoint_id);
             }
-            return Some((config_gen, payload));
+            return Some((updated_at, payload));
         }
         queue.pop_front();
     }
@@ -1088,10 +1029,10 @@ fn pop_next_payload(
 fn discard_stale_batches(
     queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
     endpoint_id: Uuid,
-    stale_gen: u64,
+    stale: DateTime<Utc>,
 ) {
     if let Some(queue) = queues.get_mut(&endpoint_id) {
-        queue.retain(|batch| batch.config_gen != stale_gen);
+        queue.retain(|batch| batch.updated_at != stale);
         if queue.is_empty() {
             queues.remove(&endpoint_id);
         }
@@ -1122,10 +1063,12 @@ async fn load_user_dto(
     user_id: Option<Uuid>,
 ) -> Option<NotificationUserDto> {
     let uid = user_id?;
-    let row = emby_db::repo::users::get_by_id(pool, uid).await.ok()??;
+    let name = emby_db::repo::users::get_name_by_id(pool, uid)
+        .await
+        .ok()??;
     Some(NotificationUserDto {
-        name: row.name,
-        id: row.id.simple().to_string(),
+        name,
+        id: uid.simple().to_string(),
     })
 }
 
@@ -1148,11 +1091,7 @@ async fn load_session_dto(
 
 fn format_item_display_title(row: &MediaItemRow) -> String {
     if row.r#type == "Episode" {
-        let series_name = row
-            .extra_data
-            .get("SeriesName")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
+        let series_name = row.series_name.as_deref();
         if let (Some(series), Some(season), Some(ep)) =
             (series_name, row.parent_index_number, row.index_number)
         {
@@ -1414,7 +1353,7 @@ async fn deliver_once(
     client: &reqwest::Client,
     config: &WebhookConfig,
     payload: &WebhookPayload,
-    allow_retries: bool,
+    live_configs: Option<&RwLock<ConfigSnapshot>>,
 ) -> WebhookDeliveryRecord {
     let target_host = redact_webhook_url(&config.url);
     let started = Instant::now();
@@ -1444,7 +1383,7 @@ async fn deliver_once(
         Err(error) => return preflight_failure(format!("Serialization error: {error}")),
     };
 
-    let max_attempts = if allow_retries {
+    let max_attempts = if live_configs.is_some() {
         1 + RETRY_DELAYS.len()
     } else {
         1
@@ -1455,6 +1394,16 @@ async fn deliver_once(
     for attempt in 0..max_attempts {
         if attempt > 0 {
             tokio::time::sleep(RETRY_DELAYS[attempt - 1]).await;
+        }
+        if let Some(configs) = live_configs
+            && configs
+                .read()
+                .await
+                .live(config.id, config.updated_at)
+                .is_none()
+        {
+            last_error = Some("Webhook was changed or removed".into());
+            break;
         }
         let mut req = client.post(&config.url).headers(custom_headers.clone());
         if config.enable_multipart_form_data {
@@ -1501,16 +1450,18 @@ async fn deliver_once(
                         None,
                     );
                 }
-                let retryable =
-                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 last_error = Some(format!("HTTP {}", status.as_u16()));
-                if !retryable {
+                if !transient_http_status(status) {
                     break;
                 }
             }
             Err(error) => {
                 last_status = None;
+                let retryable = transient_http_transport(&error);
                 last_error = Some(error.without_url().to_string());
+                if !retryable {
+                    break;
+                }
             }
         }
     }
@@ -1600,6 +1551,7 @@ mod tests {
     fn sample_config() -> WebhookConfig {
         WebhookConfig {
             id: Uuid::new_v4(),
+            updated_at: Utc::now(),
             friendly_name: "Test".into(),
             enabled: true,
             user_id: Some(Uuid::nil()),
@@ -1615,6 +1567,102 @@ mod tests {
             url: "http://192.168.1.10:3000/api/v1/webhook/?token=secret".into(),
             enable_multipart_form_data: true,
             custom_headers: HashMap::new(),
+        }
+    }
+
+    fn item_events(user_id: Uuid, library_id: Option<i64>) -> [WebhookEvent; 2] {
+        [
+            WebhookEvent::Playback {
+                kind: PlaybackWebhookKind::Start,
+                user_id: Some(user_id),
+                item_id: 7,
+                library_id,
+                session_id: "session".into(),
+                device_id: "TV".into(),
+                position_ticks: None,
+                played_to_completion: false,
+                play_session_id: None,
+                media_source_id: None,
+            },
+            WebhookEvent::ItemUserData {
+                kind: ItemUserDataWebhookKind::Rate,
+                user_id,
+                item_id: 7,
+                library_id,
+                device_id: "TV".into(),
+                is_favorite: Some(true),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn unrelated_item_events_return_without_querying_the_database() {
+        let service = crate::runtime::tests::test_state().webhooks();
+        let user = Uuid::new_v4();
+        let mut unrelated = sample_config();
+        unrelated.event_ids.remove("playback.start");
+        let mut other_user = sample_config();
+        other_user.event_ids.insert("item.rate".into());
+        other_user.user_ids.insert(Uuid::new_v4());
+        let mut other_device = sample_config();
+        other_device.event_ids.insert("item.rate".into());
+        other_device.device_ids.insert("phone".into());
+        {
+            let mut snapshot = service.configs.write().await;
+            for cfg in [unrelated, other_user, other_device] {
+                snapshot.endpoints.insert(cfg.id, Arc::new(cfg));
+            }
+        }
+        let mut groups = HashMap::new();
+        let mut queues = HashMap::new();
+        for library in [None, Some(10)] {
+            if library.is_some() {
+                let mut cfg = sample_config();
+                cfg.event_ids.insert("item.rate".into());
+                cfg.library_ids.insert(20);
+                service
+                    .configs
+                    .write()
+                    .await
+                    .endpoints
+                    .insert(cfg.id, Arc::new(cfg));
+            }
+            for event in item_events(user, library) {
+                // The lazy pool cannot acquire a connection in a single poll.
+                let mut dispatch =
+                    std::pin::pin!(service.handle_event(event, &mut groups, &mut queues));
+                assert!(futures_util::poll!(&mut dispatch).is_ready());
+            }
+        }
+        assert_eq!(service.db.size(), 0);
+        assert!(queues.is_empty());
+    }
+
+    #[test]
+    fn item_subscribers_require_the_actual_library_and_reject_moved_items() {
+        let user = Uuid::new_v4();
+        let mut snapshot = ConfigSnapshot::default();
+        for library in [10, 20] {
+            let mut cfg = sample_config();
+            cfg.event_ids.insert("item.rate".into());
+            cfg.user_ids.insert(user);
+            cfg.device_ids.insert("tv".into());
+            cfg.library_ids.insert(library);
+            snapshot.endpoints.insert(cfg.id, Arc::new(cfg));
+        }
+        for event in item_events(user, None) {
+            let mut subscribers = snapshot.subscribers(&event);
+            assert_eq!(subscribers.len(), 2);
+            retain_item_subscribers(&mut subscribers, None, 10);
+            assert_eq!(subscribers.len(), 1);
+            assert!(subscribers[0].library_ids.contains(&10));
+        }
+        for event in item_events(user, Some(10)) {
+            let mut subscribers = snapshot.subscribers(&event);
+            assert_eq!(subscribers.len(), 1);
+            assert!(subscribers[0].library_ids.contains(&10));
+            retain_item_subscribers(&mut subscribers, Some(10), 20);
+            assert!(subscribers.is_empty());
         }
     }
 
@@ -1783,7 +1831,8 @@ mod tests {
         let mut queues: HashMap<Uuid, VecDeque<DeliveryBatch>> = HashMap::new();
         let mut play = build_test_payload("Linlang", "srv");
         play.event = "playback.start".into();
-        enqueue_single(&mut queues, ep, 1, play);
+        let updated_at = Utc::now();
+        enqueue_single(&mut queues, ep, updated_at, play);
 
         let mut deletes = VecDeque::with_capacity(1_000);
         for idx in 0..1_000 {
@@ -1792,7 +1841,7 @@ mod tests {
             p.title = format!("deleted-{idx}");
             deletes.push_back(Arc::new(p));
         }
-        enqueue_batch(&mut queues, ep, 1, deletes);
+        enqueue_batch(&mut queues, ep, updated_at, deletes);
 
         let mut popped = Vec::with_capacity(1_001);
         while let Some((_, payload)) = pop_next_payload(&mut queues, ep) {
@@ -1806,14 +1855,59 @@ mod tests {
     }
 
     #[test]
+    fn queued_and_grouped_items_follow_only_their_endpoint_revision() {
+        let mut snapshot = ConfigSnapshot::default();
+        let mut cfg = sample_config();
+        let key = SeriesGroupKey {
+            endpoint_id: cfg.id,
+            updated_at: cfg.updated_at,
+            library_id: 10,
+            series_id: 20,
+        };
+        snapshot.endpoints.insert(cfg.id, Arc::new(cfg.clone()));
+        let other = sample_config();
+        snapshot.endpoints.insert(other.id, Arc::new(other));
+        snapshot.generation += 1;
+        assert!(snapshot.live(key.endpoint_id, key.updated_at).is_some());
+
+        cfg.updated_at += chrono::Duration::microseconds(1);
+        cfg.url = "https://example.invalid/new".into();
+        let edited = SeriesGroupKey {
+            updated_at: cfg.updated_at,
+            ..key
+        };
+        snapshot.endpoints.insert(cfg.id, Arc::new(cfg));
+        assert_ne!(key, edited);
+        assert!(snapshot.live(key.endpoint_id, key.updated_at).is_none());
+        assert!(
+            snapshot
+                .live(edited.endpoint_id, edited.updated_at)
+                .is_some()
+        );
+        snapshot.endpoints.remove(&edited.endpoint_id);
+        assert!(
+            snapshot
+                .live(edited.endpoint_id, edited.updated_at)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn discard_stale_batches_drops_only_old_generation() {
         let ep = Uuid::new_v4();
         let mut queues: HashMap<Uuid, VecDeque<DeliveryBatch>> = HashMap::new();
-        enqueue_single(&mut queues, ep, 1, build_test_payload("Linlang", "srv"));
-        enqueue_single(&mut queues, ep, 2, build_test_payload("Linlang", "srv"));
-        discard_stale_batches(&mut queues, ep, 1);
-        let (config_gen, _) = pop_next_payload(&mut queues, ep).expect("gen 2 remains");
-        assert_eq!(config_gen, 2);
+        let old = Utc::now();
+        let current = old + chrono::Duration::microseconds(1);
+        enqueue_single(&mut queues, ep, old, build_test_payload("Linlang", "srv"));
+        enqueue_single(
+            &mut queues,
+            ep,
+            current,
+            build_test_payload("Linlang", "srv"),
+        );
+        discard_stale_batches(&mut queues, ep, old);
+        let (updated_at, _) = pop_next_payload(&mut queues, ep).expect("current revision remains");
+        assert_eq!(updated_at, current);
         assert!(pop_next_payload(&mut queues, ep).is_none());
     }
 }

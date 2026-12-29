@@ -1,12 +1,11 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use crate::error::{AppError, AppResult};
-use dashmap::DashMap;
 use emby_core::posterizarr::PosterizarrDispatchEvent;
 use emby_db::PgPool;
 use emby_db::{
@@ -17,7 +16,7 @@ use emby_scraping::scraper::ScrapeOptions;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use super::{PostArrError, PosterizarrService, post_arr};
+use super::{PostArrError, PosterizarrConfig, PosterizarrService, post_arr};
 
 const WINDOW: Duration = Duration::from_secs(120);
 const MAX_EPISODE_BATCH: usize = 50;
@@ -51,33 +50,28 @@ struct DispatchPlan {
     episode_batch: Option<(EpisodeBatchTarget, i32)>,
 }
 
-fn admit(
-    seen: &DashMap<DispatchKey, Instant>,
-    check_key: DispatchKey,
-    record_keys: &[DispatchKey],
+fn may_dispatch(
+    seen: &HashMap<DispatchKey, Instant>,
+    key: DispatchKey,
     force: bool,
     now: Instant,
 ) -> bool {
-    if !force
-        && seen
-            .get(&check_key)
-            .is_some_and(|last| now.duration_since(*last) < WINDOW)
-    {
-        return false;
-    }
-    for &key in record_keys {
-        seen.insert(key, now);
-    }
-    true
+    force
+        || seen
+            .get(&key)
+            .is_none_or(|last| now.duration_since(*last) >= WINDOW)
 }
 
-fn rollback_admitted(
-    seen: &DashMap<DispatchKey, Instant>,
-    record_keys: &[DispatchKey],
-    admitted_at: Instant,
+// One worker sends each batch. Record only definitive outcomes, so a
+// transient error cannot erase a prior successful dispatch for the season.
+fn remember_dispatch(
+    seen: &mut HashMap<DispatchKey, Instant>,
+    keys: &[DispatchKey],
+    start: Instant,
+    result: &Result<(), PostArrError>,
 ) {
-    for &key in record_keys {
-        seen.remove_if(&key, |_, recorded| *recorded == admitted_at);
+    if !matches!(result, Err(error) if error.retryable) {
+        seen.extend(keys.iter().map(|&key| (key, start)));
     }
 }
 
@@ -122,7 +116,7 @@ async fn collect_episode_batch<F, Fut>(
     plan: &mut DispatchPlan,
     pending: &mut VecDeque<PosterizarrDispatchEvent>,
     rx: &mut mpsc::Receiver<PosterizarrDispatchEvent>,
-    seen: &DashMap<DispatchKey, Instant>,
+    seen: &HashMap<DispatchKey, Instant>,
     start: Instant,
     mut resolve: F,
 ) -> Vec<i64>
@@ -165,13 +159,7 @@ where
         if included.contains(&episode_number) {
             continue;
         }
-        if !admit(
-            seen,
-            candidate_plan.check_key,
-            &candidate_plan.record_keys,
-            candidate.force,
-            start,
-        ) {
+        if !may_dispatch(seen, candidate_plan.check_key, candidate.force, start) {
             continue;
         }
         for key in candidate_plan.record_keys {
@@ -189,7 +177,8 @@ where
 }
 
 struct DispatchLoop {
-    seen: DashMap<DispatchKey, Instant>,
+    seen: HashMap<DispatchKey, Instant>,
+    config: Weak<PosterizarrConfig>,
     pending: VecDeque<PosterizarrDispatchEvent>,
     rx: mpsc::Receiver<PosterizarrDispatchEvent>,
     prune: tokio::time::Interval,
@@ -198,10 +187,19 @@ struct DispatchLoop {
 impl DispatchLoop {
     fn new(rx: mpsc::Receiver<PosterizarrDispatchEvent>) -> Self {
         Self {
-            seen: DashMap::new(),
+            seen: HashMap::new(),
+            config: Weak::new(),
             pending: VecDeque::new(),
             rx,
             prune: tokio::time::interval(WINDOW),
+        }
+    }
+
+    fn use_config(&mut self, config: &Arc<PosterizarrConfig>) {
+        let current = Arc::downgrade(config);
+        if !self.config.ptr_eq(&current) {
+            self.seen.clear();
+            self.config = current;
         }
     }
 
@@ -235,6 +233,7 @@ impl DispatchLoop {
         event: PosterizarrDispatchEvent,
     ) -> bool {
         let cfg = service.config();
+        self.use_config(&cfg);
         let start = Instant::now();
         if !cfg.enabled || !cfg.auto_dispatch {
             self.pending.clear();
@@ -255,13 +254,7 @@ impl DispatchLoop {
                 }
             }
         };
-        if !admit(
-            &self.seen,
-            plan.check_key,
-            &plan.record_keys,
-            event.force,
-            start,
-        ) {
+        if !may_dispatch(&self.seen, plan.check_key, event.force, start) {
             return true;
         }
         if cfg.dispatch_episodes && plan.episode_batch.is_some() {
@@ -297,11 +290,7 @@ impl DispatchLoop {
         tokio::select! {
             _ = stop.changed() => false,
             result = dispatch => {
-                if let Err(err) = &result
-                    && err.retryable
-                {
-                    rollback_admitted(&self.seen, &plan.record_keys, start);
-                }
+                remember_dispatch(&mut self.seen, &plan.record_keys, start, &result);
                 service.record(
                     "dispatch",
                     Some(event.item_id),
@@ -370,19 +359,13 @@ async fn payload(
             episode_batch: None,
         });
     }
-    let episode = representative(pool, &row).await?;
-    let series_id = if row.r#type == "Series" {
-        Some(row.id)
-    } else {
-        row.series_id.or(episode.series_id)
-    };
-    let series = item(pool, series_id, row.library_id).await?;
+    let (series, episode) = series_and_episode(pool, row).await?;
     if series.r#type != "Series" || episode.r#type != "Episode" {
         return Err(unavailable());
     }
     let season = match episode.parent_index_number {
         Some(number) => number,
-        None => item(pool, episode.season_id, row.library_id)
+        None => item(pool, episode.season_id, event.library_id)
             .await?
             .index_number
             .ok_or_else(unavailable)?,
@@ -397,10 +380,10 @@ async fn payload(
         season,
         episode: number,
     };
-    let check_key = tv_check_key(&row.r#type, dispatch_episodes, season_key, episode_key);
-    let episode_batch = (dispatch_episodes && row.r#type == "Episode").then_some((
+    let check_key = tv_check_key(&event.item_type, dispatch_episodes, season_key, episode_key);
+    let episode_batch = (dispatch_episodes && event.item_type == "Episode").then_some((
         EpisodeBatchTarget {
-            library_id: row.library_id,
+            library_id: event.library_id,
             series_entity_id: series.entity_id,
             season,
         },
@@ -418,15 +401,24 @@ async fn payload(
     })
 }
 
-async fn representative(pool: &PgPool, row: &MediaItemRow) -> AppResult<MediaItemRow> {
+async fn series_and_episode(
+    pool: &PgPool,
+    row: MediaItemRow,
+) -> AppResult<(MediaItemRow, MediaItemRow)> {
     let grouped = match row.r#type.as_str() {
-        "Episode" => return item(pool, Some(row.id), row.library_id).await,
+        "Episode" => return Ok((item(pool, row.series_id, row.library_id).await?, row)),
         "Season" => items::get_episode_ids_by_seasons(pool, &[row.id]).await?,
         "Series" => items::get_episode_ids_by_series(pool, &[row.id]).await?,
         _ => return Err(unavailable()),
     };
     let first = grouped.get(&row.id).and_then(|v| v.first()).copied();
-    item(pool, first, row.library_id).await
+    let episode = item(pool, first, row.library_id).await?;
+    let series = if row.r#type == "Series" {
+        row
+    } else {
+        item(pool, row.series_id.or(episode.series_id), row.library_id).await?
+    };
+    Ok((series, episode))
 }
 
 fn file(row: &MediaItemRow) -> Value {
@@ -470,148 +462,97 @@ fn identity(row: &MediaItemRow) -> AppResult<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn dedup_is_per_target_forceable_and_expires_after_120s() {
-        let seen = DashMap::new();
+    #[tokio::test]
+    async fn dedup_is_per_target_forceable_and_expires_or_resets_on_new_config() {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut worker = DispatchLoop::new(rx);
+        let config = Arc::new(PosterizarrConfig::default());
+        worker.use_config(&config);
         let now = Instant::now();
-        let movie_a = DispatchKey::Movie(1);
-        let movie_b = DispatchKey::Movie(2);
-        assert!(admit(&seen, movie_a, &[movie_a], false, now));
-        assert!(!admit(
-            &seen,
-            movie_a,
-            &[movie_a],
+        let movie = DispatchKey::Movie(1);
+        assert!(may_dispatch(&worker.seen, movie, false, now));
+        remember_dispatch(&mut worker.seen, &[movie], now, &Ok(()));
+        worker.use_config(&config);
+        assert!(!may_dispatch(
+            &worker.seen,
+            movie,
             false,
             now + Duration::from_secs(119)
         ));
-        assert!(admit(&seen, movie_b, &[movie_b], false, now));
-        assert!(admit(&seen, movie_a, &[movie_a], false, now + WINDOW));
-        assert!(admit(&seen, movie_a, &[movie_a], true, now + WINDOW));
+        assert!(may_dispatch(
+            &worker.seen,
+            DispatchKey::Movie(2),
+            false,
+            now
+        ));
+        assert!(may_dispatch(&worker.seen, movie, false, now + WINDOW));
+        assert!(may_dispatch(&worker.seen, movie, true, now));
+        worker.use_config(&Arc::new(PosterizarrConfig {
+            server_url: "https://new.example.org".into(),
+            ..Default::default()
+        }));
+        assert!(may_dispatch(&worker.seen, movie, false, now));
     }
 
     #[test]
     fn tv_dedup_coalesces_episodes_to_season_when_dispatch_episodes_disabled() {
-        let seen = DashMap::new();
+        let mut seen = HashMap::new();
         let now = Instant::now();
-        let s1 = DispatchKey::Season {
+        let season = DispatchKey::Season {
             series_entity_id: 10,
             season: 1,
         };
-        let s2 = DispatchKey::Season {
-            series_entity_id: 10,
-            season: 2,
-        };
-
-        let mut admitted_s1 = 0;
-        for ep in 1..=155 {
-            let ep_key = DispatchKey::Episode {
+        for episode in 1..=155 {
+            let key = DispatchKey::Episode {
                 series_entity_id: 10,
                 season: 1,
-                episode: ep,
+                episode,
             };
-            let check = tv_check_key("Episode", false, s1, ep_key);
-            assert_eq!(check, s1);
-            if admit(
-                &seen,
-                check,
-                &[s1, ep_key],
-                false,
-                now + Duration::from_secs(1),
-            ) {
-                admitted_s1 += 1;
+            let check = tv_check_key("Episode", false, season, key);
+            assert_eq!(check, season);
+            assert_eq!(may_dispatch(&seen, check, false, now), episode == 1);
+            if episode == 1 {
+                remember_dispatch(&mut seen, &[season, key], now, &Ok(()));
             }
         }
-        assert_eq!(admitted_s1, 1);
-
-        // Season 2 still dispatches once, and force=true still bypasses dedup.
-        let s2e1 = DispatchKey::Episode {
-            series_entity_id: 10,
-            season: 2,
-            episode: 1,
-        };
-        assert!(admit(
+        assert!(may_dispatch(
             &seen,
-            tv_check_key("Episode", false, s2, s2e1),
-            &[s2, s2e1],
+            DispatchKey::Season {
+                series_entity_id: 10,
+                season: 2
+            },
             false,
-            now + Duration::from_secs(1)
+            now
         ));
-        assert!(admit(
-            &seen,
-            tv_check_key("Episode", false, s1, s2e1),
-            &[s1],
-            true,
-            now + Duration::from_secs(2)
-        ));
+        assert!(may_dispatch(&seen, season, true, now));
     }
 
     #[test]
     fn tv_dedup_coalesces_series_season_and_representative_episode_but_keeps_distinct_seasons_and_episodes()
      {
-        let seen = DashMap::new();
         let now = Instant::now();
-        let s1 = DispatchKey::Season {
-            series_entity_id: 10,
-            season: 1,
-        };
-        let s2 = DispatchKey::Season {
-            series_entity_id: 10,
-            season: 2,
-        };
-        let s1e1 = DispatchKey::Episode {
-            series_entity_id: 10,
-            season: 1,
-            episode: 1,
-        };
-        let s1e2 = DispatchKey::Episode {
-            series_entity_id: 10,
-            season: 1,
-            episode: 2,
-        };
-        assert_eq!(tv_check_key("Episode", true, s1, s1e1), s1e1);
-        assert_eq!(tv_check_key("Season", true, s1, s1e1), s1);
-
-        // Series dispatch (represented by S01E01) covers Season 1 and S01E01 within 120s.
-        assert!(admit(&seen, s1, &[s1, s1e1], false, now));
-        assert!(!admit(
+        let later = now + Duration::from_secs(30);
+        let first = episode_plan(1, 1, 10, 1, 1);
+        let season = first.record_keys[0];
+        let episode = first.check_key;
+        assert_eq!(tv_check_key("Episode", true, season, episode), episode);
+        assert_eq!(tv_check_key("Season", true, season, episode), season);
+        assert_eq!(tv_check_key("Series", true, season, episode), season);
+        let mut seen = HashMap::new();
+        remember_dispatch(&mut seen, &first.record_keys, now, &Ok(()));
+        assert!(!may_dispatch(&seen, season, false, later));
+        assert!(!may_dispatch(&seen, episode, false, later));
+        assert!(may_dispatch(
             &seen,
-            s1,
-            &[s1, s1e1],
+            episode_plan(2, 1, 10, 1, 2).check_key,
             false,
-            now + Duration::from_secs(30)
+            later
         ));
-        assert!(!admit(
+        assert!(may_dispatch(
             &seen,
-            s1e1,
-            &[s1, s1e1],
+            episode_plan(3, 1, 10, 2, 1).record_keys[0],
             false,
-            now + Duration::from_secs(30)
-        ));
-        // Distinct season and distinct episode are still admitted when dispatch_episodes is enabled.
-        assert!(admit(
-            &seen,
-            s1e2,
-            &[s1, s1e2],
-            false,
-            now + Duration::from_secs(30)
-        ));
-        assert!(admit(
-            &seen,
-            s2,
-            &[s2],
-            false,
-            now + Duration::from_secs(30)
-        ));
-
-        // Reverse order: Episode S01E01 arriving first also suppresses redundant Series/Season 1 dispatch.
-        let seen_rev = DashMap::new();
-        assert!(admit(&seen_rev, s1e1, &[s1, s1e1], false, now));
-        assert!(!admit(
-            &seen_rev,
-            s1,
-            &[s1, s1e1],
-            false,
-            now + Duration::from_secs(30)
+            later
         ));
     }
 
@@ -664,20 +605,14 @@ mod tests {
 
     #[tokio::test]
     async fn episode_batch_merges_same_season_up_to_cap_and_preserves_other_events() {
-        let seen = DashMap::new();
+        let mut seen = HashMap::new();
         let start = Instant::now();
         let (tx, mut rx) = mpsc::channel(128);
         let mut pending = VecDeque::new();
 
         // First episode starts the batch.
         let mut first_plan = episode_plan(1, 1, 100, 1, 1);
-        assert!(admit(
-            &seen,
-            first_plan.check_key,
-            &first_plan.record_keys,
-            false,
-            start
-        ));
+        assert!(may_dispatch(&seen, first_plan.check_key, false, start));
 
         // Enqueue a burst: duplicate ep 2, interleaved movie, season 2 ep, other series ep,
         // and 64 more episodes of (series=100, season=1).
@@ -736,13 +671,8 @@ mod tests {
         let next = rx.try_recv().unwrap();
         assert_eq!(next.item_id, 51);
         let mut second_plan = episode_plan(51, 1, 100, 1, 51);
-        assert!(admit(
-            &seen,
-            second_plan.check_key,
-            &second_plan.record_keys,
-            false,
-            start
-        ));
+        remember_dispatch(&mut seen, &first_plan.record_keys, start, &Ok(()));
+        assert!(may_dispatch(&seen, second_plan.check_key, false, start));
         let unavailable2 = collect_episode_batch(
             &mut second_plan,
             &mut pending,
@@ -774,20 +704,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retryable_dispatch_failure_rolls_back_seen_entries_including_batched_episodes() {
-        let seen = DashMap::new();
+    async fn retryable_dispatch_failure_preserves_earlier_success_without_suppressing_failed_batch()
+    {
+        let mut seen = HashMap::new();
         let start = Instant::now();
         let (tx, mut rx) = mpsc::channel(16);
         let mut pending = VecDeque::new();
-
+        let earlier = episode_plan(3, 1, 100, 1, 3);
+        remember_dispatch(&mut seen, &earlier.record_keys, start, &Ok(()));
         let mut plan = episode_plan(1, 1, 100, 1, 1);
-        assert!(admit(
-            &seen,
-            plan.check_key,
-            &plan.record_keys,
-            false,
-            start
-        ));
+        assert!(may_dispatch(&seen, plan.check_key, false, start));
         tx.send(episode_event(2, 1)).await.unwrap();
 
         let _ = collect_episode_batch(
@@ -800,33 +726,21 @@ mod tests {
         )
         .await;
 
-        let s1 = DispatchKey::Season {
-            series_entity_id: 100,
-            season: 1,
+        let later = start + Duration::from_secs(5);
+        let season = plan.record_keys[0];
+        let episode = plan.check_key;
+        let second = episode_plan(2, 1, 100, 1, 2).check_key;
+        assert!(plan.record_keys.contains(&second));
+        let error = PostArrError {
+            message: "network error",
+            retryable: true,
         };
-        let e1 = DispatchKey::Episode {
-            series_entity_id: 100,
-            season: 1,
-            episode: 1,
-        };
-        let e2 = DispatchKey::Episode {
-            series_entity_id: 100,
-            season: 1,
-            episode: 2,
-        };
-        assert!(seen.contains_key(&s1));
-        assert!(seen.contains_key(&e1));
-        assert!(seen.contains_key(&e2));
-
-        // Simulate a transient 5xx / network error rolling back admitted keys.
-        rollback_admitted(&seen, &plan.record_keys, start);
-        assert!(
-            admit(&seen, e1, &[s1, e1], false, start + Duration::from_secs(5)),
-            "episode 1 retry within 120s must not be swallowed after 5xx/network failure"
-        );
-        assert!(
-            admit(&seen, e2, &[s1, e2], false, start + Duration::from_secs(5)),
-            "batched episode 2 retry within 120s must not be swallowed after 5xx/network failure"
-        );
+        remember_dispatch(&mut seen, &plan.record_keys, later, &Err(error));
+        assert_eq!(seen.get(&season), Some(&start));
+        assert!(may_dispatch(&seen, episode, false, later));
+        assert!(may_dispatch(&seen, second, false, later));
+        remember_dispatch(&mut seen, &plan.record_keys, later, &Ok(()));
+        assert!(!may_dispatch(&seen, episode, false, later));
+        assert!(!may_dispatch(&seen, second, false, later));
     }
 }

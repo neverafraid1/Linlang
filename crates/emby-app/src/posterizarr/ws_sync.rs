@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::AppResult;
-use crate::image_store::ImageStore;
+use crate::image_store::{ImageInput, ImageStore, save_image_bytes_inner};
+use emby_core::outbound::{transient_http_status, transient_network_cause};
 use emby_db::{
     models::{LibraryRow, MediaItemRow},
     repo::{
@@ -23,10 +24,14 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    tungstenite::{
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        protocol::{WebSocketConfig, frame::coding::CloseCode},
+    },
 };
 
-use super::{PosterizarrConfig, PosterizarrService};
+use super::{PostArrError, PosterizarrConfig, PosterizarrService};
 
 struct Event {
     event: String,
@@ -210,103 +215,75 @@ async fn resolve(state: &ImageStore, event: &Event) -> AppResult<Option<Target>>
     let ids = extract_provider_ids_from_text(folder);
     let tmdb = ids.get("Tmdb").map(String::as_str);
     let tvdb = ids.get("Tvdb").map(String::as_str);
-    let use_tags = tmdb.is_some() || tvdb.is_some();
-    let libs: Vec<LibraryRow> = libraries::get_all(&state.db)
-        .await?
-        .into_iter()
-        .filter(|lib| !lib.is_virtual())
-        .collect();
-    for tagged in [true, false] {
-        if (tagged && !use_tags) || (!tagged && (event.library_name.is_none() || title.is_empty()))
-        {
+    let tagged = tmdb.is_some() || tvdb.is_some();
+    if !tagged && (event.library_name.is_none() || title.is_empty()) {
+        return Ok(None);
+    }
+    let mut found = None;
+    for lib in libraries::get_all(&state.db).await? {
+        let Some((item_type, kind)) = event.scoped(&lib) else {
             continue;
-        }
-        let mut found = None;
-        for lib in &libs {
-            let Some((item_type, kind)) = event.scoped(lib) else {
-                continue;
-            };
-            let Some(media_type) = media_type_for_item(item_type) else {
-                continue;
-            };
-            let lookup = AssetLookup {
-                library_id: lib.id,
-                item_type,
-                folder,
-                title: &title,
-                tmdb,
-                tvdb,
-                tagged,
-                season: event.season_number,
-                episode: event.episode_number,
-            };
-            for (item_id, entity_id) in find_assets(&state.db, &lookup).await? {
-                if found.is_some() {
-                    return Ok(None);
-                }
-                found = Some(Target {
-                    item_id,
-                    entity_id,
-                    media_type,
-                    kind,
-                    library_name: lib.name.clone(),
-                });
+        };
+        let Some(media_type) = media_type_for_item(item_type) else {
+            continue;
+        };
+        let lookup = AssetLookup {
+            library_id: lib.id,
+            item_type,
+            folder,
+            title: &title,
+            tmdb,
+            tvdb,
+            tagged,
+            season: event.season_number,
+            episode: event.episode_number,
+        };
+        for (item_id, entity_id) in find_assets(&state.db, &lookup).await? {
+            if found.is_some() {
+                return Ok(None);
             }
-        }
-        if found.is_some() {
-            return Ok(found);
+            found = Some(Target {
+                item_id,
+                entity_id,
+                media_type,
+                kind,
+                library_name: lib.name.clone(),
+            });
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
-async fn resolve_asset_ids(state: &ImageStore, event: &Event, target: &Target) -> AssetIds {
-    let folder = folder_basename(&event.folder_name);
-    let extracted = extract_provider_ids_from_text(folder);
-    let mut tmdb = extracted
-        .get("Tmdb")
-        .map(String::as_str)
-        .and_then(parse_positive_u64);
-    let mut tvdb = extracted
-        .get("Tvdb")
-        .map(String::as_str)
-        .and_then(parse_positive_u64);
-    let (season, episode) = match target.media_type {
-        MediaType::Season => (event.season_number, None),
-        MediaType::Episode => (event.season_number, event.episode_number),
+async fn resolve_asset_ids(
+    state: &ImageStore,
+    event: &Event,
+    row: &MediaItemRow,
+) -> AppResult<AssetIds> {
+    // Episode and season assets use the series identifiers. Movie and series
+    // identifiers are already present on the row used for the lock check.
+    let (season, episode) = match row.r#type.as_str() {
+        "Season" => (event.season_number, None),
+        "Episode" => (event.season_number, event.episode_number),
         _ => (None, None),
     };
-
-    if tmdb.is_none() || tvdb.is_none() {
-        // For Season/Episode assets, Posterizarr indexes by the parent Series
-        // TMDB/TVDB ID alongside the event's season/episode numbers.
-        let provider_source_id = match target.media_type {
-            MediaType::Season | MediaType::Episode => items::get_by_id(&state.db, target.item_id)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|row| row.series_id),
-            _ => Some(target.item_id),
-        };
-        if let Some(version_id) = provider_source_id
-            && let Ok(Some(provider_ids)) =
-                items::get_provider_ids_for_version(&state.db, version_id).await
-        {
-            if tmdb.is_none() {
-                tmdb = json_provider_u64(&provider_ids, "Tmdb");
-            }
-            if tvdb.is_none() {
-                tvdb = json_provider_u64(&provider_ids, "Tvdb");
-            }
-        }
-    }
-
-    AssetIds {
-        tmdb,
-        tvdb,
+    let series_ids = if season.is_some()
+        && let Some(series) = row.series_id
+    {
+        items::get_provider_ids_for_version(&state.db, series).await?
+    } else {
+        None
+    };
+    let ids = if season.is_some() {
+        series_ids.as_ref()
+    } else {
+        Some(&row.provider_ids)
+    };
+    Ok(AssetIds {
+        tmdb: ids.and_then(|ids| json_provider_u64(ids, "Tmdb")),
+        tvdb: ids.and_then(|ids| json_provider_u64(ids, "Tvdb")),
         season,
         episode,
-    }
+    })
 }
 
 struct AssetDownload<'a> {
@@ -393,7 +370,7 @@ async fn apply(
     else {
         return Ok(None);
     };
-    if is_item_artwork_locked(&initial_row) {
+    if initial_row.entity_id != target.entity_id || is_item_artwork_locked(&initial_row) {
         tracing::debug!(
             item_id = target.item_id,
             entity_id = target.entity_id,
@@ -401,7 +378,9 @@ async fn apply(
         );
         return Ok(None);
     }
-    let ids = resolve_asset_ids(state, &event, &target).await;
+    let ids = resolve_asset_ids(state, &event, &initial_row)
+        .await
+        .map_err(|_| "Provider lookup failed")?;
     let request = AssetDownload {
         media: target.media_type,
         kind: target.kind,
@@ -438,35 +417,65 @@ async fn apply(
         );
         return Ok(None);
     }
-    crate::image_store::save_imported_image_bytes(
-        state,
-        "Entity",
-        target.entity_id,
-        target.kind,
-        Some(0),
-        &bytes,
-        Some(mime),
-    )
+    let jobs = state.jobs.clone();
+    let state = state.clone();
+    jobs.run_owned(async move {
+        let changed = save_image_bytes_inner(
+            &state,
+            "Entity",
+            target.entity_id,
+            target.kind,
+            Some(0),
+            ImageInput::Scraped(bytes.into()),
+            Some(mime),
+        )
+        .await?;
+        if changed {
+            state.broadcast_image_change(target.item_id);
+        }
+        AppResult::Ok(changed.then_some(target.item_id))
+    })
     .await
-    .map_err(|_| "Asset save failed")?;
-    state.media_cache.invalidate_media_read_cache().await;
-    state.broadcast_image_change(target.item_id);
-    Ok(Some(target.item_id))
+    .map_err(|_| "Asset save failed")
+}
+
+// Only expose static diagnostics. Handshake errors can contain headers and bodies.
+fn websocket_error(error: WsError) -> PostArrError {
+    let (message, retryable) = match &error {
+        WsError::Http(response) => {
+            let status = response.status().as_u16();
+            let message = match status {
+                401 => "WebSocket authentication failed (401)",
+                403 => "WebSocket access denied (403)",
+                _ => "WebSocket handshake rejected",
+            };
+            (message, transient_http_status(status))
+        }
+        WsError::Io(_) => ("WebSocket I/O failed", transient_network_cause(&error)),
+        WsError::ConnectionClosed => ("WebSocket closed", true),
+        WsError::Tls(_) => ("WebSocket TLS failed", false),
+        _ => ("WebSocket protocol error", false),
+    };
+    PostArrError { message, retryable }
 }
 
 async fn session(
     state: &ImageStore,
     service: &PosterizarrService,
     config: &Arc<PosterizarrConfig>,
-) -> Result<(), &'static str> {
+) -> Result<(), PostArrError> {
+    let invalid = |message| PostArrError {
+        message,
+        retryable: false,
+    };
     let url = format!("{}/ws/events", config.server_url.replacen("http", "ws", 1));
     let mut request = url
         .into_client_request()
-        .map_err(|_| "Invalid WebSocket URL")?;
+        .map_err(|_| invalid("Invalid WebSocket URL"))?;
     if !config.api_key.is_empty() {
         let mut header =
             tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&config.api_key)
-                .map_err(|_| "Invalid API key")?;
+                .map_err(|_| invalid("Invalid API key"))?;
         header.set_sensitive(true);
         request.headers_mut().insert("x-api-key", header);
     }
@@ -479,10 +488,13 @@ async fn session(
         connect_async_with_config(request, Some(limits), false),
     )
     .await
-    .map_err(|_| "WebSocket timed out")?
-    .map_err(|_| "WebSocket connection failed")?;
-    let fetcher = PosterizarrImageFetcher::new(config.client_config())?;
-    let client = http_client(config.timeout_ms, &config.api_key)?;
+    .map_err(|_| PostArrError {
+        message: "WebSocket timed out",
+        retryable: true,
+    })?
+    .map_err(websocket_error)?;
+    let fetcher = PosterizarrImageFetcher::new(config.client_config()).map_err(invalid)?;
+    let client = http_client(config.timeout_ms, &config.api_key).map_err(invalid)?;
     service.status(config, Status::Connected, None);
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
@@ -490,16 +502,30 @@ async fn session(
         let message = tokio::select! {
             _ = ping.tick() => {
                 tokio::time::timeout(timeout, socket.send(Message::Text("ping".into())))
-                    .await.map_err(|_| "Heartbeat timed out")?.map_err(|_| "Heartbeat failed")?;
+                    .await.map_err(|_| PostArrError { message: "Heartbeat timed out", retryable: true })?
+                    .map_err(websocket_error)?;
                 continue;
             }
             msg = socket.next() => msg,
         };
-        let Some(Ok(message)) = message else {
-            return Err("WebSocket disconnected");
+        let Some(message) = message.transpose().map_err(websocket_error)? else {
+            return Ok(());
         };
-        if message.is_close() {
-            return Err("WebSocket closed");
+        if let Message::Close(frame) = message {
+            return if frame.is_none_or(|frame| {
+                matches!(
+                    frame.code,
+                    CloseCode::Normal
+                        | CloseCode::Away
+                        | CloseCode::Error
+                        | CloseCode::Restart
+                        | CloseCode::Again
+                )
+            }) {
+                Ok(())
+            } else {
+                Err(invalid("WebSocket close rejected by server"))
+            };
         }
         if !message.is_text() && !message.is_binary() {
             continue;
@@ -524,20 +550,22 @@ async fn connect_loop(
     service: &PosterizarrService,
     config: Arc<PosterizarrConfig>,
 ) {
-    if !config.ws_enabled() {
-        std::future::pending::<()>().await;
-    }
     let mut delay = 2;
-    loop {
+    while config.ws_enabled() {
         service.status(&config, Status::Connecting, None);
         let error = session(state, service, &config).await.err();
         if service.config_view().ws_status == Status::Connected {
             delay = 2;
         }
-        service.status(&config, Status::Disconnected, error);
+        service.status(&config, Status::Disconnected, error.map(|err| err.message));
+        if error.is_some_and(|err| !err.retryable) {
+            break;
+        }
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay = (delay * 2).min(60);
     }
+    // The outer select owns the reload notification and shutdown signal.
+    std::future::pending::<()>().await;
 }
 
 pub async fn run(
@@ -660,6 +688,93 @@ mod tests {
             timeout_ms: 2000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn websocket_retries_only_transient_failures() -> anyhow::Result<()> {
+        use std::io::ErrorKind;
+        use tokio_tungstenite::tungstenite::{error::ProtocolError, http::Response};
+
+        for code in 400_u16..600 {
+            let response = Response::builder().status(code).body(None)?;
+            let error = websocket_error(WsError::Http(Box::new(response)));
+            assert_eq!(error.retryable, transient_http_status(code), "HTTP {code}");
+        }
+        for (kind, retry) in [
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::ConnectionRefused, true),
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::PermissionDenied, false),
+            (ErrorKind::InvalidData, false),
+        ] {
+            assert_eq!(websocket_error(WsError::Io(kind.into())).retryable, retry);
+        }
+        assert!(websocket_error(WsError::ConnectionClosed).retryable);
+        assert!(!websocket_error(WsError::Protocol(ProtocolError::WrongHttpMethod)).retryable);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn websocket_auth_failure_waits_for_reconfiguration_then_connects() -> anyhow::Result<()>
+    {
+        use std::task::Poll;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut config = test_config(listener.local_addr()?);
+        config.enable_ws_sync = true;
+        let service = Arc::new(PosterizarrService::default());
+        service.publish(config.clone(), true);
+        let (stop, stopped) = watch::channel(false);
+        let images = crate::runtime::tests::test_state().image_store();
+        let mut worker = Box::pin(run(images, service.clone(), stopped));
+        let mut wait_for = async |status| {
+            std::future::poll_fn(|cx| {
+                assert!(worker.as_mut().poll(cx).is_pending());
+                let view = service.config_view();
+                if view.ws_status == status {
+                    Poll::Ready(view.last_error)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
+        };
+        let denied = serve_requests(&listener, 1, |_, _| {
+            (401, "text/plain", b"private".to_vec())
+        });
+        let (served, error) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(denied, wait_for(Status::Disconnected))
+        })
+        .await?;
+        assert_eq!(served?.len(), 1);
+        assert_eq!(
+            error.as_deref(),
+            Some("WebSocket authentication failed (401)")
+        );
+
+        // Advance past the maximum backoff only after observing the rejection.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(futures_util::poll!(Box::pin(wait_for(Status::Connected))).is_pending());
+        assert_eq!(service.config_view().ws_status, Status::Disconnected);
+        assert_eq!(service.config_view().last_error, error);
+        tokio::time::resume();
+
+        config.api_key = "corrected".into();
+        service.publish(config, true);
+        let accept = async {
+            let (stream, _) = listener.accept().await?;
+            tokio_tungstenite::accept_async(stream).await
+        };
+        let (socket, error) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(accept, wait_for(Status::Connected))
+        })
+        .await?;
+        let _socket = socket?;
+        assert_eq!(error, None);
+        stop.send(true)?;
+        worker.await;
+        Ok(())
     }
 
     #[tokio::test]

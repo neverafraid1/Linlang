@@ -191,26 +191,23 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         .await
         .unwrap();
     let notif_id = Uuid::new_v4();
-    let saved = notifications::upsert(
-        &pool,
-        &notifications::UpsertUserNotification {
-            id: notif_id,
-            notifier_key: "webhooks".into(),
-            friendly_name: "Hook 1".into(),
-            enabled: true,
-            user_id: Some(uid),
-            user_ids: vec![uid],
-            device_ids: vec!["dev1".into()],
-            library_ids: vec![11, 22],
-            event_ids: vec!["library.new".into()],
-            is_self_notification: false,
-            group_items: true,
-            options: json!({"url": "https://example.invalid/hook"}),
-            custom_headers: json!({"X-Test": "1"}),
-        },
-    )
-    .await
-    .unwrap();
+    let mut edit = notifications::SaveUserNotification {
+        id: notif_id,
+        expected_updated_at: None,
+        notifier_key: "webhooks".into(),
+        friendly_name: "Hook 1".into(),
+        enabled: true,
+        user_id: Some(uid),
+        user_ids: vec![uid],
+        device_ids: vec!["dev1".into()],
+        library_ids: vec![11, 22],
+        event_ids: vec!["library.new".into()],
+        is_self_notification: false,
+        group_items: true,
+        options: json!({"url": "https://example.invalid/hook"}),
+        custom_headers: json!({"X-Test": "1"}),
+    };
+    let saved = notifications::save(&pool, &edit).await.unwrap();
     assert_eq!(saved.library_ids, vec![11, 22]);
     assert!(saved.updated_at >= saved.created_at);
     assert!(
@@ -224,7 +221,30 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         notifications::list_by_user(&pool, uid).await.unwrap().len(),
         1
     );
+    // Stale read-modify-write must not restore a cleared secret or recreate a deleted subscription.
+    edit.expected_updated_at = Some(saved.updated_at);
+    let stale = edit.clone();
+    edit.custom_headers = json!({});
+    let cleared = notifications::save(&pool, &edit).await.unwrap();
+    assert!(cleared.updated_at > saved.updated_at);
+    assert!(matches!(
+        notifications::save(&pool, &stale).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    assert_eq!(
+        notifications::get_by_id(&pool, notif_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .custom_headers,
+        json!({})
+    );
     assert!(notifications::delete(&pool, notif_id).await.unwrap());
+    edit.expected_updated_at = Some(cleared.updated_at);
+    assert!(matches!(
+        notifications::save(&pool, &edit).await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
     assert!(!notifications::delete(&pool, notif_id).await.unwrap());
 
     // 4. episode_catalog & posterizarr

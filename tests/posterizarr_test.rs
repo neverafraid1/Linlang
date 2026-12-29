@@ -10,9 +10,9 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use emby_app::posterizarr::{dispatcher, ws_sync};
+use emby_app::posterizarr::{POSTERIZARR_SETTING_KEY, dispatcher, ws_sync};
 use emby_app::runtime::ServiceFactory;
-use emby_db::repo::{images, items, libraries};
+use emby_db::repo::{images, items, libraries, settings};
 use emby_metadata::error::ProviderResult;
 use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
@@ -27,7 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::common::{TestApp, empty_media_insert, test_database_url};
+use crate::common::{TestApp, empty_media_insert, test_database_url, wait_for_blocked_query};
 
 const CONFIG: &str = "/Linlang/Posterizarr/Config";
 const TEST: &str = "/Linlang/Posterizarr/Test";
@@ -90,10 +90,14 @@ async fn socket(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     upgrade.on_upgrade(move |mut socket| async move {
+        let _ = tx.send(json!("connected"));
         for (name, lib) in [
             ("Locked [tmdbid=9]", "Movies"),
             ("Off", "Other"),
             ("Title {tmdb-41}", "Movies"),
+            ("Title {tmdb-41}", "Movies"),
+            ("Editing {tmdb-43}", "Movies"),
+            ("Untagged", "Movies"),
         ] {
             let event = json!({
                 "event":"asset_updated","folderName":name,"assetType":"poster",
@@ -107,7 +111,6 @@ async fn socket(
                 return;
             }
         }
-        let _ = tx.send(json!("connected"));
         let _ = socket.recv().await;
     })
 }
@@ -317,6 +320,55 @@ async fn posterizarr_admin_config_reload_and_redaction() -> Result<()> {
             .send()
             .await?;
         assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+        let persisted = POSTERIZARR_SETTING_KEY;
+        let pool = &f.app.state.db;
+        let mut raw: Value =
+            serde_json::from_str(&settings::get(pool, persisted).await?.context("config")?)?;
+        raw["ApiKey"] = json!("replacement");
+        raw["TimeoutMs"] = json!(7000);
+        settings::set(pool, persisted, &raw.to_string()).await?;
+        let updated: Value = f
+            .app
+            .post_auth(CONFIG, &f.admin)
+            .json(&json!({"DispatchEpisodes":true}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(updated["TimeoutMs"], 7000);
+        assert_eq!(updated["HasApiKey"], true);
+        assert_eq!(updated["DispatchEpisodes"], true);
+        assert_eq!(
+            f.app.state.runtime_config.read().await.posterizarr.api_key,
+            "replacement"
+        );
+        let live = f.app.posterizarr.config();
+        f.app
+            .post_auth(CONFIG, &f.admin)
+            .json(&json!({}))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert!(Arc::ptr_eq(&live, &f.app.posterizarr.config()));
+
+        let damaged = r#"{"Enabled":true,"Typo":0}"#;
+        settings::set(pool, persisted, damaged).await?;
+        let failed = f
+            .app
+            .post_auth(CONFIG, &f.admin)
+            .json(&json!({"Enabled":false}))
+            .send()
+            .await?;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            settings::get(pool, persisted).await?.as_deref(),
+            Some(damaged)
+        );
+        assert!(f.app.posterizarr.load_failure());
+        assert!(!f.app.state.runtime_config.read().await.posterizarr.enabled);
+        assert!(f.app.posterizarr.config().api_key.is_empty());
         Ok(())
     })
     .await
@@ -640,6 +692,17 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         let other = f.library("Other", &json!({})).await?;
         let on = f.movie(lib, "Title", 41, false).await?;
         let locked = f.movie(lib, "Locked", 9, true).await?;
+        let mut namesake = empty_media_insert("Locked".into(), "Movie", lib);
+        namesake.path = Some("/media/different/movie.mkv".into());
+        let namesake = items::insert(&f.app.state.db, &namesake).await?;
+        let editing = f.movie(lib, "Editing", 43, false).await?;
+        let untagged = f.movie(lib, "Untagged", 44, false).await?;
+        // Keep the lock edit invisible to the initial lookups. Automatic
+        // publication must respect it when it reaches the image owner.
+        let mut edit = f.app.state.db.begin().await?;
+        let pid: i32 = sqlx::query_scalar(
+            "UPDATE media_entities SET is_locked = TRUE WHERE id = (SELECT entity_id FROM media_versions WHERE id=$1) RETURNING pg_backend_pid()"
+        ).bind(editing).fetch_one(&mut *edit).await?;
         let off = f.movie(other, "Off", 99, false).await?;
         let mut updates = f.app.state.ws_broadcast_tx.subscribe();
         let epoch = f.app.state.media_cache.media_read_cache_epoch();
@@ -653,21 +716,24 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         f.enable(true).await?;
         changed(&mut updates, on).await?;
         assert_eq!(f.recv().await?, "connected");
-        let request = f.recv().await?;
-        assert!(
-            request["url"]
-                .as_str()
-                .context("asset URL")?
-                .starts_with("/api/provider/v1/asset/movie/41?")
-        );
-        assert_eq!(request["authenticated"], true);
+        let (_, query) = wait_for_blocked_query(&mut edit, pid).await?;
+        assert!(query.contains("media_entities") && query.contains("FOR "), "{query}");
+        edit.commit().await?;
+        // The duplicate and the newly locked item must not emit notifications.
+        changed(&mut updates, untagged).await?;
+        for id in [41, 41, 43, 44] {
+            let request = f.recv().await?;
+            assert!(request["url"].as_str().context("asset URL")?
+                .starts_with(&format!("/api/provider/v1/asset/movie/{id}?")));
+            assert_eq!(request["authenticated"], true);
+        }
         assert!(f.events.try_recv().is_err());
-        assert_ne!(epoch, f.app.state.media_cache.media_read_cache_epoch());
-        for id in [on, locked, off] {
+        assert_eq!(epoch + 2, f.app.state.media_cache.media_read_cache_epoch());
+        for id in [on, locked, namesake, off, editing, untagged] {
             let (tags, _) = images::get_entity_image_tags(&f.app.state.db, id)
                 .await?
                 .context("tags")?;
-            if id == on {
+            if id == on || id == untagged {
                 assert_eq!(
                     tags["Primary"],
                     emby_metadata::images::image_content_tag(&STANDARD.decode(PNG)?)

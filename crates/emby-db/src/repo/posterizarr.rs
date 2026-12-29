@@ -2,8 +2,8 @@
 
 use crate::error::DbResult;
 use sea_orm::{
-    ColumnTrait, Condition, DerivePartialModel, EntityTrait, ExprTrait, JoinType, Order,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    ColumnTrait, Condition, EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
+    QueryTrait, RelationTrait,
     sea_query::{Alias, Expr, Query, SelectStatement},
 };
 use sqlx::PgPool;
@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
+        media_entity_provider_ids::{Column as ProviderCol, Entity as ProviderIds},
         media_versions::Relation as VerRel,
     },
     orm::{orm_db, orm_err},
@@ -26,14 +27,6 @@ pub struct AssetLookup<'a> {
     pub title: &'a str,
     pub season: Option<i32>,
     pub episode: Option<i32>,
-}
-
-#[derive(Debug, DerivePartialModel)]
-#[sea_orm(entity = "MediaEntities")]
-struct TargetCandidatePartial {
-    id: i64,
-    primary_version_id: Option<i64>,
-    is_locked: bool,
 }
 
 /// Wraps a `root_ids_subquery` (selecting matching Movie or Series entity IDs)
@@ -90,110 +83,41 @@ fn target_ids_subquery(
         .to_owned()
 }
 
-async fn find_indexed_assets(
-    db: &sea_orm::DatabaseConnection,
-    key: &AssetLookup<'_>,
-    root_type: &str,
-) -> DbResult<Option<Vec<(i64, i64)>>> {
-    let tmdb = key
-        .tmdb
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_ascii_lowercase);
-    let tvdb = key
-        .tvdb
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_ascii_lowercase);
-    if !key.tagged || (tmdb.is_none() && tvdb.is_none()) {
-        return Ok(None);
-    }
-
-    let mut root_select = MediaEntities::find()
-        .select_only()
-        .column(EntCol::Id)
-        .filter(EntCol::LibraryId.eq(key.library_id))
-        .filter(EntCol::Type.eq(root_type));
-
-    if let Some(tmdb_id) = tmdb {
-        root_select = root_select.filter(Expr::cust_with_values(
-            "EXISTS (SELECT 1 FROM media_entity_provider_ids p \
-             WHERE p.entity_id = media_entities.id \
-               AND lower(p.provider) = 'tmdb' \
-               AND lower(p.external_id) = $1)",
-            [tmdb_id],
-        ));
-    }
-    if let Some(tvdb_id) = tvdb {
-        root_select = root_select.filter(Expr::cust_with_values(
-            "EXISTS (SELECT 1 FROM media_entity_provider_ids p \
-             WHERE p.entity_id = media_entities.id \
-               AND lower(p.provider) = 'tvdb' \
-               AND lower(p.external_id) = $1)",
-            [tvdb_id],
-        ));
-    }
-
-    let targets = target_ids_subquery(root_select.into_query(), root_type, key);
-    let candidates = MediaEntities::find()
-        .filter(EntCol::Id.in_subquery(targets))
-        .order_by(
-            Expr::cust(
-                "(NOT media_entities.is_locked AND media_entities.primary_version_id IS NOT NULL)",
-            ),
-            Order::Desc,
-        )
-        .order_by_asc(EntCol::Id)
-        .limit(3)
-        .into_partial_model::<TargetCandidatePartial>()
-        .all(db)
-        .await
-        .map_err(orm_err)?;
-
-    // Distinguish "indexed match existed (even if all locked)" from "no indexed match"
-    // so a locked provider match never falls back to fuzzy title matching.
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let unlocked = candidates
-        .into_iter()
-        .filter_map(|c| (!c.is_locked).then_some((c.primary_version_id?, c.id)))
-        .take(2)
-        .collect();
-    Ok(Some(unlocked))
-}
-
-// Return at most two best candidates. The caller rejects ambiguous matches.
+// Return at most two candidates. The caller rejects ambiguous matches.
 pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(i64, i64)>> {
-    let db = orm_db(pool);
     let root_type = if key.item_type == "Movie" {
         "Movie"
     } else {
         "Series"
     };
-    if let Some(indexed) = find_indexed_assets(&db, key, root_type).await? {
-        return Ok(indexed);
-    }
-    if key.tagged || key.folder.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut fallback = MediaEntities::find()
+    let mut roots = MediaEntities::find()
         .select_only()
         .column(EntCol::Id)
-        .distinct()
-        .join(JoinType::InnerJoin, VerRel::MediaEntities.def().rev())
         .filter(EntCol::LibraryId.eq(key.library_id))
         .filter(EntCol::Type.eq(root_type));
 
-    for (provider, value) in [("tmdb", key.tmdb), ("tvdb", key.tvdb)] {
-        if let Some(value) = value {
-            fallback = fallback.filter(Expr::cust_with_values(
-                "NOT EXISTS (SELECT 1 FROM media_entity_provider_ids p WHERE p.entity_id=media_entities.id AND p.provider=$1 AND p.external_id<>$2)",
-                [provider,value]));
+    // An explicit provider identity never authorizes a title match. This also
+    // prevents a locked or missing target from redirecting to a namesake.
+    if key.tmdb.is_some() || key.tvdb.is_some() {
+        for (provider, id) in [("tmdb", key.tmdb), ("tvdb", key.tvdb)] {
+            let Some(id) = id else { continue };
+            let owner = ProviderIds::find()
+                .select_only()
+                .column(ProviderCol::EntityId)
+                .filter(ProviderCol::LibraryId.eq(key.library_id))
+                .filter(ProviderCol::MediaType.eq(root_type))
+                .filter(ProviderCol::Provider.eq(provider))
+                .filter(ProviderCol::ExternalId.eq(id.trim()));
+            roots = roots.filter(EntCol::Id.in_subquery(owner.into_query()));
         }
-    }
-    fallback = fallback.filter(Expr::cust_with_values(
+    } else {
+        if key.tagged || key.folder.is_empty() {
+            return Ok(Vec::new());
+        }
+        roots = roots
+            .distinct()
+            .join(JoinType::InnerJoin, VerRel::MediaEntities.def().rev())
+            .filter(Expr::cust_with_values(
             "(lower(media_entities.name) IN (lower($1), lower($2)) \
               OR lower(media_entities.name || ' (' || media_entities.production_year || ')') = lower($3) \
               OR lower(regexp_replace( \
@@ -209,21 +133,19 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
                 key.title.to_owned(),
             ],
         ));
+    }
 
-    let targets = target_ids_subquery(fallback.into_query(), root_type, key);
-    let candidates = MediaEntities::find()
+    let targets = target_ids_subquery(roots.into_query(), root_type, key);
+    MediaEntities::find()
+        .select_only()
+        .columns([EntCol::PrimaryVersionId, EntCol::Id])
         .filter(EntCol::Id.in_subquery(targets))
         .filter(EntCol::IsLocked.eq(false))
         .filter(EntCol::PrimaryVersionId.is_not_null())
         .order_by_asc(EntCol::Id)
         .limit(2)
-        .into_partial_model::<TargetCandidatePartial>()
-        .all(&db)
+        .into_tuple::<(i64, i64)>()
+        .all(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-
-    Ok(candidates
-        .into_iter()
-        .filter_map(|c| Some((c.primary_version_id?, c.id)))
-        .collect())
+        .map_err(orm_err)
 }

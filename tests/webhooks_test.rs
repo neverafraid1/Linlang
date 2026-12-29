@@ -37,6 +37,7 @@ struct CapturedWebhook {
 #[derive(Default)]
 struct ReceiverState {
     received: Mutex<Vec<CapturedWebhook>>,
+    changed: tokio::sync::Notify,
     fail_next_500: AtomicUsize,
 }
 
@@ -96,6 +97,7 @@ async fn spawn_mock_receiver() -> (String, Arc<ReceiverState>, tokio::task::Join
                         payload,
                         was_multipart,
                     });
+                    st.changed.notify_one();
                     StatusCode::OK.into_response()
                 },
             ),
@@ -114,14 +116,58 @@ async fn spawn_mock_receiver() -> (String, Arc<ReceiverState>, tokio::task::Join
     )
 }
 
-async fn wait_for_events(state: &Arc<ReceiverState>, min_count: usize) -> Vec<CapturedWebhook> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+async fn wait_for_events(state: &ReceiverState, min_count: usize) -> Vec<CapturedWebhook> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let snapshot = state.received.lock().unwrap().clone();
-        if snapshot.len() >= min_count || tokio::time::Instant::now() >= deadline {
-            return snapshot;
+        let changed = state.changed.notified();
+        {
+            let received = state.received.lock().unwrap();
+            if received.len() >= min_count {
+                return received.clone();
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout_at(deadline, changed)
+            .await
+            .expect("webhook was not received");
+    }
+}
+
+/// A terminal record is published only after the retry loop finishes. An admin
+/// notification also follows all previous deliveries in each endpoint's FIFO.
+async fn wait_for_admin_deliveries(
+    app: &TestApp,
+    token: &str,
+    ids: &[&str],
+    count: usize,
+) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let records: Vec<Value> = app
+            .get_auth("/Linlang/Webhooks/Deliveries", token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ids.iter().all(|id| {
+            records
+                .iter()
+                .filter(|record| {
+                    record["EndpointId"] == *id && record["Event"] == "notifications.admin"
+                })
+                .count()
+                >= count
+        }) {
+            return records;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "missing delivery record for {ids:?}: {records:?}"
+        );
+        tokio::task::yield_now().await;
     }
 }
 
@@ -394,6 +440,25 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
         .await
         .unwrap();
     assert_eq!(del_cfg.status(), 204);
+    for endpoint in [
+        "/Notifications/Services/Configured",
+        "/Linlang/Webhooks/Test",
+    ] {
+        let stale = app
+            .post(endpoint)
+            .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+            .json(&saved)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    }
+    assert!(
+        emby_db::repo::notifications::get_by_id(&pool, Uuid::parse_str(&saved_id).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let _ = emby_db::repo::libraries::delete(&pool, lib_id).await;
     receiver_handle.abort();
 }
@@ -626,6 +691,12 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
     assert_eq!(stop_payload["Item"]["Id"], ep_row.id.to_string());
     assert_eq!(stop_payload["Item"]["SeriesId"], series_row.id.to_string());
     assert_eq!(stop_payload["Item"]["SeriesName"], "Breaking Bad");
+    assert!(
+        stop_payload["Title"]
+            .as_str()
+            .unwrap()
+            .contains("Breaking Bad S01E01 - Pilot")
+    );
     assert_eq!(stop_payload["Item"]["ParentIndexNumber"], 1);
     assert_eq!(stop_payload["Item"]["IndexNumber"], 1);
     assert_eq!(stop_payload["Item"]["ProviderIds"]["Tmdb"], "62085");
@@ -685,6 +756,8 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
         .unwrap();
     assert_eq!(bad_login.status(), 401);
 
+    // Finish preceding playback, user-data, and authentication events first.
+    wait_for_events(&receiver, 8).await;
     // Force one transient 500 before admin notification (with OpenAPI boolean DisplayDateTime) to verify retry succeeds!
     receiver.fail_next_500.store(1, Ordering::SeqCst);
     let admin_notif = app
@@ -712,6 +785,59 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
         .unwrap();
     assert_eq!(admin_ev.payload["Title"], "BackupReady");
     assert_eq!(admin_ev.payload["Severity"], "Warning");
+
+    // A series rename changes subsequent notifications, not the STRM path
+    // or the title recorded when the first play actually happened.
+    for (path, body) in [
+        (
+            format!("/Items/{series_id}"),
+            json!({"Name":"Renamed Show"}),
+        ),
+        (
+            "/Sessions/Playing".into(),
+            json!({"ItemId":ep_pub, "PlaySessionId":"ps-2"}),
+        ),
+        (
+            "/Sessions/Playing/Stopped".into(),
+            json!({"PlaySessionId":"ps-2"}),
+        ),
+    ] {
+        let response = app
+            .post_auth(&path, &admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204, "{path}");
+    }
+    let replay = wait_for_events(&receiver, all_events.len() + 2).await;
+    for (event, expected) in replay[all_events.len()..]
+        .iter()
+        .zip(["playback.start", "playback.stop"])
+    {
+        let payload = &event.payload;
+        assert_eq!(payload["Event"], expected);
+        assert_eq!(payload["Item"]["Id"], ep_pub);
+        assert_eq!(payload["Item"]["SeriesName"], "Renamed Show");
+        assert_eq!(payload["Item"]["Path"], stop_payload["Item"]["Path"]);
+        assert!(
+            payload["Title"]
+                .as_str()
+                .unwrap()
+                .contains("Renamed Show S01E01 - Pilot")
+        );
+    }
+    let starts: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM activity_log WHERE user_id = $1 AND item_id = $2 AND type = 'playback.start' ORDER BY id",
+    )
+    .bind(admin_id)
+    .bind(ep_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0].contains("Breaking Bad - S1, Ep1 - Pilot"));
+    assert!(starts[1].contains("Renamed Show - S1, Ep1 - Pilot"));
 
     // Cleanup
     let _ = app
@@ -959,6 +1085,27 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
         "nonexistent UUID must be rejected in LibraryIds"
     );
 
+    for (field, invalid) in [
+        ("UserIds", json!([" "])),
+        ("LibraryIds", json!([" "])),
+        ("DeviceIds", json!([" "])),
+        (
+            "Options",
+            json!({"Url": hook_url, "EnableMultipartFormData": "invalid"}),
+        ),
+    ] {
+        let mut invalid_body = json!({"NotifierKey":"webhooks","Options":{"Url":hook_url}});
+        invalid_body[field] = invalid;
+        let rejected = app
+            .post("/Notifications/Services/Configured")
+            .header("X-Emby-Authorization", &auth_hdr)
+            .json(&invalid_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field}");
+    }
+
     // 2. Save custom header -> update with ClearCustomHeaders=true -> test no longer sends old header.
     let created: Value = app
         .post("/Notifications/Services/Configured")
@@ -981,6 +1128,85 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
     let scoped_id = created["Id"].as_str().unwrap().to_string();
     assert_eq!(created["HasCustomHeaders"], true);
 
+    // Test and save share the same secret reuse rules. A corrupt stored
+    // header cannot be dropped by a partial edit, even when the other is valid.
+    let edit = json!({
+        "Id": scoped_id, "NotifierKey": "webhooks", "Enabled": true,
+        "Options": { "Url": hook_url }, "EventIds": ["user.authenticationfailed"]
+    });
+    let mut redirected = edit.clone();
+    redirected["Options"]["Url"] = json!(format!("{hook_url}/different"));
+    for endpoint in [
+        "/Linlang/Webhooks/Test",
+        "/Notifications/Services/Configured",
+    ] {
+        assert_eq!(
+            app.post(endpoint)
+                .header("X-Emby-Authorization", &auth_hdr)
+                .json(&redirected)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+    }
+    let id = Uuid::parse_str(&scoped_id).unwrap();
+    let broken = json!({"X-Webhook-Secret": "to-be-cleared", "X-Broken": 42});
+    sqlx::query("UPDATE user_notifications SET custom_headers=$2 WHERE id=$1")
+        .bind(id)
+        .bind(&broken)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for endpoint in [
+        "/Linlang/Webhooks/Test",
+        "/Notifications/Services/Configured",
+    ] {
+        let rejected = app
+            .post(endpoint)
+            .header("X-Emby-Authorization", &auth_hdr)
+            .json(&edit)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 500);
+        assert!(!rejected.text().await.unwrap().contains("to-be-cleared"));
+    }
+    let stored = emby_db::repo::notifications::get_by_id(&pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.custom_headers, broken);
+    sqlx::query("UPDATE user_notifications SET custom_headers=$2 WHERE id=$1")
+        .bind(id)
+        .bind(json!({"X-Webhook-Secret": "to-be-cleared"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A positional array is not an options object, even if Serde could decode it as a tuple.
+    sqlx::query("UPDATE user_notifications SET options=$2 WHERE id=$1")
+        .bind(id)
+        .bind(json!([hook_url, false]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invalid = app
+        .post("/Linlang/Webhooks/Test")
+        .header("X-Emby-Authorization", &auth_hdr)
+        .json(&edit)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    sqlx::query("UPDATE user_notifications SET options=$2 WHERE id=$1")
+        .bind(id)
+        .bind(&stored.options)
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let cleared: Value = app
         .post("/Notifications/Services/Configured")
         .header("X-Emby-Authorization", &auth_hdr)
@@ -990,7 +1216,7 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
             "FriendlyName": "HeaderClearTest",
             "Enabled": true,
             "UserIds": [admin_id.simple().to_string()],
-            "EventIds": ["user.authenticationfailed"],
+            "EventIds": ["user.authenticationfailed", "notifications.admin"],
             "Options": { "Url": hook_url, "EnableMultipartFormData": "false" },
             "ClearCustomHeaders": true
         }))
@@ -1035,7 +1261,7 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
             "NotifierKey": "webhooks",
             "FriendlyName": "GlobalAuthFailed",
             "Enabled": true,
-            "EventIds": ["user.authenticationfailed"],
+            "EventIds": ["user.authenticationfailed", "notifications.admin"],
             "Options": { "Url": global_url, "EnableMultipartFormData": "false" }
         }))
         .send()
@@ -1057,30 +1283,6 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
-    let global_events = wait_for_events(&global_receiver, 1).await;
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let global_after = global_receiver.received.lock().unwrap().clone();
-    assert_eq!(
-        global_after.len(),
-        1,
-        "repeated auth failures for same unknown user must be rate-limited to 1 webhook; got {}",
-        global_after.len()
-    );
-    assert_eq!(
-        global_events[0].payload["Event"],
-        "user.authenticationfailed"
-    );
-    let scoped_after = receiver.received.lock().unwrap().clone();
-    assert_eq!(
-        scoped_after.len(),
-        1,
-        "user-scoped webhook MUST NOT receive unknown-user auth failure; got {:?}",
-        scoped_after
-            .iter()
-            .map(|e| &e.payload["Event"])
-            .collect::<Vec<_>>()
-    );
-
     // 4. Non-retryable 400 response must attempt exactly once and appear in /Deliveries, then DELETE clears it.
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_c = Arc::clone(&attempts);
@@ -1127,22 +1329,30 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
             .status(),
         StatusCode::OK
     );
-    // Wait briefly to confirm no retry occurs after the initial 400 (retry delay would be 500ms).
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    let deliveries =
+        wait_for_admin_deliveries(&app, &admin_token, &[&scoped_id, &global_id, &err_id], 1).await;
+    let names = |state: &ReceiverState| {
+        state
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| record.payload["Event"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&global_receiver),
+        ["user.authenticationfailed", "notifications.admin"]
+    );
+    assert_eq!(
+        names(&receiver),
+        ["system.webhooktest", "notifications.admin"]
+    );
     assert_eq!(
         attempts.load(Ordering::SeqCst),
         1,
         "400 Bad Request webhook response must not be retried"
     );
-
-    let deliveries: Vec<Value> = app
-        .get_auth("/Linlang/Webhooks/Deliveries", &admin_token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
     assert!(
         deliveries.iter().any(|d| d["EndpointName"] == "Always400"
             && d["Success"] == false
@@ -1181,4 +1391,129 @@ async fn test_webhooks_library_validation_header_clearing_scoped_auth_and_4xx_no
     receiver_handle.abort();
     global_handle.abort();
     err_handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn test_webhooks_unrelated_delete_preserves_fifo_but_own_delete_stops_retry() {
+    let _guard = WEBHOOK_TEST_LOCK.lock().await;
+    let app = TestApp::spawn_with_webhooks().await;
+    let pool = test_pool().await;
+    let (_, token) = create_admin_and_login(&app, &pool).await;
+    let auth = emby_auth_header(&token);
+    let (other_url, other, other_handle) = spawn_mock_receiver().await;
+
+    let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::clone(&release);
+    let router = Router::new().route(
+        "/hook",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let gate = Arc::clone(&gate);
+            let tx = tx.clone();
+            async move {
+                let title = body["Title"].as_str().unwrap();
+                tx.send(title.to_owned()).unwrap();
+                match title {
+                    "First" => {
+                        gate.notified().await;
+                        StatusCode::OK
+                    }
+                    "Obsolete" => {
+                        gate.notified().await;
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                    _ => StatusCode::OK,
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let configure = |target: &str| {
+        app.post("/Notifications/Services/Configured")
+            .header("X-Emby-Authorization", &auth)
+            .json(&json!({
+                "NotifierKey":"webhooks", "Enabled":true, "EventIds":["notifications.admin"],
+                "Options":{"Url":target, "EnableMultipartFormData":"false"}
+            }))
+    };
+    let primary: Value = configure(&url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secondary: Value = configure(&other_url)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = primary["Id"].as_str().unwrap();
+    let delete = |id: &str| {
+        app.delete(&format!("/Notifications/Services/Configured?Id={id}"))
+            .header("X-Emby-Authorization", &auth)
+    };
+    let notify = |title: &str| {
+        app.post(&format!("/Notifications/Admin?Name={title}"))
+            .header("X-Emby-Authorization", &auth)
+    };
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(10), received.recv())
+            .await
+            .expect("delivery did not start")
+            .unwrap()
+    };
+
+    notify("First")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(next().await, "First");
+    notify("Queued")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // The other endpoint observed both events, so Queued is behind the blocked First.
+    wait_for_events(&other, 2).await;
+    delete(secondary["Id"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    release.notify_one();
+    assert_eq!(next().await, "Queued");
+
+    notify("Obsolete")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(next().await, "Obsolete");
+    delete(id).send().await.unwrap().error_for_status().unwrap();
+    release.notify_one();
+    let deliveries = wait_for_admin_deliveries(&app, &token, &[id], 3).await;
+    assert!(
+        deliveries
+            .iter()
+            .any(|d| d["EndpointId"] == id && d["StatusCode"] == 503 && d["Success"] == false)
+    );
+    assert!(received.try_recv().is_err(), "deleted endpoint retried");
+    handle.abort();
+    other_handle.abort();
 }

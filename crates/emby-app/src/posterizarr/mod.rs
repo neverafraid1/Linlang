@@ -70,7 +70,7 @@ impl PosterizarrAdmin {
     ) -> AppResult<PosterizarrConfigView> {
         let jobs = self.jobs.clone();
         jobs.run_owned(async move {
-            let _guard = self.ready().await?;
+            let _guard = self.service.updates.lock().await;
             self.service.save(&self.pool, &self.settings, patch).await?;
             Ok(self.service.config_view())
         })
@@ -106,12 +106,18 @@ impl PosterizarrService {
         } else {
             PosterizarrWsStatus::Disabled
         };
-        *lock_unpoisoned(&self.snapshot) = Snapshot {
+        let mut snapshot = lock_unpoisoned(&self.snapshot);
+        // A no-op save must not interrupt an active WebSocket or discard a pending event.
+        if snapshot.loaded == loaded && snapshot.config.as_ref() == &config {
+            return;
+        }
+        *snapshot = Snapshot {
             config: Arc::new(config),
             loaded,
             ws_status,
             last_error: None,
         };
+        drop(snapshot);
         self.config_notify.notify_waiters();
     }
 
@@ -147,19 +153,28 @@ impl PosterizarrService {
                 "Posterizarr configuration unavailable".into(),
             )),
         };
+        self.publish_settings(settings, result).await
+    }
+
+    async fn publish_settings(
+        &self,
+        settings: &RuntimeConfigStore,
+        result: AppResult<PosterizarrConfig>,
+    ) -> AppResult<()> {
         match result {
             Ok(config) => {
                 self.publish(config, true);
                 self.sync_to_runtime_config(settings).await;
                 Ok(())
             }
-            Err(error) => {
+            Err(error @ AppError::ServiceUnavailable(_)) => {
                 // Withdraw active credentials while the stored configuration is invalid.
                 // No default configuration may be edited or written back in this state.
                 self.publish(PosterizarrConfig::default(), false);
                 self.sync_to_runtime_config(settings).await;
                 Err(error)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -169,13 +184,24 @@ impl PosterizarrService {
         settings: &RuntimeConfigStore,
         patch: UpdatePosterizarrConfigPayload,
     ) -> AppResult<()> {
-        let next = self.config().merge_update(patch)?;
-        let raw = serde_json::to_string(&next)
-            .map_err(|_| AppError::InternalError("Cannot serialize Posterizarr settings".into()))?;
-        emby_db::repo::settings::set(pool, POSTERIZARR_SETTING_KEY, &raw).await?;
-        self.publish(next, true);
-        self.sync_to_runtime_config(settings).await;
-        Ok(())
+        // Validate the expected origin and preserve untouched credentials
+        // against the persisted row, even if the runtime snapshot is stale.
+        let result = emby_db::repo::settings::update_locked(pool, POSTERIZARR_SETTING_KEY, |raw| {
+            let current = raw
+                .map(PosterizarrConfig::decode)
+                .transpose()?
+                .unwrap_or_default();
+            let next = current.merge_update(patch)?;
+            if current == next {
+                return Ok((None, next));
+            }
+            let raw = serde_json::to_string(&next).map_err(|_| {
+                AppError::InternalError("Cannot serialize Posterizarr settings".into())
+            })?;
+            Ok((Some(raw), next))
+        })
+        .await;
+        self.publish_settings(settings, result).await
     }
 
     fn status(
@@ -328,6 +354,7 @@ mod tests {
         let settings = RuntimeConfigStore::default();
         let service = PosterizarrService::default();
         for bad in [
+            r#"[true,"https://example.org","key",5000,true,false,true]"#,
             r#"{"EnableWsSyncc":true}"#,
             r#"{"TimeoutMs":5}"#,
             r#"{"ApiKey":"orphan"}"#,

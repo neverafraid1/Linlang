@@ -83,6 +83,9 @@ impl PosterizarrConfig {
     pub(super) fn decode(raw: &str) -> AppResult<Self> {
         let unavailable =
             || AppError::ServiceUnavailable("Posterizarr configuration unavailable".into());
+        if !raw.trim_start().starts_with('{') {
+            return Err(unavailable());
+        }
         let stored: Self = serde_json::from_str(raw).map_err(|_| unavailable())?;
         let checked = stored
             .merge_update(Default::default())

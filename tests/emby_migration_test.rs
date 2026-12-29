@@ -5298,7 +5298,7 @@ mod lazy_tv {
             name: Some("Stale".into()),
             ..Default::default()
         }
-        .apply_migration(&f.pool, id, true)
+        .apply_unlocked(&f.pool, id)
         .await
         .unwrap();
         assert!(write.preserved_locked_target);
@@ -6449,15 +6449,16 @@ async fn seaorm_replace_and_delete_preserve_shared_artwork_and_external_subtitle
     let (scanner_pid, query) = wait_for_blocked_query(&mut gate, gate_pid).await?;
     assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
     let probe_pool = pool.clone();
+    let observed = items::get_by_id(&pool, episode_id).await?.unwrap();
     let probe =
         tokio::spawn(
-            async move { items::persist_probed_media(&probe_pool, episode_id, &fields).await },
+            async move { items::persist_probed_media(&probe_pool, &observed, &fields).await },
         );
     let (_, query) = wait_for_blocked_query(&mut gate, scanner_pid).await?;
     assert!(query.contains("FOR NO KEY UPDATE"), "{query}");
     gate.rollback().await?;
     assert!(scanner.await??);
-    probe.await??;
+    assert!(probe.await??);
     let probed = items::get_by_id(&pool, episode_id).await?.unwrap();
     assert_eq!(probed.media_streams.as_array().unwrap().len(), 2);
     assert_eq!(probed.media_streams[0]["Type"], "Video");

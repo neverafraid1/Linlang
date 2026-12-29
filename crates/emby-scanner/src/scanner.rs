@@ -57,6 +57,28 @@ pub struct ScanOptions {
     pub sample_ignore_size: u64,
 }
 
+pub fn discovery_options(options: &serde_json::Value) -> ScanOptions {
+    ScanOptions {
+        ignore_hidden: emby_core::library_options::library_option_bool(
+            options,
+            "IgnoreHiddenFiles",
+            false,
+        ),
+        ignore_extensions: options
+            .get("IgnoreFileExtensions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(String::from)
+            .collect(),
+        sample_ignore_size: options
+            .get("SampleIgnoreSize")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    }
+}
+
 impl ScanOptions {
     /// Missing filtered entries are not evidence of physical deletion. Sample
     /// filtering needs a size check, so conservatively preserve such rows.
@@ -637,7 +659,7 @@ fn build_discovered_item(
         &companion_index.subtitles_by_stem,
         &normalized_stem,
         '.',
-        |_| true,
+        |candidate, _| companion_index.owns(&normalized_stem, candidate, &['.']),
     ));
     subtitle_paths.sort_unstable();
     subtitle_paths.dedup();
@@ -797,6 +819,7 @@ fn is_mediainfo_sidecar_file(path: &Path) -> bool {
 
 pub struct CompanionIndex {
     one_movie: bool,
+    media_stems: HashSet<String>,
     nfo_by_stem: HashMap<String, PathBuf>,
     subtitles_by_stem: BTreeMap<String, Vec<PathBuf>>,
     images_by_stem: BTreeMap<String, Vec<PathBuf>>,
@@ -807,6 +830,11 @@ impl CompanionIndex {
     pub fn for_directory(media: &[PathBuf], paths: Vec<PathBuf>) -> Self {
         let mut index = Self {
             one_movie: directory_contains_one_movie(media),
+            media_stems: media
+                .iter()
+                .filter_map(|path| path.file_stem()?.to_str())
+                .map(str::to_ascii_lowercase)
+                .collect(),
             nfo_by_stem: HashMap::new(),
             subtitles_by_stem: BTreeMap::new(),
             images_by_stem: BTreeMap::new(),
@@ -835,6 +863,56 @@ impl CompanionIndex {
             }
         }
         index
+    }
+
+    /// A longer, real sibling stem wins over suffix parsing (Film vs Film.1080p).
+    /// Equal stems across containers intentionally share the same companions.
+    fn owns(&self, stem: &str, candidate: &str, separators: &[char]) -> bool {
+        !self.media_stems.contains(candidate)
+            && !candidate
+                .rmatch_indices(separators)
+                .take_while(|(at, _)| *at > stem.len())
+                .any(|(at, _)| self.media_stems.contains(&candidate[..at]))
+    }
+
+    pub async fn folder_for(path: &Path) -> std::io::Result<Option<&Path>> {
+        match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::metadata(path)).await {
+            Ok(meta) if meta.is_dir() => Ok(Some(path)),
+            Ok(_) => Ok(path.parent()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn read(dir: &Path, options: &ScanOptions) -> std::io::Result<Self> {
+        let entries = match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::for_directory(&[], Vec::new()));
+            }
+            Err(e) => return Err(e),
+        };
+        let mut result = ScanResult::default();
+        let files = read_directory_files_with(
+            dir,
+            &mut result,
+            options,
+            &normalized_ignored_extensions(options),
+            TRAVERSAL_TIMEOUT,
+            DirEntryStream::Fs(entries),
+        )
+        .await;
+        if let Some(files) = files
+            && result.errors.is_empty()
+        {
+            return Ok(Self::for_directory(&files.media, files.companions));
+        }
+        let kind = if result.timed_out_directories.is_empty() {
+            std::io::ErrorKind::Other
+        } else {
+            std::io::ErrorKind::TimedOut
+        };
+        Err(std::io::Error::new(kind, result.errors.join("; ")))
     }
 
     pub fn nfo(&self, stem: &str) -> Option<PathBuf> {
@@ -874,7 +952,10 @@ impl CompanionIndex {
                     &self.images_by_stem,
                     stem,
                     separator,
-                    |suffix| manual || is_image_sidecar_suffix(suffix),
+                    |candidate, suffix| {
+                        (manual || is_image_sidecar_suffix(suffix))
+                            && self.owns(stem, candidate, &['-', '.'])
+                    },
                 ));
             }
         }
@@ -928,13 +1009,13 @@ fn companions_with_prefix<F>(
     suffix_matches: F,
 ) -> Vec<PathBuf>
 where
-    F: Fn(&str) -> bool,
+    F: Fn(&str, &str) -> bool,
 {
     let prefix = format!("{media_stem}{separator}");
     index
         .range(prefix.clone()..)
         .take_while(|(stem, _)| stem.starts_with(&prefix))
-        .filter(|(stem, _)| suffix_matches(&stem[prefix.len()..]))
+        .filter(|(stem, _)| suffix_matches(stem, &stem[prefix.len()..]))
         .flat_map(|(_, paths)| paths.iter().cloned())
         .collect()
 }
@@ -1069,6 +1150,35 @@ mod tests {
         let poster = Path::new("Season01-poster.tbn");
         assert!(is_tv_folder_artwork(poster, "Season"));
         assert!(!is_tv_folder_artwork(poster, "Series"));
+    }
+
+    #[test]
+    fn longest_existing_media_stem_owns_companions() {
+        let media = ["Movie.mkv", "Movie.mp4", "movie.1080p.mkv"].map(PathBuf::from);
+        let index = CompanionIndex::for_directory(
+            &media,
+            [
+                "Movie.en.srt",
+                "Movie.1080P.zh.srt",
+                "movie.1080p.jpg",
+                "movie.1080p-poster.jpg",
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+        );
+        for (idx, path) in media.into_iter().enumerate() {
+            let item = build_discovered_item(Path::new("."), path, &index);
+            assert_eq!(
+                item.subtitle_paths,
+                [PathBuf::from(if idx == 2 {
+                    "Movie.1080P.zh.srt"
+                } else {
+                    "Movie.en.srt"
+                })]
+            );
+            assert_eq!(item.image_paths.len(), if idx == 2 { 2 } else { 0 });
+        }
+        assert!(index.refresh_metadata("Movie", "Movie").1.is_empty());
     }
 
     #[test]

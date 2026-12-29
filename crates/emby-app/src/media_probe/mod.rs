@@ -26,6 +26,8 @@ const MAX_MEDIAINFO_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct ProbeResult {
     pub source_info: MediaSourceInfo,
+    // Only live probes publish a mirror, and only after the guarded DB write.
+    mirror: Option<(emby_core::settings::MediaInfoPersistMode, PathBuf)>,
 }
 
 fn contains_av_stream(streams: &[MediaStream]) -> bool {
@@ -54,14 +56,36 @@ impl ProbeResult {
         )
     }
 
-    pub async fn persist(&self, pool: &emby_db::PgPool, id: i64) -> crate::AppResult<()> {
+    pub async fn persist(
+        &self,
+        pool: &emby_db::PgPool,
+        observed: &emby_db::models::MediaItemRow,
+    ) -> crate::AppResult<bool> {
+        let id = observed.id;
         let fields = self.to_db_fields().map_err(|error| {
             crate::AppError::InternalError(format!(
                 "Cannot serialize probe for version {id}: {error}"
             ))
         })?;
-        emby_db::repo::items::persist_probed_media(pool, id, &fields).await?;
-        Ok(())
+        let mirror = match (&self.mirror, observed.path.as_deref()) {
+            (Some((mode, data_dir)), Some(path)) if self.has_av_stream() => {
+                sidecar::Mirror::prepare(*mode, data_dir, Path::new(path)).await
+            }
+            _ => Ok(None),
+        };
+        if !emby_db::repo::items::persist_probed_media(pool, observed, &fields).await? {
+            tracing::debug!(id, "Discarding probe of replaced media");
+            return Ok(false);
+        }
+        let written = match mirror {
+            Ok(Some(mirror)) => mirror.publish(self, (id, observed.content_revision)).await,
+            Ok(None) => return Ok(true),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            tracing::warn!(id, %error, "Failed to persist mediainfo sidecar after probe");
+        }
+        Ok(true)
     }
 
     /// Convert this technical probe result into database-ready column values
@@ -127,6 +151,7 @@ impl ProbeIntent {
 /// Strategy & resource parameters for [`resolve_media_probe`].
 pub struct MediaProbeRequest<'a> {
     pub intent: ProbeIntent,
+    pub content: (i64, i64),
     pub source: &'a MediaSource,
     pub media_path: Option<&'a Path>,
     pub data_dir: &'a Path,

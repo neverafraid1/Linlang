@@ -4,6 +4,14 @@ use super::*;
 /// `MediaSources`/`MediaSourceInfo`, or `ffprobe` JSON sidecar into a
 /// normalized `ProbeResult`.
 pub fn parse_mediainfo_sidecar(raw: &[u8], resolved_target: &str) -> Result<ProbeResult, String> {
+    parse_for_content(raw, resolved_target, None)
+}
+
+pub(super) fn parse_for_content(
+    raw: &[u8],
+    resolved_target: &str,
+    expected: Option<(i64, i64)>,
+) -> Result<ProbeResult, String> {
     let value: Value =
         serde_json::from_slice(raw).map_err(|error| format!("invalid JSON: {error}"))?;
 
@@ -11,6 +19,11 @@ pub fn parse_mediainfo_sidecar(raw: &[u8], resolved_target: &str) -> Result<Prob
         let first = array
             .first()
             .ok_or_else(|| "mediainfo sidecar array is empty".to_string())?;
+        if let (Some(expected), Some(content)) = (expected, first.get("LinlangContent"))
+            && *content != serde_json::json!(expected)
+        {
+            return Err("sidecar belongs to a previous version of this file".into());
+        }
         if let Some(inner) = first.get("MediaSourceInfo") {
             return parse_emby_media_source_sidecar(inner, resolved_target);
         }
@@ -72,7 +85,10 @@ pub(super) fn finalize_source(mut source_info: MediaSourceInfo, target: &str) ->
     source_info.supports_direct_stream = true;
     source_info.supports_direct_play = true;
     source_info.supports_probing = true;
-    ProbeResult { source_info }
+    ProbeResult {
+        source_info,
+        mirror: None,
+    }
 }
 
 pub(super) fn project(facts: MediaFacts, target: &str) -> ProbeResult {

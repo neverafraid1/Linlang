@@ -28,6 +28,7 @@ pub fn sample_media_row(
         id: 1,
         entity_id: 1,
         presentation_id: 1,
+        content_revision: 0,
         guid: None,
         etag: None,
         name: "Sample".into(),

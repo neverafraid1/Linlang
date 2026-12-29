@@ -1423,6 +1423,7 @@ dependencies = [
  "notify",
  "quick-xml",
  "regex",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

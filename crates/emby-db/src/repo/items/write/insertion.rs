@@ -544,6 +544,7 @@ async fn insert_version(
         intro_start_ticks: Set(extracted.intro_start_ticks),
         intro_end_ticks: Set(extracted.intro_end_ticks),
         credits_start_ticks: Set(extracted.credits_start_ticks),
+        content_revision: NotSet,
     };
     Ok(MediaVersions::insert(version)
         .exec(tx)

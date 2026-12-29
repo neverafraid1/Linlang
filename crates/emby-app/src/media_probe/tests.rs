@@ -280,6 +280,20 @@ async fn persist_mediainfo_sidecar_roundtrips_central_and_alongside_and_invalida
         media_dir.join("Remote (2025)-mediainfo.json")
     );
     let raw_on_disk = std::fs::read_to_string(&sibling_written).unwrap();
+    for stale in [(1, 1), (2, 0)] {
+        assert!(
+            parse::parse_for_content(raw_on_disk.as_bytes(), "https://cdn.invalid/b", Some(stale))
+                .is_err()
+        );
+    }
+    assert!(
+        parse::parse_for_content(
+            raw_on_disk.as_bytes(),
+            "https://cdn.invalid/a",
+            Some((1, 0))
+        )
+        .is_ok()
+    );
     assert!(
         !raw_on_disk.contains("supersecret") && !raw_on_disk.contains("signed-secret"),
         "persisted mediainfo sidecar must never write remote STRM credentials or tokens to disk"
@@ -350,6 +364,7 @@ fn playback_request<'a>(
         media_path: None,
         data_dir: Path::new("."),
         prefer_sidecar: false,
+        content: (1, 0),
         persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
         allow_live_probe: true,
         allow_remote_strm_probe: false,
@@ -510,6 +525,7 @@ async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() 
             media_path: Some(missing.as_path()),
             data_dir: data_dir.as_path(),
             prefer_sidecar: false,
+            content: (1, 0),
             persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
             allow_live_probe: true,
             allow_remote_strm_probe: false,
@@ -534,6 +550,7 @@ async fn scan_probe_respects_background_cpu_budget_while_playback_bypasses_it() 
         media_path: Some(missing.as_path()),
         data_dir: data_dir.as_path(),
         prefer_sidecar: false,
+        content: (1, 0),
         persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
         allow_live_probe: true,
         allow_remote_strm_probe: false,
@@ -584,6 +601,7 @@ async fn blocked_scan_probes_do_not_starve_foreground_playback_probe_semaphore()
             media_path: Some(missing.as_path()),
             data_dir: data_dir.as_path(),
             prefer_sidecar: false,
+            content: (1, 0),
             persist_mode: emby_core::settings::MediaInfoPersistMode::Off,
             allow_live_probe: true,
             allow_remote_strm_probe: false,

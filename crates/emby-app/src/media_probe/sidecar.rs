@@ -64,8 +64,15 @@ pub async fn probe_mediainfo_sidecar(
     resolved_target: &str,
     central_data_dir: Option<&Path>,
 ) -> Option<ProbeResult> {
-    probe_mediainfo_sidecar_with_hints(media_path, resolved_target, central_data_dir, None, None)
-        .await
+    probe_mediainfo_sidecar_with_hints(
+        media_path,
+        resolved_target,
+        central_data_dir,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn sidecar_read_io<T>(operation: impl Future<Output = io::Result<T>>) -> io::Result<T> {
@@ -156,6 +163,7 @@ pub async fn probe_mediainfo_sidecar_with_hints(
     central_data_dir: Option<&Path>,
     known_sibling_sidecar: Option<Option<&Path>>,
     known_local_file_size: Option<i64>,
+    content: Option<(i64, i64)>,
 ) -> Option<ProbeResult> {
     match lookup_sidecar(
         media_path,
@@ -163,6 +171,7 @@ pub async fn probe_mediainfo_sidecar_with_hints(
         central_data_dir,
         known_sibling_sidecar,
         known_local_file_size,
+        content,
     )
     .await
     {
@@ -183,6 +192,7 @@ pub async fn lookup_sidecar(
     central_data_dir: Option<&Path>,
     known_sibling_sidecar: Option<Option<&Path>>,
     known_local_file_size: Option<i64>,
+    content: Option<(i64, i64)>,
 ) -> SidecarLookup {
     let candidates =
         collect_mediainfo_candidates(media_path, central_data_dir, known_sibling_sidecar);
@@ -205,7 +215,7 @@ pub async fn lookup_sidecar(
             }
             SidecarReadOutcome::TimedOut => return SidecarLookup::Retry,
         };
-        let result = match parse_mediainfo_sidecar(&raw, resolved_target) {
+        let result = match parse::parse_for_content(&raw, resolved_target, content) {
             Ok(result) => result,
             Err(reason) => {
                 tracing::warn!(
@@ -325,55 +335,95 @@ pub async fn delete_central_mediainfo_sidecar(data_dir: &Path, media_path: &Path
     }
 }
 
-/// Atomically persist a probed `ProbeResult` as a StrmAssistant-compatible
-/// `-mediainfo.json` file (`[{ "MediaSourceInfo": { ... } }]`).
-pub async fn persist_mediainfo_sidecar(
+/// Acquire the same path owner used by deletion before checking the observed
+/// content in PostgreSQL. A replacement racing a committed write can only
+/// remove that mirror after publication. No database lock spans file I/O.
+pub(super) struct Mirror {
+    target: PathBuf,
+    create_parent: bool,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    media_path: PathBuf,
+}
+
+impl Mirror {
+    pub(super) async fn prepare(
+        mode: emby_core::settings::MediaInfoPersistMode,
+        data_dir: &Path,
+        media_path: &Path,
+    ) -> io::Result<Option<Self>> {
+        use emby_core::settings::MediaInfoPersistMode;
+        let target = match mode {
+            MediaInfoPersistMode::Off => return Ok(None),
+            MediaInfoPersistMode::Central => central_mediainfo_sidecar_path(data_dir, media_path),
+            MediaInfoPersistMode::Alongside => media_path
+                .parent()
+                .and_then(|parent| sidecar_file_name(media_path).map(|name| parent.join(name))),
+        };
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let guard = MUTATIONS
+            .lock_for(mutation_key(&target)?)
+            .lock_owned()
+            .await;
+        Ok(Some(Self {
+            target,
+            create_parent: mode == MediaInfoPersistMode::Central,
+            guard,
+            media_path: media_path.to_owned(),
+        }))
+    }
+
+    pub(super) async fn publish(
+        self,
+        probe_result: &ProbeResult,
+        content: (i64, i64),
+    ) -> io::Result<PathBuf> {
+        let media_path = &self.media_path;
+        // Never persist raw remote STRM URLs (which may contain expiring signed
+        // query tokens or embedded credentials) into `-mediainfo.json` files.
+        // On read, `parse_emby_media_source_sidecar` always binds `path` and
+        // `protocol` from the live `resolved_target`.
+        let mut sanitized_source = probe_result.source_info.clone();
+        sanitized_source.path = Some(media_path.to_string_lossy().into_owned());
+        sanitized_source.protocol = Some(MediaProtocol::File);
+        sanitized_source.is_remote = is_strm_path(media_path);
+
+        let payload = serde_json::json!([{
+            "LinlangContent": content,
+            "MediaSourceInfo": &sanitized_source
+        }]);
+        let bytes = serde_json::to_vec_pretty(&payload)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        tokio::task::spawn_blocking(move || {
+            let Self {
+                target,
+                create_parent,
+                guard: _guard,
+                ..
+            } = self;
+            // On rename failure, drop the returned TempPath here, under the lock.
+            stage_sidecar(&target, create_parent, &bytes)?
+                .persist(&target)
+                .map_err(|e| e.error)?;
+            Ok(target)
+        })
+        .await?
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn persist_mediainfo_sidecar(
     mode: emby_core::settings::MediaInfoPersistMode,
     data_dir: &Path,
     media_path: &Path,
     probe_result: &ProbeResult,
 ) -> io::Result<Option<PathBuf>> {
-    use emby_core::settings::MediaInfoPersistMode;
-
-    if !probe_result.has_av_stream() {
-        return Ok(None);
-    }
-
-    let target = match mode {
-        MediaInfoPersistMode::Off => return Ok(None),
-        MediaInfoPersistMode::Central => central_mediainfo_sidecar_path(data_dir, media_path),
-        MediaInfoPersistMode::Alongside => media_path
-            .parent()
-            .and_then(|parent| sidecar_file_name(media_path).map(|name| parent.join(name))),
-    };
-    let Some(target) = target else {
+    let Some(mirror) = Mirror::prepare(mode, data_dir, media_path).await? else {
         return Ok(None);
     };
-
-    // Never persist raw remote STRM URLs (which may contain expiring signed
-    // query tokens or embedded credentials) into `-mediainfo.json` files.
-    // On read, `parse_emby_media_source_sidecar` always binds `path` and
-    // `protocol` from the live `resolved_target`.
-    let mut sanitized_source = probe_result.source_info.clone();
-    sanitized_source.path = Some(media_path.to_string_lossy().into_owned());
-    sanitized_source.protocol = Some(MediaProtocol::File);
-    sanitized_source.is_remote = is_strm_path(media_path);
-
-    let payload = serde_json::json!([{
-        "MediaSourceInfo": &sanitized_source
-    }]);
-    let bytes = serde_json::to_vec_pretty(&payload)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-
-    let create_parent = mode == MediaInfoPersistMode::Central;
-    mutate_sidecar(&target, move |path| {
-        // On rename failure, drop the returned TempPath here, under the lock.
-        stage_sidecar(path, create_parent, &bytes)?
-            .persist(path)
-            .map_err(|e| e.error)
-    })
-    .await?;
-    Ok(Some(target))
+    mirror.publish(probe_result, (1, 0)).await.map(Some)
 }
 
 #[cfg(test)]

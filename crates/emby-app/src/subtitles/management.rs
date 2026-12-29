@@ -11,15 +11,23 @@ impl SubtitleState {
         Ok(())
     }
 }
+fn managed_subtitle_format(ext: &str) -> bool {
+    matches!(
+        ext,
+        "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "sub" | "smi" | "sami" | "ttml"
+    )
+}
+
 pub fn sanitize_subtitle_format(raw: Option<&str>) -> String {
     let ext = raw
         .unwrap_or("srt")
         .trim()
         .trim_start_matches('.')
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "srt" | "vtt" | "webvtt" | "ass" | "ssa" | "sub" | "smi" | "sami" | "ttml" => ext,
-        _ => "srt".into(),
+    if managed_subtitle_format(&ext) {
+        ext
+    } else {
+        "srt".into()
     }
 }
 
@@ -129,35 +137,43 @@ pub async fn delete_subtitle_stream(
     let selected =
         require_item_media_source_access(state.catalog_access(), user_id, item_id, media_source_id)
             .await?;
+    let (_, delete_path) = selected
+        .media_streams
+        .as_array()
+        .and_then(|streams| external_subtitle_path(streams, index))
+        .ok_or_else(|| AppError::MissingParameter("path".into()))?;
     let owner = state.clone();
     state
         .jobs
         .run_owned(async move {
             let state = &owner;
-            let _guard = subtitle_mutation_guard(state, selected.id).await;
-            let delete_path = emby_db::repo::items::edit_media_streams(
+            let path = delete_path
+                .to_str()
+                .ok_or_else(|| AppError::ValidationError("Invalid subtitle path".into()))?;
+            let _path_guard = state
+                .media_extraction_lock(format!("subtitle-path:{path}"))
+                .lock_owned()
+                .await;
+            emby_db::repo::items::edit_media_streams(
                 &state.db,
                 selected.id,
                 |streams| -> AppResult<_> {
                     let (position, path) = external_subtitle_path(streams, index)
                         .ok_or_else(|| AppError::MissingParameter("path".into()))?;
+                    if path != delete_path {
+                        return Err(AppError::Conflict(
+                            "Subtitle changed during deletion".into(),
+                        ));
+                    }
                     streams.remove(position);
-                    // Older concurrent downloads may still share a single managed file.
-                    let shared = streams.iter().any(|stream| {
-                        stream
-                            .get("Path")
-                            .and_then(Value::as_str)
-                            .map(std::path::Path::new)
-                            == Some(path.as_path())
-                    });
-                    Ok((!shared).then_some(path))
+                    Ok(())
                 },
             )
             .await?;
             state.media_cache.invalidate_media_read_cache().await;
-            let Some(delete_path) = delete_path else {
+            if emby_db::repo::items::has_stream_path(&state.db, path).await? {
                 return Ok(());
-            };
+            }
             match tokio::fs::remove_file(&delete_path).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -181,10 +197,17 @@ pub fn external_subtitle_path(
     streams.iter().enumerate().find_map(|(position, stream)| {
         let stream_index = stream.get("Index").and_then(Value::as_i64)?;
         let stream_type = stream.get("Type").and_then(Value::as_str)?;
-        (stream_index == i64::from(index) && stream_type.eq_ignore_ascii_case("Subtitle"))
-            .then(|| stream.get("Path").and_then(Value::as_str))
-            .flatten()
-            .filter(|path| !path.is_empty())
-            .map(|path| (position, std::path::PathBuf::from(path)))
+        // Legacy external streams may omit IsExternal. An explicit internal
+        // track must never authorize deletion of its container.
+        if stream_index != i64::from(index)
+            || !stream_type.eq_ignore_ascii_case("Subtitle")
+            || !matches!(stream.get("IsExternal"), None | Some(Value::Bool(true)))
+        {
+            return None;
+        }
+        let path = std::path::Path::new(stream.get("Path")?.as_str()?);
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        (emby_scanner::formats::is_subtitle_file(path) || managed_subtitle_format(&ext))
+            .then(|| (position, path.to_owned()))
     })
 }

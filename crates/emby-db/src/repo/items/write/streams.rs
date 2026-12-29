@@ -8,6 +8,25 @@ use super::*;
 use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions};
 use crate::orm::{orm_db, orm_err};
 
+/// The streams column is authoritative, including for subtitles shared across
+/// containers and across library roots. Do not rely on the selected version alone.
+pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
+    use sea_orm::QueryFilter;
+    let needle = serde_json::json!([{"Path": path}]);
+    Ok(MediaVersions::find()
+        .select_only()
+        .column(VerCol::Id)
+        .filter(Expr::cust_with_values(
+            "media_streams @> $1::jsonb",
+            [needle],
+        ))
+        .into_tuple::<i64>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .is_some())
+}
+
 enum StreamWrite {
     Edit,
     Probe,
@@ -332,55 +351,81 @@ pub async fn update_media_info(
     size: Option<i64>,
     run_time_ticks: Option<i64>,
 ) -> DbResult<()> {
-    // Runtime changes can elect a different primary. Take the item before
-    // the file, the same order used by moves and deletions.
+    write_media_info(
+        pool,
+        id,
+        None,
+        &emby_core::media_info::ProbedMediaFields {
+            media_sources: media_sources.clone(),
+            media_streams: media_streams.clone(),
+            video_codec: video_codec.map(str::to_owned),
+            audio_codec: audio_codec.map(str::to_owned),
+            width,
+            height,
+            frame_rate: average_frame_rate,
+            container: container.map(str::to_owned),
+            size,
+            run_time_ticks,
+            bitrate: None,
+            has_av_stream: false,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Apply only facts obtained for the current content. The primary item and its
+/// playable version are locked in the same order as moves and deletions.
+pub async fn persist_probed_media(
+    pool: &PgPool,
+    observed: &crate::models::MediaItemRow,
+    fields: &emby_core::media_info::ProbedMediaFields,
+) -> DbResult<bool> {
+    write_media_info(pool, observed.id, Some(observed), fields).await
+}
+
+async fn write_media_info(
+    pool: &PgPool,
+    id: i64,
+    observed: Option<&crate::models::MediaItemRow>,
+    fields: &emby_core::media_info::ProbedMediaFields,
+) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_item_for_edit(&tx, id).await?;
     let (_, existing) = lock_media_streams(&tx, id, StreamWrite::Probe)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
-    let merged = merge_external_subtitles(media_streams, existing);
-    let mut sources = media_sources.clone();
-    if merged != *media_streams {
+    let merged = merge_external_subtitles(&fields.media_streams, existing);
+    let mut sources = fields.media_sources.clone();
+    if merged != fields.media_streams {
         sync_source_streams(&mut sources, &merged);
     }
     let mut update = stream_update(id, sources, merged);
+    if let Some(row) = observed {
+        update.and_where(VerCol::ContentRevision.eq(row.content_revision));
+        // First STRM resolution and signed URL refreshes keep the revision.
+        for (column, observed) in [
+            (VerCol::Path, row.path.as_deref()),
+            (VerCol::StrmTarget, row.strm_target.as_deref()),
+        ] {
+            update.and_where(match observed {
+                Some(value) => column.eq(value),
+                None => column.is_null(),
+            });
+        }
+    }
     update
-        .value(VerCol::VideoCodec, video_codec)
-        .value(VerCol::AudioCodec, audio_codec)
-        .value(VerCol::Width, width)
-        .value(VerCol::Height, height)
-        .value(VerCol::AverageFrameRate, average_frame_rate)
-        .value(VerCol::Container, container)
-        .value(VerCol::Size, size)
-        .value(VerCol::RunTimeTicks, run_time_ticks);
-    tx.execute(&update).await.map_err(orm_err)?;
-    tx.commit().await.map_err(orm_err)
-}
-
-/// Persist probed technical metadata into `media_versions`, preserving any
-/// existing external subtitle streams (scanner sidecars or user uploads) so
-/// probing never wipes them out.
-pub async fn persist_probed_media(
-    pool: &PgPool,
-    id: i64,
-    fields: &emby_core::media_info::ProbedMediaFields,
-) -> DbResult<()> {
-    update_media_info(
-        pool,
-        id,
-        &fields.media_sources,
-        &fields.media_streams,
-        fields.video_codec.as_deref(),
-        fields.audio_codec.as_deref(),
-        fields.width,
-        fields.height,
-        fields.frame_rate,
-        fields.container.as_deref(),
-        fields.size,
-        fields.run_time_ticks,
-    )
-    .await
+        .value(VerCol::VideoCodec, fields.video_codec.as_deref())
+        .value(VerCol::AudioCodec, fields.audio_codec.as_deref())
+        .value(VerCol::Width, fields.width)
+        .value(VerCol::Height, fields.height)
+        .value(VerCol::AverageFrameRate, fields.frame_rate)
+        .value(VerCol::Container, fields.container.as_deref())
+        .value(VerCol::Size, fields.size)
+        .value(VerCol::RunTimeTicks, fields.run_time_ticks);
+    let written = tx.execute(&update).await.map_err(orm_err)?.rows_affected() == 1;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(written)
 }
 
 pub(super) fn strip_chapter_image_fields(chapters: JsonValue) -> JsonValue {
@@ -437,6 +482,10 @@ pub async fn replace_media_content(
     .into();
     let mut update = stream_update(id, serde_json::json!([]), JsonValue::Array(streams));
     update
+        .value(
+            VerCol::ContentRevision,
+            Expr::col(VerCol::ContentRevision).add(1_i64),
+        )
         .value(VerCol::Chapters, chapters)
         .value(VerCol::VideoCodec, None::<String>)
         .value(VerCol::AudioCodec, None::<String>)

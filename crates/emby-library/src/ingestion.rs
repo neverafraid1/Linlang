@@ -270,9 +270,6 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             info!(item_id = existing.id, ?change, "Updated STRM target");
             return Ok(change);
         }
-        if media_streams_are_missing(&existing.media_streams) {
-            return Ok(SourceChange::Unchanged);
-        }
         self.refresh_local_size(scan, discovered, existing).await
     }
 

@@ -69,6 +69,7 @@ impl ManualProbe {
 
         let Some(resolved) =
             crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+                content: (row.id, row.content_revision),
                 intent: if options.force_reprobe {
                     crate::media_probe::ProbeIntent::ForceRefresh
                 } else {
@@ -94,7 +95,9 @@ impl ManualProbe {
         else {
             return Ok(false);
         };
-        resolved.persist(&self.db, row.id).await?;
+        if !resolved.persist(&self.db, row).await? {
+            return Ok(false);
+        }
         tracing::info!("Probed media info for '{}'", row.name);
         Ok(true)
     }

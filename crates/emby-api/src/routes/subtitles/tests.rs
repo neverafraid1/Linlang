@@ -242,7 +242,7 @@ async fn subtitle_query_emits_vtt_time_map_and_parsed_cue_lru_cache_slices_in_me
 }
 
 #[test]
-fn only_path_backed_subtitles_are_deletable() {
+fn only_external_subtitle_files_are_deletable() {
     let streams = json!([
         {"Index": 2, "Type": "Subtitle", "Codec": "subrip"},
         {
@@ -251,6 +251,11 @@ fn only_path_backed_subtitles_are_deletable() {
             "Codec": "subrip",
             "Path": "/tmp/external.srt"
         },
+        {"Index": 4, "Type": "Subtitle", "IsExternal": false, "Path": "/tmp/internal.srt"},
+        {"Index": 5, "Type": "Subtitle", "IsExternal": true, "Path": "/tmp/movie.mkv"},
+        {"Index": 6, "Type": "Subtitle", "IsExternal": "true", "Path": "/tmp/bad.srt"},
+        {"Index": 7, "Type": "Subtitle", "IsExternal": true, "Path": "/tmp/managed.ttml"},
+        {"Index": 8, "Type": "Subtitle", "IsExternal": true, "Path": "/tmp/movie.SUP"},
     ]);
 
     let streams = streams.as_array().unwrap();
@@ -261,7 +266,12 @@ fn only_path_backed_subtitles_are_deletable() {
             .as_deref(),
         Some(std::path::Path::new("/tmp/external.srt"))
     );
-    assert!(external_subtitle_path(streams, 99).is_none());
+    for index in [4, 5, 6, 99] {
+        assert!(external_subtitle_path(streams, index).is_none());
+    }
+    for index in [7, 8] {
+        assert!(external_subtitle_path(streams, index).is_some());
+    }
 }
 
 #[test]

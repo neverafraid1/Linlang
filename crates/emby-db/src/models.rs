@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub struct MediaItemRow {
     /// Externally addressable playable/version record.
     pub id: i64,
+    /// Revision of the underlying file or STRM content, independent of metadata edits.
+    pub content_revision: i64,
     /// Canonical work that owns this version's shared metadata.
     pub entity_id: i64,
     /// Scanner-local presentation group. Distinct directories may retain

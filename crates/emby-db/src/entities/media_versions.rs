@@ -41,6 +41,7 @@ pub struct Model {
     pub intro_start_ticks: Option<i64>,
     pub intro_end_ticks: Option<i64>,
     pub credits_start_ticks: Option<i64>,
+    pub content_revision: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

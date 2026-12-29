@@ -571,6 +571,7 @@ impl PostScan {
             };
         let outcome =
             crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+                content: (stored_row.id, stored_row.content_revision),
                 intent: if isolate {
                     crate::media_probe::ProbeIntent::IsolatedScan
                 } else {
@@ -605,26 +606,24 @@ impl PostScan {
                 tracking.missing_parents.insert(parent.to_owned());
             }
         }
-        self.record_probe_outcome(queued.id, &queued.name, path, source.is_remote(), outcome)
+        self.record_probe_outcome(stored_row, &queued.name, path, source.is_remote(), outcome)
             .await;
     }
 
     async fn record_probe_outcome(
         &self,
-        item_id: i64,
+        stored_row: &MediaItemRow,
         name: &str,
         path: &str,
         is_remote: bool,
         outcome: emby_media::MediaResult<Option<crate::media_probe::ProbeResult>>,
     ) {
         match outcome {
-            Ok(Some(resolved)) => {
-                if let Err(e) = resolved.persist(&self.scan.state.db, item_id).await {
-                    warn!("Failed to update media info for {item_id}: {e}");
-                } else {
-                    info!("Probed media info for '{name}'");
-                }
-            }
+            Ok(Some(resolved)) => match resolved.persist(&self.scan.state.db, stored_row).await {
+                Err(e) => warn!("Failed to update media info for {}: {e}", stored_row.id),
+                Ok(true) => info!("Probed media info for '{name}'"),
+                Ok(false) => {}
+            },
             Ok(None) => {}
             Err(e) => {
                 if !is_remote && emby_media::probe::is_probe_timeout_error(&e) {

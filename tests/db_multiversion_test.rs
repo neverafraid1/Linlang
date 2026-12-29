@@ -9,6 +9,38 @@ use uuid::Uuid;
 
 use crate::common::{TestApp, empty_media_insert, test_pool};
 
+async fn shared_subtitle_file_survives_until_last_reference(pool: &sqlx::PgPool, library: i64) {
+    let app = TestApp::spawn().await;
+    let (user, token, _) = app
+        .create_and_login_user(pool, &Uuid::new_v4().to_string(), true)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("Movie.en.srt");
+    tokio::fs::write(&sub, b"shared").await.unwrap();
+    let mut ids = Vec::new();
+    for ext in ["mkv", "mp4"] {
+        let mut item = empty_media_insert("Movie".to_owned(), "Movie", library);
+        item.path = Some(
+            dir.path()
+                .join(format!("Movie.{ext}"))
+                .to_string_lossy()
+                .into_owned(),
+        );
+        item.media_streams = json!([{"Type":"Subtitle","Index":1,"IsExternal":true,"Path":sub}]);
+        ids.push(emby_db::repo::items::insert(pool, &item).await.unwrap());
+    }
+    for (idx, id) in ids.into_iter().enumerate() {
+        let response = app
+            .delete_auth(&format!("/Videos/{id}/Subtitles/1"), &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        assert_eq!(tokio::fs::try_exists(&sub).await.unwrap(), idx == 0);
+    }
+    emby_db::repo::users::delete(pool, user).await.unwrap();
+}
+
 /// Contract 1 (H2): Multi-version Movie/Episode user-state filters
 /// (`IsPlayed=false`, `IsFavorite=false`, `IsResumable=false`) and
 /// `/Items/Counts?IsFavorite=false` must evaluate at the entity level so a
@@ -935,8 +967,71 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
         run_time_ticks: None,
         has_av_stream: true,
     };
+    // First STRM resolution and token rotation retain the content revision,
+    // but neither may accept probe output from an earlier target.
+    movie.path = Some(format!("/tmp/probe/{suffix}.strm"));
+    let strm_id = items::insert(&pool, &movie).await.unwrap();
+    let mut snapshot = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
+    assert!(snapshot.strm_target.is_none());
+    for token in ["a", "b"] {
+        let target = format!("https://example.test/v?token={token}");
+        items::update_strm_target(&pool, strm_id, &target)
+            .await
+            .unwrap();
+        assert!(
+            !items::persist_probed_media(&pool, &snapshot, &fields)
+                .await
+                .unwrap()
+        );
+        let current = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
+        assert_eq!(current.content_revision, snapshot.content_revision);
+        assert!(current.video_codec.is_none());
+        snapshot = current;
+    }
+    assert!(
+        items::persist_probed_media(&pool, &snapshot, &fields)
+            .await
+            .unwrap()
+    );
+
+    // After A -> B -> A the path and target both match the stale snapshot.
+    // Only the content revision distinguishes this result from a fresh one.
+    for target in [
+        Some("https://example.test/other"),
+        snapshot.strm_target.as_deref(),
+    ] {
+        items::replace_media_content(&pool, strm_id, target)
+            .await
+            .unwrap();
+    }
+    let restored = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
+    assert_eq!(restored.strm_target, snapshot.strm_target);
+    assert_eq!(restored.content_revision, snapshot.content_revision + 2);
+    assert!(
+        !items::persist_probed_media(&pool, &snapshot, &fields)
+            .await
+            .unwrap()
+    );
+    assert!(
+        items::persist_probed_media(&pool, &restored, &fields)
+            .await
+            .unwrap()
+    );
+
+    // A delayed result cannot repopulate facts after a same-path replacement,
+    // even if the file or stream target subsequently reverts to its old value.
+    let previous = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    items::replace_media_content(&pool, id, None).await.unwrap();
+    assert!(
+        !items::persist_probed_media(&pool, &previous, &fields)
+            .await
+            .unwrap()
+    );
+    let observed = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(observed.content_revision, previous.content_revision + 1);
+    assert!(observed.video_codec.is_none());
     let (probe, upload, deletion) = tokio::join!(
-        items::persist_probed_media(&pool, id, &fields),
+        items::persist_probed_media(&pool, &observed, &fields),
         items::edit_media_streams(&pool, id, |streams| -> emby_db::DbResult<_> {
             streams.push(json!({
                 "Type": "Subtitle", "Index": 2, "IsExternal": true, "Path": "upload.srt"
@@ -948,7 +1043,7 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
             Ok(())
         }),
     );
-    probe.unwrap();
+    assert!(probe.unwrap());
     upload.unwrap();
     deletion.unwrap();
     let row = items::get_by_id(&pool, id).await.unwrap().unwrap();
@@ -956,6 +1051,7 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     assert_eq!(row.media_streams[0]["Type"], "Video");
     assert_eq!(row.media_streams[1]["Path"], "upload.srt");
     assert_eq!(row.media_sources[0]["MediaStreams"], row.media_streams);
+    shared_subtitle_file_survives_until_last_reference(&pool, lib_id).await;
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();

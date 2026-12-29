@@ -15,6 +15,7 @@ pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Opti
             req.check_central_sidecar.then_some(req.data_dir),
             req.known_sibling_sidecar,
             req.known_local_file_size,
+            Some(req.content),
         )
         .await
     {
@@ -114,19 +115,9 @@ async fn resolve_live_probe(
     let mut result = parse::project(facts, &resolved_target);
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
 
-    // 3. Persist sanitized `-mediainfo.json` sidecar if enabled.
-    if req.persist_mode != emby_core::settings::MediaInfoPersistMode::Off
-        && let Some(media_path) = req.media_path
-        && let Err(error) =
-            persist_mediainfo_sidecar(req.persist_mode, req.data_dir, media_path, &result).await
-    {
-        tracing::warn!(
-            path = %media_path.display(),
-            %error,
-            "Failed to persist mediainfo sidecar after probe"
-        );
+    if req.persist_mode != emby_core::settings::MediaInfoPersistMode::Off {
+        result.mirror = Some((req.persist_mode, req.data_dir.to_owned()));
     }
-
     Ok(Some(result))
 }
 

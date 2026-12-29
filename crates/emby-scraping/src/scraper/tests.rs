@@ -868,6 +868,7 @@ mod decoupling_unit_tests {
             id: 100,
             entity_id: 200,
             presentation_id: 300,
+            content_revision: 0,
             guid: None,
             etag: None,
             name: "Inception".into(),

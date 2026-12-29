@@ -155,7 +155,7 @@ impl Mapping {
 fn target_mapping_cardinality() {
     let graph = Mapping::entities();
     assert_eq!(graph.primary.len(), 45);
-    assert_eq!(graph.columns.len(), 438);
+    assert_eq!(graph.columns.len(), 439);
     assert_eq!(graph.foreign.len(), 55);
 }
 

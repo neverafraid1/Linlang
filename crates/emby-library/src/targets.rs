@@ -1,8 +1,8 @@
 //! Preserve original sidecars independently of the reduced discovery scope.
 use crate::mount::*;
-use emby_core::library_options::library_option_bool;
 use emby_db::models::LibraryRow;
-use emby_scanner::scanner::{ScanOptions, ScanTarget};
+use emby_scanner::scanner::ScanTarget;
+pub use emby_scanner::scanner::discovery_options;
 use std::{
     collections::HashSet,
     io::ErrorKind,
@@ -378,24 +378,6 @@ pub fn collapse_incremental_target_dir(path: &Path) -> PathBuf {
             .unwrap_or_else(|| path.to_path_buf())
     } else {
         path.to_path_buf()
-    }
-}
-
-pub fn discovery_options(options: &serde_json::Value) -> ScanOptions {
-    ScanOptions {
-        ignore_hidden: library_option_bool(options, "IgnoreHiddenFiles", false),
-        ignore_extensions: options
-            .get("IgnoreFileExtensions")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .map(String::from)
-            .collect(),
-        sample_ignore_size: options
-            .get("SampleIgnoreSize")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
     }
 }
 

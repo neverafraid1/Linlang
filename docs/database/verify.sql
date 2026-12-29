@@ -1,4 +1,4 @@
--- 仅在 014_media_catalog.sql 刚刚创建的隔离空库中执行。任何断言失败均停止。
+-- 仅在 全部 PG19 迁移刚刚创建的隔离空库中执行。任何断言失败均停止。
 BEGIN;
 SET LOCAL search_path = public, pg_catalog;
 DO $$
@@ -86,6 +86,7 @@ SELECT pg_temp.require((SELECT count(*)=2 AND bool_and(d.playback_position_ticks
     WHERE e.library_id=10),'visible library only');
 
 -- 除预期错误外，语法、字段、触发器等其他错误一律向外抛出。
+SELECT pg_temp.reject('UPDATE media_versions SET content_revision = -1 WHERE id=101','23514');
 SELECT pg_temp.reject($q$UPDATE media_versions SET path='/same/乙.mkv' WHERE id=101$q$,'23505');
 SELECT pg_temp.reject('UPDATE media_versions SET library_id=11 WHERE id=103','23503');
 SELECT pg_temp.reject('UPDATE media_versions SET presentation_id=2 WHERE id=101','23503');

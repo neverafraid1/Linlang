@@ -27,7 +27,7 @@ PROTECTED_DB_NAMES = frozenset(
 BENCH_DB_NAME_RE = re.compile(r"^(?:linlang_)?perf_bench(?:_[a-z0-9_]+)?$")
 TARGET_TABLES = ("media_entities", "media_versions", "people", "person_credits")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-SCHEMA_PATH = REPO_ROOT / "migrations" / "pg19" / "014_media_catalog.sql"
+SCHEMA_DIR = REPO_ROOT / "migrations" / "pg19"
 
 
 def validate_database_url(database_url: str) -> str:
@@ -1357,8 +1357,10 @@ def print_markdown_summary(report: dict[str, Any]) -> None:
 
 def cmd_seed(args: argparse.Namespace) -> int:
     url = validate_database_url(args.database_url or os.environ.get("PERF_DATABASE_URL", ""))
-    schema_path = pathlib.Path(args.schema_file) if args.schema_file else SCHEMA_PATH
-    schema_sql = schema_path.read_text(encoding="utf-8")
+    migrations = [pathlib.Path(args.schema_file)] if args.schema_file else sorted(SCHEMA_DIR.glob("*.sql"))
+    if not migrations:
+        raise FileNotFoundError(f"No PG19 migrations in {SCHEMA_DIR}")
+    schema_sql = "\n".join(path.read_text(encoding="utf-8") for path in migrations)
     t0 = time.perf_counter()
     reset_guard_sql = """
     DO $$
@@ -1437,7 +1439,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seed = sub.add_parser("seed", help="Reset public schema and seed 100k synthetic catalog")
     p_seed.add_argument("--database-url", default="", help="Isolated PG19 URL (or PERF_DATABASE_URL)")
     p_seed.add_argument("--docker-container", default=None, help="Optional Docker container running psql")
-    p_seed.add_argument("--schema-file", default="", help="Optional schema SQL path (defaults to migrations/pg19/014_media_catalog.sql)")
+    p_seed.add_argument("--schema-file", default="", help="Optional schema SQL path (defaults to all migrations/pg19/*.sql)")
     p_seed.add_argument("--movies", type=int, default=10000)
     p_seed.add_argument("--series", type=int, default=1000)
     p_seed.add_argument("--seasons-per-series", type=int, default=4)

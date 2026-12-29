@@ -1,6 +1,6 @@
 # 目标数据字典
 
-从 [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 在 PostgreSQL 19.0 空库建成后的系统目录提取。共 45 张表、438 列。参见[设计说明](README.md)了解每张表的取舍。
+从 [014_media_catalog.sql](../../migrations/pg19/014_media_catalog.sql) 和 [015_media_content_revision.sql](../../migrations/pg19/015_media_content_revision.sql) 在 PostgreSQL 19.0 空库建成后的系统目录提取。共 45 张表、439 列。参见[设计说明](README.md)了解每张表的取舍。
 
 “必填”指数据库列声明 NOT NULL。有默认值或由数据库生成的列可省略。破折号表示没有默认表达式。外键未写删除动作时为 NO ACTION，未写延迟属性时不可延迟。表达式和条件唯一索引另列，普通索引、序列和触发器见 SQL。
 
@@ -405,6 +405,8 @@
 
 ## media_versions
 
+原地替换媒体内容或切换 STRM 资源时，事务递增 `content_revision`，旧探测结果不得回写。字幕编辑和同一资源刷新签名不改变内容代际。
+
 - `UNIQUE (entity_id, id)`
 - `PRIMARY KEY (id)`
 - `FOREIGN KEY (entity_id, library_id) REFERENCES media_entities(id, library_id) ON DELETE CASCADE`
@@ -443,6 +445,7 @@
 | `credits_start_ticks` | `bigint` | 否 | — |
 | `has_subtitles` | `boolean` | 是 | `GENERATED (media_streams @> '[{"Type": "Subtitle"}]'::jsonb)` |
 | `media_source_run_time_ticks` | `bigint` | 否 | `GENERATED linlang_extract_media_source_run_time_ticks(media_sources)` |
+| `content_revision` | `bigint` | 是 | `0` |
 
 ## metadata_scrape_queue
 

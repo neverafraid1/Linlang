@@ -197,6 +197,7 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
             Some(&data_dir),
             None,
             None,
+            Some((row.id, row.content_revision)),
         )
         .await
         {
@@ -210,7 +211,8 @@ async fn hydrate_strm_mediainfo_sidecars_inline(
         let item_lock = state.locks.lock_for(row.id);
         let _item_guard = item_lock.lock().await;
         match persist_probe_result(state, row, &probe_result).await {
-            Ok(()) => {
+            Ok(false) => continue,
+            Ok(true) => {
                 hydrated_any = true;
                 match emby_db::repo::items::get_by_id(&state.db, row.id).await {
                     Ok(Some(updated)) => *row = updated,
@@ -243,11 +245,13 @@ async fn persist_probe_result(
     state: &PlaybackProbes,
     current: &emby_db::models::MediaItemRow,
     probe_result: &crate::media_probe::ProbeResult,
-) -> AppResult<()> {
-    probe_result.persist(&state.db, current.id).await?;
+) -> AppResult<bool> {
+    if !probe_result.persist(&state.db, current).await? {
+        return Ok(false);
+    }
     tracing::info!(item_id = %current.id, name = %current.name, "Probed missing media info on demand");
 
-    Ok(())
+    Ok(true)
 }
 
 async fn probe_media_info_on_demand(
@@ -282,6 +286,7 @@ async fn probe_media_info_on_demand(
     let Some(resolved) =
         crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
             intent: crate::media_probe::ProbeIntent::Playback,
+            content: (current.id, current.content_revision),
             source: &source,
             media_path: current.path.as_deref().map(std::path::Path::new),
             data_dir: &state.data_dir,
@@ -309,8 +314,7 @@ async fn probe_media_info_on_demand(
     if !resolved.is_complete_for_playback() {
         return Ok(false);
     }
-    persist_probe_result(state, &current, &resolved).await?;
-    Ok(true)
+    persist_probe_result(state, &current, &resolved).await
 }
 
 #[test]

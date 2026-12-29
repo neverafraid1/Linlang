@@ -614,7 +614,7 @@ pub async fn emby_type_filter_list(state: &Reports) -> AppResult<Vec<String>> {
 pub async fn emby_session_list(state: &Reports) -> AppResult<Vec<Value>> {
     let rows = state.updates.snapshot(&state.pool).await?;
     let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
-    let items_map = load_now_playing_items(&state.pool, &rows).await?;
+    let items_map = load_now_playing_items(&state.pool, &rows, None).await?;
     let now = Utc::now();
 
     let payload: Vec<Value> = rows

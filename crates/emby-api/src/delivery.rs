@@ -33,7 +33,7 @@ pub(crate) async fn diagnostic_context(
 ) -> ApiResult<DirectLinkContext> {
     let network = resolve_client_network(&state.accounts, request.headers, request.peer_ip()).await;
     let mut ctx = build_context(auth, item, path, &request, network);
-    ctx.username = state.username(auth).await?.ok_or_else(missing_user)?;
+    ctx.username = state.username(auth).await?;
     Ok(ctx)
 }
 
@@ -50,10 +50,6 @@ impl DirectLinkRequest<'_> {
             .as_ref()
             .map(|Extension(ConnectInfo(addr))| addr.ip())
     }
-}
-
-fn missing_user() -> ApiError {
-    ApiError::Unauthorized("User no longer exists".into())
 }
 
 fn build_context(
@@ -92,26 +88,11 @@ pub(crate) async fn try_direct_link_redirect(
     path: &str,
     request: DirectLinkRequest<'_>,
 ) -> Option<Response> {
-    let read = state.load();
-    redirect_with_setting(state, auth, item, path, request, read).await
-}
-
-async fn redirect_with_setting(
-    state: &Delivery,
-    auth: &AuthenticatedUser,
-    item: &DeliverySource,
-    path: &str,
-    request: DirectLinkRequest<'_>,
-    read: impl Future<Output = emby_playback::PlaybackResult<()>>,
-) -> Option<Response> {
     let peer = request.peer_ip();
     let socket = resolve_client_ip(request.headers, peer, false).map(|ip| ip.to_canonical());
     let context = build_context(auth, Some(item), path, &request, (socket, false));
     let network = resolve_client_network_checked(&state.accounts, request.headers, peer);
-    plan_response(state.decide(auth, context, read, network).await)
-}
-fn plan_response(plan: emby_app::AppResult<DeliveryPlan<ResolvedDirectLink>>) -> Option<Response> {
-    match plan {
+    match state.decide(auth, context, network).await {
         Ok(plan) => resolution_response(plan),
         Err(error) => Some(ApiError::from(error).into_response()),
     }
@@ -361,24 +342,6 @@ mod tests {
             let result =
                 try_direct_link_redirect(&state.delivery, &auth, &item, path, request).await;
             assert_policy_error(&state, result, allow_fallback, CONTEXT_UNAVAILABLE).await?;
-
-            let request = stream_request(&headers);
-            let context = build_context(&auth, Some(&item), path, &request, (None, false));
-            let response = plan_response(
-                state
-                    .delivery
-                    .resolve(&auth.session_id, context, Ok(None), allow_fallback)
-                    .await,
-            )
-            .ok_or("expected missing user rejection")?;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let body = to_bytes(response.into_body(), 4096).await?;
-            let error: Value = serde_json::from_slice(&body)?;
-            assert_eq!(error["error_code"], "Unauthorized");
-            assert_eq!(
-                error["message"],
-                ApiError::Unauthorized("User no longer exists".into()).to_string()
-            );
         }
         assert_eq!(state.direct_link.logs().len(), 2);
         Ok(())
@@ -411,20 +374,15 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
 
-        // Only replace the setting read. The closed pool still exercises the All
-        // policy's socket fallback, and the admin API key needs no user row.
-        let delivery = state.delivery.clone();
-        let retry = |raw| {
-            let read = state
-                .direct_link
-                .ensure_loaded_with(std::future::ready(Ok(raw)));
-            redirect_with_setting(
-                &delivery,
+        // Recover the policy using the domain loader. The public delivery
+        // entry point must subsequently use that policy without another read.
+        let redirect = || {
+            try_direct_link_redirect(
+                &state.delivery,
                 &auth,
                 &item,
                 path,
                 stream_request(&headers),
-                read,
             )
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -441,7 +399,11 @@ mod tests {
             post(move || async move { Json(json!({"url": target})) }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, resolver).await });
-        let recovered = retry(Some(strict)).await.ok_or("missing redirect")?;
+        state
+            .direct_link
+            .ensure_loaded_with(std::future::ready(Ok(Some(strict))))
+            .await?;
+        let recovered = redirect().await.ok_or("missing redirect")?;
         task.abort();
         assert_eq!(recovered.status(), StatusCode::FOUND);
         assert_eq!(recovered.headers()[header::LOCATION], target);
@@ -450,9 +412,16 @@ mod tests {
 
         let malformed = DirectLinkLoadFailure::MalformedJson;
         state.direct_link.mark_load_failed(malformed);
-        let response = retry(Some("{malformed-secret".into())).await;
-        assert_blocked(response, CONFIG_UNAVAILABLE).await?;
+        assert!(
+            state
+                .direct_link
+                .ensure_loaded_with(std::future::ready(Ok(Some("{malformed-secret".into()))))
+                .await
+                .is_err()
+        );
         assert_eq!(state.direct_link.load_failure(), Some(malformed));
+        assert_blocked(redirect().await, CONFIG_UNAVAILABLE).await?;
+        assert_eq!(state.direct_link.load_failure(), Some(unavailable));
         let logs = state.direct_link.logs();
         assert_eq!(logs.len(), 3);
         assert!(!format!("{logs:?}").contains("secret"));
@@ -460,7 +429,11 @@ mod tests {
             assert_eq!(log.error.as_deref(), Some(CONFIG_UNAVAILABLE));
             assert_eq!(log.outcome, "fallback_blocked");
         }
-        assert!(retry(None).await.is_none());
+        state
+            .direct_link
+            .ensure_loaded_with(std::future::ready(Ok(None)))
+            .await?;
+        assert!(redirect().await.is_none());
         assert_eq!(state.direct_link.load_failure(), None);
         assert!(!state.direct_link.config().enabled);
         Ok(())

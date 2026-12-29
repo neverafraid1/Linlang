@@ -17,9 +17,10 @@ pub struct SessionDetails {
     pub now_playing_items: HashMap<i64, emby_db::models::MediaItemRow>,
     pub device_internal_ids: HashMap<String, i64>,
 }
-pub async fn load_now_playing_items(
+pub(crate) async fn load_now_playing_items(
     pool: &PgPool,
     rows: &[emby_db::models::SessionRow],
+    viewer: Option<(&emby_catalog::AuthorizationCache, Uuid)>,
 ) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
     let item_ids: Vec<i64> = rows
         .iter()
@@ -27,6 +28,13 @@ pub async fn load_now_playing_items(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
+    if let Some((authorization, user_id)) = viewer {
+        let access = emby_catalog::access::AccessService {
+            db: pool,
+            authorization,
+        };
+        return emby_catalog::access::visible_items(access, user_id, &item_ids).await;
+    }
     if item_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -38,14 +46,18 @@ pub async fn load_now_playing_items(
 }
 
 impl SessionDetails {
-    pub async fn load(pool: &PgPool, rows: &[emby_db::models::SessionRow]) -> DbResult<Self> {
+    pub(super) async fn load(
+        pool: &PgPool,
+        rows: &[emby_db::models::SessionRow],
+        viewer: Option<(&emby_catalog::AuthorizationCache, Uuid)>,
+    ) -> DbResult<Self> {
         let user_ids: Vec<Uuid> = rows.iter().filter_map(|row| row.user_id).collect();
         let user_names = emby_db::repo::users::get_names_by_ids(pool, &user_ids)
             .await?
             .into_iter()
             .collect::<HashMap<_, _>>();
 
-        let now_playing_items = load_now_playing_items(pool, rows).await?;
+        let now_playing_items = load_now_playing_items(pool, rows, viewer).await?;
 
         let device_ids: Vec<String> = rows
             .iter()

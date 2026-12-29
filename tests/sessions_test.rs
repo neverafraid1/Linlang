@@ -596,6 +596,31 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
         r#"MediaBrowser Client="Test", Device="DevB", DeviceId="dev-b-{suffix}", Version="1.0", Token="{token_b}""#
     );
 
+    // Simulate a session whose playing item became invisible after admission.
+    let sid = login_a["SessionInfo"]["Id"].as_str().unwrap();
+    for (item, visible) in [(movie_secret_b, false), (movie_a, true)] {
+        emby_db::repo::sessions::update_now_playing(&pool, sid, Some(item), Some(876))
+            .await
+            .unwrap();
+        let sessions: Value = app
+            .get_auth(&format!("/Sessions?Id={sid}"), &token_a)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sessions[0]["Id"], sid);
+        assert_eq!(sessions[0].get("NowPlayingItem").is_some(), visible);
+        assert_eq!(
+            sessions[0]["PlayState"].get("PositionTicks").is_some(),
+            visible
+        );
+    }
+    emby_db::repo::sessions::update_now_playing(&pool, sid, None, None)
+        .await
+        .unwrap();
+
     // 1. Start movie_a with ItemId, then Stop WITHOUT ItemId at 40% -> resume position MUST persist!
     assert_eq!(
         app.post("/Sessions/Playing")
@@ -603,7 +628,11 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
             .json(&serde_json::json!({
                 "ItemId": movie_a_pub.to_string(),
                 "PositionTicks": 0,
-                "PlaySessionId": "ps-omit-1"
+                "PlaySessionId": "ps-omit-1",
+                "NowPlayingQueue": [
+                    {"Id": movie_secret_b, "PlaylistItemId": "hidden"},
+                    {"Id": movie_a, "PlaylistItemId": "visible"}
+                ]
             }))
             .send()
             .await
@@ -611,6 +640,18 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
             .status(),
         204
     );
+    // Session ownership does not imply access to every queued item.
+    let queue: Value = app
+        .get_auth("/Sessions/PlayQueue", &token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queue["TotalRecordCount"], 1);
+    assert_eq!(queue["Items"][0]["Id"], movie_a.to_string());
+    assert_eq!(queue["Items"][0]["PlaylistItemId"], "visible");
     assert_eq!(
         app.post("/Sessions/Playing/Stopped")
             .header("X-Emby-Authorization", &auth_a)

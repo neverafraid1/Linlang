@@ -582,6 +582,38 @@ async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution(
 async fn only_authorized_wan_direct_play_gets_reach_the_resolver() {
     with_app(|f| async move {
         assert_local(f.stream(WAN)).await;
+        // The underlying file can change before the next library scan.
+        let replacement = b"new-file";
+        tokio::fs::write(&f.path, replacement).await.unwrap();
+        let head = send(
+            f.request(Method::HEAD, &f.stream_path(), &f.viewer, LAN),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            replacement.len().to_string()
+        );
+        let get = send(f.stream(LAN), StatusCode::OK).await;
+        assert_eq!(get.bytes().await.unwrap().as_ref(), replacement);
+        tokio::fs::write(&f.path, MEDIA).await.unwrap();
+
+        let delivery = f.app.state.isolated_wiring().finish().delivery;
+        let deleted = emby_app::authentication::AuthenticatedUser {
+            user_id: Uuid::new_v4(),
+            user_name: None,
+            is_admin: false,
+            is_api_key: false,
+            device_id: "gone".into(),
+            client_name: None,
+            token: String::new(),
+            session_id: String::new(),
+        };
+        assert!(matches!(
+            delivery.username(&deleted).await,
+            Err(emby_app::AppError::Unauthorized(_))
+        ));
+
         f.enable().await;
         for ip in [LAN, "127.0.0.1", "::ffff:192.168.1.50"] {
             assert_local(f.stream(ip)).await;
@@ -610,6 +642,22 @@ async fn only_authorized_wan_direct_play_gets_reach_the_resolver() {
         let request = f.request(Method::GET, &f.stream_path(), &denied, WAN);
         let blocked = send(request, StatusCode::FORBIDDEN).await;
         assert!(blocked.text().await.unwrap().contains("MediaPlayback"));
+        for path in [
+            format!("/Videos/{id}/mediasource_{id}/Subtitles/0/Stream.srt"),
+            format!("/Items/{id}/mediasource_{id}/Subtitles/0/100/Stream.vtt"),
+            format!("/Videos/{id}/mediasource_{id}/Attachments/0/Stream"),
+            format!(
+                "/Videos/{id}/subtitles.m3u8?MediaSourceId=mediasource_{id}&SubtitleSegmentLength=3"
+            ),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                send(
+                    f.request(method, &path, &denied, WAN),
+                    StatusCode::FORBIDDEN,
+                )
+                .await;
+            }
+        }
 
         let master = format!("/Videos/{id}/master.m3u8");
         let hls = send(

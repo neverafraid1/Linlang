@@ -562,8 +562,36 @@ pub(crate) async fn require_items_access_with_context(
     ctx: &UserAccessContext,
     item_ids: &[i64],
 ) -> DbResult<()> {
+    let visible = visible_items_with_context(pool, ctx, item_ids).await?;
+    for item_id in item_ids {
+        if !visible.contains_key(item_id) {
+            return Err(DbError::NotFound(format!("Item {item_id} not found")));
+        }
+    }
+    Ok(())
+}
+
+/// Historical queues can outlive a library grant or a parental-policy change.
+/// Filter them in one batch using exactly the same rules as bulk writes.
+pub async fn visible_items(
+    service: AccessService<'_>,
+    user_id: Uuid,
+    item_ids: &[i64],
+) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
+    if item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ctx = UserAccessContext::load(service, user_id).await?;
+    visible_items_with_context(service.db, &ctx, item_ids).await
+}
+
+async fn visible_items_with_context(
+    pool: &PgPool,
+    ctx: &UserAccessContext,
+    item_ids: &[i64],
+) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
     let items = emby_db::repo::items::get_by_ids(pool, item_ids).await?;
-    let items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
+    let mut items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
     let inherited_series_ratings: HashMap<i64, Option<String>> =
         if ctx.parental_rating_limit.is_some() {
             let mut series_ids: Vec<i64> = items_by_id
@@ -587,20 +615,15 @@ pub(crate) async fn require_items_access_with_context(
             HashMap::new()
         };
 
-    for item_id in item_ids {
-        let Some(item) = items_by_id.get(item_id) else {
-            return Err(DbError::NotFound(format!("Item {item_id} not found")));
-        };
+    items_by_id.retain(|_, item| {
         let effective_rating = item.official_rating.as_deref().or_else(|| {
             item.series_id
                 .and_then(|sid| inherited_series_ratings.get(&sid))
                 .and_then(Option::as_deref)
         });
-        if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
-            return Err(DbError::NotFound(format!("Item {item_id} not found")));
-        }
-    }
-    Ok(())
+        ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags)
+    });
+    Ok(items_by_id)
 }
 
 /// Resolves an optional media source within the item's canonical work after

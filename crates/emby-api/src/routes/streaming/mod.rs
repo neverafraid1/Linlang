@@ -43,7 +43,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
-use crate::access::{MediaPermissions, require_media_source_with_permissions};
+use crate::access::{
+    MediaPermissions, media_playback_denial, require_media_source_with_permissions,
+};
 use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
 use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
@@ -85,17 +87,14 @@ fn query_token(auth: &AuthenticatedUser) -> String {
 pub(crate) fn router() -> Router<StreamingRoutes> {
     Router::new()
         // Video streams (pre-routing NormalizeEmbyPath canonicalizes casing)
-        .route(
-            "/Videos/{id}/stream",
-            get(video_stream).head(video_stream_head),
-        )
+        .route("/Videos/{id}/stream", get(video_stream).head(video_stream))
         .route(
             "/Videos/{id}/stream.{container}",
-            get(stream_container).head(stream_container_head),
+            get(stream_container).head(stream_container),
         )
         .route(
             "/Videos/{id}/{stream_file_name}",
-            get(video_stream_file).head(video_stream_file_head),
+            get(video_stream_file).head(video_stream_file),
         )
         .route("/Videos/{id}/master.m3u8", get(hls_master).head(hls_master))
         .route(
@@ -129,13 +128,10 @@ pub(crate) fn router() -> Router<StreamingRoutes> {
             get(hls_segment_dynamic).head(hls_segment_dynamic),
         )
         // Audio streams
-        .route(
-            "/Audio/{id}/stream",
-            get(audio_stream).head(audio_stream_head),
-        )
+        .route("/Audio/{id}/stream", get(audio_stream).head(audio_stream))
         .route(
             "/Audio/{id}/stream.{container}",
-            get(stream_container).head(stream_container_head),
+            get(stream_container).head(stream_container),
         )
         // Active encodings
         .route(

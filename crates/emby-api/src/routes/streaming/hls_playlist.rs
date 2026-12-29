@@ -23,10 +23,6 @@ pub(super) async fn hls_master(
     if method != Method::HEAD && row.play_path().is_none_or(|path| path.trim().is_empty()) {
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
-    if let Some(response) = media_playback_denial(state.catalog_access(), &auth, &permissions).await
-    {
-        return response;
-    }
     let video_transcoding_enabled = permissions.allows("EnableVideoPlaybackTranscoding");
     let content = if method == Method::HEAD {
         Body::empty()
@@ -247,11 +243,6 @@ pub(super) async fn hls_media_playlist(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
-
-    if let Some(response) = media_playback_denial(state.catalog_access(), &auth, &permissions).await
-    {
-        return response;
-    }
 
     let HlsPlayback {
         session_id,

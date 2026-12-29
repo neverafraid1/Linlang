@@ -27,6 +27,9 @@ pub(super) async fn resolve_streaming_item(
     if !row.is_playable() {
         return Err(plain_streaming_error(NON_MEDIA_SOURCE_CAST));
     }
+    if let Some(denial) = media_playback_denial(access, auth, &permissions).await {
+        return Err(denial);
+    }
     Ok((row.id, row.into(), permissions))
 }
 

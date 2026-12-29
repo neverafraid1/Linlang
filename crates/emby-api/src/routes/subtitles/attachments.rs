@@ -8,16 +8,9 @@ pub(super) async fn get_attachment_stream(
     let Some(item_id) = parse_media_id(&id) else {
         return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response();
     };
-    let row = match require_item_media_source_access(
-        state.catalog_access(),
-        auth.user_id,
-        item_id,
-        Some(&media_source_id),
-    )
-    .await
-    {
-        Ok(row) => emby_app::delivery::DeliverySource::from(row),
-        Err(e) => return crate::ApiError::from(emby_app::AppError::from(e)).into_response(),
+    let row = match subtitle_source(&state, &auth, item_id, &media_source_id).await {
+        Ok(row) => row,
+        Err(response) => return *response,
     };
 
     let filename = attachment_file_name(&row, index);

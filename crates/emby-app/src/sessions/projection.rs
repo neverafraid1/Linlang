@@ -9,11 +9,12 @@ use crate::{
     runtime::{JobRuntime, SessionRegistry, WsMessage},
 };
 use emby_catalog::resource_ids::parse_media_id;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Sessions {
     db: emby_db::PgPool,
+    authorization: emby_catalog::AuthorizationCache,
     server_id: String,
     jobs: JobRuntime,
     pub session_cache: SessionRegistry,
@@ -25,6 +26,7 @@ impl crate::runtime::ServiceFactory {
     pub fn sessions(&self, session_updates: Arc<SessionUpdates>) -> Sessions {
         Sessions {
             db: self.db.clone(),
+            authorization: self.authorization.clone(),
             server_id: self.config.server_id.clone(),
             jobs: self.jobs.clone(),
             session_cache: self.session_cache.clone(),
@@ -100,6 +102,7 @@ impl Sessions {
         device: Option<&str>,
         controllable_by: Option<&str>,
     ) -> AppResult<Vec<Value>> {
+        let viewer = actor.user_id;
         let mut rows = self.visible(actor, id, device, Scope::Active).await?;
 
         if let Some(uid) = controllable_by {
@@ -115,7 +118,7 @@ impl Sessions {
             });
         }
 
-        session_rows_to_emby_json(self, &rows).await
+        session_rows_to_emby_json(self, rows, Some(viewer)).await
     }
     pub async fn queue(
         &self,
@@ -123,6 +126,7 @@ impl Sessions {
         id: Option<&str>,
         device: Option<&str>,
     ) -> AppResult<Value> {
+        let user_id = actor.user_id;
         let scope = Scope::Queue(actor.session_id);
         let rows = self.visible(actor, id, device, scope).await?;
 
@@ -135,17 +139,16 @@ impl Sessions {
         item_ids.sort_unstable();
         item_ids.dedup();
 
-        let queue_items: HashMap<String, emby_db::models::MediaItemRow> =
-            emby_db::repo::items::get_by_ids(&self.db, &item_ids)
-                .await?
-                .into_iter()
-                .map(|item| (item.id.to_string(), item))
-                .collect();
+        let access = emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        };
+        let queue_items = emby_catalog::access::visible_items(access, user_id, &item_ids).await?;
 
         let mut items = Vec::new();
         for queue in queues {
             for (index, item_id) in queue.item_ids.iter().enumerate() {
-                let Some(item) = queue_items.get(item_id) else {
+                let Some(item) = parse_media_id(item_id).and_then(|id| queue_items.get(&id)) else {
                     continue;
                 };
                 let mut item_json = serde_json::to_value(row_to_dto_with_server_id(
@@ -337,7 +340,7 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     if messages.receiver_count() == 0 {
         return Ok(());
     }
-    let sessions = session_rows_to_emby_json(state, &rows).await?;
+    let sessions = session_rows_to_emby_json(state, rows, None).await?;
     if messages.receiver_count() == 0 {
         return Ok(());
     }
@@ -432,9 +435,30 @@ fn session_row_to_emby_json(
 
 async fn session_rows_to_emby_json(
     state: &Sessions,
-    rows: &[emby_db::models::SessionRow],
+    mut rows: Vec<emby_db::models::SessionRow>,
+    viewer: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
-    let details = SessionDetails::load(&state.db, rows).await?;
+    let details = SessionDetails::load(
+        &state.db,
+        &rows,
+        viewer.map(|id| (&state.authorization, id)),
+    )
+    .await?;
+    // Session access can outlive library access. Never expose source or queue
+    // identifiers from the stored playback state of a hidden item.
+    for row in &mut rows {
+        if viewer.is_some()
+            && row
+                .now_playing_item_id
+                .is_some_and(|id| !details.now_playing_items.contains_key(&id))
+        {
+            row.now_playing_item_id = None;
+            row.now_playing_position_ticks = None;
+            if let Some(capabilities) = row.capabilities.as_object_mut() {
+                capabilities.remove(super::SESSION_STATE_KEY);
+            }
+        }
+    }
     Ok(rows
         .iter()
         .map(|row| session_row_to_emby_json(&state.server_id, row, &details))

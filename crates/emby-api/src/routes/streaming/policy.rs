@@ -1,58 +1,6 @@
 use super::*;
 
-async fn feature_policy_denial(
-    access: emby_catalog::access::AccessService<'_>,
-    auth: &AuthenticatedUser,
-    permissions: &MediaPermissions,
-    policy_field: &str,
-    feature_name: &str,
-) -> Option<Response> {
-    let denied_response = |user_name: &str| {
-        (
-            StatusCode::FORBIDDEN,
-            [(header::CONTENT_TYPE, "text/plain")],
-            format!("User {user_name} does not have access to {feature_name} feature."),
-        )
-            .into_response()
-    };
-    match permissions
-        .denied_user_name(access, auth.user_id, policy_field)
-        .await
-    {
-        Ok(Some(user_name)) => Some(denied_response(&user_name)),
-        Ok(None) => None,
-        Err(error) => {
-            if !auth.user_id.is_nil()
-                && let Some(cached) = access.authorization.cached_user_policy(auth.user_id).await
-                && !crate::access::policy_flag_enabled(&cached, policy_field)
-            {
-                let name = auth
-                    .user_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("user");
-                return Some(denied_response(name));
-            }
-            Some(crate::ApiError::from(emby_app::AppError::from(error)).into_response())
-        }
-    }
-}
-
-pub(super) async fn media_playback_denial(
-    access: emby_catalog::access::AccessService<'_>,
-    auth: &AuthenticatedUser,
-    permissions: &MediaPermissions,
-) -> Option<Response> {
-    feature_policy_denial(
-        access,
-        auth,
-        permissions,
-        "EnableMediaPlayback",
-        "MediaPlayback",
-    )
-    .await
-}
+use crate::access::feature_policy_denial;
 
 pub(super) async fn transcode_policy_denial(
     permissions: &MediaPermissions,

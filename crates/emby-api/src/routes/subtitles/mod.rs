@@ -139,7 +139,7 @@ async fn get_subtitle_stream(
 ) -> Response {
     serve_subtitle(
         &state,
-        auth.user_id,
+        &auth,
         &id,
         &media_source_id,
         index,
@@ -165,7 +165,7 @@ async fn get_subtitle_stream_with_offset(
 ) -> Response {
     serve_subtitle(
         &state,
-        auth.user_id,
+        &auth,
         &id,
         &media_source_id,
         index,
@@ -179,7 +179,7 @@ async fn get_subtitle_stream_with_offset(
 #[allow(clippy::too_many_arguments)]
 async fn serve_subtitle(
     state: &crate::state::SubtitleState,
-    user_id: Uuid,
+    auth: &AuthenticatedUser,
     id: &str,
     media_source_id: &str,
     index: i32,
@@ -191,17 +191,9 @@ async fn serve_subtitle(
         return (StatusCode::BAD_REQUEST, "Invalid item ID").into_response();
     };
 
-    // Look up subtitle stream from media_streams JSONB
-    let row = match require_item_media_source_access(
-        state.catalog_access(),
-        user_id,
-        item_id,
-        Some(media_source_id),
-    )
-    .await
-    {
-        Ok(row) => emby_app::delivery::DeliverySource::from(row),
-        Err(e) => return crate::ApiError::from(emby_app::AppError::from(e)).into_response(),
+    let row = match subtitle_source(state, auth, item_id, media_source_id).await {
+        Ok(row) => row,
+        Err(response) => return *response,
     };
     let Some(source) = match_media_source(&row.media_sources, row.id, media_source_id) else {
         return empty_subtitle_response(format);
@@ -212,6 +204,27 @@ async fn serve_subtitle(
         window,
     };
     serve_resolved_subtitle(state, &row, source, index, request, include_body).await
+}
+
+async fn subtitle_source(
+    state: &SubtitleState,
+    auth: &AuthenticatedUser,
+    item_id: i64,
+    media_source_id: &str,
+) -> Result<emby_app::delivery::DeliverySource, Box<Response>> {
+    let access = state.catalog_access();
+    let (row, permissions) = crate::access::require_media_source_with_permissions(
+        access,
+        auth.user_id,
+        item_id,
+        Some(media_source_id),
+    )
+    .await
+    .map_err(|e| ApiError::from(emby_app::AppError::from(e)).into_response())?;
+    if let Some(response) = crate::access::media_playback_denial(access, auth, &permissions).await {
+        return Err(Box::new(response));
+    }
+    Ok(row.into())
 }
 
 /// Boolean form for callers that only validate a source identifier.

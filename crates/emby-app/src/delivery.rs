@@ -125,21 +125,21 @@ impl Delivery {
     ) -> emby_playback::PlaybackResult<DirectLinkConfigView> {
         self.direct_link.update(&self.accounts.db, patch).await
     }
-    pub async fn username(&self, auth: &AuthenticatedUser) -> AppResult<Option<String>> {
+    pub async fn username(&self, auth: &AuthenticatedUser) -> AppResult<String> {
         if auth.user_id.is_nil() {
             // Server-wide admin API keys have no associated user row.
-            Ok(Some("API Key".into()))
+            Ok("API Key".into())
         } else if let Some(name) = auth
             .user_name
             .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
         {
-            Ok(Some(name.to_owned()))
+            Ok(name.to_owned())
         } else {
             get_name_by_id(&self.accounts.db, auth.user_id)
-                .await
-                .map_err(Into::into)
+                .await?
+                .ok_or_else(|| AppError::Unauthorized("User no longer exists".into()))
         }
     }
 
@@ -173,10 +173,9 @@ impl Delivery {
         &self,
         auth: &AuthenticatedUser,
         mut ctx: DirectLinkContext,
-        read: impl Future<Output = emby_playback::PlaybackResult<()>>,
         network: impl Future<Output = Result<(Option<IpAddr>, bool), E>>,
     ) -> AppResult<DeliveryPlan<ResolvedDirectLink>> {
-        if read.await.is_err() {
+        if self.load().await.is_err() {
             return Ok(self.rejected(ctx, false, CONFIG_UNAVAILABLE));
         }
         let config = self.direct_link.config();
@@ -196,32 +195,17 @@ impl Delivery {
             }
             Err(_) => {}
         }
-        self.resolve(
-            &auth.session_id,
-            ctx,
-            self.username(auth).await,
-            config.allow_fallback,
-        )
-        .await
-    }
-    pub async fn resolve(
-        &self,
-        session_id: &str,
-        mut ctx: DirectLinkContext,
-        username: AppResult<Option<String>>,
-        allow_fallback: bool,
-    ) -> AppResult<DeliveryPlan<ResolvedDirectLink>> {
-        ctx.username = match username {
-            Ok(Some(name)) => name,
-            Ok(None) => return Err(AppError::Unauthorized("User no longer exists".into())),
-            Err(_) => return Ok(self.rejected(ctx, allow_fallback, CONTEXT_UNAVAILABLE)),
+        ctx.username = match self.username(auth).await {
+            Ok(name) => name,
+            Err(error @ AppError::Unauthorized(_)) => return Err(error),
+            Err(_) => return Ok(self.rejected(ctx, config.allow_fallback, CONTEXT_UNAVAILABLE)),
         };
         let intent = ctx.request_type;
         let path = local_media_path(&ctx.path).map(str::to_owned);
         let resolution = self.direct_link.resolve(ctx).await;
         let observer = CloudDriveObserver(&self.clouddrive);
         let local = path.as_deref().map(|local_media_path| DirectPlay {
-            session_id,
+            session_id: &auth.session_id,
             local_media_path,
             observer: &observer,
         });

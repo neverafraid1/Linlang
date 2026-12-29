@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) async fn video_stream(
+    method: Method,
     State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
@@ -9,6 +10,7 @@ pub(super) async fn video_stream(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     stream_item(
+        method,
         &state,
         &auth,
         &id,
@@ -22,16 +24,8 @@ pub(super) async fn video_stream(
     .await
 }
 
-pub(super) async fn video_stream_head(
-    State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    stream_item_head(&state, &auth, &id, &q, "video/mp4", false).await
-}
-
 pub(super) async fn stream_container(
+    method: Method,
     State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, container)): Path<(String, String)>,
@@ -41,6 +35,7 @@ pub(super) async fn stream_container(
 ) -> Response {
     let content_type = container_to_mime(&container);
     stream_item(
+        method,
         &state,
         &auth,
         &id,
@@ -54,16 +49,6 @@ pub(super) async fn stream_container(
     .await
 }
 
-pub(super) async fn stream_container_head(
-    State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path((id, container)): Path<(String, String)>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    let content_type = container_to_mime(&container);
-    stream_item_head(&state, &auth, &id, &q, content_type, true).await
-}
-
 fn is_original_stream_file(stream_file_name: &str) -> bool {
     stream_file_name
         .split_once('.')
@@ -75,6 +60,7 @@ fn is_direct_stream_request(q: &StreamQuery) -> bool {
 }
 
 pub(super) async fn video_stream_file(
+    method: Method,
     state: State<StreamState>,
     auth: Extension<AuthenticatedUser>,
     Path((id, stream_file_name)): Path<(String, String)>,
@@ -87,6 +73,7 @@ pub(super) async fn video_stream_file(
         q.static_param = Some(true);
     }
     stream_container(
+        method,
         state,
         auth,
         Path((id, container)),
@@ -97,20 +84,8 @@ pub(super) async fn video_stream_file(
     .await
 }
 
-pub(super) async fn video_stream_file_head(
-    state: State<StreamState>,
-    auth: Extension<AuthenticatedUser>,
-    Path((id, stream_file_name)): Path<(String, String)>,
-    Query(mut q): Query<StreamQuery>,
-) -> Response {
-    let container = infer_stream_container(&stream_file_name, q.container.as_deref());
-    if is_original_stream_file(&stream_file_name) {
-        q.static_param = Some(true);
-    }
-    stream_container_head(state, auth, Path((id, container)), Query(q)).await
-}
-
 pub(super) async fn audio_stream(
+    method: Method,
     State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
@@ -119,6 +94,7 @@ pub(super) async fn audio_stream(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
     stream_item(
+        method,
         &state,
         &auth,
         &id,
@@ -132,98 +108,26 @@ pub(super) async fn audio_stream(
     .await
 }
 
-pub(super) async fn audio_stream_head(
-    State(state): State<StreamState>,
-    Extension(auth): Extension<AuthenticatedUser>,
-    Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
-) -> Response {
-    stream_item_head(&state, &auth, &id, &q, "audio/mpeg", false).await
-}
-
-async fn stream_item_head(
-    state: &StreamState,
-    auth: &AuthenticatedUser,
-    id: &str,
-    q: &StreamQuery,
+async fn direct_stream_head(
+    row: &emby_app::delivery::DeliverySource,
+    path: &str,
     content_type: &str,
-    explicit_container: bool,
 ) -> Response {
-    let (_item_id, row, permissions) = match resolve_streaming_item(
-        state.catalog_access(),
-        auth,
-        id,
-        q.media_source_id.as_deref(),
-    )
-    .await
-    {
-        Ok(item) => item,
-        Err(response) => return response,
-    };
-    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
-    {
-        return response;
-    }
-
-    let path = match row.play_path().map(str::to_owned) {
-        Some(p) => p,
-        None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
-    };
-
-    if !is_direct_stream_request(q) {
-        let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
-        let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
-        if let Some(response) = transcode_policy_denial(
-            &permissions,
-            state.catalog_access(),
-            auth,
-            &video_codec,
-            &audio_codec,
-        )
-        .await
-        {
-            return response;
-        }
-        if let Some(ps_id) = q
-            .play_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let device_id = q
-                .device_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&auth.device_id);
-            if let Err(error) = state.execution.check_owner(ps_id, auth.user_id, device_id) {
-                return ApiError::from(emby_app::AppError::from(error)).into_response();
-            }
-        }
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    }
-
-    let content_type = direct_stream_content_type(&row, &path, content_type, explicit_container);
     let metadata_len = if row.remote() {
         None
     } else {
-        match tokio::fs::metadata(&path).await {
+        match tokio::fs::metadata(path).await {
             Ok(metadata) => Some(metadata.len()),
-            Err(error) => return media_io_error_response(&path, "metadata", error),
+            Err(error) => return media_io_error_response(path, "metadata", error),
         }
     };
-    let content_length = row
-        .size
-        .and_then(|size| u64::try_from(size).ok())
-        // Scanner-created STRM versions use zero as an unknown wrapper size.
-        // Reporting that sentinel as the playable resource length makes some
-        // clients reject an otherwise valid local or remote stream.
-        .filter(|size| *size > 0)
-        .or(metadata_len);
+    // GET serves the current local file, even while the scanner still has
+    // yesterday's size. Remote wrappers may only have a positive probed size.
+    let content_length = metadata_len.or_else(|| {
+        row.size
+            .and_then(|size| u64::try_from(size).ok())
+            .filter(|size| *size > 0)
+    });
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -283,6 +187,7 @@ fn direct_stream_content_type(
 
 #[allow(clippy::too_many_arguments)]
 async fn stream_item(
+    method: Method,
     state: &StreamState,
     auth: &AuthenticatedUser,
     id: &str,
@@ -309,13 +214,13 @@ async fn stream_item(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
-    {
-        return response;
-    }
-
     // Check if direct play (static=true)
     if is_direct_stream_request(&q) {
+        let direct_content_type =
+            direct_stream_content_type(&row, &path, content_type, explicit_container);
+        if method == Method::HEAD {
+            return direct_stream_head(&row, &path, &direct_content_type).await;
+        }
         if let Some(response) = try_direct_link_redirect(
             &state.delivery,
             auth,
@@ -332,8 +237,6 @@ async fn stream_item(
         {
             return response;
         }
-        let direct_content_type =
-            direct_stream_content_type(&row, &path, content_type, explicit_container);
         if row.remote() {
             return crate::media_io::relay_remote_media(
                 &state.delivery,
@@ -361,20 +264,33 @@ async fn stream_item(
         return response;
     }
 
-    let session_id = q
+    let session = q
         .play_session_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let device_id = q
+        .filter(|s| !s.is_empty());
+    let device = q
         .device_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&auth.device_id)
-        .to_owned();
+        .unwrap_or(&auth.device_id);
+    if method == Method::HEAD {
+        if let Some(id) = session
+            && let Err(error) = state.execution.check_owner(id, auth.user_id, device)
+        {
+            return ApiError::from(emby_app::AppError::from(error)).into_response();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let session_id = session
+        .map(str::to_owned)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let device_id = device.to_owned();
 
     let params = match build_transcode_params(
         state,

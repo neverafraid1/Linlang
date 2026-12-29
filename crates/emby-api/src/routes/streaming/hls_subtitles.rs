@@ -205,15 +205,10 @@ pub(super) async fn serve_hls_subtitle_segment(
             .into_response();
     };
     let source = q.media_source_id.as_deref();
-    let (_, row, permissions) =
-        match resolve_streaming_item(state.catalog_access(), auth, id, source).await {
-            Ok(item) => item,
-            Err(response) => return response,
-        };
-    if let Some(response) = media_playback_denial(state.catalog_access(), auth, &permissions).await
-    {
-        return response;
-    }
+    let (_, row, _) = match resolve_streaming_item(state.catalog_access(), auth, id, source).await {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
     let primary = format!("mediasource_{}", row.id);
     let source =
         subtitles::selected_media_source(&row.media_sources, &primary, source.unwrap_or(&primary));

@@ -12,11 +12,8 @@ async fn validate_untracked_hls_request(
     if parse_media_id(id).is_none() && source.is_none() {
         return Ok(None);
     }
-    let (version_id, _, permissions) =
+    let (version_id, _, _) =
         resolve_streaming_item(state.catalog_access(), auth, id, source.as_deref()).await?;
-    if let Some(denial) = media_playback_denial(state.catalog_access(), auth, &permissions).await {
-        return Err(denial);
-    }
     Ok(Some(version_id))
 }
 

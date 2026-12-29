@@ -7,6 +7,8 @@
 Linlang 使用 Rust 2024。工作区包含 15 个生产 crate，另有一个集成测试包 `tests/`。
 数据库迁移位于 `migrations/pg19/`。
 
+[W4 和 W5 复审记录](b15-wave4-5-review.md)列出了关键调用流、回归入口和 PG19 隔离测试结果。
+
 | 职责 | crate |
 | --- | --- |
 | 进程启动、资源装配与关闭 | `linlang-server` |

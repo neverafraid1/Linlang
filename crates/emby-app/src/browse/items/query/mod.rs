@@ -701,15 +701,13 @@ async fn execute_items_query(
             projection,
             q.fields.as_deref(),
             q.enable_images,
+            None,
+            access.visibility_policy(),
         ),
         async {
             match targets {
                 Some(targets) => targets
-                    .preload(
-                        pool,
-                        ctx.visibility_user_id,
-                        Some(access.visibility_policy()),
-                    )
+                    .preload(pool, ctx.visibility_user_id, access.visibility_policy())
                     .await
                     .map(Some),
                 None => Ok(None),
@@ -717,7 +715,7 @@ async fn execute_items_query(
         }
     )?;
     if has_search_term {
-        attach_folder_runtime_ticks(pool, &mut items).await?;
+        attach_folder_runtime_ticks(pool, &mut items, access.visibility_policy()).await?;
     }
     if render_user_data && let Some(data) = &preloaded {
         attach_user_data_with_access(

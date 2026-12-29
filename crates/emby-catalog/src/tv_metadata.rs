@@ -10,8 +10,21 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
-pub async fn attach_tv_folder_metadata(pool: &PgPool, items: &mut [BaseItemDto]) -> DbResult<()> {
-    attach_tv_folder_metadata_opts(pool, items, true, true, true, true, None).await
+pub async fn attach_tv_folder_metadata(
+    pool: &PgPool,
+    items: &mut [BaseItemDto],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<()> {
+    attach_tv_folder_metadata_for_projection(
+        pool,
+        items,
+        ItemProjection::Detail,
+        None,
+        None,
+        None,
+        policy,
+    )
+    .await
 }
 
 pub async fn attach_tv_folder_metadata_for_projection(
@@ -20,25 +33,8 @@ pub async fn attach_tv_folder_metadata_for_projection(
     projection: ItemProjection,
     fields: Option<&str>,
     enable_images: Option<bool>,
-) -> DbResult<()> {
-    attach_tv_folder_metadata_for_projection_with_parent_series(
-        pool,
-        items,
-        projection,
-        fields,
-        enable_images,
-        None,
-    )
-    .await
-}
-
-pub async fn attach_tv_folder_metadata_for_projection_with_parent_series(
-    pool: &PgPool,
-    items: &mut [BaseItemDto],
-    projection: ItemProjection,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
     preloaded_series: Option<&emby_db::models::MediaItemRow>,
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<()> {
     let mut has_series = false;
     let mut has_season = false;
@@ -91,27 +87,6 @@ pub async fn attach_tv_folder_metadata_for_projection_with_parent_series(
         }
     }
 
-    attach_tv_folder_metadata_opts(
-        pool,
-        items,
-        need_path,
-        need_people,
-        need_backdrops,
-        need_parent_artwork,
-        preloaded_series,
-    )
-    .await
-}
-
-async fn attach_tv_folder_metadata_opts(
-    pool: &PgPool,
-    items: &mut [BaseItemDto],
-    need_path: bool,
-    need_people: bool,
-    need_backdrops: bool,
-    need_parent_artwork: bool,
-    preloaded_series: Option<&emby_db::models::MediaItemRow>,
-) -> DbResult<()> {
     for item in items.iter_mut() {
         if item.item_type.as_deref() == Some("Season") {
             item.people.clear();
@@ -124,6 +99,17 @@ async fn attach_tv_folder_metadata_opts(
         return Ok(());
     }
 
+    fill_missing_folder_metadata(pool, items, need_path, need_people, need_backdrops, policy).await
+}
+
+async fn fill_missing_folder_metadata(
+    pool: &PgPool,
+    items: &mut [BaseItemDto],
+    need_path: bool,
+    need_people: bool,
+    need_backdrops: bool,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<()> {
     let mut series_path_ids: Vec<i64> = Vec::new();
     let mut season_path_ids: Vec<i64> = Vec::new();
     let mut backdrop_series_ids: Vec<i64> = Vec::new();
@@ -172,32 +158,14 @@ async fn attach_tv_folder_metadata_opts(
     people_series_ids.dedup();
 
     let (child_paths, backdrop_tags_by_series, people_rows) = tokio::try_join!(
-        async {
-            if series_path_ids.is_empty() && season_path_ids.is_empty() {
-                Ok(HashMap::new())
-            } else {
-                emby_db::repo::items::get_tv_folder_child_paths(
-                    pool,
-                    &series_path_ids,
-                    &season_path_ids,
-                )
-                .await
-            }
-        },
-        async {
-            if backdrop_series_ids.is_empty() {
-                Ok(HashMap::new())
-            } else {
-                emby_db::repo::items::get_series_backdrop_tags(pool, &backdrop_series_ids).await
-            }
-        },
-        async {
-            if people_series_ids.is_empty() {
-                Ok(Vec::new())
-            } else {
-                emby_db::repo::items::get_series_child_people(pool, &people_series_ids).await
-            }
-        },
+        emby_db::repo::items::get_tv_folder_child_paths(
+            pool,
+            &series_path_ids,
+            &season_path_ids,
+            policy
+        ),
+        emby_db::repo::items::get_series_backdrop_tags(pool, &backdrop_series_ids),
+        emby_db::repo::items::get_series_child_people(pool, &people_series_ids, policy),
     )?;
     let mut people_by_series: HashMap<i64, Vec<Value>> = HashMap::new();
     for (item_id, people) in people_rows {
@@ -414,7 +382,11 @@ fn partition_tv_folder_ids(candidates: &[(i64, &str)]) -> (Vec<i64>, Vec<i64>) {
     (series_ids, season_ids)
 }
 
-pub async fn attach_folder_runtime_ticks(pool: &PgPool, items: &mut [BaseItemDto]) -> DbResult<()> {
+pub async fn attach_folder_runtime_ticks(
+    pool: &PgPool,
+    items: &mut [BaseItemDto],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<()> {
     let candidates: Vec<(i64, &str)> = items
         .iter()
         .filter(|item| item.run_time_ticks.is_none())
@@ -433,7 +405,8 @@ pub async fn attach_folder_runtime_ticks(pool: &PgPool, items: &mut [BaseItemDto
     }
 
     let runtimes =
-        emby_db::repo::items::get_tv_folder_avg_runtimes(pool, &series_ids, &season_ids).await?;
+        emby_db::repo::items::get_tv_folder_avg_runtimes(pool, &series_ids, &season_ids, policy)
+            .await?;
 
     for item in items {
         if item.run_time_ticks.is_some() {

@@ -45,7 +45,11 @@ fn positional_policy_keeps_slots_and_inclusive_index_guards() {
     assert!(inclusive.contains("linlang_normalized_text_array(ep.tags) ?| $9"));
 
     let (_, exclusive) = positional_policy_filter("ep", 8, Some(&input), false);
-    assert!(exclusive.contains("NOT (linlang_normalized_text_array(ep.tags) ?| $9)"));
+    assert!(
+        exclusive.contains(
+            "ep.tags = '[]'::jsonb OR NOT (linlang_normalized_text_array(ep.tags) ?| $9)"
+        )
+    );
     let (tags, absent) = positional_policy_filter("ep", 8, Some(&input[1..]), true);
     assert!(tags.is_none());
     assert!(absent.contains("$9::TEXT[] IS NULL"));

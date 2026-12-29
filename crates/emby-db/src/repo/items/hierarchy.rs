@@ -41,20 +41,43 @@ query_result! {
     struct TvFolderCountQueryRow;
 }
 
+// Each query selects children as "entity". Bind visibility at that level,
+// before ranking, choosing a path, or aggregating the visible children.
+fn tv_child_filter(mut params: Vec<Value>, policy: VisibilityPolicy<'_>) -> (String, Vec<Value>) {
+    let (tags, filter) = positional_policy_filter(
+        "entity",
+        params.len() + 1,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+    );
+    params.extend([
+        policy.parental_rating_limit.into(),
+        tags.into(),
+        policy.tag_blocking_mode_inclusive.into(),
+    ]);
+    (filter, params)
+}
+
 /// Fetch one representative Episode file path for each requested Series/Season
 /// so TV folders can derive their folder path when not persisted directly.
 pub async fn get_tv_folder_child_paths(
     pool: &PgPool,
     series_ids: &[i64],
     season_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<HashMap<i64, Option<String>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let (policy_filter, params) = tv_child_filter(
+        vec![series_ids.to_vec().into(), season_ids.to_vec().into()],
+        policy,
+    );
     // arch-guard: allow-raw-sql(UNNEST retains empty TV folders for correlated first-path probes)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"SELECT target.id AS item_id,
+        format!(
+            r#"SELECT target.id AS item_id,
                 (SELECT version.path
                  FROM tv_folder_scope scope
                  JOIN catalog_entries entity ON entity.type = 'Episode'
@@ -62,13 +85,15 @@ pub async fn get_tv_folder_child_paths(
                      OR (scope.folder_type = 'Season' AND entity.browse_parent_id = scope.parent_entity_id))
                  JOIN media_versions version ON version.entity_id = entity.id
                  WHERE scope.folder_id = target.id AND scope.folder_type = target.kind
+                   AND {policy_filter}
                    AND version.path IS NOT NULL AND version.path <> ''
                  ORDER BY CASE WHEN target.kind = 'Series' THEN entity.parent_index_number END NULLS LAST,
                           entity.index_number NULLS LAST, entity.sort_name, version.id
                  LIMIT 1) AS child_path
            FROM (SELECT unnest($1::bigint[]) AS id, 'Series' AS kind
-                 UNION ALL SELECT unnest($2::bigint[]), 'Season') target"#,
-        [series_ids.to_vec().into(), season_ids.to_vec().into()],
+                 UNION ALL SELECT unnest($2::bigint[]), 'Season') target"#
+        ),
+        params,
     );
     orm_db(pool)
         .query_all_raw(stmt)
@@ -114,14 +139,17 @@ pub async fn get_series_backdrop_tags(
 pub async fn get_series_child_people(
     pool: &PgPool,
     series_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<Vec<(i64, JsonValue)>> {
     if series_ids.is_empty() {
         return Ok(Vec::new());
     }
+    let (policy_filter, params) = tv_child_filter(vec![series_ids.to_vec().into()], policy);
     // arch-guard: allow-raw-sql(Partitioned row_number caps fallback people at 25 children per series)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"WITH ranked AS (
+        format!(
+            r#"WITH ranked AS (
                SELECT scope.folder_id AS item_id, entity.id,
                       row_number() OVER (
                         PARTITION BY scope.folder_id
@@ -132,12 +160,14 @@ pub async fn get_series_child_people(
                FROM tv_folder_scope scope
                JOIN catalog_entries entity ON entity.tv_parent_id = scope.parent_entity_id
                WHERE scope.folder_type = 'Series' AND scope.folder_id = ANY($1)
+                 AND {policy_filter}
                  AND EXISTS (SELECT 1 FROM person_credits c WHERE c.entity_id = entity.id)
            )
            SELECT ranked.item_id, entry.people FROM ranked
            JOIN catalog_entries entry ON entry.id = ranked.id
-           WHERE ranked.row_number <= 25 ORDER BY ranked.item_id, ranked.row_number"#,
-        [series_ids.to_vec().into()],
+           WHERE ranked.row_number <= 25 ORDER BY ranked.item_id, ranked.row_number"#
+        ),
+        params,
     );
     orm_db(pool)
         .query_all_raw(stmt)
@@ -154,22 +184,30 @@ pub async fn get_tv_folder_avg_runtimes(
     pool: &PgPool,
     series_ids: &[i64],
     season_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<HashMap<i64, Option<i64>>> {
     if series_ids.is_empty() && season_ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let (policy_filter, params) = tv_child_filter(
+        vec![series_ids.to_vec().into(), season_ids.to_vec().into()],
+        policy,
+    );
     // arch-guard: allow-raw-sql(UNNEST keeps requested series and seasons with no episode runtimes)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
+        format!(
+            r#"SELECT target.id AS item_id, AVG(version.run_time_ticks)::BIGINT AS run_time_ticks
            FROM (SELECT unnest($1::bigint[]) AS id, 'Series' AS kind
                  UNION ALL SELECT unnest($2::bigint[]), 'Season') target
            LEFT JOIN tv_folder_scope scope ON scope.folder_id = target.id AND scope.folder_type = target.kind
            LEFT JOIN media_entities entity
              ON entity.type = 'Episode' AND entity.tv_parent_id = scope.parent_entity_id
+             AND {policy_filter}
            LEFT JOIN media_versions version ON version.entity_id = entity.id
-           GROUP BY target.id"#,
-        [series_ids.to_vec().into(), season_ids.to_vec().into()],
+           GROUP BY target.id"#
+        ),
+        params,
     );
     orm_db(pool)
         .query_all_raw(stmt)
@@ -194,14 +232,9 @@ pub async fn get_tv_folder_counts(
 ) -> DbResult<HashMap<i64, TvFolderCountRow>> {
     let db = orm_db(pool);
     let mut results = HashMap::with_capacity(series_ids.len() + season_ids.len());
-    let (normalized_tags, policy_filter) = positional_policy_filter(
-        "entity",
-        3,
-        policy.blocked_tags,
-        policy.tag_blocking_mode_inclusive,
-    );
-
     if !series_ids.is_empty() {
+        let (policy_filter, params) =
+            tv_child_filter(vec![series_ids.to_vec().into(), user_id.into()], policy);
         // arch-guard: allow-raw-sql(UNNEST retains zero counts for every requested series after policy filtering)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -228,13 +261,7 @@ pub async fn get_tv_folder_counts(
                 AND {policy_filter}
                GROUP BY target.id"#
             ),
-            [
-                series_ids.to_vec().into(),
-                user_id.into(),
-                policy.parental_rating_limit.into(),
-                normalized_tags.clone().into(),
-                policy.tag_blocking_mode_inclusive.into(),
-            ],
+            params,
         );
         for row in fetch_all::<TvFolderCountQueryRow>(&db, stmt).await? {
             results.insert(row.item_id, row.into());
@@ -242,6 +269,8 @@ pub async fn get_tv_folder_counts(
     }
 
     if !season_ids.is_empty() {
+        let (policy_filter, params) =
+            tv_child_filter(vec![season_ids.to_vec().into(), user_id.into()], policy);
         // arch-guard: allow-raw-sql(UNNEST retains zero counts for every requested season after policy filtering)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
@@ -268,13 +297,7 @@ pub async fn get_tv_folder_counts(
                 AND {policy_filter}
                GROUP BY target.id"#
             ),
-            [
-                season_ids.to_vec().into(),
-                user_id.into(),
-                policy.parental_rating_limit.into(),
-                normalized_tags.into(),
-                policy.tag_blocking_mode_inclusive.into(),
-            ],
+            params,
         );
         for row in fetch_all::<TvFolderCountQueryRow>(&db, stmt).await? {
             results.insert(row.item_id, row.into());

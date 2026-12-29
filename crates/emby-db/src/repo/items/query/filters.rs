@@ -24,30 +24,13 @@ use crate::{
         SearchPattern, can_use_bigram_index, can_use_catalog_search_index,
         items::inherited_official_rating_sql,
         search_patterns,
-        visibility::{VisibilityPolicy, seaorm_visibility_condition},
+        visibility::{VisibilityPolicy, excluded_tags_sql, seaorm_visibility_condition},
     },
 };
 
 pub(in crate::repo::items) fn escaped_substring_pattern(value: &str) -> String {
     crate::repo::escape_like_substring(&value.to_lowercase())
 }
-
-const EFFECTIVE_RUNTIME_TICKS_SQL: &str = r#"COALESCE(
-    version.media_source_run_time_ticks,
-    version.run_time_ticks,
-    CASE
-        WHEN media_items.type = 'Series' THEN (
-            SELECT AVG(epv.run_time_ticks)::BIGINT
-            FROM catalog_entries ep
-            JOIN media_versions epv ON epv.entity_id = ep.id
-            WHERE ep.type = 'Episode'
-              AND ep.series_entity_id = media_items.id
-              AND epv.run_time_ticks IS NOT NULL
-              AND epv.run_time_ticks > 0
-        )
-        ELSE NULL
-    END
-)"#;
 
 fn normalize_lower_values(values: Option<&[String]>) -> Vec<String> {
     values
@@ -807,7 +790,7 @@ fn tag_condition(required: Vec<String>, excluded: Vec<String>) -> Condition {
     }
     if !excluded.is_empty() {
         cond = cond.add(Expr::cust_with_values(
-            "NOT (linlang_normalized_text_array(media_items.tags) ?| $1)",
+            excluded_tags_sql("media_items", "$1"),
             [excluded],
         ));
     }
@@ -938,20 +921,51 @@ fn external_ids(parsed: ParsedExternalIds) -> Option<Expr> {
     Some(item(EntityCol::Id).in_subquery(matched))
 }
 
-fn direct_or_series(direct: Expr, episode: Expr) -> Condition {
-    let child = Query::select()
-        .expr(Expr::cust("1"))
-        .from_as(Catalog::Table, "ep")
+// Virtual-library rules may inspect a show's episodes only within the
+// viewer's visible set. Each rule retains its own matching episode.
+fn visible_series_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
+    Query::select()
+        .from_as("tv_folder_scope", "scope")
+        .join_as(
+            JoinType::InnerJoin,
+            MediaEntities,
+            "ep",
+            Expr::col(("ep", EntityCol::TvParentId)).equals(("scope", "parent_entity_id")),
+        )
         .join_as(
             JoinType::InnerJoin,
             MediaVersions,
             "epv",
             Expr::col(("epv", "entity_id")).equals(("ep", "id")),
         )
-        .and_where(Expr::cust("ep.type = 'Episode'"))
+        .and_where(Expr::cust(
+            "scope.folder_type = 'Series' AND ep.type = 'Episode'",
+        ))
         .and_where(
-            Expr::col(("ep", Catalog::SeriesEntityId)).equals(("media_items", EntityCol::Id)),
+            Expr::col(("scope", "folder_id")).equals(("media_items", EntityCol::PrimaryVersionId)),
         )
+        .cond_where(seaorm_visibility_condition("ep", policy))
+        .take()
+}
+
+fn effective_runtime_ticks(policy: VisibilityPolicy<'_>) -> Expr {
+    let average = visible_series_versions(policy)
+        .expr(Expr::cust("AVG(epv.run_time_ticks)::BIGINT"))
+        .and_where(Expr::cust(
+            "media_items.type = 'Series' AND epv.run_time_ticks > 0",
+        ))
+        .take();
+    Func::coalesce([
+        Expr::col(("version", "media_source_run_time_ticks")),
+        Expr::col(("version", "run_time_ticks")),
+        Expr::SubQuery(None, Box::new(average.into())),
+    ])
+    .into()
+}
+
+fn direct_or_series(direct: Expr, episode: Expr, policy: VisibilityPolicy<'_>) -> Condition {
+    let child = visible_series_versions(policy)
+        .expr(Expr::cust("1"))
         .and_where(episode)
         .take();
     Condition::any().add(direct).add(
@@ -961,7 +975,7 @@ fn direct_or_series(direct: Expr, episode: Expr) -> Condition {
     )
 }
 
-fn virtual_media(vr: &VirtualLibraryQuery) -> Condition {
+fn virtual_media(vr: &VirtualLibraryQuery, policy: VisibilityPolicy<'_>) -> Condition {
     let mut cond = Condition::all()
         .add_option(
             vr.rule_min_community_rating
@@ -981,26 +995,29 @@ fn virtual_media(vr: &VirtualLibraryQuery) -> Condition {
             vr.max_production_year
                 .map(|v| item(EntityCol::ProductionYear).lte(v)),
         )
-        .add_option(
-            vr.min_runtime_ticks
-                .map(|v| Expr::cust(EFFECTIVE_RUNTIME_TICKS_SQL).gte(v)),
-        )
-        .add_option(
-            vr.max_runtime_ticks
-                .map(|v| Expr::cust(EFFECTIVE_RUNTIME_TICKS_SQL).lte(v)),
-        )
-        .add_option(vr.added_after.map(|v| item(EntityCol::DateCreated).gte(v)));
+        .add_option(vr.added_after.map(|v| item(EntityCol::DateCreated).gte(v)))
+        .add_option(match (vr.min_runtime_ticks, vr.max_runtime_ticks) {
+            (Some(min), Some(max)) => Some(effective_runtime_ticks(policy).between(min, max)),
+            (Some(min), None) => Some(effective_runtime_ticks(policy).gte(min)),
+            (None, Some(max)) => Some(effective_runtime_ticks(policy).lte(max)),
+            (None, None) => None,
+        });
     if let Some(width) = vr.min_video_width {
         cond = cond.add(direct_or_series(
             Expr::col(("version", "width")).gte(width),
             Expr::col(("epv", "width")).gte(width),
+            policy,
         ));
     }
     if let Some(mode) = vr.hdr_mode.as_deref()
         && let Some(direct) = hdr_stream_predicate_sql("version.media_streams", mode)
         && let Some(child) = hdr_stream_predicate_sql("epv.media_streams", mode)
     {
-        cond = cond.add(direct_or_series(Expr::cust(direct), Expr::cust(child)));
+        cond = cond.add(direct_or_series(
+            Expr::cust(direct),
+            Expr::cust(child),
+            policy,
+        ));
     }
     cond
 }
@@ -1014,7 +1031,7 @@ pub(super) fn build_virtual_rule_condition(
         return Condition::all();
     }
     let names = normalize_lower_values(Some(&vr.people));
-    let mut rule = virtual_media(vr)
+    let mut rule = virtual_media(vr, visibility(q))
         .add_option(name_array(
             "genres",
             vr.required_genres_any.as_deref(),

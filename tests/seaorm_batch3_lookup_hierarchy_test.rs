@@ -53,6 +53,9 @@ async fn insert_show(pool: &PgPool, library: i64) -> Result<Show> {
         }
         if n == 3 {
             ep.tags = json!(["BlockedTags"]);
+            ep.official_rating = Some("R".into());
+            ep.width = Some(3840);
+            ep.media_streams = json!([{"Type":"Video", "VideoRange":"HDR"}]);
         }
         episodes.push(items::insert(pool, &ep).await?);
     }
@@ -458,6 +461,56 @@ async fn assert_genres_plan(pool: &PgPool, library: i64) -> Result<()> {
     Ok(())
 }
 
+async fn assert_visible_series_rules(pool: &PgPool, library: i64, tags: &[String]) -> Result<()> {
+    use items::{ItemQuery, VirtualLibraryQuery};
+
+    // Only episode 3 is 4K HDR. Including it raises the mean from 150 to 200.
+    for rule in [
+        VirtualLibraryQuery {
+            min_video_width: Some(3840),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            hdr_mode: Some("hdr".into()),
+            ..Default::default()
+        },
+        VirtualLibraryQuery {
+            min_runtime_ticks: Some(200),
+            max_runtime_ticks: Some(200),
+            ..Default::default()
+        },
+    ] {
+        let query = ItemQuery {
+            library_id: Some(library),
+            item_type: Some("Series".into()),
+            virtual_rule: Some(rule),
+            ..Default::default()
+        };
+        assert_eq!(
+            items::query_ordered_version_ids(pool, &query).await?.len(),
+            2
+        );
+        for restricted in [
+            ItemQuery {
+                policy_blocked_tags: Some(tags.to_vec()),
+                ..query.clone()
+            },
+            ItemQuery {
+                parental_rating_limit: Some(5),
+                ..query
+            },
+        ] {
+            assert!(
+                items::query_ordered_version_ids(pool, &restricted)
+                    .await?
+                    .is_empty()
+            );
+            assert_eq!(items::query_items(pool, &restricted).await?.total_count, 0);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection() -> Result<()> {
@@ -477,6 +530,7 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     let seasons = [a.season, b.season];
     playstate::mark_played(&pool, user, a.episodes[0], Utc::now()).await?;
     let tags = [" BLOCKEDTAGS ".to_owned()];
+    assert_visible_series_rules(&pool, library, &tags).await?;
     let policy = VisibilityPolicy {
         blocked_tags: Some(&tags),
         ..Default::default()
@@ -485,9 +539,35 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     let all =
         items::get_tv_folder_counts(&pool, &series, &seasons, user, VisibilityPolicy::default())
             .await?;
-    let paths = items::get_tv_folder_child_paths(&pool, &series, &seasons).await?;
-    let runtimes = items::get_tv_folder_avg_runtimes(&pool, &series, &seasons).await?;
-    let people = items::get_series_child_people(&pool, &series).await?;
+    let paths = items::get_tv_folder_child_paths(&pool, &series, &seasons, policy).await?;
+    let runtimes = items::get_tv_folder_avg_runtimes(&pool, &series, &seasons, policy).await?;
+    let people = items::get_series_child_people(&pool, &series, policy).await?;
+
+    // With the same tags in inclusive mode only episode 3 is visible. Neither
+    // the first file nor the guest from episode 2 may supply folder metadata.
+    let inclusive = VisibilityPolicy {
+        tag_blocking_mode_inclusive: true,
+        ..policy
+    };
+    let selected = items::get_tv_folder_child_paths(&pool, &series, &seasons, inclusive).await?;
+    let selected_ticks =
+        items::get_tv_folder_avg_runtimes(&pool, &series, &seasons, inclusive).await?;
+    assert!(
+        items::get_series_child_people(&pool, &series, inclusive)
+            .await?
+            .is_empty()
+    );
+    let hidden = VisibilityPolicy {
+        parental_rating_limit: Some(-1),
+        ..Default::default()
+    };
+    let empty_paths = items::get_tv_folder_child_paths(&pool, &series, &seasons, hidden).await?;
+    let empty_ticks = items::get_tv_folder_avg_runtimes(&pool, &series, &seasons, hidden).await?;
+    assert!(
+        items::get_series_child_people(&pool, &series, hidden)
+            .await?
+            .is_empty()
+    );
     for (show, unplayed) in [(&a, 1), (&b, 2)] {
         let parent = counts[&show.series];
         let child = counts[&show.season];
@@ -500,7 +580,11 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             assert_eq!(counts[&id].unplayed_item_count, unplayed);
             assert_eq!(all[&id].unplayed_item_count, unplayed + 1);
             assert_eq!(paths[&id], Some(format!("{}/S01E01.mkv", show.path)));
-            assert_eq!(runtimes[&id], Some(200));
+            assert_eq!(runtimes[&id], Some(150));
+            assert_eq!(selected[&id], Some(format!("{}/S01E03.mkv", show.path)));
+            assert_eq!(selected_ticks[&id], Some(300));
+            assert_eq!(empty_paths[&id], None);
+            assert_eq!(empty_ticks[&id], None);
         }
         assert!(people.iter().any(|(id, cast)| *id == show.series
             && cast[0]["Name"] == "Guest"

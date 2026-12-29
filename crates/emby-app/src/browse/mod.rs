@@ -18,7 +18,7 @@ use emby_catalog::{
         ItemProjection, project_items_with_image_options, projection_keys,
         rows_to_list_dtos_with_server_id,
     },
-    tv_metadata::{apply_tv_counts, attach_tv_folder_metadata_for_projection_with_parent_series},
+    tv_metadata::{apply_tv_counts, attach_tv_folder_metadata_for_projection},
     user_data::{ListUserData, apply_download_capability, attach_user_data_with_access},
 };
 use emby_dto::base_item::BaseItemDto;
@@ -125,7 +125,7 @@ impl<'a> ItemListOptions<'a> {
         access: &UserAccessContext,
         preloaded: Option<&ListUserData>,
     ) -> AppResult<Vec<Value>> {
-        let items = rows_to_list_dtos_off_thread(
+        let mut items = rows_to_list_dtos_off_thread(
             state,
             rows,
             Some(state.server_id.as_str()),
@@ -133,146 +133,51 @@ impl<'a> ItemListOptions<'a> {
             self.fields,
         )
         .await?;
-        finalize_item_list_with_parent_series(
-            state,
-            items,
-            user_id,
-            self,
-            preloaded_series,
-            Some(access),
-            preloaded,
-        )
-        .await
-    }
-}
-
-/// Unified list-finalization pipeline: enriches TV folder metadata and parent
-/// Series artwork, attaches per-user `UserData` (or download policy), and
-/// projects to the requested Emby wire shape.
-async fn finalize_item_list_with_parent_series(
-    state: &Browse,
-    mut items: Vec<BaseItemDto>,
-    user_id: Uuid,
-    options: ItemListOptions<'_>,
-    preloaded_series: Option<&emby_db::models::MediaItemRow>,
-    access: Option<&UserAccessContext>,
-    preloaded: Option<&ListUserData>,
-) -> AppResult<Vec<Value>> {
-    let pool = &state.db;
-    if options.enable_user_data != Some(false) {
-        let fresh_preloaded;
-        let effective_preloaded = if let Some(preloaded) = preloaded {
-            attach_tv_folder_metadata_for_projection_with_parent_series(
+        let pool = &state.db;
+        let policy = access.visibility_policy();
+        let include_user_data = self.enable_user_data != Some(false);
+        let targets = (include_user_data && preloaded.is_none())
+            .then(|| ListEnrichmentTargets::from_items(&items, self.include_tv_counts));
+        let ((), loaded) = tokio::try_join!(
+            attach_tv_folder_metadata_for_projection(
                 pool,
                 &mut items,
-                options.projection,
-                options.fields,
-                options.enable_images,
+                self.projection,
+                self.fields,
+                self.enable_images,
                 preloaded_series,
-            )
-            .await?;
-            preloaded
-        } else {
-            let targets = ListEnrichmentTargets::from_items(&items, options.include_tv_counts);
-            let ((), loaded) = tokio::try_join!(
-                attach_tv_folder_metadata_for_projection_with_parent_series(
-                    pool,
-                    &mut items,
-                    options.projection,
-                    options.fields,
-                    options.enable_images,
-                    preloaded_series,
-                ),
-                async {
-                    let loaded_access;
-                    let policy = if targets.needs_counts() {
-                        let context = match access {
-                            Some(context) => context,
-                            None => {
-                                loaded_access =
-                                    UserAccessContext::load(state.catalog_access(), user_id)
-                                        .await?;
-                                &loaded_access
-                            }
-                        };
-                        Some(context.visibility_policy())
-                    } else {
-                        None
-                    };
-                    targets.preload(pool, user_id, policy).await
-                },
-            )?;
-            fresh_preloaded = loaded;
-            &fresh_preloaded
-        };
-        let downloads_allowed = match access {
-            Some(access) => access.can_download,
-            None => {
-                emby_catalog::access::policy_allows(
-                    state.catalog_access(),
-                    user_id,
-                    "EnableContentDownloading",
-                )
-                .await?
+                policy,
+            ),
+            async {
+                match targets {
+                    Some(targets) => targets.preload(pool, user_id, policy).await.map(Some),
+                    None => Ok(None),
+                }
+            },
+        )?;
+        if include_user_data {
+            let data = preloaded.or(loaded.as_ref());
+            attach_user_data_with_access(pool, &mut items, user_id, access.can_download, data)
+                .await?;
+            if self.include_tv_counts
+                && let Some(data) = data
+            {
+                apply_tv_counts(&mut items, &data.tv_counts);
             }
-        };
-        attach_user_data_with_access(
-            pool,
-            &mut items,
-            user_id,
-            downloads_allowed,
-            Some(effective_preloaded),
-        )
-        .await?;
-        if options.include_tv_counts {
-            apply_tv_counts(&mut items, &effective_preloaded.tv_counts);
-        }
-    } else {
-        attach_tv_folder_metadata_for_projection_with_parent_series(
-            pool,
-            &mut items,
-            options.projection,
-            options.fields,
-            options.enable_images,
-            preloaded_series,
-        )
-        .await?;
-        if let Some(access) = access {
+        } else {
             for item in &mut items {
                 apply_download_capability(item, access.can_download);
             }
-        } else {
-            apply_user_download_policy_to_items(state, &mut items, user_id).await?;
         }
+        Ok(project_items_with_image_options(
+            items,
+            self.projection,
+            self.fields,
+            self.enable_images,
+            self.enable_image_types,
+            self.image_type_limit,
+        ))
     }
-    Ok(project_items_with_image_options(
-        items,
-        options.projection,
-        options.fields,
-        options.enable_images,
-        options.enable_image_types,
-        options.image_type_limit,
-    ))
-}
-
-/// Applies user-scoped item capabilities even when a caller explicitly omits
-/// `UserData`. Emby still exposes `CanDownload` according to policy in that
-/// projection mode.
-async fn apply_user_download_policy_to_items(
-    state: &Browse,
-    items: &mut [BaseItemDto],
-    user_id: Uuid,
-) -> AppResult<()> {
-    let downloads_allowed = emby_catalog::access::policy_allows(
-        state.catalog_access(),
-        user_id,
-        "EnableContentDownloading",
-    )
-    .await?;
-    for item in items {
-        apply_download_capability(item, downloads_allowed);
-    }
-    Ok(())
 }
 
 pub(crate) fn hash_id_list(ids: &[i64]) -> String {

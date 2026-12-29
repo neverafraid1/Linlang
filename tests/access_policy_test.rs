@@ -1338,7 +1338,8 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            people: json!([]),
+            run_time_ticks: Some(100),
+            people: json!([{"Id": safe_actor_key, "Name": safe_actor_name, "Type": "Actor"}]),
             genres: json!([]),
             studios: json!([]),
             tags: json!([]),
@@ -1371,7 +1372,8 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
-            people: json!([]),
+            run_time_ticks: Some(300),
+            people: json!([{"Id": blocked_actor_key, "Name": blocked_actor_name, "Type": "Actor"}]),
             genres: json!([]),
             studios: json!([]),
             chapters: json!([]),
@@ -1457,6 +1459,58 @@ async fn test_module10_policy_scope_for_people_tv_counts_and_library_root_child_
         404,
         "Blocked-only actor must return 404 on /Users/{{uid}}/Items/{{person_id}}"
     );
+
+    // Episode credits without portraits are omitted by the Emby projection.
+    for key in [&safe_actor_key, &blocked_actor_key] {
+        emby_db::repo::people::set_local_image(&pool, key, "portrait.jpg", "portrait")
+            .await
+            .unwrap();
+    }
+    // A series without its own cast or runtime must inherit only visible data.
+    // Read as admin first so shared metadata cannot hide a policy leak.
+    for (user, token, expected_cast, expected_runtime) in [
+        (
+            admin_id,
+            &admin_token,
+            vec![&safe_actor_name, &blocked_actor_name],
+            200,
+        ),
+        (
+            restricted_id,
+            &restricted_token,
+            vec![&safe_actor_name],
+            100,
+        ),
+    ] {
+        let detail: Value = app
+            .get(&format!("/Users/{user}/Items/{series_id}"))
+            .header("X-Emby-Token", token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let results: Value = app.get(&format!(
+            "/Users/{user}/Items?Recursive=true&IncludeItemTypes=Series&SearchTerm={suffix}&Fields=People&EnableUserData=false"
+        ))
+            .header("X-Emby-Token", token)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let series = &results["Items"][0];
+        assert_eq!(series["Id"], series_id.to_string());
+        for item in [&detail, series] {
+            let names: Vec<_> = item["People"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|person| person["Name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected_cast);
+        }
+        assert_eq!(series["RunTimeTicks"], expected_runtime);
+    }
 
     // 2. Series TV folder counts & derived Played filter must exclude blocked episodes
     let series_list: Value = app

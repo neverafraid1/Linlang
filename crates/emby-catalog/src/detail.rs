@@ -22,6 +22,7 @@ pub struct DetailContext<'a> {
     pub media_cache: &'a MediaReadCache,
     pub server_id: &'a str,
     pub probes: &'a dyn MediaProbeQueue,
+    pub policy: emby_db::repo::VisibilityPolicy<'a>,
 }
 
 /// Builds a playable-item detail DTO from every physical version in its
@@ -174,7 +175,7 @@ pub async fn build_item_detail_payload(
     row: emby_db::models::MediaItemRow,
 ) -> DbResult<Value> {
     let mut dto = dto_with_playable_versions(state, row, Some(state.server_id)).await?;
-    attach_tv_folder_metadata(state.db, std::slice::from_mut(&mut dto)).await?;
+    attach_tv_folder_metadata(state.db, std::slice::from_mut(&mut dto), state.policy).await?;
     Ok(project_item_dto_with_image_options(
         dto,
         ItemProjection::Detail,

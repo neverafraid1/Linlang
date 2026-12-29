@@ -2,7 +2,6 @@
 use crate::{resource_ids::parse_media_id, user_data::ListUserData};
 use emby_db::{DbResult, PgPool, repo::VisibilityPolicy};
 use emby_dto::base_item::BaseItemDto;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 /// Identity of the caller, independent of any requested data owner.
@@ -28,7 +27,6 @@ pub struct ListEnrichmentTargets {
     media_ids: Vec<i64>,
     series_ids: Vec<i64>,
     season_ids: Vec<i64>,
-    include_tv_counts: bool,
 }
 
 impl ListEnrichmentTargets {
@@ -59,52 +57,24 @@ impl ListEnrichmentTargets {
             media_ids,
             series_ids,
             season_ids,
-            include_tv_counts,
         }
-    }
-
-    pub fn needs_counts(&self) -> bool {
-        self.include_tv_counts && (!self.series_ids.is_empty() || !self.season_ids.is_empty())
     }
 
     pub async fn preload(
         self,
         pool: &PgPool,
         user_id: Uuid,
-        policy: Option<VisibilityPolicy<'_>>,
+        policy: VisibilityPolicy<'_>,
     ) -> DbResult<ListUserData> {
-        let counts_policy = if self.needs_counts() {
-            Some(policy.ok_or_else(|| {
-                emby_db::DbError::InternalError(
-                    "Missing visibility policy for TV folder counts".into(),
-                )
-            })?)
-        } else {
-            None
-        };
         let (user_data, tv_counts) = tokio::try_join!(
-            async {
-                if self.media_ids.is_empty() {
-                    Ok(HashMap::new())
-                } else {
-                    emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &self.media_ids)
-                        .await
-                }
-            },
-            async {
-                if let Some(policy) = counts_policy {
-                    emby_db::repo::items::get_tv_folder_counts(
-                        pool,
-                        &self.series_ids,
-                        &self.season_ids,
-                        user_id,
-                        policy,
-                    )
-                    .await
-                } else {
-                    Ok(HashMap::new())
-                }
-            },
+            emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &self.media_ids),
+            emby_db::repo::items::get_tv_folder_counts(
+                pool,
+                &self.series_ids,
+                &self.season_ids,
+                user_id,
+                policy,
+            ),
         )?;
         Ok(ListUserData {
             user_data,
@@ -136,9 +106,8 @@ mod tests {
         assert_eq!(targets.media_ids, [10, 11, 13]);
         assert_eq!(targets.series_ids, [10]);
         assert_eq!(targets.season_ids, [13]);
-        assert!(targets.needs_counts());
         let lightweight = ListEnrichmentTargets::from_items(&items, false);
         assert_eq!(lightweight.media_ids, targets.media_ids);
-        assert!(!lightweight.needs_counts());
+        assert!(lightweight.series_ids.is_empty() && lightweight.season_ids.is_empty());
     }
 }

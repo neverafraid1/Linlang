@@ -118,6 +118,14 @@ pub fn matches_inherited_parental_rating_limit(
     matches_parental_rating_limit(official_rating.or(inherited_rating), limit)
 }
 
+// A tag-free item cannot intersect an exclusion list. Skip the JSON
+// expansion and aggregation for that common case.
+pub(crate) fn excluded_tags_sql(alias: &str, tags_param: &str) -> String {
+    format!(
+        "({alias}.tags = '[]'::jsonb OR NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}))"
+    )
+}
+
 /// Builds a parameterized SQL predicate enforcing `BlockedTags` (absent,
 /// inclusive, or exclusive) on a `media_entities` table alias.
 ///
@@ -144,10 +152,8 @@ pub(crate) fn tag_policy_filter_sql(
               AND linlang_normalized_text_array({alias}.tags) ?| {tags_param})"
         )
     } else {
-        format!(
-            "(NOT {inclusive_param}::BOOLEAN \
-              AND NOT (linlang_normalized_text_array({alias}.tags) ?| {tags_param}))"
-        )
+        let allowed = excluded_tags_sql(alias, tags_param);
+        format!("(NOT {inclusive_param}::BOOLEAN AND {allowed})")
     }
 }
 
@@ -221,7 +227,7 @@ pub(crate) fn seaorm_visibility_condition(
                 ));
         } else {
             cond = cond.add(Expr::cust_with_values(
-                format!("NOT (linlang_normalized_text_array({alias}.tags) ?| $1)"),
+                excluded_tags_sql(alias, "$1"),
                 [sea_orm::Value::from(tags)],
             ));
         }

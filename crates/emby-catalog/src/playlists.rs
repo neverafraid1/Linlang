@@ -197,6 +197,8 @@ impl Playlist<'_> {
             ItemProjection::Browse,
             fields,
             enable_images,
+            None,
+            access.visibility_policy(),
         )
         .await?;
         if include_user_data && let Some(user_id) = requested_user_id {

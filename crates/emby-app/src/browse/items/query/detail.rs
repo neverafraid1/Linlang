@@ -118,6 +118,7 @@ pub async fn get_user_item(
         media_cache: &state.media_cache,
         server_id,
         probes: &state.probes,
+        policy: access.visibility_policy(),
     };
     let mut user_cache_key = user_item_detail_cache_key(item_id);
     let mut local_user_cache_key = local_user_item_detail_cache_key(user_id, item_id);
@@ -162,7 +163,8 @@ pub async fn get_user_item(
                     let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
                     let mut dto =
                         dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
-                    attach_tv_folder_metadata(pool, std::slice::from_mut(&mut dto)).await?;
+                    attach_tv_folder_metadata(pool, std::slice::from_mut(&mut dto), detail.policy)
+                        .await?;
                     attach_user_data_for_item_id(
                         pool,
                         &mut dto,
@@ -176,7 +178,7 @@ pub async fn get_user_item(
                             pool,
                             std::slice::from_mut(&mut dto),
                             user_id,
-                            access.visibility_policy(),
+                            detail.policy,
                         )
                         .await?;
                     }

@@ -19,8 +19,35 @@ use crate::repo::{VisibilityPolicy, images, items::cleanup};
 pub struct DeletedMediaCleanup {
     pub media_paths: Vec<String>,
     pub version_ids: Vec<i64>,
+    /// Entities whose final version was deleted and whose `media_entities`
+    /// row was removed.
     pub entity_ids: Vec<i64>,
+    /// Every entity that lost at least one version (including entities with
+    /// surviving sibling versions whose cached detail views must be evicted).
+    pub affected_entity_ids: Vec<i64>,
+    /// Surviving parent Season/Series version IDs whose cached detail or
+    /// `tv-folder` entries must be evicted without removing their resource kind.
+    pub affected_parent_version_ids: Vec<i64>,
     pub image_paths: Vec<String>,
+}
+
+impl DeletedMediaCleanup {
+    fn extend(&mut self, other: Self) {
+        self.media_paths.extend(other.media_paths);
+        self.version_ids.extend(other.version_ids);
+        self.entity_ids.extend(other.entity_ids);
+        self.affected_entity_ids.extend(other.affected_entity_ids);
+        self.affected_parent_version_ids
+            .extend(other.affected_parent_version_ids);
+        self.image_paths.extend(other.image_paths);
+        let deleted_versions: HashSet<i64> = self.version_ids.iter().copied().collect();
+        self.affected_entity_ids.sort_unstable();
+        self.affected_entity_ids.dedup();
+        self.affected_parent_version_ids
+            .retain(|id| !deleted_versions.contains(id));
+        self.affected_parent_version_ids.sort_unstable();
+        self.affected_parent_version_ids.dedup();
+    }
 }
 
 pub async fn delete(pool: &PgPool, id: i64) -> DbResult<DeletedMediaCleanup> {
@@ -99,10 +126,7 @@ pub async fn detach_library_root(
         parents.extend(ancestors);
         for kind in ["Season", "Series"] {
             let removed = delete_orphans_on(tx, library_id, kind, Some(&parents)).await?;
-            cleanup.media_paths.extend(removed.media_paths);
-            cleanup.version_ids.extend(removed.version_ids);
-            cleanup.entity_ids.extend(removed.entity_ids);
-            cleanup.image_paths.extend(removed.image_paths);
+            cleanup.extend(removed);
         }
     }
     // A secondary directory can supply artwork even when it has no files left.
@@ -304,6 +328,22 @@ async fn delete_many_in_locked_tx(
     let ids: Vec<_> = targets.iter().map(|&(id, _)| id).collect();
     let requested_set: HashSet<_> = ids.iter().copied().collect();
 
+    // Collect surviving parent Season/Series version IDs BEFORE deleting the
+    // versions so their cached detail / `tv-folder` counts are evicted cleanly.
+    let mut affected_parent_version_ids =
+        crate::repo::items::lookup::parent_version_ids(transaction, &ids).await?;
+    if !affected_parent_version_ids.is_empty() {
+        let ancestors = crate::repo::items::lookup::parent_version_ids(
+            transaction,
+            &affected_parent_version_ids,
+        )
+        .await?;
+        affected_parent_version_ids.extend(ancestors);
+        affected_parent_version_ids.retain(|id| !requested_set.contains(id));
+        affected_parent_version_ids.sort_unstable();
+        affected_parent_version_ids.dedup();
+    }
+
     // For any entity that retains at least one surviving sibling version, pick
     // the exact sibling that `refresh_media_entity_primary_version` will
     // promote and migrate sessions / activity_log before `DELETE FROM media_versions`.
@@ -357,14 +397,17 @@ async fn delete_many_in_locked_tx(
     debug_assert!(!deleted.is_empty());
 
     let presentation_ids: Vec<_> = deleted.iter().map(|v| v.presentation_id).collect();
-    let entity_ids: Vec<_> = deleted.iter().map(|v| v.entity_id).collect();
+    let mut affected_entity_ids: Vec<_> = deleted.iter().map(|v| v.entity_id).collect();
+    affected_entity_ids.sort_unstable();
+    affected_entity_ids.dedup();
     cleanup::delete_empty_presentations(transaction, presentation_ids).await?;
-    let candidate_paths = images::entity_image_paths_on(transaction, &entity_ids).await?;
-    let removed_entities: Vec<_> = cleanup::delete_empty_entities(transaction, entity_ids)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
+    let candidate_paths = images::entity_image_paths_on(transaction, &affected_entity_ids).await?;
+    let removed_entities: Vec<_> =
+        cleanup::delete_empty_entities(transaction, affected_entity_ids.clone())
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
     // Imported artwork can still belong to another entity, an avatar or a person.
     let image_paths = images::unreferenced_paths_on(transaction, &candidate_paths).await?;
 
@@ -375,6 +418,8 @@ async fn delete_many_in_locked_tx(
             .filter_map(|version| version.path)
             .collect(),
         entity_ids: removed_entities,
+        affected_entity_ids,
+        affected_parent_version_ids,
         image_paths,
     })
 }

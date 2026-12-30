@@ -47,23 +47,33 @@ async fn p0_rating_inheritance_block_unrated_and_fail_closed_policy() {
         .unwrap();
         assert_eq!(persisted_rating, None);
 
-        // Migration 007 CHECK constraints reject blank official_rating and bad JSONB arrays.
-        let blank_err = sqlx::query(
-            "UPDATE media_entities SET official_rating = '   '
-             WHERE id = (SELECT entity_id FROM media_versions WHERE id = $1)",
-        )
-        .bind(unrated_movie_id)
-        .execute(&pool)
-        .await
-        .unwrap_err();
-        assert!(
-            blank_err
-                .as_database_error()
-                .and_then(|e| e.code())
-                .as_deref()
-                == Some("23514"),
-            "expected CHECK violation for blank official_rating, got {blank_err}"
-        );
+        // Migration 007 CHECK constraints reject ASCII + Unicode blank official_rating and bad JSONB arrays.
+        for blank in ["   ", "\u{3000}\u{00A0}\u{2003}"] {
+            let blank_err = sqlx::query(
+                "UPDATE media_entities SET official_rating = $1
+                 WHERE id = (SELECT entity_id FROM media_versions WHERE id = $2)",
+            )
+            .bind(blank)
+            .bind(unrated_movie_id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                blank_err
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("23514"),
+                "expected CHECK violation for blank official_rating {blank:?}, got {blank_err}"
+            );
+        }
+        let trimmed_ws: String =
+            sqlx::query_scalar("SELECT public.linlang_trim_ws($1)")
+                .bind("\u{3000}\u{00A0}PG-13\u{2009}")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(trimmed_ws, "PG-13");
 
         let bad_tags_err = sqlx::query(
             "UPDATE media_entities SET tags = '[123]'::jsonb
@@ -265,10 +275,14 @@ async fn p0_rating_inheritance_block_unrated_and_fail_closed_policy() {
         assert!(genre_names.contains(&"Family"));
         assert!(!genre_names.contains(&"IndieOnly"));
 
-        // 3. Fail-Closed policy updates reject malformed policy fields with 400.
+        // 3. Fail-Closed policy updates reject malformed / explicit null / blank tag fields with 400.
         for bad_policy in [
             json!({ "MaxParentalRating": "not-a-number" }),
             json!({ "BlockedTags": "single-string" }),
+            json!({ "BlockedTags": null }),
+            json!({ "BlockedTags": ["   "] }),
+            json!({ "EnableAllFolders": null }),
+            json!({ "IsAdministrator": null }),
             json!({ "BlockUnratedItems": ["NotARealCategory"] }),
         ] {
             let resp = app
@@ -283,6 +297,173 @@ async fn p0_rating_inheritance_block_unrated_and_fail_closed_policy() {
                 "malformed policy accepted: {bad_policy}"
             );
         }
+
+        // Standard Emby extra keys in persisted policy remain compatible on read.
+        sqlx::query(
+            "UPDATE users
+                SET policy = policy || '{\"BlockedFolders\": [], \"PasswordResetProviderId\": \"\", \"MaxActiveSessions\": 0}'::jsonb
+              WHERE id = $1",
+        )
+        .bind(kid_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        app.state.authorization.invalidate_user(kid_id);
+        let compat_resp = app
+            .get_auth(&format!("/Users/{kid_id}/Items?Recursive=true"), &kid_token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            compat_resp.status().is_success(),
+            "standard Emby extra policy keys must remain readable, got {}",
+            compat_resp.status()
+        );
+
+        // 3b. External chart virtual missing items enforce BlockUnratedItems & never
+        //     re-expose locally matched items excluded by VisibilityPolicy.
+        let mut ma_movie = empty_media_insert("Mature Chart Movie".into(), "Movie", movie_lib);
+        ma_movie.path = Some("/movies/mature_chart.mkv".into());
+        ma_movie.official_rating = Some("TV-MA".into());
+        ma_movie.provider_ids = json!({ "Tmdb": "888102" });
+        let _ma_movie_id = items::insert(&pool, &ma_movie).await.unwrap();
+
+        let chart_lib: i64 = sqlx::query_scalar(
+            "INSERT INTO libraries (name, type, kind, paths)
+             VALUES ('Chart Lib', 'movies', 'external', '[]'::jsonb) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let ext_list_id: i64 = sqlx::query_scalar(
+            "INSERT INTO external_lists (
+                 name, provider, source_url, source_list_id, output_mode,
+                 target_library_id, show_missing_items, collection_type, source_scope
+             )
+             VALUES (
+                 'Policy Chart', 'tmdb_list', 'https://example.invalid/chart/policy', 'policy-1',
+                 'virtual_library', $1, TRUE, 'movies', 'all_visible'
+             ) RETURNING id",
+        )
+        .bind(chart_lib)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let missing_virtual_id: i64 = sqlx::query_scalar(
+            "INSERT INTO external_list_items (list_id, position, media_type, title, tmdb_id, poster_url)
+             VALUES ($1, 1, 'Movie', 'Truly Missing Movie', '888101', 'https://image.tmdb.org/t/p/w500/missing.jpg')
+             RETURNING id",
+        )
+        .bind(ext_list_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let hidden_local_virtual_id: i64 = sqlx::query_scalar(
+            "INSERT INTO external_list_items (list_id, position, media_type, title, tmdb_id, poster_url)
+             VALUES ($1, 2, 'Movie', 'Mature Chart Movie', '888102', 'https://image.tmdb.org/t/p/w500/mature.jpg')
+             RETURNING id",
+        )
+        .bind(ext_list_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        app.state.authorization.invalidate_all();
+
+        // Kid has BlockUnratedItems=["Movie"] AND MaxParentalRating=7 -> neither chart item is visible.
+        let kid_chart: Value = app
+            .get_auth(
+                &format!("/Users/{kid_id}/Items?ParentId={chart_lib}"),
+                &kid_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(kid_chart["TotalRecordCount"], 0);
+        for blocked_vid in [missing_virtual_id, hidden_local_virtual_id] {
+            assert_eq!(
+                app.get_auth(&format!("/Users/{kid_id}/Items/{blocked_vid}"), &kid_token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                404
+            );
+            assert_eq!(
+                app.get_auth(
+                    &format!("/Items/{blocked_vid}/Images/Primary"),
+                    &kid_token
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+                404
+            );
+        }
+
+        // User with MaxParentalRating=7 only (no BlockUnratedItems): sees truly missing
+        // virtual entry, but NEVER sees the locally hidden TV-MA movie as a virtual item.
+        let rated_only_id = users::insert(
+            &pool,
+            "rated_only_chart_user",
+            "",
+            &json!({
+                "EnableAllFolders": true,
+                "EnableAllDevices": true,
+                "MaxParentalRating": 7,
+            }),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let rated_only_token = app
+            .authenticate_token("rated_only_chart_user", "dev-rated-chart")
+            .await;
+        let rated_chart: Value = app
+            .get_auth(
+                &format!("/Users/{rated_only_id}/Items?ParentId={chart_lib}"),
+                &rated_only_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rated_chart["TotalRecordCount"], 1);
+        assert_eq!(
+            rated_chart["Items"][0]["Id"].as_str(),
+            Some(missing_virtual_id.to_string().as_str())
+        );
+        assert_eq!(
+            app.get_auth(
+                &format!("/Users/{rated_only_id}/Items/{missing_virtual_id}"),
+                &rated_only_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+        assert_eq!(
+            app.get_auth(
+                &format!("/Users/{rated_only_id}/Items/{hidden_local_virtual_id}"),
+                &rated_only_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            404
+        );
 
         // 4. Corrupt persisted policy JSON in DB must fail closed (never silently allow).
         let corrupt_id = users::insert(
@@ -860,6 +1041,114 @@ async fn p1_multi_episode_single_file_grouping_missing_nextup_and_keys() {
         assert_eq!(single_key, "episode:tmdb:777001:s1:e1");
         assert_eq!(multi_key, "episode:tmdb:777001:s1:e1-e2");
 
+        // C6: Scraping/updating S01E01-E02 with E01's TMDB episode ID must NOT merge into
+        // standalone S01E01 or steal its unique direct binding in media_entity_provider_ids.
+        items::update_metadata(
+            &pool,
+            single_ver,
+            &items::MediaItemUpdate {
+                provider_ids: Some(json!({ "Tmdb": "ep-777001-1" })),
+                overview: Some("Standalone pilot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let multi_updated_ver = items::update_metadata(
+            &pool,
+            multi_ver,
+            &items::MediaItemUpdate {
+                provider_ids: Some(json!({ "Tmdb": "ep-777001-1" })),
+                overview: Some("Combined pilot 1-2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(multi_updated_ver, multi_ver);
+        let multi_binding_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_entity_provider_ids WHERE entity_id = $1",
+        )
+        .bind(multi_entity)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            multi_binding_count, 0,
+            "multi-episode entity must never claim single-episode direct provider bindings"
+        );
+        assert_eq!(
+            items::find_scraped_episode_by_hierarchy(
+                &pool,
+                tv_lib,
+                series_id,
+                1,
+                items::EpisodeSpan::new(1, None),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(single_ver)
+        );
+        assert_eq!(
+            items::find_scraped_episode_by_hierarchy(
+                &pool,
+                tv_lib,
+                series_id,
+                1,
+                items::EpisodeSpan::new(1, Some(2)),
+            )
+            .await
+            .unwrap()
+            .map(|r| r.id),
+            Some(multi_ver)
+        );
+
+        // I6: Invalid IndexNumberEnd edits return 400 (ValidationError), and explicit null clears it.
+        assert_eq!(
+            app.post_auth(&format!("/Items/{multi_ver}"), &admin_token)
+                .json(&json!({ "IndexNumberEnd": 1 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert_eq!(
+            app.post_auth(&format!("/Items/{series_id}"), &admin_token)
+                .json(&json!({ "IndexNumberEnd": 2 }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert!(
+            app.post_auth(&format!("/Items/{multi_ver}"), &admin_token)
+                .json(&json!({ "IndexNumberEnd": null }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let cleared_end: Option<i32> =
+            sqlx::query_scalar("SELECT index_number_end FROM media_entities WHERE id = $1")
+                .bind(multi_entity)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cleared_end, None);
+        assert!(
+            app.post_auth(&format!("/Items/{multi_ver}"), &admin_token)
+                .json(&json!({ "IndexNumberEnd": 2 }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
         // Detail endpoint exposes IndexNumberEnd = 2.
         let detail: Value = app
             .get_auth(&format!("/Users/{admin_id}/Items/{multi_ver}"), &admin_token)
@@ -951,6 +1240,79 @@ async fn p1_multi_episode_single_file_grouping_missing_nextup_and_keys() {
             next_up["Items"][0]["Id"].as_str(),
             Some(ep3_ver.to_string().as_str())
         );
+
+        // I10: Overlapping multi-episode file covering an unwatched episode qualifies in NextUp:
+        // Watching S01E03 leaves S01E03-E04 (overlapping) and S01E05 (standalone).
+        // First without standalone S01E04, S01E03-E04 must beat S01E05; then with standalone
+        // S01E04 added, standalone S01E04 must beat overlapping S01E03-E04.
+        let mut ep3_4 = empty_media_insert("Ep 3-4".into(), "Episode", tv_lib);
+        ep3_4.parent_id = Some(season_id);
+        ep3_4.series_id = Some(series_id);
+        ep3_4.season_id = Some(season_id);
+        ep3_4.parent_index_number = Some(1);
+        ep3_4.index_number = Some(3);
+        ep3_4.index_number_end = Some(4);
+        ep3_4.path = Some("/tv/multi/Season 1/Show.S01E03-E04.mkv".into());
+        let ep3_4_ver = items::insert(&pool, &ep3_4).await.unwrap();
+
+        let mut ep5 = empty_media_insert("Ep 5".into(), "Episode", tv_lib);
+        ep5.parent_id = Some(season_id);
+        ep5.series_id = Some(series_id);
+        ep5.season_id = Some(season_id);
+        ep5.parent_index_number = Some(1);
+        ep5.index_number = Some(5);
+        ep5.path = Some("/tv/multi/Season 1/Show.S01E05.mkv".into());
+        let _ep5_ver = items::insert(&pool, &ep5).await.unwrap();
+
+        playstate::mark_played(&pool, admin_id, ep3_ver, Utc::now() + Duration::seconds(1))
+            .await
+            .unwrap();
+        let overlap_next_up: Value = app
+            .get_auth(
+                &format!("/Shows/NextUp?UserId={admin_id}&SeriesId={series_id}"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            overlap_next_up["Items"][0]["Id"].as_str(),
+            Some(ep3_4_ver.to_string().as_str()),
+            "overlapping S01E03-E04 covering unwatched E4 must beat S01E05"
+        );
+
+        let mut ep4 = empty_media_insert("Ep 4".into(), "Episode", tv_lib);
+        ep4.parent_id = Some(season_id);
+        ep4.series_id = Some(series_id);
+        ep4.season_id = Some(season_id);
+        ep4.parent_index_number = Some(1);
+        ep4.index_number = Some(4);
+        ep4.path = Some("/tv/multi/Season 1/Show.S01E04.mkv".into());
+        let ep4_ver = items::insert(&pool, &ep4).await.unwrap();
+
+        let standalone_wins: Value = app
+            .get_auth(
+                &format!("/Shows/NextUp?UserId={admin_id}&SeriesId={series_id}"),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            standalone_wins["Items"][0]["Id"].as_str(),
+            Some(ep4_ver.to_string().as_str()),
+            "standalone S01E04 must beat overlapping S01E03-E04"
+        );
     })
     .await;
 }
@@ -958,7 +1320,8 @@ async fn p1_multi_episode_single_file_grouping_missing_nextup_and_keys() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn p1_seven_table_public_ids_and_provider_names() {
-    with_isolated_app(|_app, pool| async move {
+    with_isolated_app(|app, pool| async move {
+        let (_admin_id, admin_token, _) = app.create_and_login_user(&pool, "id_admin", true).await;
         let user_id = users::insert(&pool, "id_owner", "", &json!({}), &json!({}))
             .await
             .unwrap();
@@ -1077,6 +1440,28 @@ async fn p1_seven_table_public_ids_and_provider_names() {
             resource_ids::verify_public_resource_ids_integrity(&pool)
                 .await
                 .is_err()
+        );
+
+        // C8: Destructive delete preview & execution bypass cached resource-kind hints
+        // and fail closed with 409 Conflict on cross-table public ID ambiguity.
+        app.state
+            .media_cache
+            .cache_media_resource_kind(ext_item_id, MediaResourceKind::ExternalListItem);
+        assert_eq!(
+            app.get_auth(&format!("/Items/{ext_item_id}/DeleteInfo"), &admin_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert_eq!(
+            app.delete_auth(&format!("/Items/{ext_item_id}"), &admin_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
         );
     })
     .await;

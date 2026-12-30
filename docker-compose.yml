@@ -25,8 +25,6 @@ services:
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
       # 如需限制渲染缩略图的磁盘占用，取消下一行注释。容量单位为 MiB。
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
-      # 可选的共享媒体详情二级缓存
-      # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - ${MEDIA_PATH:-./media}:/media:ro
       # 启动前为容器用户创建可写目录。已有命名卷的部署请先按部署指南迁出数据。
@@ -48,9 +46,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      # 启用下方 Redis 服务时取消这两行注释
-      # redis:
-      #   condition: service_started
     restart: unless-stopped
 
   db:
@@ -68,15 +63,6 @@ services:
       retries: 10
       start_period: 10s
     restart: unless-stopped
-
-  # 启用 Redis 时取消下方整段注释，并同步启用 app 的 REDIS_URL 和 depends_on.redis
-  # redis:
-  #   container_name: linlang-redis
-  #   image: redis:8-alpine
-  #   environment:
-  #     <<: *common-env
-  #   command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
-  #   restart: unless-stopped
 
 volumes:
   linlang-postgres19-data:

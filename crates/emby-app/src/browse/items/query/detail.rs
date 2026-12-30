@@ -1,8 +1,10 @@
 use super::*;
 use emby_catalog::{
+    DetailCacheScope,
     detail::{
-        DetailContext, ITEM_DETAIL_USER_CACHE_TTL, dto_with_playable_versions, item_detail_shared,
-        local_user_item_detail_cache_key, supports_shared_item_detail_cache,
+        DetailContext, ITEM_DETAIL_USER_CACHE_TTL, collect_sibling_version_ids,
+        dto_with_playable_versions, item_detail_shared, local_user_item_detail_cache_key,
+        supports_shared_item_detail_cache,
     },
     tv_metadata::{attach_tv_counts, attach_tv_folder_metadata},
     user_data::attach_user_data_for_content_id,
@@ -143,7 +145,7 @@ pub async fn get_user_item(
     };
     state
         .media_cache
-        .user_media_bytes(
+        .user_media_bytes_scoped(
             &local_user_cache_key,
             user_cache_epoch,
             ITEM_DETAIL_USER_CACHE_TTL,
@@ -166,6 +168,10 @@ pub async fn get_user_item(
                             &access.visible_library_ids,
                         )
                         .await?;
+                        let scope = DetailCacheScope {
+                            entity_id: shared.entity_id,
+                            sibling_version_ids: shared.sibling_version_ids.clone(),
+                        };
                         let mut dto = shared.dto.clone();
                         access.apply_stream_limit(std::slice::from_mut(&mut dto));
                         attach_user_data_for_content_id(
@@ -176,13 +182,16 @@ pub async fn get_user_item(
                             downloads_allowed,
                         )
                         .await?;
-                        return Ok(project_item_dto_with_image_options(
-                            dto,
-                            ItemProjection::Detail,
-                            requested_fields,
-                            None,
-                            None,
-                            None,
+                        return Ok((
+                            project_item_dto_with_image_options(
+                                dto,
+                                ItemProjection::Detail,
+                                requested_fields,
+                                None,
+                                None,
+                                None,
+                            ),
+                            Some(scope),
                         ));
                     }
                 }
@@ -196,13 +205,18 @@ pub async fn get_user_item(
                 .pop()
                 .filter(|row| access.visible_library_ids.contains(&row.library_id))
                 .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                let entity_id = row.entity_id;
                 let content_id = row.content_id;
-                // Series/Season, explicit `Fields=` requests, and other non-shared-cached
+                // Restricted viewers, Series/Season, and other non-shared-cached
                 // item types build their DTO once, attach user data + per-user TV folder
                 // counts directly on the typed struct, and project to JSON in a single pass.
                 let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
                 let mut dto =
                     dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
+                let scope = DetailCacheScope {
+                    entity_id,
+                    sibling_version_ids: collect_sibling_version_ids(item_id, &dto),
+                };
                 access.apply_stream_limit(std::slice::from_mut(&mut dto));
                 attach_tv_folder_metadata(
                     pool,
@@ -223,13 +237,16 @@ pub async fn get_user_item(
                     attach_tv_counts(pool, std::slice::from_mut(&mut dto), user_id, detail.policy)
                         .await?;
                 }
-                Ok(project_item_dto_with_image_options(
-                    dto,
-                    ItemProjection::Detail,
-                    requested_fields,
-                    None,
-                    None,
-                    None,
+                Ok((
+                    project_item_dto_with_image_options(
+                        dto,
+                        ItemProjection::Detail,
+                        requested_fields,
+                        None,
+                        None,
+                        None,
+                    ),
+                    Some(scope),
                 ))
             },
         )

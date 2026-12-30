@@ -35,6 +35,6 @@ WHERE media_items.type = 'Episode'
   AND COALESCE(media_items.parent_index_number, 0) >= watched.watched_season
   AND (
       COALESCE(media_items.parent_index_number, 0),
-      COALESCE(media_items.index_number, 0)
+      COALESCE(media_items.index_number_end, media_items.index_number, 0)
   ) > (watched.watched_season, watched.watched_episode)
   AND {policy_filter}

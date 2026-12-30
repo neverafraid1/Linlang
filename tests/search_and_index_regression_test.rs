@@ -2093,6 +2093,7 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         .bind(tv)
         .bind(2048_i64)
         .bind(20_i64)
+        .bind(256_i64)
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -2538,11 +2539,11 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         1, &[&["media_entity_provider_ids_lookup_idx"]], fetch_one,
     );
     assert_eq!(row.get::<i64,_>("version_id"), series);
-    let child_key = ("IMDB".into(), ext.to_ascii_uppercase(), "Episode".into(), Some(1), Some(2));
+    let child_key = ("IMDB".into(), ext.to_ascii_uppercase(), "Episode".into(), Some(1), Some(2), None);
     let child = check_page!(
         "Import via series provider",
         items::tv_child_candidates_by_series_providers(&capture, &[child_key]),
-        [&providers[..], &ids[..], vec!["Episode".to_string()], vec!["1".to_string()], vec!["2".to_string()]],
+        [&providers[..], &ids[..], vec!["Episode".to_string()], vec!["1".to_string()], vec!["2".to_string()], vec![String::new()]],
         1, &[&["media_entity_provider_ids_lookup_idx"],&["media_entities_tv_idx"]], fetch_one,
     );
     let content_id = child.get::<i64,_>("content_id");
@@ -2778,6 +2779,7 @@ async fn assert_deferred_episode_match(
         item_providers: vec![],
         parent_index_number: Some(1),
         index_number: Some(2),
+        index_number_end: None,
     };
     clear_search_statements(capture).await;
     let tx = emby_db::begin_tx(capture).await.unwrap();
@@ -2796,7 +2798,7 @@ async fn assert_deferred_episode_match(
     )))
     .bind(
         json!([{"slot":0,"media_type":"Episode","provider":"imdb","external_id":ext,
-          "via_series":true,"parent_idx":1,"idx":2}]),
+          "via_series":true,"parent_idx":1,"idx":2,"idx_end":null}]),
     )
     .fetch_one(pool)
     .await
@@ -2823,6 +2825,7 @@ async fn assert_deferred_alias_batch(pool: &sqlx::PgPool, capture: &sqlx::PgPool
             item_providers: vec![],
             parent_index_number: None,
             index_number: None,
+            index_number_end: None,
         })
         .collect();
     refs.push(ResolvedMediaRef::DeferredProviderKey {
@@ -2832,6 +2835,7 @@ async fn assert_deferred_alias_batch(pool: &sqlx::PgPool, capture: &sqlx::PgPool
         item_providers: vec![],
         parent_index_number: Some(1),
         index_number: Some(2),
+        index_number_end: None,
     });
     refs.push(refs[0].clone());
     clear_search_statements(capture).await;

@@ -549,6 +549,7 @@ query_result! {
         pub media_type: String,
         pub parent_index_number: Option<i32>,
         pub index_number: Option<i32>,
+        pub index_number_end: Option<i32>,
         pub content_id: i64,
         pub series_provider_ids: serde_json::Value,
         pub provider_ids: serde_json::Value,
@@ -709,9 +710,17 @@ pub async fn entity_candidates_by_providers(
 }
 
 /// Resolves Season and Episode candidates via parent `Series` provider bindings
-/// with SQL-side filtering by `(media_type, parent_index_number, index_number)`
-/// so large shows do not materialize unrelated episodes.
-pub type TvChildProviderQuery = (String, String, String, Option<i32>, Option<i32>);
+/// with SQL-side filtering by `(media_type, parent_index_number, index_number, index_number_end)`
+/// so large shows do not materialize unrelated episodes and multi-episode spans
+/// never collide with single-episode entities.
+pub type TvChildProviderQuery = (
+    String,
+    String,
+    String,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
 
 pub async fn tv_child_candidates_by_series_providers(
     pool: &PgPool,
@@ -722,19 +731,26 @@ pub async fn tv_child_candidates_by_series_providers(
     }
     let providers: Vec<String> = queries
         .iter()
-        .map(|(p, _, _, _, _)| p.to_ascii_lowercase())
+        .map(|(p, _, _, _, _, _)| p.to_ascii_lowercase())
         .collect();
     let ext_ids: Vec<String> = queries
         .iter()
-        .map(|(_, e, _, _, _)| e.to_ascii_lowercase())
+        .map(|(_, e, _, _, _, _)| e.to_ascii_lowercase())
         .collect();
-    let media_types: Vec<String> = queries.iter().map(|(_, _, t, _, _)| t.clone()).collect();
+    let media_types: Vec<String> = queries.iter().map(|(_, _, t, _, _, _)| t.clone()).collect();
     // The PostgreSQL binder accepts dense arrays. Restore absent indices with
     // NULLIF after UNNEST, preserving zero and the full signed integer range.
     let index_text = |n: Option<i32>| n.map(|n| n.to_string()).unwrap_or_default();
     let parent_indices: Vec<_> = queries.iter().map(|q| index_text(q.3)).collect();
     let child_indices: Vec<_> = queries.iter().map(|q| index_text(q.4)).collect();
-    // arch-guard: allow-raw-sql(Parallel UNNEST joins nullable episode and season coordinates to series providers)
+    let child_end_indices: Vec<_> = queries
+        .iter()
+        .map(|q| {
+            let normalized = emby_core::episode_range::EpisodeSpan::normalize_end(&q.2, q.4, q.5);
+            index_text(normalized)
+        })
+        .collect();
+    // arch-guard: allow-raw-sql(Parallel UNNEST joins nullable episode/range and season coordinates to series providers)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         r#"SELECT sp.provider AS series_provider,
@@ -745,11 +761,12 @@ pub async fn tv_child_candidates_by_series_providers(
                   child.type AS media_type,
                   child.parent_index_number,
                   child.index_number,
+                  child.index_number_end,
                   child.content_id,
                   se.provider_ids AS series_provider_ids,
                   child.provider_ids AS provider_ids
-             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
-                  AS q(provider, external_id, media_type, parent_index_number, index_number)
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+                  AS q(provider, external_id, media_type, parent_index_number, index_number, index_number_end)
              JOIN media_entity_provider_ids sp
                ON sp.media_type = 'Series'
               AND sp.provider = q.provider
@@ -766,7 +783,10 @@ pub async fn tv_child_candidates_by_series_providers(
               AND child.index_number IS NOT DISTINCT FROM NULLIF(q.index_number, '')::integer
               AND (
                   q.media_type = 'Season'
-                  OR child.parent_index_number IS NOT DISTINCT FROM NULLIF(q.parent_index_number, '')::integer
+                  OR (
+                      child.parent_index_number IS NOT DISTINCT FROM NULLIF(q.parent_index_number, '')::integer
+                      AND child.index_number_end IS NOT DISTINCT FROM NULLIF(q.index_number_end, '')::integer
+                  )
               )
             WHERE child.primary_version_id IS NOT NULL
             ORDER BY child.date_created ASC, child.id ASC"#,
@@ -776,6 +796,7 @@ pub async fn tv_child_candidates_by_series_providers(
             media_types.into(),
             parent_indices.into(),
             child_indices.into(),
+            child_end_indices.into(),
         ],
     );
     Ok(
@@ -1771,32 +1792,49 @@ pub async fn find_canonical_entity_row_by_provider(
     .await
 }
 
-/// Look up an already-scraped Episode entity matching `(series_id, season, episode)`
+/// Look up an already-scraped Episode entity matching `(series_id, season, span)`
 /// within `library_id` so newly ingested multi-version episode files can bind
 /// directly without re-scraping remote providers.
+///
+/// Single-episode spans (`span.end().is_none()`) match rows with
+/// `index_number_end IS NULL` and non-empty `provider_ids`. Multi-episode spans
+/// intentionally do not hold single-episode direct provider bindings, so they
+/// match exact `index_number_end = end` with populated scraped metadata or lock.
 pub async fn find_scraped_episode_by_hierarchy(
     pool: &PgPool,
     library_id: i64,
     series_id: i64,
     season_number: i32,
-    episode_number: i32,
+    episode_span: emby_core::episode_range::EpisodeSpan,
 ) -> DbResult<Option<MediaItemRow>> {
-    fetch_item(
-        &orm_db(pool),
-        primary_versions()
-            .and_where(EntCol::LibraryId.eq(library_id))
-            .and_where(
-                Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())),
-            )
-            .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
-            .and_where(Expr::col((MediaEntities, Catalog::ParentIndexNumber)).eq(season_number))
-            .and_where(EntCol::IndexNumber.eq(episode_number))
-            .and_where(Expr::cust("media_entities.provider_ids <> '{}'::jsonb"))
-            .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
-            .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        MediaItemFields::default(),
-    )
-    .await
+    let mut query = primary_versions();
+    query
+        .and_where(EntCol::LibraryId.eq(library_id))
+        .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
+        .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
+        .and_where(Expr::col((MediaEntities, Catalog::ParentIndexNumber)).eq(season_number))
+        .and_where(EntCol::IndexNumber.eq(episode_span.start()));
+    if let Some(end) = episode_span.end() {
+        query
+            .and_where(EntCol::IndexNumberEnd.eq(end))
+            .and_where(Expr::cust(
+                "(media_entities.is_locked = TRUE \
+                  OR NULLIF(public.linlang_trim_ws(media_entities.overview), '') IS NOT NULL \
+                  OR media_entities.premiere_date IS NOT NULL \
+                  OR media_entities.community_rating IS NOT NULL \
+                  OR media_entities.external_urls <> '[]'::jsonb \
+                  OR media_entities.genres <> '[]'::jsonb \
+                  OR EXISTS (SELECT 1 FROM person_credits pc WHERE pc.entity_id = media_entities.id))",
+            ));
+    } else {
+        query
+            .and_where(EntCol::IndexNumberEnd.is_null())
+            .and_where(Expr::cust("media_entities.provider_ids <> '{}'::jsonb"));
+    }
+    query
+        .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
+        .order_by((MediaVersions, VerCol::Id), Order::Asc);
+    fetch_item(&orm_db(pool), &mut query, MediaItemFields::default()).await
 }
 
 // Scanner planning uses provider identity and artwork, but never cast,

@@ -140,6 +140,15 @@ pub(in crate::repo::items) fn sync_source_streams(sources: &mut JsonValue, strea
     }
 }
 
+pub fn is_managed_subtitle_path(path: &Path, managed_subtitles_dir: Option<&Path>) -> bool {
+    match managed_subtitles_dir {
+        Some(dir) => path.starts_with(dir),
+        // Legacy callers without a configured data directory must conservatively
+        // preserve potential uploads under any subtitles directory.
+        None => path.ancestors().any(|parent| parent.ends_with("subtitles")),
+    }
+}
+
 fn is_managed_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<&Path>) -> bool {
     if stream.get("LinlangManaged").and_then(JsonValue::as_bool) == Some(true) {
         return true;
@@ -151,12 +160,7 @@ fn is_managed_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<
     else {
         return false;
     };
-    match managed_subtitles_dir {
-        Some(dir) => path.starts_with(dir),
-        // Legacy callers without a configured data directory must conservatively
-        // preserve potential uploads under any subtitles directory.
-        None => path.ancestors().any(|parent| parent.ends_with("subtitles")),
-    }
+    is_managed_subtitle_path(path, managed_subtitles_dir)
 }
 
 fn is_scanner_subtitle_stream(stream: &JsonValue, managed_subtitles_dir: Option<&Path>) -> bool {

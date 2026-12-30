@@ -565,10 +565,17 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "未命名媒体".into());
+    let index_number = i32_field(source_item, "IndexNumber");
+    let index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
+        item_type,
+        index_number,
+        i32_field(source_item, "IndexNumberEnd"),
+    );
     let mut row = items::MediaItemInsert {
         library_id,
         item_type: item_type.to_owned(),
-        index_number: i32_field(source_item, "IndexNumber"),
+        index_number,
+        index_number_end,
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
         ..build_migrated_metadata(
             source_item,

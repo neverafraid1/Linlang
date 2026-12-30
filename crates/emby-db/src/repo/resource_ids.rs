@@ -209,25 +209,26 @@ pub async fn audit_public_resource_ids(pool: &PgPool) -> DbResult<PublicResource
     })
 }
 
-/// Fail-closed check invoked during backup restore verification to guarantee
-/// all 7 public-ID tables have no reserved IDs, no cross-table collisions, and
-/// a sequence high-watermark strictly ahead of existing IDs.
+/// Fail-closed check invoked during backup restore verification and before
+/// starting Emby migration jobs to guarantee all 7 public-ID tables have no
+/// reserved IDs, no cross-table collisions, and a sequence high-watermark
+/// strictly ahead of existing IDs.
 pub async fn verify_public_resource_ids_integrity(pool: &PgPool) -> DbResult<()> {
     let audit = audit_public_resource_ids(pool).await?;
     if let Some((table, id)) = audit.reserved_ids.first() {
         return Err(DbError::ValidationError(format!(
-            "Restored database contains reserved public resource ID {id} (< 10) in {table}"
+            "Database contains reserved public resource ID {id} (< 10) in {table}"
         )));
     }
     if let Some((id, tables)) = audit.duplicate_ids.first() {
         return Err(DbError::Conflict(format!(
-            "Restored database contains duplicate public resource ID {id} across tables: {}",
+            "Database contains duplicate public resource ID {id} across tables: {}",
             tables.join(", ")
         )));
     }
     if !audit.sequence_above_watermark() {
         return Err(DbError::ValidationError(format!(
-            "Restored emby_public_media_id_seq (last_value={}, is_called={}) is behind max public ID {:?}",
+            "emby_public_media_id_seq (last_value={}, is_called={}) is behind max public ID {:?}",
             audit.sequence_last_value, audit.sequence_is_called, audit.max_persisted_id
         )));
     }

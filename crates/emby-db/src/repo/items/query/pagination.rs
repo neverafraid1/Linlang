@@ -825,6 +825,7 @@ async fn try_query_date_played_desc_top_n(
 
 const LATEST_SERIES_REVERSE_MAX_LIMIT: i64 = 64;
 const LATEST_SERIES_REVERSE_EPISODE_WINDOW: i64 = 2048;
+const LATEST_SERIES_REVERSE_EMPTY_SERIES_WINDOW: i64 = 256;
 
 fn single_library_id(q: &ItemQuery) -> Option<i64> {
     match (q.library_id, q.library_ids.as_deref()) {
@@ -861,7 +862,7 @@ pub(super) fn can_use_latest_series_reverse_scan(
 ) -> Option<(i64, i64)> {
     if q.force_empty
         || !q.skip_total_count
-        || !plan.collapse
+        || !plan.entity
         || plan.start != 0
         || !is_series_only_query(q)
         || filters::has_extra_filters(q)
@@ -895,6 +896,7 @@ fn build_latest_series_reverse_scan_query(
     library_id: i64,
     limit: i64,
     episode_window: i64,
+    empty_series_window: i64,
 ) -> Statement {
     let (inner_order, outer_order) = if plan.sort.clauses.len() == 2 {
         (
@@ -988,6 +990,12 @@ fn build_latest_series_reverse_scan_query(
                       SELECT 1 FROM ep_series es WHERE es.entity_id = s.id
                   )
                 ORDER BY s.date_created DESC, s.id DESC
+                LIMIT $4
+           ),
+           empty_stats AS (
+               SELECT COUNT(*)::BIGINT AS scanned_count,
+                      MIN(effective_date) AS oldest_candidate_date
+                 FROM empty_series_candidates
            ),
            empty_series AS (
                SELECT c.entity_id,
@@ -1041,11 +1049,15 @@ fn build_latest_series_reverse_scan_query(
                 LIMIT $3
            )
            SELECT {cols},
-                  (ep_stats.scanned_count < $2
-                   OR (COUNT(*) OVER () >= $3
-                       AND MIN(page.effective_date) OVER () > ep_stats.oldest_ep_date)) AS __linlang_reverse_proven
+                  ((ep_stats.scanned_count < $2
+                    OR (COUNT(*) OVER () >= $3
+                        AND MIN(page.effective_date) OVER () > ep_stats.oldest_ep_date))
+                   AND (empty_stats.scanned_count < $4
+                    OR (COUNT(*) OVER () >= $3
+                        AND MIN(page.effective_date) OVER () > empty_stats.oldest_candidate_date))) AS __linlang_reverse_proven
              FROM page
              CROSS JOIN ep_stats
+             CROSS JOIN empty_stats
              JOIN catalog_entries media_items ON media_items.id = page.entity_id
              JOIN media_versions version ON version.id = page.primary_version_id
             ORDER BY {outer_order}"#
@@ -1054,7 +1066,12 @@ fn build_latest_series_reverse_scan_query(
     Statement::from_sql_and_values(
         DbBackend::Postgres,
         sql,
-        [library_id.into(), episode_window.into(), limit.into()],
+        [
+            library_id.into(),
+            episode_window.into(),
+            limit.into(),
+            empty_series_window.into(),
+        ],
     )
 }
 
@@ -1069,6 +1086,7 @@ async fn try_query_latest_series_reverse_scan(
         library_id,
         limit,
         LATEST_SERIES_REVERSE_EPISODE_WINDOW,
+        LATEST_SERIES_REVERSE_EMPTY_SERIES_WINDOW,
     );
     let rows = db.query_all_raw(stmt).await.map_err(orm_err)?;
     let Some(first) = rows.first() else {
@@ -1366,5 +1384,55 @@ mod tests {
             ],
             "NOT NULL date_created sort must omit NULLS LAST so B-tree DESC indexes match"
         );
+    }
+
+    #[test]
+    fn latest_series_reverse_scan_requires_entity_mode_and_bounds_empty_series_candidates() {
+        let base = ItemQuery {
+            item_type: Some("Series".into()),
+            library_id: Some(12),
+            sort_by: Some("DateLastContentAdded,DateCreated".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            limit: Some(20),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&base, Projection::Rows);
+        assert!(plan.entity);
+        assert_eq!(
+            can_use_latest_series_reverse_scan(&base, &plan.sort, &plan),
+            Some((12, 20))
+        );
+
+        // Uncollapsed Series query sets `plan.collapse = true` (hierarchy) but `plan.entity = false`.
+        // Reverse scan MUST be disabled so physical non-synthetic versions are never silently collapsed.
+        let uncollapsed = ItemQuery {
+            collapse_media_versions: false,
+            ..base.clone()
+        };
+        let uncollapsed_plan = QueryPlan::new(&uncollapsed, Projection::Rows);
+        assert!(uncollapsed_plan.collapse);
+        assert!(!uncollapsed_plan.entity);
+        assert_eq!(
+            can_use_latest_series_reverse_scan(
+                &uncollapsed,
+                &uncollapsed_plan.sort,
+                &uncollapsed_plan
+            ),
+            None
+        );
+
+        let stmt = build_latest_series_reverse_scan_query(
+            &plan,
+            12,
+            20,
+            LATEST_SERIES_REVERSE_EPISODE_WINDOW,
+            LATEST_SERIES_REVERSE_EMPTY_SERIES_WINDOW,
+        );
+        assert!(stmt.sql.contains("LIMIT $4"));
+        assert!(stmt.sql.contains("empty_stats AS"));
+        assert!(stmt.sql.contains("empty_stats.scanned_count < $4"));
+        assert!(stmt.sql.contains("empty_stats.oldest_candidate_date"));
     }
 }

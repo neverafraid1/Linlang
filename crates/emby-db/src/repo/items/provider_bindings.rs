@@ -71,11 +71,15 @@ pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
 }
 type Binding = (i64, String, String);
 
-/// Imports have no source entity yet, but already know the parent version.
+/// Imports have no source entity yet, but already know the parent version
+/// and any normalized multi-episode end coordinate.
 #[derive(Clone, Copy)]
 pub(super) enum ProviderSource {
     Existing(i64),
-    Incoming { series_id: Option<i64> },
+    Incoming {
+        series_id: Option<i64>,
+        index_number_end: Option<i32>,
+    },
 }
 
 fn candidates(library_id: i64, item_type: &str, identities: &[Identity]) -> Condition {
@@ -125,6 +129,17 @@ pub(super) async fn provider_owners(
     if identities.is_empty() {
         return Ok(Vec::new());
     }
+    if item_type == "Episode"
+        && matches!(
+            source,
+            ProviderSource::Incoming {
+                index_number_end: Some(_),
+                ..
+            }
+        )
+    {
+        return Ok(Vec::new());
+    }
     let mut query = Query::select();
     query
         .columns(BINDING_COLUMNS.map(|col| (Providers, col)))
@@ -145,7 +160,7 @@ pub(super) async fn provider_owners(
                 );
                 Expr::col(("source", EntCol::TvParentId))
             }
-            ProviderSource::Incoming { series_id } => {
+            ProviderSource::Incoming { series_id, .. } => {
                 use crate::entities::media_versions as v;
                 let parent = Query::select()
                     .column(v::Column::EntityId)
@@ -159,6 +174,40 @@ pub(super) async fn provider_owners(
             "$1 IS NOT DISTINCT FROM $2",
             [Expr::col((MediaEntities, EntCol::TvParentId)), series_id],
         ));
+    } else if item_type == "Episode" {
+        query.inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((Providers, ProviderCol::EntityId)),
+        );
+        match source {
+            ProviderSource::Existing(id) => {
+                query.join_as(
+                    JoinType::InnerJoin,
+                    MediaEntities,
+                    "source",
+                    Expr::col(("source", EntCol::Id)).eq(id),
+                );
+                query
+                    .and_where(Expr::col(("source", EntCol::IndexNumberEnd)).is_null())
+                    .and_where(Expr::cust_with_exprs(
+                        "$1 IS NOT DISTINCT FROM $2",
+                        [
+                            Expr::col((MediaEntities, EntCol::IndexNumberEnd)),
+                            Expr::col(("source", EntCol::IndexNumberEnd)),
+                        ],
+                    ));
+            }
+            ProviderSource::Incoming {
+                index_number_end: None,
+                ..
+            } => {
+                query.and_where(Expr::col((MediaEntities, EntCol::IndexNumberEnd)).is_null());
+            }
+            ProviderSource::Incoming {
+                index_number_end: Some(_),
+                ..
+            } => unreachable!("multi-episode incoming returns early above"),
+        }
     }
     fetch_values(tx, &query).await
 }

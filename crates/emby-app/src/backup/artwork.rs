@@ -135,21 +135,60 @@ fn managed_files(
             })?;
         files.insert(Path::new("cache").join(checked_path(relative)?));
     }
-    for (id, path) in paths.managed_subtitles {
+    for entry in paths.managed_subtitles {
+        let id = entry.version_id;
         let expected_dir = PathBuf::from(id.to_string());
-        let relative = Path::new(&path)
-            .strip_prefix(subtitles)
-            .ok()
-            .filter(|p| p.parent() == Some(expected_dir.as_path()))
-            .ok_or_else(|| {
+        if entry.managed {
+            let raw_path = entry.path.as_deref().ok_or_else(|| {
                 AppError::ValidationError(format!(
-                    "Managed subtitle path for version {id} is outside the configured subtitle root {}",
-                    subtitles.display()
+                    "Managed subtitle stream for version {id} is missing a valid path"
                 ))
             })?;
-        files.insert(Path::new("subtitles").join(checked_path(relative)?));
+            let relative = Path::new(raw_path)
+                .strip_prefix(subtitles)
+                .ok()
+                .filter(|p| p.parent() == Some(expected_dir.as_path()))
+                .ok_or_else(|| {
+                    AppError::ValidationError(format!(
+                        "Managed subtitle path for version {id} is outside the configured subtitle root {}",
+                        subtitles.display()
+                    ))
+                })?;
+            files.insert(Path::new("subtitles").join(checked_path(relative)?));
+            continue;
+        }
+        let Some(raw_path) = entry.path.as_deref() else {
+            continue;
+        };
+        let path = Path::new(raw_path);
+        if let Ok(relative) = path.strip_prefix(subtitles) {
+            let relative = checked_path(relative)?;
+            if relative.parent() != Some(expected_dir.as_path()) {
+                return Err(AppError::ValidationError(format!(
+                    "Managed subtitle path for version {id} is outside its version directory in {}",
+                    subtitles.display()
+                )));
+            }
+            files.insert(Path::new("subtitles").join(relative));
+        } else if is_legacy_managed_subtitle_path(path, id) {
+            // Legacy untagged managed subtitles stored under another data_dir
+            // cannot be silently treated as external media sidecars.
+            return Err(AppError::ValidationError(format!(
+                "Managed subtitle {} for version {id} is outside the configured subtitle root {}",
+                path.display(),
+                subtitles.display()
+            )));
+        }
     }
     Ok(files)
+}
+
+fn is_legacy_managed_subtitle_path(path: &Path, version_id: i64) -> bool {
+    let expected_parent = Path::new("subtitles").join(version_id.to_string());
+    path.file_name().is_some()
+        && path
+            .parent()
+            .is_some_and(|dir| dir.ends_with(&expected_parent))
 }
 
 fn is_managed_blob(path: &Path) -> bool {

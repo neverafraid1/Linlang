@@ -1102,6 +1102,7 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
         item_providers: vec![("tmdb".into(), tmdb)],
         parent_index_number: None,
         index_number: None,
+        index_number_end: None,
     };
     let replacement = [
         ResolvedMediaRef::local(v2),

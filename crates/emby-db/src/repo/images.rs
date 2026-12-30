@@ -542,7 +542,7 @@ pub async fn get_media_version_image_target(
         )
         .expr_as(
             Expr::cust_with_exprs(
-                "COALESCE(NULLIF(btrim($1), ''), $2)",
+                "COALESCE(NULLIF(public.linlang_trim_ws($1), ''), NULLIF(public.linlang_trim_ws($2), ''))",
                 [
                     Expr::col((MediaEntities, EntCol::OfficialRating)),
                     Expr::col((series_e.clone(), EntCol::OfficialRating)),
@@ -1626,6 +1626,25 @@ fn referenced_paths_query() -> sea_orm::sea_query::SelectStatement {
         .to_owned()
 }
 
+query_result! {
+    /// External subtitle stream captured from `media_versions.media_streams`
+    /// during backup/restore inventory.
+    ///
+    /// Includes BOTH explicitly tagged `LinlangManaged: true` streams (even when
+    /// `Path` is missing, `null`, or non-string so backup/restore fails closed
+    /// instead of silently skipping corrupt metadata) AND legacy untagged external
+    /// subtitle streams so uploads under `<data_dir>/subtitles/<id>/...` are
+    /// inventoried consistently.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BackupSubtitleStream {
+        pub version_id: i64,
+        pub managed: bool,
+        pub path: Option<String>,
+    }
+    #[derive(FromQueryResult)]
+    struct BackupSubtitleStreamQueryRow;
+}
+
 /// References required alongside a logical dump. Chapter images and managed
 /// subtitle files belong to physical versions and are recorded inside JSONB
 /// columns rather than the `images` table.
@@ -1634,8 +1653,27 @@ pub struct BackupImagePaths {
     pub originals: Vec<String>,
     /// (physical item ID, exact path) from the same snapshot as the dump.
     pub chapters: Vec<(i64, String)>,
-    /// (physical item ID, exact path) of `LinlangManaged: true` external subtitles.
-    pub managed_subtitles: Vec<(i64, String)>,
+    /// Explicitly managed (`LinlangManaged: true`) and external subtitle
+    /// streams observed in the same snapshot as the dump.
+    pub managed_subtitles: Vec<BackupSubtitleStream>,
+}
+
+impl BackupImagePaths {
+    /// Returns `true` when the dump references at least one explicitly managed
+    /// subtitle stream or a legacy untagged external subtitle located beneath
+    /// `subtitles_dir`. Ordinary external sidecar subtitles beside media files
+    /// return `false` so they do not force `manifest.managed_subtitle_root`.
+    pub fn has_managed_subtitles(&self, subtitles_dir: &std::path::Path) -> bool {
+        self.managed_subtitles.iter().any(|entry| {
+            entry.managed
+                || entry.path.as_deref().is_some_and(|path| {
+                    crate::repo::items::is_managed_subtitle_path(
+                        std::path::Path::new(path),
+                        Some(subtitles_dir),
+                    )
+                })
+        })
+    }
 }
 
 async fn backup_image_paths_on(db: &impl ConnectionTrait) -> DbResult<BackupImagePaths> {
@@ -1651,19 +1689,43 @@ async fn backup_image_paths_on(db: &impl ConnectionTrait) -> DbResult<BackupImag
             .and_where(Expr::cust("chapters <> '[]'::jsonb")),
     )
     .await?;
-    let managed_subtitles = crate::orm::fetch_values(
-        db,
-        Query::select()
-            .column(VerCol::Id)
-            .expr(Expr::cust(
-                "jsonb_path_query(media_streams, '$[*] ? (@.LinlangManaged == true && @.Path != null).Path') #>> '{}'",
-            ))
-            .from(MediaVersions)
-            .and_where(Expr::cust(
-                "jsonb_typeof(media_streams) = 'array' AND media_streams <> '[]'::jsonb",
-            )),
-    )
-    .await?;
+    // arch-guard: allow-raw-sql(Extract LinlangManaged and legacy untagged external subtitle streams from JSONB array)
+    let subtitle_stmt = Statement::from_string(
+        DbBackend::Postgres,
+        r#"SELECT v.id AS version_id,
+                  COALESCE(stream->'LinlangManaged' = 'true'::jsonb, FALSE) AS managed,
+                  CASE
+                      WHEN jsonb_typeof(stream->'Path') = 'string' THEN stream->>'Path'
+                      ELSE NULL
+                  END AS path
+             FROM media_versions v
+             CROSS JOIN LATERAL jsonb_array_elements(
+                 CASE
+                     WHEN jsonb_typeof(v.media_streams) = 'array' THEN v.media_streams
+                     ELSE '[]'::jsonb
+                 END
+             ) AS stream
+            WHERE jsonb_typeof(v.media_streams) = 'array'
+              AND v.media_streams <> '[]'::jsonb
+              AND (
+                  COALESCE(stream->'LinlangManaged' = 'true'::jsonb, FALSE)
+                  OR (
+                      LOWER(COALESCE(stream->>'Type', '')) = 'subtitle'
+                      AND (
+                          COALESCE(stream->'IsExternal' = 'true'::jsonb, FALSE)
+                          OR (NOT (stream ? 'IsExternal') AND jsonb_typeof(stream->'Path') = 'string')
+                      )
+                  )
+              )"#,
+    );
+    let managed_subtitles = db
+        .query_all_raw(subtitle_stmt)
+        .await
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| BackupSubtitleStreamQueryRow::from_query_result(&row, "").map(Into::into))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(orm_err)?;
     Ok(BackupImagePaths {
         originals,
         chapters,

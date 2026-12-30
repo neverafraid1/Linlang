@@ -283,7 +283,9 @@ fn child_items_inherit_their_series_rating_for_parental_checks() {
 
     let official_rating_sql = inherited_official_rating_sql("episode");
     assert!(official_rating_sql.contains("episode.tv_parent_id"));
-    assert!(official_rating_sql.contains("NULLIF(BTRIM(episode.official_rating), '')"));
+    assert!(
+        official_rating_sql.contains("NULLIF(public.linlang_trim_ws(episode.official_rating), '')")
+    );
     assert!(official_rating_sql.contains("series_entity.type = 'Series'"));
 }
 

@@ -342,6 +342,7 @@ pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
     let mut copy_playstate_from = None;
     if let Some(user) = source_user {
         if user_copy_option_requested(&copy_options, "UserPolicy") {
+            emby_catalog::user_policy::ParsedUserPolicy::parse(&user.policy)?;
             policy = user.policy;
         }
         if user_copy_option_requested(&copy_options, "UserConfiguration") {

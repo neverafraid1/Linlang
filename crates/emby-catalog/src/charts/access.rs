@@ -58,17 +58,32 @@ pub async fn can_access_external_list_virtual_item(
     service: AccessService<'_>,
     user_id: Uuid,
     is_admin: bool,
+    item: &ExternalListItemRow,
     list: &emby_db::repo::external_lists::ExternalListAccess,
 ) -> emby_db::DbResult<bool> {
     if !list.show_missing_items {
         return Ok(false);
     }
-    match list.output_mode.as_str() {
+    let access = UserAccessContext::load(service, user_id).await?;
+    let policy = access.visibility_policy();
+    if !virtual_entry_allowed_by_policy(&item.media_type, policy) {
+        return Ok(false);
+    }
+    let visible_physical = match list.output_mode.as_str() {
         "virtual_library" => {
             let Some(lib_id) = list.target_library_id else {
                 return Ok(false);
             };
-            can_access_library(service, user_id, lib_id).await
+            if !access.visible_library_ids.contains(&lib_id) {
+                return Ok(false);
+            }
+            crate::virtual_libraries::physical_library_ids(
+                service.db,
+                list.source_library_ids.as_deref(),
+                Some(&access),
+                None,
+            )
+            .await?
         }
         "collection" => {
             let Some(id) = list.target_collection_id else {
@@ -78,11 +93,7 @@ pub async fn can_access_external_list_virtual_item(
             else {
                 return Ok(false);
             };
-            let access = UserAccessContext::load(service, user_id).await?;
-            if is_admin || access.is_admin {
-                return Ok(true);
-            }
-            Ok(external_collection_scope(
+            let Some(visible) = external_collection_scope(
                 service.db,
                 user_id,
                 is_admin,
@@ -91,8 +102,24 @@ pub async fn can_access_external_list_virtual_item(
                 &access,
             )
             .await?
-            .is_some())
+            else {
+                return Ok(false);
+            };
+            visible
         }
-        _ => Ok(false),
+        _ => return Ok(false),
+    };
+    if policy.is_restricted() && !visible_physical.is_empty() {
+        let local_matches = emby_db::repo::external_lists::match_scoped_items_to_local_targets(
+            service.db,
+            [(item, list.source_library_ids.as_deref())],
+            &visible_physical,
+            emby_db::repo::VisibilityPolicy::default(),
+        )
+        .await?;
+        if local_matches.contains_key(&item.id) {
+            return Ok(false);
+        }
     }
+    Ok(true)
 }

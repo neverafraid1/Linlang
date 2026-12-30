@@ -1948,6 +1948,7 @@ async fn test_emby_migration_locked_deferred_ambiguity_skips_prewrite() {
                 item_providers: vec![("imdb".into(), shared_imdb.clone())],
                 parent_index_number: None,
                 index_number: None,
+                index_number_end: None,
             },
         ],
     )
@@ -2025,6 +2026,7 @@ async fn test_emby_migration_deferred_attach_preserves_manual_mark_unplayed_zero
                 item_providers: vec![("tmdb".into(), tmdb.clone())],
                 parent_index_number: None,
                 index_number: None,
+                index_number_end: None,
             },
             played: true,
             play_count: 5,
@@ -3018,6 +3020,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         item_providers: vec![("tmdb".into(), ep_tmdb.clone())],
         parent_index_number: Some(1),
         index_number: Some(number),
+        index_number_end: None,
     };
     let by_series = ResolvedMediaRef::DeferredProviderKey {
         canonical_key: episode_alias,
@@ -3026,6 +3029,7 @@ async fn test_emby_migration_direct_episode_id_and_emby_import_index_usage() {
         item_providers: vec![],
         parent_index_number: Some(1),
         index_number: Some(1),
+        index_number_end: None,
     };
     let tx = emby_db::begin_tx(&pool).await.unwrap();
     let resolved = resolve_media_refs_locked_in_tx(&tx, &[direct(1), direct(2), by_series])
@@ -6935,6 +6939,7 @@ mod verified_playback {
             vec![],
             None,
             None,
+            None,
         );
 
         // Re-identification keeps the version addressable under an unrelated IMDb ID.
@@ -6981,6 +6986,7 @@ mod verified_playback {
             vec![("tmdb".into(), tmdb.to_string())],
             Some(0),
             Some(1),
+            None,
         );
 
         // Leave the child's stored key untouched to test independent hierarchy checks.

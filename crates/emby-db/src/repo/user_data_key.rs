@@ -309,6 +309,7 @@ struct LockedVersionEntity {
     series_id: Option<i64>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
+    index_number_end: Option<i32>,
 }
 
 pub(super) async fn lock_version_entity_ids_orm(
@@ -445,6 +446,7 @@ query_result! {
         series_provider_ids: Option<JsonValue>,
         parent_index_number: Option<i32>,
         index_number: Option<i32>,
+        index_number_end: Option<i32>,
     }
     #[derive(FromQueryResult)]
     struct MigrationTargetQueryRow;
@@ -528,7 +530,16 @@ impl MigrationTarget {
         if self.series_id != live.series_id
             || self.index_number != live.index_number
             || (live.media_type == "Episode"
-                && self.parent_index_number != live.parent_index_number)
+                && (self.parent_index_number != live.parent_index_number
+                    || emby_core::episode_range::EpisodeSpan::normalize_end(
+                        &live.media_type,
+                        self.index_number,
+                        self.index_number_end,
+                    ) != emby_core::episode_range::EpisodeSpan::normalize_end(
+                        &live.media_type,
+                        live.index_number,
+                        live.index_number_end,
+                    )))
         {
             return false;
         }
@@ -558,6 +569,7 @@ pub struct ExpectedMediaIdentity {
     pub series_providers: Vec<(String, String)>,
     pub parent_index_number: Option<i32>,
     pub index_number: Option<i32>,
+    pub index_number_end: Option<i32>,
     target: Option<Arc<MigrationTarget>>,
 }
 
@@ -586,6 +598,17 @@ impl ExpectedMediaIdentity {
                 && self
                     .parent_index_number
                     .is_some_and(|n| Some(n) != live.parent_index_number))
+            || (live.media_type == "Episode"
+                && self.index_number.is_some()
+                && emby_core::episode_range::EpisodeSpan::normalize_end(
+                    &live.media_type,
+                    self.index_number,
+                    self.index_number_end,
+                ) != emby_core::episode_range::EpisodeSpan::normalize_end(
+                    &live.media_type,
+                    live.index_number,
+                    live.index_number_end,
+                ))
         {
             return false;
         }
@@ -643,6 +666,7 @@ pub enum ResolvedMediaRef {
         item_providers: Vec<(String, String)>,
         parent_index_number: Option<i32>,
         index_number: Option<i32>,
+        index_number_end: Option<i32>,
     },
 }
 
@@ -667,6 +691,7 @@ impl ResolvedMediaRef {
                 series_providers: Vec::new(),
                 parent_index_number: None,
                 index_number: None,
+                index_number_end: None,
                 target: None,
             }),
         }
@@ -681,7 +706,13 @@ impl ResolvedMediaRef {
         series_providers: Vec<(String, String)>,
         parent_index_number: Option<i32>,
         index_number: Option<i32>,
+        index_number_end: Option<i32>,
     ) -> Self {
+        let index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
+            &media_type,
+            index_number,
+            index_number_end,
+        );
         Self::LocalVersion {
             version_id: target.version_id,
             expected: Some(ExpectedMediaIdentity {
@@ -690,6 +721,7 @@ impl ResolvedMediaRef {
                 series_providers,
                 parent_index_number,
                 index_number,
+                index_number_end,
                 target: Some(Arc::new(target)),
             }),
         }
@@ -801,12 +833,22 @@ fn collect_deferred_query_inputs(refs: &[ResolvedMediaRef]) -> Vec<DeferredQuery
             item_providers,
             parent_index_number,
             index_number,
+            index_number_end,
             ..
         } = reference
         else {
             continue;
         };
+        let normalized_end = emby_core::episode_range::EpisodeSpan::normalize_end(
+            media_type,
+            *index_number,
+            *index_number_end,
+        );
         let child = matches!(media_type.as_str(), "Season" | "Episode");
+        // Multi-episode items never fall back to direct single-episode provider IDs.
+        if child && lookup_providers.is_empty() && normalized_end.is_some() {
+            continue;
+        }
         let pairs = if child && lookup_providers.is_empty() {
             item_providers
         } else {
@@ -822,6 +864,7 @@ fn collect_deferred_query_inputs(refs: &[ResolvedMediaRef]) -> Vec<DeferredQuery
                 via_series,
                 parent_idx: *parent_index_number,
                 idx: *index_number,
+                idx_end: normalized_end,
             });
         }
     }
@@ -836,6 +879,7 @@ impl ResolvedMediaRef {
             item_providers,
             parent_index_number,
             index_number,
+            index_number_end,
             ..
         } = self
         else {
@@ -869,6 +913,7 @@ impl ResolvedMediaRef {
             series_providers,
             *parent_index_number,
             *index_number,
+            *index_number_end,
         )))
     }
 
@@ -927,6 +972,7 @@ struct DeferredQueryInput<'a> {
     via_series: bool,
     parent_idx: Option<i32>,
     idx: Option<i32>,
+    idx_end: Option<i32>,
 }
 
 #[derive(FromQueryResult)]
@@ -961,7 +1007,7 @@ async fn deferred_candidates_orm(
     let sql = r#"WITH queries AS (
                SELECT * FROM jsonb_to_recordset($1::jsonb)
                  AS q(slot bigint, media_type text, provider text, external_id text,
-                      via_series boolean, parent_idx integer, idx integer)
+                      via_series boolean, parent_idx integer, idx integer, idx_end integer)
            ), hits AS (
                SELECT q.slot, p.entity_id
                  FROM queries q
@@ -969,7 +1015,10 @@ async fn deferred_candidates_orm(
                    ON p.media_type = q.media_type
                   AND p.provider = q.provider
                   AND p.external_id = q.external_id
+                 JOIN media_entities direct_e ON direct_e.id = p.entity_id
                 WHERE NOT q.via_series
+                  AND (q.media_type <> 'Episode'
+                       OR (q.idx_end IS NULL AND direct_e.index_number_end IS NULL))
                UNION ALL
                SELECT q.slot, child.id
                  FROM queries q
@@ -986,13 +1035,14 @@ async fn deferred_candidates_orm(
                    ON child.tv_parent_id = family.parent_id AND child.type = q.media_type
                   AND child.index_number IS NOT DISTINCT FROM q.idx
                   AND (q.media_type = 'Season'
-                       OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
+                       OR (child.parent_index_number IS NOT DISTINCT FROM q.parent_idx
+                           AND child.index_number_end IS NOT DISTINCT FROM q.idx_end))
                 WHERE q.via_series
            )
            SELECT hits.slot, e.primary_version_id AS version_id,
                   e.content_id, e.provider_ids, e.series_id,
                   se.content_id AS series_key, se.provider_ids AS series_provider_ids,
-                  e.parent_index_number, e.index_number
+                  e.parent_index_number, e.index_number, e.index_number_end
              FROM hits
              JOIN catalog_entries e ON e.id = hits.entity_id
              LEFT JOIN catalog_entries se ON se.id = e.series_entity_id
@@ -1479,6 +1529,7 @@ mod tests {
             series_providers: vec![("tmdb".into(), "100".into())],
             parent_index_number: Some(0),
             index_number: Some(1),
+            index_number_end: None,
             target: None,
         };
         let mut episode = LockedVersionEntity {
@@ -1488,6 +1539,7 @@ mod tests {
             series_id: Some(11),
             parent_index_number: Some(0),
             index_number: Some(1),
+            index_number_end: None,
         };
         let mut series = LockedVersionEntity {
             content_id: 9,
@@ -1496,8 +1548,15 @@ mod tests {
             series_id: None,
             parent_index_number: None,
             index_number: None,
+            index_number_end: None,
         };
         assert!(expected.matches_locked(23, &episode, Some(&series)));
+        episode.index_number_end = Some(2);
+        assert!(
+            !expected.matches_locked(23, &episode, Some(&series)),
+            "single-episode expectation must not match a locked multi-episode entity"
+        );
+        episode.index_number_end = None;
         episode.parent_index_number = Some(1);
         assert!(!expected.matches_locked(23, &episode, Some(&series)));
         episode.parent_index_number = Some(0);

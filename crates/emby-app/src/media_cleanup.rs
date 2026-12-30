@@ -3,10 +3,13 @@ use crate::library_helpers::LibraryRoots;
 use crate::runtime::{IndexingState, JobRuntime};
 use crate::{AppError, AppResult, runtime::ServiceFactory};
 use emby_catalog::{
-    access::{UserAccessContext, policy_allows, require_item_row_access_with_context},
+    access::{UserAccessContext, require_item_row_access_with_context},
     removal::MediaRemoval,
 };
-use emby_core::webhook::{DeletedItemSummary, WebhookEvent};
+use emby_core::{
+    state::{FsEvent, FsEventKind, MediaResourceKind},
+    webhook::{DeletedItemSummary, WebhookEvent},
+};
 use emby_db::{
     PgPool,
     models::LibraryRow,
@@ -92,7 +95,7 @@ impl ContentDeletion {
         is_admin: bool,
         action: DeletionAction,
     ) -> AppResult<Option<Vec<String>>> {
-        let epoch = self.authorization.visible_library_ids_epoch();
+        let epochs = self.authorization.snapshot_epochs();
         let Some(plan) = self.plan(user_id, is_admin, action).await? else {
             return Ok(None);
         };
@@ -100,11 +103,16 @@ impl ContentDeletion {
             let Plan::Media(media, _) = plan else {
                 return Err(AppError::DeletionDenied);
             };
+            if self.authorization.snapshot_epochs() != epochs {
+                return Err(AppError::Conflict(
+                    "Media access changed during deletion preview".into(),
+                ));
+            }
             return Ok(Some(media.paths().into_iter().map(str::to_owned).collect()));
         }
         let owner = self.clone();
         self.jobs
-            .run_owned(async move { owner.commit(plan, epoch).await })
+            .run_owned(async move { owner.commit(plan, epochs).await })
             .await?;
         Ok(None)
     }
@@ -115,49 +123,80 @@ impl ContentDeletion {
         is_admin: bool,
         action: DeletionAction,
     ) -> AppResult<Option<Plan>> {
-        let (id, group) = match action {
-            DeletionAction::Item(id) => {
-                if let Some(row) = collections::get_by_id(&self.db, id).await? {
-                    if !is_admin && row.user_id != Some(user_id) {
-                        return Err(AppError::Forbidden(
-                            "Cannot manage another user's collection".into(),
-                        ));
-                    }
-                    return Ok(Some(Plan::Collection(id)));
-                }
-                if let Some(row) = playlists::get_by_id(&self.db, id).await? {
-                    if !is_admin && row.user_id != user_id {
-                        return Err(AppError::Forbidden(
-                            "Cannot access another user's playlist".into(),
-                        ));
-                    }
-                    return Ok(Some(Plan::Playlist(id)));
-                }
-                (Some(id), false)
-            }
+        let (target_id, group) = match action {
+            DeletionAction::Item(id) => (Some(id), false),
             DeletionAction::Version { id, delete_parent } => (id, delete_parent),
             DeletionAction::Preview(id) => (id, false),
         };
+        // Authoritative uncached 7-table public ID resolution so ambiguous IDs
+        // fail closed with Conflict before any collection/playlist/media dispatch.
+        let kind = match target_id {
+            Some(id) => emby_db::repo::resource_ids::resolve_resource_kind(&self.db, id).await?,
+            None => None,
+        };
+        if let (DeletionAction::Item(id), Some(resolved)) = (action, kind) {
+            if resolved == MediaResourceKind::Collection {
+                let Some(row) = collections::get_by_id(&self.db, id).await? else {
+                    return Ok(None);
+                };
+                if !is_admin && row.user_id != Some(user_id) {
+                    return Err(AppError::Forbidden(
+                        "Cannot manage another user's collection".into(),
+                    ));
+                }
+                return Ok(Some(Plan::Collection(id)));
+            }
+            if resolved == MediaResourceKind::Playlist {
+                let Some(row) = playlists::get_by_id(&self.db, id).await? else {
+                    return Ok(None);
+                };
+                if !is_admin && row.user_id != user_id {
+                    return Err(AppError::Forbidden(
+                        "Cannot access another user's playlist".into(),
+                    ));
+                }
+                return Ok(Some(Plan::Playlist(id)));
+            }
+        }
+        self.plan_media_deletion(user_id, action, target_id, kind, group)
+            .await
+    }
+
+    async fn plan_media_deletion(
+        &self,
+        user_id: Uuid,
+        action: DeletionAction,
+        target_id: Option<i64>,
+        kind: Option<MediaResourceKind>,
+        group: bool,
+    ) -> AppResult<Option<Plan>> {
+        if user_id.is_nil() {
+            return Err(AppError::DeletionDenied);
+        }
         let access = emby_catalog::access::AccessService {
             db: &self.db,
             authorization: &self.authorization,
         };
-        if user_id.is_nil() || !policy_allows(access, user_id, "EnableContentDeletion").await? {
+        let (viewer, permissions) =
+            UserAccessContext::load_with_permissions(access, user_id).await?;
+        if !permissions.allows("EnableContentDeletion") {
             return Err(AppError::DeletionDenied);
         }
-        let Some(id) = id else {
+        let Some(id) = target_id else {
             if matches!(action, DeletionAction::Preview(_)) {
                 return Err(AppError::ValidationError("Invalid item ID".into()));
             }
             return Ok(None);
         };
+        if kind != Some(MediaResourceKind::MediaVersion) {
+            return Ok(None);
+        }
         let Some(row) =
             items::get_by_id_projected(&self.db, id, emby_db::repo::items::MediaItemFields::ACCESS)
                 .await?
         else {
             return Ok(None);
         };
-        let viewer = UserAccessContext::load(access, user_id).await?;
         require_item_row_access_with_context(access, &viewer, &row).await?;
         if matches!(action, DeletionAction::Version { .. }) && !row.is_playable() {
             return Err(AppError::DeletionDenied);
@@ -177,7 +216,7 @@ impl ContentDeletion {
         Ok(Some(Plan::Media(media, viewer)))
     }
 
-    async fn commit(&self, plan: Plan, epoch: u64) -> AppResult<()> {
+    async fn commit(&self, plan: Plan, epochs: (u64, u64)) -> AppResult<()> {
         let (ids, images) = match plan {
             Plan::Collection(id) => {
                 use collections::DeleteCollectionOutcome;
@@ -195,7 +234,7 @@ impl ContentDeletion {
                 (vec![id], Vec::new())
             }
             Plan::Media(media, viewer) => {
-                return commit_removal(self, media, viewer.visibility_policy(), epoch).await;
+                return commit_removal(self, media, viewer.visibility_policy(), epochs).await;
             }
         };
         invalidate(&self.media_cache, &ids).await;
@@ -230,7 +269,11 @@ impl RemovalEffects {
         cleanup: &items::DeletedMediaCleanup,
         summaries: Vec<DeletedItemSummary>,
     ) {
-        cache.invalidate_deleted_media(&cleanup.version_ids, &cleanup.entity_ids);
+        cache.invalidate_deleted_media(
+            &cleanup.version_ids,
+            &cleanup.affected_entity_ids,
+            &cleanup.affected_parent_version_ids,
+        );
         if cleanup.version_ids.is_empty() {
             return;
         }
@@ -412,11 +455,75 @@ async fn lock_removals(
     locks
 }
 
+fn enqueue_deleted_wrapper_reconcile(
+    indexing: &crate::runtime::IndexingState,
+    library_id: i64,
+    removed_wrappers: Vec<PathBuf>,
+) {
+    if removed_wrappers.is_empty() {
+        return;
+    }
+    let mut overflow = false;
+    for path in removed_wrappers {
+        let event = FsEvent {
+            library_id: Some(library_id),
+            path: path.clone(),
+            kind: FsEventKind::Deleted,
+        };
+        match indexing.fs_event_tx.try_send(event) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                overflow = true;
+                tracing::warn!(
+                    %library_id,
+                    path = %path.display(),
+                    "FS event queue full while reconciling already-unlinked media wrapper"
+                );
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(
+                    %library_id,
+                    path = %path.display(),
+                    "FS event queue closed while reconciling already-unlinked media wrapper"
+                );
+                return;
+            }
+        }
+    }
+    if overflow {
+        let _ = indexing.fs_event_tx.try_send(FsEvent {
+            library_id: Some(library_id),
+            path: PathBuf::from("/"),
+            kind: FsEventKind::ManualRefresh,
+        });
+    }
+}
+
+async fn unlink_prepared_files(
+    pending: &mut PendingRemoval<'_>,
+    targets: &[PathBuf],
+    wrappers: &[PathBuf],
+) -> Result<Vec<PathBuf>, (AppError, Vec<PathBuf>)> {
+    let mut removed_wrappers = Vec::with_capacity(wrappers.len());
+    for path in targets {
+        if let Err(error) = pending.remove(path, "deep STRM target").await {
+            return Err((error, removed_wrappers));
+        }
+    }
+    for path in wrappers {
+        match pending.remove(path, "item file").await {
+            Ok(()) => removed_wrappers.push(path.clone()),
+            Err(error) => return Err((error, removed_wrappers)),
+        }
+    }
+    Ok(removed_wrappers)
+}
+
 async fn commit_removal(
     state: &ContentDeletion,
     plan: MediaRemoval,
     policy: emby_db::repo::VisibilityPolicy<'_>,
-    epoch: u64,
+    epochs: (u64, u64),
 ) -> AppResult<()> {
     let library_id = plan.library_id;
     let library = emby_db::repo::libraries::get_by_id(&state.db, library_id)
@@ -439,7 +546,7 @@ async fn commit_removal(
         items::stage_planned_versions(&state.db, &library, &plan.versions, plan.scope, policy)
             .await?;
     files.revalidate(&library, &paths).await?;
-    if state.authorization.visible_library_ids_epoch() != epoch {
+    if state.authorization.snapshot_epochs() != epochs {
         return Err(AppError::Conflict(
             "Media access changed during deletion".into(),
         ));
@@ -449,23 +556,32 @@ async fn commit_removal(
         library_id,
         paths: Vec::new(),
     };
-    for path in &files.targets {
-        pending.remove(path, "deep STRM target").await?;
-    }
-    for path in &files.wrappers {
-        pending.remove(path, "item file").await?;
-    }
+    let removed_wrappers =
+        match unlink_prepared_files(&mut pending, &files.targets, &files.wrappers).await {
+            Ok(removed_wrappers) => removed_wrappers,
+            Err((error, removed_wrappers)) => {
+                // Drop staged DB tx and recently-deleted markers FIRST so synthetic
+                // delete events can reconcile already-unlinked wrappers cleanly.
+                drop(staged);
+                drop(pending);
+                enqueue_deleted_wrapper_reconcile(&state.indexing, library_id, removed_wrappers);
+                return Err(error);
+            }
+        };
     let cleanup = match staged.commit().await {
         Ok(cleanup) => cleanup,
         Err(error) => {
             tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
-            if !pending.paths.is_empty() {
+            let had_removed_files = !pending.paths.is_empty();
+            drop(pending);
+            if had_removed_files {
                 // Physical files were already removed on disk and the database
                 // commit outcome may be uncertain (e.g. lost acknowledgement).
                 // Conservatively invalidate local caches without retrying file deletion.
                 state.media_cache.invalidate_media_read_cache().await;
                 state.media_cache.clear_media_resource_kinds();
             }
+            enqueue_deleted_wrapper_reconcile(&state.indexing, library_id, removed_wrappers);
             return Err(error.into());
         }
     };
@@ -760,5 +876,53 @@ mod tests {
         assert!(!target.exists());
         assert!(strm.exists());
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_unlink_failure_clears_pending_markers_and_enqueues_synthetic_deletes() {
+        let mut state = crate::runtime::tests::test_state();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        state.indexing.fs_event_tx = tx;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper1 = dir.path().join("ep1.mkv");
+        let wrapper2_dir = dir.path().join("ep2_cannot_unlink_dir");
+        tokio::fs::write(&wrapper1, b"video").await.unwrap();
+        tokio::fs::create_dir(&wrapper2_dir).await.unwrap();
+
+        let library_id = 42_i64;
+        let mut pending = PendingRemoval {
+            indexing: &state.indexing,
+            library_id,
+            paths: Vec::new(),
+        };
+        let result =
+            unlink_prepared_files(&mut pending, &[], &[wrapper1.clone(), wrapper2_dir.clone()])
+                .await;
+        let (error, removed_wrappers) = result.unwrap_err();
+        assert!(matches!(error, AppError::IoError(_)));
+        assert_eq!(removed_wrappers, vec![wrapper1.clone()]);
+        assert!(!wrapper1.exists());
+        assert!(wrapper2_dir.exists());
+
+        // Drop pending markers BEFORE enqueuing reconciliation events.
+        drop(pending);
+        assert!(
+            !state
+                .indexing
+                .was_recently_deleted_by_app(library_id, &wrapper1)
+        );
+        assert!(
+            !state
+                .indexing
+                .was_recently_deleted_by_app(library_id, &wrapper2_dir)
+        );
+
+        enqueue_deleted_wrapper_reconcile(&state.indexing, library_id, removed_wrappers);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.library_id, Some(library_id));
+        assert_eq!(event.path, wrapper1);
+        assert!(matches!(event.kind, FsEventKind::Deleted));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -47,12 +47,29 @@ candidates AS (
       AND COALESCE(m.parent_index_number, 0) >= matched_series.watched_season
       AND (
           COALESCE(m.parent_index_number, 0),
-          COALESCE(m.index_number, 0)
+          COALESCE(m.index_number_end, m.index_number, 0)
       ) > (matched_series.watched_season, matched_series.watched_episode)
       AND {policy_filter}
     ORDER BY matched_series.series_key,
              COALESCE(m.parent_index_number, 0) ASC,
+             CASE
+                 WHEN COALESCE(m.parent_index_number, 0) = matched_series.watched_season
+                     THEN GREATEST(
+                         COALESCE(m.index_number, 0)::BIGINT,
+                         matched_series.watched_episode::BIGINT + 1
+                     )
+                 ELSE COALESCE(m.index_number, 0)::BIGINT
+             END ASC,
+             CASE
+                 WHEN COALESCE(m.parent_index_number, 0) = matched_series.watched_season
+                     THEN GREATEST(
+                         0::BIGINT,
+                         matched_series.watched_episode::BIGINT - COALESCE(m.index_number, 0)::BIGINT + 1
+                     )
+                 ELSE 0::BIGINT
+             END ASC,
              COALESCE(m.index_number, 0) ASC,
+             COALESCE(m.index_number_end, m.index_number, 0) ASC,
              m.date_created ASC,
              m.sort_name ASC,
              m.primary_version_id ASC

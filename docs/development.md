@@ -39,17 +39,16 @@ cargo test -p emby-library --locked
 ## 本地环境
 
 使用仓库固定的 Rust 工具链，并安装 Node.js LTS、npm、PostgreSQL 19 和 FFmpeg 开发库。先启动
-开发数据库和 Redis：
+开发数据库：
 
 ```sh
-docker compose -f docker/docker-compose.dev.yml up -d db redis
+docker compose -f docker/docker-compose.dev.yml up -d db
 ```
 
 启动后端：
 
 ```sh
 DATABASE_URL=postgres://linlang:password@localhost:5432/linlang \
-REDIS_URL=redis://localhost:6379/0 \
 WEB_DIR=web \
 cargo run --package linlang-server
 ```

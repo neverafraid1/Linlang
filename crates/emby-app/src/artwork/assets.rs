@@ -569,6 +569,7 @@ impl Artwork {
             self.catalog_access(),
             user,
             admin,
+            &item,
             &list,
         )
         .await?

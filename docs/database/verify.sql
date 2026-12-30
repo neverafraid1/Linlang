@@ -126,6 +126,14 @@ SELECT pg_temp.require((SELECT count(*)=2 AND bool_and(d.playback_position_ticks
 
 -- 除预期错误外，语法、字段、触发器等其他错误一律向外抛出。
 SELECT pg_temp.reject($q$UPDATE media_entities SET official_rating = '   ' WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET official_rating = U&'\0009\000A\00A0\3000' WHERE id=1$q$,'23514');
+SELECT pg_temp.require(
+    public.linlang_trim_ws(U&'\00A0\3000\0009TV-MA\202F\000D\000A') = 'TV-MA'
+    AND public.linlang_normalized_text_array(
+        jsonb_build_array(U&'\3000NSFW\00A0', U&'\0009\00A0\3000')
+    ) = '["nsfw"]'::jsonb,
+    'linlang_trim_ws and linlang_normalized_text_array normalize all Unicode White_Space'
+);
 SELECT pg_temp.reject($q$UPDATE media_entities SET tags = '{}'::jsonb WHERE id=1$q$,'23514');
 SELECT pg_temp.reject($q$UPDATE media_entities SET tags = '["ok", 1]'::jsonb WHERE id=1$q$,'23514');
 SELECT pg_temp.reject($q$UPDATE media_entities SET index_number_end = 2 WHERE id=1$q$,'23514');

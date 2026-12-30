@@ -4951,7 +4951,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
                 v2_id,
                 e01_entity,
                 &providers,
-                Some((ser_id, 1, 1)),
+                Some(emby_db::repo::items::EpisodeCoords::new(ser_id, 1, 1, None)),
             )
             .await
         });
@@ -5737,7 +5737,7 @@ async fn test_round4_identity_conflict_isolation_and_atomic_identify() {
             v2_id,
             v1_entity_id,
             &json!({ "Tmdb": ep1_tmdb }),
-            Some((ser_id, 1, 1)),
+            Some(emby_db::repo::items::EpisodeCoords::new(ser_id, 1, 1, None)),
         )
         .await
         .unwrap();

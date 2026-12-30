@@ -639,6 +639,7 @@ pub struct MediaItemUpdate {
     pub run_time_ticks: Option<i64>,
     pub index_number: Option<i32>,
     pub index_number_end: Option<i32>,
+    pub clear_index_number_end: bool,
     pub parent_index_number: Option<i32>,
     pub provider_ids: Option<JsonValue>,
     /// Manual edits replace the object. Provider refreshes merge by default.

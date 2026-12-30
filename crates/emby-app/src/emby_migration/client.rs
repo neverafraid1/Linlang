@@ -595,7 +595,7 @@ impl SourceEmby {
                         .append_pair("EnableTotalRecordCount", "true")
                         .append_pair(
                             "Fields",
-                            "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,RunTimeTicks,UserDataPlayCount,UserDataLastPlayedDate",
+                            "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd,RunTimeTicks,UserDataPlayCount,UserDataLastPlayedDate",
                         )
                         .append_pair("StartIndex", &start.to_string())
                         .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());

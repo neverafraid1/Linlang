@@ -681,7 +681,11 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     let sub_paths = || BackupImagePaths {
         originals: vec![],
         chapters: vec![],
-        managed_subtitles: vec![(42, sub_path.display().to_string())],
+        managed_subtitles: vec![emby_db::repo::images::BackupSubtitleStream {
+            version_id: 42,
+            managed: true,
+            path: Some(sub_path.display().to_string()),
+        }],
     };
     let sub_data = runtime.block_on(round_trip_archive(sub_root.path(), &source, sub_paths()));
     runtime
@@ -691,6 +695,61 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     assert!(
         runtime
             .block_on(artwork::verify(&target, &sub_data, sub_paths()))
+            .is_err()
+    );
+    // Legacy untagged external subtitle under `<data_dir>/subtitles/<id>/...` is
+    // inventoried and fails closed on mismatched roots, while ordinary sibling
+    // sidecars are ignored and do not require `managed_subtitle_root`.
+    let legacy_untagged = || BackupImagePaths {
+        originals: vec![],
+        chapters: vec![],
+        managed_subtitles: vec![
+            emby_db::repo::images::BackupSubtitleStream {
+                version_id: 42,
+                managed: false,
+                path: Some(sub_path.display().to_string()),
+            },
+            emby_db::repo::images::BackupSubtitleStream {
+                version_id: 42,
+                managed: false,
+                path: Some("/media/movies/Film.en.srt".into()),
+            },
+        ],
+    };
+    assert!(legacy_untagged().has_managed_subtitles(&source.data_dir.join("subtitles")));
+    assert!(
+        !BackupImagePaths {
+            originals: vec![],
+            chapters: vec![],
+            managed_subtitles: vec![emby_db::repo::images::BackupSubtitleStream {
+                version_id: 42,
+                managed: false,
+                path: Some("/media/movies/Film.en.srt".into()),
+            }],
+        }
+        .has_managed_subtitles(&source.data_dir.join("subtitles"))
+    );
+    runtime
+        .block_on(artwork::verify(&source, &sub_data, legacy_untagged()))
+        .unwrap();
+    assert!(
+        runtime
+            .block_on(artwork::verify(&target, &sub_data, legacy_untagged()))
+            .is_err()
+    );
+    // Explicitly managed stream with missing/null/non-string Path fails closed.
+    let corrupt_managed = BackupImagePaths {
+        originals: vec![],
+        chapters: vec![],
+        managed_subtitles: vec![emby_db::repo::images::BackupSubtitleStream {
+            version_id: 42,
+            managed: true,
+            path: None,
+        }],
+    };
+    assert!(
+        runtime
+            .block_on(artwork::verify(&source, &sub_data, corrupt_managed))
             .is_err()
     );
     // Deleting the staged subtitle file aborts verification.

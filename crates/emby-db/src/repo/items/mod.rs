@@ -150,6 +150,7 @@ pub use query::{
 };
 pub use series_metadata::{SeriesHierarchy, series_hierarchy};
 pub type VirtualRuleQuery = VirtualLibraryQuery;
+pub use emby_core::episode_range::{EpisodeCoords, EpisodeSpan};
 pub use taste::{UserTasteProfile, load_user_taste_profile};
 pub use tv_folders::{TvFolder, visible_tv_folders};
 pub use versions::{
@@ -165,13 +166,13 @@ pub use write::{
     delete_many_matching_paths, delete_orphaned_synthetic_tv_containers, detach_library_root,
     edit_media_streams, has_stream_path, insert, insert_independent_scan_files,
     insert_migrated_item, insert_with_status, invalidate_media_info_for_version,
-    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers,
-    migrate_renamed_directory_paths, migrate_renamed_file_path, persist_probed_media,
-    replace_media_content, replace_scanned_version, replace_version_with_insert,
-    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
-    stage_planned_versions, sync_external_subtitles, update_chapters, update_item_tags,
-    update_media_info, update_metadata, update_strm_target, update_tv_episode_structure,
-    update_version_path,
+    is_managed_subtitle_path, mark_chapters_probed_empty, merge_chapter_images,
+    merge_intro_markers, migrate_renamed_directory_paths, migrate_renamed_file_path,
+    persist_probed_media, replace_media_content, replace_scanned_version,
+    replace_version_with_insert, reset_metadata_fields_for_versions,
+    reset_provider_identity_for_version, set_item_public, stage_planned_versions,
+    sync_external_subtitles, update_chapters, update_item_tags, update_media_info, update_metadata,
+    update_strm_target, update_tv_episode_structure, update_version_path,
 };
 
 pub(super) use crate::repo::visibility::inherited_official_rating_sql;

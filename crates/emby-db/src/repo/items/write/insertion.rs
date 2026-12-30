@@ -116,11 +116,11 @@ pub(super) fn normalized_episode_end(
     index_number: Option<i32>,
     index_number_end: Option<i32>,
 ) -> Option<i32> {
-    if item_type != "Episode" {
-        return None;
-    }
-    let start = index_number?;
-    index_number_end.filter(|&end| end > start)
+    emby_core::episode_range::EpisodeSpan::normalize_end(item_type, index_number, index_number_end)
+}
+
+pub(super) fn is_multi_episode_insert(row: &MediaItemInsert) -> bool {
+    normalized_episode_end(&row.item_type, row.index_number, row.index_number_end).is_some()
 }
 
 pub(super) fn insert_keys(
@@ -202,7 +202,11 @@ async fn insert_or_replace(
     let group = source_group(row);
     let parents = parent_versions(row);
     let extracted = extract_insert_fields(row);
-    let bindings = provider_bindings::provider_pairs(&row.provider_ids)?;
+    let bindings = if is_multi_episode_insert(row) {
+        Vec::new()
+    } else {
+        provider_bindings::provider_pairs(&row.provider_ids)?
+    };
     for _ in 0..4 {
         let tx = db.begin().await.map_err(orm_err)?;
         if let Some(group) = group {
@@ -341,13 +345,20 @@ async fn insert_destination(
     group: Option<&str>,
     replace_id: Option<i64>,
 ) -> DbResult<Option<Destination>> {
-    let trusted = user_data_key::trusted_provider_pairs_from_json(&row.provider_ids);
+    let index_number_end =
+        normalized_episode_end(&row.item_type, row.index_number, row.index_number_end);
+    let trusted = if index_number_end.is_some() {
+        Vec::new()
+    } else {
+        user_data_key::trusted_provider_pairs_from_json(&row.provider_ids)
+    };
     let owner = provider_bindings::matching_provider_owner(
         tx,
         row.library_id,
         &row.item_type,
         ProviderSource::Incoming {
             series_id: row.series_id,
+            index_number_end,
         },
         &trusted,
     )
@@ -552,9 +563,11 @@ pub(super) async fn insert_new_entity(
         .await
         .map_err(orm_err)?
         .last_insert_id;
-    let bindings = provider_bindings::provider_pairs(provider_ids)?;
-    provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
-        .await?;
+    if !is_multi_episode_insert(row) {
+        let bindings = provider_bindings::provider_pairs(provider_ids)?;
+        provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
+            .await?;
+    }
     if !row.people.as_array().is_some_and(Vec::is_empty) {
         crate::repo::people::replace_credits(tx, entity_id, &row.people).await?;
     }

@@ -33,7 +33,7 @@ use crate::{
 
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
 const SYSTEM_BOXSETS_ADVISORY_LOCK_KEY: i64 = 781_920_451;
-const IS_SYSTEM_BOXSETS: &str = "LOWER(libraries.type) = 'boxsets' \
+pub(crate) const IS_SYSTEM_BOXSETS: &str = "LOWER(libraries.type) = 'boxsets' \
     AND (libraries.options->'LinlangSystemBoxsets' = 'true'::jsonb) IS TRUE \
     AND libraries.paths = '[]'::jsonb";
 

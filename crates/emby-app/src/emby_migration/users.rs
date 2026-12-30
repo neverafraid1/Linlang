@@ -55,15 +55,7 @@ pub(super) async fn import_user(
         return Ok(UserImportOutcome::Skipped);
     }
 
-    let mut policy = effective_user_policy(&source_user.policy);
-    rewrite_user_library_policy(&mut policy, source_library_targets);
-    if let Some(policy) = policy.as_object_mut() {
-        // Authentication providers are server-local implementations. Copying
-        // Emby's provider identifier would make the imported account advertise
-        // a provider Linlang cannot execute.
-        policy.remove("AuthenticationProviderId");
-        policy.insert("IsDisabled".into(), json!(true));
-    }
+    let policy = prepare_imported_user_policy(&source_user.policy, source_library_targets)?;
     let mut configuration = effective_user_configuration(&source_user.configuration);
     rewrite_user_library_configuration(&mut configuration, source_library_targets);
     if let Some(configuration) = configuration.as_object_mut() {
@@ -122,6 +114,43 @@ pub(super) async fn import_user_image(
         image.content_type.as_deref(),
     )
     .await
+}
+
+fn prepare_imported_user_policy(
+    raw_policy: &Value,
+    source_library_targets: &HashMap<String, i64>,
+) -> AppResult<Value> {
+    let Some(raw_obj) = raw_policy.as_object() else {
+        return Err(AppError::ValidationError(
+            "Invalid imported user policy: expected JSON object".into(),
+        ));
+    };
+    if let Some(raw_folders) = raw_obj.get("EnabledFolders") {
+        let Some(entries) = raw_folders.as_array() else {
+            return Err(AppError::ValidationError(
+                "Invalid imported user policy field EnabledFolders: expected array".into(),
+            ));
+        };
+        if !entries.iter().all(Value::is_string) {
+            return Err(AppError::ValidationError(
+                "Invalid imported user policy field EnabledFolders: entries must be strings".into(),
+            ));
+        }
+    }
+    let mut candidate = raw_policy.clone();
+    rewrite_user_library_policy(&mut candidate, source_library_targets);
+    emby_catalog::user_policy::ParsedUserPolicy::parse(&candidate)?;
+
+    let mut policy = effective_user_policy(&candidate);
+    if let Some(policy) = policy.as_object_mut() {
+        // Authentication providers are server-local implementations. Copying
+        // Emby's provider identifier would make the imported account advertise
+        // a provider Linlang cannot execute.
+        policy.remove("AuthenticationProviderId");
+        policy.insert("IsDisabled".into(), json!(true));
+    }
+    emby_catalog::user_policy::ParsedUserPolicy::parse(&policy)?;
+    Ok(policy)
 }
 
 fn map_library_id_list(entries: &[Value], mappings: &HashMap<String, i64>) -> Vec<Value> {
@@ -457,6 +486,53 @@ pub(super) async fn run_user_sync_stages(
             }
             let result = stats.finish(sync_res);
             stage.finish(reporter, &user.target_name, result).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imported_user_policy_validates_fail_closed_while_keeping_emby_compat_fields() {
+        let mappings = HashMap::from([("guid-movies".to_owned(), 10_i64)]);
+        let valid = prepare_imported_user_policy(
+            &json!({
+                "IsAdministrator": false,
+                "EnableAllFolders": false,
+                "EnabledFolders": ["guid-movies"],
+                "MaxParentalRating": null,
+                "BlockedTags": ["NSFW"],
+                "BlockUnratedItems": ["Movie"],
+                "BlockedFolders": ["legacy-folder"],
+                "PasswordResetProviderId": "default",
+                "BlockedChannels": [],
+                "MaxActiveSessions": 3,
+                "AuthenticationProviderId": "Emby.Server.Implementations.Library.DefaultAuthenticationProvider",
+            }),
+            &mappings,
+        )
+        .unwrap();
+        assert_eq!(valid["IsDisabled"], json!(true));
+        assert_eq!(valid["EnabledFolders"], json!(["10"]));
+        assert!(valid.get("AuthenticationProviderId").is_none());
+
+        for corrupt in [
+            json!([]),
+            json!({"EnableAllFolders": null}),
+            json!({"EnabledFolders": "guid-movies"}),
+            json!({"EnabledFolders": [123]}),
+            json!({"BlockedTags": "NSFW"}),
+            json!({"BlockedTags": ["  "]}),
+            json!({"EnabledDevices": [" "]}),
+            json!({"BlockUnratedItems": ["UnknownCategory"]}),
+            json!({"IsAdministrator": "true"}),
+        ] {
+            assert!(
+                prepare_imported_user_policy(&corrupt, &mappings).is_err(),
+                "expected fail-closed error for {corrupt}"
+            );
         }
     }
 }

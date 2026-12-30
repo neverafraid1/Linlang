@@ -1,4 +1,6 @@
-use super::{LocalItemDetailCacheValue, MediaReadCache, PersonPage, flights::Claim};
+use super::{
+    DetailCacheScope, LocalItemDetailCacheValue, MediaReadCache, PersonPage, flights::Claim,
+};
 use crate::detail::SharedDetail;
 use bytes::Bytes;
 use emby_db::{DbError, DbResult};
@@ -116,6 +118,7 @@ impl MediaReadCache {
             self.insert_local_item_detail_cache(
                 shared_item_detail_cache_key(id),
                 LocalItemDetailCacheValue::SharedDetail(Arc::clone(&detail)),
+                None,
                 ttl,
                 Some(epoch),
                 None,
@@ -133,6 +136,30 @@ impl MediaReadCache {
         validate_hit: impl Future<Output = Result<(), E>>,
         encode_error: impl FnOnce(serde_json::Error) -> E,
         compute: impl AsyncFnOnce() -> Result<Value, E>,
+    ) -> Result<Bytes, E>
+    where
+        E: From<MediaReadFailure>,
+        MediaReadFailure: for<'e> From<&'e E>,
+    {
+        self.user_media_bytes_scoped(
+            local_key,
+            epoch,
+            ttl,
+            validate_hit,
+            encode_error,
+            || async move { compute().await.map(|value| (value, None)) },
+        )
+        .await
+    }
+
+    pub async fn user_media_bytes_scoped<E>(
+        &self,
+        local_key: &str,
+        epoch: (u64, u64),
+        ttl: Duration,
+        validate_hit: impl Future<Output = Result<(), E>>,
+        encode_error: impl FnOnce(serde_json::Error) -> E,
+        compute: impl AsyncFnOnce() -> Result<(Value, Option<DetailCacheScope>), E>,
     ) -> Result<Bytes, E>
     where
         E: From<MediaReadFailure>,
@@ -163,19 +190,21 @@ impl MediaReadCache {
             validate_hit.await?;
             return Ok(bytes);
         }
-        let bytes = match compute()
-            .await
-            .and_then(|value| serde_json::to_vec(&value).map_err(encode_error))
-        {
-            Ok(data) => Bytes::from(data),
+        let (bytes, scope) = match compute().await.and_then(|(value, scope)| {
+            serde_json::to_vec(&value)
+                .map(|data| (Bytes::from(data), scope))
+                .map_err(encode_error)
+        }) {
+            Ok(result) => result,
             Err(err) => {
                 owner.publish(Err((&err).into()));
                 return Err(err);
             }
         };
-        self.cache_item_detail_response_locally_for_user_if_current(
+        self.cache_item_detail_response_locally_for_user_if_current_scoped(
             local_key.to_owned(),
             bytes.clone(),
+            scope.as_ref(),
             ttl,
             epoch,
         );

@@ -174,7 +174,7 @@ pub fn parse_episode_name_for_path(
     library_paths: &[PathBuf],
 ) -> ParsedEpisodeName {
     let path_context = episode_path_context(media_path, library_paths);
-    let mut parsed = if let Some(mut parsed) = parse_episode_name(stem) {
+    if let Some(mut parsed) = parse_episode_name(stem) {
         if let Some(context) = path_context {
             // TV layouts use the directory above `Season N`
             // as the stable series identity. Filenames commonly use an
@@ -188,10 +188,10 @@ pub fn parse_episode_name_for_path(
         }
         parsed
     } else {
-        ParsedEpisodeName::fallback_with_context(stem, path_context)
-    };
-    parsed.resolve_range_end(stem);
-    parsed
+        let mut parsed = ParsedEpisodeName::fallback_with_context(stem, path_context);
+        parsed.resolve_range_end(stem);
+        parsed
+    }
 }
 
 impl ParsedEpisodeName {
@@ -484,24 +484,35 @@ pub fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
     let episode_number = caps
         .name("episode")
         .and_then(|m| m.as_str().parse::<i32>().ok());
-    let episode_title = caps
-        .name("tail")
-        .map(|m| normalize_episode_tail(m.as_str()))
-        .filter(|s| !s.is_empty());
+    let raw_tail = caps.name("tail").map(|m| m.as_str()).unwrap_or("");
+    let (episode_number_end, title_tail) = match episode_number.and_then(|start| {
+        emby_core::episode_range::parse_episode_range_continuation(season_number, start, raw_tail)
+    }) {
+        Some((end, remaining)) => (Some(end), remaining),
+        None => (
+            episode_number.and_then(|start| {
+                emby_core::episode_range::parse_episode_range_end_for_stem(
+                    stem,
+                    season_number,
+                    start,
+                )
+            }),
+            raw_tail,
+        ),
+    };
+    let episode_title = Some(normalize_episode_tail(title_tail)).filter(|s| !s.is_empty());
 
-    let mut parsed = ParsedEpisodeName {
+    Some(ParsedEpisodeName {
         series_name: series_name.clone(),
         series_search_name: series_name,
         year,
         season_number,
         episode_number,
-        episode_number_end: None,
+        episode_number_end,
         episode_title,
         series_dir: None,
         season_dir: None,
-    };
-    parsed.resolve_range_end(stem);
-    Some(parsed)
+    })
 }
 
 /// Replace scene-release separator dots with spaces while preserving decimal
@@ -603,5 +614,35 @@ mod tests {
         assert!(movie_folder_context(&path, &[], "Other () - 720p").is_none());
         assert!(movie_folder_context(&path, &[], "Dressing Up () - 720p {tmdb-42}").is_none());
         assert!(movie_folder_context(&path, &[folder.to_path_buf()], stem).is_none());
+    }
+
+    #[test]
+    fn multi_episode_range_tokens_are_consumed_before_episode_title() {
+        let bare = parse_episode_name("Show.S01E01-E02").unwrap();
+        assert_eq!(bare.season_number, Some(1));
+        assert_eq!(bare.episode_number, Some(1));
+        assert_eq!(bare.episode_number_end, Some(2));
+        assert_eq!(bare.episode_title, None);
+
+        let titled = parse_episode_name("Show.S01E01-E02.Pilot.Special").unwrap();
+        assert_eq!(titled.episode_number, Some(1));
+        assert_eq!(titled.episode_number_end, Some(2));
+        assert_eq!(titled.episode_title.as_deref(), Some("Pilot Special"));
+
+        let chained = parse_episode_name("Show.S01E01E02E03").unwrap();
+        assert_eq!(chained.episode_number, Some(1));
+        assert_eq!(chained.episode_number_end, Some(3));
+        assert_eq!(chained.episode_title, None);
+
+        let x_range = parse_episode_name("Show.1x01-1x02.Double.Feature").unwrap();
+        assert_eq!(x_range.season_number, Some(1));
+        assert_eq!(x_range.episode_number, Some(1));
+        assert_eq!(x_range.episode_number_end, Some(2));
+        assert_eq!(x_range.episode_title.as_deref(), Some("Double Feature"));
+
+        let x_bare = parse_episode_name("Show.1x01-02").unwrap();
+        assert_eq!(x_bare.episode_number, Some(1));
+        assert_eq!(x_bare.episode_number_end, Some(2));
+        assert_eq!(x_bare.episode_title, None);
     }
 }

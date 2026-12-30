@@ -11,9 +11,10 @@ use crate::error::AppResult;
 use emby_db::repo::{
     items::{self, MigrationMediaCandidate, TvChildMigrationCandidate},
     user_data_key::{
-        CandidateSelection, MigrationTarget, ResolvedMediaRef, derive_entity_user_data_keys,
-        has_trusted_provider_conflict, is_entity_fallback_key, migration_targets_for_versions,
-        select_unambiguous_candidate, trusted_provider_pairs_from_json,
+        CandidateSelection, MigrationTarget, ResolvedMediaRef,
+        derive_entity_user_data_keys_with_range, has_trusted_provider_conflict,
+        is_entity_fallback_key, migration_targets_for_versions, select_unambiguous_candidate,
+        trusted_provider_pairs_from_json,
     },
 };
 use serde_json::Value;
@@ -29,13 +30,21 @@ pub(super) struct SourceMediaDescriptor {
     pub(super) series_id: Option<String>,
     pub(super) parent_index_number: Option<i32>,
     pub(super) index_number: Option<i32>,
+    pub(super) index_number_end: Option<i32>,
 }
 
 impl SourceMediaDescriptor {
     pub(super) fn from_value(item: &Value) -> Option<Self> {
+        let item_type = string_field(item, "Type").unwrap_or_else(|| "Video".into());
+        let index_number = i32_field(item, "IndexNumber");
+        let index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
+            &item_type,
+            index_number,
+            i32_field(item, "IndexNumberEnd"),
+        );
         Some(Self {
             source_item_id: string_field(item, "Id")?,
-            item_type: string_field(item, "Type").unwrap_or_else(|| "Video".into()),
+            item_type,
             path: string_field(item, "Path"),
             provider_ids: item
                 .get("ProviderIds")
@@ -43,8 +52,17 @@ impl SourceMediaDescriptor {
                 .unwrap_or_else(|| json!({})),
             series_id: string_field(item, "SeriesId"),
             parent_index_number: i32_field(item, "ParentIndexNumber"),
-            index_number: i32_field(item, "IndexNumber"),
+            index_number,
+            index_number_end,
         })
+    }
+
+    pub(super) fn normalized_index_number_end(&self) -> Option<i32> {
+        emby_core::episode_range::EpisodeSpan::normalize_end(
+            &self.item_type,
+            self.index_number,
+            self.index_number_end,
+        )
     }
 }
 
@@ -153,7 +171,14 @@ fn effective_series_provider_pairs(
 }
 
 type DirectKey = (String, String, String);
-type TvChildKey = (String, String, String, Option<i32>, Option<i32>);
+type TvChildKey = (
+    String,
+    String,
+    String,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
 
 fn tv_child_key(
     provider: String,
@@ -161,13 +186,22 @@ fn tv_child_key(
     media_type: &str,
     parent_index: Option<i32>,
     index: Option<i32>,
+    index_end: Option<i32>,
 ) -> TvChildKey {
     let season = if media_type == "Season" {
         None
     } else {
         parent_index
     };
-    (provider, external_id, media_type.to_owned(), season, index)
+    let end = emby_core::episode_range::EpisodeSpan::normalize_end(media_type, index, index_end);
+    (
+        provider,
+        external_id,
+        media_type.to_owned(),
+        season,
+        index,
+        end,
+    )
 }
 
 impl SourceMediaDescriptor {
@@ -181,6 +215,7 @@ impl SourceMediaDescriptor {
         ) {
             return (Vec::new(), Vec::new());
         }
+        let normalized_end = self.normalized_index_number_end();
         let mut children = Vec::new();
         if matches!(self.item_type.as_str(), "Season" | "Episode") {
             children = effective_series_provider_pairs(self, cache)
@@ -192,12 +227,18 @@ impl SourceMediaDescriptor {
                         &self.item_type,
                         self.parent_index_number,
                         self.index_number,
+                        normalized_end,
                     )
                 })
                 .collect();
         }
         if !children.is_empty() {
             return (Vec::new(), children);
+        }
+        // Multi-episode items must NEVER fall back to single-episode direct
+        // provider IDs (TMDB/TVDB episode IDs belong to the starting episode).
+        if normalized_end.is_some() {
+            return (Vec::new(), Vec::new());
         }
         let direct = trusted_provider_pairs_from_json(&self.provider_ids)
             .into_iter()
@@ -243,6 +284,7 @@ impl Selection {
             series_provider_pairs_from_value(&d.provider_ids, series),
             d.parent_index_number,
             d.index_number,
+            d.normalized_index_number_end(),
         ))
     }
 }
@@ -388,6 +430,7 @@ pub(super) async fn resolve_media_batch(
             &c.media_type,
             c.parent_index_number,
             c.index_number,
+            c.index_number_end,
         );
         index.children.entry(key).or_default().push(c);
     }
@@ -421,15 +464,18 @@ pub(super) fn build_deferred_provider_ref(
     ) {
         return None;
     }
+    let normalized_end = d.normalized_index_number_end();
     // For Season/Episode, require valid coordinates (note: Season 0 Specials is valid!)
-    // and trusted parent series provider IDs (or direct episode/season external IDs).
-    let derived = derive_entity_user_data_keys(
+    // and trusted parent series provider IDs (or direct episode/season external IDs
+    // for single episodes only).
+    let derived = derive_entity_user_data_keys_with_range(
         0,
         &d.item_type,
         &d.provider_ids,
         series_pids,
         d.parent_index_number,
         d.index_number,
+        normalized_end,
     );
     if is_entity_fallback_key(&derived.canonical_key) {
         return None;
@@ -447,6 +493,7 @@ pub(super) fn build_deferred_provider_ref(
         item_providers,
         parent_index_number: d.parent_index_number,
         index_number: d.index_number,
+        index_number_end: normalized_end,
     })
 }
 
@@ -464,14 +511,44 @@ mod tests {
             series_id: Some("series-1".into()),
             parent_index_number: Some(0),
             index_number: Some(1),
+            index_number_end: None,
         };
         let series_pids = json!({ "Tmdb": "1396" });
         let r = build_deferred_provider_ref(&ep, Some(&series_pids));
         assert!(matches!(
             r,
-            Some(ResolvedMediaRef::DeferredProviderKey { canonical_key, .. })
+            Some(ResolvedMediaRef::DeferredProviderKey {
+                canonical_key,
+                index_number_end: None,
+                ..
+            })
             if canonical_key == "episode:tmdb:1396:s0:e1"
         ));
+
+        // Multi-episode descriptor preserves range key and disables direct episode fallback.
+        let multi = SourceMediaDescriptor {
+            source_item_id: "ep-multi".into(),
+            item_type: "Episode".into(),
+            path: Some("/media/Show/Season 1/S01E01-E02.mkv".into()),
+            provider_ids: json!({ "Tmdb": "ep1-direct-id" }),
+            series_id: Some("series-1".into()),
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            index_number_end: Some(2),
+        };
+        let multi_ref = build_deferred_provider_ref(&multi, Some(&series_pids));
+        assert!(matches!(
+            multi_ref,
+            Some(ResolvedMediaRef::DeferredProviderKey {
+                canonical_key,
+                index_number_end: Some(2),
+                ..
+            })
+            if canonical_key == "episode:tmdb:1396:s1:e1-e2"
+        ));
+        assert!(build_deferred_provider_ref(&multi, None).is_none());
+        let (direct, children) = multi.provider_queries(&HashMap::new());
+        assert!(direct.is_empty() && children.is_empty());
 
         // Unidentified home video must NOT produce a synthetic `entity:*` key.
         let home = SourceMediaDescriptor {
@@ -482,6 +559,7 @@ mod tests {
             series_id: None,
             parent_index_number: None,
             index_number: None,
+            index_number_end: None,
         };
         assert!(build_deferred_provider_ref(&home, None).is_none());
     }

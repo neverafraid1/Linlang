@@ -154,6 +154,11 @@ fn merge_source_user_item_states(
         .parent_index_number
         .or(incoming.parent_index_number);
     existing.index_number = existing.index_number.or(incoming.index_number);
+    existing.index_number_end = emby_core::episode_range::EpisodeSpan::normalize_end(
+        &existing.item_type,
+        existing.index_number,
+        existing.index_number_end.or(incoming.index_number_end),
+    );
     if let (Some(current), Value::Object(additional)) =
         (existing.provider_ids.as_object_mut(), incoming.provider_ids)
     {
@@ -959,6 +964,7 @@ mod tests {
                 series_id: None,
                 parent_index_number: None,
                 index_number: Some(1),
+                index_number_end: None,
             },
             watch: playstate::WatchStateSnapshot {
                 played: true,
@@ -1006,6 +1012,7 @@ mod tests {
                 series_id: None,
                 parent_index_number: None,
                 index_number: None,
+                index_number_end: None,
             },
             watch,
         }

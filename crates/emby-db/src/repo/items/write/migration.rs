@@ -57,8 +57,17 @@ impl MediaItemInsert {
         decode_locked_fields(&self.locked_fields)?;
         let db = orm_db(pool);
         let extracted = extract_insert_fields(self);
-        let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
-        let bindings = provider_bindings::provider_pairs(&self.provider_ids)?;
+        let multi_episode = is_multi_episode_insert(self);
+        let identities = if multi_episode {
+            Vec::new()
+        } else {
+            user_data_key::trusted_provider_pairs_from_json(&self.provider_ids)
+        };
+        let bindings = if multi_episode {
+            Vec::new()
+        } else {
+            provider_bindings::provider_pairs(&self.provider_ids)?
+        };
         for _ in 0..4 {
             let tx = db.begin().await.map_err(orm_err)?;
             if let Some(group) = self
@@ -114,12 +123,15 @@ impl MigrationPlan {
         identities: &[(String, String)],
         series: Option<JsonValue>,
     ) -> DbResult<Self> {
+        let index_number_end =
+            normalized_episode_end(&row.item_type, row.index_number, row.index_number_end);
         let owner_id = provider_bindings::matching_provider_owner(
             tx,
             row.library_id,
             &row.item_type,
             provider_bindings::ProviderSource::Incoming {
                 series_id: row.series_id,
+                index_number_end,
             },
             identities,
         )
@@ -261,7 +273,9 @@ async fn attach_to_owner(
     };
     let fields = decode_locked_fields(&owner.locked_fields)?;
     if !owner.is_locked {
-        let bindings_changed = !field_locked(&fields, "ProviderIds")
+        let multi_episode = is_multi_episode_insert(row);
+        let bindings_changed = !multi_episode
+            && !field_locked(&fields, "ProviderIds")
             && provider_bindings::bind_canonical_provider_ids(
                 tx,
                 owner.id,
@@ -275,6 +289,12 @@ async fn attach_to_owner(
             index_number: row
                 .index_number
                 .filter(|_| !field_locked(&fields, "IndexNumber")),
+            index_number_end: normalized_episode_end(
+                &row.item_type,
+                row.index_number,
+                row.index_number_end,
+            )
+            .filter(|_| !field_locked(&fields, "IndexNumber")),
             parent_index_number: row
                 .parent_index_number
                 .filter(|_| !field_locked(&fields, "ParentIndexNumber")),

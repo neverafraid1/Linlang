@@ -2335,6 +2335,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             item_providers: vec![("tmdb".into(), tmdb_pg.to_lowercase())],
             parent_index_number: None,
             index_number: None,
+            index_number_end: None,
         },
         ResolvedMediaRef::DeferredProviderKey {
             canonical_key: format!("episode:tmdb:{}:s1:e2", tmdb_series.to_lowercase()),
@@ -2343,6 +2344,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             item_providers: vec![],
             parent_index_number: Some(1),
             index_number: Some(2),
+            index_number_end: None,
         },
         ResolvedMediaRef::DeferredProviderKey {
             canonical_key: deferred_unlanded_key.clone(),
@@ -2351,6 +2353,7 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             item_providers: vec![("tmdb".into(), format!("unlanded_{suffix}"))],
             parent_index_number: None,
             index_number: None,
+            index_number_end: None,
         },
     ];
     let tx_batch = emby_db::begin_tx(&pool).await.unwrap();
@@ -2441,6 +2444,7 @@ async fn udk_seaorm_migration_targets_content_key_merge_and_reidentify_vs_enrich
             vec![("tmdb".into(), name.clone())],
             parent,
             Some(index),
+            None,
         )
     };
     let refs = [

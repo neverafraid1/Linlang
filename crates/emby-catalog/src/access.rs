@@ -137,38 +137,25 @@ impl UserAccessContext {
             .map(|(ctx, _)| ctx)
     }
 
-    async fn load_with_permissions(
+    pub async fn load_with_permissions(
         service: AccessService<'_>,
         user_id: Uuid,
     ) -> DbResult<(Self, MediaPermissions)> {
-        // Attempt once, retrying at most once if an administrative revocation
-        // occurred mid-load so we never mix policy and visible libraries across
-        // different snapshots.
-        for attempt in 0..2 {
-            if let Some(snapshot) = service.authorization.cached_access_snapshot(user_id).await {
-                return Ok(Self::from_snapshot(&snapshot));
-            }
-            let expected_epochs = service.authorization.snapshot_epochs();
-            let policy = if user_id.is_nil() {
-                None
+        let snapshot = load_access_snapshot_with(service.authorization, user_id, || async {
+            if user_id.is_nil() {
+                let rows = emby_db::repo::libraries::list_ids_and_types(service.db).await?;
+                Ok((None, rows))
             } else {
-                Some(load_parsed_policy(service, user_id, expected_epochs.0).await?)
-            };
-            let rows = emby_db::repo::libraries::list_ids_and_types(service.db).await?;
-            let snapshot = build_and_cache_access_snapshot(
-                service.authorization,
-                user_id,
-                policy,
-                &rows,
-                expected_epochs,
-            )
-            .await;
-            if attempt == 0 && service.authorization.snapshot_epochs() != expected_epochs {
-                continue;
+                let (raw_policy, rows) =
+                    emby_db::repo::users::get_policy_and_library_scopes(service.db, user_id)
+                        .await?
+                        .ok_or_else(|| DbError::NotFound(format!("User {user_id} not found")))?;
+                let parsed = Arc::new(ParsedUserPolicy::parse(&raw_policy)?);
+                Ok((Some(parsed), rows))
             }
-            return Ok(Self::from_snapshot(&snapshot));
-        }
-        unreachable!("loop returns on attempt 1")
+        })
+        .await?;
+        Ok(Self::from_snapshot(&snapshot))
     }
 
     pub fn apply_to_item_query(&self, query: &mut emby_db::repo::items::ItemQuery) {
@@ -279,13 +266,37 @@ fn matches_sql_parental_rating_limit(official_rating: Option<&str>, limit: Optio
     emby_db::repo::items::matches_parental_rating_limit(official_rating, Some(limit))
 }
 
+/// Loads an atomic `(policy, libraries)` snapshot from a single consistent DB
+/// read and publishes it to the cache only when `snapshot_epochs()` is still
+/// unchanged, so concurrent revocations or library changes can neither produce
+/// a torn snapshot nor poison the cache.
+async fn load_access_snapshot_with<F, Fut>(
+    authorization: &AuthorizationCache,
+    user_id: Uuid,
+    load_atomic_snapshot: F,
+) -> DbResult<Arc<UserAccessSnapshot>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = DbResult<(Option<Arc<ParsedUserPolicy>>, Vec<(i64, bool)>)>>,
+{
+    if let Some(snapshot) = authorization.cached_access_snapshot(user_id).await {
+        return Ok(snapshot);
+    }
+    let expected_epochs = authorization.snapshot_epochs();
+    let (policy, rows) = load_atomic_snapshot().await?;
+    let (snapshot, _cached) =
+        build_and_cache_access_snapshot(authorization, user_id, policy, &rows, expected_epochs)
+            .await;
+    Ok(snapshot)
+}
+
 async fn build_and_cache_access_snapshot(
     authorization: &AuthorizationCache,
     user_id: Uuid,
     policy: Option<Arc<ParsedUserPolicy>>,
     library_rows: &[(i64, bool)],
     expected_epochs: (u64, u64),
-) -> Arc<UserAccessSnapshot> {
+) -> (Arc<UserAccessSnapshot>, bool) {
     let visible: Vec<i64> = match policy.as_deref() {
         Some(parsed) => parsed.visible_library_ids(library_rows),
         None => library_rows.iter().map(|&(id, _)| id).collect(),
@@ -294,10 +305,10 @@ async fn build_and_cache_access_snapshot(
         policy,
         visible_library_ids: visible.into(),
     });
-    authorization
+    let cached = authorization
         .cache_access_snapshot_if_current(user_id, Arc::clone(&snapshot), expected_epochs)
         .await;
-    snapshot
+    (snapshot, cached)
 }
 
 /// Returns every library the user may browse. Administrators always retain
@@ -320,7 +331,7 @@ pub async fn can_access_library(
 }
 
 /// Read a single capability without constructing a complete effective policy.
-/// Stored nulls inherit defaults. Unknown and unsupported flags stay disabled.
+/// Missing flags inherit defaults; explicit nulls and unknown/unsupported flags stay disabled.
 pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
     static DEFAULTS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
     if matches!(flag, "EnableLiveTvManagement" | "EnableLiveTvAccess") {
@@ -331,7 +342,7 @@ pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
         return false;
     };
     match policy.get(flag) {
-        None | Some(Value::Null) => default,
+        None => default,
         Some(value) => value.as_bool().unwrap_or(false),
     }
 }
@@ -686,7 +697,6 @@ mod tests {
     #[test]
     fn media_permissions_match_effective_policy_for_stored_overrides() {
         let policy = json!({
-            "EnableMediaPlayback": null,
             "EnableLiveTvAccess": true,
             "UnknownFutureCapability": true,
         });
@@ -709,7 +719,8 @@ mod tests {
             );
         }
         assert!(MediaPermissions(None).allows("EnableContentDownloading"));
-        // Malformed boolean flag must fail closed rather than silently defaulting.
+        // Malformed or explicit-null boolean flags must fail closed rather than silently defaulting.
+        assert!(ParsedUserPolicy::parse(&json!({"EnableMediaPlayback": null})).is_err());
         assert!(
             ParsedUserPolicy::parse(&json!({"EnableVideoPlaybackTranscoding": "true"})).is_err()
         );
@@ -823,15 +834,22 @@ mod tests {
         assert!(inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(["  kIdS "])));
         assert!(inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(["动画"])));
 
-        // Whitespace-only BlockedTags in UserPolicy must be ignored rather than blocking everything.
+        // Empty BlockedTags stays valid and inactive; whitespace-only entries fail closed.
         assert!(
             ParsedUserPolicy::parse(&json!({
-                "BlockedTags": ["   ", ""],
+                "BlockedTags": [],
                 "IsTagBlockingModeInclusive": true
             }))
             .unwrap()
             .effective_tag_visibility()
             .is_none()
+        );
+        assert!(
+            ParsedUserPolicy::parse(&json!({
+                "BlockedTags": ["   ", ""],
+                "IsTagBlockingModeInclusive": true
+            }))
+            .is_err()
         );
         let extracted = ParsedUserPolicy::parse(&json!({
             "BlockedTags": ["  NSFW ", "兒童不宜", "Sci-Fi"],
@@ -890,7 +908,7 @@ mod tests {
         req_a_loaded_rx.await.unwrap();
         authorization.invalidate_user(user_id);
         let epochs_b = authorization.snapshot_epochs();
-        let snap_b = build_and_cache_access_snapshot(
+        let (snap_b, cached_b) = build_and_cache_access_snapshot(
             &authorization,
             user_id,
             Some(Arc::clone(&new_policy)),
@@ -898,9 +916,11 @@ mod tests {
             epochs_b,
         )
         .await;
+        assert!(cached_b);
         let _ = req_b_published_tx.send(());
 
-        let snap_a = task_a.await.unwrap();
+        let (snap_a, cached_a) = task_a.await.unwrap();
+        assert!(!cached_a);
         let (ctx_a, _) = UserAccessContext::from_snapshot(&snap_a);
         let (ctx_b, _) = UserAccessContext::from_snapshot(&snap_b);
 
@@ -915,5 +935,95 @@ mod tests {
         let (ctx_cached, _) = UserAccessContext::from_snapshot(&cached);
         assert_eq!(ctx_cached.visible_library_ids, vec![20]);
         assert_eq!(ctx_cached.policy_tags(), Some(&["t".to_string()][..]));
+    }
+
+    #[tokio::test]
+    async fn multi_invalidation_during_load_never_poisons_cache_or_returns_torn_snapshot() {
+        let authorization = Arc::new(AuthorizationCache::new(Arc::default()));
+        let user_id = Uuid::new_v4();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let auth_task = Arc::clone(&authorization);
+        let loader_task = tokio::spawn(async move {
+            load_access_snapshot_with(&auth_task, user_id, || async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let parsed = Arc::new(ParsedUserPolicy::parse(&json!({
+                    "EnableAllFolders": false,
+                    "EnabledFolders": ["10"],
+                    "BlockedTags": ["v1"]
+                }))?);
+                Ok((Some(parsed), vec![(10_i64, false)]))
+            })
+            .await
+        });
+
+        // Multiple auth + library invalidations fire while the single atomic load is in flight.
+        entered_rx.await.unwrap();
+        authorization.invalidate_user(user_id);
+        authorization.invalidate_all_visible_library_ids().await;
+        authorization.invalidate_user(user_id);
+        let _ = release_tx.send(());
+
+        let snapshot = loader_task.await.unwrap().unwrap();
+        let (ctx, _) = UserAccessContext::from_snapshot(&snapshot);
+        // The returned snapshot is internally consistent (policy + libs from one MVCC snapshot).
+        assert_eq!(ctx.visible_library_ids, vec![10]);
+        assert_eq!(ctx.policy_tags(), Some(&["v1".to_string()][..]));
+        // Cache must NOT be poisoned by a load whose snapshot epochs changed mid-flight.
+        assert!(
+            authorization
+                .cached_access_snapshot(user_id)
+                .await
+                .is_none()
+        );
+        assert!(authorization.cached_parsed_policy(user_id).await.is_none());
+
+        // Also verify a newer load cached after multiple invalidations cannot be overwritten
+        // by an older in-flight load completing afterwards.
+        let (slow_entered_tx, slow_entered_rx) = tokio::sync::oneshot::channel();
+        let (slow_release_tx, slow_release_rx) = tokio::sync::oneshot::channel();
+        let auth_slow = Arc::clone(&authorization);
+        let slow_task = tokio::spawn(async move {
+            load_access_snapshot_with(&auth_slow, user_id, || async move {
+                let _ = slow_entered_tx.send(());
+                let _ = slow_release_rx.await;
+                let parsed = Arc::new(ParsedUserPolicy::parse(&json!({
+                    "EnableAllFolders": false,
+                    "EnabledFolders": ["10"],
+                    "BlockedTags": ["stale"]
+                }))?);
+                Ok((Some(parsed), vec![(10_i64, false)]))
+            })
+            .await
+        });
+
+        slow_entered_rx.await.unwrap();
+        authorization.invalidate_user(user_id);
+        authorization.invalidate_all_visible_library_ids().await;
+
+        let fresh = load_access_snapshot_with(&authorization, user_id, || async {
+            let parsed = Arc::new(ParsedUserPolicy::parse(&json!({
+                "EnableAllFolders": false,
+                "EnabledFolders": ["20"],
+                "BlockedTags": ["fresh"]
+            }))?);
+            Ok((Some(parsed), vec![(20_i64, false)]))
+        })
+        .await
+        .unwrap();
+        let (fresh_ctx, _) = UserAccessContext::from_snapshot(&fresh);
+        assert_eq!(fresh_ctx.visible_library_ids, vec![20]);
+        assert_eq!(fresh_ctx.policy_tags(), Some(&["fresh".to_string()][..]));
+
+        let _ = slow_release_tx.send(());
+        let _ = slow_task.await.unwrap().unwrap();
+
+        let cached = authorization.cached_access_snapshot(user_id).await.unwrap();
+        let (cached_ctx, _) = UserAccessContext::from_snapshot(&cached);
+        assert_eq!(cached_ctx.visible_library_ids, vec![20]);
+        assert_eq!(cached_ctx.policy_tags(), Some(&["fresh".to_string()][..]));
     }
 }

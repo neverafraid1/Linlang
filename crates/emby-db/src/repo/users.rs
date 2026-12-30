@@ -876,6 +876,36 @@ pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> 
         .map_err(orm_err)
 }
 
+/// Loads a user's `policy` JSONB and every library's `(id, is_system_boxsets)`
+/// pair in a single PostgreSQL statement so both come from one MVCC snapshot.
+pub async fn get_policy_and_library_scopes(
+    pool: &PgPool,
+    id: Uuid,
+) -> DbResult<Option<(JsonValue, Vec<(i64, bool)>)>> {
+    let sql = format!(
+        "SELECT u.policy, \
+         COALESCE(l.library_ids, ARRAY[]::bigint[]) AS library_ids, \
+         COALESCE(l.is_system_boxsets, ARRAY[]::boolean[]) AS is_system_boxsets \
+         FROM public.users u \
+         LEFT JOIN LATERAL ( \
+             SELECT ARRAY_AGG(libraries.id ORDER BY libraries.name ASC, libraries.id ASC) AS library_ids, \
+                    ARRAY_AGG(({}) ORDER BY libraries.name ASC, libraries.id ASC) AS is_system_boxsets \
+             FROM public.libraries \
+         ) l ON TRUE \
+         WHERE u.id = $1",
+        super::libraries::IS_SYSTEM_BOXSETS,
+    );
+    // arch-guard: allow-raw-sql(Single-statement MVCC snapshot loading user policy and library scopes together)
+    let stmt =
+        sea_orm::Statement::from_sql_and_values(sea_orm::DbBackend::Postgres, sql, [id.into()]);
+    let Some(row) = orm_db(pool).query_one_raw(stmt).await.map_err(orm_err)? else {
+        return Ok(None);
+    };
+    let (policy, ids, flags): (JsonValue, Vec<i64>, Vec<bool>) =
+        row.try_get_many_by_index().map_err(orm_err)?;
+    Ok(Some((policy, ids.into_iter().zip(flags).collect())))
+}
+
 pub async fn list_active_policies(pool: &PgPool) -> DbResult<Vec<JsonValue>> {
     Users::find()
         .select_only()

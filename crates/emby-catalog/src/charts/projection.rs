@@ -206,7 +206,7 @@ pub async fn virtual_item_detail_json(
     else {
         return Ok(None);
     };
-    if !can_access_external_list_virtual_item(service, user_id, is_admin, &list).await? {
+    if !can_access_external_list_virtual_item(service, user_id, is_admin, &item, &list).await? {
         return Ok(None);
     }
     Ok(Some(build_virtual_external_item_json(

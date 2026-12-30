@@ -145,15 +145,25 @@ pub(in crate::emby_migration) async fn import_source_item(
 ) -> AppResult<items::MigrationWrite> {
     let people = normalized_people(source_item, source_server_id, people_cache)?;
     let extra_data = build_item_extra_data(source_item, source_server_id);
+    let item_type = string_field(source_item, "Type");
+    let index_number = i32_field(source_item, "IndexNumber");
+    let index_number_end = item_type.as_deref().and_then(|kind| {
+        emby_core::episode_range::EpisodeSpan::normalize_end(
+            kind,
+            index_number,
+            i32_field(source_item, "IndexNumberEnd"),
+        )
+    });
     let update = MediaItemUpdate {
         name: string_field(source_item, "Name"),
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
-        index_number: i32_field(source_item, "IndexNumber"),
+        index_number,
+        index_number_end,
         parent_index_number: i32_field(source_item, "ParentIndexNumber").or(target.season_number),
         extra_data: Some(Value::Object(extra_data)),
         ..metadata_fields(source_item, people)
     };
-    let media = match string_field(source_item, "Type").as_deref() {
+    let media = match item_type.as_deref() {
         Some("Movie" | "Episode" | "Video") => {
             prepare_media_info(source_item, Some(target.id), mappings).map(Into::into)
         }

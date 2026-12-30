@@ -188,17 +188,17 @@ pub(crate) fn normalize_policy_tags(policy_tags: Option<&[String]>) -> Option<Ve
 /// of restricted browse results rather than silently bypassing the policy.
 pub const PARENTAL_RATING_VALUE_SQL: &str = r#"
 CASE
-    WHEN media_items.official_rating IS NULL OR BTRIM(media_items.official_rating) = '' THEN 0
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-Y', 'APPROVED', 'G', 'E', 'EC', 'TV-G') THEN 1
-    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7' THEN 3
-    WHEN UPPER(BTRIM(media_items.official_rating)) = 'TV-Y7-FV' THEN 4
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG', 'TV-PG') THEN 5
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('PG-13', 'T') THEN 7
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('TV-14', 'US:TV-14', 'BR-14', 'BR-16', 'DK-15', 'ES-16', 'GB-15') THEN 8
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('R', 'M', 'TV-MA', 'BR-18', 'FR-16') THEN 9
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('NC-17', 'RU-18+') THEN 10
-    WHEN UPPER(BTRIM(media_items.official_rating)) IN ('AO', 'RP', 'UR', 'X', 'XXX') THEN 15
-    WHEN BTRIM(media_items.official_rating) ~ '^[0-9]{1,4}$' THEN BTRIM(media_items.official_rating)::INTEGER
+    WHEN media_items.official_rating IS NULL OR public.linlang_trim_ws(media_items.official_rating) = '' THEN 0
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('TV-Y', 'APPROVED', 'G', 'E', 'EC', 'TV-G') THEN 1
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) = 'TV-Y7' THEN 3
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) = 'TV-Y7-FV' THEN 4
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('PG', 'TV-PG') THEN 5
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('PG-13', 'T') THEN 7
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('TV-14', 'US:TV-14', 'BR-14', 'BR-16', 'DK-15', 'ES-16', 'GB-15') THEN 8
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('R', 'M', 'TV-MA', 'BR-18', 'FR-16') THEN 9
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('NC-17', 'RU-18+') THEN 10
+    WHEN UPPER(public.linlang_trim_ws(media_items.official_rating)) IN ('AO', 'RP', 'UR', 'X', 'XXX') THEN 15
+    WHEN public.linlang_trim_ws(media_items.official_rating) ~ '^[0-9]{1,4}$' THEN public.linlang_trim_ws(media_items.official_rating)::INTEGER
     ELSE 1000
 END
 "#;
@@ -219,8 +219,8 @@ pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
 /// series. Blank ratings are normalized to NULL before inheritance.
 pub(crate) fn inherited_official_rating_sql(item_alias: &str) -> String {
     format!(
-        "COALESCE(NULLIF(BTRIM({item_alias}.official_rating), ''), \
-         (SELECT NULLIF(BTRIM(series_entity.official_rating), '') \
+        "COALESCE(NULLIF(public.linlang_trim_ws({item_alias}.official_rating), ''), \
+         (SELECT NULLIF(public.linlang_trim_ws(series_entity.official_rating), '') \
           FROM media_entities series_entity WHERE series_entity.type = 'Series' \
            AND series_entity.id = CASE {item_alias}.tv_parent_type \
               WHEN 'Series' THEN {item_alias}.tv_parent_id \
@@ -407,7 +407,7 @@ mod tests {
     fn inherited_rating_uses_one_series_lookup_and_bounded_digits() {
         let sql = inherited_parental_rating_value_sql("media_items");
         assert_eq!(sql.matches("FROM media_entities series_entity").count(), 1);
-        assert!(sql.contains("NULLIF(BTRIM(media_items.official_rating), '')"));
+        assert!(sql.contains("NULLIF(public.linlang_trim_ws(media_items.official_rating), '')"));
         assert!(sql.contains("~ '^[0-9]{1,4}$'"));
         assert_eq!(parental_rating_value(Some(" 9999 ")), 9999);
         for invalid in ["00001", "999999999999999", "+1", "-5", "１２"] {
@@ -433,7 +433,7 @@ mod tests {
         assert!(!movie.blocks_item_type("Episode"));
         let sql = movie.sql_predicate("m").unwrap();
         assert!(sql.contains("m.type IN ('Movie')"));
-        assert!(sql.contains("NULLIF(BTRIM(m.official_rating), '')"));
+        assert!(sql.contains("NULLIF(public.linlang_trim_ws(m.official_rating), '')"));
 
         let series = BlockedUnratedItems::SERIES;
         assert!(series.blocks_item_type("Series"));

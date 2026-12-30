@@ -28,7 +28,7 @@ pub mod user_policy;
 pub mod virtual_libraries;
 
 pub use authorization_cache::{AuthorizationCache, UserAccessSnapshot};
-pub use media::MediaReadCache;
+pub use media::{DetailCacheScope, MediaReadCache};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SearchSortFlags {

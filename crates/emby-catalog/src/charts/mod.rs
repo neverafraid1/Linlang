@@ -10,14 +10,17 @@ use matching::canonical_external_media_type;
 pub(crate) use matching::{
     collection_chart_counts, cover_versions, matched_local_targets_for_library,
 };
-pub use matching::{library_chart_counts, resolve_external_list_for_library, select_chart_window};
+pub use matching::{
+    library_chart_counts, resolve_external_list_for_library, select_chart_window,
+    virtual_entry_allowed_by_policy,
+};
 pub use projection::{
     build_virtual_external_item_json, external_item_backdrop_image_tag,
     external_item_primary_image_tag, virtual_item_detail_json,
 };
 
 use crate::{
-    access::{AccessService, UserAccessContext, can_access_library},
+    access::{AccessService, UserAccessContext},
     presentation::{emby_date, stable_tag},
     user_data::{ListUserData, default_user_data_json},
 };

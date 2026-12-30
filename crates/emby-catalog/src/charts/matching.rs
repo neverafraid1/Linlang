@@ -8,6 +8,37 @@ pub(super) fn canonical_external_media_type(raw: &str) -> &'static str {
     }
 }
 
+/// Evaluates whether a virtual external-list missing entry (which has no local
+/// `OfficialRating` and no local `Tags`) may be exposed under `policy`.
+///
+/// Virtual entries are unrated and tagless:
+/// - Negative `MaxParentalRating` blocks even unrated entries (matching SQL).
+/// - `BlockUnratedItems` blocks virtual entries whose normalized type
+///   (`Movie` or `Series`) falls in a blocked unrated category.
+/// - Inclusive `BlockedTags` (`IsTagBlockingModeInclusive: true` with at least
+///   one non-blank tag) blocks tagless virtual entries because they cannot
+///   satisfy the tag allowlist.
+pub fn virtual_entry_allowed_by_policy(
+    media_type: &str,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+) -> bool {
+    if policy.parental_rating_limit.is_some_and(|limit| limit < 0) {
+        return false;
+    }
+    let canonical = canonical_external_media_type(media_type);
+    if policy.block_unrated.blocks_item_type(canonical) {
+        return false;
+    }
+    if policy.tag_blocking_mode_inclusive
+        && policy
+            .blocked_tags
+            .is_some_and(|tags| tags.iter().any(|tag| !tag.trim().is_empty()))
+    {
+        return false;
+    }
+    true
+}
+
 fn collection_type_allows(collection_type: &str, item_type: &str) -> bool {
     match collection_type.trim().to_ascii_lowercase().as_str() {
         "movies" => item_type.eq_ignore_ascii_case("Movie"),
@@ -273,6 +304,37 @@ async fn rank_charts(
         .collect();
     let matches =
         external_lists::match_scoped_items_to_local_targets(pool, entries, visible, policy).await?;
+    // A locally matched item hidden by `policy` (e.g. parental rating, blocked
+    // tag, or unrated policy) must NOT reappear as a virtual missing entry.
+    let hidden_local_matches = if policy.is_restricted() && !visible.is_empty() {
+        let missing_candidates: Vec<_> = charts
+            .iter()
+            .zip(&windows)
+            .filter(|((list, _), _)| list.show_missing_items)
+            .flat_map(|((list, _), window)| {
+                window
+                    .iter()
+                    .filter(|stub| {
+                        !matches.contains_key(&stub.id)
+                            && virtual_entry_allowed_by_policy(&stub.media_type, policy)
+                    })
+                    .map(move |stub| (stub, list.source_library_ids.as_deref()))
+            })
+            .collect();
+        if missing_candidates.is_empty() {
+            HashMap::new()
+        } else {
+            external_lists::match_scoped_items_to_local_targets(
+                pool,
+                missing_candidates,
+                visible,
+                emby_db::repo::VisibilityPolicy::default(),
+            )
+            .await?
+        }
+    } else {
+        HashMap::new()
+    };
     for ((list, ranks), window) in charts.iter_mut().zip(windows) {
         for stub in window {
             if let Some(target) = matches.get(&stub.id) {
@@ -282,7 +344,10 @@ async fn rank_charts(
                     target.version_id,
                     stub.media_type,
                 );
-            } else if list.show_missing_items {
+            } else if list.show_missing_items
+                && virtual_entry_allowed_by_policy(&stub.media_type, policy)
+                && !hidden_local_matches.contains_key(&stub.id)
+            {
                 ranks.push_missing(stub.id, stub.media_type);
             }
             if ranks.full() {
@@ -354,6 +419,66 @@ fn chart_covers_share_ranks_with_pins_duplicates_and_missing_entries() {
     let ids: Vec<_> = summary.items.iter().map(|item| item.id).collect();
     assert_eq!(ids, [11, 42, 22]);
     assert_eq!(summary.cover_versions(&HashSet::from([11]), 8), [22]);
+}
+
+#[cfg(test)]
+#[test]
+fn virtual_entry_policy_enforces_unrated_negative_limit_and_inclusive_tags() {
+    use emby_db::repo::{BlockedUnratedItems, VisibilityPolicy};
+
+    let unrestricted = VisibilityPolicy::default();
+    assert!(virtual_entry_allowed_by_policy("movie", unrestricted));
+    assert!(virtual_entry_allowed_by_policy("tvshow", unrestricted));
+
+    // Negative MaxParentalRating blocks even unrated virtual entries.
+    let neg_limit = VisibilityPolicy {
+        parental_rating_limit: Some(-1),
+        ..Default::default()
+    };
+    assert!(!virtual_entry_allowed_by_policy("Movie", neg_limit));
+    assert!(!virtual_entry_allowed_by_policy("Series", neg_limit));
+
+    // BlockUnratedItems blocks only matching normalized media categories.
+    let block_unrated_movies = VisibilityPolicy {
+        block_unrated: BlockedUnratedItems::MOVIE,
+        ..Default::default()
+    };
+    assert!(!virtual_entry_allowed_by_policy(
+        "movie",
+        block_unrated_movies
+    ));
+    assert!(virtual_entry_allowed_by_policy("tv", block_unrated_movies));
+
+    let block_unrated_series = VisibilityPolicy {
+        block_unrated: BlockedUnratedItems::SERIES,
+        ..Default::default()
+    };
+    assert!(virtual_entry_allowed_by_policy(
+        "Movie",
+        block_unrated_series
+    ));
+    assert!(!virtual_entry_allowed_by_policy(
+        "tvshows",
+        block_unrated_series
+    ));
+
+    // Inclusive BlockedTags blocks tagless virtual entries; exclusive allows them.
+    let tags = vec!["Kids".to_string()];
+    let inclusive = VisibilityPolicy {
+        blocked_tags: Some(&tags),
+        tag_blocking_mode_inclusive: true,
+        ..Default::default()
+    };
+    assert!(!virtual_entry_allowed_by_policy("Movie", inclusive));
+    assert!(!virtual_entry_allowed_by_policy("Series", inclusive));
+
+    let exclusive = VisibilityPolicy {
+        blocked_tags: Some(&tags),
+        tag_blocking_mode_inclusive: false,
+        ..Default::default()
+    };
+    assert!(virtual_entry_allowed_by_policy("Movie", exclusive));
+    assert!(virtual_entry_allowed_by_policy("Series", exclusive));
 }
 
 /// Artwork may only use local titles within the actual capped chart. Missing

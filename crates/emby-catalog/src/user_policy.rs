@@ -22,13 +22,19 @@ pub fn stream_limit(policy: &Value) -> DbResult<u32> {
 
 /// Strictly validated, immutable view of a persisted Emby `UserPolicy` JSONB document.
 ///
-/// Follows Fail-Closed discipline: absent or explicitly permitted `null` fields
-/// take their Emby protocol default, while any present security/access field
-/// with an invalid type, out-of-range value, or unparseable member returns a
-/// validation error instead of silently falling back to an unrestricted default.
+/// Follows Fail-Closed discipline: absent fields take their Emby protocol
+/// default (and `MaxParentalRating: null` means unrestricted), while any
+/// present security/access field with `null`, an invalid type, an out-of-range
+/// value, blank tag/device entry, or unparseable member returns a validation
+/// error instead of silently falling back to an unrestricted default.
+/// Unknown Emby/client compatibility keys are preserved/ignored on read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUserPolicy {
     pub is_administrator: bool,
+    pub is_disabled: bool,
+    pub is_hidden: bool,
+    pub enable_all_devices: bool,
+    pub enabled_devices: Vec<String>,
     pub enable_all_folders: bool,
     pub enabled_folders: Vec<i64>,
     pub max_parental_rating: Option<i32>,
@@ -57,7 +63,7 @@ fn parse_optional_bool(
     default: bool,
 ) -> DbResult<bool> {
     match obj.get(key) {
-        None | Some(Value::Null) => Ok(default),
+        None => Ok(default),
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(_) => Err(DbError::ValidationError(format!(
             "Invalid user policy field {key}: expected boolean"
@@ -65,8 +71,34 @@ fn parse_optional_bool(
     }
 }
 
+fn parse_enabled_devices(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<String>> {
+    let Some(raw) = obj.get("EnabledDevices") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(DbError::ValidationError(
+            "Invalid user policy field EnabledDevices: expected array".into(),
+        ));
+    };
+    let mut devices = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(text) = entry.as_str() else {
+            return Err(DbError::ValidationError(
+                "Invalid user policy field EnabledDevices: entries must be strings".into(),
+            ));
+        };
+        if text.trim().is_empty() {
+            return Err(DbError::ValidationError(
+                "Invalid user policy field EnabledDevices: entries must not be blank".into(),
+            ));
+        }
+        devices.push(text.to_owned());
+    }
+    Ok(devices)
+}
+
 fn parse_enabled_folders(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<i64>> {
-    let Some(raw) = obj.get("EnabledFolders").filter(|v| !v.is_null()) else {
+    let Some(raw) = obj.get("EnabledFolders") else {
         return Ok(Vec::new());
     };
     let Some(items) = raw.as_array() else {
@@ -110,7 +142,7 @@ fn parse_max_parental_rating(obj: &serde_json::Map<String, Value>) -> DbResult<O
 }
 
 fn parse_blocked_tags(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<String>> {
-    let Some(raw) = obj.get("BlockedTags").filter(|v| !v.is_null()) else {
+    let Some(raw) = obj.get("BlockedTags") else {
         return Ok(Vec::new());
     };
     let Some(entries) = raw.as_array() else {
@@ -118,7 +150,7 @@ fn parse_blocked_tags(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<Stri
             "Invalid user policy field BlockedTags: expected array".into(),
         ));
     };
-    let mut tags = Vec::new();
+    let mut tags = Vec::with_capacity(entries.len());
     for entry in entries {
         let Some(text) = entry.as_str() else {
             return Err(DbError::ValidationError(
@@ -126,9 +158,12 @@ fn parse_blocked_tags(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<Stri
             ));
         };
         let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            tags.push(trimmed.to_lowercase());
+        if trimmed.is_empty() {
+            return Err(DbError::ValidationError(
+                "Invalid user policy field BlockedTags: entries must not be blank".into(),
+            ));
         }
+        tags.push(trimmed.to_lowercase());
     }
     Ok(tags)
 }
@@ -137,7 +172,7 @@ fn parse_block_unrated_items(
     obj: &serde_json::Map<String, Value>,
 ) -> DbResult<BlockedUnratedItems> {
     match obj.get("BlockUnratedItems") {
-        None | Some(Value::Null) => Ok(BlockedUnratedItems::NONE),
+        None => Ok(BlockedUnratedItems::NONE),
         Some(Value::Bool(false)) => Ok(BlockedUnratedItems::NONE),
         Some(Value::Bool(true)) => Ok(BlockedUnratedItems::ALL),
         Some(Value::Array(entries)) => {
@@ -172,6 +207,10 @@ impl ParsedUserPolicy {
             ));
         };
         let is_administrator = parse_optional_bool(obj, "IsAdministrator", false)?;
+        let is_disabled = parse_optional_bool(obj, "IsDisabled", false)?;
+        let is_hidden = parse_optional_bool(obj, "IsHidden", false)?;
+        let enable_all_devices = parse_optional_bool(obj, "EnableAllDevices", true)?;
+        let enabled_devices = parse_enabled_devices(obj)?;
         let enable_all_folders = parse_optional_bool(obj, "EnableAllFolders", true)?;
         let enabled_folders = parse_enabled_folders(obj)?;
         let max_parental_rating = parse_max_parental_rating(obj)?;
@@ -183,19 +222,24 @@ impl ParsedUserPolicy {
 
         let mut capabilities = HashMap::new();
         for (flag, &default) in default_boolean_capabilities() {
-            if matches!(
+            let enabled = parse_optional_bool(obj, flag, default)?;
+            let effective = if matches!(
                 flag.as_str(),
                 "EnableLiveTvManagement" | "EnableLiveTvAccess"
             ) {
-                capabilities.insert(flag.clone(), false);
-                continue;
-            }
-            let enabled = parse_optional_bool(obj, flag, default)?;
-            capabilities.insert(flag.clone(), enabled);
+                false
+            } else {
+                enabled
+            };
+            capabilities.insert(flag.clone(), effective);
         }
 
         Ok(Self {
             is_administrator,
+            is_disabled,
+            is_hidden,
+            enable_all_devices,
+            enabled_devices,
             enable_all_folders,
             enabled_folders,
             max_parental_rating,
@@ -389,25 +433,60 @@ mod tests {
                 .blocks_item_type("Trailer")
         );
 
-        // Corrupted security fields must fail closed instead of falling back.
+        // Corrupted security fields and explicit nulls on non-nullable fields must fail closed.
         for bad in [
             json!([]),
+            json!({"IsAdministrator": null}),
+            json!({"IsDisabled": null}),
+            json!({"IsHidden": null}),
+            json!({"EnableAllDevices": null}),
+            json!({"EnabledDevices": null}),
+            json!({"EnabledDevices": "phone"}),
+            json!({"EnabledDevices": ["phone", 1]}),
+            json!({"EnabledDevices": [""]}),
+            json!({"EnabledDevices": ["   "]}),
+            json!({"EnableAllFolders": null}),
+            json!({"EnabledFolders": null}),
             json!({"MaxParentalRating": "7"}),
             json!({"MaxParentalRating": 9_999_999_999_i64}),
+            json!({"BlockedTags": null}),
             json!({"BlockedTags": "NSFW"}),
             json!({"BlockedTags": ["ok", 42]}),
+            json!({"BlockedTags": [""]}),
+            json!({"BlockedTags": ["   "]}),
+            json!({"IsTagBlockingModeInclusive": null}),
             json!({"IsTagBlockingModeInclusive": "true"}),
             json!({"EnabledFolders": "10"}),
             json!({"EnabledFolders": ["1", "25"]}),
             json!({"EnabledFolders": ["not-an-id"]}),
+            json!({"BlockUnratedItems": null}),
             json!({"BlockUnratedItems": ["NotACategory"]}),
             json!({"BlockUnratedItems": [123]}),
+            json!({"EnableMediaPlayback": null}),
             json!({"EnableMediaPlayback": "true"}),
+            json!({"EnableLiveTvAccess": null}),
+            json!({"EnableLiveTvManagement": "false"}),
         ] {
             assert!(
                 ParsedUserPolicy::parse(&bad).is_err(),
                 "expected fail-closed error for {bad}"
             );
         }
+
+        // Empty arrays and real Emby/Embyboss compatibility keys remain valid.
+        let compat = ParsedUserPolicy::parse(&json!({
+            "MaxParentalRating": null,
+            "BlockedTags": [],
+            "EnabledDevices": [],
+            "EnabledFolders": [],
+            "BlockedFolders": ["legacy-folder"],
+            "PasswordResetProviderId": "default",
+            "BlockedChannels": [],
+            "MaxActiveSessions": 3,
+        }))
+        .unwrap();
+        assert!(compat.blocked_tags.is_empty());
+        assert!(compat.enabled_devices.is_empty());
+        assert_eq!(compat.effective_parental_rating_limit(), None);
     }
 }

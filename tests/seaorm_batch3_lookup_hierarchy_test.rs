@@ -375,10 +375,16 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         season
     );
     assert_eq!(
-        items::find_scraped_episode_by_hierarchy(&pool, library, series, 1, 1)
-            .await?
-            .unwrap()
-            .id,
+        items::find_scraped_episode_by_hierarchy(
+            &pool,
+            library,
+            series,
+            1,
+            items::EpisodeSpan::new(1, None),
+        )
+        .await?
+        .unwrap()
+        .id,
         episodes[0]
     );
     assert_eq!(
@@ -398,13 +404,21 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     let children = items::tv_child_candidates_by_series_providers(
         &pool,
         &[
-            ("tmdb".into(), tmdb.clone(), "Season".into(), None, Some(1)),
+            (
+                "tmdb".into(),
+                tmdb.clone(),
+                "Season".into(),
+                None,
+                Some(1),
+                None,
+            ),
             (
                 "tmdb".into(),
                 tmdb.clone(),
                 "Episode".into(),
                 Some(1),
                 Some(2),
+                None,
             ),
         ],
     )

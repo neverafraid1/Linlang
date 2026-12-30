@@ -2259,9 +2259,11 @@ async fn remove_deleted_media_cache(
     state: &IndexingService,
     cleanup: &emby_db::repo::items::DeletedMediaCleanup,
 ) {
-    state
-        .media_cache
-        .invalidate_deleted_media(&cleanup.version_ids, &cleanup.entity_ids);
+    state.media_cache.invalidate_deleted_media(
+        &cleanup.version_ids,
+        &cleanup.affected_entity_ids,
+        &cleanup.affected_parent_version_ids,
+    );
     let config = &state.config;
     crate::artifacts::remove_deleted_media_artifacts(
         crate::artifacts::ArtifactDirs {

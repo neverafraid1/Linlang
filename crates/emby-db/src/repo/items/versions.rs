@@ -17,6 +17,7 @@ use crate::{
     entities::content_keys::{Column as Key, Entity as Keys},
     projections::media_item::Catalog as Entry,
 };
+use emby_core::episode_range::{EpisodeCoords, EpisodeSpan};
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{DbError, DbResult};
@@ -67,7 +68,7 @@ pub(super) enum CanonicalResolution {
     SourceLocked(i64, Vec<String>),
 }
 
-type ExpectedTarget = (i64, Option<(i64, i32, i32)>);
+type ExpectedTarget = (i64, Option<EpisodeCoords>);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum IdentityReset {
@@ -104,6 +105,10 @@ pub(super) struct CanonicalResolveOptions {
     pub(super) expected_target: Option<ExpectedTarget>,
     pub(super) locks: MetadataLocks,
     pub(super) reset: IdentityReset,
+    /// `(index_number, index_number_end, clear_index_number_end)` from an
+    /// incoming metadata update so multi-episode transitions never claim or
+    /// match single-episode direct provider bindings.
+    pub(super) episode_index_update: (Option<i32>, Option<i32>, bool),
 }
 
 /// Bulk pre-mutation snapshot of already-locked `media_entities` rows and
@@ -120,6 +125,7 @@ struct LockedEntitySnapshot {
     series_id: Option<i64>,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
+    index_number_end: Option<i32>,
     #[sea_orm(skip)]
     normalized_identities: Vec<(String, String)>,
 }
@@ -139,11 +145,13 @@ impl LockedEntitySnapshot {
         combined
     }
 
-    fn matches_episode_coords(&self, series: i64, season: i32, episode: i32) -> bool {
+    fn matches_episode_coords(&self, expected: EpisodeCoords) -> bool {
         self.item_type == "Episode"
-            && self.series_id == Some(series)
-            && self.parent_index_number == Some(season)
-            && self.index_number == Some(episode)
+            && self.series_id == Some(expected.series_id)
+            && self.parent_index_number == Some(expected.season)
+            && self.index_number == Some(expected.span.start())
+            && EpisodeSpan::normalize_end(&self.item_type, self.index_number, self.index_number_end)
+                == expected.span.end()
     }
 }
 
@@ -250,8 +258,14 @@ async fn verify_post_lock_target(
     target: &LockedEntitySnapshot,
     expected_target: Option<ExpectedTarget>,
 ) -> DbResult<bool> {
-    // The initial provider lookup is only a plan. Series merges can reparent
-    // either season while we wait for the two entity locks.
+    if let Some((_, Some(coords))) = expected_target
+        && coords.span.is_multi_episode()
+    {
+        return Ok(source.matches_episode_coords(coords)
+            && target.matches_episode_coords(coords)
+            && source.normalized_identities.is_empty()
+            && target.normalized_identities.is_empty());
+    }
     if item_type == "Season" && source.series_id != target.series_id {
         return Ok(false);
     }
@@ -300,9 +314,8 @@ async fn verify_post_lock_target(
     if !positive_match {
         return Ok(false);
     }
-    if let Some((_, Some((exp_series, exp_season, exp_ep)))) = expected_target
-        && (!target.matches_episode_coords(exp_series, exp_season, exp_ep)
-            || !source.matches_episode_coords(exp_series, exp_season, exp_ep))
+    if let Some((_, Some(coords))) = expected_target
+        && (!target.matches_episode_coords(coords) || !source.matches_episode_coords(coords))
     {
         return Ok(false);
     }
@@ -686,6 +699,236 @@ pub(super) async fn synthetic_version_id(
         .map_err(orm_err)
 }
 
+async fn is_effective_multi_episode(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    item_type: &str,
+    (upd_start, upd_end, clear_end): (Option<i32>, Option<i32>, bool),
+) -> DbResult<bool> {
+    if item_type != "Episode" {
+        return Ok(false);
+    }
+    let Some((cur_start, cur_end)) = MediaEntities::find_by_id(entity_id)
+        .select_only()
+        .columns([EntCol::IndexNumber, EntCol::IndexNumberEnd])
+        .into_tuple::<(Option<i32>, Option<i32>)>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(false);
+    };
+    let effective_start = upd_start.or(cur_start);
+    let effective_end = if clear_end { None } else { upd_end.or(cur_end) };
+    Ok(EpisodeSpan::normalize_end(item_type, effective_start, effective_end).is_some())
+}
+
+enum CanonicalPreLock {
+    Early(CanonicalResolution),
+    Proceed(CanonicalPreLockPlan),
+}
+
+struct CanonicalPreLockPlan {
+    presentation_id: i64,
+    library_id: i64,
+    item_type: String,
+    is_synthetic: bool,
+    current_entity_id: i64,
+    matching_entity_id: Option<i64>,
+    identities: Vec<(String, String)>,
+    bindings: Vec<(String, String)>,
+    multi_episode_entity: bool,
+}
+
+async fn prepare_canonical_pre_lock(
+    transaction: &DatabaseTransaction,
+    version_id: i64,
+    provider_ids: Option<&JsonValue>,
+    options: CanonicalResolveOptions,
+) -> DbResult<CanonicalPreLock> {
+    let CanonicalResolveOptions {
+        replace_provider_ids,
+        will_sync_key,
+        expected_target,
+        locks,
+        reset,
+        episode_index_update,
+        ..
+    } = options;
+    let multi_episode_attach = expected_target
+        .and_then(|(id, coords)| coords.filter(|c| c.span.is_multi_episode()).map(|_| id));
+    let mut identities = if multi_episode_attach.is_some() {
+        Vec::new()
+    } else {
+        provider_ids
+            .map(user_data_key::trusted_provider_pairs_from_json)
+            .unwrap_or_default()
+    };
+    let mut bindings = if multi_episode_attach.is_some() {
+        Vec::new()
+    } else {
+        provider_ids
+            .map(super::provider_bindings::provider_pairs)
+            .transpose()?
+            .unwrap_or_default()
+    };
+    if bindings.is_empty() && !replace_provider_ids && expected_target.is_none() {
+        let resolved = resolve_without_provider_change(
+            transaction,
+            version_id,
+            provider_ids,
+            will_sync_key,
+            locks,
+        )
+        .await?;
+        return Ok(CanonicalPreLock::Early(resolved));
+    }
+
+    // Reserve incoming provider identities. The row plan below rechecks
+    // the version's presentation and owner after waiting.
+    let (presentation_id, library_id, item_type, is_synthetic) =
+        locks::version_scope(transaction, version_id).await?;
+    let probed_entity_id =
+        locks::required_entity_id_for_version_tx(transaction, version_id).await?;
+    let multi_episode_entity = multi_episode_attach.is_some()
+        || is_effective_multi_episode(
+            transaction,
+            probed_entity_id,
+            &item_type,
+            episode_index_update,
+        )
+        .await?;
+    if multi_episode_entity {
+        // Multi-episode entities never claim or merge via single-episode direct
+        // provider bindings in `media_entity_provider_ids`.
+        identities.clear();
+        bindings.clear();
+        if !replace_provider_ids && reset == IdentityReset::None && expected_target.is_none() {
+            let resolved = resolve_without_provider_change(
+                transaction,
+                version_id,
+                provider_ids,
+                will_sync_key,
+                locks,
+            )
+            .await?;
+            return Ok(CanonicalPreLock::Early(resolved));
+        }
+    }
+    locks::lock_provider_identities(transaction, library_id, &item_type, &bindings).await?;
+
+    // Re-read current entity after waiting on any provider advisory lock.
+    let current_entity_id =
+        locks::required_entity_id_for_version_tx(transaction, version_id).await?;
+    let matching_entity_id = if let Some(expected_id) = multi_episode_attach {
+        Some(expected_id)
+    } else if multi_episode_entity {
+        None
+    } else {
+        matching_provider_owner(
+            transaction,
+            library_id,
+            &item_type,
+            ProviderSource::Existing(current_entity_id),
+            &identities,
+        )
+        .await?
+    };
+
+    if let Some((expected_id, _)) = expected_target
+        && matching_entity_id != Some(expected_id)
+    {
+        return Ok(CanonicalPreLock::Early(CanonicalResolution::TargetChanged));
+    }
+
+    Ok(CanonicalPreLock::Proceed(CanonicalPreLockPlan {
+        presentation_id,
+        library_id,
+        item_type,
+        is_synthetic,
+        current_entity_id,
+        matching_entity_id,
+        identities,
+        bindings,
+        multi_episode_entity,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_canonical_redirect(
+    transaction: &DatabaseTransaction,
+    item_type: &str,
+    is_synthetic: bool,
+    version_id: i64,
+    presentation_id: i64,
+    current_entity_id: i64,
+    target_entity_id: i64,
+    target_synthetic_version_id: Option<i64>,
+    preserve_target_catalog: bool,
+    allow_source_absorption: bool,
+    source_series_child_entities: Vec<i64>,
+    key_sync_extra: &mut KeySyncExtra,
+) -> DbResult<(i64, i64)> {
+    if is_synthetic && matches!(item_type, "Series" | "Season") {
+        let target_version_id = target_synthetic_version_id.ok_or_else(|| {
+            DbError::InternalError(
+                "Synthetic hierarchy metadata target version was not locked".into(),
+            )
+        })?;
+        merge_synthetic_hierarchy_references(
+            transaction,
+            current_entity_id,
+            target_entity_id,
+            preserve_target_catalog,
+        )
+        .await?;
+        if allow_source_absorption && item_type == "Series" {
+            key_sync_extra
+                .repointed_descendant_ids
+                .extend(source_series_child_entities);
+        }
+        if let Some(old_key) = remove_redundant_synthetic_hierarchy_version(
+            transaction,
+            version_id,
+            presentation_id,
+            current_entity_id,
+            target_version_id,
+        )
+        .await?
+            && allow_source_absorption
+        {
+            key_sync_extra
+                .absorbed_source_keys
+                .push((old_key, target_entity_id));
+        }
+        return Ok((target_version_id, target_entity_id));
+    }
+
+    if is_synthetic
+        && synthetic_version_id(transaction, target_entity_id)
+            .await?
+            .is_some()
+    {
+        return Err(DbError::InternalError(
+            "Cannot merge two synthetic hierarchy entities with the same provider identity".into(),
+        ));
+    }
+    if let Some(old_key) = locks::move_presentation_to_entity(
+        transaction,
+        presentation_id,
+        current_entity_id,
+        target_entity_id,
+    )
+    .await?
+        && allow_source_absorption
+    {
+        key_sync_extra
+            .absorbed_source_keys
+            .push((old_key, target_entity_id));
+    }
+    Ok((version_id, target_entity_id))
+}
+
 pub(super) async fn canonical_entity_for_version_with_options(
     transaction: &DatabaseTransaction,
     version_id: i64,
@@ -695,53 +938,26 @@ pub(super) async fn canonical_entity_for_version_with_options(
     let CanonicalResolveOptions {
         replace_provider_ids,
         write_provider_bindings,
-        will_sync_key,
         expected_target,
         locks,
         reset,
+        episode_index_update,
+        ..
     } = options;
-    let identities = provider_ids
-        .map(user_data_key::trusted_provider_pairs_from_json)
-        .unwrap_or_default();
-    let bindings = provider_ids
-        .map(super::provider_bindings::provider_pairs)
-        .transpose()?
-        .unwrap_or_default();
-    if bindings.is_empty() && !replace_provider_ids {
-        return resolve_without_provider_change(
-            transaction,
-            version_id,
-            provider_ids,
-            will_sync_key,
-            locks,
-        )
-        .await;
-    }
-
-    // Reserve incoming provider identities. The row plan below rechecks
-    // the version's presentation and owner after waiting.
-    let (mut presentation_id, library_id, item_type, is_synthetic) =
-        locks::version_scope(transaction, version_id).await?;
-    locks::lock_provider_identities(transaction, library_id, &item_type, &bindings).await?;
-
-    // Determine all cross-library content scopes before taking row locks.
-    let mut current_entity_id =
-        locks::required_entity_id_for_version_tx(transaction, version_id).await?;
-
-    let matching_entity_id = matching_provider_owner(
-        transaction,
+    let CanonicalPreLockPlan {
+        mut presentation_id,
         library_id,
-        &item_type,
-        ProviderSource::Existing(current_entity_id),
-        &identities,
-    )
-    .await?;
-
-    if let Some((expected_id, _)) = expected_target
-        && matching_entity_id != Some(expected_id)
-    {
-        return Ok(CanonicalResolution::TargetChanged);
-    }
+        item_type,
+        is_synthetic,
+        mut current_entity_id,
+        matching_entity_id,
+        identities,
+        bindings,
+        multi_episode_entity,
+    } = match prepare_canonical_pre_lock(transaction, version_id, provider_ids, options).await? {
+        CanonicalPreLock::Early(early) => return Ok(early),
+        CanonicalPreLock::Proceed(plan) => plan,
+    };
 
     // Tier 1c: always acquire sorted cross-library `user_data_key` advisory locks
     // strictly BEFORE any Tier 2 row locks.
@@ -808,6 +1024,22 @@ pub(super) async fn canonical_entity_for_version_with_options(
             initial_entity_id,
             import_locks,
         ));
+    }
+
+    // Recheck multi-episode status under the locked source snapshot so a
+    // concurrent coordinate change cannot bypass single-episode binding isolation.
+    let locked_multi_episode = EpisodeSpan::normalize_end(
+        &source_snapshot.item_type,
+        episode_index_update.0.or(source_snapshot.index_number),
+        if episode_index_update.2 {
+            None
+        } else {
+            episode_index_update.1.or(source_snapshot.index_number_end)
+        },
+    )
+    .is_some();
+    if locked_multi_episode != multi_episode_entity {
+        return Ok(CanonicalResolution::TargetChanged);
     }
 
     let redirected_to_existing_entity =
@@ -919,67 +1151,22 @@ pub(super) async fn canonical_entity_for_version_with_options(
     if let Some(target_entity_id) = matching_entity_id
         && target_entity_id != current_entity_id
     {
-        if is_synthetic && matches!(item_type.as_str(), "Series" | "Season") {
-            let target_version_id = target_synthetic_version_id.ok_or_else(|| {
-                DbError::InternalError(
-                    "Synthetic hierarchy metadata target version was not locked".into(),
-                )
-            })?;
-            let preserve_target_catalog =
-                target_is_locked || replace_provider_ids || source_conflicted;
-            merge_synthetic_hierarchy_references(
-                transaction,
-                current_entity_id,
-                target_entity_id,
-                preserve_target_catalog,
-            )
-            .await?;
-            if allow_source_absorption && item_type == "Series" {
-                key_sync_extra
-                    .repointed_descendant_ids
-                    .extend(source_series_child_entities);
-            }
-            if let Some(old_key) = remove_redundant_synthetic_hierarchy_version(
-                transaction,
-                version_id,
-                presentation_id,
-                current_entity_id,
-                target_version_id,
-            )
-            .await?
-                && allow_source_absorption
-            {
-                key_sync_extra
-                    .absorbed_source_keys
-                    .push((old_key, target_entity_id));
-            }
-            canonical_version_id = target_version_id;
-        } else {
-            if is_synthetic
-                && synthetic_version_id(transaction, target_entity_id)
-                    .await?
-                    .is_some()
-            {
-                return Err(DbError::InternalError(
-                    "Cannot merge two synthetic hierarchy entities with the same provider identity"
-                        .into(),
-                ));
-            }
-            if let Some(old_key) = locks::move_presentation_to_entity(
-                transaction,
-                presentation_id,
-                current_entity_id,
-                target_entity_id,
-            )
-            .await?
-                && allow_source_absorption
-            {
-                key_sync_extra
-                    .absorbed_source_keys
-                    .push((old_key, target_entity_id));
-            }
-        }
-        current_entity_id = target_entity_id;
+        let preserve_target_catalog = target_is_locked || replace_provider_ids || source_conflicted;
+        (canonical_version_id, current_entity_id) = apply_canonical_redirect(
+            transaction,
+            &item_type,
+            is_synthetic,
+            version_id,
+            presentation_id,
+            current_entity_id,
+            target_entity_id,
+            target_synthetic_version_id,
+            preserve_target_catalog,
+            allow_source_absorption,
+            source_series_child_entities,
+            &mut key_sync_extra,
+        )
+        .await?;
     }
 
     let bindings_changed = if write_provider_bindings
@@ -1052,19 +1239,26 @@ pub async fn attach_version_to_existing_entity(
     version_id: i64,
     expected_target_entity_id: i64,
     incoming_provider_ids: &JsonValue,
-    expected_episode_coords: Option<(i64, i32, i32)>,
+    expected_episode_coords: Option<EpisodeCoords>,
 ) -> DbResult<AttachCanonicalOutcome> {
+    let is_multi_episode = expected_episode_coords.is_some_and(|c| c.span.is_multi_episode());
     let incoming_identities =
         user_data_key::trusted_provider_pairs_from_json(incoming_provider_ids);
-    if incoming_identities.is_empty() {
+    if !is_multi_episode && incoming_identities.is_empty() {
         return Ok(AttachCanonicalOutcome::TargetChanged);
     }
+    let empty_providers = serde_json::json!({});
+    let effective_providers = if is_multi_episode {
+        &empty_providers
+    } else {
+        incoming_provider_ids
+    };
 
     let transaction = orm_db(pool).begin().await.map_err(orm_err)?;
     let CanonicalResolution::Resolved(canonical) = canonical_entity_for_version_with_options(
         &transaction,
         version_id,
-        Some(incoming_provider_ids),
+        Some(effective_providers),
         CanonicalResolveOptions {
             replace_provider_ids: false,
             write_provider_bindings: false,
@@ -1072,6 +1266,7 @@ pub async fn attach_version_to_existing_entity(
             expected_target: Some((expected_target_entity_id, expected_episode_coords)),
             locks: MetadataLocks::RespectItem,
             reset: IdentityReset::None,
+            episode_index_update: (None, None, false),
         },
     )
     .await?

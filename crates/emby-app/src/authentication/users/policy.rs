@@ -44,6 +44,7 @@ pub(super) fn initial_policy(source: &Value, groups: &[String]) -> AppResult<Val
             policy[field] = value.clone();
         }
     }
+    emby_catalog::user_policy::ParsedUserPolicy::parse(&policy)?;
     Ok(policy)
 }
 
@@ -62,7 +63,11 @@ fn valid_permission(field: &str, value: &Value) -> bool {
             value.is_null() || value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
         }
         "BlockUnratedItems" if value.is_boolean() => true,
-        "BlockedTags" | "BlockUnratedItems" => value
+        "BlockedTags" => value.as_array().is_some_and(|tags| {
+            tags.iter()
+                .all(|tag| tag.as_str().is_some_and(|text| !text.trim().is_empty()))
+        }),
+        "BlockUnratedItems" => value
             .as_array()
             .is_some_and(|tags| tags.iter().all(Value::is_string)),
         "RemoteClientBitrateLimit" | "SimultaneousStreamLimit" => value.is_u64(),

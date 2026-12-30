@@ -2,7 +2,7 @@
 //!
 //! A backup is a single `tar.gz` archive containing a PostgreSQL custom-format
 //! logical dump plus Linlang's configuration, artwork and managed subtitles.
-//! Media roots, STRM targets, transcoding work files, logs and Redis are never
+//! Media roots, STRM targets, transcoding work files, and logs are never
 //! copied.  Restore only accepts an archive made by this service, validates its
 //! paths before extraction, and asks the hosting server to restart afterwards.
 
@@ -417,7 +417,7 @@ async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths
         cache_image_root: (!paths.chapters.is_empty() || references(&config.cache_dir))
             .then(|| config.cache_dir.clone()),
         legacy_image_root: references(&legacy).then_some(legacy),
-        managed_subtitle_root: (!paths.managed_subtitles.is_empty()).then_some(subtitles),
+        managed_subtitle_root: paths.has_managed_subtitles(&subtitles).then_some(subtitles),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         AppError::InternalError(format!("Cannot encode backup manifest: {error}"))

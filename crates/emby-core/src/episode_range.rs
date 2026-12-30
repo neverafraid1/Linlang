@@ -4,9 +4,148 @@
 /// Maximum inclusive span `(end - start)` accepted as a multi-episode range.
 pub const MAX_EPISODE_RANGE_SPAN: i32 = 16;
 
+/// Canonical inclusive episode span for an `Episode` entity: `start` plus an
+/// optional strictly greater `end` (`end > start`). Single-episode entities
+/// have `end == None`; multi-episode entities have `end == Some(e)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EpisodeSpan {
+    start: i32,
+    end: Option<i32>,
+}
+
+impl EpisodeSpan {
+    /// Constructs a normalized span (`end` is retained only when `end > start`).
+    pub const fn new(start: i32, raw_end: Option<i32>) -> Self {
+        let end = match raw_end {
+            Some(end) if end > start => Some(end),
+            _ => None,
+        };
+        Self { start, end }
+    }
+
+    /// Normalizes `(item_type, index_number, index_number_end)` into a span
+    /// when `item_type == "Episode"` and `index_number` is present.
+    pub fn from_options(
+        item_type: &str,
+        index_number: Option<i32>,
+        index_number_end: Option<i32>,
+    ) -> Option<Self> {
+        if item_type != "Episode" {
+            return None;
+        }
+        Some(Self::new(index_number?, index_number_end))
+    }
+
+    /// Normalizes `index_number_end` according to the DB CHECK constraint:
+    /// `index_number_end IS NULL OR (type = 'Episode' AND index_number IS NOT NULL AND index_number_end > index_number)`.
+    pub fn normalize_end(
+        item_type: &str,
+        index_number: Option<i32>,
+        index_number_end: Option<i32>,
+    ) -> Option<i32> {
+        Self::from_options(item_type, index_number, index_number_end).and_then(Self::end)
+    }
+
+    /// Validates an explicit metadata edit against the DB CHECK constraint so
+    /// invalid edits return a typed 400 validation error instead of a DB 500.
+    pub fn validate_edit(
+        item_type: &str,
+        index_number: Option<i32>,
+        index_number_end: Option<i32>,
+    ) -> Result<(), &'static str> {
+        let Some(end) = index_number_end else {
+            return Ok(());
+        };
+        if item_type != "Episode" {
+            return Err("IndexNumberEnd is only valid for Episode items");
+        }
+        let Some(start) = index_number else {
+            return Err("IndexNumberEnd requires IndexNumber to be set");
+        };
+        if end <= start {
+            return Err("IndexNumberEnd must be greater than IndexNumber");
+        }
+        Ok(())
+    }
+
+    pub const fn start(self) -> i32 {
+        self.start
+    }
+
+    pub const fn end(self) -> Option<i32> {
+        self.end
+    }
+
+    pub const fn effective_end(self) -> i32 {
+        match self.end {
+            Some(end) => end,
+            None => self.start,
+        }
+    }
+
+    pub const fn is_multi_episode(self) -> bool {
+        self.end.is_some()
+    }
+
+    /// Canonical segment for single-flight keys and hierarchy identifiers:
+    /// `e{start}` for single episodes, `e{start}-e{end}` for multi-episode spans.
+    pub fn format_segment(self) -> String {
+        match self.end {
+            Some(end) => format!("e{}-e{end}", self.start),
+            None => format!("e{}", self.start),
+        }
+    }
+}
+
+/// Canonical episode coordinates `(series_id, season, span)` used across
+/// scraper dedup, conditional attach verification, and hierarchy locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EpisodeCoords {
+    pub series_id: i64,
+    pub season: i32,
+    pub span: EpisodeSpan,
+}
+
+impl EpisodeCoords {
+    pub const fn new(series_id: i64, season: i32, start: i32, raw_end: Option<i32>) -> Self {
+        Self {
+            series_id,
+            season,
+            span: EpisodeSpan::new(start, raw_end),
+        }
+    }
+}
+
 /// Returns `true` when `[start, end]` is a valid non-degenerate multi-episode span.
 pub fn is_valid_episode_span(start: i32, end: i32) -> bool {
     start >= 0 && end > start && (end - start) <= MAX_EPISODE_RANGE_SPAN
+}
+
+/// Consumes an immediately following multi-episode range continuation (such as
+/// `-E02`, `-02`, `E02E03`, or `-1x02` when `season` matches) from `rest`,
+/// returning `(end_episode, remaining_tail)` so callers do not mistake the
+/// range token for an episode title.
+pub fn parse_episode_range_continuation(
+    season: Option<i32>,
+    start: i32,
+    rest: &str,
+) -> Option<(i32, &str)> {
+    if start < 0 {
+        return None;
+    }
+    if let Some(season) = season
+        && season >= 0
+        && let Some(after_dash) = rest.strip_prefix(['-', '~'])
+        && let Some((s2, after_s2)) = parse_leading_episode_int(after_dash, 4)
+        && s2 == season
+        && let Some(after_x2) = strip_ascii_ci_char(after_s2, 'x')
+        && let Some((end_num, tail)) = parse_leading_episode_int(after_x2, 4)
+        && is_valid_episode_span(start, end_num)
+        && has_valid_range_tail(tail)
+    {
+        return Some((end_num, tail));
+    }
+    parse_ep_range_continuation_with_tail(start, rest)
 }
 
 /// Resolves the inclusive ending episode number for a multi-episode file
@@ -246,6 +385,10 @@ fn try_match_cjk_range_at(s: &str, start: i32) -> Option<i32> {
 }
 
 fn parse_ep_range_continuation(start: i32, rest: &str) -> Option<i32> {
+    parse_ep_range_continuation_with_tail(start, rest).map(|(end, _)| end)
+}
+
+fn parse_ep_range_continuation_with_tail(start: i32, rest: &str) -> Option<(i32, &str)> {
     let (first_end, mut tail) = if let Some(after_dash) = rest.strip_prefix(['-', '~']) {
         let after_opt_ep = strip_ep_prefix(after_dash).unwrap_or(after_dash);
         parse_leading_episode_int(after_opt_ep, 4)?
@@ -268,7 +411,7 @@ fn parse_ep_range_continuation(start: i32, rest: &str) -> Option<i32> {
         current_end = next_end;
         tail = next_tail;
     }
-    Some(current_end)
+    Some((current_end, tail))
 }
 
 fn parse_chained_explicit_ep(s: &str) -> Option<(i32, &str)> {
@@ -358,5 +501,51 @@ mod tests {
             parse_episode_range_end_for_stem("Show.S01E01.1080p", Some(1), 1),
             None
         );
+    }
+
+    #[test]
+    fn episode_span_normalizes_validates_and_consumes_continuations() {
+        assert_eq!(
+            EpisodeSpan::normalize_end("Episode", Some(1), Some(2)),
+            Some(2)
+        );
+        assert_eq!(
+            EpisodeSpan::normalize_end("Episode", Some(2), Some(2)),
+            None
+        );
+        assert_eq!(
+            EpisodeSpan::normalize_end("Episode", Some(2), Some(1)),
+            None
+        );
+        assert_eq!(EpisodeSpan::normalize_end("Movie", Some(1), Some(2)), None);
+
+        assert!(EpisodeSpan::validate_edit("Episode", Some(1), Some(2)).is_ok());
+        assert!(EpisodeSpan::validate_edit("Episode", Some(1), None).is_ok());
+        assert!(EpisodeSpan::validate_edit("Movie", None, None).is_ok());
+        assert!(EpisodeSpan::validate_edit("Movie", Some(1), Some(2)).is_err());
+        assert!(EpisodeSpan::validate_edit("Episode", None, Some(2)).is_err());
+        assert!(EpisodeSpan::validate_edit("Episode", Some(2), Some(2)).is_err());
+        assert!(EpisodeSpan::validate_edit("Episode", Some(3), Some(2)).is_err());
+
+        assert_eq!(EpisodeSpan::new(1, None).format_segment(), "e1");
+        assert_eq!(EpisodeSpan::new(1, Some(3)).format_segment(), "e1-e3");
+
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-E02"),
+            Some((2, ""))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-E02.Pilot"),
+            Some((2, ".Pilot"))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "E02E03.Triple"),
+            Some((3, ".Triple"))
+        );
+        assert_eq!(
+            parse_episode_range_continuation(Some(1), 1, "-1x02.Double"),
+            Some((2, ".Double"))
+        );
+        assert_eq!(parse_episode_range_continuation(Some(1), 1, ".Pilot"), None);
     }
 }

@@ -1,16 +1,48 @@
 -- Schema hardening, multi-episode range support, canonical provider names,
 -- public ID lower bounds, JSONB Fail-Closed guards, and library deletion index.
 
+-- 0. Locale-independent Unicode White_Space trimmer matching Rust
+-- char::is_whitespace() (exact 25 Unicode White_Space code points).
+CREATE OR REPLACE FUNCTION public.linlang_trim_ws(value text) RETURNS text
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT btrim(
+        value,
+        U&' \0009\000A\000B\000C\000D\0085\00A0\1680\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000'
+    )
+$$;
+
 -- 1. Normalize blank official_rating values to NULL and enforce non-blank check
--- so empty strings can never short-circuit series parental-rating inheritance.
+-- so empty or Unicode-whitespace strings can never short-circuit series
+-- parental-rating inheritance.
 UPDATE public.media_entities
    SET official_rating = NULL
- WHERE official_rating IS NOT NULL AND btrim(official_rating) = '';
+ WHERE official_rating IS NOT NULL AND public.linlang_trim_ws(official_rating) = '';
 
 ALTER TABLE public.media_entities
     DROP CONSTRAINT IF EXISTS media_entities_official_rating_nonblank_check,
     ADD CONSTRAINT media_entities_official_rating_nonblank_check
-        CHECK (official_rating IS NULL OR btrim(official_rating) <> '');
+        CHECK (official_rating IS NULL OR public.linlang_trim_ws(official_rating) <> '');
+
+-- 1b. Align normalized tag array trimming with Rust char::is_whitespace() and
+-- rebuild the GIN expression index so indexed keys match the updated function.
+CREATE OR REPLACE FUNCTION public.linlang_normalized_text_array(value jsonb) RETURNS jsonb
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT COALESCE(
+        (
+            SELECT jsonb_agg(DISTINCT LOWER(public.linlang_trim_ws(element)))
+            FROM jsonb_array_elements_text(
+                CASE
+                    WHEN jsonb_typeof(value) = 'array' THEN value
+                    ELSE '[]'::jsonb
+                END
+            ) AS element
+            WHERE public.linlang_trim_ws(element) <> ''
+        ),
+        '[]'::jsonb
+    )
+$$;
+
+REINDEX INDEX public.media_entities_normalized_tags_idx;
 
 -- 2. Fail-Closed JSONB array shape guards on media_entities visibility/facet columns.
 ALTER TABLE public.media_entities

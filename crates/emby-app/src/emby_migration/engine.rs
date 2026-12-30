@@ -31,11 +31,24 @@ pub async fn until_cancelled<T>(
     }
 }
 
-async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelReason) {
+/// Terminal outcome returned by the Emby migration worker to the supervisor.
+/// The worker never persists or broadcasts a terminal (`Done=true`) state
+/// directly; the supervisor always invalidates caches BEFORE settling DB and
+/// WebSocket state.
+pub(super) enum WorkerOutcome {
+    Terminal(Box<MigrationProgress>),
+    Fatal(String),
+    AlreadySettled,
+}
+
+async fn prepare_cancelled(
+    reporter: &mut ProgressReporter<'_>,
+    reason: CancelReason,
+) -> WorkerOutcome {
     let state = reporter.state;
     reporter.pending_hierarchy.cleanup(&state.db).await;
     reporter.progress.cancel(reason);
-    reporter.report_progress(true).await;
+    WorkerOutcome::Terminal(Box::new(std::mem::take(&mut reporter.progress)))
 }
 
 async fn begin_import_job(
@@ -43,28 +56,25 @@ async fn begin_import_job(
     job_id: Uuid,
     cancel_rx: &ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
-) -> bool {
+) -> Result<(), WorkerOutcome> {
     let initial_reason = *cancel_rx.borrow();
     if let Some(reason) = initial_reason {
-        finish_cancelled(reporter, reason).await;
-        return false;
+        return Err(prepare_cancelled(reporter, reason).await);
     }
     let started = import_jobs::mark_running(&state.db, job_id).await;
     let start_reason = *cancel_rx.borrow();
     if let Some(reason) = start_reason {
-        finish_cancelled(reporter, reason).await;
-        return false;
+        return Err(prepare_cancelled(reporter, reason).await);
     }
     match started {
         Ok(true) => {}
         Ok(false) => {
             tracing::info!(%job_id, "Emby import job is no longer queued; skipping start");
-            return false;
+            return Err(WorkerOutcome::AlreadySettled);
         }
         Err(error) => {
             tracing::error!(%job_id, %error, "Cannot mark Emby import job as running");
-            fail_job_and_broadcast(state, job_id, "无法启动后台导入任务").await;
-            return false;
+            return Err(WorkerOutcome::Fatal("无法启动后台导入任务".into()));
         }
     }
     state.broadcast_admin_ws(crate::runtime::WsMessage {
@@ -76,7 +86,7 @@ async fn begin_import_job(
         }),
         message_id: Uuid::new_v4().to_string(),
     });
-    true
+    Ok(())
 }
 
 pub(super) async fn run_import_job(
@@ -86,10 +96,10 @@ pub(super) async fn run_import_job(
     mappings: Vec<PathMapping>,
     job_id: Uuid,
     mut cancel_rx: ImportCancellation,
-) {
+) -> WorkerOutcome {
     let mut reporter = ProgressReporter::new(&state, job_id);
-    if !begin_import_job(&state, job_id, &cancel_rx, &mut reporter).await {
-        return;
+    if let Err(outcome) = begin_import_job(&state, job_id, &cancel_rx, &mut reporter).await {
+        return outcome;
     }
 
     // The registry sends both shutdown and user cancellation to this run.
@@ -105,16 +115,19 @@ pub(super) async fn run_import_job(
     )
     .await;
 
-    if !reporter.completed {
-        let reason = *cancel_rx.borrow();
-        if let Some(reason) = reason {
-            finish_cancelled(&mut reporter, reason).await;
-            return;
-        }
-        let error = "后台导入任务意外结束";
-        tracing::error!(%job_id, error, "Emby import job ended without completion progress");
-        fail_job_and_broadcast(&state, job_id, error).await;
+    if reporter.already_settled {
+        return WorkerOutcome::AlreadySettled;
     }
+    if reporter.progress.done {
+        return WorkerOutcome::Terminal(Box::new(reporter.progress));
+    }
+    let cancel_reason = *cancel_rx.borrow();
+    if let Some(reason) = cancel_reason {
+        return prepare_cancelled(&mut reporter, reason).await;
+    }
+    let error = "后台导入任务意外结束";
+    tracing::error!(%job_id, error, "Emby import job ended without completion progress");
+    WorkerOutcome::Fatal(error.into())
 }
 
 async fn import_preview(
@@ -128,13 +141,13 @@ async fn import_preview(
         Ok(preview) => preview,
         Err(error) => {
             tracing::warn!(error = %error, "Emby import could not reconnect to source server");
-            reporter.fail(error.to_string()).await;
+            reporter.fail(error.to_string());
             return None;
         }
     };
     let own_id = &reporter.state.server_id;
     if let Err(error) = reject_self_source_server(&source_preview.server_id, own_id) {
-        reporter.fail(error.to_string()).await;
+        reporter.fail(error.to_string());
         return None;
     }
     if let Some(expected) = request
@@ -144,9 +157,7 @@ async fn import_preview(
         .filter(|s| !s.is_empty())
         && !source_preview.server_id.eq_ignore_ascii_case(expected)
     {
-        reporter
-            .fail("源 Emby 服务器身份与预览时不一致，请重新连接并核对映射后再导入")
-            .await;
+        reporter.fail("源 Emby 服务器身份与预览时不一致，请重新连接并核对映射后再导入");
         return None;
     }
     Some(source_preview)
@@ -180,7 +191,7 @@ async fn validate_import_job_selection<'a>(
         &selected_users,
     ) {
         tracing::warn!(error = %error, "Emby import source selection is no longer valid");
-        reporter.fail(error.to_string()).await;
+        reporter.fail(error.to_string());
         return None;
     }
     let user_mapping_by_source: HashMap<String, Option<Uuid>> = request
@@ -199,7 +210,7 @@ async fn validate_import_job_selection<'a>(
     .await
     {
         tracing::warn!(error = %error, "Emby import effective user target collision");
-        reporter.fail(error.to_string()).await;
+        reporter.fail(error.to_string());
         return None;
     }
     Some((selected_libraries, selected_users, user_mapping_by_source))
@@ -237,7 +248,7 @@ async fn prepare_import_job<'a>(
     if let Err(error) = import_jobs::register_libraries(&state.db, job_id, &tracked_libraries).await
     {
         tracing::error!(%job_id, %error, "Cannot register Emby import library status");
-        reporter.fail("无法记录导入媒体库状态").await;
+        reporter.fail("无法记录导入媒体库状态");
         return None;
     }
     reporter.progress.total =
@@ -253,7 +264,7 @@ async fn prepare_import_job<'a>(
         Ok(map) => map,
         Err(error) => {
             tracing::warn!(error = %error, "Emby import could not load existing library mappings");
-            reporter.fail(error.to_string()).await;
+            reporter.fail(error.to_string());
             return None;
         }
     };
@@ -268,11 +279,7 @@ async fn prepare_import_job<'a>(
     })
 }
 
-async fn finish_import_job(
-    _state: &MigrationService,
-    cancel_rx: &ImportCancellation,
-    reporter: &mut ProgressReporter<'_>,
-) {
+fn finish_import_job(cancel_rx: &ImportCancellation, reporter: &mut ProgressReporter<'_>) {
     if is_cancelled(cancel_rx) {
         return;
     }
@@ -292,7 +299,6 @@ async fn finish_import_job(
             "Emby import completed with failures"
         );
     }
-    reporter.report_progress(true).await;
 }
 
 async fn execute_import_job(
@@ -304,7 +310,7 @@ async fn execute_import_job(
     reporter: &mut ProgressReporter<'_>,
 ) {
     reporter.report_progress(true).await;
-    if reporter.completed {
+    if reporter.is_stopped() {
         return;
     }
 
@@ -354,7 +360,7 @@ async fn execute_import_job(
             )
             .await;
         }
-        if reporter.completed || reporter.progress.done {
+        if reporter.is_stopped() {
             return;
         }
     }
@@ -397,5 +403,5 @@ async fn execute_import_job(
         }
     }
 
-    finish_import_job(state, cancel_rx, reporter).await;
+    finish_import_job(cancel_rx, reporter);
 }

@@ -32,12 +32,18 @@ pub fn entity_metadata_is_complete(
     let Some(provider_obj) = row.provider_ids.as_object() else {
         return false;
     };
+    let is_multi_episode = emby_core::episode_range::EpisodeSpan::normalize_end(
+        &row.r#type,
+        row.index_number,
+        row.index_number_end,
+    )
+    .is_some();
     let has_trusted_identity = TRUSTED_PROVIDERS.iter().any(|provider| {
         provider_obj.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case(provider) && v.as_str().is_some_and(|id| !id.trim().is_empty())
         })
     });
-    if !has_trusted_identity {
+    if !is_multi_episode && !has_trusted_identity {
         return false;
     }
 
@@ -539,37 +545,49 @@ impl ScrapeSession<'_> {
             );
             return Ok(Some(ScrapeOutcome::ReusedExisting));
         }
-        if identity.is_anchored() {
+        let episode_span = emby_core::episode_range::EpisodeSpan::from_options(
+            self.item_type,
+            self.row.index_number,
+            self.row.index_number_end,
+        );
+        let is_multi_episode =
+            episode_span.is_some_and(emby_core::episode_range::EpisodeSpan::is_multi_episode);
+        if identity.is_anchored() && !is_multi_episode {
             return self.reuse_by_ids(&identity.ids).await;
         }
-        let (MediaType::Episode, Some(series), Some(season), Some(episode)) = (
+        let (MediaType::Episode, Some(series), Some(season), Some(span)) = (
             self.media_type,
             self.row.series_id,
             self.row.parent_index_number,
-            self.row.index_number,
+            episode_span,
         ) else {
             return Ok(None);
         };
         let key = format!(
-            "provider:{}:Episode:hierarchy:{series}:s{season}:e{episode}",
-            self.row.library_id
+            "provider:{}:Episode:hierarchy:{series}:s{season}:{}",
+            self.row.library_id,
+            span.format_segment()
         );
         self.provider_guard = Some(GLOBAL_SCRAPE_SINGLE_FLIGHT.lock(&key).await);
-        let Some(target) = find_scraped_episode_by_hierarchy(
-            self.pool,
-            self.row.library_id,
-            series,
-            season,
-            episode,
-        )
-        .await?
+        let Some(target) =
+            find_scraped_episode_by_hierarchy(self.pool, self.row.library_id, series, season, span)
+                .await?
         else {
             return Ok(None);
         };
+        let incoming = if span.is_multi_episode() {
+            HashMap::new()
+        } else {
+            provider_ids_json_to_map(&target.provider_ids)
+        };
         self.reuse_target(
             &target,
-            &provider_ids_json_to_map(&target.provider_ids),
-            Some((series, season, episode)),
+            &incoming,
+            Some(emby_core::episode_range::EpisodeCoords {
+                series_id: series,
+                season,
+                span,
+            }),
             "episode hierarchy coordinates",
         )
         .await
@@ -579,7 +597,7 @@ impl ScrapeSession<'_> {
         &mut self,
         target_row: &MediaItemRow,
         incoming_provider_ids: &HashMap<String, String>,
-        expected_episode_coords: Option<(i64, i32, i32)>,
+        expected_episode_coords: Option<emby_core::episode_range::EpisodeCoords>,
         reason: &str,
     ) -> anyhow::Result<Option<ScrapeOutcome>> {
         let pool = self.pool;
@@ -782,9 +800,17 @@ impl ScrapeSession<'_> {
             };
 
             // A search hit cannot bypass corroboration by attaching an existing
-            // entity before its detail response has been checked.
+            // entity before its detail response has been checked. Multi-episode
+            // entities never attach via single-episode direct provider IDs.
+            let is_multi_episode = emby_core::episode_range::EpisodeSpan::normalize_end(
+                self.item_type,
+                self.row.index_number,
+                self.row.index_number_end,
+            )
+            .is_some();
             if self.allow_dedup_reuse
                 && !identity.is_anchored()
+                && !is_multi_episode
                 && let ProviderLookup::Search { evidence, .. } = &lookup
                 && let Some(outcome) = self.reuse_by_ids(evidence).await?
             {

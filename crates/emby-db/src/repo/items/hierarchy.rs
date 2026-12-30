@@ -477,7 +477,24 @@ pub async fn get_next_up_for_series_with_policy(
     let rows_sql = format!(
         r#"{rows}
         ORDER BY COALESCE(media_items.parent_index_number, 0) ASC,
+                 CASE
+                     WHEN COALESCE(media_items.parent_index_number, 0) = watched.watched_season
+                         THEN GREATEST(
+                             COALESCE(media_items.index_number, 0)::BIGINT,
+                             watched.watched_episode::BIGINT + 1
+                         )
+                     ELSE COALESCE(media_items.index_number, 0)::BIGINT
+                 END ASC,
+                 CASE
+                     WHEN COALESCE(media_items.parent_index_number, 0) = watched.watched_season
+                         THEN GREATEST(
+                             0::BIGINT,
+                             watched.watched_episode::BIGINT - COALESCE(media_items.index_number, 0)::BIGINT + 1
+                         )
+                     ELSE 0::BIGINT
+                 END ASC,
                  COALESCE(media_items.index_number, 0) ASC,
+                 COALESCE(media_items.index_number_end, media_items.index_number, 0) ASC,
                  media_items.sort_name ASC,
                  version.id ASC
         LIMIT $7 OFFSET $8

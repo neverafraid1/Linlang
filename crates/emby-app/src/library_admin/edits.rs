@@ -155,6 +155,8 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
         end_date: date_field(body, "EndDate")?,
         run_time_ticks: field(body, "RunTimeTicks")?,
         index_number: field(body, "IndexNumber")?,
+        index_number_end: field(body, "IndexNumberEnd")?,
+        clear_index_number_end: body.get("IndexNumberEnd").is_some_and(Value::is_null),
         parent_index_number: field(body, "ParentIndexNumber")?,
         genres: list_field(body, "Genres")?.cloned(),
         studios: list_field(body, "Studios")?.cloned(),
@@ -413,6 +415,23 @@ mod tests {
         assert_eq!(edited.studios.as_ref(), lists.get("Studios"));
         assert_eq!(edited.external_urls.as_ref(), lists.get("ExternalUrls"));
         assert_eq!(edited.remote_trailers.as_ref(), lists.get("RemoteTrailers"));
+
+        // IndexNumberEnd distinguishes omission, explicit null clear, integer set, and invalid types.
+        let omitted_end = media_fields(&json!({"IndexNumber": 1}))?;
+        assert_eq!(omitted_end.index_number, Some(1));
+        assert_eq!(omitted_end.index_number_end, None);
+        assert!(!omitted_end.clear_index_number_end);
+
+        let clear_end = media_fields(&json!({"IndexNumberEnd": null}))?;
+        assert_eq!(clear_end.index_number_end, None);
+        assert!(clear_end.clear_index_number_end);
+
+        let set_end = media_fields(&json!({"IndexNumber": 1, "IndexNumberEnd": 2}))?;
+        assert_eq!(set_end.index_number, Some(1));
+        assert_eq!(set_end.index_number_end, Some(2));
+        assert!(!set_end.clear_index_number_end);
+
+        assert!(media_fields(&json!({"IndexNumberEnd": "2"})).is_err());
         Ok(())
     }
 }

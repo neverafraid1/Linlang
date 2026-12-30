@@ -43,6 +43,7 @@ impl MediaItemUpdate {
         self.provider_ids.is_some()
             || self.index_number.is_some()
             || self.index_number_end.is_some()
+            || self.clear_index_number_end
             || self.parent_index_number.is_some()
     }
 
@@ -144,7 +145,10 @@ impl MediaItemUpdate {
         self.premiere_date = self.premiere_date.filter(|_| !locked("PremiereDate"));
         self.end_date = self.end_date.filter(|_| !locked("EndDate"));
         self.index_number = self.index_number.filter(|_| !locked("IndexNumber"));
-        self.index_number_end = self.index_number_end.filter(|_| !locked("IndexNumber"));
+        if locked("IndexNumber") {
+            self.index_number_end = None;
+            self.clear_index_number_end = false;
+        }
         self.parent_index_number = self
             .parent_index_number
             .filter(|_| !locked("ParentIndexNumber"));
@@ -279,6 +283,11 @@ async fn update_metadata_with_status(
                     IdentityReset::None
                 },
                 expected_target: None,
+                episode_index_update: (
+                    row.index_number,
+                    row.index_number_end,
+                    row.clear_index_number_end,
+                ),
             },
         )
         .await?
@@ -440,11 +449,6 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     if let Some(value) = row.index_number {
         update.value(EntCol::IndexNumber, value);
     }
-    if let Some(value) = row.index_number_end
-        && row.index_number.is_none_or(|start| value > start)
-    {
-        update.value(EntCol::IndexNumberEnd, value);
-    }
     if let Some(value) = row.parent_index_number {
         update.value(EntCol::ObservedSeasonNumber, value);
     }
@@ -452,6 +456,40 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
         update.value(EntCol::IsLocked, value);
     }
     (update, cleaned_extra_data)
+}
+
+async fn apply_episode_index_update(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    item_type: &str,
+    current_index: Option<i32>,
+    current_index_end: Option<i32>,
+    row: &MediaItemUpdate,
+    update: &mut UpdateStatement,
+) -> DbResult<bool> {
+    let effective_start = row.index_number.or(current_index);
+    let effective_end = if row.clear_index_number_end {
+        None
+    } else {
+        row.index_number_end.or(current_index_end)
+    };
+    emby_core::episode_range::EpisodeSpan::validate_edit(item_type, effective_start, effective_end)
+        .map_err(|msg| DbError::ValidationError(msg.into()))?;
+    if row.clear_index_number_end {
+        update.value(EntCol::IndexNumberEnd, None::<i32>);
+    } else if let Some(value) = row.index_number_end {
+        update.value(EntCol::IndexNumberEnd, value);
+    }
+    if item_type == "Episode" && effective_end.is_some() {
+        let deleted = media_entity_provider_ids::Entity::delete_many()
+            .filter(media_entity_provider_ids::Column::EntityId.eq(entity_id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?
+            .rows_affected;
+        return Ok(deleted > 0);
+    }
+    Ok(false)
 }
 
 pub(super) async fn write_current_metadata(
@@ -468,7 +506,10 @@ pub(super) async fn write_current_metadata(
         || row.sort_name.is_some()
         || row.original_title.is_some()
         || patch.is_some();
-    if needs_search || observed.is_some() {
+    let index_changed =
+        row.index_number.is_some() || row.index_number_end.is_some() || row.clear_index_number_end;
+    let mut cleared_multi_episode_bindings = false;
+    if needs_search || observed.is_some() || index_changed {
         let mut query = MediaEntities::find_by_id(entity_id);
         if let Some(snapshot) = observed {
             if snapshot.entity_id != entity_id {
@@ -484,18 +525,51 @@ pub(super) async fn write_current_metadata(
         let current = query
             .select_only()
             .columns([
+                EntCol::Type,
                 EntCol::Name,
                 EntCol::OriginalTitle,
                 EntCol::SortName,
                 EntCol::ExtraData,
+                EntCol::IndexNumber,
+                EntCol::IndexNumberEnd,
             ])
-            .into_tuple::<(String, Option<String>, Option<String>, JsonValue)>()
+            .into_tuple::<(
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                JsonValue,
+                Option<i32>,
+                Option<i32>,
+            )>()
             .one(tx)
             .await
             .map_err(orm_err)?;
-        let Some((name, original_title, sort_name, extra_data)) = current else {
+        let Some((
+            item_type,
+            name,
+            original_title,
+            sort_name,
+            extra_data,
+            current_index,
+            current_index_end,
+        )) = current
+        else {
             return Ok(false);
         };
+
+        if index_changed {
+            cleared_multi_episode_bindings = apply_episode_index_update(
+                tx,
+                entity_id,
+                &item_type,
+                current_index,
+                current_index_end,
+                row,
+                &mut update,
+            )
+            .await?;
+        }
 
         if needs_search {
             let extra_data = if patch.is_some() {
@@ -522,7 +596,7 @@ pub(super) async fn write_current_metadata(
         Some(people) => crate::repo::people::replace_credits(tx, entity_id, people).await?,
         None => false,
     };
-    if !bindings_changed && !credits_changed {
+    if !bindings_changed && !cleared_multi_episode_bindings && !credits_changed {
         if update.get_values().is_empty() {
             return Ok(true);
         }
@@ -568,6 +642,7 @@ pub async fn apply_manual_identification(
                 expected_target: None,
                 locks: MetadataLocks::RespectItem,
                 reset: IdentityReset::Manual,
+                episode_index_update: (None, None, false),
             },
         )
         .await?

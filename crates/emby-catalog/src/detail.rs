@@ -2,8 +2,15 @@
 //! in-process detail caching.
 
 use emby_db::{DbError, DbResult, repo::items};
-use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType, media_source::MediaSourceInfo};
+use emby_dto::{
+    base_item::{BaseItemDto, BaseItemPerson},
+    enums::MediaStreamType,
+    media_source::{
+        ChapterInfo, ExternalUrl, MediaSourceInfo, MediaStream, MediaUrl, NameLongIdPair,
+    },
+};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -129,38 +136,213 @@ impl SharedDetail {
     }
 }
 
+fn opt_str_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, |v| v.len() + 24)
+}
+
+fn str_vec_bytes(values: &[String]) -> usize {
+    std::mem::size_of_val(values) + values.iter().map(|v| v.len() + 24).sum::<usize>()
+}
+
+fn str_map_bytes(map: &HashMap<String, String>) -> usize {
+    map.iter().map(|(k, v)| k.len() + v.len() + 64).sum()
+}
+
+fn name_id_pairs_bytes(values: &[NameLongIdPair]) -> usize {
+    values
+        .iter()
+        .map(|pair| std::mem::size_of::<NameLongIdPair>() + opt_str_bytes(&pair.name))
+        .sum()
+}
+
+fn estimate_person_bytes(person: &BaseItemPerson) -> usize {
+    std::mem::size_of::<BaseItemPerson>()
+        + opt_str_bytes(&person.name)
+        + opt_str_bytes(&person.id)
+        + opt_str_bytes(&person.public_id)
+        + opt_str_bytes(&person.role)
+        + opt_str_bytes(&person.person_type)
+        + opt_str_bytes(&person.primary_image_tag)
+}
+
+fn estimate_chapter_bytes(chapter: &ChapterInfo) -> usize {
+    std::mem::size_of::<ChapterInfo>()
+        + opt_str_bytes(&chapter.name)
+        + opt_str_bytes(&chapter.image_tag)
+}
+
+fn estimate_media_stream_bytes(stream: &MediaStream) -> usize {
+    std::mem::size_of::<MediaStream>()
+        + opt_str_bytes(&stream.codec)
+        + opt_str_bytes(&stream.codec_tag)
+        + opt_str_bytes(&stream.language)
+        + opt_str_bytes(&stream.color_transfer)
+        + opt_str_bytes(&stream.color_primaries)
+        + opt_str_bytes(&stream.color_space)
+        + opt_str_bytes(&stream.color_range)
+        + opt_str_bytes(&stream.comment)
+        + opt_str_bytes(&stream.time_base)
+        + opt_str_bytes(&stream.channel_layout)
+        + opt_str_bytes(&stream.title)
+        + opt_str_bytes(&stream.extradata)
+        + opt_str_bytes(&stream.display_title)
+        + opt_str_bytes(&stream.nal_length_size)
+        + opt_str_bytes(&stream.profile)
+        + opt_str_bytes(&stream.aspect_ratio)
+        + opt_str_bytes(&stream.path)
+        + opt_str_bytes(&stream.pixel_format)
+        + opt_str_bytes(&stream.extended_video_sub_type_description)
+        + opt_str_bytes(&stream.video_range)
+        + opt_str_bytes(&stream.video_range_type)
+        + opt_str_bytes(&stream.localized_default)
+        + opt_str_bytes(&stream.localized_forced)
+        + opt_str_bytes(&stream.display_language)
+        + opt_str_bytes(&stream.delivery_url)
+        + opt_str_bytes(&stream.transcoding_sub_protocol)
+        + opt_str_bytes(&stream.transcoding_container)
+        + opt_str_bytes(&stream.item_id)
+        + opt_str_bytes(&stream.server_id)
+        + opt_str_bytes(&stream.mime_type)
+}
+
+fn estimate_media_source_bytes(source: &MediaSourceInfo) -> usize {
+    std::mem::size_of::<MediaSourceInfo>()
+        + opt_str_bytes(&source.item_id)
+        + opt_str_bytes(&source.id)
+        + opt_str_bytes(&source.path)
+        + opt_str_bytes(&source.encoder_path)
+        + opt_str_bytes(&source.probe_path)
+        + opt_str_bytes(&source.container)
+        + opt_str_bytes(&source.name)
+        + opt_str_bytes(&source.sort_name)
+        + opt_str_bytes(&source.etag)
+        + opt_str_bytes(&source.open_token)
+        + opt_str_bytes(&source.live_stream_id)
+        + opt_str_bytes(&source.video_type)
+        + opt_str_bytes(&source.iso_type)
+        + opt_str_bytes(&source.direct_stream_url)
+        + opt_str_bytes(&source.transcoding_url)
+        + opt_str_bytes(&source.transcoding_sub_protocol)
+        + opt_str_bytes(&source.transcoding_container)
+        + opt_str_bytes(&source.server_id)
+        + opt_str_bytes(&source.mime_type)
+        + str_vec_bytes(&source.formats)
+        + str_map_bytes(&source.required_http_headers)
+        + source
+            .media_streams
+            .iter()
+            .map(estimate_media_stream_bytes)
+            .sum::<usize>()
+        + source
+            .chapters
+            .iter()
+            .map(estimate_chapter_bytes)
+            .sum::<usize>()
+}
+
+fn estimate_dto_scalar_strings(dto: &BaseItemDto) -> usize {
+    opt_str_bytes(&dto.name)
+        + opt_str_bytes(&dto.original_title)
+        + opt_str_bytes(&dto.server_id)
+        + opt_str_bytes(&dto.id)
+        + opt_str_bytes(&dto.guid)
+        + opt_str_bytes(&dto.etag)
+        + opt_str_bytes(&dto.playlist_item_id)
+        + opt_str_bytes(&dto.date_created)
+        + opt_str_bytes(&dto.date_modified)
+        + opt_str_bytes(&dto.video_codec)
+        + opt_str_bytes(&dto.audio_codec)
+        + opt_str_bytes(&dto.container)
+        + opt_str_bytes(&dto.mime_type)
+        + opt_str_bytes(&dto.file_name)
+        + opt_str_bytes(&dto.sort_name)
+        + opt_str_bytes(&dto.forced_sort_name)
+        + opt_str_bytes(&dto.premiere_date)
+        + opt_str_bytes(&dto.path)
+        + opt_str_bytes(&dto.official_rating)
+        + opt_str_bytes(&dto.overview)
+        + opt_str_bytes(&dto.play_access)
+        + opt_str_bytes(&dto.parent_id)
+        + opt_str_bytes(&dto.item_type)
+        + opt_str_bytes(&dto.parent_logo_item_id)
+        + opt_str_bytes(&dto.parent_backdrop_item_id)
+        + opt_str_bytes(&dto.series_name)
+        + opt_str_bytes(&dto.series_id)
+        + opt_str_bytes(&dto.season_id)
+        + opt_str_bytes(&dto.display_preferences_id)
+        + opt_str_bytes(&dto.presentation_unique_key)
+        + opt_str_bytes(&dto.status)
+        + opt_str_bytes(&dto.air_time)
+        + opt_str_bytes(&dto.display_order)
+        + opt_str_bytes(&dto.series_primary_image_tag)
+        + opt_str_bytes(&dto.season_name)
+        + opt_str_bytes(&dto.video_type)
+        + opt_str_bytes(&dto.primary_image_item_id)
+        + opt_str_bytes(&dto.primary_image_tag)
+        + opt_str_bytes(&dto.parent_logo_image_tag)
+        + opt_str_bytes(&dto.parent_thumb_item_id)
+        + opt_str_bytes(&dto.parent_thumb_image_tag)
+        + opt_str_bytes(&dto.parent_primary_image_item_id)
+        + opt_str_bytes(&dto.parent_primary_image_tag)
+        + opt_str_bytes(&dto.media_type)
+        + opt_str_bytes(&dto.end_date)
+}
+
 /// Conservative heap + struct footprint estimate for dual-bounded in-process
 /// caching of typed [`BaseItemDto`] values (avoids JSON serialization solely
-/// for sizing while accounting for Rust heap allocations).
+/// for sizing while accounting for every nested Rust heap allocation).
 pub(crate) fn estimate_dto_bytes(dto: &BaseItemDto) -> usize {
-    let opt_str = |s: &Option<String>| s.as_ref().map_or(0, |v| v.len() + 24);
-    let mut bytes = std::mem::size_of::<SharedDetail>() + 512;
-    bytes += opt_str(&dto.name)
-        + opt_str(&dto.original_title)
-        + opt_str(&dto.sort_name)
-        + opt_str(&dto.overview)
-        + opt_str(&dto.path)
-        + opt_str(&dto.series_name)
-        + opt_str(&dto.season_name)
-        + opt_str(&dto.guid);
-    bytes += dto.genres.iter().map(|s| s.len() + 24).sum::<usize>();
-    bytes += dto.tags.iter().map(|s| s.len() + 24).sum::<usize>();
-    bytes += dto.studios.len() * 96;
-    bytes += dto.people.len() * 192;
-    bytes += dto.chapters.len() * 128;
-    bytes += dto.media_streams.len() * 256;
+    let mut bytes = std::mem::size_of::<SharedDetail>() + 512 + estimate_dto_scalar_strings(dto);
+    bytes += str_vec_bytes(&dto.production_locations)
+        + str_vec_bytes(&dto.taglines)
+        + str_vec_bytes(&dto.genres)
+        + str_vec_bytes(&dto.parent_backdrop_image_tags)
+        + str_vec_bytes(&dto.tags)
+        + str_vec_bytes(&dto.backdrop_image_tags)
+        + str_vec_bytes(&dto.screenshot_image_tags);
+    bytes += dto
+        .external_urls
+        .iter()
+        .map(|u| {
+            std::mem::size_of::<ExternalUrl>() + opt_str_bytes(&u.name) + opt_str_bytes(&u.url)
+        })
+        .sum::<usize>();
+    bytes += dto
+        .remote_trailers
+        .iter()
+        .map(|u| std::mem::size_of::<MediaUrl>() + opt_str_bytes(&u.url) + opt_str_bytes(&u.name))
+        .sum::<usize>();
+    bytes += dto.air_days.len() * std::mem::size_of::<emby_dto::enums::DayOfWeek>();
+    bytes += dto.locked_fields.len() * std::mem::size_of::<emby_dto::enums::MetadataFields>();
+    bytes += name_id_pairs_bytes(&dto.studios)
+        + name_id_pairs_bytes(&dto.genre_items)
+        + name_id_pairs_bytes(&dto.tag_items);
+    bytes += dto.people.iter().map(estimate_person_bytes).sum::<usize>();
+    bytes += dto
+        .chapters
+        .iter()
+        .map(estimate_chapter_bytes)
+        .sum::<usize>();
+    bytes += dto
+        .media_streams
+        .iter()
+        .map(estimate_media_stream_bytes)
+        .sum::<usize>();
     bytes += dto
         .media_sources
         .iter()
-        .map(|s| 384 + s.path.as_ref().map_or(0, String::len) + s.media_streams.len() * 256)
+        .map(estimate_media_source_bytes)
         .sum::<usize>();
-    bytes += dto.provider_ids.as_ref().map_or(0, |m| m.len() * 64);
-    bytes += dto.image_tags.len() * 64;
-    bytes += dto.backdrop_image_tags.len() * 48;
+    bytes += dto.provider_ids.as_ref().map_or(0, str_map_bytes);
+    bytes += str_map_bytes(&dto.image_tags);
+    bytes += dto
+        .user_data
+        .as_ref()
+        .map_or(0, |value| value.to_string().len() + 64);
     bytes
 }
 
-fn collect_sibling_version_ids(item_id: i64, dto: &BaseItemDto) -> Vec<i64> {
+pub fn collect_sibling_version_ids(item_id: i64, dto: &BaseItemDto) -> Vec<i64> {
     let mut ids = vec![item_id];
     for source in &dto.media_sources {
         if let Some(id) = source
@@ -321,5 +503,98 @@ mod tests {
         }
         assert!(!supports_shared_item_detail_cache("Series"));
         assert!(!supports_shared_item_detail_cache("Season"));
+    }
+
+    #[tokio::test]
+    async fn estimate_dto_bytes_accounts_for_nested_large_fields_and_prevents_oversized_admission()
+    {
+        let base = estimate_dto_bytes(&BaseItemDto::default());
+        let big = "x".repeat(64 * 1024);
+
+        let dto = BaseItemDto {
+            taglines: vec![big.clone()],
+            external_urls: vec![ExternalUrl {
+                name: Some("IMDB".into()),
+                url: Some(big.clone()),
+            }],
+            remote_trailers: vec![MediaUrl {
+                name: Some("Trailer".into()),
+                url: Some(big.clone()),
+            }],
+            production_locations: vec![big.clone()],
+            genre_items: vec![NameLongIdPair {
+                name: Some(big.clone()),
+                id: Some(1),
+            }],
+            tag_items: vec![NameLongIdPair {
+                name: Some(big.clone()),
+                id: Some(2),
+            }],
+            forced_sort_name: Some(big.clone()),
+            file_name: Some(big.clone()),
+            etag: Some(big.clone()),
+            presentation_unique_key: Some(big.clone()),
+            parent_backdrop_image_tags: vec![big.clone()],
+            screenshot_image_tags: vec![big.clone()],
+            official_rating: Some(big.clone()),
+            people: vec![BaseItemPerson {
+                name: Some(big.clone()),
+                role: Some(big.clone()),
+                ..Default::default()
+            }],
+            chapters: vec![ChapterInfo {
+                name: Some(big.clone()),
+                ..Default::default()
+            }],
+            media_streams: vec![MediaStream {
+                extradata: Some(big.clone()),
+                comment: Some(big.clone()),
+                ..Default::default()
+            }],
+            media_sources: vec![MediaSourceInfo {
+                direct_stream_url: Some(big.clone()),
+                required_http_headers: HashMap::from([("Authorization".into(), big.clone())]),
+                media_streams: vec![MediaStream {
+                    delivery_url: Some(big.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            provider_ids: Some(HashMap::from([("Tmdb".into(), big.clone())])),
+            studios: vec![NameLongIdPair {
+                name: Some(big.clone()),
+                id: Some(3),
+            }],
+            image_tags: HashMap::from([("Primary".into(), big.clone())]),
+            backdrop_image_tags: vec![big.clone()],
+            ..Default::default()
+        };
+
+        let estimated = estimate_dto_bytes(&dto);
+        // 24 distinct 64 KiB strings => must exceed 1.5 MiB conservatively.
+        assert!(estimated >= base + 24 * 64 * 1024);
+
+        // Single oversized entry must be rejected by MediaReadCache byte budget.
+        let mut cache = MediaReadCache::new();
+        cache.set_byte_limits(2 * 1024 * 1024, 512 * 1024);
+        assert!(estimated > 512 * 1024);
+        let detail = Arc::new(SharedDetail {
+            item_id: 1,
+            entity_id: 10,
+            library_id: 2,
+            content_id: 100,
+            item_type: "Movie".into(),
+            retry_probe: false,
+            sibling_version_ids: vec![1],
+            dto,
+            estimated_bytes: estimated,
+        });
+        let (loaded, hit) = cache
+            .shared_detail(1, 0, async move { Ok(detail) })
+            .await
+            .unwrap();
+        assert!(!hit);
+        assert_eq!(loaded.item_id, 1);
+        assert!(cache.cached_shared_detail(1).is_none());
     }
 }

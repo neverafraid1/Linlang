@@ -40,8 +40,6 @@ services:
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
       # 如需限制磁盘上的缩略图，取消下一行注释并按 MiB 设置上限
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
-      # 可选的共享媒体详情二级缓存
-      # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - /path/to/your/media:/media:ro
       - type: bind
@@ -59,9 +57,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      # 启用可选 Redis 时取消下面两行注释
-      # redis:
-      #   condition: service_started
     restart: unless-stopped
 
   db:
@@ -78,15 +73,6 @@ services:
       retries: 10
       start_period: 10s
     restart: unless-stopped
-
-  # 启用 Redis 时取消下方整段注释，并同步启用 app 的 REDIS_URL 和 depends_on.redis
-  # redis:
-  #   container_name: linlang-redis
-  #   image: redis:8-alpine
-  #   environment:
-  #     <<: *common-env
-  #   command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
-  #   restart: unless-stopped
 
 volumes:
   linlang-postgres19-data:
@@ -114,13 +100,10 @@ docker compose up -d
 | `MEDIA_CACHE_MEMORY_MB` | 进程内媒体缓存总量上限，单位 MiB | `64` |
 | `MEDIA_CACHE_ENTRY_KB` | 单条媒体缓存的大小上限，单位 KiB | `512` |
 | `RENDERED_IMAGE_DISK_CACHE_MB` | 渲染缩略图磁盘清理目标，单位 MiB | 未设置，按 30 天保留期清理 |
-| `REDIS_URL` | 共享媒体详情的可选二级缓存地址（如 `redis://redis:6379`） | 未启用 |
 
 ### 缓存与持久化图片
 
 **单实例可供多用户共享。** PostgreSQL 保存媒体元数据、账号、权限和播放记录。进程内媒体缓存同时受总量、单项大小和原有条目数上限约束。上表中的三个容量参数填写正整数，不附加单位。换算到相同单位后，单项上限不能超过总量。媒体缓存预算只约束这部分缓存，应用进程还需要为图片处理、并发请求等预留内存。
-
-默认可直接运行。如需启用 Redis，在上方模板中同时取消 `redis` 服务、`app.environment.REDIS_URL` 和 `app.depends_on.redis` 的注释。Redis 只保存默认详情中可跨用户复用的媒体元数据。会话、设备禁用状态、用户权限、个人播放进度和整页响应均不写入 Redis。应用每次启动使用独立的 Redis 键前缀，旧键到期后自动释放。Redis 不可用时，应用仍可通过本地缓存和 PostgreSQL 提供服务。
 
 | 默认目录 | 数据用途 | 清理与备份 |
 | --- | --- | --- |

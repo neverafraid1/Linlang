@@ -72,8 +72,6 @@ services:
       MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
       # 如需限制磁盘上的缩略图，取消下一行注释并按 MiB 设置上限
       # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
-      # 可选的共享媒体详情二级缓存
-      # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - /path/to/your/media:/media:ro   # 宿主机媒体目录（只读挂载；网盘挂载建议改为 :ro,rslave）
       - type: bind
@@ -92,9 +90,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      # 启用下方 Redis 服务时取消这两行注释
-      # redis:
-      #   condition: service_started
     restart: unless-stopped
 
   db:
@@ -112,20 +107,11 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 启用 Redis 时取消下方整段注释，并同步启用 app 的 REDIS_URL 和 depends_on.redis
-  # redis:
-  #   container_name: linlang-redis
-  #   image: redis:8-alpine
-  #   environment:
-  #     <<: *common-env
-  #   command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
-  #   restart: unless-stopped
-
 volumes:
   linlang-postgres19-data:
 ```
 
-单实例可供多用户同时访问，默认使用 PostgreSQL 和进程内缓存。媒体缓存默认总量 64 MiB、单项 512 KiB，同时受条目数限制。可选 Redis 只缓存可在用户间共享的默认媒体详情。渲染缩略图的磁盘空间可另设上限，详见[缓存配置](docs/guide/deployment.md#缓存与持久化图片)。
+单实例可供多用户同时访问，默认使用 PostgreSQL 和进程内缓存。媒体缓存默认总量 64 MiB、单项 512 KiB，同时受条目数限制。渲染缩略图的磁盘空间可另设上限，详见[缓存配置](docs/guide/deployment.md#缓存与持久化图片)。
 
 ### 2. 启动与初始化
 
@@ -202,7 +188,7 @@ docker compose pull && docker compose up -d
 
 ### 4. 数据库与日常更新
 - **更新切勿执行 `docker compose down -v`**，该命令会删除 PostgreSQL 数据卷。兼容版本升级使用 `docker compose pull && docker compose up -d`。
-- v1 [备份归档](docs/backup-and-restore.md)按数据库导出时的同一快照，收录清单中引用的受管原图和章节图。可再生的缩略图和 Redis 缓存不打包，原始媒体文件需另行备份。
+- v1 [备份归档](docs/backup-and-restore.md)按数据库导出时的同一快照，收录清单中引用的受管原图、章节图和受管字幕。可再生的缩略图缓存不打包，原始媒体文件需另行备份。
 - **升级数据库大版本前先做完整备份**：PostgreSQL 数据卷不跨主版本兼容，升级镜像前请先在 **「系统 → 备份与恢复」** 导出完整归档留底。
 - 在隔离库中核对目录查询的字段、索引和扫描范围，参见 [PG19 目录 SQL 与执行计划回归](docs/pg19-query-plans.md)。
 

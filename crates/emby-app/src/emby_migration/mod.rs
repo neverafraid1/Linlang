@@ -108,13 +108,13 @@ const MAX_SOURCE_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const PREVIEW_IMAGE_SIZE: u32 = 96;
 #[doc(hidden)]
 pub const MAX_PREVIEW_IMAGE_BYTES: usize = 512 * 1024;
-const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,DateCreated,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
+const SOURCE_ITEM_FIELDS: &str = "Path,ParentId,SeriesId,SeriesName,SeasonName,ProviderIds,Overview,Taglines,OriginalTitle,SortName,ForcedSortName,DateCreated,PremiereDate,EndDate,ProductionYear,ProductionLocations,CommunityRating,CriticRating,OfficialRating,Status,AirDays,AirTime,RunTimeTicks,IndexNumber,IndexNumberEnd,ParentIndexNumber,People,Genres,Studios,Tags,ExternalUrls,RemoteTrailers,LockedFields,MediaSources,MediaStreams,Chapters,Width,Height,Size,Container,ImageTags,BackdropImageTags";
 const SOURCE_PERSON_FIELDS: &str =
     "ProviderIds,Overview,ExternalUrls,ImageTags,DateCreated,PremiereDate,ProductionLocations";
 const SOURCE_COLLECTION_FIELDS: &str =
     "ProviderIds,Overview,LockedFields,ImageTags,BackdropImageTags";
 const SOURCE_COLLECTION_MEMBER_FIELDS: &str =
-    "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber";
+    "Path,ProviderIds,SeriesId,ParentIndexNumber,IndexNumber,IndexNumberEnd";
 
 mod artwork;
 mod client;
@@ -568,6 +568,13 @@ pub async fn start_import_job(
         let (cancel_rx, _cancel_guard) = supervisor_state
             .jobs
             .register_job_cancellation(format!("import:{job_id}"));
+        if let Err(error) =
+            emby_db::repo::resource_ids::verify_public_resource_ids_integrity(&supervisor_state.db)
+                .await
+        {
+            let _ = created.send(Err(error));
+            return;
+        }
         if let Err(error) = import_jobs::create_with_id(
             &supervisor_state.db,
             job_id,
@@ -588,20 +595,22 @@ pub async fn start_import_job(
             job_id,
             cancel_rx,
         ));
-        if let Err(join_err) = handle.await {
-            let reason = if join_err.is_panic() {
-                "后台导入任务发生异常中止"
-            } else {
-                "后台导入任务被取消"
-            };
-            tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
-            fail_job_and_broadcast(&supervisor_state, job_id, reason).await;
-        }
-        // Single authoritative invalidation covering normal completion,
-        // cancellation, terminal error, and worker panic without duplicating
-        // cache clears on the happy path.
-        supervisor_state.invalidate_all_visible_library_ids().await;
-        supervisor_state.media_cache.clear_media_resource_kinds();
+        let outcome = match handle.await {
+            Ok(outcome) => outcome,
+            Err(join_err) => {
+                let reason = if join_err.is_panic() {
+                    "后台导入任务发生异常中止"
+                } else {
+                    "后台导入任务被取消"
+                };
+                tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
+                WorkerOutcome::Fatal(reason.into())
+            }
+        };
+        // Single authoritative supervisor settlement: invalidate caches FIRST,
+        // and THEN persist terminal DB state and broadcast WS `Done=true` across
+        // normal completion, cancellation, error, and worker panic.
+        settle_import_job(&supervisor_state, job_id, outcome).await;
     })?;
     acknowledgement.await.map_err(|_| {
         AppError::InternalError(

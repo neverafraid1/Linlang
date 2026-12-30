@@ -2,9 +2,10 @@
 //! polymorphic kind caching.
 //!
 //! All externally addressable Emby media resources (`media_versions`,
-//! `libraries`, `playlists`, `collections`, `people`, `taxonomy_items`) draw
-//! primary keys directly from `emby_public_media_id_seq` (`START WITH 10`),
-//! eliminating the historical `UUID <-> public_id` translation middleware.
+//! `libraries`, `playlists`, `collections`, `people`, `taxonomy_items`,
+//! `external_list_items`) draw primary keys directly from
+//! `emby_public_media_id_seq` (`START WITH 10`), eliminating the historical
+//! `UUID <-> public_id` translation middleware.
 
 use crate::error::{AppError, AppResult};
 #[derive(Clone)]
@@ -58,9 +59,10 @@ pub fn parse_optional_parent_id(raw: Option<&str>) -> AppResult<Option<i64>> {
 }
 
 /// Resolves and caches the owning resource kind for a positive non-system
-/// media ID so polymorphic endpoints (`/Users/{u}/Items/{id}`,
-/// `/Items/{id}/Images/{type}`, `DELETE /Items/{id}`) can dispatch directly
-/// without probing unrelated tables on every request.
+/// media ID so read-only polymorphic endpoints (`/Users/{u}/Items/{id}`,
+/// `/Items/{id}/Images/{type}`) can dispatch directly without probing unrelated
+/// tables on every request. Destructive paths (`DELETE /Items/{id}` and delete
+/// preview) bypass this cache and resolve authoritatively against PostgreSQL.
 pub async fn resolve_media_resource_kind_cached(
     state: &ResourceLookup,
     id: i64,
@@ -86,8 +88,8 @@ pub(crate) async fn resource_kind(
 }
 
 /// Parses and verifies that `token` refers to a `MediaVersion` row (rejecting
-/// libraries, playlists, collections, people, and genres even though all share
-/// one monotonic sequence).
+/// libraries, playlists, collections, people, genres, and external list items
+/// even though all share one monotonic sequence).
 pub async fn resolve_media_item_id_cached(
     state: &ResourceLookup,
     token: &str,

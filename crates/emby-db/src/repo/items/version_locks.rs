@@ -430,6 +430,7 @@ pub(super) async fn create_provisional_entity_with_hints(
         EntCol::TvParentId,
         EntCol::TvParentType,
         EntCol::IndexNumber,
+        EntCol::IndexNumberEnd,
         EntCol::ObservedSeasonNumber,
         EntCol::IsFolder,
         EntCol::LibraryId,

@@ -233,6 +233,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
             false,
             offset,
             1,
+            Default::default(),
         )
         .await?;
         assert_eq!(page.total_count, 1);
@@ -319,15 +320,36 @@ async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Resu
             1
         );
         for descending in [false, true] {
-            let rows =
-                taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 2).await?;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].identity_key, "a");
-            assert_eq!(rows[0].name, "Irmak");
+            for skip_total_count in [false, true] {
+                let page = taxonomy::list_person_page_fast(
+                    &pool,
+                    libraries,
+                    descending,
+                    0,
+                    2,
+                    emby_db::repo::people::PersonListFields {
+                        skip_total_count,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                assert_eq!(page.total_count, i64::from(!skip_total_count));
+                assert_eq!(page.items.len(), 1);
+                assert_eq!(page.items[0].identity_key, "a");
+                assert_eq!(page.items[0].name, "Irmak");
+            }
             assert!(
-                taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 1, 1)
-                    .await?
-                    .is_empty()
+                taxonomy::list_person_page_fast(
+                    &pool,
+                    libraries,
+                    descending,
+                    1,
+                    1,
+                    Default::default()
+                )
+                .await?
+                .items
+                .is_empty()
             );
         }
         Ok(())
@@ -355,14 +377,16 @@ async fn fast_person_pages_keep_distinct_turkish_names_with_the_same_ascii_sort_
             (true, [("b", "irmak"), ("a", "Irmak")]),
         ] {
             for (start, (key, name)) in expected.into_iter().enumerate() {
-                let rows = taxonomy::list_person_rows_page_fast(
+                let rows = taxonomy::list_person_page_fast(
                     &pool,
                     libraries,
                     descending,
                     start as i64,
                     1,
+                    Default::default(),
                 )
-                .await?;
+                .await?
+                .items;
                 assert_eq!(rows[0].name, name);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].identity_key, key);
@@ -412,8 +436,16 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
         (false, ["a1", "a2", "b2"], ["Alice", "bravo", "Charlie"]),
         (true, ["b2", "a2", "a1"], ["Charlie", "bravo", "Alice"]),
     ] {
-        let rows =
-            taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 0, 10).await?;
+        let rows = taxonomy::list_person_page_fast(
+            &pool,
+            libraries,
+            descending,
+            0,
+            10,
+            Default::default(),
+        )
+        .await?
+        .items;
         assert_eq!(
             rows.iter()
                 .map(|r| r.identity_key.as_str())
@@ -425,8 +457,9 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
             names
         );
         assert_eq!(
-            taxonomy::list_person_rows_page_fast(&pool, libraries, descending, 1, 1)
+            taxonomy::list_person_page_fast(&pool, libraries, descending, 1, 1, Default::default())
                 .await?
+                .items
                 .into_iter()
                 .map(|r| r.name)
                 .collect::<Vec<_>>(),

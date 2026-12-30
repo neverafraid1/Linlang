@@ -24,7 +24,7 @@ pub async fn next_up_episode_rows(
         start_index,
         limit,
         include_total_count,
-        false,
+        Default::default(),
     )
     .await
 }
@@ -40,7 +40,7 @@ pub async fn next_up_episode_rows_projected(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-    lite_projection: bool,
+    fields: emby_db::repo::items::MediaItemFields,
 ) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     // Emby only populates this feed for an explicitly selected series. It starts
     // after the most recently played regular episode; timestamps rounded to the
@@ -56,7 +56,7 @@ pub async fn next_up_episode_rows_projected(
         start_index,
         limit,
         include_total_count,
-        lite_projection,
+        fields,
     )
     .await
 }
@@ -109,7 +109,7 @@ pub async fn next_up_global_scoped_episode_rows(
         start_index,
         limit,
         include_total_count,
-        false,
+        Default::default(),
     )
     .await
 }
@@ -125,7 +125,7 @@ pub async fn next_up_global_scoped_episode_rows_projected(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-    lite_projection: bool,
+    fields: emby_db::repo::items::MediaItemFields,
 ) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     emby_db::repo::items::get_next_up_global_scoped_projected(
         pool,
@@ -138,7 +138,7 @@ pub async fn next_up_global_scoped_episode_rows_projected(
         start_index,
         limit,
         include_total_count,
-        lite_projection,
+        fields,
     )
     .await
 }
@@ -150,7 +150,7 @@ pub struct ResumePage<'a> {
     pub start: i64,
     pub limit: i64,
     pub enable_total_record_count: Option<bool>,
-    pub lite_projection: bool,
+    pub fields: emby_db::repo::items::MediaItemFields,
 }
 
 pub async fn resume_item_page(
@@ -170,7 +170,7 @@ pub async fn resume_item_page(
         access.policy_inclusive(),
         page.start,
         page.limit,
-        page.lite_projection,
+        page.fields,
     )
     .await?;
     let total = if page.enable_total_record_count == Some(false) {

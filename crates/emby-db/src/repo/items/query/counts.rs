@@ -1,5 +1,5 @@
-//! Search window totals, exact live aggregates.
-use super::{ItemQuery, QueryPlan};
+//! Filtered page totals and exact live aggregates.
+use super::{ItemQuery, QueryPlan, filters};
 use crate::error::DbResult;
 use crate::{
     orm::{fetch_optional_value, orm_err},
@@ -13,9 +13,10 @@ use sea_orm::{
 pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
     !q.skip_total_count
         && effective_limit != Some(0)
-        && q.name_contains
-            .as_deref()
-            .is_some_and(|term| !term.trim().is_empty())
+        && (q.name_contains.as_deref().is_some_and(|term| !term.trim().is_empty())
+            // Both page and count would otherwise probe the same TV folders.
+            || (q.user_id.is_some() && q.is_played.is_some()
+                && filters::item_query_can_include_tv_folder(q)))
 }
 
 async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
@@ -61,7 +62,7 @@ mod unit_tests {
     use super::*;
 
     #[test]
-    fn window_total_count_targets_non_empty_search_queries_only() {
+    fn window_total_count_shares_search_and_folder_playback_filters() {
         let mut query = ItemQuery::default();
         assert!(!should_use_window_total_count(&query, Some(30)));
 
@@ -75,5 +76,17 @@ mod unit_tests {
 
         query.skip_total_count = true;
         assert!(!should_use_window_total_count(&query, Some(30)));
+
+        let mut played = ItemQuery {
+            user_id: Some(uuid::Uuid::nil()),
+            is_played: Some(false),
+            item_types: Some(vec!["Movie".into(), "Series".into()]),
+            ..Default::default()
+        };
+        assert!(should_use_window_total_count(&played, Some(20)));
+        played.is_played = Some(true);
+        assert!(should_use_window_total_count(&played, Some(20)));
+        played.exclude_item_types = Some(vec!["Series".into()]);
+        assert!(!should_use_window_total_count(&played, Some(20)));
     }
 }

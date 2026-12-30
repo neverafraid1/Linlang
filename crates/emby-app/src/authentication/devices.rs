@@ -1,7 +1,7 @@
 //! Device registration reads and revocation.
 use crate::{AppResult, runtime::SessionRegistry, sessions::SessionUpdates};
 use emby_catalog::presentation::emby_date;
-pub use emby_db::repo::devices::DeviceChange;
+use emby_db::repo::devices;
 use emby_media::transcode::TranscodeManager;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -112,12 +112,11 @@ pub async fn list(
     (start, page_limit, reports_total): (usize, usize, bool),
 ) -> AppResult<Value> {
     let total_count = if reports_total {
-        emby_db::repo::devices::count_all(&state.db).await?.max(0) as usize
+        devices::count_all(&state.db).await?.max(0) as usize
     } else {
         0
     };
-    let rows =
-        emby_db::repo::devices::list_page(&state.db, start as i64, page_limit as i64).await?;
+    let rows = devices::list_page(&state.db, start as i64, page_limit as i64).await?;
 
     let items: Vec<Value> = rows.iter().map(device_row_json).collect();
     let total_record_count = if reports_total && start < total_count {
@@ -127,46 +126,134 @@ pub async fn list(
     };
     Ok(json!({ "Items": items, "TotalRecordCount": total_record_count }))
 }
+
+pub enum DeviceChange {
+    Rename(Option<String>),
+    Delete,
+}
+
 pub async fn change(state: Devices, id: String, action: DeviceChange) -> AppResult<bool> {
     state
         .jobs
         .clone()
         .run_owned(async move {
-            let deleting = matches!(action, DeviceChange::Delete);
-            let Some(reported_id) = emby_db::repo::devices::change(&state.db, &id, action).await?
-            else {
+            let Some(device) = devices::find_by_identifier(&state.db, &id).await? else {
                 return Ok(false);
             };
-            if deleting {
-                state
-                    .session_cache
-                    .remove_cached_device_sessions(&reported_id)
-                    .await;
-                state.transcode_manager.cancel_by_device(&reported_id);
-                state
-                    .session_cache
-                    .remove_cached_device_disabled(&reported_id)
-                    .await;
+            match action {
+                DeviceChange::Rename(name) => {
+                    let changed = devices::rename(&state.db, device.internal_id, name).await?;
+                    if changed {
+                        state.updates.invalidate();
+                    }
+                    Ok(changed)
+                }
+                DeviceChange::Delete => {
+                    let tx = emby_db::begin_tx(&state.db).await?;
+                    if !devices::delete_tx(&tx, &device).await? {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
+                    finish_delete(&state, &device.id, tx.commit().await).await
+                }
             }
-            state.updates.invalidate();
-            Ok(true)
         })
         .await
+}
+
+// A lost COMMIT acknowledgement must not leave credentials or sockets live.
+// This is reached only after deleting the exact registration and its sessions.
+async fn finish_delete(
+    state: &Devices,
+    reported_id: &str,
+    commit: emby_db::DbResult<()>,
+) -> AppResult<bool> {
+    state
+        .session_cache
+        .remove_cached_device_sessions(reported_id);
+    state.transcode_manager.cancel_by_device(reported_id);
+    state
+        .session_cache
+        .remove_cached_device_disabled(reported_id)
+        .await;
+    state.updates.invalidate();
+    commit?;
+    Ok(true)
 }
 
 pub struct Options {
     pub custom_name: Option<String>,
 }
 pub async fn options(state: &Devices, id: &str) -> AppResult<Option<Options>> {
-    Ok(emby_db::repo::devices::find_by_identifier(&state.db, id)
+    Ok(devices::find_by_identifier(&state.db, id)
         .await?
         .map(|row| Options {
             custom_name: row.custom_name,
         }))
 }
 pub async fn info(state: &Devices, id: &str) -> AppResult<Option<Value>> {
-    match emby_db::repo::devices::find_by_identifier(&state.db, id).await? {
+    match devices::find_by_identifier(&state.db, id).await? {
         Some(row) => Ok(Some(device_row_json(&row))),
         None => session_device_info(state, id).await,
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn lost_delete_ack_revokes_only_the_resolved_device_and_preserves_the_error() {
+    use crate::{authentication::AuthenticatedUser, runtime::SessionCache};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let state = crate::runtime::tests::test_state().devices(
+        Arc::default(),
+        Arc::new(TranscodeManager::new("ffmpeg", std::env::temp_dir())),
+    );
+    let cache = &state.session_cache;
+    let user_id = uuid::Uuid::new_v4();
+    for id in ["tv", "phone"] {
+        cache.cache_device_disabled(id.into(), false).await;
+        cache
+            .cache_session(
+                id.into(),
+                SessionCache {
+                    session_id: id.into(),
+                    user_id,
+                    user_name: None,
+                    device_id: id.into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+            )
+            .await;
+    }
+    let socket = |id: &str| {
+        let auth = AuthenticatedUser {
+            user_id,
+            user_name: None,
+            device_id: id.into(),
+            token: id.into(),
+            is_admin: false,
+            is_api_key: false,
+            client_name: None,
+            session_id: id.into(),
+        };
+        cache.register_ws_connection(id.into(), &auth, id).1
+    };
+    let mut tv = socket("tv");
+    let mut phone = socket("phone");
+    let failure = emby_db::DbError::IoError(std::io::ErrorKind::ConnectionReset.into());
+    let result = finish_delete(&state, "tv", Err(failure)).await;
+    assert!(matches!(
+        result,
+        Err(crate::AppError::IoError(e)) if e.kind() == std::io::ErrorKind::ConnectionReset
+    ));
+    assert!(cache.cached_session("tv").await.is_none());
+    assert_eq!(cache.cached_device_disabled("tv").await, None);
+    assert_eq!(tv.try_recv(), Err(TryRecvError::Closed));
+    assert!(cache.cached_session("phone").await.is_some());
+    assert_eq!(cache.cached_device_disabled("phone").await, Some(false));
+    assert_eq!(phone.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(state.updates.generation(), 1);
 }

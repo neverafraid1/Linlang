@@ -12,6 +12,26 @@ use emby_media::{
 };
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
+
+tokio::task_local! {
+    /// Optional correlation ID for work spawned by a request. This
+    /// carries no request data and exists only in test-support builds.
+    pub static JOB_ORIGIN: Uuid;
+}
+
+/// Keep nested workers attached to their initiating request. A long-lived
+/// queue consumer is independent and must not inherit the producer's ID.
+pub(crate) fn spawn_job<F>(work: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match JOB_ORIGIN.try_with(|id| *id) {
+        Ok(id) => tokio::spawn(JOB_ORIGIN.scope(id, work)),
+        Err(_) => tokio::spawn(work),
+    }
+}
+
 impl ServiceFactory {
     pub fn isolated(config: AppConfig) -> AppResult<Self> {
         let pool =

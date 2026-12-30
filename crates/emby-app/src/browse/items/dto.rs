@@ -1,6 +1,5 @@
 //! Emby item projection exports used by the item routes.
 
-pub(super) use crate::browse::rows_to_list_dtos_off_thread;
 pub use emby_catalog::item_dto::row_to_dto_with_server_id;
 #[cfg(test)]
 pub(super) use emby_catalog::item_dto::{

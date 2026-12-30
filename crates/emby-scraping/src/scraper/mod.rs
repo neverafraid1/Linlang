@@ -32,7 +32,7 @@ use emby_db::repo::{
         find_scraped_episode_by_hierarchy,
     },
     people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
-    scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error},
+    scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error, scrape_target},
 };
 use emby_metadata::images::{StoredImageBlob, download_image};
 use emby_metadata::merge::{
@@ -269,14 +269,14 @@ async fn scrape_version(
         ..
     } = request;
     let item_id = *version_id;
-    let initial_row = match emby_db::repo::items::get_by_id(pool, item_id).await? {
+    let initial_row = match scrape_target(pool, item_id).await? {
         Some(row) => row,
         None => {
             debug!(item_id = %item_id, name = %name, "Skipping scrape for missing media version");
             return Ok(ScrapeOutcome::NoMatch);
         }
     };
-    if initial_row.is_locked() {
+    if initial_row.is_locked {
         info!(
             item_id = %item_id,
             name = %name,

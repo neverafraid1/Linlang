@@ -467,11 +467,7 @@ async fn serve_external_list_item_image(
         Ok(ExternalArtwork::Remote(url, tag)) => (url, tag),
         Err(e) => return Some(ApiError::from(e).into_response()),
     };
-    let cache_control = if q.matches_current_tag(&tag) {
-        IMAGE_CACHE_CONTROL_IMMUTABLE
-    } else {
-        "public, max-age=86400"
-    };
+    let cache_control = image_cache_control_for_query(q, &tag);
     if let Some(not_modified) =
         not_modified_image_response_with_cache_control(request_headers, &tag, cache_control)
     {

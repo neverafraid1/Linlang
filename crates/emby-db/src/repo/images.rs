@@ -1259,6 +1259,12 @@ pub async fn get_user_image_path_and_tag(
         .map_err(orm_err)
 }
 
+pub(super) fn primary_user_image() -> Condition {
+    Condition::all()
+        .add(UserCol::ImageType.is_in(["Primary", "primary"]))
+        .add(UserCol::ImageIndex.eq(0))
+}
+
 pub async fn list_user_primary_images(
     pool: &PgPool,
     user_ids: &[Uuid],
@@ -1268,8 +1274,7 @@ pub async fn list_user_primary_images(
     }
     UserImages::find()
         .filter(col_eq_any(UserCol::UserId, user_ids.to_vec()))
-        .filter(UserCol::ImageType.is_in(["Primary", "primary"]))
-        .filter(UserCol::ImageIndex.eq(0))
+        .filter(primary_user_image())
         .into_partial_model::<UserPrimaryImageQueryRow>()
         .all(&orm_db(pool))
         .await
@@ -1359,7 +1364,40 @@ pub async fn delete_user_images(
 /// List every cached artwork path currently referenced by `images`, `user_images`,
 /// or `people` for periodic orphaned-cache pruning.
 pub async fn list_all_referenced_paths(pool: &PgPool) -> DbResult<Vec<String>> {
+    referenced_paths_on(&orm_db(pool)).await
+}
+
+async fn referenced_paths_on(db: &impl ConnectionTrait) -> DbResult<Vec<String>> {
+    string_column(
+        db.query_all(&referenced_paths_query())
+            .await
+            .map_err(orm_err)?,
+    )
+}
+
+/// Probe one managed original without loading the catalog at startup.
+pub async fn first_artwork_below(
+    pool: &PgPool,
+    directories: &[String],
+) -> DbResult<Option<String>> {
+    if directories.is_empty() {
+        return Ok(None);
+    }
+    let mut paths = Condition::any();
+    for dir in directories {
+        paths = paths.add(Expr::col(Col::Path).like(crate::repo::directory_like_pattern(dir)));
+    }
     let query = Query::select()
+        .column(Col::Path)
+        .from_subquery(referenced_paths_query(), "artwork")
+        .cond_where(paths)
+        .limit(1)
+        .take();
+    crate::orm::fetch_optional_value(&orm_db(pool), &query).await
+}
+
+fn referenced_paths_query() -> sea_orm::sea_query::SelectStatement {
+    Query::select()
         .column(Col::Path)
         .from(Images)
         .union(
@@ -1379,8 +1417,74 @@ pub async fn list_all_referenced_paths(pool: &PgPool) -> DbResult<Vec<String>> {
                 .and_where(Expr::cust("people.image_path <> ''"))
                 .to_owned(),
         )
-        .to_owned();
-    string_column(orm_db(pool).query_all(&query).await.map_err(orm_err)?)
+        .to_owned()
+}
+
+/// References required alongside a logical dump. A chapter image belongs to
+/// one physical version and is recorded in its chapter JSON, outside images.
+#[derive(Default)]
+pub struct BackupImagePaths {
+    pub originals: Vec<String>,
+    /// (physical item ID, exact path) from the same snapshot as the dump.
+    pub chapters: Vec<(i64, String)>,
+}
+
+async fn backup_image_paths_on(db: &impl ConnectionTrait) -> DbResult<BackupImagePaths> {
+    let originals = referenced_paths_on(db).await?;
+    let chapters = crate::orm::fetch_values(
+        db,
+        Query::select()
+            .column(VerCol::Id)
+            .expr(Expr::cust(
+                "jsonb_path_query(chapters, '$[*].ImagePath ? (@ != null)') #>> '{}'",
+            ))
+            .from(MediaVersions)
+            .and_where(Expr::cust("chapters <> '[]'::jsonb")),
+    )
+    .await?;
+    Ok(BackupImagePaths {
+        originals,
+        chapters,
+    })
+}
+
+/// Called in the restore maintenance window, before replacing live files.
+pub async fn restored_image_paths(pool: &PgPool) -> DbResult<BackupImagePaths> {
+    backup_image_paths_on(&orm_db(pool)).await
+}
+
+/// Keep the exported PostgreSQL snapshot importable until pg_dump exits.
+pub struct BackupSnapshot {
+    tx: crate::DbTransaction,
+    name: String,
+}
+
+impl BackupSnapshot {
+    pub async fn export(pool: &PgPool) -> DbResult<Self> {
+        let tx = crate::begin_tx(pool).await?;
+        // arch-guard: allow-raw-sql(PostgreSQL snapshot must remain stable across pg_dump and reference queries)
+        tx.conn()
+            .execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(orm_err)?;
+        let name = crate::orm::fetch_optional_value(
+            tx.conn(),
+            Query::select().expr(Expr::cust("pg_export_snapshot()")),
+        )
+        .await?
+        .ok_or_else(|| DbError::InternalError("Missing backup snapshot identifier".into()))?;
+        Ok(Self { tx, name })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub async fn finish(self) -> DbResult<BackupImagePaths> {
+        let paths = backup_image_paths_on(self.tx.conn()).await?;
+        self.tx.commit().await?;
+        Ok(paths)
+    }
 }
 
 /// List every live `media_versions.id` for daily orphaned cache-directory

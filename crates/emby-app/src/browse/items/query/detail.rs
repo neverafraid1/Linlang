@@ -3,10 +3,10 @@ use emby_catalog::{
     detail::{
         DetailContext, ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload,
         dto_with_playable_versions, item_detail_payload, local_user_item_detail_cache_key,
-        supports_shared_item_detail_cache, user_item_detail_cache_key,
+        supports_shared_item_detail_cache,
     },
     tv_metadata::{attach_tv_counts, attach_tv_folder_metadata},
-    user_data::attach_user_data_for_item_id,
+    user_data::attach_user_data_for_content_id,
 };
 
 #[derive(Deserialize, Default)]
@@ -108,16 +108,12 @@ pub async fn get_user_item(
             return crate::browse::encode(genre);
         }
     };
-    // The shared DTO also uses this row. Carry both the global catalog epoch
+    // Carry both the global catalog epoch
     // and the user-scoped media epoch through access checks, single-flight
     // locks, and both levels of cache fills.
     let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let cache_epoch = user_cache_epoch.0;
-    let row = emby_db::repo::items::get_by_id(pool, item_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    require_item_row_access_with_context(state.catalog_access(), &access, &row).await?;
     let detail = DetailContext {
         db: pool,
         media_cache: &state.media_cache,
@@ -125,78 +121,106 @@ pub async fn get_user_item(
         probes: &state.probes,
         policy: access.visibility_policy(),
     };
-    let mut user_cache_key = user_item_detail_cache_key(item_id);
+
     let mut local_user_cache_key = local_user_item_detail_cache_key(user_id, item_id);
     if let Some(fields) = requested_fields {
         let suffix = format!(
             ":fields={}",
             hex::encode(sha2::Sha256::digest(fields.as_bytes()))
         );
-        user_cache_key.push_str(&suffix);
+
         local_user_cache_key.push_str(&suffix);
     }
+    let visible_identity = || async {
+        emby_db::repo::items::visible_version_identity(
+            pool,
+            item_id,
+            &access.visible_library_ids,
+            detail.policy,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))
+    };
     state
         .media_cache
         .user_media_bytes(
-            user_id,
-            Some(item_id),
-            &user_cache_key,
             &local_user_cache_key,
             user_cache_epoch,
             ITEM_DETAIL_USER_CACHE_TTL,
-            usize::MAX,
+            async { visible_identity().await.map(|_| ()) },
             |error| AppError::InternalError(format!("Cannot encode media response: {error}")),
             || async {
                 let downloads_allowed = access.can_download;
-                let payload = if requested_fields.is_none()
-                    && supports_shared_item_detail_cache(&row.r#type, detail.policy)
-                {
-                    let mut payload = item_detail_payload(&detail, cache_epoch, row).await?;
-                    attach_user_data_to_detail_payload(
-                        &detail,
-                        &mut payload,
-                        user_id,
-                        item_id,
-                        downloads_allowed,
-                    )
-                    .await?;
-                    payload
-                } else {
-                    // Series/Season, explicit `Fields=` requests, and other non-shared-cached
-                    // item types build their DTO once, attach user data + per-user TV folder
-                    // counts directly on the typed struct, and project to JSON in a single pass.
-                    let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
-                    let mut dto =
-                        dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
-                    attach_tv_folder_metadata(pool, std::slice::from_mut(&mut dto), detail.policy)
-                        .await?;
-                    attach_user_data_for_item_id(
-                        pool,
-                        &mut dto,
-                        user_id,
-                        item_id,
-                        downloads_allowed,
-                    )
-                    .await?;
-                    if is_tv_folder {
-                        attach_tv_counts(
-                            pool,
-                            std::slice::from_mut(&mut dto),
-                            user_id,
-                            detail.policy,
+                // Tags and ratings may change without changing content_id. For
+                // restricted viewers the projection below must enforce policy
+                // in the same statement that reads the actual metadata.
+                if requested_fields.is_none() && !detail.policy.is_restricted() {
+                    let (content_id, kind) = visible_identity().await?;
+                    if supports_shared_item_detail_cache(&kind) {
+                        let mut payload = item_detail_payload(
+                            &detail,
+                            cache_epoch,
+                            item_id,
+                            content_id,
+                            &kind,
+                            &access.visible_library_ids,
                         )
                         .await?;
+                        attach_user_data_to_detail_payload(
+                            &detail,
+                            &mut payload,
+                            user_id,
+                            content_id,
+                            downloads_allowed,
+                        )
+                        .await?;
+                        return Ok(payload);
                     }
-                    project_item_dto_with_image_options(
-                        dto,
-                        ItemProjection::Detail,
-                        requested_fields,
-                        None,
-                        None,
-                        None,
-                    )
-                };
-                Ok(payload)
+                }
+                let row = emby_db::repo::items::get_visible_by_ids_projected(
+                    pool,
+                    &[item_id],
+                    Default::default(),
+                    detail.policy,
+                )
+                .await?
+                .pop()
+                .filter(|row| access.visible_library_ids.contains(&row.library_id))
+                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+                let content_id = row.content_id;
+                // Series/Season, explicit `Fields=` requests, and other non-shared-cached
+                // item types build their DTO once, attach user data + per-user TV folder
+                // counts directly on the typed struct, and project to JSON in a single pass.
+                let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
+                let mut dto =
+                    dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
+                attach_tv_folder_metadata(
+                    pool,
+                    detail.media_cache,
+                    std::slice::from_mut(&mut dto),
+                    detail.policy,
+                )
+                .await?;
+                attach_user_data_for_content_id(
+                    pool,
+                    &mut dto,
+                    user_id,
+                    content_id,
+                    downloads_allowed,
+                )
+                .await?;
+                if is_tv_folder {
+                    attach_tv_counts(pool, std::slice::from_mut(&mut dto), user_id, detail.policy)
+                        .await?;
+                }
+                Ok(project_item_dto_with_image_options(
+                    dto,
+                    ItemProjection::Detail,
+                    requested_fields,
+                    None,
+                    None,
+                    None,
+                ))
             },
         )
         .await

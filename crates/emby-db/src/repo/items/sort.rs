@@ -2,7 +2,7 @@
 
 use sea_orm::sea_query::{Alias, Expr, NullOrdering, Order, SelectStatement, SimpleExpr};
 
-use super::PARENTAL_RATING_VALUE_SQL;
+use super::{ItemQuery, PARENTAL_RATING_VALUE_SQL};
 pub(super) use crate::repo::pagination::{SortDirection, SortKey, SortSpec};
 
 impl SortDirection {
@@ -14,124 +14,110 @@ impl SortDirection {
     }
 }
 
+/// Match the catalog B-trees, including the fallback for absent sort labels.
+pub(super) fn sort_name_sql(use_pinyin_sort: bool) -> &'static str {
+    if use_pinyin_sort {
+        "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
+    } else {
+        "LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), BTRIM(media_items.name)))"
+    }
+}
+
 impl SortSpec {
     /// Expands this spec into concrete SQL sort terms for `query_items`.
     pub(super) fn sql_terms(
         &self,
         has_user_data_join: bool,
-        use_pinyin_sort: bool,
+        query: &ItemQuery,
     ) -> Vec<SqlSortTerm> {
-        let sort_name_expr = if use_pinyin_sort {
-            "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
-        } else {
-            "media_items.sort_name"
-        };
+        let sort_name_expr = sort_name_sql(query.enable_pinyin_sort);
         let mut terms = Vec::with_capacity(self.clauses.len());
         for clause in &self.clauses {
-            match clause.key {
-                SortKey::SortName => {
-                    if use_pinyin_sort {
-                        terms.push(SqlSortTerm::computed(sort_name_expr, clause.direction));
-                    } else {
-                        terms.push(SqlSortTerm::column("media_items.sort_name", clause.direction));
-                    }
+            let term = match clause.key {
+                SortKey::SortName => SqlSortTerm::computed(sort_name_expr, clause.direction),
+                SortKey::Name => SqlSortTerm::not_null_column("media_items.name", clause.direction),
+                SortKey::DateCreated => {
+                    SqlSortTerm::not_null_column("media_items.date_created", clause.direction)
                 }
-                SortKey::Name => {
-                    terms.push(SqlSortTerm::not_null_column("media_items.name", clause.direction))
-                }
-                SortKey::DateCreated => terms.push(SqlSortTerm::not_null_column(
-                    "media_items.date_created",
-                    clause.direction,
-                )),
-                SortKey::DateModified => terms.push(SqlSortTerm::computed(
+                SortKey::DateModified => SqlSortTerm::computed(
                     "GREATEST(media_items.date_modified, version.date_modified)",
                     clause.direction,
-                )),
-                SortKey::DateLastContentAdded => {
-                    let expr = String::from(
-                        "CASE \
-                            WHEN media_items.type = 'Series' THEN COALESCE(\
-                                (SELECT ep.date_created FROM catalog_entries ep \
-                                 WHERE ep.series_entity_id = media_items.id AND ep.type = 'Episode' \
-                                 ORDER BY ep.date_created DESC LIMIT 1), \
-                                media_items.date_created) \
-                            WHEN media_items.type = 'Season' THEN COALESCE(\
-                                (SELECT ep.date_created FROM catalog_entries ep \
-                                 WHERE ep.season_entity_id = media_items.id AND ep.type = 'Episode' \
-                                 ORDER BY ep.date_created DESC LIMIT 1), \
-                                media_items.date_created) \
-                            ELSE media_items.date_created \
-                         END"
-                    );
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                ),
+                SortKey::DateLastContentAdded => SqlSortTerm::computed(
+                    "COALESCE(episode_dates.latest, media_items.date_created)",
+                    clause.direction,
+                ),
+                SortKey::PremiereDate => {
+                    SqlSortTerm::column("media_items.premiere_date", clause.direction)
                 }
-                SortKey::PremiereDate => terms.push(SqlSortTerm::column(
-                    "media_items.premiere_date",
-                    clause.direction,
-                )),
-                SortKey::ProductionYear => terms.push(SqlSortTerm::column(
-                    "media_items.production_year",
-                    clause.direction,
-                )),
-                SortKey::CommunityRating => terms.push(SqlSortTerm::column(
-                    "media_items.community_rating",
-                    clause.direction,
-                )),
-                SortKey::CriticRating => terms.push(SqlSortTerm::computed(
+                SortKey::ProductionYear => {
+                    SqlSortTerm::column("media_items.production_year", clause.direction)
+                }
+                SortKey::CommunityRating => {
+                    SqlSortTerm::column("media_items.community_rating", clause.direction)
+                }
+                SortKey::CriticRating => SqlSortTerm::computed(
                     "CASE WHEN NULLIF(BTRIM(media_items.extra_data->>'CriticRating'), '') ~ '^-?[0-9]+(\\.[0-9]+)?$' \
                      THEN (media_items.extra_data->>'CriticRating')::DOUBLE PRECISION ELSE NULL END",
                     clause.direction,
-                )),
-                SortKey::Runtime => terms.push(SqlSortTerm::column(
-                    "version.run_time_ticks",
-                    clause.direction,
-                )),
+                ),
+                SortKey::Runtime => SqlSortTerm::column("version.run_time_ticks", clause.direction),
                 SortKey::OfficialRating => {
                     let expr = format!(
                         "CASE WHEN NULLIF(BTRIM(media_items.official_rating), '') IS NULL \
                          THEN NULL ELSE ({PARENTAL_RATING_VALUE_SQL}) END"
                     );
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    SqlSortTerm::computed(expr, clause.direction)
                 }
-                SortKey::IsFolder => terms.push(SqlSortTerm::not_null_column(
-                    "media_items.is_folder",
+                SortKey::IsFolder => {
+                    SqlSortTerm::not_null_column("media_items.is_folder", clause.direction)
+                }
+                SortKey::IndexNumber => {
+                    SqlSortTerm::column("media_items.index_number", clause.direction)
+                }
+                SortKey::ParentIndexNumber => SqlSortTerm::column(
+                    format!("media_items.{}", query.parent_index_column()),
                     clause.direction,
-                )),
-                SortKey::IndexNumber => terms.push(SqlSortTerm::column(
-                    "media_items.index_number",
-                    clause.direction,
-                )),
-                SortKey::ParentIndexNumber => terms.push(SqlSortTerm::column(
-                    "media_items.parent_index_number",
-                    clause.direction,
-                )),
+                ),
                 SortKey::SeriesPresentation => {
-                    terms.push(SqlSortTerm::computed(
-                        "COALESCE(media_items.parent_index_number, media_items.index_number)",
-                        clause.direction,
-                    ));
+                    // Preserve each concrete key for other item types in UNION ALL.
+                    terms.push(
+                        SqlSortTerm::computed(
+                            format!(
+                                "COALESCE(media_items.{}, media_items.index_number)",
+                                query.parent_index_column()
+                            ),
+                            clause.direction,
+                        )
+                        .for_key(SortKey::ParentIndexNumber),
+                    );
                     terms.push(SqlSortTerm::computed(
                         "CASE WHEN media_items.type = 'Season' THEN 0 WHEN media_items.type = 'Episode' THEN 1 ELSE 2 END",
                         SortDirection::Ascending,
-                    ));
-                    terms.push(SqlSortTerm::column(
-                        "media_items.index_number",
-                        clause.direction,
-                    ));
-                    terms.push(SqlSortTerm::column(
-                        "media_items.sort_name",
-                        clause.direction,
-                    ));
+                    ).for_key(SortKey::SeriesPresentation));
+                    terms.push(
+                        SqlSortTerm::column("media_items.index_number", clause.direction)
+                            .for_key(SortKey::IndexNumber),
+                    );
+                    terms.push(
+                        SqlSortTerm::computed(sort_name_expr, clause.direction)
+                            .for_key(SortKey::SortName),
+                    );
+                    continue;
+                }
+                SortKey::SeriesSortName
+                    if !query.can_include_type("Episode") && !query.can_include_type("Season") =>
+                {
+                    SqlSortTerm::computed(sort_name_expr, clause.direction)
                 }
                 SortKey::SeriesSortName => {
-                    let expr = if use_pinyin_sort {
-                        "COALESCE((SELECT COALESCE(NULLIF(se.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(se.sort_name), ''), se.name))) \
-                                   FROM media_entities se WHERE se.id = media_items.series_entity_id), \
-                                  COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name))))"
-                    } else {
-                        "COALESCE((SELECT se.sort_name FROM media_entities se WHERE se.id = media_items.series_entity_id), media_items.sort_name)"
-                    };
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    let series = sort_name_expr.replace("media_items.", "se.");
+                    SqlSortTerm::computed(
+                        format!(
+                            "COALESCE((SELECT {series} FROM media_entities se WHERE se.id = media_items.series_entity_id), {sort_name_expr})"
+                        ),
+                        clause.direction,
+                    )
                 }
                 SortKey::DatePlayed => {
                     let expr = if has_user_data_join {
@@ -139,7 +125,7 @@ impl SortSpec {
                     } else {
                         "NULL::TIMESTAMPTZ"
                     };
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    SqlSortTerm::computed(expr, clause.direction)
                 }
                 SortKey::PlayCount => {
                     let expr = if has_user_data_join {
@@ -147,7 +133,7 @@ impl SortSpec {
                     } else {
                         "0"
                     };
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    SqlSortTerm::computed(expr, clause.direction)
                 }
                 SortKey::IsPlayed => {
                     // Emby sorts played items first on Ascending and unplayed first on Descending.
@@ -156,7 +142,7 @@ impl SortSpec {
                     } else {
                         "1"
                     };
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    SqlSortTerm::computed(expr, clause.direction)
                 }
                 SortKey::IsFavoriteOrLiked => {
                     let expr = if has_user_data_join {
@@ -164,10 +150,11 @@ impl SortSpec {
                     } else {
                         "FALSE"
                     };
-                    terms.push(SqlSortTerm::computed(expr, clause.direction));
+                    SqlSortTerm::computed(expr, clause.direction)
                 }
-                SortKey::Random => terms.push(SqlSortTerm::random()),
-            }
+                SortKey::Random => SqlSortTerm::random(),
+            };
+            terms.push(term.for_key(clause.key));
         }
         terms
     }
@@ -175,6 +162,8 @@ impl SortSpec {
 
 #[derive(Debug, Clone)]
 pub(super) struct SqlSortTerm {
+    /// None for repository-only order (e.g. explicit IDs and collection position).
+    pub key: Option<SortKey>,
     pub expr: String,
     pub direction: SortDirection,
     /// Plain table columns can be repeated directly in `ORDER BY` inside the
@@ -190,8 +179,14 @@ pub(super) struct SqlSortTerm {
 }
 
 impl SqlSortTerm {
+    fn for_key(mut self, key: SortKey) -> Self {
+        self.key = Some(key);
+        self
+    }
+
     pub(super) fn column(expr: impl Into<String>, direction: SortDirection) -> Self {
         Self {
+            key: None,
             expr: expr.into(),
             direction,
             is_plain_column: true,
@@ -202,6 +197,7 @@ impl SqlSortTerm {
 
     pub(super) fn not_null_column(expr: impl Into<String>, direction: SortDirection) -> Self {
         Self {
+            key: None,
             expr: expr.into(),
             direction,
             is_plain_column: true,
@@ -212,6 +208,7 @@ impl SqlSortTerm {
 
     fn computed(expr: impl Into<String>, direction: SortDirection) -> Self {
         Self {
+            key: None,
             expr: expr.into(),
             direction,
             is_plain_column: false,
@@ -222,6 +219,7 @@ impl SqlSortTerm {
 
     fn random() -> Self {
         Self {
+            key: None,
             expr: "RANDOM()".into(),
             direction: SortDirection::Ascending,
             is_plain_column: false,
@@ -292,7 +290,7 @@ pub(super) fn projected_sort_order_parts(
 
 #[cfg(test)]
 mod tests {
-    use super::{SortSpec, apply_projected_sort_orders};
+    use super::{ItemQuery, SortSpec, apply_projected_sort_orders};
     use sea_orm::{
         DbBackend,
         sea_query::{Alias, Expr, Query},
@@ -316,7 +314,8 @@ mod tests {
             ),
             ("Random", "Descending", "RANDOM() ASC"),
         ] {
-            let terms = SortSpec::parse(Some(key), Some(direction)).sql_terms(false, false);
+            let terms =
+                SortSpec::parse(Some(key), Some(direction)).sql_terms(false, &ItemQuery::default());
             let mut select = Query::select();
             select.column(Alias::new("id"));
             terms[0].apply_order_to_select(&mut select, Expr::cust(terms[0].expr.clone()));
@@ -328,9 +327,37 @@ mod tests {
     }
 
     #[test]
+    fn parent_and_series_order_only_consult_possible_ancestors() {
+        let spec = SortSpec::parse(
+            Some("ParentIndexNumber,SeriesPresentation,SeriesSortName"),
+            None,
+        );
+        let query = ItemQuery {
+            item_type: Some("Movie".into()),
+            ..Default::default()
+        };
+        let movies = spec.sql_terms(false, &query);
+        assert_eq!(movies[0].expr, "media_items.observed_season_number");
+        assert!(movies[1].expr.contains("observed_season_number"));
+        assert!(
+            movies
+                .iter()
+                .all(|term| !term.expr.contains("series_entity_id"))
+        );
+
+        let all = spec.sql_terms(false, &ItemQuery::default());
+        assert_eq!(all[0].expr, "media_items.parent_index_number");
+        assert!(all[1].expr.contains("parent_index_number"));
+        assert!(
+            all.iter()
+                .any(|term| term.expr.contains("series_entity_id"))
+        );
+    }
+
+    #[test]
     fn official_rating_orders_by_the_same_numeric_scale_as_policy_checks() {
         let spec = SortSpec::parse(Some("OfficialRating"), None);
-        let terms = spec.sql_terms(false, false);
+        let terms = spec.sql_terms(false, &ItemQuery::default());
         assert!(terms[0].expr.contains(super::PARENTAL_RATING_VALUE_SQL));
     }
 
@@ -340,7 +367,7 @@ mod tests {
             Some("DateCreated,PremiereDate"),
             Some("Descending,Ascending"),
         );
-        let terms = spec.sql_terms(false, false);
+        let terms = spec.sql_terms(false, &ItemQuery::default());
         for table in [None, Some(Alias::new("page"))] {
             let prefix = if table.is_some() { "page." } else { "" };
             let mut select = Query::select();

@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use emby_core::{state::MediaResourceKind, virtual_library::VirtualLibraryConfig};
 use emby_db::{
-    models::{CollectionRow, LibraryRow, MediaItemRow},
+    models::{CollectionRow, LibraryRow},
     repo::items::ItemQuery,
 };
 use tokio::sync::OnceCell;
@@ -51,18 +51,25 @@ pub(super) async fn visible_tv_folder(
     state: &Browse,
     id: i64,
     access: &UserAccessContext,
-) -> AppResult<Option<MediaItemRow>> {
-    let rows = emby_db::repo::items::get_visible_by_ids_projected(
-        &state.db,
-        &[id],
-        true,
-        access.visibility_policy(),
-    )
-    .await?;
-    Ok(rows.into_iter().find(|row| {
-        matches!(row.r#type.as_str(), "Series" | "Season")
-            && access.visible_library_ids.contains(&row.library_id)
-    }))
+    images: bool,
+) -> AppResult<Option<std::sync::Arc<emby_db::repo::items::TvFolder>>> {
+    Ok(visible_tv_folders(state, &[id], access, images)
+        .await?
+        .pop())
+}
+
+pub(super) async fn visible_tv_folders(
+    state: &Browse,
+    ids: &[i64],
+    access: &UserAccessContext,
+    images: bool,
+) -> AppResult<Vec<std::sync::Arc<emby_db::repo::items::TvFolder>>> {
+    let mut folders = state
+        .media_cache
+        .tv_folders(&state.db, ids, images, access.visibility_policy())
+        .await?;
+    folders.retain(|row| access.visible_library_ids.contains(&row.library_id));
+    Ok(folders)
 }
 
 /// Keep the resource kind and library lookup (including confirmed misses)
@@ -170,13 +177,13 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
                 | MediaResourceKind::Person
                 | MediaResourceKind::Genre
         )
-    ) && let Some(parent) = emby_db::repo::items::get_by_id(&state.db, parsed).await?
+    ) && let Some(kind) = emby_db::repo::items::item_type_for_version(&state.db, parsed).await?
     {
         state
             .media_cache
             .cache_media_resource_kind(parsed, MediaResourceKind::MediaVersion);
         if recursive {
-            match parent.r#type.as_str() {
+            match kind.as_str() {
                 "Series" => {
                     query.series_id = Some(parsed);
                     if query

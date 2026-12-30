@@ -279,11 +279,34 @@ async fn source_group_versions_share_metadata_but_keep_presentations_separate() 
         .expect("Cannot load third version")
         .expect("Third version disappeared");
     assert_eq!(first_before.entity_id, second_before.entity_id);
+    // Details and PlaybackInfo must preserve the already authorized physical
+    // version, even if it is not the first version in the media source list.
+    let mut requested = second_before.clone();
+    requested.overview = Some("already loaded".into());
+    let (versions, position) = items::playback_versions(&pool, requested).await.unwrap();
+    assert_eq!(position, 1);
+    assert_eq!(
+        versions.iter().map(|v| v.id).collect::<Vec<_>>(),
+        [first_id, second_id]
+    );
+    assert_eq!(
+        versions[position].overview.as_deref(),
+        Some("already loaded")
+    );
+    assert_eq!(versions[0].media_sources, first_before.media_sources);
+    assert_eq!(versions[0].media_streams, first_before.media_streams);
+    assert_eq!(versions[0].chapters, first_before.chapters);
+    assert_eq!(versions[0].people, json!([]));
     let source_id = second_before.media_sources[0]["Id"].as_str().unwrap();
-    let selected = items::get_by_entity_media_source_id(&pool, first_before.entity_id, source_id)
-        .await
-        .expect("Alternate source lookup must execute valid SQL")
-        .expect("Alternate source must select its physical version");
+    let selected = items::get_by_entity_media_source_id(
+        &pool,
+        first_before.entity_id,
+        source_id,
+        items::MediaItemFields::PLAYBACK,
+    )
+    .await
+    .expect("Alternate source lookup must execute valid SQL")
+    .expect("Alternate source must select its physical version");
     assert_eq!(selected.id, second_id);
     assert!(selected.is_playable());
     assert_eq!(first_before.presentation_id, second_before.presentation_id);
@@ -1727,6 +1750,48 @@ async fn playback_info_only_probes_the_requested_version_in_a_shared_directory()
         .await?;
     assert_eq!(body["MediaSources"].as_array().unwrap().len(), 2);
     assert_eq!(codec(first).await?.as_deref(), Some("h264"));
+
+    // Once a sidecar has committed, losing the requesting HTTP future while
+    // the next version waits on PostgreSQL must not strand stale details.
+    let third = version("BD", "h264").await?;
+    let fourth = version("SD", "hevc").await?;
+    let row = items::get_by_id(pool, first).await?.unwrap();
+    let (versions, _) = items::playback_versions(pool, row).await?;
+    assert_eq!(versions.len(), 4);
+    let cache = &app.state.media_cache;
+    let key = |id| format!("item-detail:shared:{id}");
+    for id in [first, second, third, fourth] {
+        cache.cache_item_detail_locally(
+            key(id),
+            json!({"stale": true}),
+            std::time::Duration::from_secs(120),
+        );
+        assert!(cache.cached_item_detail_locally(&key(id)).is_some());
+    }
+    let probes = app.state.browse().probes;
+    let mut barrier = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM media_versions WHERE id=$1 FOR UPDATE")
+            .bind(fourth)
+            .fetch_one(&mut *barrier)
+            .await?;
+    let (_, query) = tokio::select! {
+        result = probes.hydrate(versions, None) => panic!("unexpected completion: {result:?}"),
+        blocked = crate::common::wait_for_blocked_query(&mut barrier, pid) => blocked?,
+    };
+    assert!(query.contains("media_versions"), "{query}");
+    assert_eq!(codec(third).await?.as_deref(), Some("h264"));
+    barrier.commit().await?;
+    assert!(
+        app.state
+            .jobs
+            .wait_for_active_jobs(std::time::Duration::from_secs(15))
+            .await
+    );
+    assert_eq!(codec(fourth).await?.as_deref(), Some("hevc"));
+    for id in [first, second, third, fourth] {
+        assert!(cache.cached_item_detail_locally(&key(id)).is_none());
+    }
     emby_db::repo::libraries::delete(pool, library).await?;
     emby_db::repo::users::delete(pool, user).await?;
     Ok(())
@@ -1799,6 +1864,28 @@ async fn subtitle_upload_stream_and_delete_follow_the_chosen_file() -> anyhow::R
     Ok(())
 }
 
+// Prepared statement counters belong to individual PG sessions. Hold the
+// sampled connections until each session in this TestApp has been read once.
+async fn detail_load_counts(pool: &sqlx::PgPool, sql: &[String]) -> anyhow::Result<Vec<i64>> {
+    let mut held = Vec::new();
+    let mut counts = vec![0; sql.len()];
+    for _ in 0..pool.options().get_max_connections() {
+        let mut connection = pool.acquire().await?;
+        let statements = sqlx::query_as::<_, (String, i64)>(
+            "SELECT statement, custom_plans + generic_plans FROM pg_prepared_statements
+             WHERE statement = ANY($1)",
+        )
+        .bind(sql)
+        .fetch_all(&mut *connection)
+        .await?;
+        for (statement, executions) in statements {
+            counts[sql.iter().position(|s| *s == statement).unwrap()] += executions;
+        }
+        held.push(connection);
+    }
+    Ok(counts)
+}
+
 /// A second viewer retries a missing probe from an already cached detail.
 /// The file facts belong to one version, while both detail responses list it.
 #[tokio::test]
@@ -1836,6 +1923,45 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
             .media_cache
             .cached_item_detail_locally(&format!("item-detail:shared:{id}"))
     };
+    // The first two HTTP details race on a separate, fully probed movie.
+    // Only the winning request should issue the wide and sibling projections.
+    let title = format!("ready-{name}");
+    let path = dir.path().join("ready.mkv");
+    let mut ready = movie_version(library, &title, &path.to_string_lossy(), &title);
+    ready.size = Some(1024);
+    ready.media_streams = json!([{"Type":"Video","Index":0,"Codec":"h264"}]);
+    let ready_id = items::insert(pool, &ready).await?;
+    emby_db::repo::playstate::set_favorite(pool, viewer, ready_id, true).await?;
+
+    // Capture both repository statements on an independent connection so the
+    // assertion follows the current projection without hard-coding its SQL.
+    let capture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
+    let row = items::get_by_id(&capture, ready_id).await?.unwrap();
+    items::playback_versions(&capture, row).await?;
+    let sql = sqlx::query_scalar::<_, String>(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE '%media_versions%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(&capture)
+    .await?;
+    capture.close().await;
+    assert_eq!(sql.len(), 2);
+    let before = detail_load_counts(pool, &sql).await?;
+    let (first, second) = tokio::try_join!(
+        detail(viewer, &token, ready_id),
+        detail(other, &other_token, ready_id),
+    )?;
+    assert_eq!(first["Name"], title);
+    assert_eq!(second["Name"], title);
+    assert_eq!(first["UserData"]["IsFavorite"], true);
+    assert_eq!(second["UserData"]["IsFavorite"], false);
+    let shared = cached(ready_id).unwrap();
+    assert!(shared["payload"].get("UserData").is_none());
+    let after = detail_load_counts(pool, &sql).await?;
+    assert_eq!(after, before.into_iter().map(|n| n + 1).collect::<Vec<_>>());
+
     // Files have not arrived yet. Let the initial probes finish before the
     // local sidecar becomes available, without relying on the cache TTL.
     for id in [hd, uhd] {

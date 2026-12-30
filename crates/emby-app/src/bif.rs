@@ -52,6 +52,7 @@ pub async fn accessible_bif_item(
         },
         user_id,
         item_id,
+        emby_db::repo::items::MediaItemFields::ACCESS,
     )
     .await
     .map_err(Into::into)

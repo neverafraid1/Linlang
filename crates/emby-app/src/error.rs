@@ -193,9 +193,69 @@ pub(crate) fn transient_http_transport(error: &reqwest::Error) -> bool {
     error.is_timeout() || emby_core::outbound::transient_network_cause(error)
 }
 
+// A shared browse result carries the same client-visible failure to all waiters.
+impl From<&AppError> for emby_catalog::media::MediaReadFailure {
+    fn from(error: &AppError) -> Self {
+        match error {
+            AppError::MissingShow => Self::MissingShow,
+            AppError::InvalidMediaId => Self::InvalidMediaId,
+            AppError::InvalidBrowseFilter(msg) => Self::InvalidBrowseFilter(msg.clone()),
+            AppError::NotFound(msg) => Self::NotFound(msg.clone()),
+            AppError::Conflict(msg) => Self::Conflict(msg.clone()),
+            AppError::ValidationError(msg) => Self::ValidationError(msg.clone()),
+            _ => Self::InternalError,
+        }
+    }
+}
+
+impl From<emby_catalog::media::MediaReadFailure> for AppError {
+    fn from(error: emby_catalog::media::MediaReadFailure) -> Self {
+        use emby_catalog::media::MediaReadFailure;
+        match error {
+            MediaReadFailure::MissingShow => Self::MissingShow,
+            MediaReadFailure::InvalidMediaId => Self::InvalidMediaId,
+            MediaReadFailure::InvalidBrowseFilter(msg) => Self::InvalidBrowseFilter(msg),
+            other => Self::from(emby_db::DbError::from(other)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_missing_episode_pages_keep_the_same_browse_error() {
+        let cache = emby_catalog::MediaReadCache::new(None);
+        let release = tokio::sync::Notify::new();
+        let read = |owner: bool| {
+            let release = &release;
+            cache.user_media_bytes(
+                "show-episodes:missing",
+                (0, 0),
+                std::time::Duration::from_secs(60),
+                std::future::ready(Ok(())),
+                |error| AppError::InternalError(error.to_string()),
+                move || async move {
+                    assert!(owner, "waiters must not retry a failed load");
+                    release.notified().await;
+                    Err(AppError::MissingShow)
+                },
+            )
+        };
+        let mut owner = std::pin::pin!(read(true));
+        let mut waiter = std::pin::pin!(read(false));
+        assert!(futures_util::poll!(&mut owner).is_pending());
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        release.notify_one();
+        assert!(matches!(owner.await, Err(AppError::MissingShow)));
+        assert!(matches!(waiter.await, Err(AppError::MissingShow)));
+        assert!(
+            cache
+                .cached_item_detail_response_locally("show-episodes:missing")
+                .is_none()
+        );
+    }
 
     #[test]
     fn only_transient_http_statuses_are_retried() -> anyhow::Result<()> {

@@ -62,11 +62,7 @@ impl PlaybackInfo {
         row: MediaItemRow,
         q: &PlaybackInfoQuery,
     ) -> AppResult<Vec<(i64, MediaSourceInfo)>> {
-        let mut versions = if items::MULTI_VERSION_ITEM_TYPES.contains(&row.r#type.as_str()) {
-            items::get_by_entity_ids(&self.db, &[row.entity_id]).await?
-        } else {
-            vec![row]
-        };
+        let (versions, _) = items::playback_versions(&self.db, row).await?;
         // A detail response combines every version, but an explicit playback
         // selection must only perform disk I/O and writes for that version.
         let mut selected = None;
@@ -96,8 +92,9 @@ impl PlaybackInfo {
                 return Ok(Vec::new());
             }
         }
-        self.probes
-            .hydrate(&mut versions, selected.map(|(index, _)| index))
+        let versions = self
+            .probes
+            .hydrate(versions, selected.map(|(index, _)| index))
             .await?;
         if let Some((index, id)) = selected {
             let version = &versions[index];

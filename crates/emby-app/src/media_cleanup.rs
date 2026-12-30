@@ -151,7 +151,10 @@ impl ContentDeletion {
             }
             return Ok(None);
         };
-        let Some(row) = items::get_by_id(&self.db, id).await? else {
+        let Some(row) =
+            items::get_by_id_projected(&self.db, id, emby_db::repo::items::MediaItemFields::ACCESS)
+                .await?
+        else {
             return Ok(None);
         };
         let viewer = UserAccessContext::load(access, user_id).await?;

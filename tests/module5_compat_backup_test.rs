@@ -405,16 +405,21 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     )
     .await
     .unwrap();
-    let movie_b1 = emby_db::repo::items::insert(
-        &pool,
-        &insert_movie(
-            lib_b,
-            format!("Movie B1 {suffix}"),
-            format!("/tmp/m5-lib-b/b1-{suffix}.mkv"),
-        ),
-    )
-    .await
-    .unwrap();
+    // One highly rated film belongs to both categories outside the Lib A scope.
+    let mut shared = insert_movie(
+        lib_b,
+        format!("Movie B1 {suffix}"),
+        format!("/tmp/m5-lib-b/b1-{suffix}.mkv"),
+    );
+    shared.community_rating = Some(9.5);
+    shared.people = json!([
+        {"Name":shared_actor, "Id":actor_id_str, "Type":"Actor"},
+        {"Name":shared_actor, "Id":other_key, "Type":"Director"}
+    ]);
+    let movie_b1 = emby_db::repo::items::insert(&pool, &shared).await.unwrap();
+    emby_db::repo::playstate::set_favorite(&pool, admin_id, movie_b1, true)
+        .await
+        .unwrap();
     source.library_id = lib_b;
     source.path = Some(format!("/tmp/m5-lib-b/copy-{suffix}.mkv"));
     let copy = emby_db::repo::items::insert(&pool, &source).await.unwrap();
@@ -519,8 +524,38 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .flat_map(|c| c["Items"].as_array().unwrap())
         .map(|m| m["Id"].as_str().unwrap().parse::<i64>().unwrap())
         .collect();
-    assert!(ids.contains(&movie_b1), "{global}");
+    assert_eq!(global.as_array().unwrap().len(), 2, "{global}");
+    for category in global.as_array().unwrap() {
+        let first = &category["Items"][0];
+        assert_eq!(first["Id"], movie_b1.to_string(), "{category}");
+        assert_eq!(first["UserData"]["IsFavorite"], true);
+        assert!(first.get("People").is_none());
+        assert_eq!(category["Items"][1]["UserData"]["IsFavorite"], false);
+    }
     assert!(!ids.contains(&copy) && !ids.contains(&movie_a1), "{global}");
+
+    let lean: Value = app
+        .get_auth(
+            &format!("/Movies/Recommendations?UserId={admin_id}&ItemLimit=1&EnableUserData=false&EnableImages=false"),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lean.as_array().unwrap().len(), 2, "{lean}");
+    for category in lean.as_array().unwrap() {
+        assert_eq!(category["Items"].as_array().unwrap().len(), 1);
+        let first = &category["Items"][0];
+        assert_eq!(first["Id"], movie_b1.to_string());
+        for field in ["UserData", "ImageTags", "BackdropImageTags", "People"] {
+            assert!(first.get(field).is_none(), "{field}: {first}");
+        }
+    }
 
     // 2. Favorite person and fetch via GET /Persons/{name}?UserId=...
     let person_list: Value = app

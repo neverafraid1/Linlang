@@ -11,7 +11,7 @@ use crate::{
 };
 use sea_orm::{
     ExprTrait,
-    sea_query::{Alias, Asterisk, Expr, Func, Query, SelectStatement, UnionType},
+    sea_query::{Alias, Asterisk, Expr, Func, Query, SelectStatement},
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -61,13 +61,19 @@ fn live_counts(
         .column(("mi", EntCol::Type))
         .expr(Func::count(Expr::col(Asterisk)))
         .from_as(MediaEntities, "mi")
+        // The primary-version FK guarantees at least one version. For the
+        // two collapsed types the outer join emits just the entity row.
+        .left_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::EntityId))
+                .equals(("mi", EntCol::Id))
+                .and(item_type.clone().is_not_in(["Movie", "Episode"])),
+        )
         .and_where(Expr::col(("mi", EntCol::PrimaryVersionId)).is_not_null())
         .and_where(
             Expr::col(("mi", EntCol::IsFolder))
                 .eq(false)
-                .or(item_type
-                    .clone()
-                    .is_in(["Series", "BoxSet", "MusicAlbum", "MusicArtist"])),
+                .or(item_type.is_in(["Series", "BoxSet", "MusicAlbum", "MusicArtist"])),
         )
         .cond_where(seaorm_visibility_condition("mi", policy))
         .group_by_col(("mi", EntCol::Type));
@@ -92,15 +98,6 @@ fn live_counts(
         let exists = Expr::exists(favorites);
         query.and_where(if expected { exists } else { exists.not() });
     }
-    let grouped = item_type.is_in(["Movie", "Episode"]);
-    let mut other = query.clone();
-    other
-        .inner_join(
-            MediaVersions,
-            Expr::col((MediaVersions, VerCol::EntityId)).equals(("mi", EntCol::Id)),
-        )
-        .and_where(grouped.clone().not());
-    query.and_where(grouped).union(UnionType::All, other);
     query
 }
 
@@ -118,10 +115,13 @@ mod tests {
         };
         let query = live_counts(None, Some(&[1]), Some((Uuid::nil(), true)), policy);
         let sql = sea_orm::DbBackend::Postgres.build(&query).sql;
-        let movie_count = sql.split_once("UNION ALL").unwrap().0;
-        assert!(!movie_count.contains("media_versions"));
-        assert!(movie_count.contains("primary_version_id"));
-        assert!(movie_count.contains("content_id"));
+        assert_eq!(sql.matches("FROM \"media_entities\"").count(), 1, "{sql}");
+        assert!(
+            sql.contains("LEFT JOIN \"media_versions\"") && sql.contains("NOT IN"),
+            "{sql}"
+        );
+        assert!(sql.contains("primary_version_id"));
+        assert!(sql.contains("content_id"));
         assert!(sql.contains("jsonb_typeof(mi.tags) = 'array' AND mi.tags <> '[]'::jsonb"));
         assert!(sql.contains("uid.is_favorite = TRUE"));
     }

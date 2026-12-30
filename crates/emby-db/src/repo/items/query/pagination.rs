@@ -7,8 +7,8 @@ use crate::error::DbResult;
 use crate::projections::media_item::Catalog;
 use crate::{
     entities::{
-        collection_items::Entity as CollectionItems, media_versions::Entity as MediaVersions,
-        user_item_data::Entity as UserItemData,
+        collection_items::Entity as CollectionItems, media_entities::Entity as MediaEntities,
+        media_versions::Entity as MediaVersions, user_item_data::Entity as UserItemData,
     },
     models::MediaItemRow,
     orm::{fetch_values, orm_err},
@@ -25,15 +25,15 @@ use sea_orm::{
     Condition, ConnectionTrait, DatabaseConnection, DbBackend, ExprTrait, JoinType, Statement,
     Value,
     sea_query::{
-        Alias, CommonTableExpression, Expr, PostgresQueryBuilder, Query, SelectStatement, Values,
-        WithClause,
+        Alias, CommonTableExpression, Expr, Func, PostgresQueryBuilder, Query, SelectStatement,
+        Values, WithClause,
     },
 };
 use uuid::Uuid;
 
 const WINDOW_COL: &str = "__linlang_total_count";
 const WINDOW_SQL: &str = "COUNT(*) OVER()::BIGINT AS __linlang_total_count";
-const VERSION: &str = "_selected_version_id";
+pub(super) const VERSION: &str = "_selected_version_id";
 const ENTITY: &str = "_selected_entity_id";
 const PAGE_JOINS: &str = "FROM page
     JOIN media_versions version ON version.id = page._selected_version_id
@@ -122,10 +122,13 @@ impl QueryPlan<'_> {
 
     fn source(&self) -> SelectStatement {
         let mut select = Query::select();
-        select.from_as(Catalog::Table, "media_items");
-        if self.entity {
-            select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
-        } else {
+        // The version trigger keeps this key present for every entity that
+        // can join to a version. State it on both paths so PostgreSQL can
+        // use the partial catalog indexes even when listing all versions.
+        select
+            .from_as(Catalog::Table, "media_items")
+            .and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
+        if !self.entity {
             select.join_as(
                 JoinType::InnerJoin,
                 MediaVersions,
@@ -164,8 +167,81 @@ impl QueryPlan<'_> {
         select
     }
 
+    fn join_episode_dates(&self, select: &mut SelectStatement) {
+        if !self.q.can_include_type("Series") {
+            // A season owns its episodes directly. The parent FK includes the
+            // library. MAX can read the first entry for each selected season.
+            let mut dates = Query::select();
+            dates
+                .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
+                .from_as(MediaEntities, "ep")
+                .and_where(Expr::cust("ep.type = 'Episode'"))
+                .and_where(Expr::col(("ep", "tv_parent_id")).equals(("media_items", "id")));
+            select.join_lateral(
+                JoinType::LeftJoin,
+                dates,
+                "episode_dates",
+                Expr::cust("TRUE"),
+            );
+            return;
+        }
+
+        let include_seasons = self.q.can_include_type("Season");
+        let single_library = self.q.library_id.is_some()
+            || self
+                .q
+                .library_ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() <= 1);
+        if !single_library && !include_seasons {
+            select.join_subquery(
+                JoinType::LeftJoin,
+                latest_per_series(),
+                "episode_dates",
+                Expr::col(("episode_dates", "series_id")).equals(("media_items", "id")),
+            );
+            return;
+        }
+
+        // A single library can seek its own folders. The same scope also
+        // supports pages that must return both season and series dates.
+        let mut dates = Query::select();
+        dates
+            .column(("scope", "folder_id"))
+            .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
+            .from_as("tv_folder_scope", "scope")
+            .join_as(
+                JoinType::InnerJoin,
+                MediaEntities,
+                "ep",
+                Expr::col(("ep", "tv_parent_id")).equals(("scope", "parent_entity_id")),
+            )
+            .and_where(Expr::cust("ep.type = 'Episode'"))
+            .cond_where(filters::library_scope("scope", self.q))
+            .group_by_col(("scope", "folder_id"));
+        if !include_seasons {
+            dates.and_where(Expr::cust("scope.folder_type = 'Series'"));
+        }
+        select.join_subquery(
+            JoinType::LeftJoin,
+            dates,
+            "episode_dates",
+            Expr::col(("episode_dates", "folder_id")).equals(("media_items", "primary_version_id")),
+        );
+    }
+
     pub(super) fn filtered_select(&self, sorting: bool) -> SelectStatement {
         let mut select = self.source();
+        if sorting
+            && (self.q.ordered_ids().is_none() || self.q.virtual_rule.is_some())
+            && self
+                .sort
+                .clauses
+                .iter()
+                .any(|c| c.key == SortKey::DateLastContentAdded)
+        {
+            self.join_episode_dates(&mut select);
+        }
         if sorting && let Some(uid) = self.sort_user {
             select.join_as(
                 JoinType::LeftJoin,
@@ -219,11 +295,11 @@ impl QueryPlan<'_> {
             .expr_as(Expr::col(version), VERSION);
         for (i, term) in self.terms.iter().enumerate() {
             let alias = Alias::new(SqlSortTerm::alias(i));
-            let expr = Expr::cust(term.expr.clone());
+            let expr = self.sort_expression(term);
             page.expr_as(expr.clone(), alias.clone());
             term.apply_order_to_select(
                 &mut page,
-                if term.is_plain_column {
+                if term.is_plain_column && !self.search_runtime(term) {
                     expr
                 } else {
                     Expr::col(alias)
@@ -264,6 +340,12 @@ impl QueryPlan<'_> {
             Projection::VersionIds => {
                 select.column(("page", VERSION));
             }
+            Projection::CoverArtwork => {
+                select.column(("page", ENTITY)).expr(Expr::cust(
+                    super::super::lookup::has_cover_artwork("page._selected_entity_id"),
+                ));
+            }
+            Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
             Projection::Rows => {
                 select
                     .join_as(
@@ -282,7 +364,7 @@ impl QueryPlan<'_> {
                     &mut select,
                     Alias::new("media_items"),
                     Alias::new("version"),
-                    self.q.lite_projection,
+                    self.q.fields,
                 );
                 if self.window {
                     select.column(("page", WINDOW_COL));
@@ -320,7 +402,13 @@ pub(super) async fn fetch_identifiers(
         db.query_all(&plan.page_select()).await
     }
     .map_err(orm_err)?;
-    if plan.projection == Projection::Targets {
+    if plan.projection == Projection::CoverArtwork {
+        Ok(ItemQueryExecution::CoverArtwork(
+            rows.into_iter()
+                .map(|row| row.try_get_many_by_index().map_err(orm_err))
+                .collect::<DbResult<_>>()?,
+        ))
+    } else if plan.projection == Projection::Targets {
         Ok(ItemQueryExecution::Targets(
             rows.into_iter()
                 .map(|row| row.try_get_many_by_index().map_err(orm_err))
@@ -346,19 +434,19 @@ pub(super) async fn fetch_page(
     {
         return Ok((rows, None));
     }
-    let lite = q.lite_projection;
+    let fields = q.fields;
     let rows = if plan.collapse && !plan.entity {
         let stmt = collapsed_statement(plan);
         if plan.window {
-            return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, lite).await;
+            return fetch_counted_media_items_from_statement(db, stmt, WINDOW_COL, fields).await;
         }
-        fetch_media_items_from_statement(db, stmt, lite).await?
+        fetch_media_items_from_statement(db, stmt, fields).await?
     } else {
         let select = plan.page_select();
         if plan.window {
-            return fetch_counted_media_items_from_select(db, &select, WINDOW_COL, lite).await;
+            return fetch_counted_media_items_from_select(db, &select, WINDOW_COL, fields).await;
         }
-        fetch_media_items_from_select(db, &select, lite).await?
+        fetch_media_items_from_select(db, &select, fields).await?
     };
     Ok((rows, None))
 }
@@ -454,14 +542,25 @@ fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral
         .expr_as(Expr::cust(group), "_version_group");
     for (i, term) in plan.terms.iter().enumerate().skip(usize::from(lateral)) {
         select.expr_as(
-            Expr::cust(term.expr.clone()),
+            plan.sort_expression(term),
             Alias::new(SqlSortTerm::alias(i)),
         );
     }
 }
 
-const VERSION_ORDER: &str =
-    "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END, _selected_version_id ASC";
+const VERSION_PRIORITY: &str = "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END";
+
+/// One representative per entity before any list sorting, count or union.
+pub(super) fn version_representatives(candidates: SelectStatement) -> SelectStatement {
+    Query::select()
+        .distinct_on(["_version_group"])
+        .column(sea_orm::sea_query::Asterisk)
+        .from_subquery(candidates, "version_candidates")
+        .order_by("_version_group", sea_orm::Order::Asc)
+        .order_by_expr(Expr::cust(VERSION_PRIORITY), sea_orm::Order::Asc)
+        .order_by(VERSION, sea_orm::Order::Asc)
+        .take()
+}
 
 fn representatives(sql: &str, order: &str) -> String {
     format!(
@@ -470,9 +569,40 @@ fn representatives(sql: &str, order: &str) -> String {
     )
 }
 
-fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
+fn version_candidates(plan: &QueryPlan<'_>) -> SelectStatement {
     let mut candidates = plan.filtered_select(true);
     candidate_columns(&mut candidates, plan, false);
+    candidates
+}
+
+/// Position the same episode representatives as an unpaged catalog browse.
+/// Keep only keys and the zero-based client order for the anchor and page.
+pub(in crate::repo::items) fn ranked_episodes(q: &ItemQuery) -> SelectStatement {
+    let plan = QueryPlan::new(q, Projection::Targets);
+    let candidates = if plan.entity {
+        plan.ordered_page()
+    } else {
+        version_representatives(version_candidates(&plan))
+    };
+    let order = projected_sort_order_parts(
+        &plan.terms,
+        "",
+        plan.stable_id(),
+        plan.sort.primary_direction.sql(),
+    )
+    .join(", ");
+    Query::select()
+        .columns([ENTITY, VERSION])
+        .expr_as(
+            Expr::cust(format!("ROW_NUMBER() OVER (ORDER BY {order}) - 1")),
+            "pos",
+        )
+        .from_subquery(candidates, "episode_candidates")
+        .take()
+}
+
+fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
+    let mut candidates = version_candidates(plan);
     let pool = plan.virtual_pool();
     // Select the virtual pool by its rule before applying client order.
     let reorder_pool = plan.q.virtual_rule.is_some() && plan.q.ordered_ids().is_some();
@@ -481,6 +611,8 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
     }
     if let Some(vr) = pool {
         project_pool(&mut candidates, vr);
+    } else {
+        candidates = version_representatives(candidates);
     }
     let (sql, mut values) = candidates.build(PostgresQueryBuilder);
     let direction = plan.sort.primary_direction.sql();
@@ -503,7 +635,7 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
         } else {
             representatives(
                 &sql,
-                &format!("_v_pin_rank ASC, _v_pin_pos ASC, {VERSION_ORDER}"),
+                &format!("_v_pin_rank ASC, _v_pin_pos ASC, {VERSION_PRIORITY}, {VERSION} ASC"),
             )
         };
         let cap = vr
@@ -512,8 +644,7 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
             .unwrap_or_default();
         format!("(SELECT * FROM ({groups}) AS pool_all ORDER BY {rank}{cap}) AS bounded_pool")
     } else {
-        let groups = representatives(&sql, VERSION_ORDER);
-        format!("({groups}) AS version_groups")
+        format!("({sql}) AS version_groups")
     };
     let count = if plan.window {
         format!(", {WINDOW_SQL}")
@@ -532,8 +663,13 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
             "SELECT page._selected_entity_id, page._selected_version_id FROM page".to_owned()
         }
         Projection::VersionIds => "SELECT page._selected_version_id FROM page".to_owned(),
+        Projection::CoverArtwork => format!(
+            "SELECT page._selected_entity_id, {} FROM page",
+            super::super::lookup::has_cover_artwork("page._selected_entity_id")
+        ),
+        Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
         Projection::Rows => {
-            let cols = media_item_select_list_sql("media_items", "version", plan.q.lite_projection);
+            let cols = media_item_select_list_sql("media_items", "version", plan.q.fields);
             let count = if plan.window {
                 ", page.__linlang_total_count"
             } else {
@@ -565,6 +701,8 @@ pub(super) fn can_use_date_played_desc_top_n(q: &ItemQuery, sort_spec: &SortSpec
     if sort_spec.primary_key() != SortKey::DatePlayed
         || !sort_spec.primary_direction.is_descending()
         || sort_spec.has_random()
+        // The lateral play-history probe must not aggregate all episodes per row.
+        || sort_spec.clauses.iter().any(|c| c.key == SortKey::DateLastContentAdded)
     {
         return false;
     }
@@ -586,8 +724,7 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
     if q.is_played == Some(true) && folders {
         candidates.and_where(filters::played_condition(plan, uid));
     }
-    let (sql, mut values) = candidates.build(PostgresQueryBuilder);
-    let matched = representatives(&sql, VERSION_ORDER);
+    let (matched, mut values) = version_representatives(candidates).build(PostgresQueryBuilder);
     let user = bind(&mut values, uid);
     let mut flags = String::new();
     if q.is_played == Some(true) && !folders {
@@ -614,7 +751,7 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
     let outer = projected_sort_order_parts(&plan.terms, "page.", VERSION, "DESC").join(", ");
     let offset = bind(&mut values, plan.start);
     let limit = bind(&mut values, limit);
-    let cols = media_item_select_list_sql("media_items", "version", q.lite_projection);
+    let cols = media_item_select_list_sql("media_items", "version", q.fields);
     let sql = format!("WITH page AS (
           SELECT matched._selected_version_id, sort_user_data.last_played_date AS _sort_0{keys}
           FROM user_item_data AS sort_user_data CROSS JOIN LATERAL ({matched}) AS matched
@@ -632,7 +769,7 @@ async fn try_query_date_played_desc_top_n(
     limit: i64,
 ) -> DbResult<Option<Vec<MediaItemRow>>> {
     let stmt = build_date_played_desc_top_n_query(plan, uid, limit);
-    let rows = fetch_media_items_from_statement(db, stmt, plan.q.lite_projection).await?;
+    let rows = fetch_media_items_from_statement(db, stmt, plan.q.fields).await?;
     if rows.len() >= limit as usize {
         return Ok(Some(rows));
     }
@@ -658,10 +795,88 @@ async fn try_query_date_played_desc_top_n(
     Ok(None)
 }
 
+// Across libraries, group indexed episode dates before resolving parents.
+// The TV foreign key includes the library. An episode's parent is either a
+// series (no TV parent of its own) or a season whose parent is the series.
+// The outer page applies library visibility and joins by unique entity ID.
+fn latest_per_series() -> SelectStatement {
+    let parents = Query::select()
+        .column(("ep", "tv_parent_id"))
+        .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
+        .from_as(MediaEntities, "ep")
+        .and_where(Expr::cust(
+            "ep.type = 'Episode' AND ep.tv_parent_id IS NOT NULL",
+        ))
+        .group_by_col(("ep", "tv_parent_id"))
+        .take();
+    let series = Expr::from(Func::coalesce([
+        Expr::col(("season", "tv_parent_id")),
+        Expr::col(("parents", "tv_parent_id")),
+    ]));
+    Query::select()
+        .expr_as(series.clone(), "series_id")
+        .expr_as(Func::max(Expr::col(("parents", "latest"))), "latest")
+        .from_subquery(parents, "parents")
+        .join_as(
+            JoinType::LeftJoin,
+            MediaEntities,
+            "season",
+            Expr::col(("season", "id"))
+                .equals(("parents", "tv_parent_id"))
+                .and(Expr::col(("season", "tv_parent_id")).is_not_null()),
+        )
+        .add_group_by([series])
+        .take()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::version_group_sql;
     use super::*;
+
+    #[test]
+    fn latest_groups_episodes_once_only_for_ordered_tv_pages() {
+        let mut q = ItemQuery {
+            item_types: Some(vec!["Movie".into(), "Series".into()]),
+            sort_by: Some("DateLastContentAdded,DateCreated".into()),
+            sort_order: Some("Descending".into()),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            limit: Some(20),
+            ..Default::default()
+        };
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        let build =
+            |select: SelectStatement| DbBackend::Postgres.build(&select).sql.replace('"', "");
+        let sql = build(plan.ordered_page());
+        assert_eq!(sql.matches("GROUP BY ep.tv_parent_id").count(), 1, "{sql}");
+        assert!(sql.contains("COALESCE(season.tv_parent_id, parents.tv_parent_id)"));
+        assert!(sql.contains("COALESCE(episode_dates.latest, media_items.date_created)"));
+        assert!(!build(plan.filtered_select(false)).contains("episode_dates"));
+
+        q.library_id = Some(14);
+        let sql = build(QueryPlan::new(&q, Projection::Rows).ordered_page());
+        assert_eq!(sql.matches("GROUP BY scope.folder_id").count(), 1, "{sql}");
+        assert!(
+            sql.contains("ep.tv_parent_id = scope.parent_entity_id"),
+            "{sql}"
+        );
+        assert!(sql.contains("COALESCE(episode_dates.latest, media_items.date_created)"));
+        assert!(sql.contains("scope.folder_type = 'Series'"));
+        assert!(!sql.contains("FROM catalog_entries ep"));
+
+        q.item_types = Some(vec!["Movie".into(), "Episode".into()]);
+        let flat = build(QueryPlan::new(&q, Projection::Rows).ordered_page());
+        assert!(!flat.contains("tv_folder_scope"));
+        assert!(flat.contains("media_items.date_created DESC"));
+
+        q.item_types = Some(vec!["Season".into()]);
+        q.user_id = Some(Uuid::new_v4());
+        q.sort_by = Some("DatePlayed,DateLastMediaAdded".into());
+        let plan = QueryPlan::new(&q, Projection::Rows);
+        assert!(!can_use_date_played_desc_top_n(&q, &plan.sort));
+        assert!(build(plan.ordered_page()).contains("episode_dates"));
+    }
 
     #[test]
     fn entity_page_keeps_order_and_slice_on_the_same_select() {
@@ -673,7 +888,7 @@ mod tests {
             start_index: 40,
             limit: Some(10),
             collapse_media_versions: true,
-            lite_projection: true,
+            fields: crate::repo::items::MediaItemFields::BASIC,
             ..Default::default()
         };
         let plan = QueryPlan::new(&query, Projection::Rows);
@@ -815,7 +1030,7 @@ mod tests {
     #[test]
     fn non_null_date_created_sort_matches_client_browse() {
         let date_created_desc = SortSpec::parse(Some("DateCreated"), Some("Descending"));
-        let terms = date_created_desc.sql_terms(false, false);
+        let terms = date_created_desc.sql_terms(false, &ItemQuery::default());
         assert_eq!(terms.len(), 1);
         let projected = projected_sort_order_parts(&terms, "page.", "_selected_entity_id", "DESC");
         assert_eq!(

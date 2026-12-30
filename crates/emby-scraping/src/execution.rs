@@ -96,12 +96,12 @@ impl ScrapeService {
             return;
         }
         // A provider match can bind a new version to another entity.
-        if let Ok(Some(row)) = items::get_by_id(&self.db, item_id).await {
+        if let Ok(Some(row)) = scrape_tracking::scrape_target(&self.db, item_id).await {
             self.emit_posterizarr_dispatch(PosterizarrDispatchEvent {
                 item_id,
                 entity_id: row.entity_id,
                 library_id: row.library_id,
-                item_type: row.r#type,
+                item_type: row.item_type,
                 force,
             });
         }

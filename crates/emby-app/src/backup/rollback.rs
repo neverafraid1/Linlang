@@ -1,6 +1,63 @@
 use super::*;
+use tokio::io::AsyncWriteExt;
+
+fn restore_marker(config: &AppConfig) -> PathBuf {
+    config
+        .data_dir
+        .join(BACKUP_DIR_NAME)
+        .join(".restore-in-progress")
+}
+
+/// Never migrate or serve a possibly half-installed database after a forced
+/// stop. The marker names the recovery point for manual reconciliation.
+pub async fn check_interrupted_restore(config: &AppConfig) -> AppResult<()> {
+    let path = restore_marker(config);
+    match tokio::fs::symlink_metadata(&path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(AppError::ServiceUnavailable(format!(
+            "Unfinished restore. Verify database and files against the recovery point named in {} before removing the marker",
+            path.display()
+        ))),
+    }
+}
+
+/// A dropped window releases shutdown, but only a successful install or
+/// complete rollback may remove the persistent startup interlock.
+pub(super) struct RestoreWindow {
+    _active: watch::Receiver<()>,
+    marker: PathBuf,
+}
+
+impl RestoreWindow {
+    pub(super) async fn finish(self) -> AppResult<()> {
+        tokio::fs::remove_file(&self.marker).await?;
+        Ok(())
+    }
+}
 
 impl RestorePoint {
+    pub(super) async fn begin_restore(&self, state: &BackupContext) -> AppResult<RestoreWindow> {
+        // Register first so shutdown either sees our receiver or wins the
+        // final check before any mutation of the live database.
+        let active = state.restore_window.subscribe();
+        state.check_shutdown()?;
+        let marker = restore_marker(&state.config);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .await?;
+        file.write_all(self.root.as_os_str().as_encoded_bytes())
+            .await?;
+        file.flush().await?;
+        file.sync_all().await?;
+        Ok(RestoreWindow {
+            _active: active,
+            marker,
+        })
+    }
+
     pub(super) async fn create(backups: &Path) -> AppResult<Self> {
         let root = backups.join(format!(".pre-restore-{}", Uuid::new_v4()));
         tokio::fs::create_dir(&root).await?;
@@ -22,7 +79,7 @@ impl RestorePoint {
                 Err(error) if is_cross_device_or_busy(&error) => {
                     // A bind mount cannot move. Do not touch its contents until
                     // the copy is complete and the snapshot is registered.
-                    copy_directory(live, &previous, None, false).await?;
+                    copy_directory(live, &previous, None).await?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -121,6 +178,6 @@ impl ReplacedDirectory {
         if exists {
             clear_directory_contents(&self.live).await?;
         }
-        copy_directory(previous, &self.live, None, false).await
+        copy_directory(previous, &self.live, None).await
     }
 }

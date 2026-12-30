@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+
 use uuid::Uuid;
 
 use crate::authentication::AuthenticatedUser;
@@ -48,33 +48,13 @@ pub async fn get_user_views(
     require_user_view_scope(&auth, user_id)?;
 
     let include_hidden = q.include_hidden == Some(true);
-    let cache_key = if include_hidden {
-        "user-views:true"
-    } else {
-        "user-views:false"
-    };
-    // A client often asks for views from several startup components. Keep a
-    // cache hit completely DB-query-free and coalesce misses per user.
-    let value = state
-        .media_cache
-        .get_or_compute_user_media_read_json::<_, _, AppError>(
-            user_id,
-            cache_key,
-            Duration::from_secs(60),
-            || async {
-                let (libs, _, _) =
-                    ordered_user_view_libraries(&state, user_id, include_hidden).await?;
-                let items =
-                    collection_folder_items(&state.db, &state.server_id, &libs, true).await?;
-                let total = items.len() as i32;
-                Ok(json!({
-                    "Items": items,
-                    "TotalRecordCount": total
-                }))
-            },
-        )
-        .await?;
-    Ok(value)
+    let (libs, _, _) = ordered_user_view_libraries(&state, user_id, include_hidden).await?;
+    let items = collection_folder_items(&state.db, &state.server_id, &libs, true).await?;
+    let total = items.len() as i32;
+    Ok(json!({
+        "Items": items,
+        "TotalRecordCount": total
+    }))
 }
 
 /// A user's displayed libraries are an ordered subset of the libraries their
@@ -105,13 +85,6 @@ fn require_user_view_scope(auth: &AuthenticatedUser, user_id: Uuid) -> AppResult
             "Cannot access another user's views".into(),
         ))
     }
-}
-
-async fn user_configuration(state: &Browse, user_id: Uuid) -> AppResult<Value> {
-    Ok(emby_db::repo::users::get_by_id(&state.db, user_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?
-        .configuration)
 }
 
 fn configured_view_order(configuration: &Value) -> (bool, Vec<i64>) {
@@ -272,7 +245,7 @@ pub async fn get_library_display_preferences(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state.libraries).await?;
-    let configuration = user_configuration(&state, user_id).await?;
+    let configuration = emby_db::repo::users::configuration(&state.db, user_id).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
@@ -423,7 +396,7 @@ async fn ordered_user_view_libraries(
 )> {
     let _ = ensure_system_boxsets_library_for_state(&state.libraries).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let configuration = user_configuration(state, user_id).await?;
+    let configuration = emby_db::repo::users::configuration(&state.db, user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let (mut result, mut ids) =
@@ -616,12 +589,12 @@ pub async fn get_section_items(
                 start,
                 limit,
                 enable_total_record_count: q.enable_total_record_count,
-                lite_projection: options.can_use_lite_projection(),
+                fields: options.media_fields(None),
             },
         )
         .await?;
         let items = options
-            .finalize_rows(&state, rows, user_id, None, &access, None)
+            .finalize_rows(&state, rows, user_id, &[], &access, None)
             .await?;
         return Ok(page(items, total));
     }
@@ -702,10 +675,10 @@ pub async fn get_section_items(
             query
         };
         let mut query = query;
-        query.lite_projection = options.can_use_lite_projection();
+        query.fields = options.media_fields(Some(&query));
         let result = emby_db::repo::items::query_items(pool, &query).await?;
         let items = options
-            .finalize_rows(&state, result.items, user_id, None, &access, None)
+            .finalize_rows(&state, result.items, user_id, &[], &access, None)
             .await?;
         return Ok(page(items, result.total_count as i32));
     }
@@ -840,10 +813,10 @@ pub async fn get_user_suggestions(
             .await?;
         }
     }
-    query.lite_projection = options.can_use_lite_projection();
+    query.fields = options.media_fields(Some(&query));
     let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = options
-        .finalize_rows(&state, result.items, user_id, None, &access, None)
+        .finalize_rows(&state, result.items, user_id, &[], &access, None)
         .await?;
     Ok(paged_items_value(
         items,

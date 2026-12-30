@@ -166,7 +166,9 @@ pub async fn images(
     let fanart_id = resolved_ids.fanart_id;
     let bangumi_id = resolved_ids.bangumi_id;
 
-    let lib_opts = item_library_options(&state.db, item_id).await?;
+    let lib_opts = item_library_options(&state.db, item_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {item_id}")))?;
     let providers = metadata_provider_config(&state.service, &lib_opts)
         .await?
         .providers;
@@ -321,7 +323,9 @@ pub async fn providers(state: &Metadata, resource: MetadataReadResource) -> AppR
     let provider_order = match &resource {
         MetadataReadResource::Collection(_) => vec![RemoteImageProvider::TheMovieDb],
         MetadataReadResource::Item(row) => {
-            let lib_opts = item_library_options(&state.db, row.id).await?;
+            let lib_opts = item_library_options(&state.db, row.id)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Item {}", row.id)))?;
             let scrape_opts = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
             remote_image_provider_order(
                 &scrape_opts.image_fetcher_order,
@@ -449,17 +453,15 @@ pub async fn download(
     image_type: String,
     wait: bool,
 ) -> AppResult<DownloadOutcome> {
-    let (storage_type, storage_id) =
-        if let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? {
-            ("Entity", item.entity_id)
-        } else if emby_db::repo::collections::get_by_id(&state.db, item_id)
-            .await?
-            .is_some()
-        {
-            ("Collection", item_id)
-        } else {
-            return Ok(DownloadOutcome::Missing);
-        };
+    let (storage_type, storage_id) = if let Some(entity_id) =
+        emby_db::repo::items::entity_id_for_version(&state.db, item_id).await?
+    {
+        ("Entity", entity_id)
+    } else if emby_db::repo::collections::exists(&state.db, item_id).await? {
+        ("Collection", item_id)
+    } else {
+        return Ok(DownloadOutcome::Missing);
+    };
 
     let url = url.ok_or_else(|| AppError::MissingParameter("url".into()))?;
     let download_key = format!(

@@ -12,13 +12,13 @@ use crate::orm::{orm_db, orm_err};
 /// containers and across library roots. Do not rely on the selected version alone.
 pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
     use sea_orm::QueryFilter;
-    let needle = serde_json::json!([{"Path": path}]);
     Ok(MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
         .filter(Expr::cust_with_values(
-            "media_streams @> $1::jsonb",
-            [needle],
+            "media_streams @? '$[*].Path' AND
+             jsonb_path_query_array(media_streams, 'strict $[*] ? (exists(@.Path)).Path') ? $1",
+            [path],
         ))
         .into_tuple::<i64>()
         .one(&orm_db(pool))

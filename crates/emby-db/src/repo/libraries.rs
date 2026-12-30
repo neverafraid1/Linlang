@@ -11,7 +11,7 @@ use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, TransactionTrait, sea_query::Expr,
+    QuerySelect, RelationTrait, SelectExt, TransactionTrait, sea_query::Expr,
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -280,6 +280,13 @@ pub async fn ensure_system_boxsets_library(pool: &PgPool) -> DbResult<(Option<Li
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
     Ok((Some(model_to_row(created)), true))
+}
+
+pub async fn exists(pool: &PgPool, id: i64) -> DbResult<bool> {
+    Libraries::find_by_id(id)
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<LibraryRow>> {

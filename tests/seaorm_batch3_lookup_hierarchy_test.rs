@@ -89,12 +89,13 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     movie.media_streams = json!([{"Type":"Video"}]);
     movie.extra_data = json!({"LinlangEmbyImport":{"ItemId":"a", "ServerId":dir}});
     let first = items::insert(&pool, &movie).await?;
-    let full = items::get_by_id_projected(&pool, first, false)
+    let full = items::get_by_id_projected(&pool, first, Default::default())
         .await?
         .unwrap();
-    let lite = items::get_by_id_projected(&pool, first, true)
-        .await?
-        .unwrap();
+    let lite =
+        items::get_by_id_projected(&pool, first, emby_db::repo::items::MediaItemFields::BASIC)
+            .await?
+            .unwrap();
     assert_eq!((full.id, lite.id), (first, first));
     assert_eq!(full.genres, movie.genres);
     assert_eq!(lite.genres, json!([]));
@@ -111,19 +112,26 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::existing_version_ids(&pool, &[first, -1]).await?,
         [first]
     );
-    assert_eq!(
-        items::get_by_entity_ids(&pool, &[full.entity_id]).await?[0].id,
-        first
-    );
+    let (versions, requested) = items::playback_versions(&pool, full.clone()).await?;
+    assert_eq!(versions[requested].id, first);
+    assert_eq!(versions[requested].genres, movie.genres);
+    assert_eq!(versions.iter().filter(|item| item.id == first).count(), 1);
+    assert!(items::path_in_library_exists(&pool, library, &path).await?);
+    assert!(!items::path_in_library_exists(&pool, library, "/absent").await?);
     assert_eq!(
         items::get_by_presentation_ids(&pool, &[full.presentation_id]).await?[0].id,
         first
     );
     assert_eq!(
-        items::get_by_entity_media_source_id(&pool, full.entity_id, "alternate")
-            .await?
-            .unwrap()
-            .id,
+        items::get_by_entity_media_source_id(
+            &pool,
+            full.entity_id,
+            "alternate",
+            items::MediaItemFields::PLAYBACK
+        )
+        .await?
+        .unwrap()
+        .id,
         first
     );
     assert_eq!(items::get_by_path(&pool, &path).await?.unwrap().id, first);
@@ -243,7 +251,7 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         None,
         false,
         5,
-        true,
+        items::MediaItemFields::BASIC,
     )
     .await?;
     assert_eq!(similar.len(), 1);
@@ -380,7 +388,13 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         &pool,
         &[
             ("tmdb".into(), tmdb.clone(), "Season".into(), None, Some(1)),
-            ("tmdb".into(), tmdb, "Episode".into(), Some(1), Some(2)),
+            (
+                "tmdb".into(),
+                tmdb.clone(),
+                "Episode".into(),
+                Some(1),
+                Some(2),
+            ),
         ],
     )
     .await?;
@@ -454,15 +468,36 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     let locked = items::locked_hierarchy_targets(&pool, &[series, season]).await?;
     assert_eq!(locked.len(), 1);
     assert_eq!(locked[&series], matches[&key][0].entity_id);
-    let chain = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        items::get_ancestors(&pool, episodes[0]),
+    let chain = items::get_ancestors_projected(
+        &pool,
+        episodes[0],
+        items::MediaItemFields {
+            images: false,
+            provider_ids: true,
+            ..items::MediaItemFields::BASIC
+        },
     )
-    .await??;
+    .await?;
     assert_eq!(
         chain.iter().map(|row| row.id).collect::<Vec<_>>(),
         [season, series]
     );
+    assert_eq!(chain[1].provider_ids["Tmdb"], tmdb);
+    let sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement LIKE 'WITH RECURSIVE ancestors%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(sql.contains("provider_ids"));
+    for column in [
+        "people",
+        "media_streams",
+        "media_sources",
+        "chapters",
+        "image_tags",
+    ] {
+        assert!(!sql.contains(column), "{column} should not be projected");
+    }
     let chain = items::get_ancestors(&pool, series).await?;
     assert_eq!(chain.iter().map(|row| row.id).collect::<Vec<_>>(), [season]);
     Ok(())
@@ -490,15 +525,44 @@ async fn assert_genres_plan(pool: &PgPool, library: i64) -> Result<()> {
     sqlx::raw_sql("ANALYZE media_entities; SET LOCAL plan_cache_mode = force_generic_plan")
         .execute(&mut *tx)
         .await?;
-    let plan = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}"
-    )))
-    .fetch_all(&mut *tx)
-    .await?
-    .iter()
-    .map(|row| row.get::<&str, _>(0))
-    .collect::<Vec<_>>()
-    .join("\n");
+    let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}");
+    let plan_text = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|row| row.get::<&str, _>(0))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let sparse = plan_text(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(explain.clone()))
+            .fetch_all(&mut *tx)
+            .await?,
+    );
+    assert!(
+        sparse.contains("media_entities_facets_idx")
+            || sparse.contains("media_entities_genres_idx"),
+        "{sparse}"
+    );
+    // With metadata on every movie the sparse library key cannot separate
+    // matching genres. The GIN predicate must still be usable by generic plans.
+    sqlx::query(
+        r#"WITH added AS (
+            UPDATE media_entities SET genres = '["Other"]' WHERE library_id=$1 AND name LIKE 'Other %'
+            RETURNING id, library_id
+        ), presentations AS (
+            INSERT INTO media_presentations(entity_id, library_id)
+            SELECT id, library_id FROM added RETURNING id, entity_id, library_id
+        )
+        INSERT INTO media_versions(entity_id, presentation_id, library_id, path)
+        SELECT entity_id, id, library_id, '/tmp/similar/' || id || '.mkv' FROM presentations"#,
+    ).bind(library).execute(&mut *tx).await?;
+    sqlx::raw_sql("ANALYZE media_entities, media_versions")
+        .execute(&mut *tx)
+        .await?;
+    let plan = plan_text(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+            .fetch_all(&mut *tx)
+            .await?,
+    );
     tx.rollback().await?;
     assert!(plan.contains("media_entities_genres_idx"), "{plan}");
     Ok(())
@@ -677,7 +741,11 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
                 start,
                 10,
                 include_total,
-                lite,
+                if lite {
+                    items::MediaItemFields::BASIC
+                } else {
+                    Default::default()
+                },
             )
             .await?;
             let global = items::get_next_up_global_scoped_projected(
@@ -691,7 +759,11 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
                 start,
                 10,
                 include_total,
-                lite,
+                if lite {
+                    items::MediaItemFields::BASIC
+                } else {
+                    Default::default()
+                },
             )
             .await?;
             for (page, count) in [single, global] {

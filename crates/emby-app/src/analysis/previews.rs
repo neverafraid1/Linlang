@@ -455,12 +455,25 @@ async fn extract_chapter_marker_images(
     input: &str,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<bool> {
+    let existing = row
+        .chapters
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|chapter| {
+            Some((
+                chapter.get("StartPositionTicks")?.as_i64()?,
+                Path::new(chapter.get("ImagePath")?.as_str()?),
+            ))
+        })
+        .collect();
     let chapters = emby_media::chapters::extract_chapter_images(
         &analysis.config.ffmpeg_path,
         Path::new(input),
         &analysis.config.ffprobe_path,
         &analysis.config.cache_dir,
         row.id,
+        &existing,
         cancel_rx,
     )
     .await?;
@@ -468,7 +481,12 @@ async fn extract_chapter_marker_images(
         return Ok(false);
     }
     if chapters.is_empty() {
-        emby_db::repo::items::mark_chapters_probed_empty(&analysis.db, row.id).await?;
+        emby_db::repo::items::mark_chapters_probed_empty(
+            &analysis.db,
+            row.id,
+            row.content_revision,
+        )
+        .await?;
         return Ok(false);
     }
     let chapters = chapters
@@ -485,7 +503,13 @@ async fn extract_chapter_marker_images(
         })
         .collect::<Vec<_>>();
     // Preserve IntroStart/IntroEnd/CreditsStart skip markers while replacing ordinary chapters.
-    Ok(emby_db::repo::items::merge_chapter_images(&analysis.db, row.id, &chapters).await?)
+    Ok(emby_db::repo::items::merge_chapter_images(
+        &analysis.db,
+        row.id,
+        row.content_revision,
+        &chapters,
+    )
+    .await?)
 }
 
 fn media_input(row: &MediaItemRow) -> Option<String> {

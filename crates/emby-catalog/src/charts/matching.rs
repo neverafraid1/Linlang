@@ -36,7 +36,8 @@ pub fn select_chart_window<T: MatchEntry>(list: &ExternalListRow, mut entries: V
 #[derive(Debug)]
 pub(super) struct RankedItem {
     pub id: i64,
-    pub entity_id: Option<i64>,
+    /// Matched entity and content, both from the same visible rank.
+    pub local: Option<(i64, i64)>,
     pub media_type: String,
 }
 
@@ -52,52 +53,62 @@ pub(super) async fn ranked_items(
     Ok(ranks.items)
 }
 
-pub(super) async fn hydrate_items(
-    pool: &emby_db::PgPool,
-    list_id: i64,
-    access: &UserAccessContext,
-    visible: &[i64],
-    items: Vec<RankedItem>,
-) -> emby_db::DbResult<Vec<ChartEntry>> {
-    let mut versions = Vec::new();
-    let mut missing = Vec::new();
-    for item in &items {
-        if item.entity_id.is_some() {
-            versions.push(item.id);
-        } else {
-            missing.push(item.id);
+impl ChartQuery<'_> {
+    pub(super) async fn hydrate_items(
+        &self,
+        pool: &emby_db::PgPool,
+        list_id: i64,
+        items: Vec<RankedItem>,
+        fields: MediaItemFields,
+    ) -> emby_db::DbResult<Vec<ChartEntry>> {
+        let mut versions = Vec::new();
+        let mut missing = Vec::new();
+        for item in &items {
+            if item.local.is_some() {
+                versions.push(item.id);
+            } else {
+                missing.push(item.id);
+            }
         }
+        let mut locals = self.local_rows(pool, &versions, fields).await?;
+        let mut virtuals: HashMap<_, _> = external_lists::list_items_by_ids(pool, list_id, missing)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+        Ok(items
+            .into_iter()
+            .filter_map(|item| match item.local {
+                Some(entity) => locals
+                    .remove(&item.id)
+                    .filter(|row| (row.entity_id, row.content_id) == entity)
+                    .map(|row| ChartEntry::Local(Box::new(row))),
+                None => virtuals
+                    .remove(&item.id)
+                    .map(|row| ChartEntry::Virtual(Box::new(row))),
+            })
+            .collect())
     }
-    // Recheck visibility when loading a selected version. A scan can move
-    // or remove a title between matching and hydration.
-    let mut locals: HashMap<_, _> = emby_db::repo::items::get_visible_by_ids_projected(
-        pool,
-        &versions,
-        false,
-        access.visibility_policy(),
-    )
-    .await?
-    .into_iter()
-    .filter(|row| visible.contains(&row.library_id))
-    .map(|row| (row.id, row))
-    .collect();
-    let mut virtuals: HashMap<_, _> = external_lists::list_items_by_ids(pool, list_id, missing)
+
+    // A scan can rebind a version between matching and projection.
+    pub(super) async fn local_rows(
+        &self,
+        pool: &emby_db::PgPool,
+        versions: &[i64],
+        fields: MediaItemFields,
+    ) -> emby_db::DbResult<HashMap<i64, MediaItemRow>> {
+        Ok(emby_db::repo::items::get_visible_by_ids_projected(
+            pool,
+            versions,
+            fields,
+            self.access.visibility_policy(),
+        )
         .await?
         .into_iter()
+        .filter(|row| self.visible_physical_ids.contains(&row.library_id))
         .map(|row| (row.id, row))
-        .collect();
-    Ok(items
-        .into_iter()
-        .filter_map(|item| match item.entity_id {
-            Some(entity) => locals
-                .remove(&item.id)
-                .filter(|row| row.entity_id == entity)
-                .map(|row| ChartEntry::Local(Box::new(row))),
-            None => virtuals
-                .remove(&item.id)
-                .map(|row| ChartEntry::Virtual(Box::new(row))),
-        })
         .collect())
+    }
 }
 
 pub async fn resolve_external_list_for_library(
@@ -309,7 +320,7 @@ impl ChartRanks {
         if !self.full() && self.contents.insert(content) {
             self.items.push(RankedItem {
                 id: version,
-                entity_id: Some(entity),
+                local: Some((entity, content)),
                 media_type: kind.into(),
             });
         }
@@ -319,7 +330,7 @@ impl ChartRanks {
         if !self.full() {
             self.items.push(RankedItem {
                 id,
-                entity_id: None,
+                local: None,
                 media_type,
             });
         }
@@ -364,25 +375,49 @@ impl ExternalListVisibleSummary {
     fn cover_versions(self, excluded: &HashSet<i64>, limit: usize) -> Vec<i64> {
         self.items
             .into_iter()
-            .filter_map(|item| item.entity_id.map(|_| item.id))
+            .filter_map(|item| item.local.map(|_| item.id))
             .filter(|id| !excluded.contains(id))
             .take(limit)
             .collect()
     }
 }
 
-pub async fn external_list_visible_count_for_library(
+/// Resolve the current owners together. An explicitly configured list must
+/// still own its library, while legacy libraries only have a target ID.
+pub async fn library_chart_counts(
     pool: &emby_db::PgPool,
-    library_id: i64,
-    external_list_id: Option<i64>,
+    bindings: &HashMap<i64, Option<i64>>,
     access: &UserAccessContext,
-) -> emby_db::DbResult<i64> {
-    let Some(list) = resolve_external_list_for_library(pool, library_id, external_list_id).await?
-    else {
-        return Ok(0);
-    };
-    let summary = summarize_external_list_visible_targets(pool, &list, Some(access)).await?;
-    Ok(summary.items.len() as i64)
+) -> emby_db::DbResult<HashMap<i64, i64>> {
+    let ids: Vec<_> = bindings
+        .keys()
+        .filter(|id| access.visible_library_ids.contains(id))
+        .copied()
+        .collect();
+    let lists = external_lists::get_by_target_library_ids(pool, &ids).await?;
+    let mut charts: Vec<_> = lists
+        .iter()
+        .filter(|list| {
+            let Some(expected) = list.target_library_id.and_then(|id| bindings.get(&id)) else {
+                return false;
+            };
+            list.output_mode == "virtual_library" && expected.is_none_or(|id| id == list.id)
+        })
+        .map(|list| (list, ChartRanks::new(list.max_items)))
+        .collect();
+    if charts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let visible =
+        crate::virtual_libraries::visible_physical_library_ids(pool, None, access).await?;
+    rank_charts(pool, &mut charts, &visible, Some(access)).await?;
+    Ok(charts
+        .into_iter()
+        .filter_map(|(list, ranks)| {
+            list.target_library_id
+                .map(|id| (id, ranks.items.len() as i64))
+        })
+        .collect())
 }
 
 /// Returns `(effective_physical_library_ids, matched_local_targets)` where each
@@ -411,7 +446,7 @@ pub(crate) async fn matched_local_targets_for_library(
                     .any(|wanted| wanted.eq_ignore_ascii_case(&item.media_type))
             })
         })
-        .filter_map(|item| item.entity_id.map(|entity_id| (entity_id, item.id)))
+        .filter_map(|item| item.local.map(|(entity_id, _)| (entity_id, item.id)))
         .collect();
     Ok((summary.visible_physical_ids, filtered))
 }

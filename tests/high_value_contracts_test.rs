@@ -1,5 +1,7 @@
 //! End-to-end contracts for library visibility, playback, search and HTTP caching.
 
+mod http_sql;
+
 use emby_db::repo::collections::CollectionEdit;
 use std::path::{Path, PathBuf};
 
@@ -727,6 +729,7 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
             let mut row = empty_media_insert(name.into(), "Series", tv);
             row.is_folder = true;
             row.is_synthetic = true;
+            row.overview = Some("Series synopsis".into());
             items::insert(&c.pool, &row).await.unwrap()
         };
         let a = add_series(&name_a).await;
@@ -774,6 +777,7 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         assert_search(&admin, a1, &term, &ep_a1).await;
         assert_search(&movie_user, movies, &term, &[pg_id]).await;
 
+        crate::common::set_artwork(&c.pool, a, &[("Primary", "ancestor-primary")]).await;
         let path = format!("/emby/Items/{}/Ancestors", ep_a1[0]);
         let ancestors = json_ok(tv_user.get(&path)).await;
         assert_eq!(ancestors.as_array().unwrap().len(), 2);
@@ -783,6 +787,22 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         assert_eq!(ancestors[1]["Type"], "Series");
         assert_eq!(ancestors[1]["Id"], a.to_string());
         assert_eq!(ancestors[1]["Name"], name_a);
+        assert_eq!(ancestors[1]["Overview"], "Series synopsis");
+        assert_eq!(ancestors[1]["ImageTags"]["Primary"], "ancestor-primary");
+        let without_images = json_ok(tv_user.get(&format!(
+            "{path}?EnableImages=false&Fields=People,MediaSources,Chapters"
+        )))
+        .await;
+        assert_eq!(without_images[1]["Overview"], "Series synopsis");
+        for field in [
+            "ImageTags",
+            "BackdropImageTags",
+            "People",
+            "MediaSources",
+            "Chapters",
+        ] {
+            assert!(without_images[1].get(field).is_none(), "unexpected {field}");
+        }
         let forbidden = [term.as_str(), "Series A", "Season 1", "TvLib"];
         assert_concealed(movie_user.get(&path), &forbidden).await;
 

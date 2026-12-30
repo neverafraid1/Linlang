@@ -139,7 +139,7 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
         let search = ItemQuery {
             name_contains: Some("watched".into()),
             enable_chinese_search: true,
-            lite_projection: true,
+            fields: items::MediaItemFields::BASIC,
             limit: Some(1),
             ..q.clone()
         };
@@ -194,7 +194,18 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
 async fn assert_episodes(pool: &PgPool, q: &ItemQuery, ids: &[i64], total: i64) -> Result<()> {
     assert!(items::can_use_episode_browse_fast_path(q));
     let full = items::query_items(pool, q).await?;
-    let lite = items::query_episodes_lite(pool, q).await?;
+    let lite = items::query_episode_page(
+        pool,
+        &ItemQuery {
+            fields: items::MediaItemFields {
+                overview: true,
+                provider_ids: true,
+                ..items::MediaItemFields::BASIC
+            },
+            ..q.clone()
+        },
+    )
+    .await?;
     assert_eq!((full.total_count, lite.total_count), (total, total));
     assert_eq!(lite.items.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
     assert_eq!(full.items.len(), lite.items.len());
@@ -382,13 +393,13 @@ async fn query_episodes_lite_fast_path_and_cjk_vs_ascii_search_window_count() ->
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn filtered_people_page_hydrates_only_selected_keys_in_rust_order() -> Result<()> {
+async fn filtered_people_page_selects_only_requested_profiles_in_sql() -> Result<()> {
     let pool = test_pool_with_size(1).await;
-    let library = insert_test_library(&pool, "People fallback", "movies").await;
+    let library = insert_test_library(&pool, "Profile filters", "movies").await;
     let stubs = ["Alice", "Bob", "Chris", "Drew"].map(|name| people::PersonStub {
         identity_key: format!("actor-{library}-{name}"),
         name: name.into(),
-        provider_ids: json!({"Example": name}),
+        provider_ids: json!({"Example": format!("{library}-{name}")}),
         image_url: None,
     });
     let keys = people::upsert_person_stubs_keys(&pool, &stubs).await?;
@@ -410,30 +421,71 @@ async fn filtered_people_page_hydrates_only_selected_keys_in_rust_order() -> Res
     );
     items::insert(&pool, &movie).await?;
 
+    let bob = people::get_by_identity(&pool, &stubs[1].identity_key)
+        .await?
+        .unwrap();
     let q = ItemQuery {
+        sort_by: Some("Name".into()),
+        sort_order: Some("Descending".into()),
         start_index: 1,
         limit: Some(2),
+        exclude_ids: Some(vec![bob.id]),
         ..Default::default()
     };
-    let page =
-        people::filtered_people_page(&pool, &[library], Default::default(), &q, |candidates| {
-            assert_eq!(candidates.len(), 4);
-            assert!(candidates.iter().all(|row| row.provider_ids.is_none()));
-            candidates.retain(|row| row.name != "Bob");
-            candidates.sort_by(|a, b| b.name.cmp(&a.name));
-        })
+    let page = people::filtered_people_page(&pool, &[library], Default::default(), &q, None, false)
         .await?;
     assert_eq!(page.total_count, 3);
     assert_eq!(
         page.items
             .iter()
-            .map(|r| r.name.as_str())
+            .map(|row| row.name.as_str())
             .collect::<Vec<_>>(),
         ["Chris", "Alice"]
     );
     for row in page.items {
         assert_eq!(row.overview, Some(row.name.repeat(100)));
-        assert_eq!(row.provider_ids["Example"], row.name);
+        assert_eq!(
+            row.provider_ids["Example"],
+            format!("{library}-{}", row.name)
+        );
     }
+    let page = people::filtered_people_page(
+        &pool,
+        &[library],
+        Default::default(),
+        &q,
+        Some(Default::default()),
+        false,
+    )
+    .await?;
+    assert_eq!(page.items.len(), 2);
+    for row in page.items {
+        assert!(row.overview.is_none());
+        assert_eq!(row.provider_ids, json!({}));
+    }
+    let filtered = ItemQuery {
+        provider_id_presence: vec![("Example".into(), true), ("Missing".into(), false)],
+        any_provider_id_equals: Some(vec![("Example".into(), format!(" {library}-aLicE "))]),
+        ..Default::default()
+    };
+    let page = people::filtered_people_page(
+        &pool,
+        &[library],
+        Default::default(),
+        &filtered,
+        Some(Default::default()),
+        false,
+    )
+    .await?;
+    assert_eq!(page.total_count, 1);
+    assert_eq!(page.items[0].name, "Alice");
+    let wrong = ItemQuery {
+        any_provider_id_equals: Some(vec![("Example".into(), "No match".into())]),
+        ..filtered
+    };
+    let page =
+        people::filtered_people_page(&pool, &[library], Default::default(), &wrong, None, false)
+            .await?;
+    assert!(page.items.is_empty());
     Ok(())
 }

@@ -351,13 +351,17 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_none()
     );
 
-    emby_db::repo::devices::change(
-        &pool,
-        &device_id,
-        emby_db::repo::devices::DeviceChange::Delete,
-    )
-    .await
-    .unwrap();
+    let device = emby_db::repo::devices::find_by_identifier(&pool, &device_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    assert!(
+        emby_db::repo::devices::delete_tx(&tx, &device)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
 
     // Attach a user image and verify user deletion cleans the user_images row.
     emby_db::repo::images::upsert_user_image(
@@ -1647,6 +1651,24 @@ async fn assert_account_name_conflicts(
         .await
         .unwrap()
         .unwrap();
+    // The same combined write must also commit both fields for a free name.
+    let free = format!("moved_{name}");
+    let accepted = app
+        .post_auth(&format!("/Users/{}", saved.id), token)
+        .json(&serde_json::json!({
+            "Name": free,
+            "Configuration": {"SubtitleMode": "None", "LinlangCustomSubtitleMode": true}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 204);
+    let renamed = emby_db::repo::users::get_by_id(pool, saved.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed.name, free);
+    assert_eq!(renamed.configuration["SubtitleMode"], "None");
     emby_db::repo::users::delete(pool, saved.id).await.unwrap();
 }
 

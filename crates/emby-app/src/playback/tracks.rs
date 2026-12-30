@@ -56,7 +56,11 @@ pub(super) async fn prepare(
     // the player still uses the streams of a different physical version.
     let item = match resolved.filter(|row| row.id == version_id) {
         Some(item) => item,
-        None => require_item_access(state.catalog_access(), user_id, version_id).await?,
+        None => {
+            require_item_with_permissions(state.catalog_access(), user_id, version_id)
+                .await?
+                .0
+        }
     };
     let sources = emby_catalog::item_dto::playback_media_sources_for_row(&item);
     let source = match runtime.media_source_id.as_deref() {

@@ -93,8 +93,8 @@ pub(super) async fn search_library_options(
             }) else {
                 continue;
             };
-            if let Some(row) = emby_db::repo::items::get_by_id(&state.db, id).await? {
-                return Ok(item_library_options(&state.db, row.id).await?);
+            if let Some(options) = item_library_options(&state.db, id).await? {
+                return Ok(options);
             }
         }
     }

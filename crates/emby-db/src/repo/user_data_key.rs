@@ -96,12 +96,12 @@ fn normalized_provider_id(provider_ids: &JsonValue, provider: &str) -> Option<St
     })
 }
 
+pub(super) const TRUSTED_PROVIDERS: [&str; 4] = ["tmdb", "tvdb", "imdb", "bangumi"];
+
 fn trusted_provider_ids(value: &JsonValue) -> impl Iterator<Item = (&'static str, String)> {
-    ["tmdb", "tvdb", "imdb", "bangumi"]
-        .into_iter()
-        .filter_map(move |provider| {
-            normalized_provider_id(value, provider).map(|id| (provider, id))
-        })
+    TRUSTED_PROVIDERS.into_iter().filter_map(move |provider| {
+        normalized_provider_id(value, provider).map(|id| (provider, id))
+    })
 }
 
 fn push_unique(candidates: &mut Vec<String>, seen: &mut HashSet<String>, key: String) {
@@ -259,10 +259,7 @@ pub(crate) async fn lock_udk_scopes_advisory_orm(
     let mut sorted = scopes.to_vec();
     sorted.sort();
     sorted.dedup();
-    for scope in &sorted {
-        crate::repo::lock_text_advisory_orm(tx, scope).await?;
-    }
-    Ok(())
+    crate::repo::lock_ordered_texts(tx, sorted).await
 }
 
 /// The entity is the write boundary for catalog identity. Lock it before
@@ -937,8 +934,13 @@ async fn deferred_candidates_orm(
                    ON p.media_type = 'Series'
                   AND p.provider = q.provider
                   AND p.external_id = q.external_id
+                 CROSS JOIN LATERAL (
+                     SELECT p.entity_id AS parent_id
+                     UNION ALL SELECT id FROM media_entities
+                     WHERE tv_parent_id = p.entity_id AND type = 'Season'
+                 ) family
                  JOIN catalog_entries child
-                   ON child.series_entity_id = p.entity_id AND child.type = q.media_type
+                   ON child.tv_parent_id = family.parent_id AND child.type = q.media_type
                   AND child.index_number IS NOT DISTINCT FROM q.idx
                   AND (q.media_type = 'Season'
                        OR child.parent_index_number IS NOT DISTINCT FROM q.parent_idx)
@@ -983,7 +985,7 @@ pub(crate) async fn resolve_media_refs_locked_orm(
         .flatten()
         .collect();
     let locked = resolve_locked_version_entities_orm(tx, &version_ids).await?;
-    let mut deferred = HashMap::new();
+    let mut aliases = std::collections::BTreeMap::new();
     for reference in planned.iter().flatten() {
         if let ResolvedMediaRef::DeferredProviderKey {
             canonical_key,
@@ -992,16 +994,13 @@ pub(crate) async fn resolve_media_refs_locked_orm(
         } = reference.as_ref()
             && !canonical_key.is_empty()
             && !is_entity_fallback_key(canonical_key)
-            && !deferred.contains_key(canonical_key)
         {
-            let aliases = EntityUserDataKeys {
-                canonical_key: canonical_key.clone(),
-                alias_keys: Vec::new(),
-            };
-            let id = for_insert(tx, media_type, &aliases).await?;
-            deferred.insert(canonical_key.clone(), id);
+            aliases
+                .entry(canonical_key.clone())
+                .or_insert(media_type.as_str());
         }
     }
+    let deferred = identity::resolve_deferred(tx, aliases).await?;
     Ok(planned
         .into_iter()
         .map(|reference| reference.and_then(|r| r.resolve_locked(&locked, &deferred)))

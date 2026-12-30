@@ -2,6 +2,82 @@
 
 use crate::error::{AppError, AppResult};
 use std::sync::Arc;
+
+/// When PG refers to managed originals, require at least one actual match
+/// before serving requests that can prune missing rows. A scaffold of empty
+/// directories, thumbnails or unrelated files cannot identify the mount.
+pub async fn verify_artwork_mount(
+    pool: &emby_db::PgPool,
+    cache: &std::path::Path,
+    data: &std::path::Path,
+) -> AppResult<()> {
+    let roots = [
+        cache.join("images"),
+        cache.join("emby-import-images"),
+        data.join("images"),
+    ];
+    let directories = roots.each_ref().map(|p| p.to_string_lossy().into_owned());
+    let Some(sample) = emby_db::repo::images::first_artwork_below(pool, &directories).await? else {
+        return Ok(());
+    };
+    // Healthy startup reads one row and stats one file. A missing individual
+    // image is repairable, so check the remaining files in batches on disk.
+    match tokio::fs::metadata(sample).await {
+        Ok(meta) if meta.is_file() => return Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => (),
+    }
+    if contains_referenced_original(pool, Vec::from(roots), &cache.join("images/rendered")).await? {
+        return Ok(());
+    }
+    Err(AppError::ValidationError(format!(
+        "No managed artwork matches the database. Restore the original data volume or copy the artwork before starting ({}).",
+        cache.display()
+    )))
+}
+
+async fn contains_referenced_original(
+    pool: &emby_db::PgPool,
+    mut pending: Vec<std::path::PathBuf>,
+    rendered: &std::path::Path,
+) -> AppResult<bool> {
+    let mut paths = Vec::with_capacity(64);
+    let referenced = async |paths: &mut Vec<String>| -> AppResult<bool> {
+        paths.sort_unstable();
+        paths.dedup();
+        let missing = emby_db::repo::images::unreferenced_paths(pool, paths).await?;
+        Ok(missing.len() < paths.len())
+    };
+    while let Some(dir) = pending.pop() {
+        match tokio::fs::symlink_metadata(&dir).await {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let mut entries = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let kind = entry.file_type().await?;
+            if kind.is_dir() && entry.path() != rendered {
+                pending.push(entry.path());
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            if let Ok(path) = entry.path().into_os_string().into_string() {
+                paths.push(path);
+            }
+            if paths.len() == paths.capacity() {
+                if referenced(&mut paths).await? {
+                    return Ok(true);
+                }
+                paths.clear();
+            }
+        }
+    }
+    referenced(&mut paths).await
+}
+
 #[derive(Clone)]
 pub struct ImageStore {
     pub(crate) db: emby_db::PgPool,

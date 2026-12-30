@@ -17,7 +17,16 @@ pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResul
         return Ok(());
     }
 
-    let Some(row) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
+    let Some(row) = emby_db::repo::items::get_by_id_projected(
+        &state.db,
+        item_id,
+        emby_db::repo::items::MediaItemFields {
+            images: false,
+            ..emby_db::repo::items::MediaItemFields::BASIC
+        },
+    )
+    .await?
+    else {
         // Emby treats a refresh for an item that disappeared between the
         // caller's query and its refresh request as a successful no-op.
         return Ok(());

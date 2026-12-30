@@ -11,6 +11,72 @@ pub const DEFAULT_ITEM_DETAIL_CACHE_LIMIT: usize = 1024;
 pub const MIN_ITEM_DETAIL_CACHE_LIMIT: usize = 256;
 pub const MAX_ITEM_DETAIL_CACHE_LIMIT: usize = 65_536;
 pub const MAX_IMAGE_RENDER_CONCURRENCY: usize = 32;
+pub const DEFAULT_MEDIA_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MEDIA_ENTRY_BYTES: usize = 512 * 1024;
+
+pub fn media_cache_byte_limits() -> Result<(usize, usize), String> {
+    fn read(key: &str) -> Result<Option<String>, String> {
+        match std::env::var(key) {
+            Ok(raw) => Ok(Some(raw)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err(format!("Invalid {key}")),
+        }
+    }
+    parse_media_cache_limits(
+        read("MEDIA_CACHE_MEMORY_MB")?.as_deref(),
+        read("MEDIA_CACHE_ENTRY_KB")?.as_deref(),
+    )
+}
+
+fn parse_media_cache_limits(
+    total: Option<&str>,
+    entry: Option<&str>,
+) -> Result<(usize, usize), String> {
+    fn bytes(raw: Option<&str>, unit: usize, fallback: usize, name: &str) -> Result<usize, String> {
+        let Some(raw) = raw else {
+            return Ok(fallback);
+        };
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| n.checked_mul(unit))
+            .ok_or_else(|| format!("Invalid {name}"))
+    }
+    let total = bytes(
+        total,
+        1024 * 1024,
+        DEFAULT_MEDIA_CACHE_BYTES,
+        "MEDIA_CACHE_MEMORY_MB",
+    )?;
+    let entry = bytes(
+        entry,
+        1024,
+        DEFAULT_MEDIA_ENTRY_BYTES,
+        "MEDIA_CACHE_ENTRY_KB",
+    )?;
+    if entry > total {
+        return Err("MEDIA_CACHE_ENTRY_KB exceeds media cache capacity".into());
+    }
+    Ok((total, entry))
+}
+
+#[test]
+fn media_cache_capacity_checks_units_and_rejects_invalid_limits() {
+    assert_eq!(
+        parse_media_cache_limits(None, None).ok(),
+        Some((64 * 1024 * 1024, 512 * 1024))
+    );
+    assert_eq!(
+        parse_media_cache_limits(Some("2"), Some("2048")).ok(),
+        Some((2097152, 2097152))
+    );
+    for raw in ["", "-1", "0", "x", "18446744073709551615"] {
+        assert!(parse_media_cache_limits(Some(raw), None).is_err());
+    }
+    assert!(parse_media_cache_limits(Some("1"), Some("1025")).is_err());
+}
+
 pub const DEFAULT_RENDERED_IMAGE_MEM_CACHE_MB: usize = 64;
 pub const MAX_RENDERED_IMAGE_MEM_CACHE_MB: usize = 512;
 pub const DEFAULT_RENDERED_IMAGE_MEM_CACHE_BYTES: usize =

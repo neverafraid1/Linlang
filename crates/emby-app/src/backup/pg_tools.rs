@@ -255,9 +255,25 @@ pub(super) async fn create_database_dump(
     verify_database_dump(output).await
 }
 
+/// The dump and the image owners must see the same commits. Release the
+/// exporting transaction before inspecting the dump or reading image files.
+pub(super) async fn dump_with_images(
+    params: &PgConnectionParams<'_>,
+    output: &Path,
+    snapshot: BackupSnapshot,
+) -> AppResult<BackupImagePaths> {
+    let mut command = build_pg_dump_command(params, output);
+    command.arg("--snapshot").arg(snapshot.name());
+    run_command(&mut command, "pg_dump").await?;
+    let paths = snapshot.finish().await?;
+    verify_database_dump(output).await?;
+    Ok(paths)
+}
+
 pub(super) async fn run_database_restore(
     params: &PgConnectionParams<'_>,
     input: &VerifiedDump,
+    incoming_files: Option<(&AppConfig, &Path)>,
 ) -> AppResult<()> {
     let mut command = build_pg_restore_command(params, &input.0);
     // The full dump recreates all tables and their foreign keys together.
@@ -289,6 +305,10 @@ pub(super) async fn run_database_restore(
         // Startup rejects malformed schedules. Check them while the previous
         // database can still be recovered, before replacing any live files.
         crate::tasks::list_scheduled_tasks(&verify_pool, None).await?;
+        if let Some((config, data)) = incoming_files {
+            let paths = emby_db::repo::images::restored_image_paths(&verify_pool).await?;
+            artwork::verify(config, data, paths).await?;
+        }
         Ok(())
     }
     .await;

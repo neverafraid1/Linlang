@@ -422,7 +422,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
 mod tests {
     #[tokio::test]
     #[ignore = "requires REDIS_TEST_URL"]
-    async fn critical_prefix_flush_does_not_delete_neighboring_namespaces() {
+    async fn shared_cache_isolates_restarts_and_old_session_keys() {
         let _ = std::env::var("REDIS_TEST_URL");
     }
 }""")
@@ -2275,7 +2275,7 @@ fn read(state: &AppState) { let _ = state.db; }""")
         self.assert_clean()
         excluded = [
             ("emby-app", "backup::tests::postgres_dump_restore_and_automatic_rollback"),
-            ("emby-app", "runtime::cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"),
+            ("emby-app", "runtime::cache::tests::shared_cache_isolates_restarts_and_old_session_keys"),
             ("emby-clouddrive", "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe"),
         ]
         for package, _ in excluded:

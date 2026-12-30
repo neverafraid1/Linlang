@@ -509,9 +509,14 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
     ws_b.ping().await;
 
     // Cleanup
-    let _ =
-        emby_db::repo::devices::change(&pool, &dev_b, emby_db::repo::devices::DeviceChange::Delete)
-            .await;
+    let del_dev_b = app
+        .delete(&format!("/Devices?Id={dev_b}"))
+        .header("X-Emby-Token", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_dev_b.status(), 204);
+    ws_b.assert_closed().await;
     let _ = emby_db::repo::api_keys::delete_by_key(&pool, &api_key).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     let _ = emby_db::repo::users::delete(&pool, user_id).await;

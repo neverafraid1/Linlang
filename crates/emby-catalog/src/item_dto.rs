@@ -48,6 +48,16 @@ fn extra_or_default<T: serde::de::DeserializeOwned + Default>(extra: &Value, key
         .unwrap_or_default()
 }
 
+pub(crate) fn critic_rating(extra: &Value) -> Option<f32> {
+    extra.get("CriticRating").and_then(|value| {
+        value.as_f64().map(|number| number as f32).or_else(|| {
+            value
+                .as_str()
+                .and_then(|text| text.trim().parse::<f32>().ok())
+        })
+    })
+}
+
 pub fn row_to_dto(row: emby_db::models::MediaItemRow) -> BaseItemDto {
     row_to_dto_with_server_id(row, None)
 }
@@ -105,13 +115,7 @@ pub fn row_to_dto_with_server_id(
         row.season_name
     };
     let status = extra_string(extra, "Status");
-    let critic_rating = extra.get("CriticRating").and_then(|value| {
-        value.as_f64().map(|number| number as f32).or_else(|| {
-            value
-                .as_str()
-                .and_then(|text| text.trim().parse::<f32>().ok())
-        })
-    });
+    let critic_rating = critic_rating(extra);
     let air_time = trimmed_extra_string(extra, "AirTime");
     let air_days: Vec<emby_dto::enums::DayOfWeek> = extra_or_default(extra, "AirDays");
     let forced_sort_name =

@@ -10,8 +10,8 @@ use axum::{
 use emby_app::artwork::{DEFAULT_JPEG_QUALITY, RenderImageFormat, RenderPlan, ResizeGeometry};
 use sha2::{Digest, Sha256};
 
-pub(super) const IMAGE_CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
-pub(super) const IMAGE_CACHE_CONTROL_REVALIDATE: &str = "public, max-age=0, must-revalidate";
+pub(super) const IMAGE_CACHE_CONTROL_IMMUTABLE: &str = "private, max-age=31536000, immutable";
+pub(super) const IMAGE_CACHE_CONTROL_REVALIDATE: &str = "private, max-age=0, must-revalidate";
 pub(super) fn query_has_dimension_bounds(q: &ImageQuery) -> bool {
     [q.width, q.height, q.max_width, q.max_height]
         .into_iter()
@@ -138,7 +138,7 @@ pub(super) fn etag_for_key(source_tag: &str, key: Option<&str>) -> String {
     }
 }
 
-pub(super) fn image_cache_control_for_query(
+pub(crate) fn image_cache_control_for_query(
     q: &ImageQuery,
     current_source_tag: &str,
 ) -> &'static str {
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(response.headers()[header::ETAG], r#""tag1-hash""#);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
-            "public, max-age=31536000, immutable"
+            "private, max-age=31536000, immutable"
         );
         assert_eq!(response.body().size_hint().exact(), Some(0));
 

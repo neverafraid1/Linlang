@@ -7,7 +7,7 @@ use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, ExprTrait, FromQueryResult,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, SelectExt, TransactionTrait,
     sea_query::{Expr, Func, LockType},
 };
 use serde_json::Value as JsonValue;
@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::{
     entities::{
         collections,
+        user_images::{Column as ImageCol, Entity as UserImages},
         users::{ActiveModel, Column, Entity as Users, Model},
     },
     models::UserRow,
@@ -48,7 +49,7 @@ fn model_to_row(m: Model) -> UserRow {
     }
 }
 
-fn policy_is_disabled_flag(policy: &JsonValue) -> bool {
+pub fn policy_is_disabled_flag(policy: &JsonValue) -> bool {
     policy.get("IsDisabled") == Some(&JsonValue::Bool(true))
 }
 
@@ -61,6 +62,44 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<UserRow>> {
 }
 
 /// Returns only the fields needed when rendering a batch of related records.
+pub async fn list_names(pool: &PgPool) -> DbResult<Vec<(Uuid, String)>> {
+    Users::find()
+        .select_only()
+        .columns([Column::Id, Column::Name])
+        .order_by_asc(Column::Name)
+        .into_tuple::<(Uuid, String)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+/// A report row uses the name and at most the primary image tag, never the account.
+pub async fn names_with_primary_tags(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> DbResult<Vec<(Uuid, String, Option<String>)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tag = UserImages::find()
+        .select_only()
+        .column(ImageCol::Tag)
+        .filter(Expr::col((UserImages, ImageCol::UserId)).equals((Users, Column::Id)))
+        .filter(images::primary_user_image())
+        .order_by_asc(ImageCol::ImageType)
+        .limit(1)
+        .into_query();
+    Users::find()
+        .select_only()
+        .columns([Column::Id, Column::Name])
+        .column_as(Expr::SubQuery(None, Box::new(tag.into())), "primary_tag")
+        .filter(col_eq_any(Column::Id, ids.to_vec()))
+        .into_tuple::<(Uuid, String, Option<String>)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 /// Avoid loading password hashes and policy JSON for session-list display.
 pub async fn get_names_by_ids(pool: &PgPool, ids: &[Uuid]) -> DbResult<Vec<(Uuid, String)>> {
     if ids.is_empty() {
@@ -412,6 +451,7 @@ pub enum UpdateUserPolicyResult {
 
 pub enum DeleteUserResult {
     Deleted {
+        name: String,
         images: Vec<String>,
         reset_removed: bool,
     },
@@ -642,7 +682,7 @@ async fn delete_user_and_images_in_tx(
 ) -> DbResult<Vec<String>> {
     // Take FOR UPDATE before collections to serialize with the user KEY SHARE
     // locks in merge_content_keys_in_tx and new collection FK checks.
-    // delete_guarded already holds this lock from locked_user_policy.
+    // delete_guarded already holds this lock from the administrator check.
     if !user_already_locked && !lock_id_exists(tx, Users, Column::Id, id, LockType::Update).await? {
         return Ok(Vec::new());
     }
@@ -685,20 +725,51 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<Vec<String>> {
 pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> DbResult<DeleteUserResult> {
     let tx = begin_admin_transaction(pool).await?;
     let reset_removed = remove_account_reset(&tx, id).await?;
-    let Some(policy) = locked_user_policy(&tx, id).await? else {
+    // Read the name under the existing account lock. Activity and webhook
+    // consumers must identify the row deleted, even after a concurrent rename.
+    let Some(user) = Users::find_by_id(id)
+        .lock_exclusive()
+        .into_partial_model::<UserAccessProfileQueryRow>()
+        .one(&tx)
+        .await
+        .map_err(orm_err)?
+    else {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(DeleteUserResult::NotFound);
     };
-    if user_is_active_admin(&policy) && !has_other_active_admin(&tx, id).await? {
+    if user_is_active_admin(&user.policy) && !has_other_active_admin(&tx, id).await? {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(DeleteUserResult::LastActiveAdmin);
     }
     let removed_images = delete_user_and_images_in_tx(&tx, id, true).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(DeleteUserResult::Deleted {
+        name: user.name,
         images: removed_images,
         reset_removed,
     })
+}
+
+query_result! {
+    /// Tokens only need the display name and device/role policy. Never load
+    /// password hashes or client configuration when checking an existing token.
+    pub struct UserAccessProfile {
+        pub name: String,
+        pub policy: JsonValue,
+    }
+
+    #[derive(sea_orm::DerivePartialModel)]
+    #[sea_orm(entity = "Users")]
+    struct UserAccessProfileQueryRow;
+}
+
+pub async fn access_profile(pool: &PgPool, id: Uuid) -> DbResult<Option<UserAccessProfile>> {
+    Users::find_by_id(id)
+        .into_partial_model::<UserAccessProfileQueryRow>()
+        .one(&orm_db(pool))
+        .await
+        .map(|row| row.map(Into::into))
+        .map_err(orm_err)
 }
 
 pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> {
@@ -707,6 +778,13 @@ pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> 
         .column(Column::Policy)
         .into_tuple::<JsonValue>()
         .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn exists(pool: &PgPool, id: Uuid) -> DbResult<bool> {
+    Users::find_by_id(id)
+        .exists(&orm_db(pool))
         .await
         .map_err(orm_err)
 }

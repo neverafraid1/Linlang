@@ -2,17 +2,15 @@
 use crate::{
     access::{AccessService, find_person_record_for_user},
     item_dto::public_person_id,
-    ordering::{MixedItem, compare_optional, item_sort_clauses},
     presentation::{emby_date, stable_tag},
 };
 use chrono::Datelike;
-use emby_db::repo::{SortKey, SortSpec, items::ItemQuery, people::PersonPageCandidate};
+use emby_db::repo::{SortKey, SortSpec, items::ItemQuery};
 use emby_db::repo::{VisibilityPolicy, people};
 use emby_dto::base_item::BaseItemDto;
 use emby_dto::{base_item::BaseItemPerson, media_source::ExternalUrl};
 use serde_json::Value;
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -193,191 +191,76 @@ pub fn person_provider_ids_for_emby(
     Some(provider_ids)
 }
 
-/// Explicit IDs and ordinary lists share the exact same profile filters.
-pub fn virtual_person_matches_item_query(person: &PersonPageCandidate, query: &ItemQuery) -> bool {
-    let year = person.premiere_date.map(|date| date.year());
-    if query
-        .production_year
-        .is_some_and(|value| year != Some(value))
-        || query.production_years.as_ref().is_some_and(|years| {
-            !years.is_empty() && !year.is_some_and(|value| years.contains(&value))
-        })
-    {
-        return false;
-    }
-    let provider_ids = person.provider_ids.as_ref().and_then(Value::as_object);
-    let provider_matches = |provider_name: &str, provider_id: &str| {
-        provider_ids.is_some_and(|provider_ids| {
-            provider_ids.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case(provider_name)
-                    && value
-                        .as_str()
-                        .is_some_and(|id| id.trim().eq_ignore_ascii_case(provider_id.trim()))
-            })
-        })
-    };
-    let provider_present = |provider_name: &str| {
-        provider_ids.is_some_and(|provider_ids| {
-            provider_ids.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case(provider_name)
-                    && value.as_str().is_some_and(|id| !id.trim().is_empty())
-            })
-        })
-    };
-
-    if let Some(provider_filters) = query.any_provider_id_equals.as_ref()
-        && (provider_filters.is_empty()
-            || !provider_filters
-                .iter()
-                .any(|(provider_name, provider_id)| provider_matches(provider_name, provider_id)))
-    {
-        return false;
-    }
-    if query
-        .provider_id_presence
-        .iter()
-        .any(|(provider_name, expected)| provider_present(provider_name) != *expected)
-    {
-        return false;
-    }
-    if query
-        .has_overview
-        .is_some_and(|expected| person.has_overview != expected)
-        || query.has_official_rating == Some(true)
-        || query.has_subtitles == Some(true)
-    {
-        return false;
-    }
-    // Real Emby does not apply HasParentalRating to virtual Person records;
-    // it leaves the person result set unchanged for either boolean value.
-    if query.is_special_season.is_some() {
-        return false;
-    }
-    if let Some(expected) = query.is_unaired {
-        let Some(premiere_date) = person.premiere_date else {
-            return false;
-        };
-        if (premiere_date > chrono::Utc::now()) != expected {
-            return false;
-        }
-    }
-    if let Some(expected) = query.is_folder
-        && expected
-    {
-        return false;
-    }
-    if query.is_played == Some(true) {
-        return false;
-    }
-    if query.parental_rating_limit.is_some_and(|limit| limit < 0) {
-        return false;
-    }
-    if query
-        .min_premiere_date
-        .is_some_and(|min| person.premiere_date.is_none_or(|date| date < min))
-        || query
-            .max_premiere_date
-            .is_some_and(|max| person.premiere_date.is_none_or(|date| date > max))
-    {
-        return false;
-    }
-    if let Some(prefix) = query.name_starts_with.as_deref()
-        && !person
-            .name
-            .to_lowercase()
-            .starts_with(&prefix.to_lowercase())
-    {
-        return false;
-    }
-    if query.name_starts_with_or_greater.is_some() || query.name_less_than.is_some() {
-        let sort_text = person.name.trim().to_lowercase();
-        if query
-            .name_starts_with_or_greater
-            .as_ref()
-            .is_some_and(|bound| sort_text < bound.to_lowercase())
-            || query
-                .name_less_than
-                .as_ref()
-                .is_some_and(|bound| sort_text >= bound.to_lowercase())
-        {
-            return false;
-        }
-    }
-    if query
-        .audio_codecs
-        .as_ref()
-        .is_some_and(|codecs| !codecs.is_empty())
-        || query
-            .subtitle_codecs
-            .as_ref()
-            .is_some_and(|codecs| !codecs.is_empty())
-        || query.parent_index_number.is_some()
-    {
-        return false;
-    }
-    if query
-        .genres
-        .as_ref()
-        .is_some_and(|genres| !genres.is_empty())
-        || query
-            .studios
-            .as_ref()
-            .is_some_and(|studios| !studios.is_empty())
-        || query.tags.as_ref().is_some_and(|tags| !tags.is_empty())
-    {
-        return false;
-    }
-
-    true
+/// A person has no media tracks, play state or season number. Reject these
+/// combinations before asking the database to count visible credits.
+/// HasParentalRating, unlike HasOfficialRating, is ignored for virtual people.
+pub fn allows_virtual_people(q: &ItemQuery) -> bool {
+    !q.force_empty
+        && q.can_include_type("Person")
+        && q.person_ids.is_none()
+        && q.person_names.is_none()
+        && q.person_types.is_none()
+        && q.has_official_rating != Some(true)
+        && q.has_subtitles != Some(true)
+        // Width comparisons exclude missing video dimensions in both directions.
+        && q.is_hd.is_none()
+        && q.is_4k.is_none()
+        && q.min_community_rating.is_none()
+        && q.is_locked != Some(true)
+        && q.is_special_season.is_none()
+        && q.is_folder != Some(true)
+        && q.is_played != Some(true)
+        && q.is_resumable != Some(true)
+        && !q.parental_rating_limit.is_some_and(|limit| limit < 0)
+        && q.parent_index_number.is_none()
+        && [
+            &q.video_codecs,
+            &q.audio_codecs,
+            &q.subtitle_codecs,
+            &q.containers,
+            &q.official_ratings,
+            &q.genres,
+            &q.studios,
+            &q.tags,
+        ]
+        .into_iter()
+        .all(|values| values.as_ref().is_none_or(Vec::is_empty))
 }
 
-pub fn can_page_virtual_people_in_database(query: &ItemQuery) -> bool {
+pub fn uses_standard_people_page(query: &ItemQuery) -> bool {
     let sort_spec = SortSpec::parse(query.sort_by.as_deref(), query.sort_order.as_deref());
-    let sql_supported_sort = sort_spec.clauses.iter().all(|clause| {
-        matches!(
-            clause.key,
-            SortKey::SortName
-                | SortKey::Name
-                | SortKey::DateCreated
-                | SortKey::DateLastContentAdded
+    // The index-backed name/date path accepts just one direction.
+    // Explicit multi-key requests need the full sequence of SQL clauses.
+    sort_spec.clauses.len() == 1
+        && matches!(
+            sort_spec.primary_key(),
+            SortKey::Name | SortKey::SortName | SortKey::DateCreated
         )
-    });
-
-    sql_supported_sort
         && query.ids.is_none()
         && query.production_year.is_none()
         && query.production_years.is_none()
         && query.any_provider_id_equals.is_none()
         && query.provider_id_presence.is_empty()
         && query.has_overview.is_none()
-        && query.has_official_rating.is_none()
-        && query.has_subtitles.is_none()
-        && query.is_special_season.is_none()
         && query.is_unaired.is_none()
-        && query.is_folder != Some(true)
-        && query.is_played != Some(true)
-        && !query.parental_rating_limit.is_some_and(|limit| limit < 0)
+        && query.parent_id.is_none()
+        && query.series_id.is_none()
+        && query.season_id.is_none()
+        && query
+            .library_id
+            .is_none_or(|id| query.library_ids.as_deref() == Some(&[id]))
         && query.min_premiere_date.is_none()
         && query.max_premiere_date.is_none()
         && query.name_starts_with.is_none()
         && query.name_starts_with_or_greater.is_none()
         && query.name_less_than.is_none()
-        && query.parent_index_number.is_none()
-        && query.audio_codecs.is_none()
-        && query.subtitle_codecs.is_none()
         && query.exclude_ids.as_ref().is_none_or(Vec::is_empty)
-        && query.genres.as_ref().is_none_or(Vec::is_empty)
-        && query.studios.as_ref().is_none_or(Vec::is_empty)
-        && query.tags.as_ref().is_none_or(Vec::is_empty)
 }
 
-fn filter_and_sort_people(
-    candidates: &mut Vec<PersonPageCandidate>,
-    query: &ItemQuery,
-    exclude_tokens: &[String],
-) {
-    // Only the decimal public ID (without padding) is a Person exclusion.
-    let excluded: HashSet<_> = exclude_tokens
+/// Only canonical decimal public IDs exclude profiles. Media also accepts
+/// tokens that cannot name a person.
+pub fn excluded_person_ids(tokens: &[String]) -> Vec<i64> {
+    tokens
         .iter()
         .filter_map(|token| {
             token
@@ -385,75 +268,17 @@ fn filter_and_sort_people(
                 .ok()
                 .filter(|id| id.to_string() == *token)
         })
-        .collect();
-    candidates.retain(|row| {
-        !excluded.contains(&row.id)
-            && query
-                .is_favorite
-                .is_none_or(|wanted| row.is_favorite == wanted)
-            && virtual_person_matches_item_query(row, query)
-    });
-    if query.order_by_ids && query.ids.is_some() {
-        // Mixed ID pages apply the requested order once after merging.
-        return;
-    }
-
-    // Only public IDs survive paging. Fold names once, after matching, to
-    // reproduce the ASCII ordering of the unprojected DTOs without allocating
-    // strings in the comparator.
-    for row in candidates.iter_mut() {
-        row.name.make_ascii_lowercase();
-    }
-    let clauses = item_sort_clauses(query.sort_by.as_deref(), query.sort_order.as_deref());
-    candidates.sort_by(|left, right| {
-        for clause in &clauses {
-            let desc = clause.direction.is_descending();
-            let order = match clause.key {
-                SortKey::Name
-                | SortKey::SortName
-                | SortKey::SeriesPresentation
-                | SortKey::SeriesSortName
-                | SortKey::Random => compare_optional(Some(&left.name), Some(&right.name), desc),
-                SortKey::DateCreated | SortKey::DateLastContentAdded => {
-                    compare_optional(Some(left.date_created), Some(right.date_created), desc)
-                }
-                SortKey::DateModified => {
-                    compare_optional(Some(left.date_modified), Some(right.date_modified), desc)
-                }
-                SortKey::PremiereDate => {
-                    compare_optional(left.premiere_date, right.premiere_date, desc)
-                }
-                SortKey::ProductionYear => compare_optional(
-                    left.premiere_date.map(|date| date.year()),
-                    right.premiere_date.map(|date| date.year()),
-                    desc,
-                ),
-                SortKey::IsFavoriteOrLiked => {
-                    compare_optional(Some(left.is_favorite), Some(right.is_favorite), desc)
-                }
-                // The remaining fields are constant or absent on every Person DTO.
-                _ => Ordering::Equal,
-            };
-            if order != Ordering::Equal {
-                return order;
-            }
-        }
-        Ordering::Equal
-    });
+        .collect()
 }
 
-/// The mixed query requests a prefix for its merge. A Person-only query
-/// supplies its final offset and limit and needs no second sort or slice.
 pub async fn virtual_people_page(
     context: PeopleContext<'_>,
     visibility_user_id: Uuid,
     mut query: ItemQuery,
     exclude_tokens: &[String],
-    mixed: bool,
-) -> emby_db::DbResult<(Vec<MixedItem>, i64)> {
-    if query.force_empty {
-        return Ok((Vec::new(), 0));
-    }
+    global: bool,
+    fields: people::PersonListFields,
+) -> emby_db::DbResult<(Vec<BaseItemDto>, i64)> {
     let user_id = *query.user_id.get_or_insert(visibility_user_id);
     let library_ids = query.library_ids.as_deref().unwrap_or_default();
     let policy = emby_db::repo::VisibilityPolicy {
@@ -466,9 +291,8 @@ pub async fn virtual_people_page(
         .as_deref()
         .map(str::trim)
         .filter(|term| !term.is_empty());
-    let mut sorted_favorites = HashSet::new();
-    let (rows, total) = if can_page_virtual_people_in_database(&query) && exclude_tokens.is_empty()
-    {
+    query.exclude_ids = Some(excluded_person_ids(exclude_tokens));
+    let (rows, total) = if uses_standard_people_page(&query) {
         let sort = SortSpec::parse(query.sort_by.as_deref(), query.sort_order.as_deref());
         let filter = query
             .is_favorite
@@ -489,10 +313,11 @@ pub async fn virtual_people_page(
             query.enable_chinese_search,
             sort.is_primary_date_created(),
             sort.primary_direction.is_descending(),
-            mixed,
+            global && sort.primary_key() != SortKey::SortName,
             query.start_index.max(0),
             query.limit.unwrap_or(i64::MAX).max(0),
-            !query.skip_total_count,
+            !fields.skip_total_count,
+            Some(fields),
         )
         .await?
     } else {
@@ -501,34 +326,15 @@ pub async fn virtual_people_page(
             library_ids,
             policy,
             &query,
-            |candidates| {
-                filter_and_sort_people(candidates, &query, exclude_tokens);
-                // The candidate query has already resolved favorites for this
-                // sort, including when the wire projection omits UserData.
-                if mixed && query.is_favorite.is_none() {
-                    sorted_favorites.extend(
-                        candidates
-                            .iter()
-                            .filter(|row| row.is_favorite)
-                            .map(|row| row.id),
-                    );
-                }
-            },
+            Some(fields),
+            global,
         )
         .await?;
         (page.items, page.total_count)
     };
-    // Person list projections omit UserData. Keep favorite as a typed sort
-    // key, using the predicate or the already loaded candidate value.
     let people = rows
         .into_iter()
-        .map(|row| {
-            let favorite = query
-                .is_favorite
-                .unwrap_or_else(|| sorted_favorites.contains(&row.id));
-            let dto = person_record_to_dto(person_record_from_stored(row), Some(context.server_id));
-            MixedItem::person(dto, favorite)
-        })
+        .map(|row| person_record_to_dto(person_record_from_stored(row), Some(context.server_id)))
         .collect();
     Ok((people, total))
 }

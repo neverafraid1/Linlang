@@ -7,7 +7,7 @@ use chrono::Utc;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    QuerySelect,
     sea_query::{Expr, NullOrdering, OnConflict},
 };
 use serde_json::Value as JsonValue;
@@ -76,48 +76,30 @@ pub async fn list_page(pool: &PgPool, offset: i64, limit: i64) -> DbResult<Vec<D
     Ok(rows.into_iter().map(model_to_row).collect())
 }
 
-pub enum DeviceChange {
-    Rename(Option<String>),
-    Delete,
+/// Target the immutable registration even if its reported ID was re-paired.
+pub async fn rename(pool: &PgPool, internal_id: i64, name: Option<String>) -> DbResult<bool> {
+    let changed = Devices::update_many()
+        .col_expr(Column::CustomName, Expr::val(name))
+        .filter(Column::InternalId.eq(internal_id))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(changed.rows_affected != 0)
 }
 
-/// Target the immutable registration, even if the same reported ID is re-paired
-/// between lookup and write. Only deletion must also remove dependent sessions.
-pub async fn change(
-    pool: &PgPool,
-    identifier: &str,
-    action: DeviceChange,
-) -> DbResult<Option<String>> {
-    let Some(device) = find_by_identifier(pool, identifier).await? else {
-        return Ok(None);
-    };
-    let registration = Column::InternalId.eq(device.internal_id);
-    let db = orm_db(pool);
-    let changed = match action {
-        DeviceChange::Rename(name) => {
-            Devices::update_many()
-                .col_expr(Column::CustomName, Expr::val(name))
-                .filter(registration)
-                .exec(&db)
-                .await
-                .map_err(orm_err)?
-                .rows_affected
-        }
-        DeviceChange::Delete => {
-            let tx = db.begin().await.map_err(orm_err)?;
-            let deleted = Devices::delete_many()
-                .filter(registration)
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
-            if deleted.rows_affected != 0 {
-                super::sessions::delete_for_device_tx(&tx, &device.id).await?;
-            }
-            tx.commit().await.map_err(orm_err)?;
-            deleted.rows_affected
-        }
-    };
-    Ok((changed != 0).then_some(device.id))
+/// Remove sessions only if the resolved registration was actually deleted.
+pub async fn delete_tx(tx: &crate::DbTransaction, device: &DeviceRow) -> DbResult<bool> {
+    let deleted = Devices::delete_many()
+        .filter(Column::InternalId.eq(device.internal_id))
+        .filter(Column::Id.eq(&device.id))
+        .exec(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    if deleted.rows_affected == 0 {
+        return Ok(false);
+    }
+    super::sessions::delete_for_device_tx(tx.conn(), &device.id).await?;
+    Ok(true)
 }
 
 pub async fn internal_id_by_reported_id(

@@ -290,7 +290,7 @@ CORPUS: list[CorpusEntry] = [
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.type = 'Movie'
               AND media_items.primary_version_id IS NOT NULL
-            ORDER BY media_items.sort_name ASC, media_items.id ASC
+            ORDER BY lower(coalesce(nullif(btrim(media_items.sort_name), ''), btrim(media_items.name))) ASC, media_items.id ASC
             LIMIT 50
         """,
     ),
@@ -335,7 +335,7 @@ CORPUS: list[CorpusEntry] = [
             WHERE media_items.library_id = {movie_lib}
               AND media_items.type = 'Movie'
               AND media_items.primary_version_id IS NOT NULL
-            ORDER BY media_items.sort_name ASC, media_items.id ASC
+            ORDER BY lower(coalesce(nullif(btrim(media_items.sort_name), ''), btrim(media_items.name))) ASC, media_items.id ASC
             LIMIT 50
         """,
     ),
@@ -401,7 +401,7 @@ CORPUS: list[CorpusEntry] = [
             FROM catalog_entries media_items
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.parent_id = {series_ver}
-            ORDER BY media_items.sort_name ASC, media_items.id ASC
+            ORDER BY lower(coalesce(nullif(btrim(media_items.sort_name), ''), btrim(media_items.name))) ASC, media_items.id ASC
         """,
     ),
     CorpusEntry(
@@ -422,8 +422,8 @@ CORPUS: list[CorpusEntry] = [
     ),
     CorpusEntry(
         name="series_episodes_ordered",
-        source_file="crates/emby-db/src/repo/items/query/filters.rs",
-        sql_anchor="SELECT parent_entity_id FROM tv_folder_scope",
+        source_file="crates/emby-db/src/repo/items/hierarchy.rs",
+        sql_anchor='.from("tv_folder_scope")',
         sql="""
             SELECT version.id, media_items.name
             FROM catalog_entries media_items
@@ -431,7 +431,69 @@ CORPUS: list[CorpusEntry] = [
             WHERE media_items.tv_parent_id IN (
                 SELECT parent_entity_id FROM tv_folder_scope WHERE folder_id={series_ver} AND folder_type='Series')
               AND media_items.type = 'Episode'
-            ORDER BY media_items.parent_index_number ASC NULLS LAST, media_items.index_number ASC NULLS LAST, media_items.sort_name ASC, media_items.id ASC
+            ORDER BY media_items.parent_index_number ASC NULLS LAST, media_items.index_number ASC NULLS LAST,
+                     lower(coalesce(nullif(btrim(media_items.sort_name), ''), btrim(media_items.name))) ASC, media_items.id ASC
+        """,
+    ),
+    CorpusEntry(
+        name="latest_movies_and_shows",
+        source_file="crates/emby-db/src/repo/items/query/pagination.rs",
+        sql_anchor="fn latest_per_series()",
+        sql="""
+            SELECT m.id, COALESCE(d.latest, m.date_created) AS added
+            FROM media_entities m
+            LEFT JOIN (
+                SELECT COALESCE(season.tv_parent_id, parents.tv_parent_id) AS series_id,
+                       max(parents.latest) AS latest
+                FROM (
+                    SELECT ep.tv_parent_id, max(ep.date_created) AS latest
+                    FROM media_entities ep
+                    WHERE ep.type='Episode' AND ep.tv_parent_id IS NOT NULL
+                    GROUP BY ep.tv_parent_id
+                ) parents
+                LEFT JOIN media_entities season ON season.id=parents.tv_parent_id
+                    AND season.tv_parent_id IS NOT NULL
+                GROUP BY COALESCE(season.tv_parent_id, parents.tv_parent_id)
+            ) d ON d.series_id=m.id
+            WHERE m.primary_version_id IS NOT NULL AND m.type IN ('Movie', 'Series')
+              AND m.library_id IN ({movie_lib}, {tv_lib})
+            ORDER BY added DESC NULLS LAST, m.date_created DESC, m.id DESC LIMIT 20
+        """,
+    ),
+    CorpusEntry(
+        name="latest_scoped_shows",
+        source_file="crates/emby-db/src/repo/items/query/pagination.rs",
+        sql_anchor='.from_as("tv_folder_scope", "scope")',
+        sql="""
+            SELECT m.id, COALESCE(d.latest, m.date_created) AS added
+            FROM media_entities m
+            LEFT JOIN (
+                SELECT scope.folder_id, max(ep.date_created) AS latest
+                FROM tv_folder_scope scope
+                JOIN media_entities ep ON ep.tv_parent_id = scope.parent_entity_id
+                WHERE ep.type = 'Episode' AND scope.folder_type = 'Series'
+                  AND scope.library_id = {tv_lib}
+                GROUP BY scope.folder_id
+            ) d ON d.folder_id = m.primary_version_id
+            WHERE m.primary_version_id IS NOT NULL AND m.type='Series'
+              AND m.library_id = {tv_lib}
+            ORDER BY added DESC NULLS LAST, m.date_created DESC, m.id DESC LIMIT 20
+        """,
+    ),
+    CorpusEntry(
+        name="season_latest_episode",
+        source_file="crates/emby-db/src/repo/items/query/pagination.rs",
+        sql_anchor='Expr::col(("ep", "tv_parent_id")).equals(("media_items", "id"))',
+        sql="""
+            SELECT season.id, COALESCE(d.latest, season.date_created) AS added
+            FROM media_entities season
+            LEFT JOIN LATERAL (
+                SELECT max(ep.date_created) AS latest FROM media_entities ep
+                WHERE ep.type='Episode' AND ep.tv_parent_id=season.id
+            ) d ON TRUE
+            WHERE season.primary_version_id IS NOT NULL AND season.type='Season'
+              AND season.tv_parent_id=(SELECT entity_id FROM media_versions WHERE id={series_ver})
+            ORDER BY added DESC NULLS LAST, season.id DESC LIMIT 20
         """,
     ),
     CorpusEntry(
@@ -486,8 +548,23 @@ CORPUS: list[CorpusEntry] = [
             JOIN media_versions version ON version.id = media_items.primary_version_id
             WHERE media_items.library_id = {tv_lib}
               AND media_items.type = 'Episode'
-            ORDER BY media_items.parent_index_number, media_items.index_number, media_items.sort_name, media_items.id
+            ORDER BY media_items.parent_index_number, media_items.index_number,
+                     lower(coalesce(nullif(btrim(media_items.sort_name), ''), btrim(media_items.name))), media_items.id
             LIMIT 50
+        """,
+    ),
+    CorpusEntry(
+        name="sparse_catalog_genres",
+        source_file="crates/emby-db/src/repo/taxonomy.rs",
+        sql_anchor="media_items.{column} <> '[]'::jsonb",
+        sql="""
+            SELECT DISTINCT value FROM media_entities m
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(m.genres)='array' THEN m.genres ELSE '[]'::jsonb END
+            ) AS source(value)
+            WHERE m.primary_version_id IS NOT NULL AND m.library_id IN ({movie_lib}, {tv_lib})
+              AND m.type IN ('Movie','Series','Season','Episode','Video','Trailer')
+              AND jsonb_typeof(m.genres)='array' AND m.genres <> '[]'::jsonb
         """,
     ),
     CorpusEntry(
@@ -652,7 +729,7 @@ CORPUS: list[CorpusEntry] = [
                 ORDER BY sort_key, identity_key
                 LIMIT 30
             )
-            SELECT totals.total, person.id, person.name, person.provider_ids
+            SELECT totals.total, person.id, person.name, person.primary_image_tag
             FROM (SELECT COUNT(*) AS total FROM distinct_people) totals
             LEFT JOIN page ON TRUE
             LEFT JOIN person_profiles person ON person.id = page.id
@@ -762,13 +839,29 @@ CORPUS: list[CorpusEntry] = [
         sql=catalog_queries.PEOPLE_SEARCH,
     ),
     CorpusEntry(
+        name="people_search_single_han",
+        source_file="crates/emby-db/src/repo/people.rs",
+        sql_anchor="linlang_search_cjk_unigrams(person.search_text)",
+        sql="""
+            SELECT person.id, person.name FROM people person
+            WHERE person.search_text <> ''
+              AND linlang_search_cjk_unigrams(person.search_text) && linlang_search_cjk_unigrams('周')
+              AND person.search_text LIKE '%周%'
+              AND EXISTS (
+                  SELECT 1 FROM person_credits credit JOIN media_entities e ON e.id=credit.entity_id
+                  WHERE credit.person_id=person.id AND e.primary_version_id IS NOT NULL
+                    AND e.library_id IN ({movie_lib}, {tv_lib})
+              )
+        """,
+    ),
+    CorpusEntry(
         name="people_by_name_ci",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name)))",
+        sql_anchor="lower(btrim(person.name)) = lower(btrim($1))",
         sql="""
             SELECT id, identity_key, name
             FROM people
-            WHERE lower(name) = lower('{person_name}')
+            WHERE lower(btrim(name)) = lower(btrim('{person_name}'))
             ORDER BY identity_key
             LIMIT 1
         """,
@@ -776,11 +869,11 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="people_mixed_items_ascii_sort",
         source_file="crates/emby-db/src/repo/people.rs",
-        sql_anchor="translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')",
+        sql_anchor="translate(btrim(person.name), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')",
         sql="""
             SELECT person.id, person.name
             FROM people AS person
-            ORDER BY translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" ASC, person.identity_key ASC
+            ORDER BY translate(btrim(person.name), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" ASC, person.identity_key ASC
             LIMIT 50
         """,
     ),
@@ -975,6 +1068,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    url = validate_database_url(
+        args.database_url or os.environ.get("PERF_DATABASE_URL", ""),
+        allow_readonly_protected=not bool(args.simulate_drop),
+    )
+
     anchor_errors = verify_anchors(REPO_ROOT, CORPUS)
     if anchor_errors:
         print("ERROR: Stale SQL corpus anchors detected:", file=sys.stderr)
@@ -982,10 +1080,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 2
 
-    url = validate_database_url(
-        args.database_url or os.environ.get("PERF_DATABASE_URL", ""),
-        allow_readonly_protected=not bool(args.simulate_drop),
-    )
     indexes = load_indexes(url, args.docker_container)
     samples = resolve_samples(url, args.docker_container)
     escaped_samples = {

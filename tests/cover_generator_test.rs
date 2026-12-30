@@ -68,6 +68,30 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
         .unwrap();
     assert_eq!(candidates.len(), 1);
     let entity_id = candidates[0].entity_id;
+    assert!(candidates[0].has_artwork);
+    let query = emby_db::repo::items::ItemQuery {
+        library_id: Some(phys_lib),
+        item_types: Some(vec!["Movie".into(), "Series".into()]),
+        limit: Some(1),
+        collapse_media_versions: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        emby_db::repo::items::query_cover_artwork(&pool, &query)
+            .await
+            .unwrap(),
+        [(entity_id, true)]
+    );
+    let excluded = emby_db::repo::items::ItemQuery {
+        exclude_ids: Some(vec![movie_id]),
+        ..query
+    };
+    assert!(
+        emby_db::repo::items::query_cover_artwork(&pool, &excluded)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let paths = emby_db::repo::images::get_entity_artwork_paths(&pool, &[entity_id, entity_id, -1])
         .await
         .unwrap();

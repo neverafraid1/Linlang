@@ -140,6 +140,7 @@ pub(super) fn build_proxied_image_response(bytes: Vec<u8>) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, IMAGE_CACHE_CONTROL_REVALIDATE)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CONTENT_LENGTH, bytes.len().to_string())
         .body(Body::from(bytes))

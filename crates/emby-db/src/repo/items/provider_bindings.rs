@@ -43,7 +43,10 @@ pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| crate::DbError::ValidationError(format!("Invalid {name} identifier")))?;
-        let external = if provider == "imdb" {
+        // Use the same keys as content aliases and deferred import matching.
+        // Opaque IDs belonging to other providers retain their original case.
+        let external = if crate::repo::user_data_key::TRUSTED_PROVIDERS.contains(&provider.as_str())
+        {
             id.to_ascii_lowercase()
         } else {
             id.to_owned()

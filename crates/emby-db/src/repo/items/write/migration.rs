@@ -144,7 +144,9 @@ impl MigrationPlan {
                     .columns([EntCol::Id, EntCol::Type])
                     .column(Catalog::ProviderIds)
                     .from(Catalog::Table)
-                    .and_where(Expr::col(Catalog::SeriesEntityId).eq(target.id))
+                    .and_where(Expr::col(EntCol::Id).in_subquery(
+                        crate::repo::items::hierarchy::tv_descendant_ids(&[target.id]),
+                    ))
                     .order_by(EntCol::Id, sea_orm::Order::Asc)
                     .take();
                 for (id, kind, providers) in

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use emby_api::router::build_service;
+mod http_sql;
 use emby_app::assembly::ServiceWiring;
 use emby_app::runtime::ServiceFactory;
 use emby_core::config::AppConfig;
@@ -31,6 +31,15 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, protocol::Role},
 };
+
+/// Pair the prepared application SQL with its executed plan. Only synthetic
+/// planner fixtures opt in. No connection strings or HTTP traces are logged.
+pub fn report_query_plan(case: &str, sql: &str, plan: &serde_json::Value) {
+    if std::env::var_os("LINLANG_PRINT_QUERY_PLANS").is_some() {
+        let record = serde_json::json!({"case": case, "sql": sql, "plan": plan[0]["Plan"]});
+        println!("PG19_PLAN {record}");
+    }
+}
 
 enum PlaybackMode {
     Disabled,
@@ -262,8 +271,21 @@ impl TestApp {
         let config = test_config(db_url.clone(), test_data.path());
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
+        // Redis-backed runs opt in explicitly. Every TestApp gets its own namespace.
+        let redis = match std::env::var("LINLANG_TEST_REDIS_URL") {
+            Ok(url) => Some(
+                emby_app::runtime::cache::RedisCache::connect(
+                    &url,
+                    &format!("{}:{}", config.redis_key_prefix, config.server_id),
+                )
+                .await
+                .expect("test Redis connection failed"),
+            ),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => panic!("invalid LINLANG_TEST_REDIS_URL"),
+        };
         let (app_state, activity_rx, progress_rx) =
-            ServiceFactory::new(pool, config.clone(), fs_event_tx, None);
+            ServiceFactory::new(pool, config.clone(), fs_event_tx, redis);
         emby_app::tasks::ensure_builtin_tasks(&app_state.db)
             .await
             .expect("Failed to seed built-in scheduled tasks");
@@ -352,7 +374,7 @@ impl TestApp {
         });
         let posterizarr = wiring.posterizarr.clone();
         let clouddrive = wiring.clouddrive.clone();
-        let service = build_service(wiring.finish());
+        let service = http_sql::build_service(wiring.finish());
 
         // Bind to a random OS-assigned port
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

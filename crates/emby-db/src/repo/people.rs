@@ -3,11 +3,14 @@
 use std::collections::{HashMap, HashSet};
 
 mod credits;
+mod items;
 use crate::projections::media_item::Catalog;
 pub(crate) use credits::replace_credits;
 pub use credits::{
     tmdb_keys_for_version, upsert_import_stubs, upsert_person_stubs_keys, upsert_stubs,
 };
+pub use items::filtered_people_page;
+pub(in crate::repo) use items::{person_item_scope, profile_sort_key};
 
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
@@ -38,9 +41,9 @@ use crate::{
     },
     projections::person::apply_person_projection,
     repo::{
-        PagedResult, SortKey, SortSpec, VisibilityPolicy, can_use_bigram_index,
-        escape_like_substring, items::ItemQuery, pagination::derived_total_from_page,
-        seaorm_visibility_condition, search_index::person_search_text, search_patterns,
+        PagedResult, SortKey, VisibilityPolicy, can_use_cjk_search_index, escape_like_substring,
+        items::ItemQuery, pagination::derived_total_from_page, seaorm_visibility_condition,
+        search_index::person_search_text, search_patterns,
     },
 };
 
@@ -70,7 +73,11 @@ query_result! {
 
 impl PersonRow {
     pub(super) fn decode(row: &sea_orm::QueryResult) -> DbResult<Self> {
-        PersonQueryRow::from_query_result(row, "")
+        Self::decode_with_prefix(row, "")
+    }
+
+    pub(super) fn decode_with_prefix(row: &sea_orm::QueryResult, prefix: &str) -> DbResult<Self> {
+        PersonQueryRow::from_query_result(row, prefix)
             .map(Into::into)
             .map_err(orm_err)
     }
@@ -82,6 +89,16 @@ pub struct PersonStub {
     pub name: String,
     pub provider_ids: Value,
     pub image_url: Option<String>,
+}
+
+/// The optional, wide fields supported by a person list. Detail lookups use
+/// the full profile. A basic list never expands the provider-ID subquery.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PersonListFields {
+    pub provider_ids: bool,
+    pub external_urls: bool,
+    pub skip_images: bool,
+    pub skip_total_count: bool,
 }
 
 pub struct PeopleFavoriteFilter<'a> {
@@ -172,15 +189,17 @@ fn visible_people(
 
 pub(super) fn person_search(term: &str, chinese: bool) -> Condition {
     let patterns: Vec<_> = search_patterns(term, chinese, escape_like_substring).collect();
-    let use_bigrams = can_use_bigram_index(&patterns);
+    let indexed = can_use_cjk_search_index(&patterns);
     let mut matches = Condition::any();
     for search in patterns {
         let mut branch = Condition::all();
-        if use_bigrams {
-            branch = branch.add(Expr::cust_with_values(
-                "linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($1)",
-                [search.term],
-            ));
+        if indexed {
+            let candidate = if search.has_bigrams() {
+                "linlang_search_bigrams(person.search_text) @> linlang_search_bigrams($1)"
+            } else {
+                "linlang_search_cjk_unigrams(person.search_text) && linlang_search_cjk_unigrams($1)"
+            };
+            branch = branch.add(Expr::cust_with_values(candidate, [search.term]));
         }
         let predicate = if search.raw {
             r"person.name ILIKE $1 ESCAPE E'\\'"
@@ -231,17 +250,27 @@ fn scoped_people(
     select
 }
 
+// SortName uses the same database collation as the catalog sort key.
+// An explicit Name on the global list uses the Emby display order.
+fn person_sort_name() -> Expr {
+    Expr::cust("lower(btrim(person.name))")
+}
+
+fn person_display_name() -> Expr {
+    Expr::cust(
+        r#"translate(btrim(person.name), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C""#,
+    )
+}
+
 fn order_people(select: &mut SelectStatement, by_date: bool, descending: bool, mixed: bool) {
     let direction = if descending { Order::Desc } else { Order::Asc };
     if by_date {
         select.order_by_expr(person_col(Col::DateCreated), direction.clone());
     }
     let name = if mixed {
-        Expr::cust(
-            r#"translate(person.name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C""#,
-        )
+        person_display_name()
     } else {
-        Func::lower(person_col(Col::Name)).into()
+        person_sort_name()
     };
     // Standard date pages always break ties by ascending name and identity.
     let tie = if by_date && !mixed {
@@ -277,20 +306,10 @@ async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> DbRes
 async fn person_rows(
     db: &DatabaseConnection,
     mut select: SelectStatement,
+    fields: Option<PersonListFields>,
 ) -> DbResult<Vec<PersonRow>> {
-    apply_person_projection(&mut select, Alias::new("person"));
+    apply_person_projection(&mut select, Alias::new("person"), fields);
     Ok(fetch_rows::<PersonQueryRow>(db, &select)
-        .await?
-        .into_iter()
-        .map(Into::into)
-        .collect())
-}
-
-pub(super) async fn fetch_person_rows_from_statement(
-    db: &DatabaseConnection,
-    stmt: Statement,
-) -> DbResult<Vec<PersonRow>> {
-    Ok(fetch_all::<PersonQueryRow>(db, stmt)
         .await?
         .into_iter()
         .map(Into::into)
@@ -302,7 +321,7 @@ async fn person_by(pool: &PgPool, predicate: Expr) -> DbResult<Option<PersonRow>
     select
         .from_as("person_profiles", "person")
         .and_where(predicate);
-    apply_person_projection(&mut select, Alias::new("person"));
+    apply_person_projection(&mut select, Alias::new("person"), None);
     Ok(fetch_optional_row::<PersonQueryRow>(&orm_db(pool), &select)
         .await?
         .map(Into::into))
@@ -323,6 +342,7 @@ pub async fn people_page(
     start: i64,
     limit: i64,
     include_total_count: bool,
+    fields: Option<PersonListFields>,
 ) -> DbResult<(Vec<PersonRow>, i64)> {
     if library_ids.is_empty()
         || favorite
@@ -348,12 +368,7 @@ pub async fn people_page(
         Vec::new()
     } else {
         let mut page = scope();
-        order_people(
-            &mut page,
-            sort_by_date_created,
-            descending,
-            mixed && favorite.is_none(),
-        );
+        order_people(&mut page, sort_by_date_created, descending, mixed);
         page.limit(limit as u64).offset(start as u64);
         // A search count would repeat both text matching and the per-person
         // visibility check. Count the same snapshot before applying pagination.
@@ -364,7 +379,7 @@ pub async fn people_page(
                 person: PersonQueryRow,
                 total: i64,
             }
-            apply_person_projection(&mut page, Alias::new("person"));
+            apply_person_projection(&mut page, Alias::new("person"), fields);
             page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
             let rows = fetch_rows::<CountedPerson>(&db, &page).await?;
             if let Some(total) = rows.first().map(|row| row.total) {
@@ -376,7 +391,7 @@ pub async fn people_page(
             // An empty offset has no window row. Reuse the same scoped count below.
             Vec::new()
         } else {
-            person_rows(&db, page).await?
+            person_rows(&db, page, fields).await?
         }
     };
     let total = if !include_total_count {
@@ -461,7 +476,7 @@ async fn visible_person(
         .and_where(predicate)
         .order_by_expr(person_col(Col::IdentityKey), Order::Asc)
         .limit(1);
-    Ok(person_rows(db, select).await?.pop())
+    Ok(person_rows(db, select, None).await?.pop())
 }
 
 pub async fn get_by_identity_in_libraries(
@@ -489,154 +504,9 @@ pub async fn get_by_name_in_libraries(
         &orm_db(pool),
         library_ids,
         policy,
-        Func::lower(person_col(Col::Name)).eq(Func::lower(Expr::val(name))),
+        Expr::cust_with_values("lower(btrim(person.name)) = lower(btrim($1))", [name]),
     )
     .await
-}
-
-query_result! {
-    /// Fields used by the Rust filters and ordering for mixed item lists.
-    /// Provider IDs, overview presence and favourite state are populated
-    /// only when the query needs them for filtering or sorting.
-    #[derive(Default)]
-    pub struct PersonPageCandidate {
-        pub id: i64,
-        pub name: String,
-        pub date_created: DateTime<Utc>,
-        pub date_modified: DateTime<Utc>,
-        pub premiere_date: Option<DateTime<Utc>>,
-        pub provider_ids: Option<Value>,
-        pub has_overview: bool,
-        pub is_favorite: bool,
-    }
-
-    #[derive(FromQueryResult)]
-    struct PersonPageCandidateQueryRow;
-}
-
-/// Apply client-specific predicates and ordering before paging. Only the
-/// selected identities need biographies, artwork and the other profile data.
-pub async fn filtered_people_page(
-    pool: &PgPool,
-    library_ids: &[i64],
-    policy: VisibilityPolicy<'_>,
-    query: &ItemQuery,
-    filter_and_sort: impl FnOnce(&mut Vec<PersonPageCandidate>),
-) -> DbResult<PagedResult<PersonRow>> {
-    if library_ids.is_empty() || query.force_empty {
-        return Ok(PagedResult {
-            items: Vec::new(),
-            total_count: 0,
-        });
-    }
-    let db = orm_db(pool);
-    // Library and parent restrictions must apply to the SAME visible credit.
-    let entity_filter = Condition::all()
-        .add_option(
-            query
-                .library_id
-                .map(|id| Expr::col(("entity", EntityCol::LibraryId)).eq(id)),
-        )
-        .add_option(
-            query
-                .parent_id
-                .map(|id| Expr::col(("entity", Catalog::ParentId)).eq(id)),
-        )
-        .add_option(
-            query
-                .series_id
-                .map(|id| Expr::col(("entity", Catalog::SeriesId)).eq(id)),
-        )
-        .add_option(
-            query
-                .season_id
-                .map(|id| Expr::col(("entity", Catalog::SeasonId)).eq(id)),
-        );
-    let mut scope = visible_people(Some(library_ids), policy, entity_filter);
-    if let Some(ids) = &query.ids {
-        scope.and_where(alias_col_eq_any(Alias::new("person"), Col::Id, ids.clone()));
-    }
-    if let Some(term) = query
-        .name_contains
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        scope.cond_where(person_search(term, query.enable_chinese_search));
-    }
-    let mut select = scope.clone();
-    select.columns(
-        [
-            Col::Id,
-            Col::Name,
-            Col::DateCreated,
-            Col::DateModified,
-            Col::PremiereDate,
-        ]
-        .map(|col| ("person", col)),
-    );
-    if query.any_provider_id_equals.is_some() || !query.provider_id_presence.is_empty() {
-        select.column(("person", "provider_ids"));
-    } else {
-        select.expr_as(Expr::cust("NULL::jsonb"), "provider_ids");
-    }
-    let overview = if query.has_overview.is_some() {
-        // Match Rust str::trim even when the database locale classifies
-        // non-breaking spaces as printable text.
-        Expr::cust(r#"COALESCE(person.overview COLLATE "pg_unicode_fast" ~ '[^[:space:]]', FALSE)"#)
-    } else {
-        Expr::Constant(false.into())
-    };
-    let sort = SortSpec::parse(query.sort_by.as_deref(), query.sort_order.as_deref());
-    let favorite = query
-        .user_id
-        .filter(|_| {
-            query.is_favorite.is_some()
-                || sort
-                    .clauses
-                    .iter()
-                    .any(|c| c.key == SortKey::IsFavoriteOrLiked)
-        })
-        .map_or_else(|| Expr::Constant(false.into()), person_favorite);
-    select
-        .expr_as(overview, "has_overview")
-        .expr_as(favorite, "is_favorite");
-    // Preserve the original tie order when a client sort compares equal.
-    if !query.order_by_ids || query.ids.is_none() {
-        order_people(&mut select, false, false, false);
-    }
-    let mut candidates: Vec<PersonPageCandidate> =
-        fetch_rows::<PersonPageCandidateQueryRow>(&db, &select)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect();
-    filter_and_sort(&mut candidates);
-    let total_count = candidates.len() as i64;
-    let start = query.start_index.clamp(0, total_count) as usize;
-    let take = query.limit.unwrap_or(total_count).clamp(0, total_count) as usize;
-    let ids: Vec<_> = candidates
-        .into_iter()
-        .skip(start)
-        .take(take)
-        .map(|candidate| candidate.id)
-        .collect();
-    if ids.is_empty() {
-        return Ok(PagedResult {
-            items: Vec::new(),
-            total_count,
-        });
-    }
-
-    // Recheck visibility at hydration time and restore the Rust sort order.
-    scope.and_where(alias_col_eq_any(Alias::new("person"), Col::Id, ids.clone()));
-    let mut rows: HashMap<_, _> = person_rows(&db, scope)
-        .await?
-        .into_iter()
-        .map(|row| (row.id, row))
-        .collect();
-    let items = ids.iter().filter_map(|id| rows.remove(id)).collect();
-    Ok(PagedResult { items, total_count })
 }
 
 /// Retrieve complete, unpaged records for callers that consume every profile.
@@ -647,7 +517,7 @@ pub async fn list_in_libraries(
 ) -> DbResult<Vec<PersonRow>> {
     let mut select = scoped_people(library_ids, policy, None, None, false);
     order_people(&mut select, false, false, false);
-    person_rows(&orm_db(pool), select).await
+    person_rows(&orm_db(pool), select, None).await
 }
 
 /// Returns one client-facing page of people. Separates search vs non-search SQL
@@ -677,6 +547,7 @@ pub async fn list_page_in_libraries(
         start,
         limit,
         false,
+        None,
     )
     .await?;
     Ok(rows)
@@ -719,7 +590,7 @@ pub async fn get_by_ids_in_libraries(
             ids.to_vec(),
         ))
         .order_by_expr(person_col(Col::Id), Order::Asc);
-    person_rows(&orm_db(pool), select).await
+    person_rows(&orm_db(pool), select, None).await
 }
 
 /// Resolve the public IDs in an administrator's item edit in one round trip.

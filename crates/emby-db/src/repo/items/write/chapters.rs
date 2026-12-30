@@ -1,5 +1,6 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
     sea_query::{Expr, Func, LockType, Query, UpdateStatement, extension::postgres::PgExpr},
 };
 
@@ -67,15 +68,28 @@ fn chapter_update(
 }
 
 // Serialize read-modify-write merges while allowing concurrent FK checks.
-async fn lock_chapters(tx: &DatabaseTransaction, id: i64) -> DbResult<Option<JsonValue>> {
-    MediaVersions::find_by_id(id)
+async fn lock_chapters(
+    tx: &DatabaseTransaction,
+    id: i64,
+    content_revision: i64,
+) -> DbResult<Option<Vec<JsonValue>>> {
+    let value = MediaVersions::find_by_id(id)
+        .filter(VerCol::ContentRevision.eq(content_revision))
         .select_only()
         .column(VerCol::Chapters)
         .lock(LockType::NoKeyUpdate)
         .into_tuple::<JsonValue>()
         .one(tx)
         .await
-        .map_err(orm_err)
+        .map_err(orm_err)?;
+    match value {
+        None => Ok(None),
+        Some(JsonValue::Null) => Ok(Some(Vec::new())),
+        Some(JsonValue::Array(entries)) => Ok(Some(entries)),
+        Some(_) => Err(crate::error::DbError::InternalError(format!(
+            "Corrupt chapters JSONB for item {id}; aborting chapter update"
+        ))),
+    }
 }
 
 fn version_extra_data() -> Expr {
@@ -113,24 +127,21 @@ fn normalize_chapter_entries(entries: &mut [JsonValue]) {
 
 /// Atomically replace ordinary `Chapter` entries (including `ImagePath`) on a
 /// physical version while preserving existing `IntroStart` / `IntroEnd` /
-/// `CreditsStart` skip markers.
+/// `CreditsStart` skip markers. Discard results if the source changed during extraction.
 pub async fn merge_chapter_images(
     pool: &PgPool,
     id: i64,
+    content_revision: i64,
     chapter_entries: &[JsonValue],
 ) -> DbResult<bool> {
     use sea_orm::ExprTrait;
 
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let Some(existing_chapters) = lock_chapters(&tx, id).await? else {
+    let Some(mut merged) = lock_chapters(&tx, id, content_revision).await? else {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     };
 
-    let mut merged = match existing_chapters {
-        JsonValue::Array(entries) => entries,
-        _ => Vec::new(),
-    };
     merged.retain(is_skip_marker_entry);
     merged.extend(chapter_entries.iter().cloned());
     normalize_chapter_entries(&mut merged);
@@ -153,7 +164,11 @@ pub async fn merge_chapter_images(
 /// Record that chapter extraction already ran for this physical version and
 /// found no embedded chapters, so scheduled preview sweeps do not repeatedly
 /// spawn FFmpeg on chapterless videos until the file itself changes.
-pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> DbResult<()> {
+pub async fn mark_chapters_probed_empty(
+    pool: &PgPool,
+    id: i64,
+    content_revision: i64,
+) -> DbResult<()> {
     let mut update = Query::update();
     update
         .table(MediaVersions)
@@ -162,7 +177,8 @@ pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> DbResult<()> 
             version_extra_data().concatenate(serde_json::json!({"ChaptersProbedEmpty": true})),
         )
         .value(VerCol::DateModified, Expr::current_timestamp())
-        .and_where(VerCol::Id.eq(id));
+        .and_where(VerCol::Id.eq(id))
+        .and_where(VerCol::ContentRevision.eq(content_revision));
     orm_db(pool).execute(&update).await.map_err(orm_err)?;
     Ok(())
 }
@@ -172,6 +188,7 @@ pub async fn mark_chapters_probed_empty(pool: &PgPool, id: i64) -> DbResult<()> 
 pub async fn merge_intro_markers(
     pool: &PgPool,
     id: i64,
+    content_revision: i64,
     intro: Option<(i64, i64)>,
     credits_start: Option<i64>,
 ) -> DbResult<bool> {
@@ -181,21 +198,11 @@ pub async fn merge_intro_markers(
     }
 
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let Some(existing_chapters) = lock_chapters(&tx, id).await? else {
+    let Some(mut chapters) = lock_chapters(&tx, id, content_revision).await? else {
         tx.rollback().await.map_err(orm_err)?;
         return Ok(false);
     };
 
-    let mut chapters = match existing_chapters {
-        JsonValue::Null => Vec::new(),
-        JsonValue::Array(entries) => entries,
-        _ => {
-            tx.rollback().await.map_err(orm_err)?;
-            return Err(crate::error::DbError::InternalError(format!(
-                "Corrupt chapters JSONB for item {id}; aborting marker update"
-            )));
-        }
-    };
     chapters.retain(|entry| !is_skip_marker_entry(entry));
 
     let (intro_start, intro_end) = match valid_intro {

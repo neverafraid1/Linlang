@@ -90,9 +90,13 @@ pub fn intersect_media_types(
 }
 
 pub fn canonical_item_types(value: Option<&str>) -> Vec<String> {
-    csv_tokens(value)
-        .map(emby_db::repo::items::canonical_item_type)
-        .collect()
+    let mut types = Vec::new();
+    for kind in csv_tokens(value).map(emby_db::repo::items::canonical_item_type) {
+        if !types.contains(&kind) {
+            types.push(kind);
+        }
+    }
+    types
 }
 
 pub fn item_type_filters(

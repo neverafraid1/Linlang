@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dashmap::DashMap;
 use emby_core::concurrency::{InflightClaimSet, KeyedAsyncLocks};
 use emby_db::models::UserScrobbleAccountRow;
-use emby_db::repo::scrobble::BindingWriteError;
+use emby_db::repo::scrobble::{BindingWriteError, RequestCredentials, request_credentials};
 pub use emby_dto::admin::ScrobbleDeviceCodeStart as DeviceCodeStartDto;
 pub use emby_dto::admin::ScrobbleDevicePollResult as DevicePollResultDto;
 use reqwest::{Method, StatusCode};
@@ -272,12 +272,17 @@ pub(super) async fn load_enabled_account(
         emby_db::repo::scrobble::get_for_active_user(&state.db, user_id, provider.as_str())
             .await?
             .ok_or(ScrobbleClientError::AccountDisconnected)?;
-    if !account.enabled {
+    require_enabled(account.enabled)?;
+    Ok(account)
+}
+
+fn require_enabled(enabled: bool) -> Result<(), ScrobbleClientError> {
+    if !enabled {
         return Err(ScrobbleClientError::ReauthRequired(
             "账号同步已暂停或授权已失效".into(),
         ));
     }
-    Ok(account)
+    Ok(())
 }
 
 /// Identifies the binding for a request without caching credentials across requests.
@@ -298,7 +303,7 @@ enum AccountBindingSource<'a> {
         user_id: Uuid,
         provider: ScrobbleProvider,
         rate_wait_budget: Duration,
-        load: &'a (dyn Fn() -> Result<UserScrobbleAccountRow, ScrobbleClientError> + Send + Sync),
+        load: &'a (dyn Fn() -> Result<RequestCredentials, ScrobbleClientError> + Send + Sync),
     },
 }
 
@@ -329,7 +334,7 @@ impl<'a> AccountBindingSource<'a> {
         }
     }
 
-    async fn load_bound_account(&self) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
+    async fn load_bound_account(&self) -> Result<RequestCredentials, ScrobbleClientError> {
         match self {
             Self::Db(ctx) => ctx.load_bound_account().await,
             #[cfg(test)]
@@ -347,8 +352,11 @@ impl<'a> AccountBindingSource<'a> {
 }
 
 impl ScrobbleRequestContext<'_> {
-    async fn load_bound_account(self) -> Result<UserScrobbleAccountRow, ScrobbleClientError> {
-        let account = load_enabled_account(self.state, self.user_id, self.provider).await?;
+    async fn load_bound_account(self) -> Result<RequestCredentials, ScrobbleClientError> {
+        let account = request_credentials(&self.state.db, self.user_id, self.provider.as_str())
+            .await?
+            .ok_or(ScrobbleClientError::AccountDisconnected)?;
+        require_enabled(account.enabled)?;
         if account.binding_version != self.expected_binding_version {
             return Err(ScrobbleClientError::StaleBinding);
         }
@@ -1396,29 +1404,13 @@ mod tests {
             }
         });
 
-        let make_account = |binding_version: i64| UserScrobbleAccountRow {
-            user_id: Uuid::new_v4(),
-            provider: "trakt".into(),
+        let make_account = |binding_version: i64| RequestCredentials {
             enabled: true,
             remote_username: Some("alice".into()),
             access_token: "token-v1".into(),
             refresh_token: "refresh-v1".into(),
             token_expires_at: Utc::now() + ChronoDuration::hours(24),
-            scrobble_enabled: true,
-            sync_manual_playstate: true,
-            sync_favorites: false,
-            sync_collection: false,
-            import_watched_enabled: true,
-            import_playback_progress: true,
-            skip_unwatched_import: false,
-            excluded_library_ids: Vec::new(),
             binding_version,
-            last_activities: json!({}),
-            last_etags: json!({}),
-            last_sync_at: None,
-            last_error: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
         };
 
         let mut overrides = ScrobbleRuntimeOverrides::default();
@@ -1448,10 +1440,7 @@ mod tests {
             if current_version != expected_version {
                 return Err(ScrobbleClientError::StaleBinding);
             }
-            Ok(UserScrobbleAccountRow {
-                user_id: user_a,
-                ..make_account(current_version)
-            })
+            Ok(make_account(current_version))
         };
         let err = client
             .authorized_request_with_source(
@@ -1486,8 +1475,7 @@ mod tests {
         let load_disconnected = || {
             let call = disconnect_calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                Ok(UserScrobbleAccountRow {
-                    user_id: user_b,
+                Ok(RequestCredentials {
                     remote_username: Some("bob".into()),
                     ..make_account(1)
                 })

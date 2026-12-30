@@ -25,8 +25,8 @@ use std::path::Path;
 use crate::error::{DbError, DbResult};
 use crate::repo::NEXT_MODIFIED;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
     sea_query::{Expr, LockType, Query, SelectStatement, UnionType},
 };
 use serde_json::Value as JsonValue;
@@ -288,23 +288,29 @@ async fn version_reset_scope(
     tx: &sea_orm::DatabaseTransaction,
     item_ids: &[i64],
 ) -> DbResult<(Vec<i64>, Vec<i64>)> {
-    use crate::projections::media_item::Catalog;
-    let targets = MediaVersions::find()
-        .select_only()
-        .column(VerCol::EntityId)
-        .distinct()
-        .filter(col_eq_any(VerCol::Id, item_ids.to_vec()))
-        .order_by_asc(VerCol::EntityId)
-        .into_tuple::<i64>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
     let query = Query::select()
-        .column(EntCol::Id)
-        .from(Catalog::Table)
-        .and_where(Expr::col(Catalog::SeriesEntityId).is_in(targets.iter().copied()))
+        .distinct()
+        .column((MediaEntities, EntCol::Id))
+        .column((MediaEntities, EntCol::Type))
+        .from(MediaVersions)
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
+        )
+        .and_where(col_eq_any(VerCol::Id, item_ids.to_vec()))
+        .order_by((MediaEntities, EntCol::Id), sea_orm::Order::Asc)
         .take();
-    let mut affected = fetch_values::<i64>(tx, &query).await?;
+    let rows = fetch_values::<(i64, String)>(tx, &query).await?;
+    let targets: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
+    let series: Vec<_> = rows
+        .into_iter()
+        .filter_map(|(id, kind)| (kind == "Series").then_some(id))
+        .collect();
+    if series.is_empty() {
+        return Ok((targets.clone(), targets));
+    }
+    let mut affected =
+        fetch_values::<i64>(tx, &super::hierarchy::tv_descendant_ids(&series)).await?;
     affected.extend_from_slice(&targets);
     affected.sort_unstable();
     affected.dedup();

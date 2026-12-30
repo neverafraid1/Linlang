@@ -202,6 +202,22 @@ struct AccountSnapshot {
     excluded_library_ids: Vec<i64>,
 }
 
+query_result! {
+    /// Revalidated on every outbound attempt, including after a permit wait.
+    pub struct RequestCredentials {
+        pub enabled: bool,
+        pub binding_version: i64,
+        pub remote_username: Option<String>,
+        pub access_token: String,
+        pub refresh_token: String,
+        pub token_expires_at: DateTime<Utc>,
+    }
+
+    #[derive(DerivePartialModel)]
+    #[sea_orm(entity = "UserScrobbleAccounts")]
+    struct RequestCredentialsQueryRow;
+}
+
 // Read options and exclusions from one statement snapshot. Mixing a binding
 // from an older revision with a later scope could send a now excluded title.
 fn accounts() -> sea_orm::Select<UserScrobbleAccounts> {
@@ -285,21 +301,42 @@ pub async fn get(
 
 /// Outbound work must stop as soon as the local user is disabled, including
 /// work already queued before the observer cache processed the policy change.
+fn for_active_user(
+    query: sea_orm::Select<UserScrobbleAccounts>,
+    user_id: Uuid,
+    provider: &str,
+) -> sea_orm::Select<UserScrobbleAccounts> {
+    query
+        .join(JoinType::InnerJoin, AccRel::Users.def())
+        .filter(super::users::active_user())
+        .filter(AccCol::UserId.eq(user_id))
+        .filter(AccCol::Provider.eq(provider))
+}
+
 pub async fn get_for_active_user(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
 ) -> DbResult<Option<UserScrobbleAccountRow>> {
-    let row = accounts()
-        .join(JoinType::InnerJoin, AccRel::Users.def())
-        .filter(super::users::active_user())
-        .filter(AccCol::UserId.eq(user_id))
-        .filter(AccCol::Provider.eq(provider))
+    let row = for_active_user(accounts(), user_id, provider)
         .into_model::<AccountSnapshot>()
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?;
     Ok(row.map(account_model_to_row))
+}
+
+pub async fn request_credentials(
+    pool: &PgPool,
+    user_id: Uuid,
+    provider: &str,
+) -> DbResult<Option<RequestCredentials>> {
+    for_active_user(UserScrobbleAccounts::find(), user_id, provider)
+        .into_partial_model::<RequestCredentialsQueryRow>()
+        .one(&orm_db(pool))
+        .await
+        .map(|row| row.map(Into::into))
+        .map_err(orm_err)
 }
 
 /// Lists all enabled accounts whose owning Linlang user is NOT disabled.
@@ -738,101 +775,13 @@ pub async fn resolve_media_targets(
         .map_err(orm_err)
 }
 
-/// Lists deduplicated local movies accessible to `user_id` under their
-/// `UserAccessContext` (visible libraries minus excluded libraries, parental
-/// rating limit, and tag policy). Deduplicates by `content_id` AFTER
-/// applying library/policy filters so cross-library copies and multi-version
-/// files collapse to one canonical sync candidate.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_syncable_movies(
-    pool: &PgPool,
-    user_id: Uuid,
-    effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<SyncableMovieRow>> {
-    list_syncable_movies_impl(
-        pool,
-        user_id,
-        effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
-}
-
-/// Lists deduplicated local movies matching any entity owning `version_ids`
-/// (even if a non-primary sibling version ID was supplied).
-#[allow(clippy::too_many_arguments)]
-pub async fn list_syncable_movies_by_versions(
-    pool: &PgPool,
-    user_id: Uuid,
-    effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    version_ids: &[i64],
-) -> DbResult<Vec<SyncableMovieRow>> {
-    list_syncable_movies_impl(
-        pool,
-        user_id,
-        effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        Some(version_ids),
-    )
-    .await
-}
-
-/// Lists deduplicated local episodes accessible to `user_id` under their
-/// `UserAccessContext`. Joins parent Series via `e.series_id -> sv.id -> se.id`.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_syncable_episodes(
-    pool: &PgPool,
-    user_id: Uuid,
-    effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-) -> DbResult<Vec<SyncableEpisodeRow>> {
-    list_syncable_episodes_impl(
-        pool,
-        user_id,
-        effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
-    )
-    .await
-}
-
-/// Lists deduplicated local episodes matching any entity owning `version_ids`
-/// (even if a non-primary sibling version ID was supplied).
-#[allow(clippy::too_many_arguments)]
-pub async fn list_syncable_episodes_by_versions(
-    pool: &PgPool,
-    user_id: Uuid,
-    effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    version_ids: &[i64],
-) -> DbResult<Vec<SyncableEpisodeRow>> {
-    list_syncable_episodes_impl(
-        pool,
-        user_id,
-        effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        Some(version_ids),
-    )
-    .await
+/// Imports match against all visible titles, exports of history need only
+/// watched content, and a newly scraped batch supplies physical version IDs.
+#[derive(Clone, Copy)]
+pub enum SyncScope<'a> {
+    All,
+    Watched,
+    Versions(&'a [i64]),
 }
 
 fn attach_primary_version_and_user_data_joins<E: EntityTrait>(
@@ -862,10 +811,8 @@ fn apply_syncable_entity_filters(
     mut select: sea_orm::Select<MediaEntities>,
     item_type: Expr,
     effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    version_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    scope: SyncScope<'_>,
 ) -> sea_orm::Select<MediaEntities> {
     QueryTrait::query(&mut select)
         .from_clear()
@@ -878,21 +825,23 @@ fn apply_syncable_entity_filters(
             EntCol::LibraryId,
             effective_library_ids.iter().copied(),
         ))
-        .filter(seaorm_visibility_condition(
-            "media_entities",
-            VisibilityPolicy {
-                parental_rating_limit,
-                blocked_tags: policy_tags,
-                tag_blocking_mode_inclusive: policy_inclusive,
-            },
-        ));
-    if let Some(vids) = version_ids {
-        let entity_subquery = Query::select()
-            .column(VerCol::EntityId)
-            .from(MediaVersions)
-            .and_where(col_eq_any(VerCol::Id, vids.to_vec()))
-            .to_owned();
-        select = select.filter(EntCol::Id.in_subquery(entity_subquery));
+        .filter(seaorm_visibility_condition("media_entities", policy));
+    match scope {
+        SyncScope::All => {}
+        SyncScope::Watched => {
+            // Restrict the existing user/content join before DISTINCT ON and
+            // profile expansion. A missing state row cannot be watched.
+            select = select
+                .filter(Expr::col((UserItemData, UidCol::Played)).eq(Expr::Constant(true.into())));
+        }
+        SyncScope::Versions(vids) => {
+            let entity_subquery = Query::select()
+                .column(VerCol::EntityId)
+                .from(MediaVersions)
+                .and_where(col_eq_any(VerCol::Id, vids.to_vec()))
+                .to_owned();
+            select = select.filter(EntCol::Id.in_subquery(entity_subquery));
+        }
     }
     select
         .order_by_asc(EntCol::ContentId)
@@ -900,17 +849,15 @@ fn apply_syncable_entity_filters(
         .order_by_asc(EntCol::Id)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn list_syncable_movies_impl(
+/// Apply library and policy filters before deduplicating by content.
+pub async fn list_syncable_movies(
     pool: &PgPool,
     user_id: Uuid,
     effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    version_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    scope: SyncScope<'_>,
 ) -> DbResult<Vec<SyncableMovieRow>> {
-    if effective_library_ids.is_empty() || version_ids.is_some_and(<[i64]>::is_empty) {
+    if effective_library_ids.is_empty() || matches!(scope, SyncScope::Versions([])) {
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
@@ -944,10 +891,8 @@ async fn list_syncable_movies_impl(
         select,
         Expr::Constant("Movie".into()),
         effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        version_ids,
+        policy,
+        scope,
     );
 
     let rows = select
@@ -977,17 +922,15 @@ pub async fn get_movie_collection_media_by_versions(
     Ok(rows.into_iter().map(|r| (r.id, r.into())).collect())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn list_syncable_episodes_impl(
+/// Select episodes in the same scope as movies, including series IDs.
+pub async fn list_syncable_episodes(
     pool: &PgPool,
     user_id: Uuid,
     effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
-    version_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    scope: SyncScope<'_>,
 ) -> DbResult<Vec<SyncableEpisodeRow>> {
-    if effective_library_ids.is_empty() || version_ids.is_some_and(<[i64]>::is_empty) {
+    if effective_library_ids.is_empty() || matches!(scope, SyncScope::Versions([])) {
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
@@ -1048,10 +991,8 @@ async fn list_syncable_episodes_impl(
         select,
         Expr::Constant("Episode".into()),
         effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        version_ids,
+        policy,
+        scope,
     );
 
     let rows = select
@@ -1066,9 +1007,7 @@ async fn list_syncable_episodes_impl(
 pub async fn list_syncable_series(
     pool: &PgPool,
     effective_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
+    policy: VisibilityPolicy<'_>,
 ) -> DbResult<Vec<SyncableSeriesRow>> {
     if effective_library_ids.is_empty() {
         return Ok(Vec::new());
@@ -1097,10 +1036,8 @@ pub async fn list_syncable_series(
         select,
         Expr::Constant("Series".into()),
         effective_library_ids,
-        parental_rating_limit,
-        policy_tags,
-        policy_inclusive,
-        None,
+        policy,
+        SyncScope::All,
     );
 
     select

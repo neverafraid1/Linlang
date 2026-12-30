@@ -49,6 +49,14 @@ async fn listing_after_missing_backdrop_returns_compacted_deletion_indices() {
         [0, 1, 2]
     );
     tokio::fs::remove_file(&missing.path).await.unwrap();
+    // A single orphan must not prevent startup with the rest of the volume.
+    emby_app::image_store::verify_artwork_mount(
+        &pool,
+        &app.state.config.cache_dir,
+        &app.state.config.data_dir,
+    )
+    .await
+    .unwrap();
     images::upsert_owner_image(
         &pool,
         "Entity",
@@ -186,8 +194,8 @@ async fn verify_local_backdrop_edits(
     Ok(())
 }
 
-const IMMUTABLE: &str = "public, max-age=31536000, immutable";
-const REVALIDATE: &str = "public, max-age=0, must-revalidate";
+const IMMUTABLE: &str = "private, max-age=31536000, immutable";
+const REVALIDATE: &str = "private, max-age=0, must-revalidate";
 
 // Distinct 1-bit PNGs keep each route's content tag and cache entry independent.
 const POSTER: &str = "iVBORw0KGgoAAAANSUhEUgAAAMgAAAEsAQAAAACugcETAAAAHklEQVR42u3BMQEAAADCoPVPbQdvoAAAAAAAAADgNx54AAG94zQeAAAAAElFTkSuQmCC";
@@ -223,8 +231,48 @@ async fn missing_library_primary_is_pruned_and_replaced_by_placeholder_on_first_
         .create_and_login_user(&pool, &format!("library-image-{suffix}"), true)
         .await;
     let library = insert_test_library(&pool, &format!("Artwork {suffix}"), "movies").await;
+    let cfg = &app.state.config;
+    let verify =
+        || emby_app::image_store::verify_artwork_mount(&pool, &cfg.cache_dir, &cfg.data_dir);
+    verify().await.unwrap();
     upload_primary(&app, &token, library, POSTER).await;
     let row = primary_row(&pool, "Library", library).await;
+    let originals = cfg.cache_dir.join("images");
+    let detached = cfg.cache_dir.join("detached");
+    tokio::fs::rename(&originals, &detached).await.unwrap();
+    assert!(matches!(
+        verify().await,
+        Err(emby_app::AppError::ValidationError(_))
+    ));
+    tokio::fs::create_dir(&originals).await.unwrap();
+    assert!(matches!(
+        verify().await,
+        Err(emby_app::AppError::ValidationError(_))
+    ));
+    assert_eq!(primary_row(&pool, "Library", library).await.id, row.id);
+    // Neither a recreated cache tree nor files from another deployment
+    // demonstrate that this database's originals are mounted.
+    tokio::fs::create_dir(originals.join("blobs"))
+        .await
+        .unwrap();
+    tokio::fs::create_dir(originals.join("rendered"))
+        .await
+        .unwrap();
+    tokio::fs::write(originals.join("rendered/preview.jpg"), b"preview")
+        .await
+        .unwrap();
+    tokio::fs::write(originals.join("blobs/other.jpg"), b"other")
+        .await
+        .unwrap();
+    assert!(matches!(
+        verify().await,
+        Err(emby_app::AppError::ValidationError(_))
+    ));
+    tokio::fs::rename(&originals, cfg.cache_dir.join("empty-replacement"))
+        .await
+        .unwrap();
+    tokio::fs::rename(&detached, &originals).await.unwrap();
+    verify().await.unwrap();
     tokio::fs::remove_file(&row.path).await.unwrap();
 
     let endpoint = format!("/Items/{library}/Images/Primary");

@@ -98,12 +98,11 @@ async fn handle_socket(
     } else {
         auth.session_id.clone()
     };
-    let (connection_id, mut session_rx) = state.sessions.session_cache.register_ws_connection(
-        session_id.clone(),
-        auth.user_id,
-        device_id.clone(),
-        &auth.token,
-    );
+    let (connection_id, mut session_rx) =
+        state
+            .sessions
+            .session_cache
+            .register_ws_connection(session_id.clone(), &auth, &device_id);
     let _connection_guard = WsConnectionGuard::new(
         state.sessions.session_cache.clone(),
         session_id,

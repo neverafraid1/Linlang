@@ -8,10 +8,8 @@ use emby_catalog::feeds::latest_item_types;
 use emby_catalog::item_dto::{
     normalize_people_for_item, public_person_id, rewrite_person_public_id,
 };
-use emby_catalog::ordering::MixedItem;
 use emby_catalog::people::{
-    can_page_virtual_people_in_database, person_provider_ids_for_emby,
-    virtual_person_matches_item_query,
+    allows_virtual_people, person_provider_ids_for_emby, uses_standard_people_page,
 };
 use emby_catalog::user_data::apply_download_capability;
 use emby_db::repo::items::ItemQuery;
@@ -58,7 +56,7 @@ fn favorite_people_can_use_the_database_page_path() {
         is_favorite: Some(true),
         ..Default::default()
     };
-    assert!(can_page_virtual_people_in_database(&query));
+    assert!(uses_standard_people_page(&query));
 }
 
 #[test]
@@ -80,7 +78,7 @@ fn favorite_box_set_query_is_recognized_as_favorite_only() {
 }
 
 #[test]
-fn item_filters_preserve_precedence_and_canonical_type_order() {
+fn item_filters_preserve_precedence_and_first_occurrence_of_each_type() {
     let filters = Some(" IsUnplayed, isplayed, IsFavorite, IsResumable ");
     assert_eq!(played_filter(None, filters), Some(true));
     assert_eq!(played_filter(Some(false), filters), Some(false));
@@ -90,11 +88,17 @@ fn item_filters_preserve_precedence_and_canonical_type_order() {
 
     let (include, exclude, force_empty) = item_type_filters(
         Some(" movie,Series,EPISODE,,MOVIE "),
-        Some("boxset, trailer"),
+        Some("boxset, trailer,BoxSet"),
         Some("Video"),
     );
-    assert_eq!(include, ["Movie", "Episode", "Movie"]);
+    // Dispatch uses the number of distinct types. Repeating the same type
+    // with different casing must not turn a person-only page into a mixed one.
+    assert_eq!(include, ["Movie", "Episode"]);
     assert_eq!(exclude, ["BoxSet", "Trailer"]);
+    assert_eq!(
+        item_type_filters(Some("person,Person"), None, None).0,
+        ["Person"]
+    );
     assert!(!force_empty);
     assert!(item_type_filters(Some("Series"), None, Some("Video")).2);
 }
@@ -313,60 +317,29 @@ fn aac_lc_display_title_uses_codec_name_like_emby() {
 }
 
 #[test]
-fn mixed_page_sorts_before_slicing_and_applies_each_projection() {
-    let item = |kind: &str, year| BaseItemDto {
-        item_type: Some(kind.into()),
-        production_year: Some(year),
-        is_folder: Some(false),
-        ..Default::default()
-    };
-    let query = ItemsQuery {
-        sort_by: Some("ProductionYear".into()),
-        sort_order: Some("Descending".into()),
-        start_index: Some(1),
-        limit: Some(2),
-        ..Default::default()
-    };
-    let page = sorted_projected_page(
-        [
-            MixedItem::media(item("Movie", 2000), ItemProjection::Browse, None),
-            MixedItem::media(item("Movie", 2020), ItemProjection::Browse, None),
-            MixedItem::media(item("Person", 2010), ItemProjection::Person, None),
-        ],
-        &query,
-    )
-    .unwrap();
-    assert_eq!(page.len(), 2);
-    assert_eq!(page[0]["Type"], "Person");
-    assert!(page[0].get("IsFolder").is_none());
-    assert_eq!(page[1]["Type"], "Movie");
-    assert_eq!(page[1]["IsFolder"], false);
-    assert!(page.iter().all(|item| item.get("ProductionYear").is_none()));
-}
-
-#[test]
-fn virtual_people_apply_provider_presence_and_exact_provider_filters() {
-    let person = emby_db::repo::people::PersonPageCandidate {
-        provider_ids: Some(json!({"tmdb": "123"})),
-        ..Default::default()
-    };
-    let tmdb_present = ItemQuery {
-        provider_id_presence: vec![("Tmdb".into(), true)],
-        ..Default::default()
-    };
-    assert!(virtual_person_matches_item_query(&person, &tmdb_present));
-
-    let tvdb_missing = ItemQuery {
-        provider_id_presence: vec![("Tvdb".into(), false)],
-        ..Default::default()
-    };
-    assert!(virtual_person_matches_item_query(&person, &tvdb_missing));
-
-    let wrong_provider = ItemQuery {
-        any_provider_id_equals: Some(vec![("Tmdb".into(), "456".into())]),
-        ..Default::default()
-    };
-    assert!(!virtual_person_matches_item_query(&person, &wrong_provider));
+fn virtual_people_provider_filters_require_the_filtered_page() {
+    for q in [
+        ItemQuery {
+            provider_id_presence: vec![("Tmdb".into(), true)],
+            ..Default::default()
+        },
+        ItemQuery {
+            any_provider_id_equals: Some(vec![("Tmdb".into(), "456".into())]),
+            ..Default::default()
+        },
+        ItemQuery {
+            library_id: Some(1),
+            library_ids: Some(vec![1, 2]),
+            ..Default::default()
+        },
+        ItemQuery {
+            parent_id: Some(2),
+            ..Default::default()
+        },
+    ] {
+        assert!(allows_virtual_people(&q));
+        assert!(!uses_standard_people_page(&q));
+    }
 }
 
 #[test]
@@ -499,41 +472,47 @@ fn hd_state_uses_video_width_not_height() {
 
 #[test]
 fn virtual_people_follow_the_observed_state_filter_rules() {
-    let person = emby_db::repo::people::PersonPageCandidate {
-        premiere_date: Some(chrono::Utc::now() - chrono::Duration::days(1)),
-        ..Default::default()
-    };
-
-    // Emby leaves Person results unchanged for HasParentalRating.
     for expected in [true, false] {
-        let query = ItemQuery {
+        assert!(allows_virtual_people(&ItemQuery {
             has_parental_rating: Some(expected),
             ..Default::default()
-        };
-        assert!(virtual_person_matches_item_query(&person, &query));
+        }));
+        assert!(!allows_virtual_people(&ItemQuery {
+            is_special_season: Some(expected),
+            ..Default::default()
+        }));
+        assert!(!uses_standard_people_page(&ItemQuery {
+            is_unaired: Some(expected),
+            ..Default::default()
+        }));
     }
-
-    assert!(virtual_person_matches_item_query(
-        &person,
-        &ItemQuery {
-            is_unaired: Some(false),
-            ..Default::default()
-        }
-    ));
-    assert!(!virtual_person_matches_item_query(
-        &person,
-        &ItemQuery {
-            is_unaired: Some(true),
-            ..Default::default()
-        }
-    ));
-    assert!(!virtual_person_matches_item_query(
-        &person,
-        &ItemQuery {
-            is_special_season: Some(false),
-            ..Default::default()
-        }
-    ));
+    assert!(!allows_virtual_people(&ItemQuery {
+        is_played: Some(true),
+        ..Default::default()
+    }));
+    for params in [
+        "IsHD=true",
+        "IsHD=false",
+        "Is4K=true",
+        "Is4K=false",
+        "IsLocked=true",
+        "VideoCodecs=hevc",
+        "Containers=mp4",
+        "MinCommunityRating=8",
+        "OfficialRatings=G",
+    ] {
+        let request: ItemsQuery = serde_urlencoded::from_str(params).unwrap();
+        let mut query = ItemQuery::default();
+        apply_metadata_item_filters(&request, &mut query).unwrap();
+        assert!(!allows_virtual_people(&query), "{params}");
+    }
+    assert!(allows_virtual_people(&ItemQuery {
+        is_played: Some(false),
+        is_resumable: Some(false),
+        is_locked: Some(false),
+        has_subtitles: Some(false),
+        ..Default::default()
+    }));
 }
 
 #[test]
@@ -831,46 +810,23 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
 }
 
 #[test]
-fn user_items_page_cache_key_bypasses_random_sort() {
-    let user_id = Uuid::new_v4();
-    let parent_id = Uuid::new_v4().to_string();
-    let make = |sort_by: &str| ItemsQuery {
-        parent_id: Some(parent_id.clone()),
-        recursive: Some(true),
-        limit: Some(20),
-        start_index: Some(0),
-        sort_by: Some(sort_by.into()),
-        ..Default::default()
-    };
-    assert!(user_items_page_cache_key(user_id, &make("SortName"), true, true).is_some());
-    assert!(
-        user_items_page_cache_key(user_id, &make("Random"), true, true).is_none(),
-        "SortBy=Random must never be cached"
-    );
-    assert!(
-        user_items_page_cache_key(user_id, &make("DateCreated,random"), true, true).is_none(),
-        "Any SortBy clause containing Random must bypass page cache"
-    );
-}
-
-#[test]
-fn can_page_virtual_people_in_database_rejects_non_sql_sorts_and_exclude_ids() {
+fn standard_people_page_requires_simple_sorts_and_no_exclusions() {
     let mut query = ItemQuery::default();
-    assert!(can_page_virtual_people_in_database(&query));
+    assert!(uses_standard_people_page(&query));
 
     query.sort_by = Some("DateCreated".into());
-    assert!(can_page_virtual_people_in_database(&query));
+    assert!(uses_standard_people_page(&query));
 
     query.sort_by = Some("CommunityRating".into());
     assert!(
-        !can_page_virtual_people_in_database(&query),
-        "SQL person paging only supports Name/SortName/DateCreated ordering"
+        !uses_standard_people_page(&query),
+        "Standard person paging only supports Name/SortName/DateCreated ordering"
     );
 
     query.sort_by = Some("SortName".into());
     query.exclude_ids = Some(vec![10]);
     assert!(
-        !can_page_virtual_people_in_database(&query),
-        "ExcludeItemIds must disable unfiltered SQL person paging"
+        !uses_standard_people_page(&query),
+        "ExcludeItemIds requires the filtered person query"
     );
 }

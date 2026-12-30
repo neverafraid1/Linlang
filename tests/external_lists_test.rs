@@ -345,7 +345,16 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
             .and_then(|v| v.to_str().ok()),
         Some("image/png")
     );
-    assert!(img_resp.headers().contains_key(header::CACHE_CONTROL));
+    assert_eq!(
+        img_resp.headers()[header::CACHE_CONTROL],
+        "private, max-age=0, must-revalidate"
+    );
+    assert!(
+        img_resp.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .starts_with('"')
+    );
     let fetched_bytes = img_resp.bytes().await.unwrap();
     assert_eq!(fetched_bytes.as_ref(), tiny_png_bytes().as_slice());
     app.state.runtime_config.write().await.http_proxy = None;
@@ -488,6 +497,17 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
         .unwrap();
     assert_eq!(stale["TotalRecordCount"], 0, "{stale}");
     assert_eq!(stale["Items"], json!([]));
+    let stale_detail: Value = app
+        .get_auth(&format!("/Users/{admin_id}/Items/{original}"), &admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stale_detail["ChildCount"], 0);
     emby_db::repo::external_lists::set_targets(&pool, chart, Some(original), None)
         .await
         .unwrap();
@@ -1095,14 +1115,62 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
     assert_eq!(sync_body["TotalEntries"], 2);
     assert_eq!(sync_body["MatchedEntries"], 2);
 
-    // Restricted user U1: allowed LibA + target virtual library, NOT LibB
+    // The same ranks in a second virtual library must only match copies in B.
+    let second: Value = app
+        .post_auth("/Linlang/ExternalLists", &admin_token)
+        .json(&json!({
+            "Name": format!("TmdbBOnly_{suffix}"),
+            "Provider": "tmdb_list", "SourceUrl": tmdb_canonical_url,
+            "SourceListId": tmdb_list_id, "OutputMode": "virtual_library",
+            "ShowMissingItems": false, "MaxItems": 2, "CollectionType": "movies",
+            "SourceLibraryIds": [lib_b.to_string()], "SyncNow": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["MatchedEntries"], 1);
+    let second_list = second["Id"].as_str().unwrap();
+    let second_library: i64 = second["TargetLibraryId"].as_str().unwrap().parse().unwrap();
+
+    // U1 sees both virtual libraries but only the physical source A.
     let (u1_id, u1_token) = create_restricted_user(
         &app,
         &pool,
         &format!("el_acl_u1_{suffix}"),
-        &[lib_a, target_library_id],
+        &[lib_a, target_library_id, second_library],
     )
     .await;
+    let check_root = async |expected: i64| {
+        let page: Value = app
+            .get_auth(
+                &format!("/Users/{u1_id}/Items?Fields=ChildCount&EnableImages=false"),
+                &u1_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let roots = page["Items"].as_array().unwrap();
+        for (id, count) in [
+            (lib_a, 1),
+            (target_library_id, expected),
+            (second_library, 0),
+        ] {
+            let id = id.to_string();
+            let root = roots.iter().find(|item| item["Id"] == id).unwrap();
+            assert_eq!(root["ChildCount"], count, "{root}");
+        }
+    };
+    check_root(1).await;
 
     // 1. ShowMissingItems = false -> U1 sees ONLY MovieA, NEVER MovieB
     let u1_owned_body: Value = app
@@ -1171,6 +1239,7 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
         "unauthorized LibB media_version ID must never leak"
     );
     assert_eq!(u1_full_items[1]["ProviderIds"]["Tmdb"], tmdb_b.to_string());
+    check_root(2).await;
 
     // Cleanup
     {
@@ -1179,6 +1248,15 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
         cfg.tmdb_api_key = None;
         cfg.tmdb_api_base_override = None;
     }
+    app.delete_auth(
+        &format!("/Linlang/ExternalLists/{second_list}?DeleteTarget=true"),
+        &admin_token,
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
     let del_resp = app
         .delete_auth(
             &format!("/Linlang/ExternalLists/{list_id}?DeleteTarget=true"),
@@ -2085,6 +2163,8 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     m_old.path = Some(format!("/media/el_disc_{suffix}/old.mkv"));
     m_old.production_year = Some(1999);
     m_old.community_rating = Some(9.2);
+    m_old.extra_data = json!({"CriticRating": "31"});
+    m_old.run_time_ticks = Some(72_000_000_000);
     m_old.genres = json!(["Drama"]);
     m_old.studios = json!(["ChartStudioA"]);
     m_old.provider_ids = json!({ "Tmdb": tmdb_old.to_string() });
@@ -2094,6 +2174,8 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     m_new.path = Some(format!("/media/el_disc_{suffix}/new.mkv"));
     m_new.production_year = Some(2024);
     m_new.community_rating = Some(7.8);
+    m_new.extra_data = json!({"CriticRating": 92});
+    m_new.run_time_ticks = Some(60_000_000_000);
     m_new.genres = json!(["Sci-Fi"]);
     m_new.studios = json!(["ChartStudioB"]);
     m_new.provider_ids = json!({ "Tmdb": tmdb_new.to_string() });
@@ -2248,6 +2330,39 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
     );
     assert_eq!(missing["Items"][0]["LocationType"], "Virtual");
     assert_eq!(chart_page(2, 1).await["Items"][0]["Id"], old_id.to_string());
+
+    // Select on content state before slicing. The selected row must still
+    // honor the requested payload and carry the same user's favorite.
+    emby_db::repo::playstate::set_favorite(&pool, admin_id, old_id, true)
+        .await
+        .unwrap();
+    for (params, total) in [
+        ("IsFavorite=true", 1),
+        ("SortBy=IsFavorite&SortOrder=Descending", 4),
+        ("Genres=Drama&SortBy=PlayCount", 1),
+    ] {
+        let page: Value = app
+            .get_auth(
+                &format!(
+                    "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&Limit=1&EnableImages=false&Fields=ProviderIds&{params}"
+                ),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["TotalRecordCount"], total, "{page}");
+        let movie = &page["Items"][0];
+        assert_eq!(movie["Id"], old_id.to_string());
+        assert_eq!(movie["UserData"]["IsFavorite"], true);
+        assert_eq!(movie["ProviderIds"]["Tmdb"], tmdb_old.to_string());
+        assert!(movie.get("ImageTags").is_none());
+    }
 
     // 1. /Years, /Genres, /Studios, /Items/Prefixes scoped strictly to matched local items
     let years: Value = app
@@ -2557,6 +2672,41 @@ async fn external_list_discovery_endpoints_sorting_filters_series_played_and_vli
         .unwrap();
     assert_eq!(played_all["TotalRecordCount"], 1);
     assert_eq!(played_all["Items"][0]["Id"], chart_show_id.to_string());
+
+    // These keys disagree with rank order. Resolve them before taking the
+    // first page and keep the series' averaged runtime through hydration.
+    for (params, expected) in [
+        ("SortBy=IsPlayed", chart_show_id),
+        ("SortBy=CriticRating&Fields=CriticRating", old_id),
+        (
+            &format!("SortBy=Runtime&SearchTerm={suffix}"),
+            chart_show_id,
+        ),
+    ] {
+        let page: Value = app
+            .get_auth(
+                &format!(
+                    "/Users/{admin_id}/Items?ParentId={ext_vlib_id}&Recursive=true&Limit=1&SortOrder=Ascending&{params}"
+                ),
+                &admin_token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            page["Items"][0]["Id"],
+            expected.to_string(),
+            "{params} {page}"
+        );
+        if params.starts_with("SortBy=Runtime") {
+            assert_eq!(page["Items"][0]["RunTimeTicks"], 45 * 600_000_000_i64);
+        }
+    }
 
     let unplayed_all: Value = app
         .get_auth(

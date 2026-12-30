@@ -13,8 +13,8 @@ use crate::{
     orm::{col_eq_any, orm_err},
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, ExprTrait, QueryFilter, Set,
-    sea_query::Query,
+    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    sea_query::{Expr, Query, UnionType},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -57,16 +57,25 @@ impl Identities {
         if owners.is_empty() && aliases.is_empty() {
             return Ok(index);
         }
-        let candidates = Query::select()
-            .column(Key::ContentId)
-            .from(Keys)
-            .and_where(col_eq_any(Key::DataKey, aliases))
-            .take();
-        let records = Keys::find()
-            .filter(col_eq_any(Key::ContentId, owners).or(Key::ContentId.in_subquery(candidates)))
-            .all(tx)
-            .await
-            .map_err(orm_err)?;
+        // Resolve candidate IDs before expanding their aliases. An OR between
+        // ANY and an IN subquery forces a scan of every key, even for one edit.
+        let scope = if aliases.is_empty() {
+            col_eq_any(Key::ContentId, owners)
+        } else {
+            let mut candidates = Query::select()
+                .column(Key::ContentId)
+                .from(Keys)
+                .and_where(col_eq_any(Key::DataKey, aliases))
+                .take();
+            if !owners.is_empty() {
+                let known = Query::select()
+                    .expr(Expr::cust_with_values("UNNEST($1::bigint[])", [owners]))
+                    .take();
+                candidates.union(UnionType::All, known);
+            }
+            Key::ContentId.in_subquery(candidates)
+        };
+        let records = Keys::find().filter(scope).all(tx).await.map_err(orm_err)?;
         for row in records {
             index.record(row.content_id, row.data_key);
         }
@@ -143,23 +152,79 @@ impl Identities {
     }
 
     pub(super) async fn publish(self, tx: &DatabaseTransaction) -> DbResult<()> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let rows = self
-            .pending
-            .into_iter()
-            .map(|(key, owner)| content_keys::ActiveModel {
-                data_key: Set(key),
-                content_id: Set(owner),
-            });
-        // Never overwrite or silently drop a concurrently claimed alias.
-        Keys::insert_many(rows)
-            .exec_without_returning(tx)
-            .await
-            .map_err(orm_err)?;
-        Ok(())
+        publish_aliases(tx, self.pending).await
     }
+}
+
+async fn publish_aliases(tx: &DatabaseTransaction, aliases: BTreeMap<String, i64>) -> DbResult<()> {
+    if aliases.is_empty() {
+        return Ok(());
+    }
+    let rows = aliases
+        .into_iter()
+        .map(|(key, owner)| content_keys::ActiveModel {
+            data_key: Set(key),
+            content_id: Set(owner),
+        });
+    // Never overwrite or silently drop a concurrently claimed alias.
+    Keys::insert_many(rows)
+        .exec_without_returning(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
+/// Deferred references have exactly one canonical key each. The caller has
+/// locked all provider scopes and already promoted matches to local versions.
+/// Only exact aliases can match here, so no sibling-key expansion is needed.
+pub(super) async fn resolve_deferred(
+    tx: &DatabaseTransaction,
+    mut aliases: BTreeMap<String, &str>,
+) -> DbResult<HashMap<String, i64>> {
+    let mut owners = HashMap::with_capacity(aliases.len());
+    if aliases.is_empty() {
+        return Ok(owners);
+    }
+    let existing = Keys::find()
+        .filter(col_eq_any(
+            Key::DataKey,
+            aliases.keys().cloned().collect::<Vec<_>>(),
+        ))
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    for row in existing {
+        aliases.remove(&row.data_key);
+        owners.insert(row.data_key, row.content_id);
+    }
+    // Generated IDs are interchangeable only within a type. Do not rely on
+    // PostgreSQL returning a mixed-type INSERT in the input order.
+    let mut missing = BTreeMap::<_, Vec<_>>::new();
+    for (key, kind) in aliases {
+        missing.entry(kind).or_default().push(key);
+    }
+    for (kind, keys) in missing {
+        // Each alias INSERT below uses two bind parameters per row.
+        for batch in keys.chunks(u16::MAX as usize / 2) {
+            let fresh = batch.iter().map(|_| content_identities::ActiveModel {
+                r#type: Set(kind.to_owned()),
+                ..Default::default()
+            });
+            let ids = content_identities::Entity::insert_many(fresh)
+                .exec_with_returning_keys(tx)
+                .await
+                .map_err(orm_err)?;
+            if ids.len() != batch.len() {
+                return Err(DbError::InternalError(
+                    "Incomplete content identity allocation".into(),
+                ));
+            }
+            let rows = batch.iter().cloned().zip(ids).collect::<BTreeMap<_, _>>();
+            owners.extend(rows.iter().map(|(k, id)| (k.clone(), *id)));
+            publish_aliases(tx, rows).await?;
+        }
+    }
+    Ok(owners)
 }
 
 pub(crate) async fn for_insert(

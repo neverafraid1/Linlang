@@ -963,6 +963,10 @@ fn proxied_remote_image_rejects_svg_html_and_sets_nosniff_for_raster_images() {
     let png_ok = build_proxied_image_response(b"\x89PNG\r\n\x1a\nrest".to_vec());
     assert_eq!(png_ok.status(), StatusCode::OK);
     assert_eq!(
+        png_ok.headers()[header::CACHE_CONTROL],
+        "private, max-age=0, must-revalidate"
+    );
+    assert_eq!(
         png_ok.headers().get(header::CONTENT_TYPE).unwrap(),
         "image/png"
     );

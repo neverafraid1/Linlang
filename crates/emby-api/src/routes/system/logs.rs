@@ -206,12 +206,10 @@ async fn stream_log_file(
     is_active_log: bool,
 ) {
     let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
-    let (connection_id, mut revocation_rx) = state.session_cache.register_ws_connection(
-        session_key.clone(),
-        auth.user_id,
-        auth.device_id.clone(),
-        &auth.token,
-    );
+    let (connection_id, mut revocation_rx) =
+        state
+            .session_cache
+            .register_ws_connection(session_key.clone(), &auth, &auth.device_id);
     let _guard = WsConnectionGuard::new(state.session_cache.clone(), session_key, connection_id);
 
     if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await {

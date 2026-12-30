@@ -1,6 +1,7 @@
 //! Emby response field projection and image-limit shaping.
 
 use crate::item_dto::{is_video_like, row_to_dto_with_server_id};
+use emby_db::repo::items::{ItemQuery, MediaItemFields};
 use emby_dto::base_item::BaseItemDto;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -10,6 +11,7 @@ use super::user_data::default_user_data_json;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemProjection {
     Browse,
+    GlobalBrowse,
     Search,
     ShowBrowse,
     Latest,
@@ -17,6 +19,13 @@ pub enum ItemProjection {
     Detail,
     Ancestor,
     Person,
+    PersonByDate,
+}
+
+impl ItemProjection {
+    pub fn includes_images(self, enable_images: Option<bool>) -> bool {
+        self == Self::Detail || enable_images != Some(false)
+    }
 }
 
 pub fn project_items_with_image_options(
@@ -47,6 +56,7 @@ pub fn project_values(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> Vec<Value> {
+    let fields = requested_fields(fields);
     let requested = parse_requested_image_types(enable_image_types);
     let mut cache = AllowedKeys::new();
     items
@@ -54,7 +64,7 @@ pub fn project_values(
             project_value_with_cache(
                 item,
                 projection,
-                fields,
+                &fields,
                 enable_images,
                 requested.as_ref(),
                 image_type_limit,
@@ -81,19 +91,13 @@ pub fn project_item_dto_with_image_options(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> Value {
-    let honor_image_filter = !matches!(projection, ItemProjection::Detail);
-    let requested_image_types = if honor_image_filter && enable_images != Some(false) {
-        parse_requested_image_types(enable_image_types)
-    } else {
-        None
-    };
     let mut allowed_cache: AllowedKeys = HashMap::new();
     project_value_with_cache(
         serde_json::to_value(item).unwrap_or_default(),
         projection,
-        fields,
+        &requested_fields(fields),
         enable_images,
-        requested_image_types.as_ref(),
+        parse_requested_image_types(enable_image_types).as_ref(),
         image_type_limit,
         &mut allowed_cache,
     )
@@ -102,7 +106,7 @@ pub fn project_item_dto_with_image_options(
 fn project_value_with_cache(
     item: Value,
     projection: ItemProjection,
-    fields: Option<&str>,
+    fields: &HashSet<String>,
     enable_images: Option<bool>,
     requested_image_types: Option<&HashSet<String>>,
     image_type_limit: Option<i32>,
@@ -117,12 +121,14 @@ fn project_value_with_cache(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    // List UserData is supplied by user-scoped enrichment. Fields must not
+    // manufacture an unplayed state when that step was disabled.
     let include_user_data = object.get("UserData").is_some_and(|value| !value.is_null());
-    let honor_image_filter = !matches!(projection, ItemProjection::Detail);
+    let include_images = projection.includes_images(enable_images);
     let cache_key = (projection, item_type.clone(), include_user_data);
     let allowed = allowed_cache.entry(cache_key).or_insert_with(|| {
-        let mut keys = projection_keys(projection, fields, &item_type, include_user_data);
-        if honor_image_filter && enable_images == Some(false) {
+        let mut keys = keys_for_item(projection, fields, &item_type, include_user_data);
+        if !include_images {
             remove_image_keys(&mut keys);
         }
         keys
@@ -130,11 +136,8 @@ fn project_value_with_cache(
     object.retain(|key, _| allowed.contains(key.as_str()));
     ensure_projected_defaults(&mut object, allowed, &item_type);
     apply_projection_overrides(&mut object, projection, &item_type);
-    if honor_image_filter && enable_images != Some(false) {
+    if include_images && projection != ItemProjection::Detail {
         apply_image_type_options_parsed(&mut object, requested_image_types, image_type_limit);
-    }
-    if honor_image_filter && enable_images == Some(false) {
-        object.retain(|key, _| !is_image_key(key));
     }
     Value::Object(object)
 }
@@ -177,45 +180,45 @@ fn apply_image_type_options_parsed(
     requested_types: Option<&HashSet<String>>,
     image_type_limit: Option<i32>,
 ) {
-    let limit = image_type_limit.unwrap_or(i32::MAX);
-
-    if limit <= 0 {
-        if let Some(tags) = object.get_mut("ImageTags").and_then(Value::as_object_mut) {
-            tags.clear();
-        }
-        clear_image_array(object, "BackdropImageTags");
-        clear_image_array(object, "ParentBackdropImageTags");
-        remove_direct_image_references(object);
+    if requested_types.is_none() && image_type_limit.is_none() {
         return;
     }
-
-    if let Some(types) = requested_types {
-        if let Some(tags) = object.get_mut("ImageTags").and_then(Value::as_object_mut) {
+    let limit = image_type_limit.unwrap_or(i32::MAX);
+    let allowed =
+        |kind: &str| limit > 0 && requested_types.is_none_or(|types| types.contains(kind));
+    if let Some(tags) = object.get_mut("ImageTags").and_then(Value::as_object_mut) {
+        if limit <= 0 {
+            tags.clear();
+        } else if let Some(types) = requested_types {
             tags.retain(|name, _| types.contains(&name.to_ascii_lowercase()));
         }
-        if !types.contains("primary") {
-            object.remove("PrimaryImageTag");
-            object.remove("PrimaryImageItemId");
+    }
+    if !allowed("primary") {
+        for key in [
+            "PrimaryImageTag",
+            "PrimaryImageItemId",
+            "ParentPrimaryImageTag",
+            "ParentPrimaryImageItemId",
+            "SeriesPrimaryImageTag",
+        ] {
+            object.remove(key);
         }
-        if !types.contains("logo") {
-            object.remove("ParentLogoImageTag");
-            object.remove("ParentLogoItemId");
-        }
-        if !types.contains("thumb") {
-            object.remove("ParentThumbImageTag");
-            object.remove("ParentThumbItemId");
-        }
-        if types.contains("backdrop") {
-            truncate_image_array(object, "BackdropImageTags", limit as usize);
-            truncate_image_array(object, "ParentBackdropImageTags", limit as usize);
-        } else {
-            clear_image_array(object, "BackdropImageTags");
-            clear_image_array(object, "ParentBackdropImageTags");
-            object.remove("ParentBackdropItemId");
-        }
-    } else {
+    }
+    if !allowed("logo") {
+        object.remove("ParentLogoImageTag");
+        object.remove("ParentLogoItemId");
+    }
+    if !allowed("thumb") {
+        object.remove("ParentThumbImageTag");
+        object.remove("ParentThumbItemId");
+    }
+    if allowed("backdrop") {
         truncate_image_array(object, "BackdropImageTags", limit as usize);
         truncate_image_array(object, "ParentBackdropImageTags", limit as usize);
+    } else {
+        clear_image_array(object, "BackdropImageTags");
+        clear_image_array(object, "ParentBackdropImageTags");
+        object.remove("ParentBackdropItemId");
     }
 }
 
@@ -230,20 +233,6 @@ fn truncate_image_array(object: &mut Map<String, Value>, key: &str, limit: usize
         return;
     };
     values.truncate(limit);
-}
-
-fn remove_direct_image_references(object: &mut Map<String, Value>) {
-    for key in [
-        "PrimaryImageTag",
-        "PrimaryImageItemId",
-        "ParentBackdropItemId",
-        "ParentLogoImageTag",
-        "ParentLogoItemId",
-        "ParentThumbImageTag",
-        "ParentThumbItemId",
-    ] {
-        object.remove(key);
-    }
 }
 
 const BASE_KEYS: &[&str] = &[
@@ -362,7 +351,20 @@ pub fn projection_keys(
     item_type: &str,
     include_user_data: bool,
 ) -> HashSet<&'static str> {
-    let requested = requested_fields(fields);
+    keys_for_item(
+        projection,
+        &requested_fields(fields),
+        item_type,
+        include_user_data,
+    )
+}
+
+fn keys_for_item(
+    projection: ItemProjection,
+    requested: &HashSet<String>,
+    item_type: &str,
+    include_user_data: bool,
+) -> HashSet<&'static str> {
     let mut keys = HashSet::new();
 
     if matches!(projection, ItemProjection::Detail) && item_type == "Person" {
@@ -404,11 +406,12 @@ pub fn projection_keys(
 
     match projection {
         ItemProjection::Browse
+        | ItemProjection::GlobalBrowse
         | ItemProjection::Search
         | ItemProjection::ShowBrowse
         | ItemProjection::Latest => {
             add_keys(&mut keys, BASE_KEYS);
-            add_requested_field_keys(&mut keys, &requested);
+            add_requested_field_keys(&mut keys, requested);
             add_browse_type_keys(
                 &mut keys,
                 item_type,
@@ -416,7 +419,8 @@ pub fn projection_keys(
                 matches!(projection, ItemProjection::ShowBrowse),
             );
             match (projection, item_type) {
-                (ItemProjection::Browse, "Episode") => {
+                (ItemProjection::Browse | ItemProjection::GlobalBrowse, "Episode")
+                | (ItemProjection::GlobalBrowse, "Series") => {
                     keys.remove("RunTimeTicks");
                 }
                 (ItemProjection::Search, "Series") => {
@@ -433,7 +437,7 @@ pub fn projection_keys(
             add_keys(&mut keys, SEASON_KEYS);
             add_keys(&mut keys, EPISODE_EXTRA_KEYS);
             keys.insert("PremiereDate");
-            add_requested_field_keys(&mut keys, &requested);
+            add_requested_field_keys(&mut keys, requested);
             if include_user_data {
                 keys.insert("UserData");
             }
@@ -441,10 +445,10 @@ pub fn projection_keys(
         ItemProjection::Detail => {
             add_keys(&mut keys, ANCESTOR_KEYS);
             add_keys(&mut keys, DETAIL_EXTRA_KEYS);
-            add_requested_field_keys(&mut keys, &requested);
+            add_requested_field_keys(&mut keys, requested);
         }
         ItemProjection::Ancestor => add_keys(&mut keys, ANCESTOR_KEYS),
-        ItemProjection::Person => {
+        ItemProjection::Person | ItemProjection::PersonByDate => {
             add_keys(&mut keys, BASE_KEYS);
             keys.remove("IsFolder");
             if requested.contains("providerids") {
@@ -456,7 +460,8 @@ pub fn projection_keys(
             if requested.contains("datecreated") {
                 keys.insert("DateCreated");
             }
-            if requested.contains("primaryimageaspectratio") {
+            if projection == ItemProjection::Person && requested.contains("primaryimageaspectratio")
+            {
                 keys.insert("PrimaryImageAspectRatio");
             }
         }
@@ -597,7 +602,6 @@ fn requested_field_keys(field: &str) -> &'static [&'static str] {
         "lockedfields" => &["LockedFields"],
         "lockdata" => &["LockData"],
         "supportssync" => &["SupportsSync"],
-        "userdata" => &["UserData"],
         _ => &[],
     }
 }
@@ -716,6 +720,77 @@ fn apply_projection_overrides(
     }
 }
 
+/// Select the union needed by the requested Emby projection. Filters and
+/// ordering can still use other columns without returning them to the app.
+pub fn media_fields_for(
+    projection: ItemProjection,
+    fields: Option<&str>,
+    enable_images: Option<bool>,
+    query: Option<&ItemQuery>,
+) -> MediaItemFields {
+    media_fields_for_list(projection, fields, enable_images, true, query)
+}
+
+pub fn media_fields_for_list(
+    projection: ItemProjection,
+    fields: Option<&str>,
+    enable_images: Option<bool>,
+    include_tags: bool,
+    query: Option<&ItemQuery>,
+) -> MediaItemFields {
+    let fields = requested_fields(fields);
+    let keys: HashSet<_> = crate::taxonomy::VIDEO_ITEM_TYPES
+        .iter()
+        .filter(|kind| query.is_none_or(|q| q.can_include_type(kind)))
+        .flat_map(|kind| media_payload_keys(projection, &fields, kind))
+        .collect();
+    let images = projection.includes_images(enable_images);
+    MediaItemFields {
+        images: images && include_tags,
+        primary_image_only: images && !include_tags && keys.contains("PrimaryImageAspectRatio"),
+        ..payload_fields(&keys)
+    }
+}
+
+fn media_payload_keys(
+    projection: ItemProjection,
+    fields: &HashSet<String>,
+    kind: &str,
+) -> HashSet<&'static str> {
+    let mut keys = keys_for_item(projection, fields, kind, false);
+    // Season credits contribute to the series cast. On the season itself,
+    // Fields=People requests an empty array and needs no credit aggregation.
+    if kind == "Season" {
+        keys.remove("People");
+    }
+    keys
+}
+
+// SQL selects the union for the page. Before decoding a row, use the very
+// same dependencies for its concrete type, including derived scalar fields.
+fn payload_fields(keys: &HashSet<&'static str>) -> MediaItemFields {
+    // Sources can embed streams. Frame rate alone comes directly from the
+    // version's video stream and does not require decoding the source list.
+    let sources = ["MediaSources", "Bitrate", "MimeType"]
+        .iter()
+        .any(|key| keys.contains(key));
+    MediaItemFields {
+        overview: keys.contains("Overview"),
+        provider_ids: keys.contains("ProviderIds"),
+        people: keys.contains("People"),
+        genres: keys.contains("Genres") || keys.contains("GenreItems"),
+        studios: keys.contains("Studios"),
+        tags: keys.contains("Tags") || keys.contains("TagItems"),
+        chapters: keys.contains("Chapters"),
+        external_urls: keys.contains("ExternalUrls"),
+        remote_trailers: keys.contains("RemoteTrailers"),
+        locked_fields: keys.contains("LockedFields"),
+        media_sources: sources,
+        media_streams: sources || keys.contains("MediaStreams") || keys.contains("RealFrameRate"),
+        ..MediaItemFields::BASIC
+    }
+}
+
 /// Browse and search list DTOs intentionally expose only their representative
 /// version. Emby sends the complete version set from detail and PlaybackInfo,
 /// not from an Items collection response.
@@ -725,73 +800,43 @@ pub fn rows_to_list_dtos_with_server_id(
     projection: ItemProjection,
     fields: Option<&str>,
 ) -> Vec<BaseItemDto> {
-    let mut allowed_cache: HashMap<String, HashSet<&'static str>> = HashMap::new();
+    let fields = requested_fields(fields);
+    let mut payloads = HashMap::new();
     rows.into_iter()
         .map(|row| {
-            let allowed = allowed_cache
-                .entry(row.r#type.clone())
-                .or_insert_with(|| projection_keys(projection, fields, &row.r#type, true));
-            row_to_list_dto_with_allowed(row, server_id, allowed)
+            let payload = payloads.entry(row.r#type.clone()).or_insert_with(|| {
+                payload_fields(&media_payload_keys(projection, &fields, &row.r#type))
+            });
+            row_to_list_dto(row, server_id, *payload)
         })
         .collect()
 }
 
-/// List routes project a small subset of a media item's data after building a
-/// DTO.  Do not deserialize the large JSON columns (streams, chapters, cast,
-/// and taxonomy data) when that projection cannot return them.  Detail and
-/// playback routes deliberately use [`row_to_dto_with_server_id`] directly so
-/// they retain the complete media description.
-fn row_to_list_dto_with_allowed(
+/// A mixed page can carry columns needed by other types, and some lists
+/// reuse a full row. Avoid decoding unrelated JSON in either case.
+fn row_to_list_dto(
     mut row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
-    allowed: &HashSet<&'static str>,
+    payload: MediaItemFields,
 ) -> BaseItemDto {
-    let empty_array = || Value::Array(Vec::new());
-    let empty_object = || Value::Object(Map::new());
-
-    if !allowed.contains("People") {
-        row.people = empty_array();
+    if !payload.provider_ids {
+        row.provider_ids = Value::Object(Map::new());
     }
-    if !allowed.contains("Chapters") {
-        row.chapters = empty_array();
-    }
-    if !allowed.contains("ProviderIds") {
-        row.provider_ids = empty_object();
-    }
-    if !allowed.contains("Genres") && !allowed.contains("GenreItems") {
-        row.genres = empty_array();
-    }
-    if !allowed.contains("Studios") {
-        row.studios = empty_array();
-    }
-    if !allowed.contains("Tags") && !allowed.contains("TagItems") {
-        row.tags = empty_array();
-    }
-    if !allowed.contains("ExternalUrls") {
-        row.external_urls = empty_array();
-    }
-    if !allowed.contains("RemoteTrailers") {
-        row.remote_trailers = empty_array();
-    }
-    if !allowed.contains("LockedFields") {
-        row.locked_fields = empty_array();
-    }
-
-    // Sources also supply canonical runtime, size, bitrate, and container
-    // values.  Retain them whenever any such field can reach the response.
-    let needs_media_description = [
-        "MediaSources",
-        "MediaStreams",
-        "RunTimeTicks",
-        "Size",
-        "Bitrate",
-        "Container",
-    ]
-    .iter()
-    .any(|key| allowed.contains(key));
-    if !needs_media_description {
-        row.media_sources = empty_array();
-        row.media_streams = empty_array();
+    for (selected, column) in [
+        (payload.people, &mut row.people),
+        (payload.chapters, &mut row.chapters),
+        (payload.genres, &mut row.genres),
+        (payload.studios, &mut row.studios),
+        (payload.tags, &mut row.tags),
+        (payload.external_urls, &mut row.external_urls),
+        (payload.remote_trailers, &mut row.remote_trailers),
+        (payload.locked_fields, &mut row.locked_fields),
+        (payload.media_sources, &mut row.media_sources),
+        (payload.media_streams, &mut row.media_streams),
+    ] {
+        if !selected {
+            *column = Value::Array(Vec::new());
+        }
     }
 
     row_to_dto_with_server_id(row, server_id)
@@ -800,6 +845,186 @@ fn row_to_list_dto_with_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_items_exceptions_are_applied_before_serialization() {
+        let fields = Some("RunTimeTicks,PrimaryImageAspectRatio");
+        for (standard, global, kind, key) in [
+            (
+                ItemProjection::Browse,
+                ItemProjection::GlobalBrowse,
+                "Series",
+                "RunTimeTicks",
+            ),
+            (
+                ItemProjection::Person,
+                ItemProjection::PersonByDate,
+                "Person",
+                "PrimaryImageAspectRatio",
+            ),
+        ] {
+            assert!(projection_keys(standard, fields, kind, false).contains(key));
+            assert!(!projection_keys(global, fields, kind, false).contains(key));
+        }
+    }
+
+    #[test]
+    fn season_people_is_an_empty_response_field_without_credit_rows() {
+        let fields = Some("People");
+        let projection = ItemProjection::Search;
+        let mut query = ItemQuery {
+            item_type: Some("Season".into()),
+            ..Default::default()
+        };
+        assert!(!media_fields_for(projection, fields, None, Some(&query)).people);
+        query.item_types = Some(vec!["Season".into(), "Series".into()]);
+        assert!(media_fields_for(projection, fields, None, Some(&query)).people);
+
+        let mut season = emby_db::sample_media_row(false, json!([]), json!({}));
+        season.r#type = "Season".into();
+        season.people = json!([{"Name":"Actor","Id":"12","Type":"Actor"}]);
+        let items = rows_to_list_dtos_with_server_id(vec![season], None, projection, fields);
+        assert!(items[0].people.is_empty());
+        let result = project_items_with_image_options(items, projection, fields, None, None, None);
+        assert_eq!(result[0]["People"], json!([]));
+    }
+
+    #[test]
+    fn requested_user_data_never_fabricates_playback_state_on_lists() {
+        for projection in [
+            ItemProjection::Browse,
+            ItemProjection::Search,
+            ItemProjection::ShowBrowse,
+            ItemProjection::Latest,
+            ItemProjection::Suggestions,
+        ] {
+            let item = |user_data| BaseItemDto {
+                item_type: Some("Movie".into()),
+                user_data,
+                ..Default::default()
+            };
+            let played = json!({"Played": true, "PlayCount": 7});
+            let items = project_items_with_image_options(
+                vec![item(None), item(Some(played.clone()))],
+                projection,
+                Some("UserData"),
+                None,
+                None,
+                None,
+            );
+            assert!(items[0].get("UserData").is_none(), "{projection:?}");
+            assert_eq!(items[1]["UserData"], played, "{projection:?}");
+        }
+    }
+
+    #[test]
+    fn episode_frame_rate_depends_on_streams_without_exposing_them() {
+        let mut row = emby_db::sample_media_row(false, json!([]), json!({}));
+        row.r#type = "Episode".into();
+        row.media_streams = json!([{"Type":"Video", "Index":0, "RealFrameRate":25.0}]);
+        let projection = ItemProjection::Browse;
+        let query = ItemQuery {
+            item_type: Some(row.r#type.clone()),
+            ..Default::default()
+        };
+        for (fields, needs_sources) in [("RealFrameRate", false), ("realframerate,Bitrate", true)] {
+            let fields = Some(fields);
+            let columns = media_fields_for(projection, fields, None, Some(&query));
+            assert!(columns.media_streams);
+            assert_eq!(columns.media_sources, needs_sources);
+            let items =
+                rows_to_list_dtos_with_server_id(vec![row.clone()], None, projection, fields);
+            let result =
+                project_items_with_image_options(items, projection, fields, None, None, None);
+            let item = &result[0];
+            assert_eq!(item["RealFrameRate"].as_f64(), Some(25.0));
+            assert!(item.get("MediaStreams").is_none());
+            assert!(item.get("MediaSources").is_none());
+        }
+    }
+
+    #[test]
+    fn image_options_filter_primary_references_including_parent_and_series() {
+        let episode = json!({
+            "Type": "Episode",
+            "ImageTags": {"Primary": "episode"},
+            "PrimaryImageTag": "episode",
+            "PrimaryImageItemId": "9",
+            "ParentPrimaryImageTag": "parent",
+            "ParentPrimaryImageItemId": "8",
+            "SeriesPrimaryImageTag": "series",
+            "ParentLogoImageTag": "logo",
+            "ParentLogoItemId": "7",
+            "ParentBackdropImageTags": ["a", "b"],
+            "ParentBackdropItemId": "7",
+        });
+        for (types, limit, primary, logo) in [
+            (None, Some(0), false, false),
+            (Some("Primary,Logo"), Some(-1), false, false),
+            (Some("Logo"), None, false, true),
+            (Some("pRimAry"), Some(1), true, false),
+        ] {
+            let mut items = [episode.clone()];
+            apply_image_options_to_values(&mut items, None, types, limit);
+            let item = &items[0];
+            for key in [
+                "PrimaryImageTag",
+                "PrimaryImageItemId",
+                "ParentPrimaryImageTag",
+                "ParentPrimaryImageItemId",
+                "SeriesPrimaryImageTag",
+            ] {
+                assert_eq!(item.get(key).is_some(), primary, "{key}: {item}");
+            }
+            assert_eq!(item["ImageTags"].get("Primary").is_some(), primary);
+            assert_eq!(item.get("ParentLogoImageTag").is_some(), logo);
+            assert_eq!(item.get("ParentLogoItemId").is_some(), logo);
+            assert!(item.get("ParentBackdropItemId").is_none());
+            assert_eq!(item["ParentBackdropImageTags"], json!([]));
+        }
+    }
+
+    #[test]
+    fn image_selection_agrees_with_rendering_for_list_and_detail() {
+        for (projection, expected) in [
+            (ItemProjection::Browse, false),
+            (ItemProjection::Detail, true),
+        ] {
+            let selected = media_fields_for(projection, None, Some(false), None);
+            let dto = BaseItemDto {
+                item_type: Some("Movie".into()),
+                image_tags: HashMap::from([("Primary".into(), "poster".into())]),
+                ..Default::default()
+            };
+            let item = project_item_dto(dto, projection, None, Some(false));
+            assert_eq!(selected.images, expected);
+            for key in ["ImageTags", "BackdropImageTags", "PrimaryImageAspectRatio"] {
+                assert_eq!(item.get(key).is_some(), expected, "{projection:?} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn search_selects_default_provider_ids_only_when_series_can_match() {
+        let providers = |query: &ItemQuery, fields| {
+            media_fields_for(ItemProjection::Search, fields, None, Some(query)).provider_ids
+        };
+        let movie = ItemQuery {
+            item_type: Some("Movie".into()),
+            ..Default::default()
+        };
+        assert!(!providers(&movie, None));
+        assert!(providers(&movie, Some("ProviderIds")));
+        let mut mixed = ItemQuery {
+            item_types: Some(vec!["Movie".into(), "Series".into()]),
+            ..Default::default()
+        };
+        assert!(providers(&mixed, None));
+        mixed.exclude_item_types = Some(vec!["Series".into()]);
+        assert!(!providers(&mixed, None));
+        assert!(providers(&ItemQuery::default(), None));
+    }
+
     #[test]
     fn movie_browse_only_includes_optional_identity_fields_when_requested() {
         let keys = projection_keys(ItemProjection::Browse, None, "Movie", false);

@@ -1294,13 +1294,17 @@ dependencies = [
  "emby-playback",
  "emby-scraping",
  "futures-util",
+ "hex",
  "linlang-server",
  "reqwest",
  "serde_json",
+ "sha2",
  "sqlx",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

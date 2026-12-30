@@ -47,11 +47,10 @@ pub(super) async fn lock_provider_identities(
     item_type: &str,
     identities: &[(String, String)],
 ) -> DbResult<()> {
-    for (provider, external_id) in ordered_identities(identities) {
-        let key = format!("{library_id}:{item_type}:{provider}:{external_id}");
-        lock_text_advisory_orm(tx, &key).await?;
-    }
-    Ok(())
+    let keys = ordered_identities(identities)
+        .map(|(provider, external_id)| format!("{library_id}:{item_type}:{provider}:{external_id}"))
+        .collect();
+    crate::repo::lock_ordered_texts(tx, keys).await
 }
 
 #[derive(FromQueryResult)]

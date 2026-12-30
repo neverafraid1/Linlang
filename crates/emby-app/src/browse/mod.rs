@@ -15,11 +15,11 @@ use emby_catalog::access::UserAccessContext;
 use emby_catalog::{
     lists::ListEnrichmentTargets,
     projection::{
-        ItemProjection, project_items_with_image_options, projection_keys,
+        ItemProjection, media_fields_for_list, project_items_with_image_options, projection_keys,
         rows_to_list_dtos_with_server_id,
     },
     tv_metadata::{apply_tv_counts, attach_tv_folder_metadata_for_projection},
-    user_data::{ListUserData, apply_download_capability, attach_user_data_with_access},
+    user_data::{ListUserData, apply_download_capability},
 };
 use emby_dto::base_item::BaseItemDto;
 use serde_json::Value;
@@ -64,67 +64,63 @@ pub struct ItemListOptions<'a> {
     pub include_tv_counts: bool,
 }
 
-/// DTO keys that depend on the 10 wide JSONB columns omitted by the lite
-/// `MediaItemRow` projection.
-const LITE_OMITTED_KEYS: &[&str] = &[
-    "People",
-    "MediaSources",
-    "MediaStreams",
-    "Chapters",
-    "ExternalUrls",
-    "RemoteTrailers",
-    "Genres",
-    "GenreItems",
-    "Studios",
-    "Tags",
-    "TagItems",
-    "LockedFields",
-    "Bitrate",
-    "RealFrameRate",
-    "HasSubtitles",
-    "MediaSourceCount",
-    "MimeType",
-];
-
-/// Returns `true` when the lite `MediaItemRow` projection supplies all fields
-/// requested by `projection` and `fields` for every supported media type.
-pub(crate) fn can_use_lite_projection_for(
-    projection: ItemProjection,
+fn person_list_fields(
     fields: Option<&str>,
-) -> bool {
-    const CHECKED_TYPES: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
-    CHECKED_TYPES.iter().all(|item_type| {
-        let allowed = projection_keys(projection, fields, item_type, true);
-        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
-    })
+    enable_images: Option<bool>,
+    skip_total_count: bool,
+) -> emby_db::repo::people::PersonListFields {
+    let keys = projection_keys(ItemProjection::Person, fields, "Person", false);
+    emby_db::repo::people::PersonListFields {
+        provider_ids: keys.contains("ProviderIds"),
+        external_urls: keys.contains("ExternalUrls"),
+        skip_images: enable_images == Some(false),
+        skip_total_count,
+    }
 }
 
 impl<'a> ItemListOptions<'a> {
-    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
-    /// fields across media types.
-    pub(crate) fn can_use_lite_projection(&self) -> bool {
-        can_use_lite_projection_for(self.projection, self.fields)
+    // An empty image projection can still require empty arrays on the wire.
+    // Keep the original options for serialization and skip the SQL payload.
+    fn load_images(&self) -> bool {
+        self.projection == ItemProjection::Detail
+            || (self.enable_images != Some(false)
+                && self.image_type_limit.is_none_or(|limit| limit > 0)
+                && self
+                    .enable_image_types
+                    .is_none_or(|types| types.split(',').any(|name| !name.trim().is_empty())))
     }
 
-    /// Returns `true` when the lite `MediaItemRow` projection covers the requested
-    /// `Episode` fields.
-    pub(crate) fn can_use_episode_lite_projection(&self) -> bool {
-        let allowed = projection_keys(self.projection, self.fields, "Episode", true);
-        !LITE_OMITTED_KEYS.iter().any(|key| allowed.contains(key))
+    pub(crate) fn media_fields(
+        &self,
+        query: Option<&emby_db::repo::items::ItemQuery>,
+    ) -> emby_db::repo::items::MediaItemFields {
+        media_fields_for_list(
+            self.projection,
+            self.fields,
+            self.enable_images,
+            self.load_images(),
+            query,
+        )
     }
 
     /// Converts media item rows into projected Emby JSON values, offloading
-    /// large pages off Tokio worker threads and reusing a preloaded parent
-    /// `Series` row to avoid redundant database lookups.
+    /// large pages off Tokio worker threads and reusing the visible parent
+    /// rows already loaded for this request.
     pub(crate) async fn finalize_rows(
         self,
         state: &Browse,
         rows: Vec<emby_db::models::MediaItemRow>,
         user_id: Uuid,
-        preloaded_series: Option<&emby_db::models::MediaItemRow>,
+        parents: &[std::sync::Arc<emby_db::repo::items::TvFolder>],
         access: &UserAccessContext,
         preloaded: Option<&ListUserData>,
     ) -> AppResult<Vec<Value>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let include_user_data = self.enable_user_data != Some(false);
+        let targets = (include_user_data && preloaded.is_none())
+            .then(|| ListEnrichmentTargets::from_rows(&rows, self.include_tv_counts));
         let mut items = rows_to_list_dtos_off_thread(
             state,
             rows,
@@ -135,17 +131,15 @@ impl<'a> ItemListOptions<'a> {
         .await?;
         let pool = &state.db;
         let policy = access.visibility_policy();
-        let include_user_data = self.enable_user_data != Some(false);
-        let targets = (include_user_data && preloaded.is_none())
-            .then(|| ListEnrichmentTargets::from_items(&items, self.include_tv_counts));
         let ((), loaded) = tokio::try_join!(
             attach_tv_folder_metadata_for_projection(
                 pool,
+                &state.media_cache,
                 &mut items,
                 self.projection,
                 self.fields,
-                self.enable_images,
-                preloaded_series,
+                Some(self.load_images()),
+                parents,
                 policy,
             ),
             async {
@@ -155,14 +149,17 @@ impl<'a> ItemListOptions<'a> {
                 }
             },
         )?;
-        if include_user_data {
-            let data = preloaded.or(loaded.as_ref());
-            attach_user_data_with_access(pool, &mut items, user_id, access.can_download, data)
-                .await?;
-            if self.include_tv_counts
-                && let Some(data) = data
-            {
-                apply_tv_counts(&mut items, &data.tv_counts);
+        if include_user_data && let Some(data) = preloaded.or(loaded.as_ref()) {
+            data.apply_to(&mut items, access.can_download);
+            if self.include_tv_counts {
+                if preloaded.is_some() && data.tv_counts.is_empty() {
+                    // A chart filtered on favorites or play count only needed
+                    // content state before slicing. Count just the page now.
+                    emby_catalog::tv_metadata::attach_tv_counts(pool, &mut items, user_id, policy)
+                        .await?;
+                } else {
+                    apply_tv_counts(&mut items, &data.tv_counts);
+                }
             }
         } else {
             for item in &mut items {
@@ -178,25 +175,6 @@ impl<'a> ItemListOptions<'a> {
             self.image_type_limit,
         ))
     }
-}
-
-/// Every cached home feed projects items for one viewer. Include the same
-/// visibility and download policy regardless of how the feed selected rows.
-fn feed_cache_key(
-    name: &str,
-    user_id: Uuid,
-    access: &UserAccessContext,
-    query: impl serde::Serialize,
-) -> AppResult<String> {
-    use sha2::Digest;
-    let scope = params::catalog_cache_key_fragment(access, None, false, None);
-    let bytes = serde_json::to_vec(&(scope, access.can_download, query)).map_err(|error| {
-        AppError::InternalError(format!("Cannot encode {name} cache key: {error}"))
-    })?;
-    Ok(format!(
-        "{name}:{user_id}:{}",
-        hex::encode(sha2::Sha256::digest(bytes))
-    ))
 }
 
 pub(crate) fn hash_id_list(ids: &[i64]) -> String {
@@ -274,4 +252,40 @@ fn encode(value: Value) -> AppResult<bytes::Bytes> {
     serde_json::to_vec(&value)
         .map(bytes::Bytes::from)
         .map_err(|error| AppError::InternalError(format!("Cannot encode media response: {error}")))
+}
+
+#[test]
+fn empty_image_selection_skips_both_item_and_parent_artwork() {
+    let options = ItemListOptions {
+        projection: ItemProjection::ShowBrowse,
+        fields: None,
+        enable_images: None,
+        enable_image_types: None,
+        image_type_limit: None,
+        enable_user_data: None,
+        include_tv_counts: false,
+    };
+    for (limit, types, enabled, expect) in [
+        (None, None, None, true),
+        (Some(0), Some("Primary"), Some(true), false),
+        (None, Some(" , "), None, false),
+        (Some(1), Some("Logo"), None, true),
+        (Some(1), Some("Primary"), Some(false), false),
+    ] {
+        let selected = ItemListOptions {
+            image_type_limit: limit,
+            enable_image_types: types,
+            enable_images: enabled,
+            ..options
+        };
+        assert_eq!(selected.load_images(), expect);
+        assert_eq!(selected.media_fields(None).images, expect);
+        assert!(!selected.media_fields(None).primary_image_only);
+        let ratio = ItemListOptions {
+            fields: Some("PrimaryImageAspectRatio"),
+            ..selected
+        }
+        .media_fields(None);
+        assert_eq!(ratio.primary_image_only, enabled != Some(false) && !expect);
+    }
 }

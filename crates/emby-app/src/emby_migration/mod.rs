@@ -580,7 +580,7 @@ pub async fn start_import_job(
             return;
         }
         let _ = created.send(Ok(()));
-        let handle = tokio::spawn(run_import_job(
+        let handle = crate::runtime::spawn_job(run_import_job(
             supervisor_state.clone(),
             source,
             request,

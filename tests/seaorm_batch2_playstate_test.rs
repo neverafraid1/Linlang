@@ -92,7 +92,14 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
     let library = insert_test_library(&pool, &name, "movies").await;
     let mut item = empty_media_insert(name.clone(), "Movie", library);
     item.path = Some(format!("/media/{name}.mkv"));
+    item.run_time_ticks = Some(1600);
     let movie = items::insert(&pool, &item).await.unwrap();
+    assert!(
+        playstate::get_with_runtime(&pool, user, movie)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let date: DateTime<Utc> = EMBY_TIME.parse().unwrap();
 
     // Seed both watch timestamps through the same binary binding as legacy imports.
@@ -104,6 +111,12 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         .unwrap();
     let before = playstate::get(&pool, user, movie).await.unwrap().unwrap();
     assert!(before.hide_from_resume);
+    let (progress, runtime) = playstate::get_with_runtime(&pool, user, movie)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.playback_position_ticks, 400);
+    assert_eq!(runtime, Some(1600));
     assert_eq!(before.last_played_date, Some(STORED_TIME.parse().unwrap()));
 
     let imported = playstate::ImportedUserItemData {
@@ -388,7 +401,8 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
 
     let libraries = [first, second];
     let types = [String::from("movie")];
-    let page = async |lite, rating, tags: Option<&[String]>| {
+    let basic = items::MediaItemFields::BASIC;
+    let page = async |fields, rating, tags: Option<&[String]>| {
         playstate::get_resume_item_page_projected(
             &pool,
             user,
@@ -400,12 +414,12 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
             true,
             0,
             10,
-            lite,
+            fields,
         )
         .await
         .unwrap()
     };
-    let imported = page(true, None, None).await;
+    let imported = page(basic, None, None).await;
     assert_eq!(imported.len(), 1);
     assert_eq!(imported[0].id, copy);
     playstate::update_from_user_data(&pool, user, movie, Some(550), None, None)
@@ -417,14 +431,14 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
         .clear_cached_statements()
         .await
         .unwrap();
-    let lite = page(true, None, None).await;
+    let lite = page(basic, None, None).await;
     assert_eq!(lite.len(), 1);
     let row = &lite[0];
     assert_eq!(row.id, movie);
     assert_eq!(row.media_streams, json!([]));
     assert_eq!(row.media_sources, json!([]));
     assert_eq!(row.run_time_ticks, Some(900));
-    assert_eq!(row.provider_ids, item.provider_ids);
+    assert_eq!(row.provider_ids, json!({}));
     assert_eq!(row.image_tags, json!({"Primary":"poster"}));
     assert_eq!(row.backdrop_image_tags, json!(["backdrop"]));
     assert_eq!(row.extra_data, json!({"entity": true, "version": true}));
@@ -445,7 +459,82 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     );
     check_resume_queries(&pool).await;
 
-    let full = page(false, None, None).await;
+    // Both copies expose the same content key. A detail read can use it
+    // without traversing the version and entity tables a second time.
+    assert_eq!(row.content_id, imported[0].content_id);
+    let progress = playstate::get_by_content_id(&pool, user, row.content_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.playback_position_ticks, 550);
+    assert!(
+        playstate::get_by_content_id(&pool, Uuid::new_v4(), row.content_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let capture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
+    let data = playstate::get_by_content_ids(&capture, user, vec![row.content_id, -1])
+        .await
+        .unwrap();
+    assert_eq!(data.len(), 1);
+    assert_eq!(data[&row.content_id].playback_position_ticks, 550);
+    assert!(
+        playstate::get_by_content_ids(&capture, Uuid::new_v4(), vec![row.content_id])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let batches: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT statement, custom_plans + generic_plans FROM pg_prepared_statements
+         WHERE statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(&capture)
+    .await
+    .unwrap();
+    assert_eq!(batches.len(), 1, "{batches:?}");
+    let (batch, executions) = &batches[0];
+    assert_eq!(*executions, 2);
+    assert!(
+        batch.contains("user_item_data") && batch.contains("content_id") && batch.contains("ANY("),
+        "{batch}"
+    );
+    assert!(
+        !batch.contains("JOIN")
+            && !batch.contains("media_versions")
+            && !batch.contains("media_entities"),
+        "{batch}"
+    );
+    capture.close().await;
+    let lookup: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement ILIKE '%user_item_data%' AND statement NOT ILIKE '%media_entities%'
+           AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !lookup.contains("JOIN") && !lookup.contains("media_versions"),
+        "{lookup}"
+    );
+
+    let with_ids = page(
+        items::MediaItemFields {
+            provider_ids: true,
+            ..basic
+        },
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(with_ids[0].provider_ids, item.provider_ids);
+    assert_eq!(with_ids[0].media_streams, json!([]));
+    assert_eq!(with_ids[0].media_sources, json!([]));
+    let full = page(Default::default(), None, None).await;
+    assert_eq!(full[0].provider_ids, item.provider_ids);
     assert_eq!(full.len(), 1);
     assert_eq!(full[0].id, movie);
     assert_eq!(full[0].media_streams, item.media_streams);
@@ -455,7 +544,7 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
         (Some(5), Some(family.as_slice()), vec![copy]),
         (Some(1), None, vec![]),
     ] {
-        let rows = page(true, rating, tags).await;
+        let rows = page(basic, rating, tags).await;
         assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
         let total = playstate::count_resume_items(
             &pool,
@@ -487,7 +576,7 @@ async fn playstate_heartbeat_guard_unplayed_import_protection_and_resume_index()
     )
     .await
     .unwrap();
-    let rows = page(true, None, None).await;
+    let rows = page(basic, None, None).await;
     assert_eq!(
         rows.iter().map(|row| row.id).collect::<Vec<_>>(),
         [next_id, movie]

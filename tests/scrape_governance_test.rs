@@ -13,12 +13,14 @@ use emby_metadata::provider::{
 use emby_scraping::execution::ScrapeMode;
 use emby_scraping::scraper::ScrapeRequest;
 use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
+use emby_scraping::search::item_library_options;
 use serde_json::{Value, json};
+use sqlx::Connection;
 use uuid::Uuid;
 
 use crate::common::{
     TestApp, empty_media_insert, insert_test_library, insert_test_series_and_episodes, test_pool,
-    unique_tmdb_id,
+    test_pool_with_size, unique_tmdb_id,
 };
 
 async fn history(pool: &PgPool, item_id: i64) -> Result<EntityScrapeState> {
@@ -428,7 +430,35 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
     tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (1, 0, 0));
-    let reopened = test_pool().await;
+    let reopened = test_pool_with_size(1).await;
+    reopened.acquire().await?.clear_cached_statements().await?;
+    let target = tracking::scrape_target(&reopened, id)
+        .await?
+        .context("scrape target")?;
+    assert_eq!(target.library_id, lib);
+    assert_eq!(target.item_type, "Movie");
+    assert!(!target.is_locked);
+    let options = item_library_options(&reopened, id)
+        .await?
+        .context("movie library options")?;
+    assert_eq!(options["ContentType"], "movies");
+    let reads: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE '%media_versions%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(&reopened)
+    .await?;
+    assert_eq!(reads.len(), 2);
+    for sql in reads {
+        for field in [
+            "catalog_entries",
+            "media_streams",
+            "media_sources",
+            "chapters",
+        ] {
+            assert!(!sql.contains(field), "scrape lookup fetched {field}");
+        }
+    }
     let due = tracking::list_due_scrape_queue_items(&reopened, 1000).await?;
     let saved = due
         .iter()
@@ -458,6 +488,7 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     let entity = items::entity_id_for_version(&pool, id)
         .await?
         .context("entity")?;
+    assert_eq!(target.entity_id, entity);
     for (attempt, minutes) in [5, 15, 60, 360, 1440].into_iter().enumerate() {
         let failed = history(&pool, id).await?;
         assert_eq!(
@@ -509,6 +540,8 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 0, 0));
     tracking::enqueue_scrape_queue_items(&pool, jobs).await?;
     libraries::delete(&pool, lib).await?;
+    assert!(tracking::scrape_target(&reopened, id).await?.is_none());
+    assert!(item_library_options(&reopened, id).await?.is_none());
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 0, 0));
     Ok(())
 }

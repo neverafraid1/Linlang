@@ -163,23 +163,27 @@ impl Accounts {
             .and_then(|key| key.user_id)
             .filter(|id| !id.is_nil())
             .or_else(|| stored.as_ref().and_then(|s| s.user_id));
-        let user =
-            if let Some(id) = owner {
-                Some(emby_db::repo::users::get_by_id(&self.db, id).await?.ok_or(
-                    if key.is_some() {
+        let user = if let Some(id) = owner {
+            Some(
+                emby_db::repo::users::access_profile(&self.db, id)
+                    .await?
+                    .ok_or(if key.is_some() {
                         TokenError::MissingKeyOwner
                     } else {
                         TokenError::MissingSessionOwner
-                    },
-                )?)
-            } else {
-                None
-            };
-        if user.as_ref().is_some_and(|user| user.is_disabled) {
+                    })?,
+            )
+        } else {
+            None
+        };
+        if user
+            .as_ref()
+            .is_some_and(|user| emby_db::repo::users::policy_is_disabled_flag(&user.policy))
+        {
             return Err(TokenError::UserDisabled);
         }
-        let admin =
-            (key.is_some() && owner.is_none()) || user.as_ref().is_some_and(super::is_admin);
+        let admin = (key.is_some() && owner.is_none())
+            || user.as_ref().is_some_and(|u| super::is_admin(&u.policy));
         let network = self.network_settings().await?;
         let mut request_device = device(network.is_behind_proxy, &network.local_networks);
         let raw_req_device_id = request_device.device_id.clone();
@@ -372,12 +376,12 @@ impl Accounts {
         if user_id.is_nil() {
             return Ok(auth.is_api_key && auth.is_admin);
         }
-        let user = emby_db::repo::users::get_by_id(&self.db, user_id).await?;
-        Ok(user.is_some_and(|u| {
-            !u.is_disabled
-                && super::is_admin(&u) == auth.is_admin
-                && user_policy_allows_device(&u.policy, allowed_device)
-                && user_policy_allows_device(&u.policy, device_id)
+        let policy = emby_db::repo::users::get_policy(&self.db, user_id).await?;
+        Ok(policy.is_some_and(|policy| {
+            !emby_db::repo::users::policy_is_disabled_flag(&policy)
+                && super::is_admin(&policy) == auth.is_admin
+                && user_policy_allows_device(&policy, allowed_device)
+                && user_policy_allows_device(&policy, device_id)
         }))
     }
 }

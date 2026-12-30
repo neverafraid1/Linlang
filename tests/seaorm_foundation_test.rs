@@ -529,14 +529,37 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
     )
     .await
     .unwrap();
+    let auth_pool = crate::common::test_pool_with_size(1).await;
+    let owner = users::access_profile(&auth_pool, uid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.name, format!("dev_u_{suffix}"));
+    assert!(!users::policy_is_disabled_flag(&owner.policy));
     assert_eq!(
-        sessions::get_by_token(&pool, &tok)
+        sessions::get_by_token(&auth_pool, &tok)
             .await
             .unwrap()
             .unwrap()
             .id,
         sess_id
     );
+    let reads:Vec<String> = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements WHERE
+            (statement LIKE 'SELECT % FROM "users" WHERE%' OR statement LIKE 'SELECT % FROM "sessions" INNER JOIN%')
+            AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    ).fetch_all(&auth_pool).await.unwrap();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    for read in reads {
+        for unused in [
+            "password_hash",
+            "configuration",
+            "capabilities",
+            "now_playing_item_id",
+        ] {
+            assert!(!read.contains(unused), "{read}");
+        }
+    }
     sessions::touch_batch(&pool, std::slice::from_ref(&sess_id))
         .await
         .unwrap();
@@ -549,10 +572,9 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
             .is_some()
     );
 
-    let removed = devices::change(&pool, &dev_id, devices::DeviceChange::Delete)
-        .await
-        .unwrap();
-    assert_eq!(removed.as_deref(), Some(dev_id.as_str()));
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    assert!(devices::delete_tx(&tx, &by_internal).await.unwrap());
+    tx.commit().await.unwrap();
     assert!(
         devices::find_by_identifier(&pool, &dev_id)
             .await
@@ -580,32 +602,24 @@ async fn devices_upsert_session_device_preserves_identity_and_merges_options() {
     )
     .await
     .unwrap();
-    let stale = row.internal_id.to_string();
+    // Use the actual previously resolved row to exercise a re-pair between lookup and write.
     assert!(
-        devices::change(
-            &pool,
-            &stale,
-            devices::DeviceChange::Rename(Some("Old name".into()))
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
-    assert!(
-        devices::change(&pool, &stale, devices::DeviceChange::Delete)
+        !devices::rename(&pool, row.internal_id, Some("Old name".into()))
             .await
             .unwrap()
-            .is_none()
     );
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    assert!(!devices::delete_tx(&tx, &row).await.unwrap());
+    tx.rollback().await.unwrap();
     let fresh = devices::find_by_identifier(&pool, &dev_id)
         .await
         .unwrap()
         .unwrap();
     assert_ne!(fresh.internal_id, row.internal_id);
     assert_eq!(fresh.custom_name, None);
-    devices::change(&pool, &dev_id, devices::DeviceChange::Delete)
-        .await
-        .unwrap();
+    let tx = emby_db::begin_tx(&pool).await.unwrap();
+    assert!(devices::delete_tx(&tx, &fresh).await.unwrap());
+    tx.commit().await.unwrap();
     let _ = users::delete(&pool, uid).await;
 }
 
@@ -1857,9 +1871,15 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         res_b.unwrap().expect("resume batch must not deadlock");
     }
 
-    let synced_movies = scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, None, false)
-        .await
-        .unwrap();
+    let synced_movies = scrobble::list_syncable_movies(
+        &pool,
+        uid,
+        &[lib_id],
+        Default::default(),
+        scrobble::SyncScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(synced_movies.len(), 6);
     assert!(synced_movies.iter().all(|m| m.played && m.play_count == 8));
     assert!(
@@ -2022,37 +2042,82 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
     let (ep_vid, _) = items::insert_migrated_item(&pool, &ep).await.unwrap();
 
     assert!(
-        scrobble::list_syncable_movies(&pool, uid, &[lib_id], Some(-1), None, false)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let pg_only = scrobble::list_syncable_movies(&pool, uid, &[lib_id], Some(5), None, false)
+        scrobble::list_syncable_movies(
+            &pool,
+            uid,
+            &[lib_id],
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: Some(-1),
+                ..Default::default()
+            },
+            scrobble::SyncScope::All
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .is_empty()
+    );
+    let pg_only = scrobble::list_syncable_movies(
+        &pool,
+        uid,
+        &[lib_id],
+        emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: Some(5),
+            ..Default::default()
+        },
+        scrobble::SyncScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pg_only.iter().map(|m| m.version_id).collect::<Vec<_>>(),
         vec![pg_vid]
     );
     assert!(
-        scrobble::list_syncable_episodes(&pool, uid, &[lib_id], Some(5), None, false)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    let ep_allowed = scrobble::list_syncable_episodes(&pool, uid, &[lib_id], Some(8), None, false)
+        scrobble::list_syncable_episodes(
+            &pool,
+            uid,
+            &[lib_id],
+            emby_db::repo::VisibilityPolicy {
+                parental_rating_limit: Some(5),
+                ..Default::default()
+            },
+            scrobble::SyncScope::All
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .is_empty()
+    );
+    let ep_allowed = scrobble::list_syncable_episodes(
+        &pool,
+        uid,
+        &[lib_id],
+        emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: Some(8),
+            ..Default::default()
+        },
+        scrobble::SyncScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         ep_allowed.iter().map(|e| e.version_id).collect::<Vec<_>>(),
         vec![ep_vid]
     );
 
     let anime_tags = vec!["anime".to_string()];
-    let inclusive_movies =
-        scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, Some(&anime_tags), true)
-            .await
-            .unwrap();
+    let inclusive_movies = scrobble::list_syncable_movies(
+        &pool,
+        uid,
+        &[lib_id],
+        emby_db::repo::VisibilityPolicy {
+            blocked_tags: Some(&anime_tags),
+            tag_blocking_mode_inclusive: true,
+            ..Default::default()
+        },
+        scrobble::SyncScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         inclusive_movies
             .iter()
@@ -2060,10 +2125,19 @@ async fn seaorm_sqlstate_visibility_policy_and_udk_locked_orm_contracts() {
             .collect::<Vec<_>>(),
         vec![pg_vid]
     );
-    let exclusive_movies =
-        scrobble::list_syncable_movies(&pool, uid, &[lib_id], None, Some(&anime_tags), false)
-            .await
-            .unwrap();
+    let exclusive_movies = scrobble::list_syncable_movies(
+        &pool,
+        uid,
+        &[lib_id],
+        emby_db::repo::VisibilityPolicy {
+            blocked_tags: Some(&anime_tags),
+            tag_blocking_mode_inclusive: false,
+            ..Default::default()
+        },
+        scrobble::SyncScope::All,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         exclusive_movies
             .iter()

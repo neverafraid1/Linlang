@@ -153,10 +153,10 @@ pub(in crate::browse::items) async fn collection_child_items(
     }
     query.collection_id = Some(collection_id);
     query.user_id = Some(viewer_user_id);
-    query.lite_projection = options.can_use_lite_projection();
+    query.fields = options.media_fields(Some(&query));
     let result = emby_db::repo::items::query_items(pool, &query).await?;
     let items = options
-        .finalize_rows(state, result.items, viewer_user_id, None, access, None)
+        .finalize_rows(state, result.items, viewer_user_id, &[], access, None)
         .await?;
     Ok((items, result.total_count as i32))
 }

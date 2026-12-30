@@ -1,55 +1,136 @@
-use super::{
-    LOCAL_SESSION_CACHE_LIMIT, SessionCache, prune_local_session_cache, session_cache_key,
-};
+use super::{LOCAL_SESSION_CACHE_LIMIT, SessionCache, TimedSession, prune_local_session_cache};
 use uuid::Uuid;
-
-#[test]
-fn session_cache_key_does_not_expose_the_access_token() {
-    let token = "sensitive-session-token";
-    let key = session_cache_key(token);
-    assert!(key.starts_with("session:"));
-    assert!(!key.contains(token));
-}
 
 #[test]
 fn local_session_cache_prunes_expired_entries_at_its_limit() {
     let sessions = dashmap::DashMap::new();
-    let expiry = dashmap::DashMap::new();
-    let expired_at = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let now = std::time::Instant::now();
     for index in 0..LOCAL_SESSION_CACHE_LIMIT {
-        let token = format!("expired-{index}");
         sessions.insert(
-            token.clone(),
+            index,
+            TimedSession {
+                session: SessionCache {
+                    session_id: index.to_string(),
+                    user_id: Uuid::nil(),
+                    user_name: None,
+                    device_id: "device".into(),
+                    is_admin: false,
+                    is_api_key: false,
+                    client_name: None,
+                    device_name: None,
+                },
+                expires_at: if index == 0 {
+                    now + std::time::Duration::from_secs(600)
+                } else {
+                    now
+                },
+            },
+        );
+    }
+    prune_local_session_cache(&sessions);
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions.contains_key(&0));
+}
+
+pub(super) fn socket_auth(
+    user_id: Uuid,
+    session: &str,
+    device: &str,
+) -> crate::authentication::AuthenticatedUser {
+    crate::authentication::AuthenticatedUser {
+        user_id,
+        user_name: None,
+        device_id: device.into(),
+        token: format!("token-{session}"),
+        is_admin: false,
+        is_api_key: false,
+        client_name: None,
+        session_id: session.into(),
+    }
+}
+
+#[tokio::test]
+async fn device_revocation_follows_both_socket_and_session_after_token_expiry() {
+    use tokio::sync::broadcast::error::TryRecvError;
+    let cache = test_state().session_cache;
+    let user = Uuid::new_v4();
+    let a = socket_auth(user, "a", "phone");
+    let b = socket_auth(user, "b", "tv");
+    let mut primary = cache.register_ws_connection("a".into(), &a, "tv").1;
+    let mut alias = cache
+        .register_ws_connection("b:phone".into(), &b, "phone")
+        .1;
+    let mut unrelated = cache.register_ws_connection("b".into(), &b, "tv").1;
+    cache.remove_cached_device_sessions("phone");
+    assert_eq!(primary.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(alias.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(unrelated.try_recv(), Err(TryRecvError::Empty));
+    cache.remove_cached_user_sessions(user);
+    assert_eq!(unrelated.try_recv(), Err(TryRecvError::Closed));
+}
+
+#[tokio::test]
+async fn session_expiry_closes_every_owned_socket_without_matching_similar_ids() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let cache = test_state().session_cache;
+    let user = Uuid::new_v4();
+    let register = |id, key: &str| {
+        cache
+            .register_ws_connection(key.into(), &socket_auth(user, id, "device"), "device")
+            .1
+    };
+    let mut expired = [
+        register("s1", "s1"),
+        register("s1", "s1:tv:room"),
+        register("s1", "log-stream:s1:a"),
+        register("s2", "log-stream:s2:b"),
+    ];
+    let mut live = ["s10", "s10:s1", "log-stream:s10:c"].map(|key| register("s10", key));
+    cache
+        .evict_cached_sessions_by_ids(&["s1".into(), "s2".into()])
+        .await;
+    for rx in &mut expired {
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    }
+    let mut other = register("s11", "log-stream:s11:d");
+    cache.evict_user_sessions_except(user, Some("s10")).await;
+    assert_eq!(other.try_recv(), Err(TryRecvError::Closed));
+    for rx in &mut live {
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[tokio::test]
+async fn device_revocation_rejects_stale_flags_and_evicts_api_key_aliases() {
+    let cache = test_state().session_cache;
+    let before = cache.auth_cache_epoch();
+    cache.cache_device_disabled("tv".to_owned(), false).await;
+    cache
+        .cache_api_key_session(
+            "key".to_owned(),
+            "tv".to_owned(),
             SessionCache {
-                session_id: token.clone(),
-                user_id: Uuid::nil(),
+                session_id: "s".into(),
+                user_id: Uuid::new_v4(),
                 user_name: None,
-                device_id: "device".into(),
+                device_id: "tv-canonical".into(),
                 is_admin: false,
-                is_api_key: false,
+                is_api_key: true,
                 client_name: None,
                 device_name: None,
             },
-        );
-        expiry.insert(token, expired_at);
-    }
-    prune_local_session_cache(&sessions, &expiry);
-    sessions.insert(
-        "fresh".into(),
-        SessionCache {
-            session_id: "fresh".into(),
-            user_id: Uuid::nil(),
-            user_name: None,
-            device_id: "device".into(),
-            is_admin: false,
-            is_api_key: false,
-            client_name: None,
-            device_name: None,
-        },
-    );
-
-    assert_eq!(sessions.len(), 1);
-    assert!(sessions.contains_key("fresh"));
+        )
+        .await;
+    assert!(cache.cached_api_key_session("key", "tv").await.is_some());
+    cache.remove_cached_device_sessions("tv");
+    cache.remove_cached_device_disabled("tv").await;
+    cache.cache_device_disabled("tv".to_owned(), true).await;
+    cache
+        .cache_device_disabled_if_current("tv".to_owned(), false, before)
+        .await;
+    assert_eq!(cache.cached_device_disabled("tv").await, Some(true));
+    assert!(cache.cached_api_key_session("key", "tv").await.is_none());
 }
 
 #[tokio::test]
@@ -227,7 +308,7 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     );
 
     let before_global_invalidation = reader.authorization.global_cache_epoch();
-    state.caches().invalidate_all_caches().await.unwrap();
+    state.caches().invalidate_all_caches().await;
     assert!(reader.authorization.global_cache_epoch() > before_global_invalidation);
     reader
         .authorization
@@ -312,8 +393,7 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
     let before_device_evict = state.session_cache.auth_cache_epoch();
     state
         .session_cache
-        .remove_cached_device_sessions("apple-tv")
-        .await;
+        .remove_cached_device_sessions("apple-tv");
     assert!(state.session_cache.auth_cache_epoch() > before_device_evict);
     state
         .session_cache
@@ -393,10 +473,7 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
     );
 
     let before_user_evict = state.session_cache.auth_cache_epoch();
-    state
-        .session_cache
-        .remove_cached_user_sessions(user_a)
-        .await;
+    state.session_cache.remove_cached_user_sessions(user_a);
     assert!(state.session_cache.auth_cache_epoch() > before_user_evict);
 
     // User authorization invalidation bumps auth_cache_epoch and rejects stale policy fills.

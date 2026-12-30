@@ -7,12 +7,11 @@ use emby_db::repo::taxonomy::{GenreRow, TaxonomyKind, VisibleTaxonomyValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::parse_emby_query_user_id;
-use crate::browse::params::{catalog_cache_key_fragment, empty_items_value, favorite_filter};
+use crate::browse::params::{empty_items_value, favorite_filter};
 use crate::resource_ids::parse_optional_parent_id;
 use emby_catalog::taxonomy::{
     VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item, genre_primary_tags, taxonomy_detail_item,
@@ -20,12 +19,10 @@ use emby_catalog::taxonomy::{
 };
 use emby_catalog::{
     people::{PersonRecord, person_record_from_stored, person_record_to_dto},
-    projection::{ItemProjection, project_item_dto},
+    projection::{ItemProjection, apply_image_options_to_values, project_item_dto},
     user_data::{attach_user_data, default_user_data_json, default_user_data_with_favorite},
 };
 use uuid::Uuid;
-
-const PERSON_TAXONOMY_CACHE_TTL: Duration = Duration::from_secs(300);
 
 fn optional_bool_ci<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
 where
@@ -85,6 +82,18 @@ pub struct TaxonomyQuery {
         deserialize_with = "optional_bool_ci"
     )]
     enable_total_record_count: Option<bool>,
+    #[serde(
+        alias = "enableUserData",
+        alias = "enableuserdata",
+        deserialize_with = "optional_bool_ci"
+    )]
+    enable_user_data: Option<bool>,
+    #[serde(
+        alias = "enableImages",
+        alias = "enableimages",
+        deserialize_with = "optional_bool_ci"
+    )]
+    enable_images: Option<bool>,
 }
 
 fn taxonomy_item(kind: &str, name: &str, server_id: &str, include_user_data: bool) -> Value {
@@ -175,111 +184,43 @@ async fn taxonomy_values_for_query(
     auth: &AuthenticatedUser,
     kind: TaxonomyKind,
 ) -> AppResult<Vec<String>> {
-    let cache_kind = match kind {
-        TaxonomyKind::Genres => "genres",
-        TaxonomyKind::Studios => "studios",
-        TaxonomyKind::People => "people",
-    };
     let user_id = taxonomy_user_id(auth, q.user_id.as_deref())?;
     let resolved = resolve_taxonomy_scope(state, user_id, q).await?;
     if resolved.force_empty {
         return Ok(Vec::new());
     }
     let recursive = q.recursive.unwrap_or(true);
-    if !state.media_cache.has_store() || resolved.scoped_entity_ids.is_some() {
-        return emby_db::repo::taxonomy::list_values_scoped(
-            &state.db,
-            kind,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            recursive,
-            resolved.access.parental_rating_limit,
-            resolved.access.policy_tags(),
-            resolved.access.policy_inclusive(),
-            resolved.scoped_entity_ids.as_deref(),
-        )
-        .await
-        .map_err(Into::into);
-    }
-    let scope = catalog_cache_key_fragment(
-        &resolved.access,
+    emby_db::repo::taxonomy::list_values_scoped(
+        &state.db,
+        kind,
+        VIDEO_ITEM_TYPES,
+        &resolved.access.visible_library_ids,
+        resolved.include_types.as_deref(),
         resolved.parent_id,
         recursive,
-        resolved.include_types.as_deref(),
-    );
-    // Genre and studio aggregation expands every matching JSONB metadata
-    // array. The resulting set is small, but the query is O(catalogue size),
-    // so cache the complete scoped value set before API paging/search is
-    // applied. This mirrors the existing cached People taxonomy path.
-    let cache_key = || format!("taxonomy-values:{cache_kind}:{scope}");
-    let mut value = state
-        .media_cache
-        .get_or_compute_media_read_json::<_, _, AppError>(
-            cache_key,
-            Duration::from_secs(30),
-            || async {
-                let values = emby_db::repo::taxonomy::list_values(
-                    &state.db,
-                    kind,
-                    VIDEO_ITEM_TYPES,
-                    &resolved.access.visible_library_ids,
-                    resolved.include_types.as_deref(),
-                    resolved.parent_id,
-                    recursive,
-                    resolved.access.parental_rating_limit,
-                    resolved.access.policy_tags(),
-                    resolved.access.policy_inclusive(),
-                )
-                .await?;
-                Ok(json!({ "Items": values }))
-            },
-        )
-        .await?;
-    serde_json::from_value(
-        value
-            .get_mut("Items")
-            .map(Value::take)
-            .ok_or_else(|| AppError::InternalError("Missing taxonomy items".into()))?,
+        resolved.access.parental_rating_limit,
+        resolved.access.policy_tags(),
+        resolved.access.policy_inclusive(),
+        resolved.scoped_entity_ids.as_deref(),
     )
-    .map_err(|err| AppError::InternalError(format!("Invalid cached taxonomy: {err}")))
+    .await
+    .map_err(Into::into)
 }
 
-/// Cache only the small spelling dictionary, scoped to visible titles. Detail
-/// chips carry spelling-dependent IDs, unlike the case-folded display list.
 pub(super) async fn visible_facet_spellings(
     state: &Browse,
     access: &emby_catalog::access::UserAccessContext,
     kind: TaxonomyKind,
 ) -> AppResult<Vec<String>> {
-    let fetch = || {
-        emby_db::repo::taxonomy::visible_facet_spellings(
-            &state.db,
-            kind,
-            VIDEO_ITEM_TYPES,
-            &access.visible_library_ids,
-            access.visibility_policy(),
-        )
-    };
-    if !state.media_cache.has_store() {
-        return Ok(fetch().await?);
-    }
-    let result = state
-        .media_cache
-        .get_or_compute_media_read_json::<_, _, AppError>(
-            || {
-                format!(
-                    "taxonomy-spellings:{kind:?}:{}",
-                    catalog_cache_key_fragment(access, None, true, None)
-                )
-            },
-            Duration::from_secs(30),
-            || async { Ok(json!(fetch().await?)) },
-        )
-        .await?;
-    serde_json::from_value(result)
-        .map_err(|err| AppError::InternalError(format!("Invalid cached facet spellings: {err}")))
+    emby_db::repo::taxonomy::visible_facet_spellings(
+        &state.db,
+        kind,
+        VIDEO_ITEM_TYPES,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
@@ -292,11 +233,17 @@ fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppRes
     Ok(policy_user_id)
 }
 
-fn has_explicit_query_user_id(query: &TaxonomyQuery) -> bool {
-    query
-        .user_id
-        .as_deref()
-        .is_some_and(|value| !value.is_empty())
+fn include_taxonomy_user_data(query: &TaxonomyQuery) -> bool {
+    query.enable_user_data != Some(false)
+        && query
+            .user_id
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+}
+
+fn taxonomy_page(mut items: Vec<Value>, total: usize, q: &TaxonomyQuery) -> Value {
+    apply_image_options_to_values(&mut items, q.enable_images, None, None);
+    json!({"Items": items, "TotalRecordCount": total})
 }
 
 fn taxonomy_result(
@@ -310,12 +257,9 @@ fn taxonomy_result(
     let items: Vec<Value> = page
         .items
         .iter()
-        .map(|name| taxonomy_item(kind, name, server_id, has_explicit_query_user_id(q)))
+        .map(|name| taxonomy_item(kind, name, server_id, include_taxonomy_user_data(q)))
         .collect();
-    json!({
-        "Items": items,
-        "TotalRecordCount": page.total,
-    })
+    taxonomy_page(items, page.total, q)
 }
 
 async fn genre_taxonomy_result(
@@ -329,22 +273,22 @@ async fn genre_taxonomy_result(
     // Generating a composite poster requires scanning candidate artwork and
     // decoding image files.  Do it only when that genre is opened/requested,
     // never in the latency-sensitive taxonomy listing.
-    let primary_tags =
-        genre_primary_tags(&state.db, records.iter().map(|record| record.id)).await?;
+    let primary_tags = if q.enable_images == Some(false) {
+        Default::default()
+    } else {
+        genre_primary_tags(&state.db, records.iter().map(|record| record.id)).await?
+    };
     let items = records
         .into_iter()
         .map(|record| {
             let mut item = genre_base_item(&state.server_id, &record, &primary_tags);
-            if has_explicit_query_user_id(q) {
+            if include_taxonomy_user_data(q) {
                 item["UserData"] = default_user_data_json();
             }
             item
         })
         .collect::<Vec<_>>();
-    Ok(json!({
-        "Items": items,
-        "TotalRecordCount": page.total,
-    }))
+    Ok(taxonomy_page(items, page.total, q))
 }
 
 async fn ensure_genre_rows(state: &Browse, names: &[String]) -> AppResult<Vec<GenreRow>> {
@@ -454,92 +398,6 @@ fn paged_taxonomy_values(
     }
 }
 
-async fn cached_fast_person_taxonomy_rows_page(
-    state: &Browse,
-    scope: impl FnOnce() -> String + Send + Sync,
-    visible_library_ids: &[i64],
-    descending: bool,
-    start: i64,
-    limit: i64,
-    include_total: bool,
-) -> AppResult<(Vec<PersonRow>, i64)> {
-    let scope = std::sync::LazyLock::new(scope);
-    let page_fut = async {
-        let page_cache_key = || {
-            format!(
-                "person-taxonomy-rows-page:{}:desc={descending}:start={start}:limit={limit}",
-                scope.as_str()
-            )
-        };
-        let page_value = state
-            .media_cache
-            .get_or_compute_media_read_json::<_, _, AppError>(
-                page_cache_key,
-                PERSON_TAXONOMY_CACHE_TTL,
-                || async {
-                    let rows = emby_db::repo::taxonomy::list_person_rows_page_fast(
-                        &state.db,
-                        visible_library_ids,
-                        descending,
-                        start,
-                        limit,
-                    )
-                    .await?;
-                    Ok(json!({ "Items": rows }))
-                },
-            )
-            .await?;
-        #[derive(Deserialize)]
-        struct Page {
-            #[serde(rename = "Items")]
-            items: Vec<PersonRow>,
-        }
-        serde_json::from_value::<Page>(page_value)
-            .map(|page| page.items)
-            .map_err(|err| AppError::InternalError(format!("Invalid cached person page: {err}")))
-    };
-    let total_fut = async {
-        let total_cache_key = || format!("person-taxonomy-total:{}", scope.as_str());
-        let total_value = state
-            .media_cache
-            .get_or_compute_media_read_json::<_, _, AppError>(
-                total_cache_key,
-                PERSON_TAXONOMY_CACHE_TTL,
-                || async {
-                    let total = emby_db::repo::taxonomy::count_person_taxonomy_fast(
-                        &state.db,
-                        visible_library_ids,
-                    )
-                    .await?;
-                    Ok(json!({ "TotalRecordCount": total }))
-                },
-            )
-            .await?;
-        total_value
-            .get("TotalRecordCount")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| AppError::InternalError("Invalid cached person count".into()))
-    };
-
-    if !include_total {
-        let rows = page_fut.await?;
-        return Ok((rows, 0));
-    }
-    if start > 0 || limit <= 500 {
-        return tokio::try_join!(page_fut, total_fut);
-    }
-
-    let rows = page_fut.await?;
-    let total = if (rows.len() as i64) < limit {
-        // Exhaustive first page on unbounded/wide limit: no additional visible
-        // people can exist beyond what was just returned.
-        rows.len() as i64
-    } else {
-        total_fut.await?
-    };
-    Ok((rows, total))
-}
-
 /// Page the high-cardinality People taxonomy in PostgreSQL. Other taxonomy
 /// kinds are intentionally kept on the small shared helper above, while an
 /// actor list can contain tens of thousands of names even when a client asks
@@ -564,6 +422,10 @@ async fn person_taxonomy_page_for_query(
     let start = q.start_index.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     let include_total = q.enable_total_record_count != Some(false);
+    if limit == 0 && !include_total {
+        return Ok((Vec::new(), 0));
+    }
+    let fields = super::person_list_fields(q.fields.as_deref(), q.enable_images, !include_total);
     if let Some(is_favorite) = favorite {
         // Favorites are identity-based and user-specific. Never cache them
         // as a shared, name-deduplicated taxonomy page.
@@ -589,85 +451,31 @@ async fn person_taxonomy_page_for_query(
             start,
             limit,
             include_total,
+            Some(fields),
         )
         .await?);
     }
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    let scope = || {
-        catalog_cache_key_fragment(
-            &resolved.access,
-            resolved.parent_id,
-            resolved.parent_id.is_none() || recursive,
-            resolved.include_types.as_deref(),
-        )
-    };
-    if emby_db::repo::taxonomy::can_use_fast_person_taxonomy(
+    let page = emby_db::repo::taxonomy::list_person_page_scoped(
+        &state.db,
         VIDEO_ITEM_TYPES,
+        &resolved.access.visible_library_ids,
         resolved.include_types.as_deref(),
         resolved.parent_id,
+        recursive,
         resolved.access.parental_rating_limit,
         resolved.access.policy_tags(),
+        resolved.access.policy_inclusive(),
         resolved.scoped_entity_ids.as_deref(),
         search,
-    ) {
-        return cached_fast_person_taxonomy_rows_page(
-            state,
-            scope,
-            &resolved.access.visible_library_ids,
-            descending,
-            start,
-            limit,
-            include_total,
-        )
-        .await;
-    }
-    let fetch_page = || async {
-        let page = emby_db::repo::taxonomy::list_person_page_scoped(
-            &state.db,
-            VIDEO_ITEM_TYPES,
-            &resolved.access.visible_library_ids,
-            resolved.include_types.as_deref(),
-            resolved.parent_id,
-            recursive,
-            resolved.access.parental_rating_limit,
-            resolved.access.policy_tags(),
-            resolved.access.policy_inclusive(),
-            resolved.scoped_entity_ids.as_deref(),
-            search,
-            enable_chinese_search,
-            descending,
-            start,
-            limit,
-        )
-        .await?;
-        Ok::<_, AppError>((page.items, page.total_count))
-    };
-    let (rows, total) = if !state.media_cache.has_store() || resolved.scoped_entity_ids.is_some() {
-        fetch_page().await?
-    } else {
-        // Cache the selected profiles, never a list of names to resolve again.
-        let key = || {
-            format!(
-                "person-taxonomy-profiles:{}:search={}:zh={enable_chinese_search}:desc={descending}:start={start}:limit={limit}",
-                scope(),
-                search.unwrap_or_default(),
-            )
-        };
-        let value = state
-            .media_cache
-            .get_or_compute_media_read_json::<_, _, AppError>(
-                key,
-                PERSON_TAXONOMY_CACHE_TTL,
-                || async {
-                    let page = fetch_page().await?;
-                    Ok(json!(page))
-                },
-            )
-            .await?;
-        serde_json::from_value(value)
-            .map_err(|err| AppError::InternalError(format!("Invalid cached person page: {err}")))?
-    };
-    Ok((rows, if include_total { total } else { 0 }))
+        enable_chinese_search,
+        descending,
+        start,
+        limit,
+        fields,
+    )
+    .await?;
+    Ok((page.items, if include_total { page.total_count } else { 0 }))
 }
 
 fn parse_csv_lowercase(value: &str) -> Option<Vec<String>> {
@@ -704,7 +512,7 @@ pub async fn get_genre(
         &state.db,
         &state.server_id,
         row,
-        has_explicit_query_user_id(&q),
+        include_taxonomy_user_data(&q),
     )
     .await?)
 }
@@ -717,7 +525,7 @@ pub async fn list_persons(
     let user_id = taxonomy_user_id(&auth, q.user_id.as_deref())?;
     let favorite = taxonomy_requested_is_favorite(&q);
     let (rows, total) = person_taxonomy_page_for_query(&state, &q, user_id, favorite).await?;
-    let include_user_data = has_explicit_query_user_id(&q);
+    let include_user_data = include_taxonomy_user_data(&q);
     let favorite_person_ids = if include_user_data && favorite.is_none() && !rows.is_empty() {
         let person_ids: Vec<i64> = rows.iter().map(|person| person.id).collect();
         emby_db::repo::people::favorite_ids(&state.db, user_id, &person_ids).await?
@@ -729,7 +537,12 @@ pub async fn list_persons(
     for row in rows {
         let person_id = row.id;
         let dto = person_record_to_dto(person_record_from_stored(row), server_id);
-        let mut item = project_item_dto(dto, ItemProjection::Person, q.fields.as_deref(), None);
+        let mut item = project_item_dto(
+            dto,
+            ItemProjection::Person,
+            q.fields.as_deref(),
+            q.enable_images,
+        );
         if include_user_data {
             item["UserData"] = default_user_data_with_favorite(
                 favorite.unwrap_or_else(|| favorite_person_ids.contains(&person_id)),
@@ -784,7 +597,7 @@ pub async fn get_person(
 ) -> AppResult<Value> {
     let found = visible_person(&state, &auth, &name, &q).await?;
     let mut person = person_record_to_dto(found.record, Some(&state.server_id));
-    if has_explicit_query_user_id(&q) {
+    if include_taxonomy_user_data(&q) {
         attach_user_data(state.catalog_access(), &mut person, found.user_id).await?;
     }
     let item = serde_json::to_value(person).map_err(|error| {
@@ -797,7 +610,7 @@ pub async fn get_person(
         &state.server_id,
         found.date_created,
         found.date_modified,
-        has_explicit_query_user_id(&q),
+        include_taxonomy_user_data(&q),
     ))
 }
 
@@ -836,7 +649,7 @@ pub async fn get_studio(
         &state.server_id,
         found.date_created,
         found.date_created,
-        has_explicit_query_user_id(&q),
+        include_taxonomy_user_data(&q),
     ))
 }
 

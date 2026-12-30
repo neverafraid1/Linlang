@@ -10,13 +10,10 @@ pub(super) use crate::browse::parent::apply_library_item_type;
 pub(super) use crate::browse::parent::{BoxSetParentScope, RootBrowseMode};
 pub(in crate::browse::items) use boxsets::*;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use emby_db::repo::items::ItemQuery;
 use serde_json::{Map, Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::dto::stable_tag;

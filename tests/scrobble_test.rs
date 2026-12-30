@@ -2031,9 +2031,8 @@ impl ImportFixture {
             &self.pool,
             self.user_id,
             &[self.library_id],
-            None,
-            None,
-            false,
+            Default::default(),
+            scrobble::SyncScope::All,
         )
         .await
         .unwrap()
@@ -2104,6 +2103,32 @@ async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
 #[ignore = "requires PostgreSQL"]
 async fn terminal_oauth_error_invalidates_pending_options_update() {
     let f = ImportFixture::new().await;
+    // Capture just the credential recheck on a dedicated connection.
+    let capture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(f.pool.connect_options().as_ref().clone());
+    let current = scrobble::request_credentials(&capture, f.user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.enabled);
+    assert_eq!(current.binding_version, f.binding);
+    let sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE '%user_scrobble_accounts%'
+           AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(&capture)
+    .await
+    .unwrap();
+    for field in [
+        "scrobble_excluded_libraries",
+        "last_activities",
+        "last_etags",
+        "last_error",
+    ] {
+        assert!(!sql.contains(field), "credential check fetched {field}");
+    }
     scrobble::disable_with_error(
         &f.pool,
         f.user_id,
@@ -2130,6 +2155,23 @@ async fn terminal_oauth_error_invalidates_pending_options_update() {
     assert!(!account.enabled);
     assert!(account.binding_version > f.binding);
     assert_eq!(account.last_error.as_deref(), Some("invalid_grant"));
+    let paused = scrobble::request_credentials(&capture, f.user_id, "trakt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!paused.enabled);
+    assert_eq!(paused.binding_version, account.binding_version);
+
+    // A disabled Linlang user is disconnected, even with a persisted binding.
+    emby_db::repo::users::update_policy(&f.pool, f.user_id, &json!({"IsDisabled": true}))
+        .await
+        .unwrap();
+    assert!(
+        scrobble::request_credentials(&capture, f.user_id, "trakt")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

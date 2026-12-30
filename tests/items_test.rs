@@ -1315,6 +1315,41 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         vec!["Ep 2", "Ep 3"],
         "StartItemId with secondary episode version ID must slice starting at Ep 2"
     );
+    assert_eq!(eps_from_v2["TotalRecordCount"], 2);
+
+    let show = format!("/Shows/{series_id}/Episodes");
+    for (options, total, expected) in [
+        (format!("StartItemId={ep2_v2}&StartIndex=1"), 2, ep3),
+        (format!("AdjacentTo={ep1}&StartIndex=2"), 3, ep1),
+        (format!("AdjacentTo={series_id}&StartIndex=2"), 3, ep3),
+        (format!("StartItemId={ep3}&AdjacentTo={ep2_v2}"), 1, ep3),
+        (
+            format!("StartItemId={ep2_v2}&SortBy=IndexNumber&SortOrder=Descending&StartIndex=1"),
+            2,
+            ep1,
+        ),
+        (
+            format!("AdjacentTo={ep2_v2}&EnableTotalRecordCount=false"),
+            0,
+            ep1,
+        ),
+    ] {
+        let url = format!("{show}?Limit=1&{options}");
+        let page = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(page["TotalRecordCount"], total, "{url} -> {page}");
+        assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            page["Items"][0]["Id"],
+            expected.to_string(),
+            "{url} -> {page}"
+        );
+    }
+    for options in ["StartIndex=2&Limit=1", "Limit=0"] {
+        let url = format!("{show}?StartItemId={ep2_v2}&{options}");
+        let page = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(page["TotalRecordCount"], 2, "{url} -> {page}");
+        assert_eq!(page["Items"], serde_json::json!([]));
+    }
 
     let episodes = format!("/Shows/{series_id}/Episodes?Ids={ep3},{ep2_v2},{ep1},{ep3}");
     for (options, total, expected) in [
@@ -1322,6 +1357,11 @@ async fn test_module10_items_browse_taxonomy_and_chinese_search_contracts() {
         (format!("StartIndex=1&ExcludeItemIds={ep2_v1}"), 2, ep1),
         (format!("StartItemId={ep2_v1}&StartIndex=1"), 2, ep1),
         (format!("AdjacentTo={ep2_v1}&StartIndex=1"), 3, ep3),
+        (
+            format!("StartItemId={ep2_v1}&ExcludeItemIds={ep2_v1}&StartIndex=1"),
+            2,
+            ep1,
+        ),
     ] {
         let url = format!("{episodes}&Limit=1&{options}");
         let page = item_response(app.get_auth(&url, &token)).await;
@@ -1517,6 +1557,37 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
             .unwrap()[0]
             .id;
 
+    emby_db::repo::images::upsert_owner_image(
+        &pool,
+        "Genre",
+        genre_id,
+        "Primary",
+        0,
+        &format!("/art/{genre_id}.jpg"),
+        "genre-art",
+        None,
+        None,
+        None,
+        "jpeg",
+    )
+    .await
+    .unwrap();
+    for enabled in [true, false, true] {
+        let page = item_response(app.get_auth(
+            &format!("/Genres?UserId={admin_id}&SearchTerm={genre_name}&EnableImages={enabled}"),
+            &token,
+        ))
+        .await;
+        let genre = &page["Items"][0];
+        assert_eq!(genre["Id"], genre_id.to_string());
+        if enabled {
+            assert_eq!(genre["ImageTags"]["Primary"], "genre-art");
+        } else {
+            assert!(genre.get("ImageTags").is_none());
+            assert!(genre.get("BackdropImageTags").is_none());
+        }
+    }
+
     // All 6 media-domain resources share `emby_public_media_id_seq` (`>= 10`) and never collide.
     let all_ids = [lib_id, movie_id, person_id, col_id, pl_id, genre_id];
     assert!(all_ids.iter().all(|&id| id >= 10));
@@ -1637,6 +1708,11 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
         .await
         .unwrap();
     assert_eq!(serve_avatar.status(), 200);
+    assert_eq!(serve_avatar.headers()["etag"], r#""avatar-tag-1""#);
+    assert_eq!(
+        serve_avatar.headers()["cache-control"],
+        "private, max-age=0, must-revalidate"
+    );
     assert_eq!(serve_avatar.bytes().await.unwrap().as_ref(), PNG_1X1);
     let lower = format!("/Users/{avatar_user_id}/Images/primary/0");
     let head = || {
@@ -1651,9 +1727,22 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
         present.headers()["content-length"],
         PNG_1X1.len().to_string()
     );
-    assert_eq!(present.headers()["etag"], "avatar-tag-1");
+    assert_eq!(present.headers()["etag"], r#""avatar-tag-1""#);
+    let revalidate = || {
+        app.get_auth(&format!("{lower}?Tag=avatar-tag-1"), &token)
+            .header("If-None-Match", r#""avatar-tag-1""#)
+            .send()
+    };
+    let unchanged = revalidate().await.unwrap();
+    assert_eq!(unchanged.status(), 304);
+    assert_eq!(unchanged.headers()["etag"], r#""avatar-tag-1""#);
+    assert_eq!(
+        unchanged.headers()["cache-control"],
+        "private, max-age=31536000, immutable"
+    );
     tokio::fs::remove_file(&avatar_path).await.unwrap();
     assert_eq!(head().await.unwrap().status(), 404);
+    assert_eq!(revalidate().await.unwrap().status(), 404);
     assert_eq!(
         app.get_auth(&lower, &token).send().await.unwrap().status(),
         404
@@ -1685,7 +1774,14 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
     )
     .await
     .unwrap();
-    assert_eq!(head().await.unwrap().headers()["etag"], "avatar-tag-2");
+    assert_eq!(head().await.unwrap().headers()["etag"], r#""avatar-tag-2""#);
+    let changed = revalidate().await.unwrap();
+    assert_eq!(changed.status(), 200);
+    assert_eq!(changed.headers()["etag"], r#""avatar-tag-2""#);
+    assert_eq!(
+        changed.headers()["cache-control"],
+        "private, max-age=0, must-revalidate"
+    );
 
     let del_user = app
         .delete(&format!("/Users/{avatar_user_id}"))
@@ -2523,7 +2619,7 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     .await
     .unwrap();
 
-    // Verify direct DB parity between query_episodes_lite and query_items.
+    // Verify direct DB parity between query_episode_page and query_items.
     let db_query = items::ItemQuery {
         item_type: Some("Episode".into()),
         series_id: Some(series_id),
@@ -2533,7 +2629,15 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
         collapse_media_versions: true,
         ..Default::default()
     };
-    let lite_res = items::query_episodes_lite(&pool, &db_query).await.unwrap();
+    let lite_res = items::query_episode_page(
+        &pool,
+        &items::ItemQuery {
+            fields: items::MediaItemFields::BASIC,
+            ..db_query.clone()
+        },
+    )
+    .await
+    .unwrap();
     let full_res = items::query_items(&pool, &db_query).await.unwrap();
     assert_eq!(lite_res.total_count, 4);
     assert_eq!(lite_res.total_count, full_res.total_count);
@@ -2593,6 +2697,27 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     assert_eq!(ep2["SeriesPrimaryImageTag"], "series-primary-tag");
     assert_eq!(ep2["ParentLogoImageTag"], "series-logo-tag");
     assert_eq!(ep2["ParentBackdropImageTags"], json!(["series-bd-1"]));
+    // Disabling images applies to the preloaded parent as well as the episodes.
+    let no_art = item_response(app.get_auth(
+        &format!(
+            "/Shows/{series_id}/Episodes?UserId={user_id}&Fields=Overview,PrimaryImageAspectRatio&EnableImages=false"
+        ),
+        &token,
+    ))
+    .await;
+    let plain = &no_art["Items"][1];
+    for key in ["Id", "SeriesName", "SeasonName", "Overview", "UserData"] {
+        assert_eq!(plain[key], ep2[key], "{key}");
+    }
+    for key in [
+        "ImageTags",
+        "BackdropImageTags",
+        "SeriesPrimaryImageTag",
+        "ParentLogoImageTag",
+        "ParentBackdropImageTags",
+    ] {
+        assert!(plain.get(key).is_none(), "{key}: {plain}");
+    }
     assert_eq!(ep2["UserData"]["Played"], false);
     assert_eq!(ep2["UserData"]["PlaybackPositionTicks"], 0);
     // STRM episode must preserve RunTimeTicks and PlayedPercentage on lite projection.
@@ -2688,6 +2813,22 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
             .as_f64()
             .is_some_and(|fps| (fps - 23.976).abs() < 0.01)
     );
+    for path in ["/Items".to_owned(), format!("/Users/{user_id}/Items")] {
+        let page = item_response(app.get_auth(
+            &format!("{path}?Recursive=true&IncludeItemTypes=Episode&Ids={ep_s1e2}&Fields=RealFrameRate&EnableImages=false"),
+            &token,
+        ))
+        .await;
+        let episode = &page["Items"][0];
+        assert_eq!(episode["Id"], ep_s1e2.to_string());
+        assert_eq!(
+            episode["RealFrameRate"], rich_ep2["RealFrameRate"],
+            "{path}"
+        );
+        for key in ["Bitrate", "MediaStreams", "MediaSources"] {
+            assert!(episode.get(key).is_none(), "{key} leaked into {path}");
+        }
+    }
 
     // 3. Cross-show SeasonId must attach Show B's artwork (never Show A's preloaded row),
     //    and a hidden-library SeasonId must return 404 (never act as an existence oracle).
@@ -2758,6 +2899,20 @@ async fn show_episodes_lite_fast_path_preserves_parity_and_rich_fields() {
     let restricted_token = app
         .authenticate_token(&restricted_name, &format!("dev-{restricted_name}"))
         .await;
+    // A visible episode does not grant access to a blocked season. The
+    // visible series remains, without reconstructing the season as a folder.
+    let parents =
+        item_response(app.get_auth(&format!("/Items/{ep_s1e2}/Ancestors"), &restricted_token))
+            .await;
+    assert_eq!(parents[0]["Id"], series_id.to_string());
+    let private_season = season1_id.to_string();
+    assert!(
+        !parents
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["Id"] == private_season || entry["Name"] == "Season 1" })
+    );
     for denied in [hidden_season_id, season1_id] {
         for url in [
             format!("/Shows/{series_id}/Episodes?SeasonId={denied}"),
@@ -2802,6 +2957,7 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
     use crate::common::{empty_media_insert, insert_test_library, unique_tmdb_id};
     use emby_db::repo::{items, libraries, users};
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -2847,6 +3003,58 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
     assert_eq!(initial["Items"][1]["Id"], ep2_id.to_string());
     assert_eq!(initial["Items"][1]["UserData"]["Played"], false);
 
+    let read_series = async || {
+        app.state
+            .media_cache
+            .tv_folders(&pool, &[series_id], true, Default::default())
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let cached_series = read_series().await;
+    assert_eq!(cached_series.name, series_insert.name);
+    assert!(Arc::ptr_eq(&cached_series, &read_series().await));
+
+    // One warm parent and two cold parents, repeated across the page.
+    // PostgreSQL counts executions as well as distinct prepared statements.
+    let mut parents = vec![series_id];
+    for n in 1..=2 {
+        let mut row = empty_media_insert(format!("Other {n} {name}"), "Series", library);
+        row.is_folder = true;
+        row.path = Some(format!("/media/{name}-{n}"));
+        row.provider_ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+        parents.push(items::insert(&pool, &row).await.unwrap());
+    }
+    let capture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
+    let batch = [parents[1], series_id, parents[2], parents[1], series_id];
+    for _ in 0..2 {
+        let rows = app
+            .state
+            .media_cache
+            .tv_folders(&capture, &batch, true, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), parents.len());
+        assert!(
+            parents
+                .iter()
+                .all(|id| rows.iter().any(|row| row.id == *id))
+        );
+        assert!(rows.iter().any(|row| Arc::ptr_eq(&cached_series, row)));
+        let queries: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT statement, custom_plans + generic_plans FROM pg_prepared_statements
+             WHERE statement LIKE '%media_versions%' AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_all(&capture).await.unwrap();
+        assert_eq!(queries.len(), 1, "{queries:?}");
+        assert!(queries[0].0.contains("ANY("), "{queries:?}");
+        assert_eq!(queries[0].1, 1, "{queries:?}");
+    }
+    capture.close().await;
+
     // Mutate ep1's overview directly in PostgreSQL (bypassing API invalidation) to prove
     // that the second request genuinely hits the in-process L1 encoded response cache.
     sqlx::query(
@@ -2863,7 +3071,7 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
         "warm L1 cache must serve the cached response before invalidation"
     );
 
-    // Marking ep1 played must immediately invalidate L1 + L2 and flip UserData.Played
+    // Marking ep1 played must immediately invalidate the local page and flip UserData.Played
     // (as well as revealing the fresh DB overview) on the very next call.
     let played_resp = app
         .post_auth(&format!("/Users/{user_id}/PlayedItems/{ep1_id}"), &token)
@@ -2879,6 +3087,21 @@ async fn show_episodes_cache_invalidates_on_playstate_and_metadata_updates() {
         "Out-of-band DB change"
     );
     assert_eq!(after_played["Items"][1]["UserData"]["Played"], false);
+    assert!(Arc::ptr_eq(&cached_series, &read_series().await));
+
+    let renamed = format!("Renamed Show {name}");
+    let rename_resp = app
+        .post_auth(&format!("/Items/{series_id}"), &token)
+        .json(&json!({ "Name": renamed }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_resp.status(), 204);
+    let after_rename: Value = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(after_rename["Items"][0]["SeriesName"], renamed);
+    let refreshed_series = read_series().await;
+    assert!(!Arc::ptr_eq(&cached_series, &refreshed_series));
+    assert_eq!(refreshed_series.name, renamed);
 
     // Updating ep1 metadata must immediately reflect the new name and overview.
     let update_resp = app
@@ -3248,6 +3471,15 @@ async fn playlist_edits_advance_the_detail_and_sort_revision() {
     assert_eq!(added["ItemAddedCount"], 1);
     let appended = read().await;
     assert_eq!(appended["ChildCount"], 2);
+    emby_db::repo::playstate::set_favorite(&pool, user, episodes[1], true)
+        .await
+        .unwrap();
+    let url = format!("{playlist}?UserId={user}");
+    let entries = item_response(app.get_auth(&url, &token)).await;
+    assert_eq!(entries["Items"][0]["UserData"]["IsFavorite"], false);
+    assert_eq!(entries["Items"][1]["UserData"]["IsFavorite"], true);
+    let lean = item_response(app.get_auth(&format!("{url}&EnableUserData=false"), &token)).await;
+    assert!(lean["Items"][1].get("UserData").is_none());
     assert_ne!(appended["Etag"], previous["Etag"]);
     assert_ne!(appended["DateModified"], previous["DateModified"]);
     previous = appended;

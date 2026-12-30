@@ -6,8 +6,8 @@ use chrono::Utc;
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::{
     DbResult, PgPool,
-    models::{LibraryRow, MediaItemRow},
-    repo::items::{CoverCandidate, ItemQuery},
+    models::LibraryRow,
+    repo::items::{CoverCandidate, ItemQuery, query_cover_artwork},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -112,11 +112,9 @@ async fn collect_physical_library_candidates(
         ..ItemQuery::default()
     };
 
-    let primary_rows = emby_db::repo::items::query_items(pool, &base_query)
-        .await?
-        .items;
+    let primary_rows = query_cover_artwork(pool, &base_query).await?;
     if !primary_rows.is_empty() {
-        return Ok(prioritize_artwork_entity_ids(primary_rows));
+        return Ok(prioritize_artwork(primary_rows));
     }
 
     // Fallback for non-Movie/Series physical libraries (e.g. home videos / music videos).
@@ -124,10 +122,9 @@ async fn collect_physical_library_candidates(
         item_types: Some(vec!["Video".into(), "MusicVideo".into()]),
         ..base_query
     };
-    let fallback_rows = emby_db::repo::items::query_items(pool, &fallback_query)
-        .await?
-        .items;
-    Ok(prioritize_artwork_entity_ids(fallback_rows))
+    Ok(prioritize_artwork(
+        query_cover_artwork(pool, &fallback_query).await?,
+    ))
 }
 
 async fn collect_virtual_library_candidates(
@@ -186,8 +183,7 @@ async fn collect_virtual_library_candidates(
         ..ItemQuery::default()
     };
 
-    let rows = emby_db::repo::items::query_items(pool, &query).await?.items;
-    Ok(prioritize_artwork_entity_ids(rows))
+    Ok(prioritize_artwork(query_cover_artwork(pool, &query).await?))
 }
 
 async fn collect_external_list_library_candidates(
@@ -258,31 +254,18 @@ pub(super) async fn order_hydrated_versions(
         CoverSelectionMode::Random => {}
     }
 
-    let ordered_rows = ranked
-        .into_iter()
-        .map(|(_, row)| (row.entity_id, row.image_tags, row.backdrop_image_tags));
-    Ok(prioritize_artwork(ordered_rows))
+    Ok(prioritize_artwork(
+        ranked
+            .into_iter()
+            .map(|(_, row)| (row.entity_id, row.has_artwork)),
+    ))
 }
 
-fn prioritize_artwork_entity_ids(rows: Vec<MediaItemRow>) -> Vec<i64> {
-    prioritize_artwork(
-        rows.into_iter()
-            .map(|row| (row.entity_id, row.image_tags, row.backdrop_image_tags)),
-    )
-}
-
-fn prioritize_artwork(
-    rows: impl Iterator<Item = (i64, serde_json::Value, serde_json::Value)>,
-) -> Vec<i64> {
+fn prioritize_artwork(rows: impl IntoIterator<Item = (i64, bool)>) -> Vec<i64> {
     let mut with_art = Vec::new();
     let mut without_art = Vec::new();
-    for (id, tags, backdrops) in rows {
-        if tags
-            .get("Primary")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|tag| !tag.is_empty())
-            || backdrops.as_array().is_some_and(|tags| !tags.is_empty())
-        {
+    for (id, has_artwork) in rows {
+        if has_artwork {
             with_art.push(id);
         } else {
             without_art.push(id);

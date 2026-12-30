@@ -324,8 +324,15 @@ impl<'a> ActivityLog<'a> {
         let item_name = if let Some(item) = loaded {
             activity_item_name(item)
         } else {
-            let Some(item) =
-                emby_db::repo::items::get_by_id_projected(self.db, item_id, true).await?
+            let Some(item) = emby_db::repo::items::get_by_id_projected(
+                self.db,
+                item_id,
+                emby_db::repo::items::MediaItemFields {
+                    images: false,
+                    ..emby_db::repo::items::MediaItemFields::BASIC
+                },
+            )
+            .await?
             else {
                 return Ok(None);
             };

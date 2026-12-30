@@ -5,6 +5,7 @@ use std::time::Duration;
 
 pub mod access;
 mod authorization_cache;
+mod cache_transitions;
 pub mod charts;
 pub mod collections;
 pub mod covers;
@@ -16,7 +17,6 @@ pub mod library_admin;
 pub mod lists;
 pub mod media;
 pub mod metadata;
-pub mod ordering;
 pub mod people;
 pub mod playlists;
 pub mod presentation;
@@ -38,37 +38,9 @@ pub struct CatalogCacheError(#[source] pub Box<dyn std::error::Error + Send + Sy
 
 #[async_trait::async_trait]
 pub trait CatalogCacheStore: Send + Sync {
-    async fn visible_libraries(&self, key: &str) -> Option<Vec<i64>>;
-    async fn get_json(&self, key: &str) -> Option<serde_json::Value>;
     async fn get_encoded_json(&self, key: &str) -> Option<bytes::Bytes>;
-    async fn set_json(&self, key: &str, value: &serde_json::Value, ttl: Duration);
-    async fn set_json_indexed(
-        &self,
-        key: &str,
-        value: &[i64],
-        ttl: Duration,
-        indexes: &[(&str, Duration)],
-    );
-    async fn set_encoded_indexed(
-        &self,
-        key: &str,
-        value: &[u8],
-        ttl: Duration,
-        indexes: &[(&str, Duration)],
-    );
-    async fn remove_from_set_critical(
-        &self,
-        key: &str,
-        member: &str,
-    ) -> Result<(), CatalogCacheError>;
-    async fn delete_critical(&self, key: &str) -> Result<(), CatalogCacheError>;
-    async fn delete_indexed_members_critical(
-        &self,
-        key: &str,
-        parents: &[&str],
-    ) -> Result<(), CatalogCacheError>;
-    async fn delete_indexed_members(&self, key: &str, parents: &[&str]);
-    async fn delete_indexed_members_batch(&self, keys: &[String], parents: &[&str]);
+    async fn set_encoded(&self, key: &str, bytes: &[u8], ttl: Duration);
+    async fn unlink_many(&self, keys: &[String]) -> Result<(), CatalogCacheError>;
 }
 
 #[derive(Clone, Copy, Debug)]

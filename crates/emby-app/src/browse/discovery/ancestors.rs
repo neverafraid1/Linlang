@@ -8,10 +8,55 @@ pub async fn get_item_ancestors(
     q: BrowseQuery,
 ) -> AppResult<Vec<Value>> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let item = require_item_access(state.catalog_access(), auth.user_id, uid).await?;
-    let rows = emby_db::repo::items::get_ancestors(&state.db, uid).await?;
-    let library = emby_db::repo::libraries::get_by_id(&state.db, item.library_id).await?;
-    let anchor = rows.last().unwrap_or(&item).clone();
+    let access = UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
+    let policy = access.visibility_policy();
+    let item = emby_db::repo::items::get_visible_by_ids_projected(
+        &state.db,
+        &[uid],
+        emby_db::repo::items::MediaItemFields {
+            images: false,
+            ..emby_db::repo::items::MediaItemFields::BASIC
+        },
+        policy,
+    )
+    .await?
+    .pop()
+    .filter(|row| access.visible_library_ids.contains(&row.library_id))
+    .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
+    let fields = emby_catalog::projection::media_fields_for(
+        ItemProjection::Ancestor,
+        q.fields.as_deref(),
+        q.enable_images,
+        None,
+    );
+    let mut rows = emby_db::repo::items::get_visible_ancestors_projected(
+        &state.db,
+        uid,
+        fields,
+        Some(item.library_id),
+        policy,
+    )
+    .await?;
+    // Keep only the connected chain down from a visible root. A lower
+    // season can itself expose its hidden series through SeriesName or Path.
+    // Never synthesize a missing parent's directory from the episode path.
+    if policy.is_restricted() {
+        let mut parent = None;
+        let mut keep = 0;
+        for row in rows.iter().rev() {
+            if row.parent_id != parent {
+                break;
+            }
+            parent = Some(row.id);
+            keep += 1;
+        }
+        rows.drain(..rows.len() - keep);
+        if rows.is_empty() && item.parent_id.is_some() {
+            return Ok(Vec::new());
+        }
+    }
+    let anchor = rows.last().unwrap_or(&item);
+    let (anchor_path, anchor_is_folder) = (anchor.path.clone(), anchor.is_folder);
 
     let items = rows_to_list_dtos_with_server_id(
         rows,
@@ -27,12 +72,14 @@ pub async fn get_item_ancestors(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
-    if let Some(lib) = library.as_ref() {
+    if anchor_path.is_some()
+        && let Some(lib) = emby_db::repo::libraries::get_by_id(&state.db, item.library_id).await?
+    {
         append_library_folder_ancestors(
             &mut items,
-            anchor.path.as_deref(),
-            anchor.is_folder,
-            lib,
+            anchor_path.as_deref(),
+            anchor_is_folder,
+            &lib,
             state.server_id.as_str(),
         );
     }

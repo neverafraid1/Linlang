@@ -1082,12 +1082,18 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
         "ChapterIndex": 0,
         "ImagePath": "/cache/chapters/ch0.jpg"
     })];
-    emby_db::repo::items::merge_chapter_images(&pool, item_id, &chapter_entries)
-        .await
-        .unwrap();
+    emby_db::repo::items::merge_chapter_images(
+        &pool,
+        item_id,
+        after_refresh.content_revision,
+        &chapter_entries,
+    )
+    .await
+    .unwrap();
     emby_db::repo::items::merge_intro_markers(
         &pool,
         item_id,
+        after_refresh.content_revision,
         Some((100_000_000, 900_000_000)),
         Some(24_000_000_000),
     )
@@ -1114,9 +1120,14 @@ async fn test_p0_data_safety_refresh_chapters_strm_and_task_triggers() {
     );
 
     // Running chapter image extraction again must keep all skip markers
-    emby_db::repo::items::merge_chapter_images(&pool, item_id, &chapter_entries)
-        .await
-        .unwrap();
+    emby_db::repo::items::merge_chapter_images(
+        &pool,
+        item_id,
+        after_refresh.content_revision,
+        &chapter_entries,
+    )
+    .await
+    .unwrap();
     let after_chapters_again = emby_db::repo::items::get_by_id(&pool, item_id)
         .await
         .unwrap()
@@ -1856,6 +1867,7 @@ async fn test_stage4_consolidation_regressions() {
     emby_db::repo::items::merge_intro_markers(
         &pool,
         movie_id,
+        movie_row.content_revision,
         Some((100_000_000, 950_000_000)),
         None,
     )

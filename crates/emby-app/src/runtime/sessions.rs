@@ -1,18 +1,14 @@
 use super::*;
+
+pub(super) struct TimedSession {
+    pub(super) session: SessionCache,
+    pub(super) expires_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct SessionRegistry {
-    pub(super) redis: Option<RedisCache>,
-    /// 活跃会话缓存: token -> SessionCache
-    pub(super) sessions: Arc<DashMap<String, SessionCache>>,
-
-    /// Redis-backed deployments still keep a very short local session layer.
-    /// This prevents one Redis round trip per HLS segment while bounding
-    /// cross-instance revocation propagation to a few seconds.
-    pub(super) session_local_expiry: Arc<DashMap<String, std::time::Instant>>,
-
-    /// Multi-device API-key session cache: (token, device_id) -> SessionCache
-    pub(super) api_key_sessions: Arc<DashMap<(String, String), SessionCache>>,
-    pub(super) api_key_session_local_expiry: Arc<DashMap<(String, String), std::time::Instant>>,
+    pub(super) sessions: Arc<DashMap<String, TimedSession>>,
+    pub(super) api_key_sessions: Arc<DashMap<(String, String), TimedSession>>,
 
     /// Monotonic epoch bumped at the start of any authorization or device-ban
     /// invalidation so racing cache fills never publish stale policy/device state.
@@ -53,50 +49,43 @@ impl SessionRegistry {
     /// The database revocation may omit stale local tokens. Retain only the
     /// current user's explicitly exempted session and its socket channels.
     pub async fn evict_user_sessions_except(&self, user_id: Uuid, keep_session_id: Option<&str>) {
-        let extra_tokens: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|entry| {
-                let cached = entry.value();
-                cached.user_id == user_id
-                    && !cached.is_api_key
-                    && !keep_session_id.is_some_and(|keep| cached.session_id == keep)
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-        for token in extra_tokens {
-            self.remove_cached_session(&token).await;
-        }
-        self.ws_connections.retain(|sid, conn| {
-            conn.user_id != user_id
-                || keep_session_id.is_some_and(|keep| {
-                    sid == keep
-                        || sid.starts_with(&format!("{keep}:"))
-                        || sid.starts_with(&format!("log-stream:{keep}:"))
-                })
-        });
+        self.revoke_sessions(
+            |session, _| {
+                session.user_id == user_id
+                    && !session.is_api_key
+                    && keep_session_id != Some(session.session_id.as_str())
+            },
+            |conn| conn.user_id == user_id && keep_session_id != Some(conn.session_id.as_str()),
+        );
     }
 
-    /// Cache a validated session locally and, when configured, in Redis for
-    /// other app instances. Sessions remain authoritative in PostgreSQL.
-    pub async fn cache_session(&self, token: String, session: SessionCache) {
-        self.cache_session_locally(token.clone(), session.clone());
-        if let Some(redis) = &self.redis {
-            let key = session_cache_key(&token);
-            let user_index = user_session_index_key(session.user_id);
-            let device_index = device_session_index_key(&session.device_id);
-            redis
-                .set_json_indexed(
-                    &key,
-                    &session,
-                    Duration::from_secs(600),
-                    &[
-                        (&user_index, Duration::from_secs(600)),
-                        (&device_index, Duration::from_secs(600)),
-                    ],
-                )
-                .await;
+    /// The session and its expiry are always published and evicted together.
+    fn publish_session<K: Clone + Eq + std::hash::Hash>(
+        &self,
+        sessions: &DashMap<K, TimedSession>,
+        key: K,
+        session: SessionCache,
+        expected_epoch: u64,
+    ) {
+        if self.auth_cache_epoch() != expected_epoch {
+            return;
         }
+        if !sessions.contains_key(&key) && sessions.len() >= LOCAL_SESSION_CACHE_LIMIT {
+            prune_local_session_cache(sessions);
+        }
+        // Check under the key's shard lock. Revocation first advances the epoch
+        // and then removes the key under the same lock, closing the fill race.
+        let entry = sessions.entry(key);
+        if self.auth_cache_epoch() == expected_epoch {
+            entry.insert(TimedSession {
+                session,
+                expires_at: Instant::now() + LOCAL_SESSION_TTL,
+            });
+        }
+    }
+
+    pub async fn cache_session(&self, token: String, session: SessionCache) {
+        self.publish_session(&self.sessions, token, session, self.auth_cache_epoch());
     }
 
     pub async fn cache_session_if_current(
@@ -105,138 +94,25 @@ impl SessionRegistry {
         session: SessionCache,
         expected_epoch: u64,
     ) {
-        if self.auth_cache_epoch() != expected_epoch {
-            return;
-        }
-        let user_id = session.user_id;
-        let session_device_id = session.device_id.clone();
-        self.cache_session(token.to_owned(), session).await;
-        if self.auth_cache_epoch() != expected_epoch {
-            self.sessions.remove(token);
-            self.session_local_expiry.remove(token);
-            if let Some(redis) = &self.redis {
-                let key = session_cache_key(token);
-                let _ = redis.delete_critical(&key).await;
-                let _ = redis
-                    .remove_from_set_critical(&user_session_index_key(user_id), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&session_device_id), &key)
-                    .await;
-            }
-        }
-    }
-
-    fn local_session_ttl(&self) -> Duration {
-        if self.redis.is_some() {
-            LOCAL_SHARED_SESSION_TTL
-        } else {
-            LOCAL_STANDALONE_SESSION_TTL
-        }
-    }
-
-    fn cache_session_locally(&self, token: String, session: SessionCache) {
-        if !self.sessions.contains_key(&token) && self.sessions.len() >= LOCAL_SESSION_CACHE_LIMIT {
-            prune_local_session_cache(&self.sessions, &self.session_local_expiry);
-        }
-        let expires_at = std::time::Instant::now() + self.local_session_ttl();
-        self.sessions.insert(token.clone(), session);
-        self.session_local_expiry.insert(token, expires_at);
+        self.publish_session(&self.sessions, token.to_owned(), session, expected_epoch);
     }
 
     pub async fn cached_session(&self, token: &str) -> Option<SessionCache> {
-        let now = std::time::Instant::now();
-        if let Some(redis) = &self.redis {
-            if self
-                .session_local_expiry
-                .get(token)
-                .is_some_and(|expiry| *expiry > now)
-                && let Some(session) = self.sessions.get(token)
-            {
-                return Some(session.clone());
-            }
-            let epoch = self.auth_cache_epoch();
-            match redis
-                .get_json::<SessionCache>(&session_cache_key(token))
-                .await
-            {
-                Ok(Some(session)) => {
-                    // A shared-cache hit should enter the same short-lived
-                    // process-local layer as a freshly validated session.
-                    // HLS clients request many adjacent segments; without the
-                    // expiry marker every segment would make another Redis
-                    // round trip even though the session was just read.
-                    if self.auth_cache_epoch() == epoch {
-                        self.cache_session_locally(token.to_string(), session.clone());
-                        if self.auth_cache_epoch() != epoch {
-                            self.sessions.remove(token);
-                            self.session_local_expiry.remove(token);
-                        }
-                    }
-                    return Some(session);
-                }
-                Ok(None) => {
-                    // Redis is the shared authority when configured. A miss
-                    // must invalidate a stale local copy after logout or a
-                    // cross-instance policy change.
-                    self.sessions.remove(token);
-                    self.session_local_expiry.remove(token);
-                    return None;
-                }
-                // When a shared cache is configured, a Redis failure means
-                // this process cannot know whether another instance revoked
-                // the session. Force the caller to validate PostgreSQL rather
-                // than accepting an indefinitely stale local entry.
-                Err(_) => {
-                    self.session_local_expiry.remove(token);
-                    return None;
-                }
-            }
-        }
-        if self
-            .session_local_expiry
-            .get(token)
-            .is_some_and(|expiry| *expiry > now)
-        {
-            return self.sessions.get(token).map(|session| session.clone());
-        }
-        self.sessions.remove(token);
-        self.session_local_expiry.remove(token);
-        None
+        live_session(&self.sessions, token)
     }
 
-    /// Cache a validated `(api_key, device_id)` session without overwriting
-    /// other devices sharing the same API key.
     pub async fn cache_api_key_session(
         &self,
         token: String,
         device_id: String,
         session: CachedSession,
     ) {
-        self.cache_api_key_session_locally(token.clone(), device_id.clone(), session.clone());
-        if let Some(redis) = &self.redis {
-            let key = api_key_session_cache_key(&token, &device_id);
-            let token_index = api_key_token_index_key(&token);
-            let user_index = user_session_index_key(session.user_id);
-            let session_device_index = device_session_index_key(&session.device_id);
-            let extra_device_index =
-                (device_id != session.device_id).then(|| device_session_index_key(&device_id));
-            let ttl = Duration::from_secs(600);
-            let mut indexes = [
-                (token_index.as_str(), ttl),
-                (user_index.as_str(), ttl),
-                (session_device_index.as_str(), ttl),
-                ("", ttl),
-            ];
-            let mut count = 3;
-            if let Some(ref lookup_device_index) = extra_device_index {
-                indexes[count].0 = lookup_device_index.as_str();
-                count += 1;
-            }
-            redis
-                .set_json_indexed(&key, &session, ttl, &indexes[..count])
-                .await;
-        }
+        self.publish_session(
+            &self.api_key_sessions,
+            (token, device_id),
+            session,
+            self.auth_cache_epoch(),
+        );
     }
 
     pub async fn cache_api_key_session_if_current(
@@ -246,53 +122,12 @@ impl SessionRegistry {
         session: SessionCache,
         expected_epoch: u64,
     ) {
-        if self.auth_cache_epoch() != expected_epoch {
-            return;
-        }
-        let user_id = session.user_id;
-        let session_device_id = session.device_id.clone();
-        self.cache_api_key_session(token.to_owned(), device_id.to_owned(), session)
-            .await;
-        if self.auth_cache_epoch() != expected_epoch {
-            let local_key = (token.to_owned(), device_id.to_owned());
-            self.api_key_sessions.remove(&local_key);
-            self.api_key_session_local_expiry.remove(&local_key);
-            if let Some(redis) = &self.redis {
-                let key = api_key_session_cache_key(token, device_id);
-                let _ = redis.delete_critical(&key).await;
-                let _ = redis
-                    .remove_from_set_critical(&api_key_token_index_key(token), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&user_session_index_key(user_id), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&session_device_id), &key)
-                    .await;
-                if device_id != session_device_id {
-                    let _ = redis
-                        .remove_from_set_critical(&device_session_index_key(device_id), &key)
-                        .await;
-                }
-            }
-        }
-    }
-
-    fn cache_api_key_session_locally(
-        &self,
-        token: String,
-        device_id: String,
-        session: SessionCache,
-    ) {
-        let key = (token, device_id);
-        if !self.api_key_sessions.contains_key(&key)
-            && self.api_key_sessions.len() >= LOCAL_SESSION_CACHE_LIMIT
-        {
-            prune_local_session_cache(&self.api_key_sessions, &self.api_key_session_local_expiry);
-        }
-        let expires_at = std::time::Instant::now() + self.local_session_ttl();
-        self.api_key_sessions.insert(key.clone(), session);
-        self.api_key_session_local_expiry.insert(key, expires_at);
+        self.publish_session(
+            &self.api_key_sessions,
+            (token.to_owned(), device_id.to_owned()),
+            session,
+            expected_epoch,
+        );
     }
 
     pub async fn cached_api_key_session(
@@ -300,81 +135,31 @@ impl SessionRegistry {
         token: &str,
         device_id: &str,
     ) -> Option<CachedSession> {
-        let now = std::time::Instant::now();
-        let local_key = (token.to_owned(), device_id.to_owned());
-        if let Some(redis) = &self.redis {
-            if self
-                .api_key_session_local_expiry
-                .get(&local_key)
-                .is_some_and(|expiry| *expiry > now)
-                && let Some(session) = self.api_key_sessions.get(&local_key)
-            {
-                return Some(session.clone());
-            }
-            let epoch = self.auth_cache_epoch();
-            match redis
-                .get_json::<SessionCache>(&api_key_session_cache_key(token, device_id))
-                .await
-            {
-                Ok(Some(session)) => {
-                    if self.auth_cache_epoch() == epoch {
-                        self.cache_api_key_session_locally(
-                            local_key.0.clone(),
-                            local_key.1.clone(),
-                            session.clone(),
-                        );
-                        if self.auth_cache_epoch() != epoch {
-                            self.api_key_sessions.remove(&local_key);
-                            self.api_key_session_local_expiry.remove(&local_key);
-                        }
-                    }
-                    return Some(session);
-                }
-                Ok(None) => {
-                    self.api_key_sessions.remove(&local_key);
-                    self.api_key_session_local_expiry.remove(&local_key);
-                    return None;
-                }
-                Err(_) => {
-                    self.api_key_session_local_expiry.remove(&local_key);
-                    return None;
-                }
-            }
-        }
-        if self
-            .api_key_session_local_expiry
-            .get(&local_key)
-            .is_some_and(|expiry| *expiry > now)
-        {
-            return self
-                .api_key_sessions
-                .get(&local_key)
-                .map(|session| session.clone());
-        }
-        self.api_key_sessions.remove(&local_key);
-        self.api_key_session_local_expiry.remove(&local_key);
-        None
+        live_session(
+            &self.api_key_sessions,
+            &(token.to_owned(), device_id.to_owned()),
+        )
     }
 
-    /// Registers an active WebSocket for `session_id` and returns its unique
-    /// connection ID plus the session-scoped broadcast receiver. Any previous
-    /// WebSocket on the same `session_id` has its sender dropped immediately.
+    /// The key routes messages. Revocation follows the authenticated owner,
+    /// even if the token has already expired from the local cache.
     pub fn register_ws_connection(
         &self,
-        session_id: String,
-        user_id: Uuid,
-        device_id: String,
-        token: &str,
+        routing_key: String,
+        auth: &crate::authentication::AuthenticatedUser,
+        device_id: &str,
     ) -> (u64, broadcast::Receiver<String>) {
         let connection_id = self.ws_connection_seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = broadcast::channel(64);
-        let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let token_hash = Sha256::digest(auth.token.as_bytes()).into();
         self.ws_connections.insert(
-            session_id,
+            routing_key,
             WsSessionConnection {
                 connection_id,
-                user_id,
-                device_id,
+                session_id: auth.session_id.clone(),
+                session_device_id: auth.device_id.clone(),
+                user_id: auth.user_id,
+                device_id: device_id.into(),
                 token_hash,
                 tx,
             },
@@ -391,208 +176,85 @@ impl SessionRegistry {
 
     pub async fn remove_cached_session(&self, token: &str) {
         self.advance_auth_cache_epoch();
-        let session = self.sessions.remove(token).map(|(_, session)| session);
-        self.session_local_expiry.remove(token);
-        if let Some(ref session) = session {
-            self.ws_connections.remove(&session.session_id);
-        }
-        let api_key_entries: Vec<((String, String), String)> = self
-            .api_key_sessions
-            .iter()
-            .filter(|entry| entry.key().0 == token)
-            .map(|entry| (entry.key().clone(), entry.value().session_id.clone()))
-            .collect();
-        for (key, session_id) in api_key_entries {
-            self.api_key_sessions.remove(&key);
-            self.api_key_session_local_expiry.remove(&key);
-            self.ws_connections.remove(&session_id);
-        }
+        self.sessions.remove(token);
+        self.api_key_sessions.retain(|(key, _), _| key != token);
         let token_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         self.ws_connections
             .retain(|_, conn| conn.token_hash != token_hash);
-        if let Some(redis) = &self.redis {
-            let key = session_cache_key(token);
-            let _ = redis.delete_critical(&key).await;
-            if let Some(session) = session {
-                let _ = redis
-                    .remove_from_set_critical(&user_session_index_key(session.user_id), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&session.device_id), &key)
-                    .await;
-            }
-            let _ = redis
-                .delete_indexed_members_critical(&api_key_token_index_key(token), &[])
-                .await;
-        }
     }
 
-    fn evict_local_sessions_where(&self, predicate: impl Fn(&SessionCache) -> bool) {
-        let tokens: Vec<(String, String)> = self
-            .sessions
-            .iter()
-            .filter(|entry| predicate(entry.value()))
-            .map(|entry| (entry.key().clone(), entry.value().session_id.clone()))
-            .collect();
-        for (token, session_id) in tokens {
-            self.sessions.remove(&token);
-            self.session_local_expiry.remove(&token);
-            self.ws_connections.remove(&session_id);
-        }
-        let api_keys: Vec<((String, String), String)> = self
-            .api_key_sessions
-            .iter()
-            .filter(|entry| predicate(entry.value()))
-            .map(|entry| (entry.key().clone(), entry.value().session_id.clone()))
-            .collect();
-        for (key, session_id) in api_keys {
-            self.api_key_sessions.remove(&key);
-            self.api_key_session_local_expiry.remove(&key);
-            self.ws_connections.remove(&session_id);
-        }
-    }
-
-    /// Evict cached sessions matching any of the given session IDs (used when
-    /// inactive sessions are timed out in PostgreSQL) and drop their WebSocket
-    /// channels so timed-out sessions cannot stay cached in memory.
-    pub async fn evict_cached_sessions_by_ids(&self, session_ids: &[String]) {
+    // An upgrade registers its receiver before revalidating the token. By the
+    // time the socket sweep starts, no fresh registration can reuse the revoked
+    // cached identity. An earlier registration is covered by the sweep.
+    fn revoke_sessions(
+        &self,
+        revoked: impl Fn(&SessionCache, &str) -> bool,
+        close: impl Fn(&WsSessionConnection) -> bool,
+    ) {
         self.advance_auth_cache_epoch();
+        self.sessions
+            .retain(|_, entry| !revoked(&entry.session, &entry.session.device_id));
+        self.api_key_sessions
+            .retain(|(_, lookup_id), entry| !revoked(&entry.session, lookup_id));
+        self.ws_connections.retain(|_, conn| !close(conn));
+    }
+
+    /// Session inactivity is settled in PostgreSQL before local eviction.
+    pub async fn evict_cached_sessions_by_ids(&self, session_ids: &[String]) {
         if session_ids.is_empty() {
             return;
         }
         let id_set: std::collections::HashSet<&str> =
             session_ids.iter().map(String::as_str).collect();
-        for sid in session_ids {
-            self.ws_connections.remove(sid);
-        }
-        let tokens: Vec<(String, SessionCache)> = self
-            .sessions
-            .iter()
-            .filter(|entry| id_set.contains(entry.value().session_id.as_str()))
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
-        for (token, _) in &tokens {
-            self.sessions.remove(token);
-            self.session_local_expiry.remove(token);
-        }
-        let api_keys: Vec<((String, String), SessionCache)> = self
-            .api_key_sessions
-            .iter()
-            .filter(|entry| id_set.contains(entry.value().session_id.as_str()))
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
-        for (key, _) in &api_keys {
-            self.api_key_sessions.remove(key);
-            self.api_key_session_local_expiry.remove(key);
-        }
-        if let Some(redis) = &self.redis {
-            for (token, session) in tokens {
-                let key = session_cache_key(&token);
-                let _ = redis.delete_critical(&key).await;
-                let _ = redis
-                    .remove_from_set_critical(&user_session_index_key(session.user_id), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&session.device_id), &key)
-                    .await;
-            }
-            for ((token, device_id), session) in api_keys {
-                let key = api_key_session_cache_key(&token, &device_id);
-                let _ = redis.delete_critical(&key).await;
-                let _ = redis
-                    .remove_from_set_critical(&api_key_token_index_key(&token), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&user_session_index_key(session.user_id), &key)
-                    .await;
-                let _ = redis
-                    .remove_from_set_critical(&device_session_index_key(&session.device_id), &key)
-                    .await;
-                if device_id != session.device_id {
-                    let _ = redis
-                        .remove_from_set_critical(&device_session_index_key(&device_id), &key)
-                        .await;
-                }
-            }
-        }
+        self.revoke_sessions(
+            |session, _| id_set.contains(session.session_id.as_str()),
+            |conn| id_set.contains(conn.session_id.as_str()),
+        );
     }
 
     fn clear_local(&self) {
         self.advance_auth_cache_epoch();
         self.sessions.clear();
-        self.session_local_expiry.clear();
         self.api_key_sessions.clear();
-        self.api_key_session_local_expiry.clear();
         self.ws_connections.clear();
         self.device_disabled.clear();
     }
 
-    /// Update cached username for a user's active sessions without disconnecting
-    /// live WebSockets; when Redis is configured, evict shared session entries
-    /// so sibling instances reload the new username cleanly.
     pub async fn refresh_cached_user_name(&self, user_id: Uuid, user_name: &str) {
-        let mut matched_tokens = Vec::new();
+        self.advance_auth_cache_epoch();
+        let rename = |entry: &mut TimedSession| {
+            if entry.session.user_id == user_id {
+                entry.session.user_name = Some(user_name.to_owned());
+            }
+        };
         for mut entry in self.sessions.iter_mut() {
-            if entry.value().user_id == user_id {
-                entry.value_mut().user_name = Some(user_name.to_owned());
-                matched_tokens.push(entry.key().clone());
-            }
+            rename(entry.value_mut());
         }
-        let mut matched_api_keys = Vec::new();
         for mut entry in self.api_key_sessions.iter_mut() {
-            if entry.value().user_id == user_id {
-                entry.value_mut().user_name = Some(user_name.to_owned());
-                matched_api_keys.push(entry.key().clone());
-            }
-        }
-        if let Some(redis) = &self.redis {
-            for token in matched_tokens {
-                self.session_local_expiry.remove(&token);
-            }
-            for key in matched_api_keys {
-                self.api_key_session_local_expiry.remove(&key);
-            }
-            let index_key = user_session_index_key(user_id);
-            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
+            rename(entry.value_mut());
         }
     }
 
-    pub async fn remove_cached_device_sessions(&self, device_id: &str) {
-        self.advance_auth_cache_epoch();
-        self.ws_connections
-            .retain(|_, conn| conn.device_id != device_id);
-        self.evict_local_sessions_where(|session| session.device_id == device_id);
-        if let Some(redis) = &self.redis {
-            let index_key = device_session_index_key(device_id);
-            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
-        }
+    pub fn remove_cached_device_sessions(&self, device_id: &str) {
+        self.revoke_sessions(
+            |session, lookup| session.device_id == device_id || lookup == device_id,
+            |conn| conn.session_device_id == device_id || conn.device_id == device_id,
+        );
     }
 
-    pub async fn remove_cached_user_sessions(&self, user_id: Uuid) {
-        self.advance_auth_cache_epoch();
-        self.ws_connections
-            .retain(|_, conn| conn.user_id != user_id);
-        self.evict_local_sessions_where(|session| session.user_id == user_id);
-        if let Some(redis) = &self.redis {
-            let index_key = user_session_index_key(user_id);
-            let _ = redis.delete_indexed_members_critical(&index_key, &[]).await;
-        }
+    pub fn remove_cached_user_sessions(&self, user_id: Uuid) {
+        self.revoke_sessions(
+            |session, _| session.user_id == user_id,
+            |conn| conn.user_id == user_id,
+        );
     }
 
     pub async fn cached_device_disabled(&self, device_id: &str) -> Option<bool> {
-        if let Some(redis) = &self.redis {
-            return redis
-                .get_json::<bool>(&format!("device-disabled:{device_id}"))
-                .await
-                .ok()
-                .flatten();
-        }
         self.device_disabled.get(device_id).map(|value| *value)
     }
 
     pub async fn cache_device_disabled(&self, device_id: String, disabled: bool) {
-        let epoch = self.auth_cache_epoch();
-        self.cache_device_disabled_if_current(device_id, disabled, epoch)
+        self.cache_device_disabled_if_current(device_id, disabled, self.auth_cache_epoch())
             .await;
     }
 
@@ -605,40 +267,22 @@ impl SessionRegistry {
         if self.auth_cache_epoch() != expected_epoch {
             return;
         }
-        if let Some(redis) = &self.redis {
-            let key = format!("device-disabled:{device_id}");
-            redis
-                .set_json(&key, &disabled, Duration::from_secs(300))
-                .await;
-            if self.auth_cache_epoch() != expected_epoch {
-                let _ = redis.delete_critical(&key).await;
-            }
-            return;
-        }
-        self.insert_device_disabled_locally(device_id.clone(), disabled);
-        if self.auth_cache_epoch() != expected_epoch {
-            self.device_disabled.remove(&device_id);
-        }
-    }
-
-    fn insert_device_disabled_locally(&self, device_id: String, disabled: bool) {
         if !self.device_disabled.contains_key(&device_id)
             && self.device_disabled.len() >= LOCAL_DEVICE_DISABLED_CACHE_LIMIT
         {
             self.device_disabled.clear();
         }
-        self.device_disabled.insert(device_id, disabled);
+        let entry = self.device_disabled.entry(device_id);
+        if self.auth_cache_epoch() == expected_epoch {
+            entry.insert(disabled);
+        }
     }
 
     pub async fn remove_cached_device_disabled(&self, device_id: &str) {
         self.advance_auth_cache_epoch();
         self.device_disabled.remove(device_id);
-        if let Some(redis) = &self.redis {
-            let _ = redis
-                .delete_critical(&format!("device-disabled:{device_id}"))
-                .await;
-        }
     }
+
     pub fn auth_cache_epoch(&self) -> u64 {
         self.auth_cache_epoch.load(Ordering::Acquire)
     }
@@ -648,59 +292,28 @@ impl SessionRegistry {
     }
 }
 
-pub(super) fn prune_local_session_cache<K>(
-    sessions: &DashMap<K, SessionCache>,
-    expiry: &DashMap<K, std::time::Instant>,
-) where
-    K: Eq + std::hash::Hash + Clone,
+fn live_session<K, Q>(sessions: &DashMap<K, TimedSession>, key: &Q) -> Option<SessionCache>
+where
+    K: Eq + std::hash::Hash + std::borrow::Borrow<Q>,
+    Q: Eq + std::hash::Hash + ?Sized,
 {
-    let now = std::time::Instant::now();
-    let expired = expiry
-        .iter()
-        .filter(|entry| *entry.value() <= now)
-        .map(|entry| entry.key().clone())
-        .collect::<Vec<_>>();
-    for expired_key in expired {
-        sessions.remove(&expired_key);
-        expiry.remove(&expired_key);
+    let entry = sessions.get(key)?;
+    if entry.expires_at > Instant::now() {
+        return Some(entry.session.clone());
     }
-    // Redis or PostgreSQL remains authoritative. This hard ceiling is
-    // preferable to retaining every historical device token forever on a
-    // long-running, public installation.
+    drop(entry);
+    sessions.remove_if(key, |_, current| current.expires_at <= Instant::now());
+    None
+}
+
+pub(super) fn prune_local_session_cache<K: Eq + std::hash::Hash>(
+    sessions: &DashMap<K, TimedSession>,
+) {
+    let now = Instant::now();
+    sessions.retain(|_, entry| entry.expires_at > now);
     if sessions.len() >= LOCAL_SESSION_CACHE_LIMIT {
         sessions.clear();
-        expiry.clear();
     }
-}
-
-pub(super) fn session_cache_key(token: &str) -> String {
-    format!("session:{}", hex::encode(Sha256::digest(token.as_bytes())))
-}
-
-fn api_key_session_cache_key(token: &str, device_id: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    hasher.update([0]);
-    hasher.update(device_id.as_bytes());
-    format!("api-key-session:{}", hex::encode(hasher.finalize()))
-}
-
-fn api_key_token_index_key(token: &str) -> String {
-    format!(
-        "api-key-sessions:{}",
-        hex::encode(Sha256::digest(token.as_bytes()))
-    )
-}
-
-fn user_session_index_key(user_id: Uuid) -> String {
-    format!("user-sessions:{user_id}")
-}
-
-fn device_session_index_key(device_id: &str) -> String {
-    format!(
-        "device-sessions:{}",
-        hex::encode(Sha256::digest(device_id.as_bytes()))
-    )
 }
 
 impl ServiceFactory {
@@ -710,7 +323,6 @@ impl ServiceFactory {
             authorization: self.authorization.clone(),
             media_cache: self.media_cache.clone(),
             runtime_config: self.runtime_config.clone(),
-            redis: self.redis.clone(),
         }
     }
 }
@@ -720,20 +332,52 @@ pub struct CacheInvalidation {
     authorization: emby_catalog::AuthorizationCache,
     media_cache: emby_catalog::MediaReadCache,
     runtime_config: Arc<RuntimeConfigStore>,
-    redis: Option<RedisCache>,
 }
 impl CacheInvalidation {
-    pub async fn invalidate_all_caches(&self) -> Result<(), RedisCacheError> {
+    pub async fn invalidate_all_caches(&self) {
         self.session_cache.clear_local();
-        self.authorization
-            .invalidate_all(async {
-                self.media_cache.clear_local();
-                self.runtime_config.write().await.client_network = None;
-                if let Some(redis) = &self.redis {
-                    redis.delete_all_prefixed_critical().await?;
-                }
-                Ok(())
-            })
-            .await
+        self.authorization.invalidate_all();
+        self.media_cache.clear_local();
+        self.runtime_config.write().await.client_network = None;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn revocation_removes_credentials_before_visiting_registered_sockets() {
+    use super::tests::{socket_auth, test_state};
+    let cache = test_state().session_cache;
+    let user = Uuid::new_v4();
+    let auth = socket_auth(user, "sid", "phone");
+    let mut session = SessionCache {
+        session_id: auth.session_id.clone(),
+        user_id: user,
+        user_name: None,
+        device_id: auth.device_id.clone(),
+        is_admin: true,
+        is_api_key: false,
+        client_name: None,
+        device_name: None,
+    };
+    cache
+        .cache_session(auth.token.clone(), session.clone())
+        .await;
+    session.is_api_key = true;
+    cache
+        .cache_api_key_session("key".into(), "tv".into(), session)
+        .await;
+    let (_, mut rx) = cache.register_ws_connection("sid".into(), &auth, "phone");
+    cache.revoke_sessions(
+        |_, _| true,
+        |_| {
+            // A connection registering after this point rechecks against PostgreSQL.
+            assert!(cache.sessions.is_empty());
+            assert!(cache.api_key_sessions.is_empty());
+            true
+        },
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(broadcast::error::TryRecvError::Closed)
+    ));
 }

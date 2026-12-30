@@ -297,6 +297,26 @@ async fn hills_numeric_playback_stop_persists_resume_position() {
         Some(position_ticks)
     );
 
+    // A committed change must be observable even without an app-side purge.
+    emby_db::repo::playstate::set_hide_from_resume(&pool, user_id, item_id, true)
+        .await
+        .unwrap();
+    let hidden: Value = app
+        .get_auth(
+            &format!("/emby/Users/{user_id}/Items/Resume?Limit=10"),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hidden["Items"], json!([]));
+    assert_eq!(hidden["TotalRecordCount"], 0);
+
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&pool)

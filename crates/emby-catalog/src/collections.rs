@@ -384,7 +384,7 @@ mod boxset_projection_tests {
     #[tokio::test]
     async fn empty_membership_changes_leave_cached_pages_intact() {
         let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let authorization = crate::AuthorizationCache::new(None, std::sync::Arc::default());
+        let authorization = crate::AuthorizationCache::new(std::sync::Arc::default());
         let media_cache = crate::MediaReadCache::new(None);
         let actor = ListActor {
             service: AccessService {

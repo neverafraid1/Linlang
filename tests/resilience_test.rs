@@ -290,6 +290,27 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
     .await
     .unwrap();
 
+    // A technical update changes both the visible columns and membership
+    // of pages that did not contain this version when the page was cached.
+    let page = async |filter: &str| {
+        app.get_auth(
+            &format!("/Users/{user_id}/Items?ParentId={library_id}&Recursive=true&IncludeItemTypes=Movie&Limit=20{filter}"),
+            &token,
+        )
+        .send().await.unwrap().error_for_status().unwrap()
+        .json::<serde_json::Value>().await.unwrap()
+    };
+    let original = page("").await;
+    assert_eq!(original["Items"][0]["Id"], item_id.to_string());
+    assert_ne!(
+        original["Items"][0]["RunTimeTicks"],
+        json!(54_000_000_000_i64)
+    );
+    assert_eq!(original, page("").await);
+    let empty = page("&Is4K=true").await;
+    assert_eq!(empty["Items"], json!([]));
+    assert_eq!(empty, page("&Is4K=true").await);
+
     let resp = app
         .post(&format!("/Items/{item_id}/PlaybackInfo?UserId={user_id}"))
         .header("X-Emby-Token", &token)
@@ -309,6 +330,14 @@ async fn strm_playback_info_uses_mediainfo_sidecar_without_remote_probe() {
     assert_eq!(source["MediaStreams"][0]["Codec"], json!("hevc"));
     assert_eq!(source["MediaStreams"][0]["Width"], json!(3840));
     assert_eq!(source["MediaStreams"][1]["Codec"], json!("eac3"));
+
+    assert_eq!(
+        page("").await["Items"][0]["RunTimeTicks"],
+        json!(54_000_000_000_i64)
+    );
+    let four_k = page("&Is4K=true").await;
+    assert_eq!(four_k["Items"][0]["Id"], item_id.to_string());
+    assert_eq!(four_k["TotalRecordCount"], 1);
 
     // Verify the sidecar metadata was also persisted into PostgreSQL.
     let persisted = emby_db::repo::items::get_by_id(&pool, item_id)
@@ -944,7 +973,31 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
         sim_items[0]["UserData"].is_object(),
         "Similar items must include UserData"
     );
-    let _ = similar_series_id;
+    let similar_id = similar_series_id.to_string();
+    assert!(sim_items.iter().any(|v| v["Id"] == similar_id));
+    emby_db::repo::playstate::set_favorite(&pool, user_id, similar_series_id, true)
+        .await
+        .unwrap();
+    let changed: serde_json::Value = app
+        .get_auth(
+            &format!("/Items/{series_id}/Similar?UserId={user_id}&Limit=5"),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        changed["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["Id"] == similar_id && v["UserData"]["IsFavorite"] == true)
+    );
 
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
@@ -2040,6 +2093,34 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
         assert_eq!(get_names(&body), expected, "Sort query failed: {qs}");
     }
 
+    // Disabling artwork must not change the selection or other fields.
+    for enabled in [true, false, true] {
+        let body: serde_json::Value = app
+            .get(&format!(
+                "/Users/{user_id}/Items?ParentId={mv_lib_pub}&Recursive=true&IncludeItemTypes=Movie&SortBy=Name&EnableImages={enabled}"
+            ))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            get_names(&body),
+            ["Apple Title", "Middle Title", "Zebra Title"]
+        );
+        for key in ["ImageTags", "BackdropImageTags"] {
+            assert_eq!(
+                body["Items"][0].get(key).is_some(),
+                enabled,
+                "{key}: {body}"
+            );
+        }
+    }
+
     // IsFolder,SortName DESC puts Series before Movies
     let folder_mix: serde_json::Value = app
         .get(&format!(
@@ -2205,6 +2286,83 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
         .await
         .unwrap();
     assert_eq!(get_names(&s2_eps), vec!["Old Series S2E1"]);
+
+    // A nested episode changes both season and show ordering. The empty
+    // season still sorts using its own date, not a sibling's episode.
+    let mut seasons = Vec::new();
+    for (number, name, month) in [(3, "Season with episode", 1), (4, "Empty season", 3)] {
+        let season = emby_db::repo::items::insert(
+            &pool,
+            &emby_db::repo::items::MediaItemInsert {
+                name: name.into(),
+                item_type: "Season".into(),
+                library_id: tv_lib,
+                parent_id: Some(new_series),
+                series_id: Some(new_series),
+                index_number: Some(number),
+                is_folder: true,
+                is_synthetic: true,
+                date_created: chrono::Utc
+                    .with_ymd_and_hms(2025, month, 1, 0, 0, 0)
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        seasons.push(season);
+    }
+    emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Nested episode".into(),
+            item_type: "Episode".into(),
+            library_id: tv_lib,
+            parent_id: Some(seasons[0]),
+            season_id: Some(seasons[0]),
+            series_id: Some(new_series),
+            index_number: Some(1),
+            parent_index_number: Some(3),
+            path: Some(format!("/media/sort_tv_{suffix}/ns_s03e01.mkv")),
+            date_created: chrono::Utc.with_ymd_and_hms(2025, 4, 1, 0, 0, 0).unwrap(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let series_order = vec!["Newer Series Static", "Older Series Updated"];
+    let scope = format!("ParentId={tv_lib_pub}&");
+    for (parent, kind, expected) in [
+        (
+            scope.as_str(),
+            "Season",
+            vec!["Season with episode", "Empty season"],
+        ),
+        (scope.as_str(), "Series", series_order.clone()),
+        ("", "Series", series_order),
+    ] {
+        let result = app
+            .get(&format!(
+                "/Users/{user_id}/Items?{parent}Recursive=true&IncludeItemTypes={kind}&SortBy=DateLastMediaAdded&SortOrder=Descending"
+            ))
+            .header("X-Emby-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let mut names = get_names(&result);
+        if parent.is_empty() {
+            // Other tests may create series in the same database.
+            names.retain(|name| expected.contains(&name.as_str()));
+        } else {
+            assert_eq!(result["TotalRecordCount"], 2);
+        }
+        assert_eq!(names, expected, "latest content for {parent}{kind}");
+    }
 
     emby_db::repo::libraries::delete(&pool, mv_lib)
         .await

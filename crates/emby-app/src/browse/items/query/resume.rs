@@ -19,51 +19,36 @@ pub async fn get_resume_items(
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let cache_key = if state.media_cache.has_store() {
-        crate::browse::feed_cache_key("resume-items", user_id, &access, &q)?
-    } else {
-        String::new()
+    // Resume membership and positions follow the last committed progress.
+    let options = ItemListOptions {
+        projection: ItemProjection::Browse,
+        fields: q.fields.as_deref(),
+        enable_images: q.enable_images,
+        enable_image_types: q.enable_image_types.as_deref(),
+        image_type_limit: q.image_type_limit,
+        enable_user_data: q.enable_user_data,
+        include_tv_counts: false,
     };
-    let value = state
-        .media_cache
-        .get_or_compute_user_media_read_json::<_, _, AppError>(
-            user_id,
-            &cache_key,
-            Duration::from_secs(30),
-            || async {
-                let options = ItemListOptions {
-                    projection: ItemProjection::Browse,
-                    fields: q.fields.as_deref(),
-                    enable_images: q.enable_images,
-                    enable_image_types: q.enable_image_types.as_deref(),
-                    image_type_limit: q.image_type_limit,
-                    enable_user_data: q.enable_user_data,
-                    include_tv_counts: false,
-                };
-                let (ordered_rows, total) = resume_item_page(
-                    &state.db,
-                    user_id,
-                    &access,
-                    ResumePage {
-                        library_ids: &access.visible_library_ids,
-                        parent_id,
-                        include_types: include_types_opt.as_deref(),
-                        start,
-                        limit: take,
-                        enable_total_record_count: q.enable_total_record_count,
-                        lite_projection: options.can_use_lite_projection(),
-                    },
-                )
-                .await?;
-                let items = options
-                    .finalize_rows(&state, ordered_rows, user_id, None, &access, None)
-                    .await?;
-                Ok(json!({
-                    "Items": items,
-                    "TotalRecordCount": total_record_count(&q, total)
-                }))
-            },
-        )
+    let (ordered_rows, total) = resume_item_page(
+        &state.db,
+        user_id,
+        &access,
+        ResumePage {
+            library_ids: &access.visible_library_ids,
+            parent_id,
+            include_types: include_types_opt.as_deref(),
+            start,
+            limit: take,
+            enable_total_record_count: q.enable_total_record_count,
+            fields: options.media_fields(None),
+        },
+    )
+    .await?;
+    let items = options
+        .finalize_rows(&state, ordered_rows, user_id, &[], &access, None)
         .await?;
-    Ok(value)
+    Ok(json!({
+        "Items": items,
+        "TotalRecordCount": total_record_count(&q, total)
+    }))
 }

@@ -1101,7 +1101,7 @@ impl TaskService {
         let service = self.clone();
         let id = id.to_owned();
         let (result_tx, result_rx) = oneshot::channel();
-        tokio::spawn(async move {
+        crate::runtime::spawn_job(async move {
             let result = service.cancel_by_id(&id).await;
             drop(cancelling);
             let _ = result_tx.send(result);
@@ -1172,7 +1172,7 @@ impl TaskService {
         let service = self.clone();
         let id = id.to_owned();
         let (result_tx, result_rx) = oneshot::channel();
-        tokio::spawn(async move {
+        crate::runtime::spawn_job(async move {
             let result = service.claim_manual(&id, permit).await;
             drop(claiming);
             let _ = result_tx.send(result);

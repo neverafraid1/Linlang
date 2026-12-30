@@ -53,11 +53,15 @@ use serve::*;
 use emby_app::image_store::{canonical_image_type, infer_image_format};
 use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
+pub(crate) use plan::{
+    image_cache_control_for_query, not_modified_image_response_with_cache_control,
+};
 pub(crate) use remote::proxy_remote_image_response;
 pub(crate) use remote::{
     delete_image, delete_image_by_index, delete_image_post, get_remote_image,
     update_image_from_url, update_image_index, upload_image, upload_image_by_index,
 };
+pub(crate) use render::image_response_builder;
 pub(crate) use serve::{StoredImageOutcome, serve_stored_image_row};
 pub(crate) use serve::{list_item_images, serve_item_image};
 

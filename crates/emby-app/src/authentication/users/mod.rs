@@ -113,9 +113,11 @@ pub async fn all_users(state: Users) -> AppResult<Vec<Value>> {
 pub use emby_db::repo::users::UserFilter;
 
 pub async fn item_exists(state: &Users, id: i64) -> AppResult<bool> {
-    Ok(emby_db::repo::items::get_by_id(&state.accounts.db, id)
-        .await?
-        .is_some())
+    Ok(
+        emby_db::repo::items::entity_id_for_version(&state.accounts.db, id)
+            .await?
+            .is_some(),
+    )
 }
 
 pub async fn query(state: Users, params: UserFilter) -> AppResult<Value> {
@@ -214,9 +216,6 @@ pub async fn update(
 }
 
 pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
-    let row = emby_db::repo::users::get_by_id(&state.accounts.db, uid)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     state
         .accounts
         .jobs
@@ -233,6 +232,7 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             // A lost commit acknowledgement can also mean the user is already gone.
             evict_cached_user_sessions(&state, uid).await;
             let DeleteUserResult::Deleted {
+                name,
                 images: removed_images,
                 reset_removed,
             } = result?
@@ -255,11 +255,11 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             let activity = state
                 .accounts
                 .activity_log()
-                .record_user_deleted(row.id, &row.name)
+                .record_user_deleted(uid, &name)
                 .await;
             state
                 .accounts
-                .emit_user_change(UserWebhookKind::Deleted, row.id, row.name);
+                .emit_user_change(UserWebhookKind::Deleted, uid, name);
             activity?;
             Ok(())
         })
@@ -571,10 +571,7 @@ pub async fn clear_tracks(
     user_id: String,
     track_type: String,
 ) -> AppResult<()> {
-    if emby_db::repo::users::get_by_id(&state.accounts.db, uid)
-        .await?
-        .is_none()
-    {
+    if !emby_db::repo::users::exists(&state.accounts.db, uid).await? {
         return Err(AppError::NotFound(format!("User {user_id} not found")));
     }
     let track_filter = match track_type.to_ascii_lowercase().as_str() {

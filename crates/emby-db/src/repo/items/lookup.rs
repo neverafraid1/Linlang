@@ -1,5 +1,6 @@
 //! Direct item lookups, ancestor traversal, version-group reads, and scanner lookups.
 
+use super::MediaItemFields;
 use crate::error::DbResult;
 use crate::projections::media_item::Catalog;
 use sea_orm::{
@@ -59,35 +60,50 @@ fn primary_versions() -> SelectStatement {
 async fn fetch_items(
     db: &impl ConnectionTrait,
     select: &mut SelectStatement,
-    lite: bool,
+    fields: MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
     apply_media_item_projection(
         select,
         Alias::new("media_entities"),
         Alias::new("media_versions"),
-        lite,
+        fields,
     );
-    fetch_media_items_from_select(db, select, lite).await
+    fetch_media_items_from_select(db, select, fields).await
 }
 
 async fn fetch_item(
     db: &DatabaseConnection,
     select: &mut SelectStatement,
-    lite: bool,
+    fields: MediaItemFields,
 ) -> DbResult<Option<MediaItemRow>> {
-    Ok(fetch_items(db, select.limit(1), lite).await?.pop())
+    Ok(fetch_items(db, select.limit(1), fields).await?.pop())
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<MediaItemRow>> {
-    get_by_id_projected(pool, id, false).await
+    get_by_id_projected(pool, id, MediaItemFields::default()).await
 }
 
 pub async fn get_by_id_projected(
     pool: &PgPool,
     id: i64,
-    lite: bool,
+    fields: MediaItemFields,
 ) -> DbResult<Option<MediaItemRow>> {
-    fetch_item(&orm_db(pool), versions().and_where(VerCol::Id.eq(id)), lite).await
+    fetch_item(
+        &orm_db(pool),
+        versions().and_where(VerCol::Id.eq(id)),
+        fields,
+    )
+    .await
+}
+
+/// Parent routing and Next Up only need to distinguish a series from a
+/// season or a regular item. Do not hydrate the parent to decide that.
+pub async fn item_type_for_version(pool: &PgPool, id: i64) -> DbResult<Option<String>> {
+    let query = versions()
+        .column((MediaEntities, EntCol::Type))
+        .and_where(VerCol::Id.eq(id))
+        .to_owned();
+    fetch_optional_value(&orm_db(pool), &query).await
 }
 
 /// Manual credit edits undo the public projection (e.g. Episode guest
@@ -113,14 +129,25 @@ pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> DbResult<Has
         .collect())
 }
 
+/// Match catalog_entries' nonempty Primary tag or any Backdrop without
+/// aggregating every artwork tag. Only internal column names reach this SQL.
+pub(super) fn has_cover_artwork(entity: &'static str) -> String {
+    // The pool is bounded. A scalar probe stops at one hit even in a
+    // generic plan that would otherwise hash all image owners for EXISTS.
+    format!(
+        "(SELECT 1 FROM images art WHERE art.entity_id={entity}
+        AND (art.image_type='Backdrop' OR
+            (art.image_type='Primary' AND art.image_index=0 AND art.tag<>'')) LIMIT 1) IS NOT NULL"
+    )
+}
+
 query_result! {
     pub struct CoverCandidate {
         pub id: i64,
         pub entity_id: i64,
         pub community_rating: Option<f32>,
         pub date_created: chrono::DateTime<chrono::Utc>,
-        pub image_tags: JsonValue,
-        pub backdrop_image_tags: JsonValue,
+        pub has_artwork: bool,
     }
     #[derive(FromQueryResult)]
     struct CoverCandidateQueryRow;
@@ -132,8 +159,10 @@ pub async fn cover_candidates(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CoverC
         .columns([VerCol::Id, VerCol::EntityId].map(|c| (MediaVersions, c)))
         .column((MediaEntities, EntCol::CommunityRating))
         .column((MediaEntities, EntCol::DateCreated))
-        .column((MediaEntities, Catalog::ImageTags))
-        .column((MediaEntities, Catalog::BackdropImageTags))
+        .expr_as(
+            Expr::cust(has_cover_artwork("media_versions.entity_id")),
+            "has_artwork",
+        )
         .and_where(col_eq_any(VerCol::Id, ids.to_vec()));
     Ok(fetch_rows::<CoverCandidateQueryRow>(&orm_db(pool), &query)
         .await?
@@ -153,7 +182,11 @@ pub(super) async fn deletion_summaries_on(
             versions()
                 .and_where(col_eq_any(VerCol::Id, batch.to_vec()))
                 .and_where(EntCol::Type.is_in(["Movie", "Episode", "Series", "Season"])),
-            true,
+            MediaItemFields {
+                images: false,
+                provider_ids: true,
+                ..MediaItemFields::BASIC
+            },
         )
         .await?;
         summaries.extend(rows.iter().map(MediaItemRow::to_deleted_webhook_summary));
@@ -168,22 +201,45 @@ pub async fn deletion_summaries(
     deletion_summaries_on(&orm_db(pool), ids).await
 }
 
+/// The playback report exposes just these four values for each active item.
+pub async fn now_playing_titles(
+    pool: &PgPool,
+    ids: &[i64],
+) -> DbResult<Vec<(i64, String, String, Option<i64>)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = Query::select()
+        .column((MediaVersions, VerCol::Id))
+        .column((MediaEntities, EntCol::Name))
+        .column((MediaEntities, EntCol::Type))
+        .column((MediaVersions, VerCol::RunTimeTicks))
+        .from(MediaVersions)
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
+        .to_owned();
+    fetch_values(&orm_db(pool), &query).await
+}
+
 pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<MediaItemRow>> {
-    get_by_ids_projected(pool, ids, false).await
+    get_by_ids_projected(pool, ids, MediaItemFields::default()).await
 }
 
 pub async fn get_by_ids_projected(
     pool: &PgPool,
     ids: &[i64],
-    lite: bool,
+    fields: MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
-    get_visible_by_ids_projected(pool, ids, lite, VisibilityPolicy::default()).await
+    get_visible_by_ids_projected(pool, ids, fields, VisibilityPolicy::default()).await
 }
 
 pub async fn get_visible_by_ids_projected(
     pool: &PgPool,
     ids: &[i64],
-    lite: bool,
+    fields: MediaItemFields,
     policy: VisibilityPolicy<'_>,
 ) -> DbResult<Vec<MediaItemRow>> {
     if ids.is_empty() {
@@ -194,7 +250,7 @@ pub async fn get_visible_by_ids_projected(
         versions()
             .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
             .cond_where(seaorm_visibility_condition("media_entities", policy)),
-        lite,
+        fields,
     )
     .await
 }
@@ -203,7 +259,31 @@ pub async fn get_visible_by_ids_projected(
 /// The recursive query preserves the API's bounded traversal semantics without
 /// turning a deep breadcrumb request into one database round trip per level.
 pub async fn get_ancestors(pool: &PgPool, id: i64) -> DbResult<Vec<MediaItemRow>> {
-    let cols = media_item_select_list_sql("media_items", "version", false);
+    get_ancestors_projected(pool, id, MediaItemFields::default()).await
+}
+
+pub async fn get_ancestors_projected(
+    pool: &PgPool,
+    id: i64,
+    fields: MediaItemFields,
+) -> DbResult<Vec<MediaItemRow>> {
+    get_visible_ancestors_projected(pool, id, fields, None, VisibilityPolicy::default()).await
+}
+
+pub async fn get_visible_ancestors_projected(
+    pool: &PgPool,
+    id: i64,
+    fields: MediaItemFields,
+    library_id: Option<i64>,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<MediaItemRow>> {
+    let cols = media_item_select_list_sql("media_items", "version", fields);
+    let (tags, visible) = crate::repo::positional_policy_filter(
+        "media_items",
+        3,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+    );
     // arch-guard: allow-raw-sql(Recursive ancestor CTE tracks the visited version IDs and traversal depth)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
@@ -226,30 +306,46 @@ pub async fn get_ancestors(pool: &PgPool, id: i64) -> DbResult<Vec<MediaItemRow>
           FROM ancestors
           JOIN media_versions version ON version.id = ancestors.id
           JOIN catalog_entries media_items ON media_items.id = version.entity_id
-         WHERE ancestors.depth > 0
+         WHERE ancestors.depth > 0 AND ($2::bigint IS NULL OR media_items.library_id = $2)
+           AND {visible}
          ORDER BY ancestors.depth"#
         ),
-        [id.into()],
+        [
+            id.into(),
+            library_id.into(),
+            policy.parental_rating_limit.into(),
+            tags.into(),
+            policy.tag_blocking_mode_inclusive.into(),
+        ],
     );
-    fetch_media_items_from_statement(&orm_db(pool), stmt, false).await
+    fetch_media_items_from_statement(&orm_db(pool), stmt, fields).await
 }
 
-/// Fetch every physical version for the specified canonical entities. Movie
-/// and episode playback groups both use this canonical boundary.
-pub async fn get_by_entity_ids(pool: &PgPool, entity_ids: &[i64]) -> DbResult<Vec<MediaItemRow>> {
-    if entity_ids.is_empty() {
-        return Ok(Vec::new());
+/// Reuse the authorized version and fetch only its siblings. The returned
+/// index identifies the requested row, which can carry richer detail fields
+/// than the other sources. Preserve source order even for a non-primary ID.
+pub async fn playback_versions(
+    pool: &PgPool,
+    row: MediaItemRow,
+) -> DbResult<(Vec<MediaItemRow>, usize)> {
+    if !super::MULTI_VERSION_ITEM_TYPES.contains(&row.r#type.as_str()) {
+        return Ok((vec![row], 0));
     }
-
-    fetch_items(
+    let mut siblings = fetch_items(
         &orm_db(pool),
         versions()
-            .and_where(col_eq_any(EntCol::Id, entity_ids.to_vec()))
-            .order_by((MediaEntities, EntCol::Id), Order::Asc)
+            .and_where(VerCol::EntityId.eq(row.entity_id))
+            .and_where(VerCol::Id.ne(row.id))
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        false,
+        MediaItemFields {
+            tags: false,
+            ..MediaItemFields::PLAYBACK
+        },
     )
-    .await
+    .await?;
+    let index = siblings.partition_point(|version| version.id < row.id);
+    siblings.insert(index, row);
+    Ok((siblings, index))
 }
 
 /// Fetch every physical version in the requested local presentation groups.
@@ -272,7 +368,7 @@ pub async fn get_by_presentation_ids(
             ))
             .order_by((MediaVersions, VerCol::PresentationId), Order::Asc)
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -284,6 +380,7 @@ pub async fn get_by_entity_media_source_id(
     pool: &PgPool,
     entity_id: i64,
     media_source_id: &str,
+    fields: MediaItemFields,
 ) -> DbResult<Option<MediaItemRow>> {
     let mut query = versions();
     query.and_where(EntCol::Id.eq(entity_id));
@@ -301,7 +398,7 @@ pub async fn get_by_entity_media_source_id(
             [media_source_id],
         ));
     }
-    let mut hits = fetch_items(&orm_db(pool), query.limit(2), false).await?;
+    let mut hits = fetch_items(&orm_db(pool), query.limit(2), fields).await?;
     if hits.len() > 1 {
         return Err(crate::DbError::Conflict(
             "Media source ID belongs to multiple versions".into(),
@@ -319,7 +416,7 @@ pub async fn get_by_path(pool: &PgPool, path: &str) -> DbResult<Option<MediaItem
             .and_where(VerCol::Path.is_not_null())
             .and_where(VerCol::Path.eq(path))
             .limit(2),
-        false,
+        MediaItemFields::default(),
     )
     .await?;
     if hits.len() > 1 {
@@ -391,7 +488,7 @@ impl MigrationSeasonTarget {
             .column((MediaEntities, EntCol::IndexNumber))
             .and_where(EntCol::LibraryId.eq(library_id))
             .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Season".into())))
-            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+            .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
             .and_where(
                 Expr::col((MediaVersions, VerCol::IsSynthetic)).eq(Expr::Constant(true.into())),
             );
@@ -548,8 +645,14 @@ pub async fn entity_candidates_by_providers(
         return Ok(HashMap::new());
     }
     let media_types: Vec<String> = queries.iter().map(|(t, _, _)| t.clone()).collect();
-    let providers: Vec<String> = queries.iter().map(|(_, p, _)| p.clone()).collect();
-    let ext_ids: Vec<String> = queries.iter().map(|(_, _, e)| e.clone()).collect();
+    let providers: Vec<String> = queries
+        .iter()
+        .map(|(_, p, _)| p.to_ascii_lowercase())
+        .collect();
+    let ext_ids: Vec<String> = queries
+        .iter()
+        .map(|(_, _, e)| e.to_ascii_lowercase())
+        .collect();
     #[derive(FromQueryResult)]
     struct ProviderCandidateQueryRow {
         provider: String,
@@ -571,8 +674,8 @@ pub async fn entity_candidates_by_providers(
              FROM UNNEST($1::text[], $2::text[], $3::text[]) AS q(media_type, provider, external_id)
              JOIN media_entity_provider_ids p
                ON p.media_type = q.media_type
-              AND LOWER(p.provider) = LOWER(q.provider)
-              AND LOWER(p.external_id) = LOWER(q.external_id)
+              AND p.provider = q.provider
+              AND p.external_id = q.external_id
              JOIN catalog_entries e ON e.id = p.entity_id
             WHERE e.primary_version_id IS NOT NULL
             ORDER BY e.date_created ASC, e.id ASC"#,
@@ -584,8 +687,8 @@ pub async fn entity_candidates_by_providers(
     for row in rows {
         let key = (
             row.candidate.media_type.clone(),
-            row.provider.to_ascii_lowercase(),
-            row.external_id.to_ascii_lowercase(),
+            row.provider,
+            row.external_id,
         );
         map.entry(key).or_default().push(row.candidate.into());
     }
@@ -604,8 +707,14 @@ pub async fn tv_child_candidates_by_series_providers(
     if queries.is_empty() {
         return Ok(Vec::new());
     }
-    let providers: Vec<String> = queries.iter().map(|(p, _, _, _, _)| p.clone()).collect();
-    let ext_ids: Vec<String> = queries.iter().map(|(_, e, _, _, _)| e.clone()).collect();
+    let providers: Vec<String> = queries
+        .iter()
+        .map(|(p, _, _, _, _)| p.to_ascii_lowercase())
+        .collect();
+    let ext_ids: Vec<String> = queries
+        .iter()
+        .map(|(_, e, _, _, _)| e.to_ascii_lowercase())
+        .collect();
     let media_types: Vec<String> = queries.iter().map(|(_, _, t, _, _)| t.clone()).collect();
     // The PostgreSQL binder accepts dense arrays. Restore absent indices with
     // NULLIF after UNNEST, preserving zero and the full signed integer range.
@@ -615,8 +724,8 @@ pub async fn tv_child_candidates_by_series_providers(
     // arch-guard: allow-raw-sql(Parallel UNNEST joins nullable episode and season coordinates to series providers)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"SELECT LOWER(sp.provider) AS series_provider,
-                  LOWER(sp.external_id) AS series_external_id,
+        r#"SELECT sp.provider AS series_provider,
+                  sp.external_id AS series_external_id,
                   child.primary_version_id AS version_id,
                   child.id AS entity_id,
                   child.library_id,
@@ -630,11 +739,16 @@ pub async fn tv_child_candidates_by_series_providers(
                   AS q(provider, external_id, media_type, parent_index_number, index_number)
              JOIN media_entity_provider_ids sp
                ON sp.media_type = 'Series'
-              AND LOWER(sp.provider) = LOWER(q.provider)
-              AND LOWER(sp.external_id) = LOWER(q.external_id)
+              AND sp.provider = q.provider
+              AND sp.external_id = q.external_id
              JOIN catalog_entries se ON se.id = sp.entity_id
+             CROSS JOIN LATERAL (
+                 SELECT sp.entity_id AS parent_id
+                 UNION ALL SELECT id FROM media_entities
+                 WHERE tv_parent_id = sp.entity_id AND type = 'Season'
+             ) family
              JOIN catalog_entries child
-               ON child.series_entity_id = se.id
+               ON child.tv_parent_id = family.parent_id
               AND child.type = q.media_type
               AND child.index_number IS NOT DISTINCT FROM NULLIF(q.index_number, '')::integer
               AND (
@@ -690,6 +804,19 @@ pub async fn playback_history_item_meta_by_versions(
     )
 }
 
+pub async fn path_in_library_exists(pool: &PgPool, library_id: i64, path: &str) -> DbResult<bool> {
+    let query = Query::select()
+        .column(VerCol::Id)
+        .from(MediaVersions)
+        .and_where(VerCol::LibraryId.eq(library_id))
+        .and_where(VerCol::Path.eq(path))
+        .limit(1)
+        .to_owned();
+    Ok(fetch_optional_value::<i64>(&orm_db(pool), &query)
+        .await?
+        .is_some())
+}
+
 pub async fn get_by_path_in_library(
     pool: &PgPool,
     library_id: i64,
@@ -701,7 +828,7 @@ pub async fn get_by_path_in_library(
             .and_where(VerCol::LibraryId.eq(library_id))
             .and_where(VerCol::Path.is_not_null())
             .and_where(VerCol::Path.eq(path)),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -1181,13 +1308,12 @@ pub async fn get_similar_items(
         policy_tags,
         policy_inclusive,
         limit,
-        false,
+        Default::default(),
     )
     .await
 }
 
-/// Projection-aware variant of [`get_similar_items`] omitting wide TOAST JSONB
-/// columns when `lite_projection` is `true`.
+/// Read only the requested payload columns for [`get_similar_items`].
 #[allow(clippy::too_many_arguments)]
 pub async fn get_similar_items_projected(
     pool: &PgPool,
@@ -1198,12 +1324,12 @@ pub async fn get_similar_items_projected(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     limit: i64,
-    lite_projection: bool,
+    fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
     if visible_libraries.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let select_cols = media_item_select_list_sql("media_items", "version", lite_projection);
+    let select_cols = media_item_select_list_sql("media_items", "version", fields);
     let (normalized_tags, policy_filter) =
         crate::repo::positional_policy_filter("media_items", 5, policy_tags, policy_inclusive);
     let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
@@ -1269,7 +1395,7 @@ pub async fn get_similar_items_projected(
             policy_inclusive.into(),
         ],
     );
-    fetch_media_items_from_statement(&orm_db(pool), stmt, lite_projection).await
+    fetch_media_items_from_statement(&orm_db(pool), stmt, fields).await
 }
 
 fn physical_versions() -> SelectStatement {
@@ -1314,14 +1440,18 @@ pub async fn list_library_video_items_after(
     if let Some(id) = after_id {
         query.and_where(VerCol::Id.gt(id));
     }
+    let fields = MediaItemFields {
+        images: false,
+        chapters: true,
+        ..MediaItemFields::BASIC
+    };
     apply_media_item_projection(
         &mut query,
         Alias::new("media_entities"),
         Alias::new("media_versions"),
-        true,
+        fields,
     );
     query
-        .column((MediaVersions, VerCol::Chapters))
         .and_where(col_eq_any(
             EntCol::Type,
             item_types.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -1334,11 +1464,7 @@ pub async fn list_library_video_items_after(
         .await
         .map_err(orm_err)?
         .into_iter()
-        .map(|row| {
-            let mut item = decode_media_item_row(&row, true)?;
-            item.chapters = row.try_get("", "chapters").map_err(orm_err)?;
-            Ok(item)
-        })
+        .map(|row| decode_media_item_row(&row, fields))
         .collect()
 }
 
@@ -1409,7 +1535,7 @@ pub async fn find_canonical_entity_row_by_provider(
             .and_where(ProviderCol::MediaType.eq(item_type))
             .and_where(ProviderCol::Provider.eq(provider))
             .and_where(ProviderCol::ExternalId.eq(external_id)),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -1431,13 +1557,13 @@ pub async fn find_scraped_episode_by_hierarchy(
             .and_where(
                 Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())),
             )
-            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+            .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
             .and_where(Expr::col((MediaEntities, Catalog::ParentIndexNumber)).eq(season_number))
             .and_where(EntCol::IndexNumber.eq(episode_number))
             .and_where(Expr::cust("media_entities.provider_ids <> '{}'::jsonb"))
             .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -1469,7 +1595,7 @@ pub async fn find_synthetic_series_by_path(
             .and_where(VerCol::Path.is_not_null())
             .and_where(VerCol::Path.eq(trimmed))
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -1541,7 +1667,7 @@ pub async fn find_synthetic_series_by_provider_ids(
     query
         .order_by_expr(priority.into(), Order::Asc)
         .order_by((MediaVersions, VerCol::Id), Order::Asc);
-    fetch_item(&orm_db(pool), &mut query, false).await
+    fetch_item(&orm_db(pool), &mut query, MediaItemFields::default()).await
 }
 
 /// Look up an existing scanner-owned synthetic `Series` container by parsed/display/original
@@ -1595,7 +1721,7 @@ pub async fn find_synthetic_series_by_name_and_year(
     }
     exclude_provider_conflicts(&mut query, &incoming);
     query.order_by((MediaVersions, VerCol::Id), Order::Asc);
-    fetch_item(&orm_db(pool), &mut query, false).await
+    fetch_item(&orm_db(pool), &mut query, MediaItemFields::default()).await
 }
 
 /// Look up an existing scanner-owned synthetic `Season` container by series and
@@ -1613,9 +1739,9 @@ pub async fn find_synthetic_season_by_number(
     fetch_item(
         &orm_db(pool),
         synthetic_folders(library_id, "Season")
-            .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+            .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
             .and_where(number),
-        false,
+        MediaItemFields::default(),
     )
     .await
 }
@@ -1635,6 +1761,7 @@ query_result! {
     #[derive(Debug)]
     pub struct MarkerEpisodeRow {
         pub id: i64,
+        pub content_revision: i64,
         pub path: Option<String>,
         pub strm_target: Option<String>,
         pub run_time_ticks: Option<i64>,
@@ -1681,6 +1808,7 @@ pub async fn list_marker_episodes(
         .columns(
             [
                 VerCol::Id,
+                VerCol::ContentRevision,
                 VerCol::Path,
                 VerCol::StrmTarget,
                 VerCol::RunTimeTicks,
@@ -1692,7 +1820,7 @@ pub async fn list_marker_episodes(
         .column((MediaEntities, Catalog::ParentIndexNumber))
         .column((MediaEntities, EntCol::IndexNumber))
         .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
-        .and_where(Expr::col((MediaEntities, Catalog::SeriesId)).eq(series_id))
+        .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
         .order_by((MediaEntities, Catalog::ParentIndexNumber), Order::Asc)
         .order_by((MediaEntities, EntCol::IndexNumber), Order::Asc)
         .order_by((MediaVersions, VerCol::Id), Order::Asc);

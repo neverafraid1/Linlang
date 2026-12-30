@@ -1,12 +1,16 @@
 //! Background retention and batching workers.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io::{self, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use crate::indexing::IndexingService;
 
-use emby_core::concurrency::wait_for_shutdown;
+use emby_core::concurrency::{KeyedAsyncLocks, wait_for_shutdown};
 use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -238,11 +242,29 @@ pub fn start_log_retention_worker(
     })
 }
 
+/// A missing limit keeps age-only pruning. A malformed limit must never
+/// turn into a zero-byte budget or silently change the deletion policy.
+pub fn rendered_image_disk_cache_bytes(raw: Option<&OsStr>) -> io::Result<Option<NonZeroU64>> {
+    let Some(raw) = raw else { return Ok(None) };
+    raw.to_str()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(1024 * 1024))
+        .and_then(NonZeroU64::new)
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RENDERED_IMAGE_DISK_CACHE_MB must be a positive integer in MiB within the byte range",
+            )
+        })
+}
+
 /// Rendered artwork is keyed by source image tag. Replacing metadata makes
 /// older variants unreachable, so trim them outside the request path. A
 /// cache miss is harmless: the existing per-variant lock recreates it.
 pub fn start_rendered_image_cache_retention_worker(
     cache_dir: PathBuf,
+    budget: Option<NonZeroU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -253,13 +275,17 @@ pub fn start_rendered_image_cache_retention_worker(
         while next_maintenance_tick(&mut interval, &mut shutdown_rx).await {
             let rendered_dir = cache_dir.join("images").join("rendered");
             let result = tokio::task::spawn_blocking(move || {
-                prune_rendered_image_cache(&rendered_dir, RENDERED_IMAGE_CACHE_RETENTION_DAYS)
+                prune_rendered_image_cache(
+                    &rendered_dir,
+                    RENDERED_IMAGE_CACHE_RETENTION_DAYS,
+                    budget,
+                )
             })
             .await
             .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
             match result {
                 Ok(removed) if removed > 0 => {
-                    info!(removed, "Pruned expired rendered image variants")
+                    info!(removed, "Pruned rendered image variants")
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -789,12 +815,30 @@ pub fn prune_orphaned_image_cache(
     let Some(cutoff) = SystemTime::now().checked_sub(grace) else {
         return Ok((0, 0));
     };
+    // Resolve only the operator-configured root. Resolving a child symlink
+    // would turn its target into a new deletion root.
+    let root = match std::fs::canonicalize(cache_dir) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error),
+    };
     let raw_images_dir = cache_dir.join("images");
-    let images_dir =
-        std::fs::canonicalize(&raw_images_dir).unwrap_or_else(|_| raw_images_dir.clone());
     let raw_import_dir = cache_dir.join("emby-import-images");
-    let import_dir =
-        std::fs::canonicalize(&raw_import_dir).unwrap_or_else(|_| raw_import_dir.clone());
+    let images_dir = root.join("images");
+    let import_dir = root.join("emby-import-images");
+    for directory in [&images_dir, &import_dir] {
+        match std::fs::symlink_metadata(directory) {
+            Ok(meta) if !meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Expected a real image directory: {}", directory.display()),
+                ));
+            }
+            Ok(_) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
     let rendered_dir = images_dir.join("rendered");
     let normalized_referenced = normalize_referenced_image_paths(
         referenced,
@@ -804,36 +848,7 @@ pub fn prune_orphaned_image_cache(
         &import_dir,
     );
 
-    let mut pending = Vec::new();
-    // Legacy root files and every managed subdirectory are eligible. This
-    // avoids traversing unrelated cache areas such as chapters/transcodes.
-    match std::fs::read_dir(&images_dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let ft = match entry.file_type() {
-                    Ok(ft) => ft,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                let path = entry.path();
-                if ft.is_dir() {
-                    if path != rendered_dir {
-                        pending.push(path);
-                    }
-                } else if ft.is_file() {
-                    pending.push(path);
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    pending.push(import_dir);
+    let mut pending = vec![images_dir, import_dir];
     let mut removed = 0;
     let mut bytes = 0_u64;
     let mut prune = |path: &Path| -> std::io::Result<()> {
@@ -900,23 +915,120 @@ pub fn cache_test_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("linlang-{name}-{}", uuid::Uuid::new_v4()))
 }
 
+static RENDERED_IMAGE_MUTATIONS: LazyLock<KeyedAsyncLocks<PathBuf>> =
+    LazyLock::new(KeyedAsyncLocks::default);
+
+// The configured cache root may itself be a mount or link. Never follow a
+// link below it from images/ or rendered/ into another tree.
+// runtime-guard: allow-blocking(spawn_blocking-rendered-image-directory)
+fn check_rendered_directory(directory: &Path, create: bool) -> io::Result<()> {
+    let images = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    for path in [images, directory] {
+        if create {
+            std::fs::create_dir_all(path)?;
+        }
+        if !std::fs::symlink_metadata(path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rendered image cache requires real directories below the cache root",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The blocking task owns the same path guard as pruning and the temporary
+/// file until the OS has finished, even if the render request disappears.
+// runtime-guard: allow-blocking(spawn_blocking-rendered-image-publication)
+pub async fn persist_rendered_image(path: PathBuf, bytes: bytes::Bytes) -> io::Result<()> {
+    let guard = RENDERED_IMAGE_MUTATIONS.lock_owned(path.clone()).await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        check_rendered_directory(directory, true)?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".render-")
+            .suffix(".tmp")
+            .tempfile_in(directory)?;
+        temp.write_all(&bytes)?;
+        temp.persist(path).map_err(|error| error.error)?;
+        Ok(())
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-rendered-image-pruner)
+fn remove_rendered_variant(path: &Path, modified: SystemTime, len: u64) -> io::Result<bool> {
+    let Some(_guard) = RENDERED_IMAGE_MUTATIONS.try_lock_owned(path.to_owned()) else {
+        return Ok(false);
+    };
+    // A replacement may have been published since the directory scan.
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.modified()? != modified || metadata.len() != len {
+        return Ok(false);
+    }
+    std::fs::remove_file(path)?;
+    Ok(true)
+}
+
 // runtime-guard: allow-blocking(spawn_blocking-rendered-image-pruner)
 pub(crate) fn prune_rendered_image_cache(
     cache_dir: &Path,
     retention_days: u64,
-) -> std::io::Result<usize> {
+    budget: Option<NonZeroU64>,
+) -> io::Result<usize> {
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(retention_days * 86_400))
     else {
         return Ok(0);
     };
+    check_rendered_directory(cache_dir, false)?;
     let mut removed = 0;
+    let mut retained = Vec::new();
+    let mut bytes = 0u128;
     for entry in std::fs::read_dir(cache_dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || entry.metadata()?.modified()? >= cutoff {
+        let path = entry.path();
+        if !matches!(
+            path.extension().and_then(OsStr::to_str),
+            Some("jpg" | "png" | "webp")
+        ) {
             continue;
         }
-        std::fs::remove_file(entry.path())?;
-        removed += 1;
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified()?;
+        let len = metadata.len();
+        if modified < cutoff && remove_rendered_variant(&path, modified, len)? {
+            removed += 1;
+        } else if budget.is_some() {
+            // A busy expired file still consumes space. Do not try to delete
+            // it a second time in the same pass.
+            bytes += u128::from(len);
+            if modified >= cutoff {
+                retained.push((modified, path, len));
+            }
+        }
+    }
+    if let Some(limit) = budget.map(|value| u128::from(value.get()))
+        && bytes > limit
+    {
+        retained.sort_unstable();
+        for (modified, path, len) in retained {
+            if bytes <= limit {
+                break;
+            }
+            if remove_rendered_variant(&path, modified, len)? {
+                bytes -= u128::from(len);
+                removed += 1;
+            }
+        }
     }
     Ok(removed)
 }
@@ -1203,6 +1315,136 @@ pub(crate) async fn flush_session_activity(
 mod tests {
     use super::*;
 
+    #[test]
+    fn rendered_image_budget_defaults_only_on_absence_and_rejects_zero_and_overflow() {
+        assert_eq!(rendered_image_disk_cache_bytes(None).unwrap(), None);
+        assert_eq!(
+            rendered_image_disk_cache_bytes(Some(OsStr::new(" 2 "))).unwrap(),
+            NonZeroU64::new(2 * 1024 * 1024)
+        );
+        for invalid in ["", "0", "-1", "1.5", "2MB", "17592186044416"] {
+            assert!(rendered_image_disk_cache_bytes(Some(OsStr::new(invalid))).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(rendered_image_disk_cache_bytes(Some(OsStr::from_bytes(&[0xff]))).is_err());
+        }
+    }
+
+    #[test]
+    fn rendered_image_budget_evicts_oldest_after_ttl_and_excludes_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("images/rendered");
+        std::fs::create_dir_all(&directory).unwrap();
+        let now = SystemTime::now();
+        for (name, days) in [
+            ("expired.jpg", 31),
+            ("oldest.webp", 5),
+            ("middle.png", 3),
+            ("newest.jpg", 1),
+            (".render.tmp", 32),
+        ] {
+            let path = directory.join(name);
+            std::fs::write(&path, b"abc").unwrap();
+            set_file_mtime(&path, now - Duration::from_secs(days * 86_400));
+        }
+        let prune = |limit| prune_rendered_image_cache(&directory, 30, limit).unwrap();
+        assert_eq!(prune(None), 1);
+        assert!(!directory.join("expired.jpg").exists());
+        assert_eq!(prune(NonZeroU64::new(6)), 1);
+        assert!(!directory.join("oldest.webp").exists());
+        assert!(directory.join("middle.png").exists());
+        assert!(directory.join("newest.jpg").exists());
+        assert!(directory.join(".render.tmp").exists());
+        assert_eq!(prune(NonZeroU64::new(6)), 0);
+    }
+
+    #[tokio::test]
+    async fn busy_rendered_images_still_count_toward_the_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("images/rendered");
+        std::fs::create_dir_all(&directory).unwrap();
+        let oldest = directory.join("busy.jpg");
+        let other = directory.join("other.jpg");
+        let newest = directory.join("newest.jpg");
+        let now = SystemTime::now();
+        for days in [5, 31] {
+            for (path, age) in [(&oldest, days), (&other, 2), (&newest, 1)] {
+                std::fs::write(path, b"abc").unwrap();
+                set_file_mtime(path, now - Duration::from_secs(age * 86_400));
+            }
+            let _owner = RENDERED_IMAGE_MUTATIONS.lock_owned(oldest.clone()).await;
+            assert_eq!(
+                prune_rendered_image_cache(&directory, 30, NonZeroU64::new(6)).unwrap(),
+                1
+            );
+            assert!(oldest.exists());
+            assert!(!other.exists());
+            assert!(newest.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn rendered_image_pruning_respects_path_ownership_and_rechecks_replacements() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("images/rendered");
+        let path = directory.join("variant.jpg");
+        persist_rendered_image(path.clone(), bytes::Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+        set_file_mtime(&path, SystemTime::UNIX_EPOCH);
+        let owner = RENDERED_IMAGE_MUTATIONS.lock_owned(path.clone()).await;
+        assert_eq!(prune_rendered_image_cache(&directory, 30, None).unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        drop(owner);
+        persist_rendered_image(path.clone(), bytes::Bytes::from_static(b"new"))
+            .await
+            .unwrap();
+        assert!(!remove_rendered_variant(&path, SystemTime::UNIX_EPOCH, 3).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_pruner_rejects_links_to_unmanaged_directories_before_deleting_files() {
+        for child in ["images", "emby-import-images"] {
+            let cache = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let unrelated = outside.path().join("important.txt");
+            std::fs::write(&unrelated, b"keep").unwrap();
+            set_file_mtime(&unrelated, SystemTime::UNIX_EPOCH);
+            std::os::unix::fs::symlink(outside.path(), cache.path().join(child)).unwrap();
+            let result = prune_orphaned_image_cache(cache.path(), &HashSet::new(), Duration::ZERO);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rendered_image_pruning_refuses_symlinks_below_the_cache_root() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("images/rendered");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let source = outside.join("source.jpg");
+        std::fs::write(&source, b"original").unwrap();
+        set_file_mtime(&source, SystemTime::UNIX_EPOCH);
+        std::fs::create_dir_all(&directory).unwrap();
+        let link = directory.join("link.jpg");
+        symlink(&source, &link).unwrap();
+        let prune = || prune_rendered_image_cache(&directory, 30, NonZeroU64::new(1));
+        assert_eq!(prune().unwrap(), 0);
+        assert!(link.is_symlink());
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(&directory).unwrap();
+        symlink(&outside, &directory).unwrap();
+        assert!(prune().is_err());
+        assert_eq!(std::fs::read(source).unwrap(), b"original");
+    }
+
     #[tokio::test]
     async fn rendered_image_cache_worker_defers_boot_pass_and_exits_on_shutdown() {
         let dir = cache_test_path("deferred-rendered");
@@ -1212,7 +1454,7 @@ mod tests {
         std::fs::write(&file, b"img").unwrap();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handle = start_rendered_image_cache_retention_worker(dir.clone(), shutdown_rx);
+        let handle = start_rendered_image_cache_retention_worker(dir.clone(), None, shutdown_rx);
 
         // Give the spawned task a moment to enter its initial deferred wait.
         tokio::task::yield_now().await;

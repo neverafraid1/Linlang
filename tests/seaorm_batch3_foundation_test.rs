@@ -140,18 +140,33 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
         search_index::entity_search_and_sort_keys("大狗", None, None, &item.extra_data)
     );
 
-    let people = taxonomy::list_person_rows_page_fast(&pool, &[library], false, 0, 10).await?;
+    let people =
+        taxonomy::list_person_page_fast(&pool, &[library], false, 0, 10, Default::default())
+            .await?
+            .items;
     assert_eq!(people.len(), 1);
     assert_eq!(people[0].id, person);
     assert_eq!(people[0].identity_key, "actor-1");
-    assert_eq!(people[0].overview.as_deref(), Some("biography"));
-    assert_eq!(people[0].provider_ids, json!({"Tmdb":"42"}));
-    assert_eq!(
-        people[0].premiere_date,
-        Some("2000-01-02T00:00:00Z".parse()?)
-    );
+    assert!(people[0].overview.is_none() && people[0].premiere_date.is_none());
+    assert_eq!(people[0].provider_ids, json!({}));
+    let profile = emby_db::repo::people::get_by_id_in_libraries(
+        &pool,
+        person,
+        &[library],
+        Default::default(),
+    )
+    .await?
+    .unwrap();
+    assert_eq!(profile.overview.as_deref(), Some("biography"));
+    assert_eq!(profile.provider_ids, json!({"Tmdb":"42"}));
+    assert_eq!(profile.premiere_date, Some("2000-01-02T00:00:00Z".parse()?));
 
     for lite in [false, true] {
+        let fields = if lite {
+            items::MediaItemFields::BASIC
+        } else {
+            Default::default()
+        };
         let page = items::query_items(
             &pool,
             &items::ItemQuery {
@@ -159,14 +174,14 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
                 name_contains: Some("大狗".into()),
                 enable_chinese_search: true,
                 limit: Some(1),
-                lite_projection: lite,
+                fields,
                 ..Default::default()
             },
         )
         .await?;
         assert_eq!(page.total_count, 1);
         assert_eq!(page.items.len(), 1);
-        let rows = items::get_by_ids_projected(&pool, &[movie], lite).await?;
+        let rows = items::get_by_ids_projected(&pool, &[movie], fields).await?;
         assert_eq!(rows.len(), 1);
         for row in [&page.items[0], &rows[0]] {
             assert_eq!(row.id, movie);

@@ -82,7 +82,16 @@ async fn media_item_projection_lite_vs_full_and_tx_backend_pid() {
         json!({"entity": true, "version": true, "shared": "version"})
     );
     for lite in [true, false] {
-        let rows = items::get_by_ids_projected(&pool, &[id, id, 0], lite)
+        let fields = if lite {
+            items::MediaItemFields {
+                provider_ids: true,
+                overview: true,
+                ..items::MediaItemFields::BASIC
+            }
+        } else {
+            Default::default()
+        };
+        let rows = items::get_by_ids_projected(&pool, &[id, id, 0], fields)
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);

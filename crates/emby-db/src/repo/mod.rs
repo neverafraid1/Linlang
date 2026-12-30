@@ -99,10 +99,9 @@ fn can_use_bigram_index(patterns: &[SearchPattern]) -> bool {
     !patterns.is_empty() && patterns.iter().all(SearchPattern::has_bigrams)
 }
 
-// Catalog Movie/Series queries also have a partial CJK single-character GIN
-// index (`media_entities_catalog_cjk_unigram_idx`). Single-char Latin/digit
-// queries stay on the non-indexed path so the index remains compact.
-fn can_use_catalog_search_index(patterns: &[SearchPattern]) -> bool {
+// People and Movie/Series have a partial CJK single-character GIN index.
+// Single-character Latin/digit queries still require a direct LIKE.
+fn can_use_cjk_search_index(patterns: &[SearchPattern]) -> bool {
     !patterns.is_empty()
         && patterns
             .iter()
@@ -148,6 +147,30 @@ pub(crate) async fn lock_text_advisory_orm(
         sea_orm::DbBackend::Postgres,
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [key.into()],
+    ))
+    .await
+    .map_err(crate::orm::orm_err)?;
+    Ok(())
+}
+
+/// Take the caller's deduplicated keys in its existing lock order. Provider
+/// tuples and content aliases have different orderings. Never re-sort by hash.
+pub(crate) async fn lock_ordered_texts(
+    tx: &sea_orm::DatabaseTransaction,
+    keys: Vec<String>,
+) -> crate::error::DbResult<()> {
+    use sea_orm::ConnectionTrait;
+    match keys.as_slice() {
+        [] => return Ok(()),
+        [key] => return lock_text_advisory_orm(tx, key).await,
+        _ => {}
+    }
+    // arch-guard: allow-raw-sql(PostgreSQL transaction advisory locks in caller order via UNNEST WITH ORDINALITY)
+    tx.execute_raw(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(hashtextextended(scope, 0))
+           FROM unnest($1::text[]) WITH ORDINALITY AS task(scope, pos) ORDER BY pos",
+        [keys.into()],
     ))
     .await
     .map_err(crate::orm::orm_err)?;
@@ -325,7 +348,7 @@ mod tests {
 
     #[test]
     fn catalog_search_index_enables_cjk_unigrams_without_indexing_short_ascii() {
-        assert!(!can_use_catalog_search_index(&[]));
+        assert!(!can_use_cjk_search_index(&[]));
         for (term, chinese, bigram, catalog) in [
             ("猫", true, false, true),
             ("貓", true, false, true),
@@ -347,7 +370,7 @@ mod tests {
                 "bigram term={term:?} chinese={chinese}"
             );
             assert_eq!(
-                can_use_catalog_search_index(&patterns),
+                can_use_cjk_search_index(&patterns),
                 catalog,
                 "catalog term={term:?} chinese={chinese}"
             );

@@ -91,13 +91,16 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
     let stubs = ["Alice", "Bravo", "Charlie", "Delta", "Echo"].map(|name| people::PersonStub {
         identity_key: format!("page-{library}-{name}"),
         name: name.into(),
-        provider_ids: json!({"Tmdb": name}),
+        provider_ids: json!({"Tmdb": format!("{library}-{name}")}),
         image_url: None,
     });
     let rows = people::upsert_stubs(&pool, &stubs).await?;
     let mut movie = empty_media_insert("Baker".into(), "Movie", library);
     movie.path = Some(format!("/media/{library}/baker.mkv"));
+    movie.run_time_ticks = Some(72_000_000_000);
     movie.production_year = Some(2001);
+    let tmdb = crate::common::unique_tmdb_id().to_string();
+    movie.provider_ids = json!({"Tmdb": tmdb});
     movie.people = json!(
         rows.iter()
             .map(|row| json!({
@@ -105,7 +108,7 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
             }))
             .collect::<Vec<_>>()
     );
-    items::insert(&pool, &movie).await?;
+    let movie_id = items::insert(&pool, &movie).await?;
     let mut hidden = empty_media_insert("Hidden film".into(), "Movie", other_library);
     hidden.path = Some(format!("/media/{other_library}/hidden.mkv"));
     hidden.tags = json!(["Hidden"]);
@@ -133,9 +136,44 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
         response.json::<Value>().await.unwrap()
     };
 
+    let search = "/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm=Baker";
+    let lean = fetch(search).await;
+    assert_eq!(response_names(&lean), ["Baker"]);
+    assert!(lean["Items"][0].get("ProviderIds").is_none());
+    let with_ids = fetch(&format!("{search}&Fields=ProviderIds")).await;
+    assert_eq!(with_ids["Items"][0]["ProviderIds"]["Tmdb"], tmdb);
+
     // Favourite sorting must happen before slicing even though the projection
     // omits the sort fields. Hydration must restore original casing and IDs.
     let persons = format!("/Users/{user}/Items?Recursive=true&IncludeItemTypes=Person");
+    for (params, expected) in [
+        (
+            "IsUnaired=false",
+            vec!["Alice", "Bravo", "Charlie", "Delta"],
+        ),
+        ("IsUnaired=true", vec![]),
+        ("HasOverview=false", vec!["Echo"]),
+        (
+            "HasTmdbId=true&HasTvdbId=false&NameStartsWith=c",
+            vec!["Charlie"],
+        ),
+        (
+            "NameStartsWithOrGreater=b&NameLessThan=d",
+            vec!["Bravo", "Charlie"],
+        ),
+        ("Years=2000,2003", vec!["Bravo", "Delta"]),
+    ] {
+        let page = fetch(&format!("{persons}&{params}&SortBy=Name")).await;
+        assert_eq!(response_names(&page), expected, "{params} {page}");
+    }
+    let beyond = fetch(&format!("{persons}&HasOverview=true&StartIndex=99&Limit=1")).await;
+    assert_eq!(beyond["TotalRecordCount"], 0);
+    let only_total = fetch(&format!("{persons}&HasOverview=true&Limit=0")).await;
+    assert_eq!(only_total["TotalRecordCount"], 4);
+    assert!(response_names(&only_total).is_empty());
+    assert!(response_names(&beyond).is_empty());
+    let hidden_people = fetch(&format!("{persons}&ParentId={other_library}")).await;
+    assert!(response_names(&hidden_people).is_empty(), "{hidden_people}");
     let page = fetch(&format!(
         "{persons}&HasOverview=true&HasTmdbId=true&ExcludeItemIds={}&SortBy=IsFavorite,Name&SortOrder=Descending&StartIndex=1&Limit=1&Fields=ProviderIds&EnableImages=false",
         id("Bravo")
@@ -143,7 +181,10 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
     assert_eq!(page["TotalRecordCount"], 3);
     assert_eq!(response_names(&page), ["Delta"]);
     assert_eq!(page["Items"][0]["Id"], id("Delta").to_string());
-    assert_eq!(page["Items"][0]["ProviderIds"]["tmdb"], "Delta");
+    assert_eq!(
+        page["Items"][0]["ProviderIds"]["tmdb"],
+        format!("{library}-Delta")
+    );
     assert!(page["Items"][0].get("ImageTags").is_none());
     let favorites = fetch(&format!(
         "{persons}&IsFavorite=true&EnableUserData=false&SearchTerm=ali&SortBy=ProductionYear"
@@ -181,6 +222,21 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
             assert_eq!(response_names(&page), expected, "{url}&{filter} -> {page}");
         }
     }
+    // /Items shares its mixed sort with the person-only case. Apply the offset
+    // exactly once and keep the date used for ordering out of the response.
+    let only = fetch("/Items?Recursive=true&IncludeItemTypes=Person&SortBy=ProductionYear,Name&StartIndex=1&Limit=2&EnableImages=false").await;
+    assert_eq!(only["TotalRecordCount"], 5);
+    assert_eq!(response_names(&only), ["Bravo", "Charlie"]);
+    for key in [
+        "Overview",
+        "ProductionYear",
+        "PremiereDate",
+        "ProviderIds",
+        "ImageTags",
+    ] {
+        assert!(only["Items"][0].get(key).is_none(), "{key}: {only}");
+    }
+
     // The first two people precede the movie. Offset belongs to the merged
     // list, and missing years sort last even when there is no limit.
     let mixed = "/Items?Recursive=true&IncludeItemTypes=Movie,Person&SortBy=ProductionYear,Name&StartIndex=2";
@@ -192,6 +248,225 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
         response_names(&fetch(mixed).await),
         ["Baker", "Charlie", "Delta", "Echo"]
     );
+
+    // No progress or video probe exists. Neither the count nor the page
+    // should include a credit for a filter requiring playable media.
+    for route in ["/Items?Recursive=true", &persons] {
+        for filter in [
+            "Filters=IsResumable",
+            "IsResumable=true",
+            "IsHD=true",
+            "IsHD=false",
+            "Is4K=true",
+            "Is4K=false",
+            "VideoCodecs=hevc",
+            "Containers=mp4",
+        ] {
+            let page = fetch(&format!("{route}&{filter}")).await;
+            assert_eq!(page["TotalRecordCount"], 0, "{route}&{filter} -> {page}");
+            assert!(response_names(&page).is_empty());
+        }
+    }
+    let unplayed = fetch(&format!("{persons}&IsResumable=false")).await;
+    assert_eq!(unplayed["TotalRecordCount"], 5);
+
+    let repeated = fetch("/Items?Recursive=true&IncludeItemTypes=Person,person").await;
+    assert_eq!(repeated["TotalRecordCount"], 5);
+    assert!(
+        repeated["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["Type"] == "Person")
+    );
+    // The MediaTypes intersection already removed Person. It must remain
+    // excluded both on a mixed browse and on a direct ID lookup.
+    for suffix in [String::new(), format!("&Ids={alice},{movie_id}")] {
+        let page = fetch(&format!(
+            "/Items?Recursive=true&IncludeItemTypes=Movie,Person&MediaTypes=Video{suffix}"
+        ))
+        .await;
+        assert_eq!(response_names(&page), ["Baker"]);
+        assert_eq!(page["TotalRecordCount"], 1);
+    }
+    // Insert in reverse name order and force equal dates. Every page must
+    // be the same slice as the corresponding unpaged request.
+    let mut second = empty_media_insert("Abel".into(), "Movie", library);
+    second.production_year = movie.production_year;
+    second.sort_name = None;
+    second.width = Some(1920);
+    second.height = Some(1080);
+    let second_id = items::insert(&pool, &second).await?;
+    crate::common::set_artwork(&pool, second_id, &[("Primary", "abel-poster")]).await;
+    // The HTTP layer drops valueless parameters. A nonempty list made of
+    // separators still reaches projection with no image kinds selected.
+    for (option, includes_poster) in [
+        ("", true),
+        ("&ImageTypeLimit=0", false),
+        ("&EnableImageTypes=", true),
+        ("&EnableImageTypes=,", false),
+    ] {
+        let page = fetch(&format!(
+            "/Users/{user}/Items?Recursive=true&IncludeItemTypes=Movie&Ids={second_id}&Fields=PrimaryImageAspectRatio{option}"
+        )).await;
+        let item = &page["Items"][0];
+        assert_eq!(item["Id"], second_id.to_string());
+        assert_eq!(item["PrimaryImageAspectRatio"], json!(2.0 / 3.0));
+        if includes_poster {
+            assert_eq!(item["ImageTags"]["Primary"], "abel-poster", "{option}");
+        } else {
+            assert_eq!(item["ImageTags"], json!({}), "{option}");
+        }
+    }
+
+    sqlx::query("UPDATE people SET date_created = '2000-01-01' WHERE id = ANY($1)")
+        .bind(rows.iter().map(|p| p.id).collect::<Vec<_>>())
+        .execute(&pool)
+        .await?;
+    for (params, expected) in [
+        (
+            "Movie,Person&SortBy=ProductionYear",
+            vec![
+                "Alice", "Bravo", "Abel", "Baker", "Charlie", "Delta", "Echo",
+            ],
+        ),
+        (
+            "Movie,Person&SortBy=SortName",
+            vec![
+                "Abel", "Alice", "Baker", "Bravo", "Charlie", "Delta", "Echo",
+            ],
+        ),
+        (
+            "Movie,Person&SortBy=IsPlayed",
+            vec![
+                "Abel", "Alice", "Baker", "Bravo", "Charlie", "Delta", "Echo",
+            ],
+        ),
+        (
+            "Person&SortBy=DateCreated,SortName&SortOrder=Descending,Ascending",
+            vec!["Alice", "Bravo", "Charlie", "Delta", "Echo"],
+        ),
+        (
+            "Movie,Person&SortBy=ProductionYear,Name&SortOrder=Descending,Ascending",
+            vec![
+                "Delta", "Charlie", "Abel", "Baker", "Bravo", "Alice", "Echo",
+            ],
+        ),
+    ] {
+        let url = format!("/Items?Recursive=true&IncludeItemTypes={params}");
+        let all = fetch(&url).await;
+        assert_eq!(response_names(&all), expected, "{url}");
+        for (index, item) in all["Items"].as_array().unwrap().iter().enumerate() {
+            let page = fetch(&format!("{url}&StartIndex={index}&Limit=1")).await;
+            assert_eq!(page["TotalRecordCount"], expected.len(), "{url}");
+            assert_eq!(page["Items"], json!([item]), "{url} index={index}");
+        }
+    }
+    let global = format!("/Items?UserId={user}&Recursive=true&IncludeItemTypes=Movie,Person");
+    for sort in [
+        "SortName",
+        "SeriesPresentation,SortName",
+        "IsPlayed",
+        "Runtime",
+        "OfficialRating",
+        "CommunityRating",
+        "CriticRating",
+        "DatePlayed",
+        "PlayCount",
+        "DateLastContentAdded",
+        "DateModified",
+        "IsFolder",
+    ] {
+        let page = fetch(&format!(
+            "{global}&SortBy={sort}&Limit=2&EnableUserData=false"
+        ))
+        .await;
+        assert_eq!(page["TotalRecordCount"], 7, "{sort}");
+        assert_eq!(response_names(&page).len(), 2);
+        assert!(page["Items"][0].get("UserData").is_none());
+        let no_total = fetch(&format!(
+            "{global}&SortBy={sort}&Limit=2&EnableUserData=false&Fields=UserData&EnableTotalRecordCount=false"
+        )).await;
+        assert_eq!(no_total["Items"], page["Items"], "{sort}");
+    }
+    // With no total, each source may stop at offset + limit. The concatenated
+    // pages still have to agree with an unbounded, counted mixed browse.
+    let full = fetch(&format!("{global}&SortBy=SortName")).await;
+    let mut paged = Vec::new();
+    for offset in [0, 2, 4, 6] {
+        let page = fetch(&format!(
+            "{global}&SortBy=SortName&EnableTotalRecordCount=false&StartIndex={offset}&Limit=2"
+        ))
+        .await;
+        assert_eq!(page["TotalRecordCount"], 0);
+        paged.extend(response_names(&page));
+    }
+    assert_eq!(paged, response_names(&full));
+    let count = fetch(&format!("{global}&Limit=0")).await;
+    assert_eq!(count["TotalRecordCount"], 7);
+    assert!(response_names(&count).is_empty());
+    let page = fetch(&format!(
+        "{global}&SortBy=IsFavorite&SortOrder=Descending&EnableTotalRecordCount=false&Limit=1"
+    ))
+    .await;
+    assert_eq!(page["TotalRecordCount"], 0);
+    assert_eq!(response_names(&page), ["Alice"]);
+    // Search sorts on the displayed runtime. The hidden episode would
+    // reverse this order if included in the series average.
+    let (show, visible_eps) = crate::common::insert_test_series_and_episodes(
+        &pool,
+        other_library,
+        "Baker Show",
+        crate::common::unique_tmdb_id(),
+        12_000_000_000,
+        &[(1, 1, "Short")],
+    )
+    .await;
+    let mut long = empty_media_insert("Hidden long".into(), "Episode", other_library);
+    long.tags = json!(["Hidden"]);
+    long.series_id = Some(show);
+    long.parent_id = Some(show);
+    long.parent_index_number = Some(1);
+    long.index_number = Some(2);
+    long.run_time_ticks = Some(180_000_000_000);
+    items::insert(&pool, &long).await?;
+    emby_db::repo::playstate::mark_played(&pool, user, visible_eps[0], chrono::Utc::now()).await?;
+    for kinds in ["Movie,Series,Person", "Movie,Series"] {
+        let url = format!(
+            "/Items?Recursive=true&SearchTerm=Baker&IncludeItemTypes={kinds}&SortBy=Runtime&SortOrder=Ascending"
+        );
+        let all = fetch(&url).await;
+        assert_eq!(response_names(&all), ["Baker Show", "Baker"]);
+        assert_eq!(all["Items"][0]["RunTimeTicks"], 12_000_000_000_i64);
+        let page = fetch(&format!("{url}&Limit=1&EnableTotalRecordCount=false")).await;
+        assert_eq!(page["Items"], json!([all["Items"][0]]));
+        // Only the visible episode counts. Reading the series' own user_data
+        // would tie the two and put the alphabetically earlier movie first.
+        for (direction, first) in [("Ascending", "Baker Show"), ("Descending", "Baker")] {
+            let page = fetch(&format!(
+                "/Items?UserId={user}&Recursive=true&SearchTerm=Baker&IncludeItemTypes={kinds}&SortBy=IsPlayed,SortName&SortOrder={direction},Ascending&Limit=1"
+            )).await;
+            assert_eq!(response_names(&page), [first], "{kinds} {direction}");
+        }
+    }
+    // A filter which matches both people must not swap namesakes across
+    // the indexed profile page, filtered profile page and merged Items page.
+    sqlx::query("UPDATE people SET name = 'Namesake' WHERE id = ANY($1)")
+        .bind(vec![alice, bravo])
+        .execute(&pool)
+        .await?;
+    for scope in [
+        "Person",
+        "Person&HasOverview=true",
+        "Movie,Person",
+        "Movie,Person&EnableTotalRecordCount=false",
+    ] {
+        let page = fetch(&format!(
+            "/Items?Recursive=true&IncludeItemTypes={scope}&SortBy=Name&SortOrder=Descending&Limit=2"
+        )).await;
+        assert_eq!(page["Items"][0]["Id"], bravo.to_string(), "{scope}");
+        assert_eq!(page["Items"][1]["Id"], alice.to_string(), "{scope}");
+    }
     users::delete(&pool, user).await?;
     libraries::delete(&pool, other_library).await?;
     libraries::delete(&pool, library).await?;
@@ -299,6 +574,11 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         .await
         .unwrap();
 
+    sqlx::query("UPDATE people SET primary_image_tag = 'alice-photo' WHERE identity_key=$1")
+        .bind(&key_alice_1)
+        .execute(&pool)
+        .await
+        .unwrap();
     let fetch_persons = |query: &str| {
         let app_client = app.client.clone();
         let url = format!("{}/Persons?UserId={user_id}{query}", app.base_url);
@@ -330,6 +610,43 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     let no_total = fetch_persons("&StartIndex=0&Limit=2&EnableTotalRecordCount=false").await;
     assert_eq!(no_total["TotalRecordCount"], 0);
     assert_eq!(response_names(&no_total), vec!["Alice", "Bravo"]);
+    assert!(no_total["Items"][0].get("UserData").is_some());
+    let anonymous =
+        fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableUserData=false").await;
+    assert_eq!(response_names(&anonymous), response_names(&no_total));
+    assert!(
+        anonymous["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("UserData").is_none())
+    );
+    let basic = &no_total["Items"][0];
+    assert_eq!(basic["ImageTags"]["Primary"], "alice-photo");
+    let no_images = fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableImages=False").await;
+    assert_eq!(no_images["Items"][0]["Id"], basic["Id"]);
+    assert!(no_images["Items"][0].get("ImageTags").is_none());
+    assert!(no_images["Items"][0].get("BackdropImageTags").is_none());
+    let restored = fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableImages=true").await;
+    assert_eq!(restored["Items"][0], *basic);
+    for key in [
+        "Overview",
+        "ProviderIds",
+        "ExternalUrls",
+        "ProductionLocations",
+        "DateCreated",
+    ] {
+        assert!(basic.get(key).is_none(), "{key} was not requested: {basic}");
+    }
+    let extra = fetch_persons(
+        "&Limit=2&EnableTotalRecordCount=false&Fields=ProviderIds,DateCreated,ExternalUrls",
+    )
+    .await;
+    assert_eq!(extra["Items"][0]["Id"], basic["Id"]);
+    assert!(extra["Items"][0]["ProviderIds"].is_object());
+    assert!(extra["Items"][0]["ExternalUrls"].is_array());
+    assert!(extra["Items"][0]["DateCreated"].is_string());
+    assert!(extra["Items"][0].get("Overview").is_none());
 
     let no_total_mixed = fetch_persons("&StartIndex=2&Limit=2&EnableTotalRecordCount=False").await;
     assert_eq!(no_total_mixed["TotalRecordCount"], 0);
@@ -396,6 +713,17 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         response_names(&movies_only),
         vec!["Alice", "Charlie", "Édith Piaf"]
     );
+
+    let movie_page =
+        fetch_persons("&IncludeItemTypes=mOvIe&Limit=3&EnableTotalRecordCount=false").await;
+    assert_eq!(movie_page["Items"], movies_only["Items"]);
+    assert_eq!(movie_page["TotalRecordCount"], 0);
+    let movie_count = fetch_persons("&IncludeItemTypes=Movie&Limit=0").await;
+    assert_eq!(movie_count["TotalRecordCount"], 3);
+    assert!(response_names(&movie_count).is_empty());
+    let no_matches = fetch_persons("&IncludeItemTypes=Audio&Limit=3").await;
+    assert_eq!(no_matches["TotalRecordCount"], 0);
+    assert!(response_names(&no_matches).is_empty());
 
     let series_only = fetch_persons("&IncludeItemTypes=Series").await;
     assert_eq!(series_only["TotalRecordCount"], 2);
@@ -530,9 +858,11 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         .await
         .unwrap();
     assert_eq!(fast_total, 5);
-    let fast_page = taxonomy::list_person_rows_page_fast(&pool, &visible, false, 1, 2)
-        .await
-        .unwrap();
+    let fast_page =
+        taxonomy::list_person_page_fast(&pool, &visible, false, 1, 2, Default::default())
+            .await
+            .unwrap()
+            .items;
     assert_eq!(
         fast_page
             .iter()
@@ -557,6 +887,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         false,
         10,
         2,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -756,19 +1087,47 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .unwrap();
         let visible = vec![movies];
 
-        for (label, descending) in [("fast page ASC", false), ("fast page DESC", true)] {
+        for (label, descending, skip_total_count, skip_images) in [
+            ("Persons ASC", false, false, false),
+            ("Persons DESC", true, false, false),
+            ("Persons ASC without total", false, true, false),
+            ("Persons DESC without total", true, true, false),
+            ("Persons without images", false, true, true),
+        ] {
             {
                 let mut conn = capture.acquire().await.unwrap();
                 conn.clear_cached_statements().await.unwrap();
             }
-            let page = taxonomy::list_person_rows_page_fast(&capture, &visible, descending, 0, 50)
-                .await
-                .unwrap();
-            assert_eq!(page.len(), 50, "{label} must return 50 names");
+            let page = taxonomy::list_person_page_scoped(
+                &capture,
+                &["Movie", "Series", "Season", "Episode", "Video", "Trailer"],
+                &visible,
+                None,
+                None,
+                true,
+                None,
+                None,
+                false,
+                None,
+                None,
+                false,
+                descending,
+                0,
+                50,
+                emby_db::repo::people::PersonListFields {
+                    skip_total_count,
+                    skip_images,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.total_count, if skip_total_count { 0 } else { 2000 });
+            assert_eq!(page.items.len(), 50, "{label} must return 50 names");
 
             let statements: Vec<String> = sqlx::query_scalar(
                 "SELECT statement FROM pg_prepared_statements
-                 WHERE statement LIKE '%FROM people p%'
+                 WHERE statement LIKE '%person_credits%'
                    AND statement NOT LIKE '%pg_prepared_statements%'",
             )
             .fetch_all(&capture)
@@ -776,17 +1135,32 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .unwrap();
             assert_eq!(statements.len(), 1, "{label} SQL: {statements:#?}");
 
-            let explain_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            let sql = statements[0].replace('"', "");
+            for column in [
+                "overview",
+                "production_locations",
+                "provider_ids",
+                "external_urls",
+            ] {
+                assert!(!sql.contains(&format!(".{column}")), "{label}: {sql}");
+            }
+            assert_eq!(
+                sql.contains(".primary_image_tag"),
+                !skip_images,
+                "{label}: {sql}"
+            );
+            assert_eq!(sql.contains("COUNT(*)"), !skip_total_count);
+            let mut explain = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
                 statements[0]
             )))
-            .bind(&visible)
-            .bind(0_i64)
-            .bind(50_i64)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+            .bind(&visible);
+            if !skip_total_count {
+                explain = explain.bind(0_i64);
+            }
+            let explain_row = explain.bind(50_i64).fetch_one(&pool).await.unwrap();
             let plan: Value = explain_row.get(0);
+            crate::common::report_query_plan(label, &statements[0], &plan);
             let root = &plan[0]["Plan"];
             assert_eq!(
                 root["Actual Rows"].as_f64(),
@@ -795,6 +1169,14 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             );
 
             let nodes = collect_plan_nodes(root);
+            assert_eq!(
+                nodes
+                    .iter()
+                    .filter(|node| node["Relation Name"] == "person_credits")
+                    .count(),
+                1,
+                "{label} must share the credit scan for page and total: {plan:#}"
+            );
             let relations = nodes
                 .iter()
                 .filter_map(|node| node["Relation Name"].as_str())
@@ -802,14 +1184,23 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             for needed in ["people", "person_credits", "media_entities"] {
                 assert!(relations.contains(&needed), "{label}: {plan:#}");
             }
-            assert!(
-                nodes
+            if skip_total_count {
+                let ordered = nodes
                     .iter()
-                    .filter(|node| node["Relation Name"] == "person_provider_ids")
-                    .all(|node| node["Actual Loops"].as_f64().is_some_and(|n| n <= 50.0)),
-                "{label}: {plan:#}"
-            );
-            for unnecessary in ["media_versions", "images"] {
+                    .find(|n| n["Index Name"] == "people_display_order_idx")
+                    .unwrap_or_else(|| panic!("{label} needs ordered, bounded access: {plan:#}"));
+                assert!(
+                    ordered["Actual Rows"].as_f64().unwrap() <= 50.0,
+                    "{label}: {plan:#}"
+                );
+                assert!(
+                    nodes
+                        .iter()
+                        .any(|n| n["Index Name"] == "people_display_name_idx"),
+                    "{label}: {plan:#}"
+                );
+            }
+            for unnecessary in ["media_versions", "images", "person_provider_ids"] {
                 assert!(!relations.contains(&unnecessary), "{label}: {plan:#}");
             }
             assert!(
@@ -867,6 +1258,7 @@ async fn person_counts_distinguish_identities_and_names_across_visible_libraries
             0,
             10,
             true,
+            None,
         )
         .await
         .unwrap();

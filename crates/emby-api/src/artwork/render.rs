@@ -10,7 +10,7 @@ pub(super) fn quoted_etag(tag: &str) -> String {
     format!("\"{tag}\"")
 }
 
-pub(super) fn image_response_builder(
+pub(crate) fn image_response_builder(
     content_type: &str,
     etag_tag: &str,
     cache_control: &'static str,
@@ -318,29 +318,13 @@ async fn run_inflight_render(
                 return;
             };
             let _disk_permit = state.acquire_rendered_image_disk_write_permit().await;
-            write_rendered_cache_file(disk_path, &cached.bytes).await;
+            if let Err(error) =
+                emby_app::workers::persist_rendered_image(disk_path.to_owned(), cached.bytes).await
+            {
+                tracing::warn!(path = %disk_path.display(), %error, "Cannot persist rendered image cache file");
+            }
         }
         Err(error) => job.finish(Err(error)),
-    }
-}
-
-async fn write_rendered_cache_file(cache_path: &FsPath, data: &[u8]) {
-    let Some(parent) = cache_path.parent() else {
-        return;
-    };
-    if let Err(error) = tokio::fs::create_dir_all(parent).await {
-        tracing::warn!(path = %parent.display(), %error, "Cannot create rendered image cache directory");
-        return;
-    }
-    let temporary = parent.join(format!(".{}.tmp", Uuid::new_v4()));
-    if let Err(error) = tokio::fs::write(&temporary, data).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        tracing::warn!(path = %temporary.display(), %error, "Cannot write temporary rendered image cache file");
-        return;
-    }
-    if let Err(error) = tokio::fs::rename(&temporary, cache_path).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        tracing::warn!(path = %cache_path.display(), %error, "Cannot commit rendered image cache file");
     }
 }
 

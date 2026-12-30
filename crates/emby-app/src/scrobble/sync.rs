@@ -18,7 +18,7 @@ use emby_core::concurrency::InflightGuard;
 use emby_db::DbResult;
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
-    BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, SyncableEpisodeRow,
+    BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, SyncScope, SyncableEpisodeRow,
     SyncableMovieRow,
 };
 pub use emby_dto::admin::{
@@ -199,9 +199,8 @@ pub async fn import_user(
             &app_state.db,
             user_id,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            access.visibility_policy(),
+            SyncScope::All,
         )
         .await?
     } else {
@@ -213,9 +212,8 @@ pub async fn import_user(
             &app_state.db,
             user_id,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            access.visibility_policy(),
+            SyncScope::All,
         )
         .await?
     } else {
@@ -545,22 +543,25 @@ pub async fn export_user(
         return Ok(ExportSyncReport::default());
     }
 
+    let sync_collection = provider.supports_collection() && account.sync_collection;
     let local_movies = emby_db::repo::scrobble::list_syncable_movies(
         &app_state.db,
         user_id,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
+        if sync_collection {
+            SyncScope::All
+        } else {
+            SyncScope::Watched
+        },
     )
     .await?;
     let local_episodes = emby_db::repo::scrobble::list_syncable_episodes(
         &app_state.db,
         user_id,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
+        SyncScope::Watched,
     )
     .await?;
 
@@ -602,13 +603,11 @@ pub async fn export_user(
     }
 
     // Optional Trakt Collection sync (never executed for DuckLog).
-    if provider.supports_collection() && account.sync_collection {
+    if sync_collection {
         let local_series = emby_db::repo::scrobble::list_syncable_series(
             &app_state.db,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            access.visibility_policy(),
         )
         .await?;
         let remote_col_movies = scrobble_state
@@ -947,26 +946,22 @@ async fn import_newly_identified_for_account(
     }
 
     let db = &app_state.db;
-    let mut local_movies = emby_db::repo::scrobble::list_syncable_movies_by_versions(
+    let mut local_movies = emby_db::repo::scrobble::list_syncable_movies(
         db,
         user_id,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-        version_ids,
+        access.visibility_policy(),
+        SyncScope::Versions(version_ids),
     )
     .await?;
     local_movies.retain(|m| !ExternalMediaIds::from_provider_ids_json(&m.provider_ids).is_empty());
 
-    let mut local_episodes = emby_db::repo::scrobble::list_syncable_episodes_by_versions(
+    let mut local_episodes = emby_db::repo::scrobble::list_syncable_episodes(
         db,
         user_id,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
-        version_ids,
+        access.visibility_policy(),
+        SyncScope::Versions(version_ids),
     )
     .await?;
     local_episodes.retain(|ep| ResolvedEpisode::local(ep).is_some());

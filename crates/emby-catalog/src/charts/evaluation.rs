@@ -1,4 +1,5 @@
 use super::*;
+use emby_db::repo::items::{SortKey, SortSpec};
 
 fn entry_matches_search(entry: &ChartEntry, needle_lower: &str, enable_chinese: bool) -> bool {
     let (name, original_title): (&str, Option<&str>) = match entry {
@@ -159,7 +160,7 @@ struct StaticFilterContext<'a> {
 impl ExternalListEvalFilters<'_> {
     fn matches_rank(&self, item: &matching::RankedItem) -> bool {
         let matches_type = |kind: &String| kind.eq_ignore_ascii_case(&item.media_type);
-        (!self.local_only || item.entity_id.is_some())
+        (!self.local_only || item.local.is_some())
             && self.ids.as_ref().is_none_or(|ids| ids.contains(&item.id))
             && !self.exclude_ids.contains(&item.id)
             && (self.include_item_types.is_empty()
@@ -254,111 +255,83 @@ struct EntryUserState {
     last_played_ts: Option<i64>,
 }
 
-async fn load_entries_user_state(
+async fn load_rank_state(
     pool: &emby_db::PgPool,
-    user_id: Uuid,
-    access: &UserAccessContext,
-    entries: &[ChartEntry],
-) -> emby_db::DbResult<(HashMap<i64, EntryUserState>, ListUserData)> {
-    let mut local_ids: Vec<i64> = Vec::new();
-    let mut series_ids: Vec<i64> = Vec::new();
-    for entry in entries {
-        if let ChartEntry::Local(row) = entry {
-            local_ids.push(row.id);
-            if row.r#type == "Series" {
-                series_ids.push(row.id);
-            }
-        }
-    }
-    local_ids.sort_unstable();
-    local_ids.dedup();
-    series_ids.sort_unstable();
-    series_ids.dedup();
-
-    let user_data = if local_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &local_ids).await?
-    };
-    let tv_counts = if series_ids.is_empty() {
-        HashMap::new()
-    } else {
-        emby_db::repo::items::get_tv_folder_counts(
-            pool,
-            &series_ids,
-            &[],
-            user_id,
-            access.visibility_policy(),
-        )
-        .await?
-    };
-
-    let mut out = HashMap::with_capacity(local_ids.len());
-    for entry in entries {
-        let ChartEntry::Local(row) = entry else {
-            continue;
-        };
-        let ud = user_data.get(&row.id);
-        // For Series, derive played state from policy-visible child episodes,
-        // matching `push_played_filter` in `emby-db/src/repo/items/query.rs`.
-        let played = if row.r#type == "Series" {
-            tv_counts
-                .get(&row.id)
-                .is_some_and(|c| c.series_episode_count > 0 && c.unplayed_item_count == 0)
-        } else {
-            ud.is_some_and(|d| d.played)
-        };
-        let is_favorite = ud.is_some_and(|d| d.is_favorite);
-        let is_resumable =
-            ud.is_some_and(|d| d.playback_position_ticks > 0 && !d.played && !d.hide_from_resume);
-        let play_count = ud.map(|d| d.play_count).unwrap_or(0);
-        let last_played_ts = ud
-            .and_then(|d| d.last_played_date)
-            .map(|dt| dt.timestamp_nanos_opt().unwrap_or_default());
-        out.insert(
-            row.id,
-            EntryUserState {
-                played,
-                is_favorite,
-                is_resumable,
-                play_count,
-                last_played_ts,
-            },
-        );
-    }
-    Ok((
-        out,
-        ListUserData {
-            user_data,
-            tv_counts,
-        },
-    ))
-}
-
-fn filter_entries_by_user_state(
+    query: &ChartQuery<'_>,
     filters: &ExternalListEvalFilters<'_>,
-    user_states: &HashMap<i64, EntryUserState>,
-    entries: &mut Vec<ChartEntry>,
-) {
+    sort: Option<&SortSpec>,
+    ranks: &mut Vec<matching::RankedItem>,
+) -> emby_db::DbResult<(HashMap<i64, EntryUserState>, Option<ListUserData>)> {
     if filters.is_played.is_none()
         && filters.is_favorite.is_none()
         && filters.is_resumable.is_none()
+        && !sort.is_some_and(SortSpec::needs_user_data)
     {
-        return;
+        return Ok((HashMap::new(), None));
     }
-    entries.retain(|entry| {
-        let st = match entry {
-            ChartEntry::Local(row) => user_states.get(&row.id).copied().unwrap_or_default(),
-            ChartEntry::Virtual(_) => EntryUserState::default(),
+    let played = filters.is_played.is_some()
+        || sort.is_some_and(|spec| spec.clauses.iter().any(|key| key.key == SortKey::IsPlayed));
+    let local = ranks.iter().filter_map(|rank| {
+        let (_, content) = rank.local?;
+        Some((
+            rank.id,
+            content,
+            canonical_external_media_type(&rank.media_type),
+        ))
+    });
+    let data = crate::lists::ListEnrichmentTargets::collect(local, played)
+        .preload(pool, query.user_id, query.access.visibility_policy())
+        .await?;
+    let mut states = HashMap::new();
+    ranks.retain(|rank| {
+        let state = if rank.local.is_some() {
+            let ud = data.user_data.get(&rank.id);
+            let state = EntryUserState {
+                played: data.tv_counts.get(&rank.id).map_or_else(
+                    || ud.is_some_and(|d| d.played),
+                    |c| c.series_episode_count > 0 && c.unplayed_item_count == 0,
+                ),
+                is_favorite: ud.is_some_and(|d| d.is_favorite),
+                is_resumable: ud.is_some_and(|d| {
+                    d.playback_position_ticks > 0 && !d.played && !d.hide_from_resume
+                }),
+                play_count: ud.map_or(0, |d| d.play_count),
+                last_played_ts: ud
+                    .and_then(|d| d.last_played_date)
+                    .and_then(|dt| dt.timestamp_nanos_opt()),
+            };
+            states.insert(rank.id, state);
+            state
+        } else {
+            EntryUserState::default()
         };
-        filters.is_played.is_none_or(|wanted| st.played == wanted)
+        filters
+            .is_played
+            .is_none_or(|wanted| state.played == wanted)
             && filters
                 .is_favorite
-                .is_none_or(|wanted| st.is_favorite == wanted)
+                .is_none_or(|wanted| state.is_favorite == wanted)
             && filters
                 .is_resumable
-                .is_none_or(|wanted| st.is_resumable == wanted)
+                .is_none_or(|wanted| state.is_resumable == wanted)
     });
+    Ok((states, Some(data)))
+}
+
+fn compare_state(
+    key: SortKey,
+    desc: bool,
+    a: EntryUserState,
+    b: EntryUserState,
+) -> std::cmp::Ordering {
+    match key {
+        SortKey::DatePlayed => cmp_opt_nulls_last(a.last_played_ts, b.last_played_ts, desc),
+        SortKey::PlayCount => apply_direction(a.play_count.cmp(&b.play_count), desc),
+        // Emby puts completed titles first in ascending played order.
+        SortKey::IsPlayed => apply_direction(b.played.cmp(&a.played), desc),
+        SortKey::IsFavoriteOrLiked => apply_direction(a.is_favorite.cmp(&b.is_favorite), desc),
+        _ => unreachable!("only user-state keys are compared here"),
+    }
 }
 
 fn cmp_opt_nulls_last<T: Ord>(a: Option<T>, b: Option<T>, descending: bool) -> std::cmp::Ordering {
@@ -427,8 +400,6 @@ fn compare_chart_entry_sort_key(
     b: &IndexedChartEntry,
     user_states: &HashMap<i64, EntryUserState>,
 ) -> std::cmp::Ordering {
-    use emby_db::repo::items::SortKey;
-
     match key {
         SortKey::SortName | SortKey::SeriesSortName | SortKey::SeriesPresentation => {
             apply_direction(a.sort_key.cmp(&b.sort_key), desc)
@@ -448,9 +419,13 @@ fn compare_chart_entry_sort_key(
             cmp_opt_nulls_last(year(&a.entry), year(&b.entry), desc)
         }
         SortKey::CommunityRating | SortKey::CriticRating => {
-            let rating = |entry: &ChartEntry| match entry {
-                ChartEntry::Local(r) => r.community_rating,
-                ChartEntry::Virtual(v) => v.community_rating,
+            let rating = |entry: &ChartEntry| match (key, entry) {
+                (SortKey::CriticRating, ChartEntry::Local(r)) => {
+                    crate::item_dto::critic_rating(&r.extra_data)
+                }
+                (SortKey::CriticRating, ChartEntry::Virtual(_)) => None,
+                (_, ChartEntry::Local(r)) => r.community_rating,
+                (_, ChartEntry::Virtual(v)) => v.community_rating,
             };
             cmp_opt_f32_nulls_last(rating(&a.entry), rating(&b.entry), desc)
         }
@@ -510,26 +485,19 @@ fn compare_chart_entry_sort_key(
             };
             cmp_opt_nulls_last(pidx(&a.entry), pidx(&b.entry), desc)
         }
-        SortKey::DatePlayed => cmp_opt_nulls_last(
-            entry_user_state(&a.entry, user_states).and_then(|s| s.last_played_ts),
-            entry_user_state(&b.entry, user_states).and_then(|s| s.last_played_ts),
+        SortKey::DatePlayed
+        | SortKey::PlayCount
+        | SortKey::IsPlayed
+        | SortKey::IsFavoriteOrLiked => compare_state(
+            key,
             desc,
+            entry_user_state(&a.entry, user_states)
+                .copied()
+                .unwrap_or_default(),
+            entry_user_state(&b.entry, user_states)
+                .copied()
+                .unwrap_or_default(),
         ),
-        SortKey::PlayCount => {
-            let ca = entry_user_state(&a.entry, user_states).map_or(0, |s| s.play_count);
-            let cb = entry_user_state(&b.entry, user_states).map_or(0, |s| s.play_count);
-            apply_direction(ca.cmp(&cb), desc)
-        }
-        SortKey::IsPlayed => {
-            let pa = entry_user_state(&a.entry, user_states).is_some_and(|s| s.played);
-            let pb = entry_user_state(&b.entry, user_states).is_some_and(|s| s.played);
-            apply_direction(pa.cmp(&pb), desc)
-        }
-        SortKey::IsFavoriteOrLiked => {
-            let fa = entry_user_state(&a.entry, user_states).is_some_and(|s| s.is_favorite);
-            let fb = entry_user_state(&b.entry, user_states).is_some_and(|s| s.is_favorite);
-            apply_direction(fa.cmp(&fb), desc)
-        }
         SortKey::Random => a.rand_key.cmp(&b.rand_key),
     }
 }
@@ -586,16 +554,48 @@ fn sort_chart_entries(
     entries.extend(indexed.into_iter().map(|item| item.entry));
 }
 
+// Chart membership is already resolved. Only fill matching series that
+// need the same visible-episode average exposed by the search projection.
+async fn fill_search_runtimes(
+    pool: &emby_db::PgPool,
+    query: &ChartQuery<'_>,
+    entries: &mut [ChartEntry],
+) -> emby_db::DbResult<()> {
+    let series: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ChartEntry::Local(row) if row.r#type == "Series" && row.run_time_ticks.is_none() => {
+                Some(row.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let averages = emby_db::repo::items::get_tv_folder_avg_runtimes(
+        pool,
+        &series,
+        &[],
+        query.access.visibility_policy(),
+    )
+    .await?;
+    for entry in entries {
+        if let ChartEntry::Local(row) = entry
+            && let Some(runtime) = averages.get(&row.id)
+        {
+            row.run_time_ticks = *runtime;
+        }
+    }
+    Ok(())
+}
+
 pub async fn select_chart_page(
     pool: &emby_db::PgPool,
     list: &ExternalListRow,
-    access: &UserAccessContext,
-    user_id: Uuid,
+    query: ChartQuery<'_>,
     filters: &ExternalListEvalFilters<'_>,
     flags: impl Future<Output = crate::SearchSortFlags>,
-    visible_physical_ids: &[i64],
 ) -> emby_db::DbResult<(Vec<ChartEntry>, i32, Option<ListUserData>)> {
-    let mut ranks = matching::ranked_items(pool, list, visible_physical_ids, Some(access)).await?;
+    let mut ranks =
+        matching::ranked_items(pool, list, query.visible_physical_ids, Some(query.access)).await?;
     ranks.retain(|item| filters.matches_rank(item));
     if ranks.is_empty() {
         return Ok((Vec::new(), 0, None));
@@ -608,21 +608,45 @@ pub async fn select_chart_page(
         .map(str::to_lowercase);
     let has_explicit_sort = filters.limit.is_none_or(|limit| limit > 0)
         && filters.sort_by.is_some_and(|s| !s.trim().is_empty());
+    let mut explicit_sort_spec =
+        has_explicit_sort.then(|| SortSpec::parse(filters.sort_by, filters.sort_order));
+    let (user_states, preloaded) = load_rank_state(
+        pool,
+        &query,
+        filters,
+        explicit_sort_spec.as_ref(),
+        &mut ranks,
+    )
+    .await?;
+    if let Some(sort) = &explicit_sort_spec
+        && sort
+            .clauses
+            .iter()
+            .all(|clause| clause.key.needs_user_data())
+    {
+        let state = |rank: &matching::RankedItem| {
+            rank.local
+                .and_then(|_| user_states.get(&rank.id))
+                .copied()
+                .unwrap_or_default()
+        };
+        ranks.sort_by(|a, b| {
+            let (a, b) = (state(a), state(b));
+            sort.clauses
+                .iter()
+                .fold(std::cmp::Ordering::Equal, |ord, clause| {
+                    ord.then_with(|| {
+                        compare_state(clause.key, clause.direction.is_descending(), a, b)
+                    })
+                })
+        });
+        explicit_sort_spec = None;
+    }
     let needs_flags = search_needle.is_some()
-        || has_explicit_sort
+        || explicit_sort_spec.is_some()
         || filters.name_starts_with.is_some()
         || filters.name_starts_with_or_greater.is_some()
         || filters.name_less_than.is_some();
-    let explicit_sort_spec = has_explicit_sort
-        .then(|| emby_db::repo::items::SortSpec::parse(filters.sort_by, filters.sort_order));
-    let needs_user_state = filters.is_played.is_some()
-        || filters.is_favorite.is_some()
-        || filters.is_resumable.is_some()
-        || explicit_sort_spec
-            .as_ref()
-            .is_some_and(|spec| spec.needs_user_data());
-    let hydrate =
-        |items| matching::hydrate_items(pool, list.id, access, visible_physical_ids, items);
     let needs_metadata = needs_flags
         || filters.is_folder.is_some()
         || filters
@@ -634,11 +658,30 @@ pub async fn select_chart_page(
         || !filters.studios.is_empty()
         || !filters.tags.is_empty()
         || !filters.exclude_tags.is_empty();
-    if !needs_metadata && !needs_user_state {
+    if !needs_metadata {
         let (page, total) = filters.page(ranks);
-        return Ok((hydrate(page).await?, total, None));
+        return Ok((
+            query
+                .hydrate_items(pool, list.id, page, query.fields)
+                .await?,
+            total,
+            preloaded,
+        ));
     }
-    let mut entries = hydrate(ranks).await?;
+    let filter_fields = |base: MediaItemFields| MediaItemFields {
+        genres: base.genres || !filters.genres.is_empty(),
+        studios: base.studios || !filters.studios.is_empty(),
+        tags: base.tags || !filters.tags.is_empty() || !filters.exclude_tags.is_empty(),
+        ..base
+    };
+    let narrow = filter_fields(MediaItemFields {
+        images: false,
+        ..MediaItemFields::BASIC
+    });
+    let full = filter_fields(query.fields);
+    let sliced = filters.start_index > 0 || filters.limit.is_some_and(|v| v < ranks.len() as i64);
+    let fields = if sliced { narrow } else { full };
+    let mut entries = query.hydrate_items(pool, list.id, ranks, fields).await?;
     let (enable_chinese, enable_pinyin_sort) = if needs_flags {
         let flags = flags.await;
         (flags.enable_chinese_search, flags.enable_pinyin_sort)
@@ -683,19 +726,46 @@ pub async fn select_chart_page(
     };
     entries.retain(|entry| entry_matches_static_filters(entry, &filter_ctx));
 
-    let (user_states, preloaded) = if needs_user_state {
-        let (states, data) = load_entries_user_state(pool, user_id, access, &entries).await?;
-        (states, Some(data))
-    } else {
-        (HashMap::new(), None)
-    };
-    filter_entries_by_user_state(filters, &user_states, &mut entries);
-
+    let search_runtime = filter_ctx.search_needle.is_some()
+        && explicit_sort_spec.as_ref().is_some_and(|sort| {
+            sort.clauses
+                .iter()
+                .any(|clause| clause.key == SortKey::Runtime)
+        });
+    if search_runtime {
+        fill_search_runtimes(pool, &query, &mut entries).await?;
+    }
     if let Some(ref sort_spec) = explicit_sort_spec {
         sort_chart_entries(&mut entries, sort_spec, &user_states, enable_pinyin_sort);
     }
 
-    let (page, total) = filters.page(entries);
+    let (mut page, total) = filters.page(entries);
+    if fields != full {
+        let ids: Vec<_> = page
+            .iter()
+            .filter_map(|entry| match entry {
+                ChartEntry::Local(row) => Some(row.id),
+                ChartEntry::Virtual(_) => None,
+            })
+            .collect();
+        let mut rows = query.local_rows(pool, &ids, query.fields).await?;
+        page.retain_mut(|entry| {
+            let ChartEntry::Local(row) = entry else {
+                return true;
+            };
+            let Some(mut fresh) = rows.remove(&row.id) else {
+                return false;
+            };
+            if fresh.entity_id != row.entity_id || fresh.content_id != row.content_id {
+                return false;
+            }
+            if search_runtime {
+                fresh.run_time_ticks = row.run_time_ticks;
+            }
+            **row = fresh;
+            true
+        });
+    }
     Ok((page, total, preloaded))
 }
 
@@ -720,7 +790,7 @@ fn rank_filters_and_paging_preserve_missing_slots_before_hydration() {
         .into_iter()
         .map(|(id, entity_id, kind)| matching::RankedItem {
             id,
-            entity_id,
+            local: entity_id.map(|id| (id, id)),
             media_type: kind.into(),
         })
         .filter(|item| filters.matches_rank(item))
@@ -731,7 +801,7 @@ fn rank_filters_and_paging_preserve_missing_slots_before_hydration() {
     assert_eq!(total, 2);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, 42);
-    assert!(page[0].entity_id.is_none());
+    assert!(page[0].local.is_none());
     let (empty, total) = ranked_page(0, 0, false);
     assert_eq!(total, 2);
     assert!(empty.is_empty());

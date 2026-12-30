@@ -267,75 +267,99 @@ fn library_folder_ancestors_match_emby_movie_and_series_paths() {
 }
 
 #[test]
-fn episode_lite_projection_guard_blocks_omitted_jsonb_fields() {
-    let default_q = BrowseQuery {
-        fields: Some("Overview,PrimaryImageAspectRatio,ProviderIds,Path".into()),
+fn episode_list_selects_only_requested_payload_columns() {
+    use emby_db::repo::items::MediaItemFields;
+    let selected = |fields: &str| {
+        BrowseQuery {
+            fields: Some(fields.into()),
+            ..Default::default()
+        }
+        .list_options(ItemProjection::ShowBrowse, false)
+        .media_fields(None)
+    };
+    let basic = MediaItemFields::BASIC;
+    assert_eq!(selected(""), basic);
+    let no_art = BrowseQuery {
+        enable_images: Some(false),
         ..Default::default()
     };
-    assert!(
-        default_q
+    assert_eq!(
+        no_art
             .list_options(ItemProjection::ShowBrowse, false)
-            .can_use_episode_lite_projection()
+            .media_fields(None),
+        MediaItemFields {
+            images: false,
+            ..basic
+        }
     );
     assert!(
-        BrowseQuery::default()
-            .list_options(ItemProjection::ShowBrowse, false)
-            .can_use_episode_lite_projection()
+        no_art
+            .list_options(ItemProjection::Detail, false)
+            .media_fields(None)
+            .images
     );
-
-    for heavy_fields in [
-        "People",
-        "MediaSources",
-        "MediaStreams",
-        "Chapters",
-        "ExternalUrls",
-        "RemoteTrailers",
-        "Genres",
-        "GenreItems",
-        "Studios",
-        "Tags",
-        "TagItems",
-        "LockedFields",
-        "Bitrate",
-        "RealFrameRate",
-        "Overview,People",
-    ] {
-        let q = BrowseQuery {
-            fields: Some(heavy_fields.into()),
-            ..Default::default()
-        };
-        assert!(
-            !q.list_options(ItemProjection::ShowBrowse, false)
-                .can_use_episode_lite_projection(),
-            "expected lite projection disabled for Fields={heavy_fields}"
+    assert_eq!(
+        selected("Overview,PrimaryImageAspectRatio,ProviderIds,Path"),
+        MediaItemFields {
+            overview: true,
+            provider_ids: true,
+            ..basic
+        }
+    );
+    assert_eq!(
+        selected("People,Overview"),
+        MediaItemFields {
+            people: true,
+            overview: true,
+            ..basic
+        }
+    );
+    for fields in ["Genres", "GenreItems"] {
+        assert_eq!(
+            selected(fields),
+            MediaItemFields {
+                genres: true,
+                ..basic
+            }
         );
     }
-}
-
-#[test]
-fn home_feed_keys_separate_viewer_policy_resource_and_query() {
-    let access = UserAccessContext {
-        is_admin: false,
-        can_download: true,
-        visible_library_ids: vec![1, 7],
-        parental_rating_limit: None,
-        tag_visibility_policy: None,
-    };
-    let key = |feed, uid, ctx: &UserAccessContext, page| {
-        crate::browse::feed_cache_key(feed, Uuid::from_u128(uid), ctx, page).unwrap()
-    };
-    let base = key("next-up", 1, &access, 0);
-    let mut scoped = access.clone();
-    scoped.visible_library_ids.reverse();
-    assert_eq!(base, key("next-up", 1, &scoped, 0));
-    scoped.can_download = false;
-    assert_ne!(base, key("next-up", 1, &scoped, 0));
-    assert_ne!(base, key("next-up", 2, &access, 0));
-    assert_ne!(base, key("next-up", 1, &access, 1));
-    assert_ne!(base, key("latest-items", 1, &access, 0));
-    scoped.can_download = true;
-    scoped.parental_rating_limit = Some(10);
-    assert_ne!(base, key("next-up", 1, &scoped, 0));
+    for fields in ["Tags", "TagItems"] {
+        assert_eq!(
+            selected(fields),
+            MediaItemFields {
+                tags: true,
+                ..basic
+            }
+        );
+    }
+    assert_eq!(
+        selected("RealFrameRate"),
+        MediaItemFields {
+            media_streams: true,
+            ..basic
+        }
+    );
+    for fields in ["MediaSources", "MediaStreams", "Bitrate"] {
+        assert_eq!(
+            selected(fields),
+            MediaItemFields {
+                media_sources: true,
+                media_streams: true,
+                ..basic
+            }
+        );
+    }
+    assert_eq!(
+        selected("Chapters,ExternalUrls,RemoteTrailers,Studios,LockedFields"),
+        MediaItemFields {
+            chapters: true,
+            external_urls: true,
+            remote_trailers: true,
+            studios: true,
+            locked_fields: true,
+            ..basic
+        }
+    );
 }
 
 #[test]
@@ -359,6 +383,8 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
     // Uncached high-cardinality / rare filter parameters return None.
     type BrowseMutation = fn(&mut BrowseQuery);
     let uncached_cases: &[(&str, BrowseMutation)] = &[
+        ("start_item_id", |q| q.start_item_id = Some("555".into())),
+        ("adjacent_to", |q| q.adjacent_to = Some("555".into())),
         ("search_term", |q| q.search_term = Some("ep".into())),
         ("parent_id", |q| q.parent_id = Some("10".into())),
         ("ids", |q| q.ids = Some("100,101".into())),
@@ -429,8 +455,6 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
         ("enable_total_record_count", |q| {
             q.enable_total_record_count = Some(false);
         }),
-        ("start_item_id", |q| q.start_item_id = Some("555".into())),
-        ("adjacent_to", |q| q.adjacent_to = Some("555".into())),
     ];
     for &(label, mutate) in variants {
         let mut q = BrowseQuery {

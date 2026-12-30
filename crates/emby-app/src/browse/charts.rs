@@ -4,7 +4,7 @@ use crate::{AppResult, browse::Browse};
 use emby_catalog::{
     access::UserAccessContext,
     charts::{
-        ChartEntry, ExternalListEvalFilters, build_virtual_external_item_json,
+        ChartEntry, ChartQuery, ExternalListEvalFilters, build_virtual_external_item_json,
         resolve_external_list_for_library, select_chart_page,
     },
     projection::apply_image_options_to_values,
@@ -54,11 +54,14 @@ pub(crate) async fn evaluate_external_list_page(
     let (entries, total, preloaded) = select_chart_page(
         &state.db,
         list,
-        access,
-        user_id,
+        ChartQuery {
+            user_id,
+            access,
+            visible_physical_ids,
+            fields: options.media_fields(None),
+        },
         filters,
         state.search_sort_flags(),
-        visible_physical_ids,
     )
     .await?;
     let items =
@@ -98,7 +101,7 @@ async fn project_chart_page(
 
     if !local_rows.is_empty() {
         let locals = options
-            .finalize_rows(state, local_rows, user_id, None, access, preloaded)
+            .finalize_rows(state, local_rows, user_id, &[], access, preloaded)
             .await?;
         for (idx, value) in local_indices.into_iter().zip(locals) {
             slots[idx] = Some(value);

@@ -64,6 +64,54 @@ fn backup_and_restore_share_a_slot_that_is_released_on_drop_or_finish() {
 }
 
 #[test]
+fn shutdown_drains_the_restore_window_and_blocks_late_restore_admission() {
+    let root = tempfile::tempdir().unwrap();
+    test_runtime().block_on(async {
+        let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+        state.config = Arc::new(test_config(root.path()));
+        let dir = ensure_backup_directory(&state).await.unwrap();
+        let point = RestorePoint::create(&dir).await.unwrap();
+        let window = point.begin_restore(&state).await.unwrap();
+        state
+            .jobs
+            .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+        let shutdown = state.clone();
+        let drain = shutdown.wait_for_restore();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert!(check_interrupted_restore(&state.config).await.is_err());
+        window.finish().await.unwrap();
+        assert!(futures_util::poll!(&mut drain).is_ready());
+        assert!(matches!(
+            point.begin_restore(&state).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        check_interrupted_restore(&state.config).await.unwrap();
+    });
+}
+
+#[test]
+fn an_interrupted_restore_preserves_the_recovery_point_and_blocks_startup() {
+    let root = tempfile::tempdir().unwrap();
+    test_runtime().block_on(async {
+        let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+        state.config = Arc::new(test_config(root.path()));
+        check_interrupted_restore(&state.config).await.unwrap();
+        let dir = ensure_backup_directory(&state).await.unwrap();
+        let point = RestorePoint::create(&dir).await.unwrap();
+        drop(point.begin_restore(&state).await.unwrap());
+        assert!(point.begin_restore(&state).await.is_err());
+        assert!(check_interrupted_restore(&state.config).await.is_err());
+        assert_eq!(
+            tokio::fs::read(dir.join(".restore-in-progress"))
+                .await
+                .unwrap(),
+            point.root.as_os_str().as_encoded_bytes()
+        );
+    });
+}
+
+#[test]
 fn archive_padding_and_uncompressed_size_limits_are_inclusive() {
     use std::io::Read;
 
@@ -91,35 +139,168 @@ fn snapshot_limits_reject_an_oversized_file_before_copying_it() {
     };
     let runtime = test_runtime();
     let error = runtime
-        .block_on(copy_directory(&source, &copy, Some(&mut limits), false))
+        .block_on(copy_directory(&source, &copy, Some(&mut limits)))
         .unwrap_err();
     assert!(matches!(error, AppError::ValidationError(_)));
     assert!(!copy.join("file").exists());
     // Recovery copies have no archive budget.
     runtime
-        .block_on(copy_directory(&source, &copy, None, false))
+        .block_on(copy_directory(&source, &copy, None))
         .unwrap();
     assert_eq!(std::fs::read(copy.join("file")).unwrap(), b"too much");
 }
 
 #[test]
-fn online_cache_copy_skips_transient_missing_subtrees_without_corrupting_limits() {
+fn backup_copies_only_referenced_originals_and_chapters_and_checks_blob_integrity() {
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("cache");
-    let copy = root.path().join("copy");
-    write_fixture(&source.join("keep.jpg"), b"poster");
-    let transient_sub = source.join("rendered_tmp");
-    write_fixture(&transient_sub.join("gone.webp"), b"temp");
-
-    std::fs::remove_dir_all(&transient_sub).unwrap();
-    let mut limits = ArchiveLimits::default();
+    let config = test_config(root.path());
+    let tag = emby_metadata::images::image_content_tag(b"poster");
+    let blob = format!("images/blobs/{}/{tag}.jpg", &tag[..2]);
+    let originals = [&blob[..], "images/v1.jpg", "emby-import-images/avatar.jpg"];
+    let chapter = "chapters/42/chapter_0001.jpg";
+    let unowned = [
+        "images/unreferenced.jpg",
+        "images/rendered/variant.jpg",
+        "bif/42/320/index.bif",
+        "subtitles/42/a.srt",
+        "attachments/42/font.ttf",
+    ];
+    let path = |name: &str| config.cache_dir.join(name).display().to_string();
+    for name in originals.into_iter().chain(unowned).chain([chapter]) {
+        write_fixture(&config.cache_dir.join(name), b"poster");
+    }
+    let paths = || BackupImagePaths {
+        originals: originals
+            .into_iter()
+            .map(path)
+            .chain([path(&blob), "/media/outside.jpg".into()])
+            .collect(),
+        chapters: vec![(42, path(chapter))],
+    };
     let runtime = test_runtime();
+    let data = runtime.block_on(round_trip_archive(root.path(), &config, paths()));
+    for name in originals.into_iter().chain([chapter]) {
+        assert_eq!(
+            std::fs::read(data.join("cache").join(name)).unwrap(),
+            b"poster"
+        );
+    }
+    for name in unowned {
+        assert!(!data.join("cache").join(name).exists());
+    }
     runtime
-        .block_on(copy_directory(&source, &copy, Some(&mut limits), true))
+        .block_on(artwork::verify(&config, &data, paths()))
         .unwrap();
-    assert_eq!(std::fs::read(copy.join("keep.jpg")).unwrap(), b"poster");
-    assert_eq!(limits.entries, 2);
-    assert_eq!(limits.uncompressed_bytes, 6);
+    let staged = data.join("cache").join(&blob);
+    std::fs::write(&staged, b"broken").unwrap();
+    assert!(
+        runtime
+            .block_on(artwork::verify(&config, &data, paths()))
+            .is_err()
+    );
+    std::fs::write(&staged, b"poster").unwrap();
+    std::fs::remove_file(data.join("cache").join(chapter)).unwrap();
+    assert!(
+        runtime
+            .block_on(artwork::verify(&config, &data, paths()))
+            .is_err()
+    );
+}
+
+#[test]
+fn originals_only_restore_rejects_different_cache_root_before_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = test_config(&dir.path().join("source"));
+    let mut target = test_config(&dir.path().join("target"));
+    target.database_url = "postgres://localhost/linlang_backup_test".into();
+    let tag = emby_metadata::images::image_content_tag(b"poster");
+    let blob = source
+        .cache_dir
+        .join(format!("images/blobs/{}/{tag}.jpg", &tag[..2]));
+    write_fixture(&blob, b"poster");
+    let paths = || BackupImagePaths {
+        originals: vec![blob.display().to_string()],
+        chapters: vec![],
+    };
+    test_runtime().block_on(async {
+        let data = round_trip_archive(dir.path(), &source, paths()).await;
+        let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+        state.config = Arc::new(target);
+        tokio::fs::create_dir_all(backups_dir(&state))
+            .await
+            .unwrap();
+        let file = open_archive_file(&dir.path().join("backup.tar.gz"))
+            .await
+            .unwrap();
+        let mut restart = false;
+        let err = restore_backup(&state, file, &mut restart)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("managed image root"), "{err}");
+        assert!(!state.db.is_closed());
+        assert!(!restart);
+        // Earlier v1 archives lack root metadata. Check the restored references
+        // in the rollback window, without rejecting ordinary media-side files.
+        assert!(
+            artwork::verify(&state.config, &data, paths())
+                .await
+                .is_err()
+        );
+        let external = BackupImagePaths {
+            originals: vec!["/media/films/images/poster.jpg".into()],
+            chapters: vec![],
+        };
+        artwork::verify(&state.config, &data, external)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn missing_unsafe_and_replaced_managed_images_abort_the_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let config = test_config(root.path());
+    let path = |name: &str| config.cache_dir.join(name).display().to_string();
+    write_fixture(
+        &root.path().join("private.jpg"),
+        b"outside the artwork tree",
+    );
+    write_fixture(
+        &config.cache_dir.join("chapters/1/frame.jpg"),
+        b"other version",
+    );
+    let runtime = test_runtime();
+    let reject = |originals, chapters| {
+        let data = tempfile::tempdir().unwrap();
+        let result = runtime.block_on(artwork::stage(
+            &config,
+            data.path(),
+            BackupImagePaths {
+                originals,
+                chapters,
+            },
+            ArchiveLimits::default(),
+        ));
+        assert!(result.is_err());
+    };
+    reject(vec![path("images/missing.jpg")], vec![]);
+    reject(vec![path("../private.jpg")], vec![]);
+    reject(vec![], vec![(42, path("chapters/1/frame.jpg"))]);
+    let tag = emby_metadata::images::image_content_tag(b"original");
+    let blob = format!("images/blobs/{}/{tag}.jpg", &tag[..2]);
+    write_fixture(&config.cache_dir.join(&blob), b"replaced");
+    reject(vec![path(&blob)], vec![]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path(), config.cache_dir.join("images/linked")).unwrap();
+        reject(vec![path("images/linked/private.jpg")], vec![]);
+        std::os::unix::fs::symlink(
+            root.path().join("private.jpg"),
+            config.cache_dir.join("images/alias.jpg"),
+        )
+        .unwrap();
+        reject(vec![path("images/alias.jpg")], vec![]);
+    }
 }
 
 #[test]
@@ -409,7 +590,14 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
     write_fixture(&fonts.join("old.ttf"), b"previous font");
 
     let runtime = test_runtime();
-    let data = runtime.block_on(round_trip_archive(dir.path(), &source));
+    let data = runtime.block_on(round_trip_archive(
+        dir.path(),
+        &source,
+        BackupImagePaths {
+            originals: vec![source.cache_dir.join("poster.jpg").display().to_string()],
+            chapters: vec![],
+        },
+    ));
     assert_eq!(
         std::fs::read(data.join("subtitles/42/sub.srt")).unwrap(),
         b"archived"
@@ -450,7 +638,19 @@ fn write_fixture(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
 
-async fn round_trip_archive(root: &Path, config: &AppConfig) -> PathBuf {
+// Synthetic archives exercise file validation independently of a live database.
+async fn create_archive(
+    config: &AppConfig,
+    staging: &Path,
+    archive: &Path,
+    paths: BackupImagePaths,
+) -> AppResult<()> {
+    stage_files(config, staging, paths).await?;
+    run_tar_create(staging, archive).await?;
+    inspect_archive(archive).await
+}
+
+async fn round_trip_archive(root: &Path, config: &AppConfig, paths: BackupImagePaths) -> PathBuf {
     let staging = root.join("staging");
     let archive = root.join("backup.tar.gz");
     let extracted = root.join("extracted");
@@ -458,10 +658,14 @@ async fn round_trip_archive(root: &Path, config: &AppConfig) -> PathBuf {
     tokio::fs::write(staging.join("database.dump"), b"dump")
         .await
         .unwrap();
-    create_archive(config, &staging, &archive).await.unwrap();
+    create_archive(config, &staging, &archive, paths)
+        .await
+        .unwrap();
     inspect_archive(&archive).await.unwrap();
     extract_archive(open_archive_file(&archive).await.unwrap(), &extracted)
         .await
+        .unwrap()
+        .check_image_roots(config)
         .unwrap();
     ensure_no_symlinks(&extracted).await.unwrap();
     extracted.join("data")
@@ -475,7 +679,11 @@ fn fresh_install_restores_subtitles_and_rollback_removes_new_directory() {
     write_fixture(&source.data_dir.join("subtitles/42/sub.srt"), b"archived");
 
     let runtime = test_runtime();
-    let data = runtime.block_on(round_trip_archive(dir.path(), &source));
+    let data = runtime.block_on(round_trip_archive(
+        dir.path(),
+        &source,
+        BackupImagePaths::default(),
+    ));
     let mut point = runtime.block_on(RestorePoint::create(dir.path())).unwrap();
     runtime
         .block_on(point.replace_directories(&target, &data))
@@ -542,7 +750,11 @@ fn omitted_subtitles_preserve_live_subtitles_and_explicit_empty_dirs_clear_files
     write_fixture(&old, b"old");
 
     let runtime = test_runtime();
-    let data = runtime.block_on(round_trip_archive(dir.path(), &source));
+    let data = runtime.block_on(round_trip_archive(
+        dir.path(),
+        &source,
+        BackupImagePaths::default(),
+    ));
     assert!(!data.join("subtitles").exists());
     assert!(data.join("cache").is_dir());
     assert!(data.join("images").is_dir());
@@ -573,7 +785,11 @@ fn explicit_empty_subtitles_directory_clears_live_files_and_can_be_rolled_back()
     write_fixture(&live, b"old");
 
     let runtime = test_runtime();
-    let data = runtime.block_on(round_trip_archive(dir.path(), &source));
+    let data = runtime.block_on(round_trip_archive(
+        dir.path(),
+        &source,
+        BackupImagePaths::default(),
+    ));
     assert!(data.join("subtitles").is_dir());
     let mut point = runtime.block_on(RestorePoint::create(dir.path())).unwrap();
     runtime
@@ -1025,17 +1241,64 @@ fn postgres_dump_restore_and_automatic_rollback() {
         .await
         .unwrap();
 
-        let dump = create_database_dump(&params, &dir.path().join("good.dump"))
-            .await
-            .unwrap();
+        let avatar = config.cache_dir.join("images/avatar.jpg");
+        let chapter = config.cache_dir.join(format!("chapters/{primary}/chapter_0000.jpg"));
+        let avatar_path = avatar.display().to_string();
+        let chapter_path = chapter.display().to_string();
+        write_fixture(&avatar, b"picture");
+        write_fixture(&chapter, b"chapter");
+        emby_db::repo::images::upsert_user_image(
+            &pool,user,"Primary",0,&avatar_path,"tag",None,None,7_i64,"jpg",
+        ).await.unwrap();
+        items::merge_chapter_images(&pool, primary, 0, &[json!({
+            "MarkerType":"Chapter","StartPositionTicks":0,"ImageTag":"marker","ImagePath":chapter_path,
+        })]).await.unwrap();
+        let (app, _, _) = ServiceFactory::new(
+            pool.clone(), config.clone(), tokio::sync::mpsc::channel(1).0, None,
+        );
+        let state = app.backups(Arc::default(), None);
+        create_backup(&state).await.unwrap();
+        let name = state.status_snapshot().backup_name.unwrap();
+
+        // Changes committed after export must be absent from both pg_dump and its file list.
+        let snapshot = BackupSnapshot::export(&pool).await.unwrap();
         settings::set(&pool, key, "changed").await.unwrap();
+        emby_db::repo::images::delete_user_images(&pool,user,"Primary",None).await.unwrap();
+        items::merge_chapter_images(&pool, primary, 0, &[]).await.unwrap();
+        let staging = dir.path().join("replaced-source");
+        tokio::fs::create_dir(&staging).await.unwrap();
+        let dump_path = staging.join("database.dump");
+        let paths = dump_with_images(&params,&dump_path,snapshot).await.unwrap();
+        assert!(paths.originals.contains(&avatar_path));
+        assert!(paths.chapters.contains(&(primary, chapter_path.clone())));
+        // A replacement has its own file. Copy the snapshot's exact path,
+        // even if the live row now points to a different frame of the same size.
+        items::replace_media_content(&pool, primary, None).await.unwrap();
+        let replacement = chapter.with_file_name("chapter_0000.new.jpg");
+        write_fixture(&replacement, b"rotated");
+        items::merge_chapter_images(&pool, primary, 1, &[json!({
+            "MarkerType":"Chapter","StartPositionTicks":0,"ImageTag":"new","ImagePath":replacement,
+        })]).await.unwrap();
+        stage_files(&config, &staging, paths).await.unwrap();
+        let staged = staging.join(format!("data/cache/chapters/{primary}"));
+        assert_eq!(tokio::fs::read(staged.join("chapter_0000.jpg")).await.unwrap(), b"chapter");
+        assert!(!staged.join("chapter_0000.new.jpg").exists());
+        assert_eq!(list_backups(&state).await.unwrap().len(), 1);
         playstate::mark_unplayed(&pool, user, primary)
             .await
             .unwrap();
         api_keys::delete_by_key(&pool, &token).await.unwrap();
-        pool.close().await;
 
-        run_database_restore(&params, &dump).await.unwrap();
+        // Exercise the actual archive, restored image verification and live directory install.
+        tokio::fs::remove_file(&avatar).await.unwrap();
+        let archive = open_backup(&state, &name).await.unwrap();
+        let mut restart = false;
+        restore_backup(&state, archive, &mut restart).await.unwrap();
+        assert!(restart);
+        assert!(pool.is_closed());
+        check_interrupted_restore(&state.config).await.unwrap();
+        assert_eq!(tokio::fs::read(&avatar).await.unwrap(), b"picture");
+        assert_eq!(tokio::fs::read(&chapter).await.unwrap(), b"chapter");
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         assert_eq!(
             settings::get(&pool, key).await.unwrap().as_deref(),
@@ -1073,6 +1336,11 @@ fn postgres_dump_restore_and_automatic_rollback() {
                 .unwrap()
                 .is_none()
         );
+        let restored = emby_db::repo::images::restored_image_paths(&pool).await.unwrap();
+        assert!(restored.originals.contains(&avatar_path));
+        assert!(restored.chapters.contains(&(primary, chapter_path)));
+        emby_db::repo::images::delete_user_images(&pool,user,"Primary",None).await.unwrap();
+        items::merge_chapter_images(&pool, primary, 0, &[]).await.unwrap();
         settings::set(&pool, key, "before failure").await.unwrap();
         let (app, _, _) = ServiceFactory::new(pool, config, tokio::sync::mpsc::channel(1).0, None);
         let state = app.backups(Arc::default(), None);
@@ -1091,6 +1359,15 @@ fn postgres_dump_restore_and_automatic_rollback() {
         assert_invalid_schedule_rolls_back(&state, &params, dir.path()).await;
 
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
+        let (app, _, _) = ServiceFactory::new(
+            pool, (*state.config).clone(),tokio::sync::mpsc::channel(1).0,None,
+        );
+        let state = app.backups(Arc::default(), None);
+        assert_missing_image_rolls_back(&state,dir.path(),&dump_path).await;
+        check_interrupted_restore(&state.config).await.unwrap();
+        assert_eq!(std::fs::read(avatar).unwrap(),b"picture");
+
+        let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         assert_eq!(
             settings::get(&pool, key).await.unwrap().as_deref(),
             Some("before failure")
@@ -1105,6 +1382,33 @@ fn postgres_dump_restore_and_automatic_rollback() {
         );
         pool.close().await;
     });
+}
+
+async fn assert_missing_image_rolls_back(state: &BackupContext, root: &Path, dump: &Path) {
+    let staging = root.join("missing-image");
+    tokio::fs::create_dir(&staging).await.unwrap();
+    tokio::fs::copy(dump, staging.join("database.dump"))
+        .await
+        .unwrap();
+    let name = "missing-image.tar.gz";
+    // Model a v1 archive whose dump still references a file lost during backup.
+    create_archive(
+        &state.config,
+        &staging,
+        &backups_dir(state).join(name),
+        BackupImagePaths::default(),
+    )
+    .await
+    .unwrap();
+    let mut restart = false;
+    let file = open_backup(state, name).await.unwrap();
+    let error = restore_backup(state, file, &mut restart).await.unwrap_err();
+    assert!(error.to_string().contains("managed image"), "{error}");
+    assert!(restart, "rollback failed: {error}");
+    assert_eq!(
+        std::fs::read(state.config.config_dir.join("server-id")).unwrap(),
+        b"keep"
+    );
 }
 
 async fn assert_invalid_schedule_rolls_back(
@@ -1134,9 +1438,14 @@ async fn assert_invalid_schedule_rolls_back(
             .unwrap()
     );
     let name = "invalid-schedule.tar.gz";
-    create_archive(&state.config, &staging, &backups_dir(state).join(name))
-        .await
-        .unwrap();
+    create_archive(
+        &state.config,
+        &staging,
+        &backups_dir(state).join(name),
+        BackupImagePaths::default(),
+    )
+    .await
+    .unwrap();
     let live = state.config.config_dir.join("server-id");
     write_fixture(&live, b"keep");
     let file = open_backup(state, name).await.unwrap();
@@ -1148,6 +1457,14 @@ async fn assert_invalid_schedule_rolls_back(
 }
 
 async fn assert_corrupt_dump_fails_before_maintenance(state: &BackupContext, root: &Path) {
+    async fn contents(dir: &Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+        let mut files = tokio::fs::read_dir(dir).await.unwrap();
+        let mut names = std::collections::BTreeSet::new();
+        while let Some(file) = files.next_entry().await.unwrap() {
+            names.insert(file.file_name());
+        }
+        names
+    }
     let staging = root.join("corrupt");
     let backups = backups_dir(state);
     tokio::fs::create_dir_all(&backups).await.unwrap();
@@ -1156,19 +1473,22 @@ async fn assert_corrupt_dump_fails_before_maintenance(state: &BackupContext, roo
         .await
         .unwrap();
     let name = "corrupt.tar.gz";
-    create_archive(&state.config, &staging, &backups.join(name))
-        .await
-        .unwrap();
+    create_archive(
+        &state.config,
+        &staging,
+        &backups.join(name),
+        BackupImagePaths::default(),
+    )
+    .await
+    .unwrap();
+    let before = contents(&backups).await;
     let mut restart = false;
     let file = open_backup(state, name).await.unwrap();
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();
     assert!(matches!(error, AppError::ValidationError(message) if message.contains("dump")));
     assert!(!restart);
     assert!(!state.db.is_closed());
-    let mut files = tokio::fs::read_dir(&backups).await.unwrap();
-    while let Some(file) = files.next_entry().await.unwrap() {
-        assert_eq!(file.file_name(), name);
-    }
+    assert_eq!(contents(&backups).await, before);
 }
 
 async fn assert_partial_dump_rejected(
@@ -1184,9 +1504,14 @@ async fn assert_partial_dump_rejected(
     run_command(&mut command, "pg_dump").await.unwrap();
     let name = "data-only.tar.gz";
     let archive = backups_dir(state).join(name);
-    create_archive(&state.config, &staging, &archive)
-        .await
-        .unwrap();
+    create_archive(
+        &state.config,
+        &staging,
+        &archive,
+        BackupImagePaths::default(),
+    )
+    .await
+    .unwrap();
     let mut restart = false;
     let file = open_backup(state, name).await.unwrap();
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();
@@ -1230,9 +1555,14 @@ async fn assert_truncated_restore_rolls_back(
     verify_database_dump(&path).await.unwrap();
     let name = "truncated.tar.gz";
     let archive = backups_dir(state).join(name);
-    create_archive(&state.config, &staging, &archive)
-        .await
-        .unwrap();
+    create_archive(
+        &state.config,
+        &staging,
+        &archive,
+        BackupImagePaths::default(),
+    )
+    .await
+    .unwrap();
     let mut restart = false;
     let file = open_backup(state, name).await.unwrap();
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();

@@ -132,7 +132,7 @@ impl JobRuntime {
                 "Server is shutting down".into(),
             ));
         }
-        Ok(tokio::spawn(async move {
+        Ok(spawn_job(async move {
             let _guard = guard;
             work.await
         }))

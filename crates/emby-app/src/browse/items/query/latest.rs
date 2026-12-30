@@ -17,6 +17,20 @@ pub struct LatestQuery {
     pub(in crate::browse::items) is_played: Option<bool>,
 }
 
+impl LatestQuery {
+    fn list_options(&self) -> ItemListOptions<'_> {
+        ItemListOptions {
+            projection: ItemProjection::Latest,
+            fields: self.fields.as_deref(),
+            enable_images: self.enable_images,
+            enable_image_types: self.enable_image_types.as_deref(),
+            image_type_limit: self.image_type_limit,
+            enable_user_data: self.enable_user_data,
+            include_tv_counts: true,
+        }
+    }
+}
+
 fn latest_virtual_types(include_item_types: Option<&str>, group_items: bool) -> Vec<String> {
     canonical_item_types(include_item_types)
         .into_iter()
@@ -61,7 +75,7 @@ async fn configure_latest_virtual_library_query(
 
 fn configure_latest_physical_query(
     library_type: Option<&str>,
-    parent: Option<&emby_db::models::MediaItemRow>,
+    parent: Option<&emby_db::repo::items::TvFolder>,
     include_item_types: Option<&str>,
     group_items: bool,
     query: &mut ItemQuery,
@@ -126,15 +140,7 @@ async fn latest_external_list_items(
         access,
         user_id,
         &filters,
-        ItemListOptions {
-            projection: ItemProjection::Latest,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: true,
-        },
+        q.list_options(),
     )
     .await?;
     Ok(items)
@@ -162,7 +168,7 @@ pub async fn get_latest_items(
     access.apply_to_item_query(&mut query);
     let mut library_type = None;
     let mut virtual_library = None;
-    let mut tv_folder = None;
+    let mut tv_parent_id = None;
     if let Some(parent_id) = parse_optional_parent_id(q.parent_id.as_deref())? {
         if let Some(library) = emby_db::repo::libraries::get_by_id(pool, parent_id).await? {
             if emby_db::repo::libraries::is_boxsets_library(&library) {
@@ -175,11 +181,7 @@ pub async fn get_latest_items(
                 query.library_id = Some(parent_id);
             }
         } else {
-            tv_folder =
-                crate::browse::parent::visible_tv_folder(&state, parent_id, &access).await?;
-            if tv_folder.is_none() {
-                return Ok(Value::Array(Vec::new()));
-            }
+            tv_parent_id = Some(parent_id);
         }
     }
     let group_items = q.group_items.unwrap_or(true);
@@ -209,58 +211,48 @@ pub async fn get_latest_items(
             &mut query,
         )
         .await?;
-    } else if !configure_latest_physical_query(
-        library_type.as_deref(),
-        tv_folder.as_ref(),
-        q.include_item_types.as_deref(),
-        group_items,
-        &mut query,
-    ) {
+    }
+    let options = q.list_options();
+    // Grouped requests return the series and never inherit parent images.
+    let tv_folder = match tv_parent_id {
+        Some(id) => {
+            let Some(folder) = crate::browse::parent::visible_tv_folder(
+                &state,
+                id,
+                &access,
+                !group_items && options.load_images(),
+            )
+            .await?
+            else {
+                return Ok(Value::Array(Vec::new()));
+            };
+            Some(folder)
+        }
+        None => None,
+    };
+    if !is_virtual
+        && !configure_latest_physical_query(
+            library_type.as_deref(),
+            tv_folder.as_deref(),
+            q.include_item_types.as_deref(),
+            group_items,
+            &mut query,
+        )
+    {
         return Ok(Value::Array(Vec::new()));
     }
-    query.lite_projection =
-        crate::browse::can_use_lite_projection_for(ItemProjection::Latest, q.fields.as_deref());
-    // `get_or_compute_user_media_read_json` scopes entries by `(catalog_epoch, user_epoch)`
-    // and is invalidated on every library mutation and per-user playstate/favorite update,
-    // so only dynamic virtual libraries (which may use time-seeded randomness) bypass caching.
-    let cache_key = if state.media_cache.has_store() && !is_virtual {
-        Some(crate::browse::feed_cache_key(
-            "latest-items",
+    let mut page_query = query;
+    page_query.fields = options.media_fields(Some(&page_query));
+    let result = emby_db::repo::items::query_items(pool, &page_query).await?;
+    let items = options
+        .finalize_rows(
+            &state,
+            result.items,
             user_id,
+            tv_folder.as_slice(),
             &access,
-            &q,
-        )?)
-    } else {
-        None
-    };
-    let compute = || async {
-        let result = emby_db::repo::items::query_items(pool, &query).await?;
-        let items = ItemListOptions {
-            projection: ItemProjection::Latest,
-            fields: q.fields.as_deref(),
-            enable_images: q.enable_images,
-            enable_image_types: q.enable_image_types.as_deref(),
-            image_type_limit: q.image_type_limit,
-            enable_user_data: q.enable_user_data,
-            include_tv_counts: true,
-        }
-        .finalize_rows(&state, result.items, user_id, None, &access, None)
+            None,
+        )
         .await?;
-        Ok::<_, AppError>(Value::Array(items))
-    };
-    let value = match cache_key.as_deref() {
-        Some(cache_key) => {
-            state
-                .media_cache
-                .get_or_compute_user_media_read_json::<_, _, AppError>(
-                    user_id,
-                    cache_key,
-                    Duration::from_secs(30),
-                    compute,
-                )
-                .await?
-        }
-        None => compute().await?,
-    };
-    Ok(value)
+    Ok::<_, AppError>(Value::Array(items))
 }

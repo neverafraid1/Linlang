@@ -28,8 +28,8 @@ pub struct AuthenticatedUser {
     pub session_id: String,
 }
 
-fn is_admin(user: &UserRow) -> bool {
-    user.policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true)
+fn is_admin(policy: &Value) -> bool {
+    policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true)
 }
 
 pub fn require_admin(auth: &AuthenticatedUser) -> crate::AppResult<()> {
@@ -349,7 +349,7 @@ async fn publish_login(
                 user_id: user.id,
                 user_name: Some(user.name.clone()),
                 device_id: session.row.device_id.clone(),
-                is_admin: is_admin(user),
+                is_admin: is_admin(&user.policy),
                 is_api_key: false,
                 client_name: session.row.client_name.clone(),
                 device_name: session.row.device_name.clone(),
@@ -370,12 +370,8 @@ async fn publish_login(
 
 impl Accounts {
     pub async fn invalidate_user_authorization_cache(&self, user_id: Uuid) {
-        let authorization = self.authorization.invalidate_user(user_id);
-        tokio::join!(
-            biased;
-            self.session_cache.remove_cached_user_sessions(user_id),
-            authorization,
-        );
+        self.authorization.invalidate_user(user_id);
+        self.session_cache.remove_cached_user_sessions(user_id);
         self.media_cache
             .invalidate_user_media_read_cache(user_id)
             .await;

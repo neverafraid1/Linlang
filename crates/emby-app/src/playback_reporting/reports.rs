@@ -1,8 +1,5 @@
 //! Playback reporting queries and settings for Emby and the admin console.
-use crate::{
-    AppError, AppResult,
-    sessions::{SessionUpdates, load_now_playing_items},
-};
+use crate::{AppError, AppResult, sessions::SessionUpdates};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveTime, Utc};
 use emby_core::playback_reporting::PlaybackReportingConfig;
 use emby_db::repo::playback_reporting::{
@@ -164,21 +161,35 @@ fn format_emby_duration_summary(total_secs: i64, empty_label: &str) -> String {
     }
 }
 
+// Historical IDs may belong to removed accounts or non-UUID imports. Keep
+// their report rows, but only look up distinct, addressable local users.
+fn report_users<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<Uuid> {
+    ids.filter_map(|id| Uuid::parse_str(id).ok())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+async fn load_user_names(
+    pool: &emby_db::PgPool,
+    ids: Vec<Uuid>,
+) -> AppResult<HashMap<String, String>> {
+    Ok(emby_db::repo::users::get_names_by_ids(pool, &ids)
+        .await?
+        .into_iter()
+        .map(|(id, name)| (uuid_to_raw(id), name))
+        .collect())
+}
+
 async fn load_user_lookup(
     pool: &emby_db::PgPool,
-) -> AppResult<(HashMap<String, String>, HashMap<String, String>)> {
-    let users = emby_db::repo::users::get_all(pool).await?;
-    let user_ids: Vec<Uuid> = users.iter().map(|u| u.id).collect();
-    let images = emby_db::repo::images::list_user_primary_images(pool, &user_ids).await?;
-    let mut name_map = HashMap::with_capacity(users.len());
-    for u in users {
-        name_map.insert(uuid_to_raw(u.id), u.name);
-    }
-    let mut image_tag_map = HashMap::with_capacity(images.len());
-    for img in images {
-        image_tag_map.insert(uuid_to_raw(img.user_id), img.tag);
-    }
-    Ok((name_map, image_tag_map))
+    ids: &[Uuid],
+) -> AppResult<HashMap<String, (String, Option<String>)>> {
+    Ok(emby_db::repo::users::names_with_primary_tags(pool, ids)
+        .await?
+        .into_iter()
+        .map(|(id, name, tag)| (uuid_to_raw(id), (name, tag)))
+        .collect())
 }
 
 // ── Standard Emby `/user_usage_stats/*` Handlers ────────────────
@@ -259,7 +270,6 @@ pub async fn emby_play_activity(
     let rows =
         emby_db::repo::playback_reporting::query_daily_user_usage(&state.pool, &filter, count_mode)
             .await?;
-    let (user_names, _) = load_user_lookup(&state.pool).await?;
 
     let mut by_user: HashMap<String, HashMap<String, i64>> = HashMap::new();
     for r in rows {
@@ -268,6 +278,11 @@ pub async fn emby_play_activity(
             .or_default()
             .insert(r.day, r.value);
     }
+    let user_names = load_user_names(
+        &state.pool,
+        report_users(by_user.keys().map(String::as_str)),
+    )
+    .await?;
     // Emby's PlaybackReporting always appends an empty `labels_user` entry so
     // chart consumers receive the full date axis even when there are no plays.
     by_user.insert("labels_user".into(), HashMap::new());
@@ -342,7 +357,11 @@ pub async fn emby_breakdown_report(
     let rows =
         emby_db::repo::playback_reporting::query_breakdown(&state.pool, &filter, dimension).await?;
     let user_names = if dimension == BreakdownDimension::UserId {
-        load_user_lookup(&state.pool).await?.0
+        load_user_names(
+            &state.pool,
+            report_users(rows.iter().map(|r| r.label.as_str())),
+        )
+        .await?
     } else {
         HashMap::new()
     };
@@ -401,17 +420,19 @@ pub async fn emby_user_activity(
     let (_, _, filter) = q.stats_filter(state, EmbyReport::UserActivity)?;
     let rows = emby_db::repo::playback_reporting::query_user_activity_summary(&state.pool, &filter)
         .await?;
-    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
+    let users = load_user_lookup(
+        &state.pool,
+        &report_users(rows.iter().map(|r| r.user_id_raw.as_str())),
+    )
+    .await?;
     let now = Utc::now();
 
     let payload: Vec<Value> = rows
         .into_iter()
         .map(|r| {
-            let user_name = user_names
-                .get(&r.user_id_raw)
-                .cloned()
-                .unwrap_or(r.user_name);
-            let has_image = image_tags.contains_key(&r.user_id_raw);
+            let user = users.get(&r.user_id_raw);
+            let user_name = user.map_or(r.user_name.as_str(), |(name, _)| name.as_str());
+            let has_image = user.is_some_and(|(_, tag)| tag.is_some());
             let ago_secs = (now - r.latest_date).num_seconds().max(0);
             let last_seen = format_emby_duration_summary(ago_secs, "just now");
             let total_play_time = format_emby_duration_summary(r.total_time_secs, "< 1m");
@@ -469,16 +490,18 @@ pub async fn emby_user_playlist(
         q.aggregate_data.unwrap_or(false),
     )
     .await?;
-    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
+    let users = load_user_lookup(
+        &state.pool,
+        &report_users(rows.iter().map(|r| r.user_id_raw.as_str())),
+    )
+    .await?;
 
     let payload: Vec<Value> = rows
         .into_iter()
         .map(|r| {
-            let user_name = user_names
-                .get(&r.user_id_raw)
-                .cloned()
-                .unwrap_or_else(|| "unknown".into());
-            let has_image = image_tags.contains_key(&r.user_id_raw);
+            let user = users.get(&r.user_id_raw);
+            let user_name = user.map_or("unknown", |(name, _)| name.as_str());
+            let has_image = user.is_some_and(|(_, tag)| tag.is_some());
             let item_id_num = r.item_id.unwrap_or(0);
             json!({
                 "date": r.play_date,
@@ -525,12 +548,14 @@ pub async fn emby_user_day_items(
     };
     let rows =
         emby_db::repo::playback_reporting::query_user_day_items(&state.pool, &filter).await?;
-    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
-    let user_name = user_names
-        .get(&normalized_uid)
-        .cloned()
-        .unwrap_or_else(|| "unknown".into());
-    let has_image = image_tags.contains_key(&normalized_uid);
+    let users = load_user_lookup(
+        &state.pool,
+        &report_users(std::iter::once(normalized_uid.as_str())),
+    )
+    .await?;
+    let user = users.get(&normalized_uid);
+    let user_name = user.map_or("unknown", |(name, _)| name.as_str());
+    let has_image = user.is_some_and(|(_, tag)| tag.is_some());
 
     let tz_delta = ChronoDuration::minutes(i64::from(tz));
     let activity: Vec<Value> = rows
@@ -561,7 +586,7 @@ pub async fn emby_user_day_items(
 }
 
 pub async fn emby_user_list(state: &Reports) -> AppResult<Vec<Value>> {
-    let users = emby_db::repo::users::get_all(&state.pool).await?;
+    let users = emby_db::repo::users::list_names(&state.pool).await?;
     let ignored: HashSet<String> =
         emby_db::repo::playback_reporting::list_ignored_users(&state.pool)
             .await?
@@ -569,11 +594,11 @@ pub async fn emby_user_list(state: &Reports) -> AppResult<Vec<Value>> {
             .collect();
     let payload: Vec<Value> = users
         .into_iter()
-        .map(|u| {
-            let id = uuid_to_raw(u.id);
+        .map(|(id, name)| {
+            let id = uuid_to_raw(id);
             let in_list = ignored.contains(&id);
             json!({
-                "name": u.name,
+                "name": name,
                 "id": id,
                 "in_list": in_list,
             })
@@ -612,34 +637,38 @@ pub async fn emby_type_filter_list(state: &Reports) -> AppResult<Vec<String>> {
 
 pub async fn emby_session_list(state: &Reports) -> AppResult<Vec<Value>> {
     let rows = state.updates.snapshot(&state.pool).await?;
-    let (user_names, image_tags) = load_user_lookup(&state.pool).await?;
-    let items_map = load_now_playing_items(&state.pool, &rows, None).await?;
+    let ids = rows
+        .iter()
+        .filter_map(|s| s.user_id)
+        .collect::<HashSet<_>>();
+    let users = load_user_lookup(&state.pool, &Vec::from_iter(ids)).await?;
+    let item_ids = rows
+        .iter()
+        .filter_map(|s| s.now_playing_item_id)
+        .collect::<HashSet<_>>();
+    let items_map =
+        emby_db::repo::items::now_playing_titles(&state.pool, &Vec::from_iter(item_ids))
+            .await?
+            .into_iter()
+            .map(|(id, name, kind, runtime)| {
+                (
+                    id,
+                    json!({
+                        "Id": id.to_string(), "Name": name, "Type": kind, "RunTimeTicks": runtime,
+                    }),
+                )
+            })
+            .collect::<HashMap<_, _>>();
     let now = Utc::now();
 
     let payload: Vec<Value> = rows
         .into_iter()
         .map(|s| {
             let user_id_raw = s.user_id.map(uuid_to_raw);
-            let user_name = user_id_raw
-                .as_deref()
-                .and_then(|id| user_names.get(id))
-                .cloned()
-                .unwrap_or_default();
-            let image_tag = user_id_raw
-                .as_deref()
-                .and_then(|id| image_tags.get(id))
-                .cloned();
-            let now_playing = s
-                .now_playing_item_id
-                .and_then(|id| items_map.get(&id))
-                .map(|item| {
-                    json!({
-                        "Id": item.id.to_string(),
-                        "Name": item.name,
-                        "Type": item.r#type,
-                        "RunTimeTicks": item.run_time_ticks,
-                    })
-                });
+            let user = user_id_raw.as_ref().and_then(|id| users.get(id));
+            let user_name = user.map_or("", |(name, _)| name.as_str());
+            let image_tag = user.and_then(|(_, tag)| tag.as_deref());
+            let now_playing = s.now_playing_item_id.and_then(|id| items_map.get(&id));
             let elapsed = (now - s.last_activity_date).num_seconds().max(0);
             let days = elapsed / 86_400;
             let hours = (elapsed % 86_400) / 3600;
@@ -752,12 +781,12 @@ fn daily_trend(
 }
 
 async fn available_users(state: &Reports) -> AppResult<Vec<PlaybackStatsUserOption>> {
-    let users = emby_db::repo::users::get_all(&state.pool).await?;
+    let users = emby_db::repo::users::list_names(&state.pool).await?;
     Ok(users
         .into_iter()
-        .map(|user| PlaybackStatsUserOption {
-            id: uuid_to_raw(user.id),
-            name: user.name,
+        .map(|(id, name)| PlaybackStatsUserOption {
+            id: uuid_to_raw(id),
+            name,
         })
         .collect())
 }

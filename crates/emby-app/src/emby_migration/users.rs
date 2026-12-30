@@ -26,14 +26,14 @@ pub(super) async fn import_user(
     // 1. Explicit mapping to an existing Linlang user: NEVER mutate credentials,
     //    enabled state, policy, configuration, or avatar.
     if let Some(target_id) = explicit_target_user_id {
-        let target = emby_db::repo::users::get_by_id(&state.db, target_id)
+        let target_name = emby_db::repo::users::get_name_by_id(&state.db, target_id)
             .await?
             .ok_or_else(|| {
                 AppError::ValidationError(format!("Target user {target_id} no longer exists"))
             })?;
         return Ok(UserImportOutcome::LinkedExisting {
-            target_user_id: target.id,
-            target_name: target.name,
+            target_user_id: target_id,
+            target_name,
         });
     }
 

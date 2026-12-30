@@ -468,6 +468,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         3,
         true,
+        None,
     )
     .await?;
     assert_eq!(total, 5);
@@ -495,6 +496,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
             start,
             limit,
             counted,
+            None,
         )
         .await?;
         assert_eq!(keys(&page), expected);
@@ -522,12 +524,15 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         10,
         true,
+        None,
     )
     .await?;
     assert_eq!((rows.len(), total), (6, 6));
     check_count_plan(&pool, libraries).await?;
 
-    let fast = taxonomy::list_person_rows_page_fast(&pool, libraries, false, 0, 10).await?;
+    let fast = taxonomy::list_person_page_fast(&pool, libraries, false, 0, 10, Default::default())
+        .await?
+        .items;
     assert_eq!(keys(&fast), ["alice-1", "beta", "rated", "zhang", "li"]);
     let policy = VisibilityPolicy {
         parental_rating_limit: Some(5),
@@ -550,6 +555,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         false,
         0,
         10,
+        Default::default(),
     )
     .await?
     .items;
@@ -615,6 +621,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         10,
         true,
+        None,
     )
     .await?;
     assert_eq!(keys(&matches), ["zhang"]);
@@ -636,6 +643,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         10,
         true,
+        None,
     )
     .await?;
     assert_eq!(keys(&matches), ["alice-2"]);
@@ -665,6 +673,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         10,
         true,
+        None,
     )
     .await?;
     assert_eq!((page.len(), total), (5, 5));

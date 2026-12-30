@@ -213,14 +213,14 @@ pub async fn get_by_target_library_id(
     pool: &PgPool,
     library_id: i64,
 ) -> DbResult<Option<ExternalListRow>> {
-    let row = list_query()
-        .filter(Col::TargetLibraryId.eq(library_id))
-        .order_by_asc(Col::Id)
-        .into_model::<ListSnapshot>()
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(row.map(list_row))
+    Ok(get_by_target_library_ids(pool, &[library_id]).await?.pop())
+}
+
+pub async fn get_by_target_library_ids(
+    pool: &PgPool,
+    library_ids: &[i64],
+) -> DbResult<Vec<ExternalListRow>> {
+    get_by_targets(pool, Col::TargetLibraryId, library_ids).await
 }
 
 pub async fn get_by_target_collection_id(
@@ -236,14 +236,15 @@ pub async fn get_by_target_collection_ids(
     pool: &PgPool,
     collection_ids: &[i64],
 ) -> DbResult<Vec<ExternalListRow>> {
-    if collection_ids.is_empty() {
+    get_by_targets(pool, Col::TargetCollectionId, collection_ids).await
+}
+
+async fn get_by_targets(pool: &PgPool, target: Col, ids: &[i64]) -> DbResult<Vec<ExternalListRow>> {
+    if ids.is_empty() {
         return Ok(Vec::new());
     }
     let rows = list_query()
-        .filter(col_in_scope(
-            Col::TargetCollectionId,
-            collection_ids.iter().copied(),
-        ))
+        .filter(col_in_scope(target, ids.iter().copied()))
         .into_model::<ListSnapshot>()
         .all(&orm_db(pool))
         .await

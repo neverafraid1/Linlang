@@ -2,6 +2,8 @@
 //! and virtual-library membership so filters and representative selection agree.
 mod counts;
 mod filters;
+mod mixed;
+pub use mixed::{MixedPage, query_mixed_items};
 mod pagination;
 
 use crate::error::DbResult;
@@ -11,7 +13,7 @@ use uuid::Uuid;
 
 use super::{
     PagedResult,
-    sort::{SortDirection, SortSpec, SqlSortTerm},
+    sort::{SortDirection, SortKey, SortSpec, SqlSortTerm},
 };
 use crate::{models::MediaItemRow, orm::orm_db};
 
@@ -21,6 +23,7 @@ pub(super) use filters::{
     item_query_is_catalog_only, virtual_rule_has_predicates,
 };
 pub(super) use filters::{has_extra_filters, hierarchy_scope, library_scope, visibility};
+pub(super) use pagination::ranked_episodes;
 #[cfg(test)]
 pub(super) use pagination::{can_use_entity_primary_version_fast_path, virtual_pool_order_sql};
 
@@ -177,12 +180,8 @@ pub struct ItemQuery {
     /// Avoid the separate aggregate query when the API caller does not need
     /// `TotalRecordCount`. This is significant for broad 500k-item browses.
     pub skip_total_count: bool,
-    /// When `true`, omits the 10 wide JSONB columns (`people`, `media_sources`,
-    /// `media_streams`, `chapters`, `genres`, `studios`, `tags`, `external_urls`,
-    /// `remote_trailers`, `locked_fields`) in SQL, avoiding
-    /// TOAST reads and wire deserialization when the caller's Emby projection
-    /// cannot expose any of them.
-    pub lite_projection: bool,
+    /// Optional payload columns, independent of filter and sort expressions.
+    pub fields: super::MediaItemFields,
     /// Dynamic virtual smart library rule filters, pinning, deterministic
     /// random pool sampling, and per-user taste ranking.
     pub virtual_rule: Option<VirtualLibraryQuery>,
@@ -191,6 +190,37 @@ pub struct ItemQuery {
 }
 
 impl ItemQuery {
+    fn normalize_types(&mut self) {
+        for t in self
+            .item_type
+            .iter_mut()
+            .chain(self.item_types.iter_mut().flatten())
+            .chain(self.exclude_item_types.iter_mut().flatten())
+        {
+            *t = canonical_item_type(t);
+        }
+    }
+
+    /// Match the same include/exclude type restrictions as the SQL predicate.
+    pub fn can_include_type(&self, kind: &str) -> bool {
+        let types = self
+            .item_types
+            .as_deref()
+            .unwrap_or(self.item_type.as_slice());
+        (types.is_empty() || types.iter().any(|t| t == kind))
+            && !self.exclude_item_types.iter().flatten().any(|t| t == kind)
+    }
+
+    // tv_direction permits a Season parent only for an Episode. Other types
+    // use the catalog view's fallback directly, without joining all seasons.
+    pub(super) fn parent_index_column(&self) -> &'static str {
+        if self.can_include_type("Episode") {
+            "parent_index_number"
+        } else {
+            "observed_season_number"
+        }
+    }
+
     fn ordered_ids(&self) -> Option<&[i64]> {
         self.ids
             .as_deref()
@@ -225,12 +255,15 @@ pub fn canonical_item_type(raw: &str) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Projection {
     Rows,
+    Mixed,
     Targets,
     VersionIds,
+    CoverArtwork,
 }
 
 enum ItemQueryExecution {
     VersionIds(Vec<i64>),
+    CoverArtwork(Vec<(i64, bool)>),
     Rows(PagedResult<MediaItemRow>),
     Targets(Vec<(i64, i64)>),
 }
@@ -253,6 +286,17 @@ pub async fn query_matching_targets(pool: &PgPool, q: &ItemQuery) -> DbResult<Ve
     match execute_item_query(&orm_db(pool), q, Projection::Targets).await? {
         ItemQueryExecution::Targets(targets) => Ok(targets),
         _ => unreachable!("targets query returns id pairs"),
+    }
+}
+
+/// Ordered library cover pool. Fetch no media DTO or image tag collections.
+pub async fn query_cover_artwork(pool: &PgPool, q: &ItemQuery) -> DbResult<Vec<(i64, bool)>> {
+    if q.force_empty || effective_item_query_limit(q) == Some(0) {
+        return Ok(Vec::new());
+    }
+    match execute_item_query(&orm_db(pool), q, Projection::CoverArtwork).await? {
+        ItemQueryExecution::CoverArtwork(rows) => Ok(rows),
+        _ => unreachable!("artwork query returns entity IDs and artwork presence"),
     }
 }
 
@@ -291,10 +335,35 @@ impl<'a> QueryPlan<'a> {
             || hierarchy
             || q.collection_id.is_some()
             || q.virtual_rule.is_some();
-        let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+        let mut sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+        if projection == Projection::Mixed {
+            sort = sort.with_name_tiebreaker();
+            // A fixed predicate already makes the key equal for both sources.
+            sort.clauses.retain(|clause| match clause.key {
+                SortKey::IsPlayed => q.is_played.is_none(),
+                SortKey::IsFavoriteOrLiked => q.is_favorite.is_none(),
+                _ => true,
+            });
+        }
+        if !filters::item_query_can_include_tv_folder(q) {
+            for clause in &mut sort.clauses {
+                if clause.key == SortKey::DateLastContentAdded {
+                    clause.key = SortKey::DateCreated;
+                }
+            }
+        }
         let entity =
             pagination::can_use_entity_primary_version_fast_path(q, q.collapse_media_versions);
-        let sort_user = q.user_id.filter(|_| sort.needs_user_data() && !entity);
+        // Folder-aware played order uses the same existence checks as
+        // filtering. It needs no join to the folder's own progress row.
+        let sort_user = q.user_id.filter(|_| {
+            !entity
+                && sort.clauses.iter().any(|clause| {
+                    clause.key.needs_user_data()
+                        && !(clause.key == SortKey::IsPlayed
+                            && filters::item_query_can_include_tv_folder(q))
+                })
+        });
         let terms = if q.ordered_ids().is_some() && q.virtual_rule.is_none() {
             vec![SqlSortTerm::not_null_column(
                 "requested.pos",
@@ -308,7 +377,7 @@ impl<'a> QueryPlan<'a> {
                 SqlSortTerm::column("member.added_at", SortDirection::Ascending),
             ]
         } else {
-            sort.sql_terms(sort_user.is_some(), q.enable_pinyin_sort)
+            sort.sql_terms(sort_user.is_some(), q)
         };
         // Target resolution covers the entire matching pool, including its cap.
         let (start, limit) = if projection == Projection::Targets {
@@ -364,14 +433,7 @@ async fn execute_item_query(
     projection: Projection,
 ) -> DbResult<ItemQueryExecution> {
     let mut normalized = q.clone();
-    for t in normalized
-        .item_type
-        .iter_mut()
-        .chain(normalized.item_types.iter_mut().flatten())
-        .chain(normalized.exclude_item_types.iter_mut().flatten())
-    {
-        *t = canonical_item_type(t);
-    }
+    normalized.normalize_types();
     let plan = QueryPlan::new(&normalized, projection);
     if projection != Projection::Rows {
         return pagination::fetch_identifiers(db, &plan).await;

@@ -59,8 +59,8 @@ use tracing_subscriber::{
 use emby_app::indexing::start_fs_watcher;
 
 use emby_app::workers::{
-    prune_rolled_logs, resolve_log_retention_days, start_activity_updater,
-    start_daily_maintenance_worker, start_log_retention_worker,
+    prune_rolled_logs, rendered_image_disk_cache_bytes, resolve_log_retention_days,
+    start_activity_updater, start_daily_maintenance_worker, start_log_retention_worker,
     start_orphaned_image_cache_retention_worker, start_playback_progress_updater,
     start_rendered_image_cache_retention_worker,
 };
@@ -221,6 +221,13 @@ async fn initialize_storage(
 ) {
     let mut pool = connect_database(config).await;
     migrate_database(&pool).await;
+    if let Err(error) =
+        emby_app::image_store::verify_artwork_mount(&pool, &config.cache_dir, &config.data_dir)
+            .await
+    {
+        error!("FATAL: Cannot verify artwork storage: {error}");
+        std::process::exit(1);
+    }
     recover_startup_jobs_and_tasks(&pool).await;
 
     // 5. Verify FFmpeg
@@ -381,6 +388,22 @@ async fn main() {
         }
     };
 
+    let rendered_image_budget = match rendered_image_disk_cache_bytes(
+        std::env::var_os("RENDERED_IMAGE_DISK_CACHE_MB").as_deref(),
+    ) {
+        Ok(budget) => budget,
+        Err(error) => {
+            eprintln!("FATAL: Failed to load configuration: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let (media_bytes, media_entry_bytes) = emby_core::config::media_cache_byte_limits()
+        .unwrap_or_else(|e| {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1)
+        });
+
     // 2. Initialize tracing (stdout + daily file + in-process admin WS log broadcast)
     let log_dir = config.data_dir.join("logs");
     let (log_filter, log_broadcast_tx, _log_guards) = init_tracing(&log_dir);
@@ -396,6 +419,10 @@ async fn main() {
         "Media probe concurrency configured"
     );
 
+    if let Err(error) = emby_app::backup::check_interrupted_restore(&config).await {
+        error!("FATAL: Cannot start storage: {error}");
+        std::process::exit(1);
+    }
     let (pool, persisted_settings) = initialize_storage(&mut config).await;
     let settings_loaded = persisted_settings.is_some();
     let settings = persisted_settings.unwrap_or_default();
@@ -421,12 +448,15 @@ async fn main() {
     let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
     let playback_reporting_queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
-    let (app_state, activity_rx, playback_progress_rx) = ServiceFactory::new(
+    let (mut app_state, activity_rx, playback_progress_rx) = ServiceFactory::new(
         pool.clone(),
         config.clone(),
         fs_event_tx.clone(),
         redis_cache,
     );
+    app_state
+        .media_cache
+        .set_byte_limits(media_bytes, media_entry_bytes);
     let app_state = app_state
         .with_log_broadcast(log_broadcast_tx)
         .with_webhook_sender(webhook_tx)
@@ -598,6 +628,7 @@ async fn main() {
         start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
     let rendered_images = start_rendered_image_cache_retention_worker(
         config.cache_dir.clone(),
+        rendered_image_budget,
         worker_shutdown_rx.clone(),
     );
     let orphaned_images = start_orphaned_image_cache_retention_worker(
@@ -699,7 +730,9 @@ async fn main() {
 
     flush_handles.push(("session_maintenance", sessions));
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
-    let service = build_service(wiring.finish());
+    let services = wiring.finish();
+    let backups = services.backups.clone();
+    let service = build_service(services);
 
     // 12. Start HTTP servers
     let configured_addr = format!("{}:{}", config.server_host, config.server_port);
@@ -751,6 +784,9 @@ async fn main() {
         error!("Server error: {error}");
     }
 
+    // The job shutdown signal has closed admission to destructive restores.
+    // Do not let the regular job budget truncate an install or rollback.
+    backups.wait_for_restore().await;
     drain_jobs_and_flush_workers(
         &app_state.jobs,
         &task_service,

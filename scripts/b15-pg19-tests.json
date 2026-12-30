@@ -485,17 +485,17 @@
     {
       "environment": "REDIS_TEST_URL",
       "package": "emby-app",
-      "test": "runtime::cache::tests::critical_prefix_flush_does_not_delete_neighboring_namespaces"
+      "test": "runtime::cache::tests::shared_cache_isolates_restarts_and_old_session_keys"
     },
     {
       "environment": "REDIS_TEST_URL",
       "package": "emby-app",
-      "test": "runtime::cache::tests::index_scores_follow_payload_ttl_and_expired_members_are_pruned"
+      "test": "runtime::cache::tests::shared_cache_sets_payload_ttl_and_rejects_invalid_json"
     },
     {
       "environment": "REDIS_TEST_URL",
       "package": "emby-app",
-      "test": "runtime::cache::tests::indexed_value_write_and_invalidation_are_consistent"
+      "test": "runtime::cache::tests::shared_cache_unlinks_only_requested_versions"
     },
     {
       "environment": "CLOUDDRIVE_LIVE_URL",

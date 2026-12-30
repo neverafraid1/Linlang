@@ -389,6 +389,21 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
     .await
     .unwrap();
 
+    emby_db::repo::images::upsert_user_image(
+        &pool,
+        user_id,
+        "Primary",
+        0,
+        "report/avatar.jpg",
+        "report-avatar",
+        Some(60),
+        Some(90),
+        120_i64,
+        "jpg",
+    )
+    .await
+    .unwrap();
+
     // 3. Verify ALL 12 standard Emby `/emby/user_usage_stats/*` endpoints using Admin API Key!
     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
 
@@ -408,6 +423,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .iter()
         .find(|u| u["user_id"] == user_raw)
         .expect("user in PlayActivity");
+    assert_eq!(u_pa["user_name"], format!("pr_user_{suffix}"));
     assert_eq!(u_pa["user_usage"][&today_str], 4);
 
     // (b) HourlyReport (168 keys)
@@ -512,6 +528,11 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .iter()
         .find(|r| r["user_id"] == user_raw)
         .expect("user in user_activity");
+    assert_eq!(ua_user["has_image"], true);
+    assert_eq!(ua_user["user_name"], format!("pr_user_{suffix}"));
+    let ghost = ua.iter().find(|row| row["user_id"] == unknown_raw).unwrap();
+    assert_eq!(ghost["user_name"], "DeletedGhost");
+    assert_eq!(ghost["has_image"], false);
     assert!(ua_user["item_id"].is_i64());
     assert!(ua_user["total_play_time"].is_string());
     assert!(ua_user["last_seen"].is_string());
@@ -528,6 +549,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .await
         .unwrap();
     assert_eq!(up.len(), 2);
+    assert!(up.iter().all(|row| row["user_has_image"] == true));
     assert!(up[0]["duration"].is_string());
     assert!(up[0]["item_id"].is_i64());
 
@@ -542,6 +564,7 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .json()
         .await
         .unwrap();
+    assert_eq!(day_items["has_image"], true);
     assert_eq!(day_items["user_name"], format!("pr_user_{suffix}"));
     let act = day_items["activity"].as_array().unwrap();
     assert_eq!(act.len(), 2);
@@ -638,7 +661,11 @@ async fn test_playback_reporting_lifecycle_legacy_and_emby_endpoints() {
         .json()
         .await
         .unwrap();
-    assert!(!sess_list.is_empty());
+    assert!(
+        sess_list
+            .iter()
+            .any(|s| s["user_id"] == user_raw && s["has_image"] == "report-avatar")
+    );
 
     let second_device = app
         .authenticate_token(&format!("pr_user_{suffix}"), &format!("pr-tv-{suffix}"))

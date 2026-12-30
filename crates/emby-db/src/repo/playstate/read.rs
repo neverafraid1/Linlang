@@ -34,6 +34,40 @@ pub async fn get(pool: &PgPool, user_id: Uuid, item_id: i64) -> DbResult<Option<
         .remove(&item_id))
 }
 
+/// An authorized media row already carries the key shared by all its versions.
+pub async fn get_by_content_id(
+    pool: &PgPool,
+    user_id: Uuid,
+    content_id: i64,
+) -> DbResult<Option<UserItemDataRow>> {
+    let data = UserItemData::find_by_id((user_id, content_id))
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(data.map(Into::into))
+}
+
+/// The page query already resolved each version to its stable content key.
+pub async fn get_by_content_ids(
+    pool: &PgPool,
+    user_id: Uuid,
+    ids: Vec<i64>,
+) -> DbResult<HashMap<i64, UserItemDataRow>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = UserItemData::find()
+        .filter(Column::UserId.eq(user_id))
+        .filter(col_eq_any(Column::ContentId, ids))
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.content_id, row.into()))
+        .collect())
+}
+
 /// Filter before choosing a copy, so an inaccessible earlier copy cannot shadow
 /// the first visible one. The same correlated query backs the resume count.
 fn visible_candidates(library_ids: &[i64], policy: VisibilityPolicy<'_>) -> SelectStatement {
@@ -120,6 +154,46 @@ pub async fn get_recently_played_item_ids_for_user(
 /// Every physical version of an entity shares its canonical `entity.content_id`,
 /// so multi-version items automatically present unified playback, watched, and
 /// favorite state without lateral sibling aggregation.
+fn version_data(user_id: Uuid) -> Select<UserItemData> {
+    let mut select = UserItemData::find().filter(Column::UserId.eq(user_id));
+    QueryTrait::query(&mut select)
+        .join(
+            JoinType::InnerJoin,
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::ContentId)).equals((UserItemData, Column::ContentId)),
+        )
+        .join(
+            JoinType::InnerJoin,
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
+        );
+    select
+}
+
+/// Progress is shared by content, but the percentage denominator belongs
+/// to the particular version selected by the client.
+pub async fn get_with_runtime(
+    pool: &PgPool,
+    user_id: Uuid,
+    item_id: i64,
+) -> DbResult<Option<(UserItemDataRow, Option<i64>)>> {
+    #[derive(FromQueryResult)]
+    struct Progress {
+        runtime: Option<i64>,
+        #[sea_orm(nested)]
+        data: user_item_data::Model,
+    }
+
+    let row = version_data(user_id)
+        .column_as(VerCol::RunTimeTicks, "runtime")
+        .filter(VerCol::Id.eq(item_id))
+        .into_model::<Progress>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(|row| (row.data.into(), row.runtime)))
+}
+
 pub async fn get_for_user_and_ids(
     pool: &PgPool,
     user_id: Uuid,
@@ -136,21 +210,9 @@ pub async fn get_for_user_and_ids(
         data: user_item_data::Model,
     }
 
-    let mut select = UserItemData::find()
+    let select = version_data(user_id)
         .column_as(VerCol::Id, "version_id")
-        .filter(Column::UserId.eq(user_id))
         .filter(col_eq_any(VerCol::Id, item_ids.to_vec()));
-    QueryTrait::query(&mut select)
-        .join(
-            JoinType::InnerJoin,
-            MediaEntities,
-            Expr::col((MediaEntities, EntCol::ContentId)).equals((UserItemData, Column::ContentId)),
-        )
-        .join(
-            JoinType::InnerJoin,
-            MediaVersions,
-            Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
-        );
 
     let rows = select
         .into_model::<VersionData>()
@@ -216,13 +278,12 @@ pub async fn get_resume_item_page(
         policy_inclusive,
         start_index,
         limit,
-        false,
+        Default::default(),
     )
     .await
 }
 
-/// Projection-aware variant of [`get_resume_item_page`]: omits wide JSONB TOAST
-/// columns when `lite_projection` is `true`.
+/// Read only the requested payload columns for [`get_resume_item_page`].
 #[allow(clippy::too_many_arguments)]
 pub async fn get_resume_item_page_projected(
     pool: &PgPool,
@@ -235,7 +296,7 @@ pub async fn get_resume_item_page_projected(
     policy_inclusive: bool,
     start_index: i64,
     limit: i64,
-    lite_projection: bool,
+    fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
     if library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
@@ -244,7 +305,7 @@ pub async fn get_resume_item_page_projected(
     // Preserve the nine positional bindings used by the Home Resume plan probe.
     let (normalized_tags, policy_filter) =
         positional_policy_filter("candidate", 5, policy_tags, policy_inclusive);
-    let columns = media_item_select_list_sql("media_items", "version", lite_projection);
+    let columns = media_item_select_list_sql("media_items", "version", fields);
     let sql = format!(
         r#"WITH paged AS (
                SELECT resolved.entity_id, resolved.version_id,
@@ -297,7 +358,7 @@ pub async fn get_resume_item_page_projected(
         ],
     );
 
-    fetch_media_items_from_statement(&orm_db(pool), statement, lite_projection).await
+    fetch_media_items_from_statement(&orm_db(pool), statement, fields).await
 }
 
 /// Counts the exact same deduplicated visible resume scope as [`get_resume_item_page`].

@@ -10,7 +10,7 @@ use super::hierarchy::visible_collection_count;
 use super::query::parse_item_resource_id;
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
-use crate::browse::access::{require_item_access, require_item_row_access};
+use crate::browse::access::require_item_access;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
@@ -134,10 +134,7 @@ pub async fn hide_from_resume(
     // endpoint ignores the URI UserId in that case, even when it is malformed.
     let user_id = if auth.is_admin {
         let user_id = Uuid::parse_str(&user_id_str).map_err(|_| AppError::InvalidMediaId)?;
-        if emby_db::repo::users::get_by_id(pool, user_id)
-            .await?
-            .is_none()
-        {
+        if !emby_db::repo::users::exists(pool, user_id).await? {
             return Err(AppError::MissingObject);
         }
         user_id
@@ -149,10 +146,7 @@ pub async fn hide_from_resume(
     }
     let item_id = parse_media_id(&id_str)
         .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
-    let item = emby_db::repo::items::get_by_id(pool, item_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
-    require_item_row_access(state.catalog_access(), user_id, &item).await?;
+    let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
     let runtime = item.run_time_ticks;
     state
         .jobs

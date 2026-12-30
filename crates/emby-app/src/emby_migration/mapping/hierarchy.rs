@@ -297,10 +297,7 @@ async fn match_direct_series(
             return Ok(Some(existing.id));
         }
         *insert_path = None;
-    } else if items::get_by_path_in_library(&state.db, library_id, path)
-        .await?
-        .is_some()
-    {
+    } else if items::path_in_library_exists(&state.db, library_id, path).await? {
         *insert_path = None;
     }
     Ok(None)
@@ -488,9 +485,7 @@ async fn ensure_direct_episode_hierarchy(
             });
         let insert_season_path = if let Some(path) = season_folder_path.as_deref()
             && !reserve_for_explicit
-            && items::get_by_path_in_library(&state.db, library_id, path)
-                .await?
-                .is_none()
+            && !items::path_in_library_exists(&state.db, library_id, path).await?
         {
             Some(path.to_owned())
         } else {

@@ -5,7 +5,7 @@ use emby_playback::track_selection::{
     PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences,
 };
 pub mod cache;
-use cache::{RedisCache, RedisCacheError};
+use cache::RedisCache;
 use dashmap::DashMap;
 use emby_core::{
     concurrency::{DynamicGate, RemoteStrmThrottle},
@@ -31,14 +31,17 @@ pub use settings::{RuntimeConfigStore, ScanDeleteSettings};
 mod sessions;
 pub use sessions::*;
 mod jobs;
+#[cfg(feature = "test-support")]
+pub(crate) use crate::test_support::spawn_job;
 pub use jobs::*;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use tokio::spawn as spawn_job;
 mod events;
 pub use events::LibraryEvents;
 mod scraping;
 pub use events::*;
 
-const LOCAL_SHARED_SESSION_TTL: Duration = Duration::from_secs(5);
-const LOCAL_STANDALONE_SESSION_TTL: Duration = Duration::from_secs(600);
+const LOCAL_SESSION_TTL: Duration = Duration::from_secs(600);
 const LOCAL_SESSION_CACHE_LIMIT: usize = 16_384;
 const LOCAL_DEVICE_DISABLED_CACHE_LIMIT: usize = 16_384;
 const RECENTLY_DELETED_PATH_TTL: Duration = Duration::from_secs(60);
@@ -51,6 +54,10 @@ const LOG_BROADCAST_CAPACITY: usize = 512;
 pub struct WsSessionConnection {
     pub connection_id: u64,
     pub user_id: Uuid,
+    // A routing key can be a log subscription or include a device alias.
+    // Neither determines which session granted access.
+    session_id: String,
+    session_device_id: String,
     pub device_id: String,
     token_hash: [u8; 32],
     pub tx: broadcast::Sender<String>,
@@ -237,9 +244,6 @@ pub struct ServiceFactory {
     /// 应用配置（只读，Arc 共享）
     pub config: Arc<AppConfig>,
 
-    /// 可选的跨实例共享缓存。Redis 异常时所有路径自动回退数据库。
-    pub redis: Option<RedisCache>,
-
     pub session_cache: SessionRegistry,
     pub authorization: emby_catalog::AuthorizationCache,
     pub media_cache: emby_catalog::MediaReadCache,
@@ -319,20 +323,15 @@ impl ServiceFactory {
         let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
         let defaults = EnhancementConfig::default();
         let runtime_config = Arc::new(RuntimeConfigStore::default());
-        let store = redis
-            .clone()
-            .map(|r| Arc::new(r) as Arc<dyn emby_catalog::CatalogCacheStore>);
+        let store = redis.map(|r| Arc::new(r) as Arc<dyn emby_catalog::CatalogCacheStore>);
         let auth_cache_epoch = Arc::new(AtomicU64::new(0));
         let state = Self {
-            media_cache: emby_catalog::MediaReadCache::new(store.clone()),
-            authorization: emby_catalog::AuthorizationCache::new(store, auth_cache_epoch.clone()),
+            media_cache: emby_catalog::MediaReadCache::new(store),
+            authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
             providers: emby_metadata::provider::ProviderResources::default(),
             session_cache: SessionRegistry {
-                redis: redis.clone(),
                 sessions: Arc::new(DashMap::new()),
-                session_local_expiry: Arc::new(DashMap::new()),
                 api_key_sessions: Arc::new(DashMap::new()),
-                api_key_session_local_expiry: Arc::new(DashMap::new()),
                 auth_cache_epoch,
                 device_disabled: Arc::new(DashMap::new()),
                 activity_tx,
@@ -368,7 +367,6 @@ impl ServiceFactory {
             db,
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             config,
-            redis,
             playback_progress_tx,
             events: LibraryEvents::default(),
             posterizarr_dispatch_tx: None,

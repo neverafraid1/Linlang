@@ -179,9 +179,13 @@ impl Delivery {
 
         let id = parse_media_id(item_id)
             .ok_or_else(|| AppError::ValidationError("Invalid ItemId".into()))?;
-        let row = emby_db::repo::items::get_by_id(&self.accounts.db, id)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
+        let row = emby_db::repo::items::get_by_id_projected(
+            &self.accounts.db,
+            id,
+            emby_db::repo::items::MediaItemFields::PLAYBACK,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {id} not found")))?;
         let path = row
             .play_path()
             .filter(|path| !path.trim().is_empty())

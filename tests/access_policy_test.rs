@@ -270,6 +270,11 @@ async fn revoked_or_disabled_session_closes_active_websocket() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
+    use emby_db::repo::{
+        VisibilityPolicy,
+        items::{TagAction, update_item_tags, visible_version_identity},
+    };
+
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = Uuid::new_v4().simple().to_string();
@@ -329,6 +334,7 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
             name: format!("Policy Show {suffix} 三体"),
             sort_name: Some(format!("policy show {suffix}")),
             item_type: "Series".into(),
+            official_rating: Some("TV-MA".into()),
             library_id: tv_lib_id,
             date_created: now,
             is_folder: true,
@@ -427,6 +433,28 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
     let ep3_id = emby_db::repo::items::insert(&pool, &insert_ep(3, json!(["Family_Ok"])))
         .await
         .unwrap();
+
+    // The version, library and inherited series rating all constrain a hit.
+    let content = crate::common::content_for_version(&pool, ep3_id).await;
+    for (id, libraries, limit, expected) in [
+        (ep3_id, vec![tv_lib_id], 9, Some(content)),
+        (ep3_id, vec![tv_lib_id], 8, None),
+        (ep3_id, vec![], 9, None),
+        (ep3_id, vec![-1], 9, None),
+        (-1, vec![tv_lib_id], 9, None),
+    ] {
+        let policy = VisibilityPolicy {
+            parental_rating_limit: Some(limit),
+            ..Default::default()
+        };
+        assert_eq!(
+            visible_version_identity(&pool, id, &libraries, policy)
+                .await
+                .unwrap()
+                .map(|(content, _)| content),
+            expected
+        );
+    }
 
     let ep1_pub = ep1_id;
     let ep3_pub = ep3_id;
@@ -655,6 +683,20 @@ async fn uppercase_blocked_tags_enforced_in_next_up_exclusive_and_inclusive() {
         "Global NextUp inclusive mode with uppercase BlockedTags must return Ep 3, got {incl_global_ids:?}"
     );
 
+    // Warm the detail cache, then change the stored tag without an application purge.
+    let url = format!("/Users/{incl_user_id}/Items/{ep3_id}");
+    for _ in 0..2 {
+        let reply = app.get_auth(&url, &incl_token).send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+    }
+    assert!(
+        update_item_tags(&pool, ep3_id, TagAction::Delete, &["Family_Ok".into()])
+            .await
+            .unwrap()
+    );
+    let denied = app.get_auth(&url, &incl_token).send().await.unwrap();
+    assert_eq!(denied.status(), 404);
+
     // Cleanup
     for id in [ep1_id, ep2_id, ep3_id, season_id, series_id] {
         let _ = emby_db::repo::items::delete(&pool, id).await;
@@ -723,6 +765,8 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
             date_created: now,
             official_rating: Some("PG".into()),
             path: Some(format!("/tmp/policy-scope/safe-{suffix}.mkv")),
+            container: Some("matroska".into()),
+            run_time_ticks: Some(120_000_000),
             media_sources: json!([]),
             media_streams: json!([]),
             provider_ids: json!({}),
@@ -800,6 +844,32 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
     .await
     .unwrap();
 
+    // A restricted cold read must never split the policy check from loading
+    // the row, even for Movies. A later tag change must also deny a local hit.
+    let detail = format!("/Users/{restricted_id}/Items/{safe_movie_id}");
+    let response = app
+        .get_auth(&detail, &restricted_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(
+        app.state
+            .media_cache
+            .cached_item_detail_locally(&format!("item-detail:shared:{safe_movie_id}"))
+            .is_none()
+    );
+    for blocked in [tag_blocked_id, rating_blocked_id] {
+        let response = app
+            .get_auth(
+                &format!("/Users/{restricted_id}/Items/{blocked}"),
+                &restricted_token,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+    }
     // Ensure canonical people rows exist and mark BOTH actors favorite for restricted user
     emby_db::repo::people::upsert_stubs(
         &pool,
@@ -927,6 +997,18 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         .unwrap()
     };
     let playlist_items = load_playlist("").await;
+    let basic = &playlist_items["Items"][0];
+    assert_eq!(basic["Container"], "mkv");
+    assert_eq!(basic["RunTimeTicks"], 120_000_000);
+    for field in ["People", "Tags", "MediaSources"] {
+        assert!(basic.get(field).is_none(), "unexpected {field}");
+    }
+    let detailed = load_playlist("&Fields=People,Tags&EnableImages=false").await;
+    let item = &detailed["Items"][0];
+    assert_eq!(item["PlaylistItemId"], basic["PlaylistItemId"]);
+    assert_eq!(item["People"][0]["Name"], actor_safe);
+    assert_eq!(item["Tags"], json!(["SafeTag"]));
+    assert!(item.get("ImageTags").is_none());
     for bounds in ["&StartIndex=1&Limit=1", "&StartIndex=7&Limit=3", "&Limit=0"] {
         assert_eq!(
             load_playlist(bounds).await,
@@ -1073,6 +1155,29 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         assert!(entry.get("LinlangIsPrivateCollection").is_none());
         let _ = emby_db::repo::collections::delete(&pool, id).await;
     }
+
+    use emby_db::repo::items::{TagAction, update_item_tags};
+    assert_eq!(
+        app.get_auth(&detail, &restricted_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        update_item_tags(&pool, safe_movie_id, TagAction::Add, &["BlockedTag".into()])
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        app.get_auth(&detail, &restricted_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
 
     // Cleanup
     let _ = emby_db::repo::playlists::delete(&pool, playlist_id).await;

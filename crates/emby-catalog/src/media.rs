@@ -1,14 +1,24 @@
+mod flights;
 mod reads;
-use crate::CatalogCacheStore;
+pub use reads::MediaReadFailure;
+type SharedRead<T> = Result<T, MediaReadFailure>;
+use crate::{
+    CatalogCacheStore,
+    cache_transitions::{Revocation, Transitions},
+};
 use bytes::Bytes;
 use dashmap::DashMap;
+use emby_core::concurrency::lock_unpoisoned;
 use emby_core::{
     config::{
         DEFAULT_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT,
     },
     state::MediaResourceKind,
 };
-use std::collections::{BTreeSet, HashMap};
+use emby_db::repo::items::TvFolder;
+use flights::{Claim, Flights};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -16,18 +26,18 @@ use std::sync::{
 use std::sync::{RwLock as StdRwLock, atomic::AtomicUsize};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-// Media-read payloads are intentionally short lived (currently at most one
-// minute).  Keep their invalidation indexes longer than any payload so a
-// library scan cannot leave a still-live value behind merely because a newer,
-// shorter-lived key reset the set expiry.
-const MEDIA_READ_INDEX_KEY: &str = "media-read-keys";
-const MEDIA_READ_INDEX_TTL: Duration = Duration::from_secs(300);
 const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
+use emby_core::config::{DEFAULT_MEDIA_CACHE_BYTES, DEFAULT_MEDIA_ENTRY_BYTES};
 
 #[derive(Clone)]
 pub struct MediaReadCache {
     store: Option<Arc<dyn CatalogCacheStore>>,
-    read_locks: Arc<emby_core::concurrency::KeyedAsyncLocks<String>>,
+    transitions: Arc<Mutex<Transitions>>,
+    details: Arc<Flights<SharedRead<Bytes>>>,
+    folders: Arc<Flights<SharedRead<Option<Arc<TvFolder>>>>>,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    redis_epoch: Arc<AtomicU64>,
     /// Resource IDs are allocated from `emby_public_media_id_seq` and never
     /// remap to another table. Cache positive kind lookups so polymorphic item
     /// and image endpoints dispatch directly without repeating multi-table
@@ -39,7 +49,6 @@ pub struct MediaReadCache {
     /// invalidates it coherently with Redis.
     item_detail_local_cache: Arc<StdRwLock<LocalItemDetailCache>>,
     media_read_cache_epoch: Arc<AtomicU64>,
-    user_media_cache_epochs: Arc<DashMap<Uuid, u64>>,
     /// Advances only on catalog/artwork/global invalidations (never on per-user
     /// playstate updates), so shared catalog caches such as image target
     /// metadata stay hot while users play media.
@@ -51,19 +60,27 @@ impl MediaReadCache {
     pub fn new(store: Option<Arc<dyn CatalogCacheStore>>) -> Self {
         Self {
             store,
-            read_locks: Arc::default(),
+            transitions: Arc::default(),
+            details: Arc::default(),
+            folders: Arc::default(),
+            max_bytes: DEFAULT_MEDIA_CACHE_BYTES,
+            max_entry_bytes: DEFAULT_MEDIA_ENTRY_BYTES,
+            redis_epoch: Arc::default(),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
-            user_media_cache_epochs: Arc::new(DashMap::new()),
             catalog_media_cache_epoch: Arc::new(AtomicU64::new(0)),
             item_detail_cache_limit: Arc::new(AtomicUsize::new(DEFAULT_ITEM_DETAIL_CACHE_LIMIT)),
         }
     }
 
-    /// Cloned cache handles coalesce concurrent reads of the same payload.
-    pub fn read_lock(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
-        self.read_locks.lock_for(key)
+    pub fn set_byte_limits(&mut self, total: usize, entry: usize) {
+        self.max_bytes = total;
+        self.max_entry_bytes = entry;
+    }
+
+    fn admits(&self, bytes: usize) -> bool {
+        bytes <= self.max_entry_bytes && bytes <= self.max_bytes
     }
 
     pub fn clear_local(&self) {
@@ -74,155 +91,123 @@ impl MediaReadCache {
 
 struct LocalItemDetailCacheEntry {
     value: LocalItemDetailCacheValue,
+    bytes: usize,
     expires_at: Instant,
-    epoch: u64,
-    user_epoch: u64,
     user: Option<Uuid>,
     item: Option<i64>,
 }
 
-#[derive(Default)]
-struct CacheScope {
-    invalidated_at: u64,
-    entries: usize,
-}
-
-// All indexes change under the same write lock. Invalidations only mark
-// affected scopes. Expiry-ordered eviction retires stale entries and their
-// scope metadata without sweeping the map or retaining old versions of keys.
+// Evict by the keys that actually exist. A hit only checks the expiry time.
 #[derive(Default)]
 struct LocalItemDetailCache {
+    bytes: usize,
     entries: HashMap<Arc<str>, LocalItemDetailCacheEntry>,
     expiry: BTreeSet<(Instant, Arc<str>)>,
-    users: HashMap<Uuid, CacheScope>,
-    items: HashMap<i64, CacheScope>,
+    users: HashMap<Uuid, HashSet<Arc<str>>>,
+    // None groups episode pages, whose results can include any changed episode.
+    items: HashMap<Option<i64>, HashSet<Arc<str>>>,
+    // Only a pending read needs to detect a concurrent playstate change.
+    user_writes: HashMap<Uuid, u64>,
 }
 
 impl LocalItemDetailCache {
-    fn is_entry_invalid(&self, entry: &LocalItemDetailCacheEntry, now: Instant) -> bool {
-        let user = entry.user.and_then(|id| self.users.get(&id));
-        let item = entry.item.and_then(|id| self.items.get(&id));
-        entry.expires_at <= now
-            || user.is_some_and(|scope| scope.invalidated_at > entry.user_epoch)
-            || item.is_some_and(|scope| scope.invalidated_at > entry.epoch)
-    }
-
     fn get(&self, key: &str) -> Option<&LocalItemDetailCacheValue> {
         let entry = self.entries.get(key)?;
-        if self.is_entry_invalid(entry, Instant::now()) {
-            return None;
-        }
-        Some(&entry.value)
+        (entry.expires_at > Instant::now()).then_some(&entry.value)
     }
 
-    fn invalidate_user(&mut self, user_id: Uuid, user_epoch: u64) {
-        if let Some(scope) = self.users.get_mut(&user_id) {
-            scope.invalidated_at = user_epoch;
+    fn invalidate_user(&mut self, id: Uuid) {
+        *self.user_writes.entry(id).or_default() += 1;
+        if let Some(keys) = self.users.remove(&id) {
+            for key in keys {
+                self.remove(&key);
+            }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn invalidate_items(&mut self, ids: &[i64]) {
+        for item in std::iter::once(None).chain(ids.iter().copied().map(Some)) {
+            if let Some(keys) = self.items.remove(&item) {
+                for key in keys {
+                    self.remove(&key);
+                }
+            }
+        }
+    }
+
     fn insert(
         &mut self,
         key: String,
         value: LocalItemDetailCacheValue,
         ttl: Duration,
-        epoch: u64,
-        expected_user_epoch: Option<u64>,
-        user_epochs: &DashMap<Uuid, u64>,
-        limit: usize,
+        bytes: usize,
+        expected_user_write: Option<u64>,
+        (limit, max_bytes): (usize, usize),
     ) {
         let (user, item) = item_detail_scopes(&key);
-        let user_epoch = user
-            .and_then(|id| user_epochs.get(&id).map(|v| *v))
-            .unwrap_or(0);
-        if let Some(expected_u) = expected_user_epoch
-            && user_epoch != expected_u
+        if let Some(expected) = expected_user_write
+            && user
+                .and_then(|id| self.user_writes.get(&id))
+                .copied()
+                .unwrap_or(0)
+                != expected
         {
             return;
         }
+        self.remove(&key);
+        self.trim_to(limit.saturating_sub(1), max_bytes - bytes);
         let key: Arc<str> = key.into();
-        if let Some(old) = self.entries.remove(&key) {
-            self.expiry.remove(&(old.expires_at, key.clone()));
-            self.release_scopes(old);
-        }
-        self.trim_to(limit.saturating_sub(1));
+        self.bytes += bytes;
         if let Some(id) = user {
-            self.users.entry(id).or_default().entries += 1;
+            self.users.entry(id).or_default().insert(key.clone());
         }
-        if let Some(id) = item {
-            self.items.entry(id).or_default().entries += 1;
-        }
+        self.items.entry(item).or_default().insert(key.clone());
         let expires_at = Instant::now() + ttl;
         self.expiry.insert((expires_at, key.clone()));
         self.entries.insert(
             key,
             LocalItemDetailCacheEntry {
                 value,
+                bytes,
                 expires_at,
-                epoch,
-                user_epoch,
                 user,
                 item,
             },
         );
     }
 
-    fn trim_to(&mut self, limit: usize) {
-        if self.entries.len() <= limit {
-            return;
-        }
-        let now = Instant::now();
-        while let Some((expires_at, _)) = self.expiry.first() {
-            if *expires_at > now {
-                break;
-            }
-            let Some((_, key)) = self.expiry.pop_first() else {
+    fn trim_to(&mut self, limit: usize, max_bytes: usize) {
+        while self.entries.len() > limit || self.bytes > max_bytes {
+            let Some((_, key)) = self.expiry.first().cloned() else {
                 break;
             };
-            if let Some(old) = self.entries.remove(&key) {
-                self.release_scopes(old);
-            }
-        }
-        if self.entries.len() > limit {
-            let invalidated_keys: Vec<(Instant, Arc<str>)> = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| self.is_entry_invalid(entry, now))
-                .map(|(key, entry)| (entry.expires_at, Arc::clone(key)))
-                .collect();
-            for (expires_at, key) in invalidated_keys {
-                self.expiry.remove(&(expires_at, key.clone()));
-                if let Some(old) = self.entries.remove(&key) {
-                    self.release_scopes(old);
-                }
-            }
-        }
-        while self.entries.len() > limit {
-            let Some((_, key)) = self.expiry.pop_first() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&key) {
-                self.release_scopes(old);
-            }
+            self.remove(&key);
         }
     }
 
-    fn release_scopes(&mut self, entry: LocalItemDetailCacheEntry) {
+    // Replacement, expiry and explicit invalidation release the same indexes.
+    fn remove(&mut self, key: &str) {
+        let Some((key, entry)) = self.entries.remove_entry(key) else {
+            return;
+        };
+        self.bytes -= entry.bytes;
         if let Some(id) = entry.user {
-            release_scope(&mut self.users, id);
+            unlink_key(&mut self.users, id, &key);
         }
-        if let Some(id) = entry.item {
-            release_scope(&mut self.items, id);
-        }
+        unlink_key(&mut self.items, entry.item, &key);
+        self.expiry.remove(&(entry.expires_at, key));
     }
 }
 
-fn release_scope<K: Eq + std::hash::Hash>(scopes: &mut HashMap<K, CacheScope>, id: K) {
-    if let Some(scope) = scopes.get_mut(&id) {
-        scope.entries -= 1;
-        if scope.entries == 0 {
-            scopes.remove(&id);
+fn unlink_key<K: Eq + std::hash::Hash>(
+    index: &mut HashMap<K, HashSet<Arc<str>>>,
+    id: K,
+    key: &str,
+) {
+    if let Some(keys) = index.get_mut(&id) {
+        keys.remove(key);
+        if keys.is_empty() {
+            index.remove(&id);
         }
     }
 }
@@ -248,29 +233,113 @@ fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
         (Some("item-detail"), Some("shared")) => {
             (None, parts.next().and_then(|id| id.parse().ok()))
         }
-        (Some("show-episodes"), Some(user_id)) => (
-            user_id.parse().ok(),
-            parts.next().and_then(|id| id.parse().ok()),
-        ),
+        (Some("tv-folder"), Some(id)) => (None, id.parse().ok()),
+        // A series ID is not the ID of any of the returned episodes.
+        (Some("show-episodes"), Some(user_id)) => (user_id.parse().ok(), None),
         _ => (None, None),
     }
 }
 
 enum LocalItemDetailCacheValue {
-    Json(serde_json::Value),
+    TvFolder(Arc<emby_db::repo::items::TvFolder>),
+
     Encoded(Bytes),
 }
 
 impl MediaReadCache {
-    pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
-        let cache = self
-            .item_detail_local_cache
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        match cache.get(cache_key)? {
-            LocalItemDetailCacheValue::Json(value) => Some(value.clone()),
-            _ => None,
+    /// Series and season facts are shared by episode lists, latest, detail
+    /// and playlists. Keep the same bounded storage and invalidation as items.
+    /// A restricted lookup always lets PostgreSQL check the parent policy.
+    pub async fn tv_folders(
+        &self,
+        pool: &emby_db::PgPool,
+        ids: &[i64],
+        images: bool,
+        policy: emby_db::repo::VisibilityPolicy<'_>,
+    ) -> emby_db::DbResult<Vec<Arc<emby_db::repo::items::TvFolder>>> {
+        use emby_db::repo::items::visible_tv_folders;
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        // One lookup per parent, independent of episode order and duplication.
+        let mut remaining = ids.to_vec();
+        remaining.sort_unstable();
+        remaining.dedup();
+        if policy.is_restricted() {
+            return Ok(visible_tv_folders(pool, &remaining, images, policy)
+                .await?
+                .into_iter()
+                .map(Arc::new)
+                .collect());
+        }
+        let epoch = self.media_read_cache_epoch();
+        let mut found = Vec::with_capacity(ids.len());
+        while !remaining.is_empty() {
+            let mut missing = Vec::new();
+            let mut loaders = HashMap::new();
+            let mut waiting = Vec::new();
+            {
+                let cache = self
+                    .item_detail_local_cache
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                for id in remaining.drain(..) {
+                    let key = format!("tv-folder:{id}:{images}");
+                    if let Some(LocalItemDetailCacheValue::TvFolder(folder)) = cache.get(&key) {
+                        found.push(folder.clone());
+                        continue;
+                    }
+                    match self.folders.claim(format!("{epoch}:{key}")) {
+                        Claim::Load(loader) => {
+                            missing.push(id);
+                            loaders.insert(id, (key, loader));
+                        }
+                        Claim::Wait(wait) => waiting.push((id, wait)),
+                    }
+                }
+            }
+            // Publish all claims owned by this page before awaiting overlapping pages.
+            if !missing.is_empty() {
+                let rows = match visible_tv_folders(pool, &missing, images, policy).await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        for (_, loader) in loaders.into_values() {
+                            loader.publish(Err((&error).into()));
+                        }
+                        return Err(error);
+                    }
+                };
+                for folder in rows {
+                    let Some((key, loader)) = loaders.remove(&folder.id) else {
+                        continue;
+                    };
+                    let folder = Arc::new(folder);
+                    self.insert_local_item_detail_cache(
+                        key,
+                        LocalItemDetailCacheValue::TvFolder(folder.clone()),
+                        crate::detail::ITEM_DETAIL_SHARED_CACHE_TTL,
+                        Some(epoch),
+                        None,
+                    );
+                    loader.publish(Ok(Some(folder.clone())));
+                    found.push(folder);
+                }
+                for (_, loader) in loaders.into_values() {
+                    loader.publish(Ok(None));
+                }
+            }
+            for (id, wait) in waiting {
+                match wait.result().await {
+                    Some(result) => found.extend(result?),
+                    None => remaining.push(id),
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.cached_item_detail_response_locally(cache_key)?).ok()
     }
 
     pub fn cache_item_detail_locally(
@@ -281,14 +350,15 @@ impl MediaReadCache {
     ) {
         self.insert_local_item_detail_cache(
             cache_key,
-            LocalItemDetailCacheValue::Json(value),
+            LocalItemDetailCacheValue::Encoded(Bytes::from(value.to_string())),
             ttl,
             None,
             None,
         );
     }
 
-    pub fn cache_item_detail_locally_if_current(
+    #[cfg(test)]
+    fn cache_item_detail_locally_if_current(
         &self,
         cache_key: String,
         value: serde_json::Value,
@@ -297,7 +367,7 @@ impl MediaReadCache {
     ) {
         self.insert_local_item_detail_cache(
             cache_key,
-            LocalItemDetailCacheValue::Json(value),
+            LocalItemDetailCacheValue::Encoded(Bytes::from(value.to_string())),
             ttl,
             Some(expected_epoch),
             None,
@@ -355,7 +425,7 @@ impl MediaReadCache {
         let mut cache = self.local_item_cache_mut();
         self.item_detail_cache_limit
             .store(clamped, Ordering::Relaxed);
-        cache.trim_to(clamped);
+        cache.trim_to(clamped, self.max_bytes);
     }
 
     fn local_item_cache_mut(&self) -> std::sync::RwLockWriteGuard<'_, LocalItemDetailCache> {
@@ -372,6 +442,19 @@ impl MediaReadCache {
         expected_epoch: Option<u64>,
         expected_user_epoch: Option<u64>,
     ) {
+        let bytes = match &value {
+            LocalItemDetailCacheValue::Encoded(bytes) => bytes.len(),
+            LocalItemDetailCacheValue::TvFolder(folder) => {
+                std::mem::size_of::<TvFolder>()
+                    + folder.name.len()
+                    + folder.r#type.len()
+                    + folder.image_tags.to_string().len()
+                    + folder.backdrop_image_tags.to_string().len()
+            }
+        };
+        if !self.admits(bytes) {
+            return;
+        }
         let mut cache = self.local_item_cache_mut();
         let current_epoch = self.media_read_cache_epoch();
         if let Some(expected) = expected_epoch
@@ -383,10 +466,9 @@ impl MediaReadCache {
             cache_key,
             value,
             ttl,
-            current_epoch,
+            bytes,
             expected_user_epoch,
-            &self.user_media_cache_epochs,
-            self.item_detail_cache_limit(),
+            (self.item_detail_cache_limit(), self.max_bytes),
         );
     }
 
@@ -399,13 +481,14 @@ impl MediaReadCache {
     /// cache fills so per-user playstate heartbeats do not invalidate unrelated
     /// users or global catalog cache fills.
     pub fn user_media_read_cache_epoch(&self, user_id: Uuid) -> (u64, u64) {
-        let global_epoch = self.media_read_cache_epoch();
-        let user_epoch = self
-            .user_media_cache_epochs
-            .get(&user_id)
-            .map(|entry| *entry)
-            .unwrap_or(0);
-        (global_epoch, user_epoch)
+        let cache = self
+            .item_detail_local_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            self.media_read_cache_epoch(),
+            cache.user_writes.get(&user_id).copied().unwrap_or(0),
+        )
     }
 
     /// Epoch for catalog-wide metadata caches (such as image targets) that must
@@ -415,11 +498,12 @@ impl MediaReadCache {
         self.catalog_media_cache_epoch.load(Ordering::Acquire)
     }
 
-    fn advance_media_read_cache_epoch(&self) -> u64 {
-        self.media_read_cache_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    fn advance_media_read_cache_epoch(&self) {
+        self.media_read_cache_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn advance_catalog_media_cache_epoch(&self) {
+        self.redis_epoch.fetch_add(1, Ordering::AcqRel);
         self.catalog_media_cache_epoch
             .fetch_add(1, Ordering::AcqRel);
     }
@@ -429,247 +513,45 @@ impl MediaReadCache {
             let mut cache = self.local_item_cache_mut();
             self.advance_media_read_cache_epoch();
             self.advance_catalog_media_cache_epoch();
-            self.user_media_cache_epochs.clear();
             std::mem::take(&mut *cache)
         };
         drop(old);
     }
 
-    pub async fn cached_media_read_json(&self, key: &str) -> Option<serde_json::Value> {
-        let store = self.store.as_ref()?;
-        store.get_json(key).await
-    }
-
-    /// Read a cache entry whose contents depend on one user's authorization
-    /// or playback state. The user namespace is applied here so callers
-    /// cannot accidentally share a logical key across accounts.
-    pub async fn cached_user_media_read_json(
-        &self,
-        user_id: Uuid,
-        key: &str,
-    ) -> Option<serde_json::Value> {
-        self.cached_media_read_json(&user_media_read_cache_key(user_id, key))
-            .await
-    }
-
-    async fn cache_indexed_media_read_json(
-        &self,
-        user_id: Option<Uuid>,
-        item_id: Option<i64>,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-    ) {
-        if self.store.is_none() {
-            return;
+    // Failed revocation changes the namespace before releasing this same guard.
+    // A reader cannot pair an old key with a newly opened admission window.
+    fn readable_detail(&self, id: i64, epoch: u64) -> Option<(&dyn CatalogCacheStore, String)> {
+        let store = self.store.as_deref()?;
+        let state = lock_unpoisoned(&self.transitions);
+        if state.bypass_shared() || self.media_read_cache_epoch() != epoch {
+            return None;
         }
-        if let Ok(encoded) = serde_json::to_vec(value) {
-            self.cache_indexed_media_bytes(user_id, item_id, key, &encoded, ttl)
-                .await;
-        }
+        Some((store, self.remote_detail_key(id)))
     }
 
-    pub async fn cached_user_media_bytes(&self, user_id: Uuid, key: &str) -> Option<Bytes> {
-        self.store
-            .as_ref()?
-            .get_encoded_json(&user_media_read_cache_key(user_id, key))
-            .await
+    fn remote_detail_key(&self, id: i64) -> String {
+        format!("detail:{}:{id}", self.redis_epoch.load(Ordering::Acquire))
     }
 
-    async fn cache_indexed_media_bytes(
-        &self,
-        user_id: Option<Uuid>,
-        item_id: Option<i64>,
-        key: &str,
-        value: &[u8],
-        ttl: Duration,
-    ) {
-        let Some(store) = &self.store else { return };
-        let scoped_key = user_id.map(|id| user_media_read_cache_key(id, key));
-        let key = scoped_key.as_deref().unwrap_or(key);
-        let user_index = user_id.map(user_media_read_index_key);
-        let item_index = item_id.map(item_detail_index_key);
-
-        // The global index always comes first, followed by user and item when present.
-        let mut indexes = [(MEDIA_READ_INDEX_KEY, MEDIA_READ_INDEX_TTL); 3];
-        let mut count = 1;
-        for index in user_index.iter().chain(&item_index) {
-            indexes[count].0 = index;
-            count += 1;
-        }
-        store
-            .set_encoded_indexed(key, value, ttl, &indexes[..count])
-            .await;
-    }
-
-    /// Store a response that is independent of an individual user's playback
-    /// state and authorization.  It still participates in the global media
-    /// invalidation set used after library and metadata changes.
-    pub async fn cache_media_read_json(&self, key: &str, value: &serde_json::Value, ttl: Duration) {
-        self.cache_indexed_media_read_json(None, None, key, value, ttl)
-            .await;
-    }
-
-    pub async fn cache_media_read_json_if_current(
-        &self,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-        expected_epoch: u64,
-    ) {
-        if self.media_read_cache_epoch() != expected_epoch {
-            return;
-        }
-        self.cache_media_read_json(key, value, ttl).await;
-        if self.media_read_cache_epoch() != expected_epoch
-            && let Some(store) = &self.store
-        {
-            let _ = store.delete_critical(key).await;
-            let _ = store
-                .remove_from_set_critical(MEDIA_READ_INDEX_KEY, key)
-                .await;
-        }
-    }
-
-    /// Store a media response whose contents are scoped to one user (for
-    /// example library visibility or favourites).  The per-user index lets
-    /// policy and play-state updates invalidate only that user's entries.
-    pub async fn cache_user_media_read_json(
-        &self,
-        user_id: Uuid,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-    ) {
-        self.cache_indexed_media_read_json(Some(user_id), None, key, value, ttl)
-            .await;
-    }
-
-    pub async fn cache_user_media_read_json_if_current(
-        &self,
-        user_id: Uuid,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-        expected_epoch: (u64, u64),
-    ) {
-        if self.store.is_some()
-            && let Ok(bytes) = serde_json::to_vec(value)
-        {
-            self.cache_user_media_bytes_if_current(user_id, None, key, &bytes, ttl, expected_epoch)
-                .await;
-        }
-    }
-
-    /// Store a shared item-detail JSON entry indexed under both the global
-    /// media read set and this specific item's invalidation set so single-item
-    /// media probes can invalidate just this title without flushing the global
-    /// browse cache for all users.
-    pub async fn cache_item_detail_json(
-        &self,
-        item_id: i64,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-    ) {
-        self.cache_indexed_media_read_json(None, Some(item_id), key, value, ttl)
-            .await;
-    }
-
-    /// Store a user-scoped item-detail JSON entry indexed under the global,
-    /// per-user, and per-item invalidation sets.
-    pub async fn cache_user_item_detail_json(
-        &self,
-        user_id: Uuid,
-        item_id: i64,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-    ) {
-        self.cache_indexed_media_read_json(Some(user_id), Some(item_id), key, value, ttl)
-            .await;
-    }
-
-    pub async fn cache_user_item_detail_json_if_current(
-        &self,
-        user_id: Uuid,
-        item_id: i64,
-        key: &str,
-        value: &serde_json::Value,
-        ttl: Duration,
-        expected_epoch: (u64, u64),
-    ) {
-        if self.store.is_some()
-            && let Ok(bytes) = serde_json::to_vec(value)
-        {
-            self.cache_user_media_bytes_if_current(
-                user_id,
-                Some(item_id),
-                key,
-                &bytes,
-                ttl,
-                expected_epoch,
-            )
-            .await;
-        }
-    }
-
-    pub async fn cache_user_media_bytes_if_current(
-        &self,
-        user_id: Uuid,
-        item_id: Option<i64>,
-        key: &str,
-        bytes: &[u8],
-        ttl: Duration,
-        expected_epoch: (u64, u64),
-    ) {
-        let Some(store) = &self.store else { return };
-        if self.user_media_read_cache_epoch(user_id) != expected_epoch {
-            return;
-        }
-        self.cache_indexed_media_bytes(Some(user_id), item_id, key, bytes, ttl)
-            .await;
-        if self.user_media_read_cache_epoch(user_id) != expected_epoch {
-            let scoped = user_media_read_cache_key(user_id, key);
-            let _ = store.delete_critical(&scoped).await;
-            let _ = store
-                .remove_from_set_critical(&user_media_read_index_key(user_id), &scoped)
-                .await;
-            if let Some(id) = item_id {
-                let _ = store
-                    .remove_from_set_critical(&item_detail_index_key(id), &scoped)
-                    .await;
-            }
-            let _ = store
-                .remove_from_set_critical(MEDIA_READ_INDEX_KEY, &scoped)
-                .await;
-        }
-    }
-
-    /// Invalidate cached detail payloads for a specific set of item IDs
-    /// without clearing unrelated items or global browse/home read caches.
-    pub async fn invalidate_item_detail_caches(&self, item_ids: &[i64]) {
+    pub async fn invalidate_media_versions(&self, item_ids: &[i64]) {
         if item_ids.is_empty() {
             return;
         }
-        {
+        let clear = || {
             let mut cache = self.local_item_cache_mut();
-            let epoch = self.advance_media_read_cache_epoch();
-            for id in item_ids {
-                if let Some(scope) = cache.items.get_mut(id) {
-                    scope.invalidated_at = epoch;
-                }
-            }
-        }
-        let Some(store) = &self.store else { return };
-        let indexes: Vec<_> = item_ids
+            self.advance_media_read_cache_epoch();
+            cache.invalidate_items(item_ids);
+        };
+        let Some(store) = &self.store else {
+            return clear();
+        };
+        let revoke = Revocation::begin(&self.transitions, &self.redis_epoch, clear);
+        revoke.drain().await;
+        let keys: Vec<_> = item_ids
             .iter()
-            .copied()
-            .map(item_detail_index_key)
+            .map(|id| self.remote_detail_key(*id))
             .collect();
-        store
-            .delete_indexed_members_batch(&indexes, &[MEDIA_READ_INDEX_KEY])
-            .await;
+        revoke.finish(store.unlink_many(&keys).await.is_ok());
     }
 
     /// Library membership changes affect both visible roots and derived item responses.
@@ -680,10 +562,6 @@ impl MediaReadCache {
 
     pub async fn invalidate_media_read_cache(&self) {
         self.clear_local_media_read_cache();
-        let Some(store) = &self.store else { return };
-        store
-            .delete_indexed_members(MEDIA_READ_INDEX_KEY, &[])
-            .await;
     }
 
     pub async fn invalidate_user_media_read_cache(&self, user_id: Uuid) {
@@ -691,29 +569,10 @@ impl MediaReadCache {
     }
 
     pub async fn invalidate_users_media_read_cache(&self, user_ids: &[Uuid]) {
-        if user_ids.is_empty() {
-            return;
+        let mut cache = self.local_item_cache_mut();
+        for &id in user_ids {
+            cache.invalidate_user(id);
         }
-        {
-            let mut cache = self.local_item_cache_mut();
-            for &user_id in user_ids {
-                let next_epoch = {
-                    let mut entry = self.user_media_cache_epochs.entry(user_id).or_insert(0);
-                    *entry += 1;
-                    *entry
-                };
-                cache.invalidate_user(user_id, next_epoch);
-            }
-        }
-        let Some(store) = &self.store else { return };
-        let indexes: Vec<_> = user_ids
-            .iter()
-            .copied()
-            .map(user_media_read_index_key)
-            .collect();
-        store
-            .delete_indexed_members_batch(&indexes, &[MEDIA_READ_INDEX_KEY])
-            .await;
     }
 
     pub fn cached_media_resource_kind(&self, id: i64) -> Option<MediaResourceKind> {
@@ -736,32 +595,9 @@ impl MediaReadCache {
     }
 }
 
-fn user_media_read_cache_key(user_id: Uuid, key: &str) -> String {
-    format!("user-media:{user_id}:{key}")
-}
-
-fn user_media_read_index_key(user_id: Uuid) -> String {
-    format!("user-media-read-keys:{user_id}")
-}
-
-fn item_detail_index_key(item_id: i64) -> String {
-    format!("item-detail-keys:{item_id}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn user_media_cache_keys_are_isolated_by_user() {
-        let first = Uuid::from_u128(1);
-        let second = Uuid::from_u128(2);
-
-        assert_ne!(
-            user_media_read_cache_key(first, "latest"),
-            user_media_read_cache_key(second, "latest")
-        );
-    }
-
     #[tokio::test]
     async fn media_epoch_and_scope_generations_are_shared_across_clones() {
         let state = MediaReadCache::new(None);
@@ -780,7 +616,7 @@ mod tests {
             put(key);
         }
         let before = reader.media_read_cache_epoch();
-        state.invalidate_item_detail_caches(&[]).await;
+        state.invalidate_media_versions(&[]).await;
         state.invalidate_users_media_read_cache(&[]).await;
         assert_eq!(reader.media_read_cache_epoch(), before);
         // Per-user invalidation advances only per-user epochs without advancing
@@ -798,13 +634,13 @@ mod tests {
         assert_eq!(reader.media_read_cache_epoch(), before);
         assert_eq!(reader.user_media_read_cache_epoch(users[2]), (before, 1));
         assert!(!hit(&keys[2]) && hit(&keys[0]));
-        state.invalidate_item_detail_caches(&[42, 42, 999]).await;
+        state.invalidate_media_versions(&[42, 42, 999]).await;
         assert_eq!(reader.media_read_cache_epoch(), before + 1);
         assert_eq!(
             reader.user_media_read_cache_epoch(users[0]),
             (before + 1, 1)
         );
-        assert!(!state.local_item_cache_mut().items.contains_key(&999));
+        assert!(!state.local_item_cache_mut().items.contains_key(&Some(999)));
         assert!(!hit(&keys[0]) && !hit(shared) && hit(other));
         put(shared);
         assert!(hit(shared) && !hit(&keys[0]));
@@ -848,7 +684,64 @@ mod tests {
         assert_eq!(cache.expiry.len(), 256);
         assert_eq!(cache.items.len(), 256);
         assert_eq!(cache.users.len(), 1);
-        assert_eq!(cache.items[&1].entries, 1);
+        assert_eq!(cache.items[&Some(1)].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn invalidation_removes_only_affected_keys_and_releases_capacity_immediately() {
+        let state = MediaReadCache::new(None);
+        state.set_item_detail_cache_limit(256);
+        let user = Uuid::new_v4();
+        let page = format!("show-episodes:{}:42:page", Uuid::new_v4());
+        let detail = format!("item-detail:local:user:{user}:7");
+        let folder = "tv-folder:42:true";
+        let put = |id| {
+            state.cache_item_detail_locally(
+                format!("item-detail:shared:{id}"),
+                serde_json::json!(id),
+                Duration::from_secs(30),
+            );
+        };
+        for key in [page.as_str(), detail.as_str(), folder] {
+            state.cache_item_detail_locally(
+                key.into(),
+                serde_json::json!(1),
+                Duration::from_secs(120),
+            );
+        }
+        for id in 100..500 {
+            put(id);
+        }
+        assert_eq!(state.local_item_cache_mut().entries.len(), 256);
+
+        state.invalidate_user_media_read_cache(user).await;
+        {
+            let cache = state.local_item_cache_mut();
+            assert_eq!(cache.entries.len(), 255);
+            assert!(!cache.users.contains_key(&user));
+            assert!(!cache.items.contains_key(&Some(7)));
+            assert!(!cache.entries.contains_key(detail.as_str()));
+            assert!(cache.entries.contains_key(page.as_str()));
+        }
+        // An unrelated version still invalidates pages, but not TV parents.
+        state.invalidate_media_versions(&[999]).await;
+        {
+            let cache = state.local_item_cache_mut();
+            assert_eq!(cache.entries.len(), 254);
+            assert!(!cache.items.contains_key(&None));
+            assert!(cache.users.is_empty());
+            assert!(!cache.entries.contains_key(page.as_str()));
+            assert!(cache.entries.contains_key(folder));
+        }
+        state.invalidate_media_versions(&[42]).await;
+        for id in 502..600 {
+            put(id);
+        }
+        let cache = state.local_item_cache_mut();
+        assert_eq!(cache.bytes, 256 * 3);
+        assert!(!cache.entries.contains_key(folder));
+        assert_eq!(cache.entries.len(), 256);
+        assert_eq!(cache.expiry.len(), 256);
     }
 
     #[tokio::test]
@@ -875,7 +768,7 @@ mod tests {
             ttl,
         );
 
-        state.invalidate_item_detail_caches(&[item_a]).await;
+        state.invalidate_media_versions(&[item_a]).await;
         assert!(
             state
                 .cached_item_detail_locally(&format!("item-detail:shared:{item_a}"))
@@ -941,6 +834,15 @@ mod tests {
         assert!(state.cached_item_detail_response_locally(&key_a).is_none());
         assert!(state.cached_item_detail_response_locally(&key_b).is_some());
 
+        // The probed episode is not the series itself.
+        state.invalidate_media_versions(&[series_id + 1]).await;
+        assert!(state.cached_item_detail_response_locally(&key_b).is_none());
+        state.cache_item_detail_response_locally(
+            key_b.clone(),
+            bytes::Bytes::from_static(b"{}"),
+            ttl,
+        );
+
         // Global invalidation clears remaining users as well.
         state.invalidate_media_read_cache().await;
         assert!(state.cached_item_detail_response_locally(&key_b).is_none());
@@ -956,7 +858,7 @@ mod tests {
         // User playstate and single-item detail invalidations must not churn
         // catalog-wide artwork metadata caches.
         state.invalidate_user_media_read_cache(user_id).await;
-        state.invalidate_item_detail_caches(&[42]).await;
+        state.invalidate_media_versions(&[42]).await;
         assert_eq!(state.catalog_media_cache_epoch(), start);
 
         // Catalog, resource-kind, and full cache invalidations advance immediately.
@@ -1002,7 +904,7 @@ mod tests {
         let short_ttl = std::time::Duration::from_secs(30);
 
         let stale_epoch = state.media_read_cache_epoch();
-        state.invalidate_item_detail_caches(&[1]).await;
+        state.invalidate_media_versions(&[1]).await;
         state.cache_item_detail_locally_if_current(
             "item-detail:shared:1".into(),
             serde_json::json!({"stale": true}),
@@ -1047,7 +949,7 @@ mod tests {
             );
         }
         let dead_ids: Vec<i64> = (2000..2128).collect();
-        state.invalidate_item_detail_caches(&dead_ids).await;
+        state.invalidate_media_versions(&dead_ids).await;
         for i in 0..256_i64 {
             state.cache_item_detail_locally(
                 format!("item-detail:shared:{}", 3000 + i),

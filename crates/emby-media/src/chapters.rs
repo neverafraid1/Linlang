@@ -3,6 +3,7 @@
 //! For each chapter in a video file, seeks to the chapter start time and
 //! captures a JPEG thumbnail. Images are saved to the cache directory.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -172,13 +173,7 @@ async fn extract_single_chapter_frame(
     img_path: &Path,
 ) -> bool {
     let seek_time = format!("{start_time_secs:.3}");
-    let Some(parent) = img_path.parent() else {
-        return false;
-    };
-    let tmp_path = parent.join(format!(
-        ".chapter_{chapter_index:04}.{}.jpg.tmp",
-        Uuid::new_v4().simple()
-    ));
+    let tmp_path = img_path.with_extension("jpg.tmp");
     let plain_filter = format!("scale={CHAPTER_THUMBNAIL_WIDTH}:-1");
 
     let succeeded = thumbnail::extract(
@@ -231,12 +226,14 @@ async fn extract_single_chapter_frame(
 /// - `ffprobe_path`: path to ffprobe binary
 /// - `cache_dir`: directory to save images (will create `chapters/{item_id}/` subdir)
 /// - `item_id`: used to namespace the output directory
+/// - `existing`: paths already published for the source, by chapter start time
 pub async fn extract_chapter_images(
     ffmpeg_path: &Path,
     media_path: &Path,
     ffprobe_path: &Path,
     cache_dir: &Path,
     item_id: i64,
+    existing: &HashMap<i64, &Path>,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> MediaResult<Vec<ChapterInfo>> {
     let (mut chapters, is_hdr) = probe_chapters_and_hdr(ffprobe_path, media_path).await?;
@@ -265,21 +262,21 @@ pub async fn extract_chapter_images(
             );
             return Ok(Vec::new());
         }
-        let img_path = out_dir.join(format!("chapter_{:04}.jpg", chapter.index));
-
-        if tokio::fs::try_exists(&img_path).await.map_err(|error| {
-            MediaError::IoError(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "Cannot inspect chapter image {}: {error}",
-                    img_path.display()
-                ),
-            ))
-        })? {
-            chapter.image_path = Some(img_path.clone());
-            chapter.image_tag = compute_file_tag(&img_path).await;
+        if let Some(&path) = existing.get(&chapter.start_position_ticks)
+            && path.parent() == Some(out_dir.as_path())
+            && tokio::fs::try_exists(path).await?
+        {
+            chapter.image_path = Some(path.to_owned());
+            chapter.image_tag = compute_file_tag(path).await;
             continue;
         }
+        // Never recreate a path that an older database snapshot may still
+        // reference, even after cleanup removes the entire chapter directory.
+        let img_path = out_dir.join(format!(
+            "chapter_{:04}.{}.jpg",
+            chapter.index,
+            Uuid::new_v4().simple()
+        ));
 
         if extract_single_chapter_frame(
             ffmpeg_path,
@@ -293,8 +290,6 @@ pub async fn extract_chapter_images(
         {
             chapter.image_tag = compute_file_tag(&img_path).await;
             chapter.image_path = Some(img_path);
-        } else {
-            let _ = tokio::fs::remove_file(&img_path).await;
         }
     }
 
@@ -376,12 +371,20 @@ exit 0
 
         let media_path = root.join("dovi_p5.mp4");
         let cache_dir = root.join("cache");
+        let frame_dir = cache_dir.join("chapters/77");
+        tokio::fs::create_dir_all(&frame_dir).await.unwrap();
+        let legacy = frame_dir.join("chapter_0000.jpg");
+        let previous = frame_dir.join("chapter_0000.r0.jpg");
+        for path in [&legacy, &previous] {
+            tokio::fs::write(path, b"old").await.unwrap();
+        }
         let chapters = extract_chapter_images(
             &fake_ffmpeg,
             &media_path,
             &fake_ffprobe,
             &cache_dir,
             77,
+            &HashMap::new(),
             None,
         )
         .await
@@ -389,7 +392,12 @@ exit 0
 
         assert_eq!(chapters.len(), 1);
         assert_eq!(chapters[0].title.as_deref(), Some("Intro"));
-        assert!(chapters[0].image_path.as_ref().unwrap().exists());
+        let current = chapters[0].image_path.as_ref().unwrap();
+        assert_eq!(current.parent(), Some(frame_dir.as_path()));
+        assert_eq!(tokio::fs::read(current).await.unwrap(), b"chapter-jpeg");
+        for path in [&legacy, &previous] {
+            assert_eq!(tokio::fs::read(path).await.unwrap(), b"old");
+        }
 
         let probe_calls = tokio::fs::read_to_string(&probe_log).await.unwrap();
         assert_eq!(probe_calls.lines().count(), 1);
@@ -400,6 +408,39 @@ exit 0
         assert!(ffmpeg_calls.contains("scale=320:-1"));
         assert!(ffmpeg_calls.contains("-f image2 -c:v mjpeg"));
         assert!(ffmpeg_calls.contains(".jpg.tmp"));
+
+        let known = HashMap::from([(chapters[0].start_position_ticks, current.as_path())]);
+        let reused = extract_chapter_images(
+            &fake_ffmpeg,
+            &media_path,
+            &fake_ffprobe,
+            &cache_dir,
+            77,
+            &known,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused[0].image_path.as_ref(), Some(current));
+        assert_eq!(
+            tokio::fs::read_to_string(&ffmpeg_log).await.unwrap(),
+            ffmpeg_calls
+        );
+
+        tokio::fs::remove_dir_all(&frame_dir).await.unwrap();
+        let retried = extract_chapter_images(
+            &fake_ffmpeg,
+            &media_path,
+            &fake_ffprobe,
+            &cache_dir,
+            77,
+            &known,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(retried[0].image_path.as_ref().unwrap(), current);
+        assert!(!current.exists());
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

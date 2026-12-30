@@ -47,7 +47,7 @@ use crate::{
     },
     orm::{col_eq_any, fetch_optional_value, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
-        images,
+        VisibilityPolicy, images, seaorm_visibility_condition,
         user_data_key::{self, KeySyncExtra, KeySyncMode},
     },
 };
@@ -357,16 +357,18 @@ async fn relatives(
     tx: &DatabaseTransaction,
     roots: &[i64],
 ) -> DbResult<Vec<(i64, Option<i64>, Option<i64>)>> {
+    let browse = Query::select()
+        .column(EntCol::Id)
+        .from(MediaEntities)
+        .and_where(col_eq_any(EntCol::BrowseParentId, roots.to_vec()))
+        .take();
+    let mut ids = super::hierarchy::tv_descendant_ids(roots);
+    ids.union(sea_orm::sea_query::UnionType::All, browse);
     let query = Query::select()
         .columns([EntCol::Id, EntCol::PrimaryVersionId])
         .column(Entry::SeriesEntityId)
         .from(Entry::Table)
-        .cond_where(
-            Condition::any()
-                .add(Expr::col(EntCol::TvParentId).is_in(roots.iter().copied()))
-                .add(Expr::col(EntCol::BrowseParentId).is_in(roots.iter().copied()))
-                .add(Expr::col(Entry::SeriesEntityId).is_in(roots.iter().copied())),
-        )
+        .and_where(Expr::col(EntCol::Id).in_subquery(ids))
         .order_by(EntCol::Id, Order::Asc)
         .take();
     fetch_values(tx, &query).await
@@ -566,7 +568,7 @@ async fn reset_unlocked_descendants(
     let descendants = Query::select()
         .columns([EntCol::Id, EntCol::PrimaryVersionId])
         .from(Entry::Table)
-        .and_where(Expr::col(Entry::SeriesId).eq(version_id))
+        .and_where(Expr::col(EntCol::TvParentId).in_subquery(super::series_parent_ids(version_id)))
         .and_where(Expr::col(EntCol::Type).is_in(["Season", "Episode"]))
         .and_where(Expr::col(EntCol::IsLocked).eq(false))
         .order_by_expr(Expr::col(EntCol::Type).eq("Season"), Order::Desc)
@@ -1065,6 +1067,29 @@ pub async fn attach_version_to_existing_entity(
     }
     transaction.commit().await.map_err(orm_err)?;
     Ok(AttachCanonicalOutcome::Attached(canonical.version_id))
+}
+
+/// Resolve a public version to its current playback identity without loading
+/// the detail projection. The same snapshot checks library and content access.
+pub async fn visible_version_identity(
+    pool: &PgPool,
+    id: i64,
+    library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Option<(i64, String)>> {
+    if library_ids.is_empty() {
+        return Ok(None);
+    }
+    MediaVersions::find_by_id(id)
+        .select_only()
+        .columns([EntCol::ContentId, EntCol::Type])
+        .join(JoinType::InnerJoin, VerRel::MediaEntities.def())
+        .filter(col_eq_any(VerCol::LibraryId, library_ids.to_vec()))
+        .filter(seaorm_visibility_condition("media_entities", policy))
+        .into_tuple::<(i64, String)>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 /// Return the one client-visible synthetic version for a canonical TV

@@ -10,6 +10,17 @@ use super::{
 use uuid::Uuid;
 
 #[test]
+fn trusted_bindings_match_content_alias_case_but_opaque_ids_keep_case() -> crate::DbResult<()> {
+    let ids = serde_json::json!({"Imdb":"TT123", "Tmdb":"T123", "Opaque":"AxY"});
+    let pairs = super::provider_bindings::provider_pairs(&ids)?;
+    let trusted = crate::repo::user_data_key::trusted_provider_pairs_from_json(&ids);
+    assert_eq!(trusted.len(), 2);
+    assert!(trusted.iter().all(|pair| pairs.contains(pair)));
+    assert!(pairs.contains(&("opaque".to_string(), "AxY".to_string())));
+    Ok(())
+}
+
+#[test]
 fn search_patterns_treat_sql_wildcards_as_literal_text() {
     assert_eq!(escaped_substring_pattern(r"100%_A\B"), r"%100\%\_a\\b%");
 }

@@ -93,21 +93,64 @@ pub async fn upsert_definitions_tx(
     if definitions.is_empty() {
         return Ok(());
     }
-    let models: Vec<ActiveModel> = definitions
-        .iter()
-        .map(|task| ActiveModel {
-            id: Set(task.id.to_owned()),
-            key: Set(task.key.to_owned()),
-            name: Set(task.name.to_owned()),
-            description: Set(Some(task.description.to_owned())),
-            category: Set(Some(task.category.to_owned())),
-            triggers: Set(task.triggers.clone()),
-            is_hidden: Set(false),
-            ..Default::default()
-        })
-        .collect();
+    let model = |task: &TaskDefinition| ActiveModel {
+        id: Set(task.id.to_owned()),
+        key: Set(task.key.to_owned()),
+        name: Set(task.name.to_owned()),
+        description: Set(Some(task.description.to_owned())),
+        category: Set(Some(task.category.to_owned())),
+        triggers: Set(task.triggers.clone()),
+        is_hidden: Set(false),
+        ..Default::default()
+    };
 
-    ScheduledTasks::insert_many(models)
+    // Concurrent first starts can race on either unique index (id or key).
+    // Let PostgreSQL arbitrate both, then use a fresh statement snapshot to
+    // distinguish an identical seed from a rename or a key owned by another id.
+    let inserted = ScheduledTasks::insert_many(definitions.iter().map(model))
+        .on_conflict(OnConflict::new().do_nothing().to_owned())
+        .exec_without_returning(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    if inserted == definitions.len() as u64 {
+        return Ok(());
+    }
+    let ids: Vec<_> = definitions.iter().map(|task| task.id.to_owned()).collect();
+    let current = ScheduledTasks::find()
+        .select_only()
+        .columns([
+            Column::Id,
+            Column::Key,
+            Column::Name,
+            Column::Description,
+            Column::Category,
+        ])
+        .filter(crate::orm::col_eq_any(Column::Id, ids))
+        .into_tuple::<(String, String, String, Option<String>, Option<String>)>()
+        .all(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    let changes: Vec<_> = definitions
+        .iter()
+        .filter(|task| {
+            !current
+                .iter()
+                .any(|(id, key, name, description, category)| {
+                    id == task.id
+                        && key == task.key
+                        && name == task.name
+                        && description.as_deref() == Some(task.description)
+                        && category.as_deref() == Some(task.category)
+                })
+        })
+        .map(model)
+        .collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // Only id identifies the row to update. A key collision with another id
+    // must still raise the original unique-constraint error.
+    ScheduledTasks::insert_many(changes)
         .on_conflict(
             OnConflict::column(Column::Id)
                 .update_columns([
@@ -118,7 +161,7 @@ pub async fn upsert_definitions_tx(
                 ])
                 .to_owned(),
         )
-        .exec(tx.conn())
+        .exec_without_returning(tx.conn())
         .await
         .map_err(orm_err)?;
     Ok(())
@@ -1077,13 +1120,41 @@ mod tests {
         Ok(())
     }
 
+    async fn seed_concurrently(pool: &PgPool, task: TaskDefinition) -> TestResult {
+        let first = crate::begin_tx(pool).await?;
+        let blocker = first.backend_pid().await?;
+        upsert_definitions_tx(&first, std::slice::from_ref(&task)).await?;
+        let id = task.id;
+        let version = || {
+            ScheduledTasks::find_by_id(id)
+                .select_only()
+                .column_as(Expr::cust("xmin::text"), "row_version")
+                .into_tuple::<String>()
+        };
+        let original = version().one(first.conn()).await?.ok_or("missing seed")?;
+        let second = crate::begin_tx(pool).await?;
+        let contender = tokio::spawn(async move {
+            upsert_definitions_tx(&second, &[task]).await?;
+            second.commit().await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !has_blocked_lock_waiter(pool, blocker).await? {
+            assert!(!contender.is_finished(), "seed skipped uncommitted task");
+            assert!(std::time::Instant::now() < deadline, "no concurrent seed");
+            tokio::task::yield_now().await;
+        }
+        first.commit().await?;
+        contender.await??;
+        let current = version().one(&orm_db(pool)).await?.ok_or("lost seed")?;
+        assert_eq!(current, original, "identical seed rewrote the task");
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL"]
     async fn task_definition_upsert_preserves_user_trigger_and_runtime_state() -> TestResult {
         let _guard = TASK_TESTS.read().await;
         let pool = crate::pool::migrated_test_pool(4).await?;
-        let tx = crate::begin_tx(&pool).await?;
-        upsert_definitions_tx(&tx, &[]).await?;
         let id = unique("task");
         let original = TaskDefinition {
             id,
@@ -1093,8 +1164,10 @@ mod tests {
             category: "Original category",
             triggers: test_schedule_hours(1),
         };
-        upsert_definitions_tx(&tx, &[original]).await?;
+        seed_concurrently(&pool, original).await?;
 
+        let tx = crate::begin_tx(&pool).await?;
+        upsert_definitions_tx(&tx, &[]).await?;
         let custom = test_schedule_hours(3);
         let started = truncate_to_micros(Utc::now());
         let future = started + Duration::hours(3);

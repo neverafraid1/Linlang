@@ -2,7 +2,7 @@
 //! 1. Unified `search_text` superset & `enable_chinese_search` toggle parity
 //!    (Traditional/Simplified/Pinyin/1-character titles/raw-SQL fallback/no path matching).
 //! 2. Trigger-maintained `media_versions.has_subtitles` across all stream mutation paths.
-//! 3. PG19 planner verification for pruned & partialized indexes (and 0 GIN on `media_versions`).
+//! 3. PG19 planner verification for pruned indexes and the path-only stream GIN.
 //! 4. Short and mixed-length search branches across items, people, taxonomy and collections.
 //! 5. Home, TV browse and person-credit page plans against an analyzed catalog.
 
@@ -419,6 +419,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         false,
         0,
         20,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -445,6 +446,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         false,
         0,
         20,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -682,6 +684,7 @@ async fn test_pg19_short_search_across_repositories() {
             false,
             0,
             20,
+            Default::default(),
         )
         .await
         .unwrap();
@@ -738,9 +741,14 @@ async fn test_pg19_short_search_across_repositories() {
                     assert!(sql.contains("search_entity"), "{case}: {sql}");
                 }
             } else {
+                let person = sql.contains(r#""person"."search_text""#);
                 assert_eq!(
                     sql.matches("linlang_search_cjk_unigrams(").count(),
-                    0,
+                    if person {
+                        2 * catalog_unigram_branches
+                    } else {
+                        0
+                    },
                     "{case}: {sql}"
                 );
                 assert!(!sql.contains("search_entity"), "{case}: {sql}");
@@ -946,16 +954,20 @@ async fn test_pg19_planner_uses_pruned_partial_indexes() {
     let suffix = Uuid::new_v4().simple().to_string();
 
     // 1. Structural schema assertions via pg_indexes
-    let version_gin_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'media_versions' AND indexdef ILIKE '%USING gin%'",
+    // Only the cross-library reference check needs a GIN index. Reject
+    // indexing whole stream documents or including rows with no path.
+    let version_gin: Vec<(String, String)> = sqlx::query_as(
+        "SELECT indexname::text, indexdef FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'media_versions' AND indexdef ILIKE '%USING gin%'",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        version_gin_count, 0,
-        "media_versions must have 0 GIN indexes after convergence"
-    );
+    assert_eq!(version_gin.len(), 1, "{version_gin:?}");
+    let (name, def) = &version_gin[0];
+    assert_eq!(name, "media_versions_stream_paths_idx");
+    assert!(def.contains("USING gin (jsonb_path_query_array(media_streams, 'strict $[*]"), "{def}");
+    assert!(def.contains(r#"WHERE (media_streams @? '$[*]."Path"'::jsonpath)"#), "{def}");
 
     for dropped in [
         "media_entities_studios_idx",
@@ -1294,9 +1306,13 @@ async fn seed_core_plan_media(
     prefix: &str,
 ) {
     let [movies, archive, tv] = *libraries;
+    // The catalog sample had a synopsis on roughly four titles out of five,
+    // averaging 403 bytes when present. Keep both populated and missing rows
+    // so the projection and the relative cost of heap reads are realistic.
     sqlx::query(
         "INSERT INTO people(identity_key,name)
-        SELECT $1::text||i,'Actor '||i FROM generate_series(1,2000) g(i)",
+        SELECT $1::text||i, CASE WHEN i=1025 THEN '周演员' ELSE 'Actor '||i END
+        FROM generate_series(1,2000) g(i)",
     )
     .bind(prefix)
     .execute(&mut **tx)
@@ -1308,9 +1324,11 @@ async fn seed_core_plan_media(
          ), numbered AS (
              SELECT id, row_number() OVER () AS i FROM c
          ), movies AS (
-             INSERT INTO media_entities (library_id,type,name,sort_name,date_created,content_id)
+             INSERT INTO media_entities (library_id,type,name,sort_name,date_created,content_id,overview)
              SELECT CASE WHEN i%2=0 THEN $1::bigint ELSE $2::bigint END,'Movie','Movie '||i,
-                    'movie '||i, now()-i*interval '1 hour',id FROM numbered RETURNING id,name
+                    'movie '||i, now()-i*interval '1 hour',id,
+                    CASE WHEN i%5<>0 THEN repeat('Film synopsis. ', 27) END
+             FROM numbered RETURNING id,name
          )
          INSERT INTO person_credits (entity_id,ordinal,person_id,credited_name,person_type)
          SELECT m.id,0,p.id,p.name,'Actor' FROM movies m JOIN people p
@@ -1326,16 +1344,27 @@ async fn seed_core_plan_media(
         sqlx::query(
             "WITH children AS MATERIALIZED (
                  SELECT e.id, e.name, i, row_number() OVER () AS k
-                   FROM media_entities e CROSS JOIN generate_series(1,$3) AS g(i)
+                   FROM media_entities e CROSS JOIN generate_series(1,
+                     CASE WHEN e.type='Season' AND e.index_number=2
+                          THEN 1 + (e.id % 67)::int ELSE $3 END) AS g(i)
                   WHERE e.library_id=$1 AND e.type=$2
              ), c AS (
                  INSERT INTO content_identities(type) SELECT $4 FROM children RETURNING id
              )
-             INSERT INTO media_entities (library_id, type, name, is_folder, tv_parent_id,tv_parent_type,index_number,content_id)
-             SELECT $1,$4,x.name||' '||$4||' '||x.i,($4='Season'),x.id,$2,x.i,y.id
+             INSERT INTO media_entities (library_id, type, name, is_folder, tv_parent_id,tv_parent_type,index_number,content_id,overview)
+             SELECT $1,$4,x.name||' '||$4||' '||x.i,($4='Season'),x.id,$2,x.i,y.id,
+                    CASE WHEN x.k%5<>0 THEN repeat('Episode synopsis. ', 22) END
              FROM children x JOIN (SELECT id,row_number() OVER () AS k FROM c) y USING (k)",
         ).bind(tv).bind(parent).bind(n).bind(kind).execute(&mut **tx).await.unwrap();
     }
+    sqlx::query(
+        r#"UPDATE media_entities SET genres = '["Drama"]', studios = '[{"Name":"Studio"}]'
+           WHERE library_id = $1 AND name = 'Movie 2'"#,
+    )
+    .bind(movies)
+    .execute(&mut **tx)
+    .await
+    .unwrap();
     add_plan_versions(tx, libraries).await;
 }
 
@@ -1373,11 +1402,51 @@ async fn seed_plan_history(
     users
 }
 
+async fn captured_page_sql(capture: &sqlx::PgPool, case: &str) -> String {
+    let mut statements: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE (statement LIKE '%media_entities%' OR statement LIKE '%person_credits%' OR statement LIKE '%catalog_entries%')
+           AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(capture)
+    .await
+    .unwrap();
+    assert_eq!(statements.len(), 1, "{case} SQL {statements:#?}");
+    statements.remove(0)
+}
+
+fn assert_latest_episode_reads(sql: &str, plan: &serde_json::Value, max_rows: i64) {
+    let mut pending = vec![&plan[0]["Plan"]];
+    let mut reads = 0.0;
+    let mut rounding = 0.0;
+    let mut indexed = false;
+    while let Some(node) = pending.pop() {
+        if node["Alias"] == "ep" && node["Relation Name"] == "media_entities" {
+            let loops = node["Actual Loops"].as_f64().unwrap();
+            let rows = node["Actual Rows"].as_f64().unwrap()
+                + node["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
+            // PG reports averages per loop. A parallel scan or a separate probe for
+            // each parent is fine. Scanning the catalog per parent is not.
+            reads += rows * loops;
+            rounding += loops * 0.005;
+            indexed |=
+                loops > 0.0 && node["Index Name"] == "media_entities_episode_parent_created_idx";
+        }
+        if let Some(children) = node["Plans"].as_array() {
+            pending.extend(children);
+        }
+    }
+    assert!(
+        indexed && reads > 0.0 && reads <= max_rows as f64 + rounding,
+        "expected indexed episode reads within {max_rows}, got {reads}\n{sql}\n{plan:#}"
+    );
+}
+
 fn assert_core_page_plan(
     case: &str,
     plan: &serde_json::Value,
     rows: usize,
-    btrees: &[String],
+    indexes: &[String],
     required: &[&[&str]],
 ) {
     let root = &plan[0]["Plan"];
@@ -1401,6 +1470,48 @@ fn assert_core_page_plan(
                 "{case} scanned a base table\n{plan:#}"
             );
         }
+        if matches!(
+            case,
+            "Played movies and shows" | "Unplayed movies and shows"
+        ) && node["Relation Name"] == "media_entities"
+            && node["Alias"] == "folder"
+        {
+            assert!(
+                node["Actual Loops"].as_f64().unwrap() <= 2.0,
+                "{case} should only visit shows with played episodes: {node:#}"
+            );
+        }
+        if matches!(
+            case,
+            "Mixed movie and person page" | "Mixed movie and person pinyin page"
+        ) {
+            // Unique fixture titles need only the first two pages and an
+            // incremental sort may inspect the next title to end a group.
+            if matches!(
+                node["Index Name"].as_str(),
+                Some(
+                    "media_entities_library_type_sort_name_idx" | "media_entities_pinyin_sort_idx"
+                )
+            ) {
+                assert!(
+                    node["Actual Rows"].as_f64().unwrap() <= (rows * 2 + 1) as f64,
+                    "{case} read beyond its candidate prefix: {node:#}"
+                );
+            }
+            // Every fixture profile is visible. This page skips one page and
+            // returns one, so at most two pages need a credit existence probe.
+            let bound = match node["Index Name"].as_str() {
+                Some("credits_by_person") => Some(rows * 2),
+                Some("people_pkey") => Some(rows),
+                _ => None,
+            };
+            if let Some(bound) = bound {
+                assert!(
+                    node["Actual Loops"].as_f64().unwrap() <= bound as f64,
+                    "{case} exceeded {bound} probes: {node:#}"
+                );
+            }
+        }
         // The DatePlayed sort join cannot stand in for the resumable filter.
         if let Some(index) = node["Index Name"].as_str()
             && node["Actual Loops"].as_f64().is_some_and(|n| n > 0.0)
@@ -1422,8 +1533,8 @@ fn assert_core_page_plan(
     for &choices in required {
         for &name in choices {
             assert!(
-                btrees.iter().any(|index| index == name),
-                "{case} expected a public btree named {name}"
+                indexes.iter().any(|index| index == name),
+                "{case} expected a public index named {name}"
             );
         }
         assert!(
@@ -1433,11 +1544,159 @@ fn assert_core_page_plan(
     }
 }
 
+// The two covering passes need a populated visibility map. Commit only in
+// the disposable planner database, then let VACUUM set visibility bits.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_pg19_catalog_count_and_movie_people_plans() {
+    use emby_db::repo::taxonomy;
+    use sqlx::Executor;
+
+    with_isolated_planner_db(|pool, capture| async move {
+        let mut tx = pool.begin().await.unwrap();
+        let mut libraries = [0_i64; 3];
+        for (id, kind) in libraries.iter_mut().zip(["movies", "movies", "tvshows"]) {
+            *id = sqlx::query_scalar(
+                "INSERT INTO libraries (name, type) VALUES ($1, $2) RETURNING id",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(kind)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        }
+        seed_core_plan_media(&mut tx, &libraries, "count-plan-").await;
+        // The stub versions in the TV paging test contain little more than
+        // a path. Counts must avoid fetching stream metadata and biographies.
+        sqlx::query(
+            r#"UPDATE media_versions SET media_streams = '[
+                {"Type":"Video","Index":0,"Codec":"h264","Width":1920,"Height":1080},
+                {"Type":"Audio","Index":1,"Codec":"aac","Channels":2,"Language":"eng"}
+            ]' WHERE NOT is_synthetic"#,
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE people SET overview = repeat('biography ', 60)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        pool.execute("VACUUM (ANALYZE) media_entities, media_versions, people, person_credits")
+            .await
+            .unwrap();
+        let visible = vec![libraries[0], libraries[2]];
+        let episodes: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM media_entities WHERE type='Episode'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let totals = items::count_by_type_for_user_in_libraries(
+            &capture,
+            None,
+            Some(&visible),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(totals.len(), 3);
+        assert_eq!(totals["Movie"], 2000);
+        assert_eq!(totals["Series"], 100);
+        assert_eq!(totals["Episode"], episodes);
+        let explain = |sql: &str| {
+            sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
+            ))
+        };
+        let sql = captured_page_sql(&capture, "Catalog counts").await;
+        let counts: serde_json::Value = sqlx::query_scalar(explain(&sql))
+            .bind("Movie")
+            .bind("Episode")
+            .bind(false)
+            .bind("Series")
+            .bind("BoxSet")
+            .bind("MusicAlbum")
+            .bind("MusicArtist")
+            .bind(&visible)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        crate::common::report_query_plan("Catalog counts", &sql, &counts);
+        assert_eq!(counts[0]["Plan"]["Actual Rows"].as_f64(), Some(3.0));
+        clear_search_statements(&capture).await;
+        let page = taxonomy::list_person_page_scoped(
+            &capture,
+            &["Movie", "Series", "Episode"],
+            &visible,
+            Some(&["mOvIE".into()]),
+            None,
+            true,
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+            false,
+            0,
+            50,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((page.items.len(), page.total_count), (50, 2000));
+        let sql = captured_page_sql(&capture, "Movie Persons").await;
+        let people: serde_json::Value = sqlx::query_scalar(explain(&sql))
+            .bind(&visible)
+            .bind(vec!["Movie"])
+            .bind(0_i64)
+            .bind(50_i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        crate::common::report_query_plan("Movie Persons", &sql, &people);
+        assert_eq!(people[0]["Plan"]["Actual Rows"].as_f64(), Some(50.0));
+        for (plan, relations) in [
+            (&counts, &["media_entities", "media_versions"][..]),
+            (&people, &["media_entities", "person_credits"][..]),
+        ] {
+            let mut nodes = vec![&plan[0]["Plan"]];
+            let mut scanned = Vec::new();
+            while let Some(node) = nodes.pop() {
+                if let Some(name) = node["Relation Name"].as_str()
+                    && relations.contains(&name)
+                    && node["Actual Loops"].as_f64().is_some_and(|v| v > 0.0)
+                {
+                    assert_ne!(node["Node Type"], "Seq Scan", "{name}: {plan:#}");
+                    scanned.push(name);
+                }
+                if let Some(children) = node["Plans"].as_array() {
+                    nodes.extend(children);
+                }
+            }
+            for name in relations {
+                assert_eq!(
+                    scanned.iter().filter(|n| *n == name).count(),
+                    1,
+                    "{name}: {plan:#}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_pg19_core_home_and_credits_explain_plans() {
     use emby_db::repo::{people, playstate, taxonomy};
-    use sqlx::Row;
+    use sqlx::{Executor, Row};
 
     with_isolated_planner_db(|pool, capture| async move {
     let mut tx = pool.begin().await.unwrap();
@@ -1462,61 +1721,96 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     let visible = vec![movies, tv];
     let (series, season): (i64, i64) = sqlx::query_as(
         "SELECT series_id, primary_version_id FROM catalog_entries
-         WHERE library_id = $1 AND type = 'Season' LIMIT 1",
+         WHERE library_id = $1 AND type = 'Season' AND index_number = 1 ORDER BY id LIMIT 1",
     )
     .bind(tv)
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+    // Finish one show and start a second. The other 98 have no played
+    // episodes and should not require a per-show completion probe.
     sqlx::query(
-        "ANALYZE media_entities, media_presentations, media_versions,
-                 people, person_credits, user_item_data",
+        "INSERT INTO user_item_data (user_id, content_id, played)
+         SELECT $1::uuid, content_id, TRUE FROM catalog_entries
+         WHERE type='Episode' AND series_id=$2
+         UNION ALL
+         (SELECT $1::uuid, content_id, TRUE FROM catalog_entries
+          WHERE type='Episode' AND series_id <> $2 AND parent_index_number=1
+          ORDER BY id LIMIT 1)",
     )
+    .bind(user)
+    .bind(series)
     .execute(&mut *tx)
     .await
     .unwrap();
-    let btrees: Vec<String> = sqlx::query_scalar(
-        "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public'
-         AND tablename IN ('media_entities', 'user_item_data', 'person_credits')
-         AND indexdef LIKE '% USING btree %'",
+    // These fixtures live only in the disposable planner database. Give
+    // index-only scans the same visibility map as a maintained catalog.
+    tx.commit().await.unwrap();
+    pool.execute(
+        "VACUUM (ANALYZE) media_entities, media_presentations, media_versions,
+                          people, person_credits, user_item_data",
     )
-    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public'
+         AND ((tablename IN ('media_entities', 'media_versions', 'user_item_data', 'person_credits', 'images', 'media_entity_provider_ids', 'people')
+               AND indexdef LIKE '% USING btree %')
+           OR (tablename = 'people' AND indexdef LIKE '% USING gin %'))",
+    )
+    .fetch_all(&pool)
     .await
     .unwrap();
 
-    // The single-connection pool captures only the SQL. Replay its bindings in
-    // the transaction that can see the fixtures, with normal planner settings.
+    // Capture the actual prepared statement and replay it with the same bindings.
     macro_rules! check_page {
-        ($case:literal, $call:expr, [$($bind:expr),+ $(,)?], $rows:expr, $indexes:expr $(, $fetch:ident)? $(,)?) => {{
+        ($case:expr, $call:expr, [$($bind:expr),+ $(,)?], $rows:expr, $indexes:expr $(, $fetch:ident)? $(,)?) => {{
             clear_search_statements(&capture).await;
             $call.await.unwrap();
-            let statements: Vec<String> = sqlx::query_scalar(
-                "SELECT statement FROM pg_prepared_statements
-                 WHERE (statement LIKE '%media_entities%' OR statement LIKE '%person_credits%' OR statement LIKE '%catalog_entries%')
-                   AND statement NOT LIKE '%pg_prepared_statements%'",
-            )
-            .fetch_all(&capture)
-            .await
-            .unwrap();
-            assert_eq!(statements.len(), 1, "{} SQL {statements:#?}", $case);
+            let sql = captured_page_sql(&capture, $case).await;
             let query = |sql: String| sqlx::query(sqlx::AssertSqlSafe(sql))$(.bind($bind))+;
             let plan = query(format!(
-                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
-                statements[0]
+                "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
             ))
-            .fetch_one(&mut *tx)
+            .fetch_one(&pool)
             .await
             .unwrap();
-            assert_core_page_plan($case, &plan.get(0), $rows, &btrees, $indexes);
-            $(query(statements[0].clone()).$fetch(&mut *tx).await.unwrap())?
+            let plan = plan.get(0);
+            crate::common::report_query_plan($case, &sql, &plan);
+            assert_core_page_plan($case, &plan, $rows, &indexes, $indexes);
+            $(query(sql).$fetch(&pool).await.unwrap())?
         }};
     }
 
+    let kind = check_page!(
+        "Parent routing",
+        items::item_type_for_version(&capture, series),
+        [series],
+        1,
+        &[&["media_versions_pkey"]],
+        fetch_one,
+    );
+    assert_eq!(kind.len(), 1);
+    assert_eq!(kind.get::<String, _>(0), "Series");
+
+    let parents = vec![series];
+    check_page!(
+        "Series parent without images",
+        items::get_visible_by_ids_projected(
+            &capture,
+            &parents,
+            items::MediaItemFields { images: false, ..items::MediaItemFields::BASIC },
+            Default::default(),
+        ),
+        [&parents],
+        1,
+        &[&["media_versions_pkey"]],
+    );
+    let sql = captured_page_sql(&capture, "Series parent without images").await;
+    assert!(!sql.contains("image_tags"), "{sql}");
+
     let page = ItemQuery {
+        fields: items::MediaItemFields::BASIC,
         collapse_media_versions: true,
         skip_total_count: true,
         limit: Some(20),
@@ -1541,6 +1835,131 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
             "media_entities_catalog_created_idx",
         ]],
     );
+
+    let basic_sql = captured_page_sql(&capture, "Home Latest").await;
+    assert!(basic_sql.contains("image_tags"));
+    for omitted in ["provider_ids", "overview", "people", "genres", "media_sources", "chapters"] {
+        assert!(!basic_sql.contains(omitted), "unrequested {omitted}: {basic_sql}");
+    }
+    let overview = ItemQuery {
+        fields: items::MediaItemFields { overview: true, ..items::MediaItemFields::BASIC },
+        ..latest.clone()
+    };
+    let no_images = ItemQuery {
+        fields: items::MediaItemFields { images: false, ..overview.fields },
+        ..latest.clone()
+    };
+    check_page!(
+        "Latest without images",
+        items::query_items(&capture, &no_images),
+        [movies, 20_i64, 0_i64],
+        20,
+        &[],
+    );
+    let sql = captured_page_sql(&capture, "Latest without images").await;
+    assert!(sql.contains("overview") && !sql.contains("image_tags"), "{sql}");
+    check_page!(
+        "Latest with overview only",
+        items::query_items(&capture, &overview),
+        [movies, 20_i64, 0_i64],
+        20,
+        &[],
+    );
+    let sql = captured_page_sql(&capture, "Latest with overview only").await;
+    assert!(sql.contains("overview"));
+    for omitted in ["provider_ids", "people", "genres", "media_sources", "chapters"] {
+        assert!(!sql.contains(omitted), "unrequested {omitted}: {sql}");
+    }
+
+    // The bound comes from the data, independently of page size. Seasons
+    // have different lengths and may have more episodes than the page limit.
+    let all_episodes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM catalog_entries WHERE library_id = $1 AND type = 'Episode'"
+    ).bind(tv).fetch_one(&pool).await.unwrap();
+    let mixed = ItemQuery {
+        library_ids: Some(visible.clone()),
+        item_types: Some(vec!["Movie".into(), "Series".into()]),
+        sort_by: Some("DateLastContentAdded,DateCreated".into()),
+        sort_order: Some("Descending".into()),
+        ..page.clone()
+    };
+    let scoped = ItemQuery {
+        library_id: Some(tv),
+        item_types: Some(vec!["Series".into()]),
+        ..mixed.clone()
+    };
+    for (case, query, group) in [
+        ("Grouped Latest", &mixed, "GROUP BY ep.tv_parent_id"),
+        ("Single library Latest", &scoped, "GROUP BY scope.folder_id"),
+    ] {
+        clear_search_statements(&capture).await;
+        items::query_items(&capture, query).await.unwrap();
+        let sql = captured_page_sql(&capture, case).await;
+        let normalized = sql.replace('"', "");
+        assert_eq!(normalized.matches(group).count(), 1, "{sql}");
+        assert!(!normalized.contains("FROM catalog_entries ep"), "{sql}");
+        let explain = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
+        )));
+        let explain = match query.library_id {
+            Some(id) => explain.bind(id).bind(id),
+            None => explain.bind(&visible),
+        };
+        let plan = explain.bind(20_i64).bind(0_i64).fetch_one(&pool).await.unwrap();
+        assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(20.0));
+        crate::common::report_query_plan(case, &sql, &plan);
+        assert_latest_episode_reads(&sql, &plan, all_episodes);
+        assert_core_page_plan(case, &plan, 20, &indexes, &[]);
+    }
+
+    let season_latest = ItemQuery {
+        item_type: Some("Season".into()),
+        series_id: Some(series),
+        library_ids: Some(visible.clone()),
+        sort_by: Some("DateLastMediaAdded".into()),
+        sort_order: Some("Descending".into()),
+        ..page.clone()
+    };
+    clear_search_statements(&capture).await;
+    items::query_items(&capture, &season_latest).await.unwrap();
+    let sql = captured_page_sql(&capture, "Seasons by latest episode").await;
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
+    )))
+    .bind(&visible).bind(series)
+    .bind("Series").bind("Season").bind(20_i64).bind(0_i64)
+    .fetch_one(&pool).await.unwrap();
+    assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(2.0));
+    crate::common::report_query_plan("Season Latest", &sql, &plan);
+    // One indexed maximum for each of the two seasons, regardless of length.
+    assert_latest_episode_reads(&sql, &plan, 2);
+
+    // One snapshot supplies the exact count and the page. 132 movies
+    // and the complete show match. The partially played show does not.
+    for (case, is_played, expected) in [
+        ("Played movies and shows", true, 133),
+        ("Unplayed movies and shows", false, 1967),
+    ] {
+        let played = ItemQuery {
+            user_id: Some(user),
+            is_played: Some(is_played),
+            skip_total_count: false,
+            sort_by: Some("DateCreated".into()),
+            ..mixed.clone()
+        };
+        let played_rows = check_page!(
+            case,
+            items::query_items(&capture, &played),
+            [&visible, user, user, user, 20_i64, 0_i64],
+            20,
+            &[
+                &["media_entities_tv_idx", "media_entities_episode_parent_created_idx"],
+                &["media_entities_content_idx"],
+            ],
+            fetch_all,
+        );
+        assert!(played_rows.iter().all(|row| row.get::<i64, _>("__linlang_total_count") == expected));
+    }
 
     // Items joins sort_user_data first and filters user_data with EXISTS.
     // Only the dedicated Resume page also requires a non-null last_played_date,
@@ -1587,10 +2006,48 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     );
 
     let credit_index: &[&[&str]] = &[&["credits_by_person"]];
+    // A mixed page must choose its IDs before loading profiles or artwork.
+    // Replay the actual prepared statement, including both visibility scopes.
+    let with_people = ItemQuery {
+        library_ids: Some(visible.clone()),
+        item_types: Some(vec!["Movie".into(), "Person".into()]),
+        sort_by: Some("SortName".into()),
+        start_index: 20,
+        ..page.clone()
+    };
+    for (case, enable_pinyin_sort, movie_index) in [
+        ("Mixed movie and person page", false, "media_entities_library_type_sort_name_idx"),
+        ("Mixed movie and person pinyin page", true, "media_entities_pinyin_sort_idx"),
+    ] {
+        let query = ItemQuery { enable_pinyin_sort, ..with_people.clone() };
+        check_page!(
+            case,
+            items::query_mixed_items(&capture, &query, &[], Default::default()),
+            [&visible, 40_i64, &visible, &visible, 40_i64, 20_i64, 20_i64, 1_i64, 1_i64],
+            20,
+            &[&["credits_by_person"], &["people_pkey"], &["people_display_name_idx"], &[movie_index]],
+        );
+        let sql = captured_page_sql(&capture, case).await;
+        assert!(sql.contains("UNION ALL") && !sql.contains("COUNT(*) OVER"), "{sql}");
+        assert!(!sql.contains("media_streams") && !sql.contains("media_sources"), "{sql}");
+    }
+    // A series-specific sort on movies must not join the entire season
+    // relation to obtain a parent index which can only come from the movie.
+    let by_series = ItemQuery {
+        sort_by: Some("SeriesPresentation,SortName".into()),
+        ..with_people.clone()
+    };
+    check_page!(
+        "Mixed movies without season lookup",
+        items::query_mixed_items(&capture, &by_series, &[], Default::default()),
+        [&visible, 40_i64, &visible, &visible, 40_i64, 20_i64, 20_i64, 1_i64, 1_i64],
+        20,
+        credit_index,
+    );
     let person_ids = vec![format!("{prefix}1024")];
     let by_person = ItemQuery {
         person_ids: Some(person_ids.clone()),
-        ..latest
+        ..latest.clone()
     };
     check_page!(
         "Items PersonIds",
@@ -1604,6 +2061,26 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     let actor = "actor 1024";
     let pattern = format!("%{actor}%");
     let video_types: &[&str] = &["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
+    for (label, kind, expected) in [
+        ("Sparse genres", taxonomy::TaxonomyKind::Genres, "Drama"),
+        ("Sparse studios", taxonomy::TaxonomyKind::Studios, "Studio"),
+    ] {
+        let dictionary = check_page!(
+            label,
+            taxonomy::list_values(
+                &capture, kind, video_types, &visible, None, None, true, None, None, false,
+            ),
+            [
+                video_types, &visible, None::<Vec<String>>, None::<i64>, true,
+                None::<i32>, None::<Vec<String>>, false, None::<Vec<i64>>,
+            ],
+            1,
+            &[&["media_entities_facets_idx"]],
+            fetch_one,
+        );
+        assert_eq!(dictionary.get::<String, _>(0), expected);
+    }
+
     let person = check_page!(
         "/Persons search",
         taxonomy::list_person_page_scoped(
@@ -1621,8 +2098,8 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
             false,
             false,
             0,
-            20,
-        ),
+            20, Default::default(),
+),
         [
             &visible,
             video_types,
@@ -1638,6 +2115,19 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     // The totals CTE emits one row even when the page is empty.
     assert_eq!(person.get::<i64, _>("total"), 1);
     assert_eq!(person.get::<String, _>("name"), "Actor 1024");
+    let by_surname = check_page!(
+        "/Persons single Han character",
+        taxonomy::list_person_page_scoped(
+            &capture, video_types, &visible, None, None, true, None, None, false,
+            None, Some("周"), true, false, 0, 20, Default::default(),
+),
+        [&visible, video_types, "周", "%周%", 0_i64, 20_i64],
+        1,
+        &[&["people_cjk_unigram_idx"], &["credits_by_person"]],
+        fetch_one,
+    );
+    assert_eq!(by_surname.get::<i64, _>("total"), 1);
+    assert_eq!(by_surname.get::<String, _>("name"), "周演员");
     let page_ids = vec![person.get::<i64, _>("id")];
     check_page!(
         "Visible records by person ID",
@@ -1650,8 +2140,8 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         "/Persons search with rating limit",
         taxonomy::list_person_page_scoped(
             &capture, video_types, &visible, None, None, true, Some(100), None, false,
-            None, Some(actor), false, false, 0, 20,
-        ),
+            None, Some(actor), false, false, 0, 20, Default::default(),
+),
         [&visible, 100_i32, video_types, actor, &pattern, 0_i64, 20_i64],
         1,
         credit_index,
@@ -1706,32 +2196,519 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         items::query_items(&capture, &episodes),
         [&visible, season, "Season", 20_i64, 0_i64],
         10,
-        &[&["media_entities_tv_idx"]],
+        &[&["media_entities_tv_idx", "media_entities_episode_parent_created_idx"]],
     );
+    let children = ItemQuery {
+        parent_id: Some(season),
+        season_id: None,
+        library_ids: None,
+        ..episodes
+    };
+    check_page!(
+        "Direct parent episodes",
+        items::query_items(&capture,&children),
+        [season,season,season,20_i64,0_i64],
+        10,
+        &[&["media_entities_tv_idx","media_entities_episode_parent_created_idx"], &["media_entities_browse_idx"]],
+    );
+    let direct = ItemQuery { parent_id: Some(series), item_type: None, ..children };
+    let seasons = items::query_items(&capture,&direct).await.unwrap().items;
+    assert_eq!(seasons.len(),2);
+    assert!(seasons.iter().all(|row|row.r#type=="Season"));
 
-    tx.rollback().await.unwrap();
-    // Other tests may have committed unrelated rows while this one ran.
-    let leftovers: bool = sqlx::query_scalar(
-        r#"SELECT EXISTS (
-               SELECT 1 FROM libraries WHERE id = ANY($1)
-               UNION ALL SELECT 1 FROM media_entities WHERE library_id = ANY($1)
-               UNION ALL SELECT 1 FROM media_presentations WHERE library_id = ANY($1)
-               UNION ALL SELECT 1 FROM media_versions WHERE library_id = ANY($1)
-               UNION ALL SELECT 1 FROM person_credits c JOIN people p ON p.id=c.person_id WHERE p.identity_key LIKE $3
-               UNION ALL SELECT 1 FROM users WHERE id = ANY($2)
-               UNION ALL SELECT 1 FROM user_item_data WHERE user_id = ANY($2)
-               UNION ALL SELECT 1 FROM people WHERE identity_key LIKE $3
-           )"#,
-    )
-    .bind(&libraries[..])
-    .bind(&users)
-    .bind(format!("{prefix}%"))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(!leftovers, "rollback left rows for {prefix}");
+    // Cross-check the write-side scope against the view, which is appropriate
+    // for display, but expensive to use as a reverse lookup.
+    let root:i64=sqlx::query_scalar("SELECT entity_id FROM media_versions WHERE id=$1").bind(series).fetch_one(&pool).await.unwrap();
+    let expected: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM catalog_entries WHERE series_entity_id=$1 ORDER BY id",
+    ).bind(root).fetch_all(&pool).await.unwrap();
+    clear_search_statements(&capture).await;
+    items::reset_metadata_fields_for_versions(&capture,&[series]).await.unwrap();
+    let sql:String = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements
+           WHERE statement LIKE 'SELECT "id" FROM "media_entities" WHERE %"tv_parent_id"%UNION ALL%'
+             AND cardinality(parameter_types)=3"#,
+    ).fetch_one(&capture).await.unwrap();
+    let roots = [root];
+    let query = |sql:String| sqlx::query_scalar::<_,i64>(sqlx::AssertSqlSafe(sql))
+        .bind(roots.as_slice()).bind(roots.as_slice()).bind("Season");
+    let mut descendants = query(sql.clone()).fetch_all(&pool).await.unwrap();
+    descendants.sort_unstable();
+    assert_eq!(descendants, expected);
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+    ))).bind(roots.as_slice()).bind(roots.as_slice()).bind("Season").fetch_one(&pool).await.unwrap();
+    crate::common::report_query_plan("Series reset scope", &sql, &plan);
+    let (nodes, used) = collect_explain_json_nodes_and_indexes(&plan);
+    assert!(!nodes.iter().any(|node|node.contains("Seq Scan")), "{plan}");
+    assert!(used.iter().any(|idx|idx=="media_entities_tv_idx"),"{plan}");
+    sqlx::raw_sql(
+        "INSERT INTO images (entity_id, image_type,path,tag)
+         SELECT id,CASE WHEN id%2=0 THEN 'Primary' ELSE 'Backdrop' END,'/test/'||id,'tag'
+         FROM media_entities;
+         ANALYZE images",
+    ).execute(&pool).await.unwrap();
+    let artwork = check_page!(
+        "Cover artwork",
+        items::query_cover_artwork(&capture, &latest),
+        [movies,20_i64,0_i64],
+        20,
+        &[&["images_entity_slot"]],
+        fetch_all,
+    );
+    assert!(artwork.iter().all(|row| row.len()==2 && row.get::<bool,_>(1)));
+    let cover_sql = captured_page_sql(&capture, "Cover artwork").await;
+    for extra in ["image_tags","provider_ids","people","media_streams","media_sources","chapters"]{
+        assert!(!cover_sql.contains(extra), "unexpected {extra} in {cover_sql}");
+    }
+
+    // A sparse export must start from this user's watched rows. A second
+    // account's thousands of events and the unplayed catalog are irrelevant.
+    let export_user: Uuid = sqlx::query_scalar(
+        "INSERT INTO users(name,password_hash) VALUES ('export-scope','') RETURNING id",
+    ).fetch_one(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO user_item_data(user_id,content_id,played)
+         SELECT DISTINCT ON (type) $1, content_id, TRUE FROM media_entities
+         WHERE library_id=ANY($2) AND type IN ('Movie','Episode') ORDER BY type,id",
+    ).bind(export_user).bind(&visible).execute(&pool).await.unwrap();
+    pool.execute("ANALYZE user_item_data").await.unwrap();
+    use emby_db::repo::scrobble::{self, SyncScope};
+    let sync_indexes = &[
+        &["idx_user_item_data_played","user_item_data_pkey"][..], &["media_entities_content_idx"][..]
+    ];
+    check_page!(
+        "Watched movie export",
+        scrobble::list_syncable_movies(&capture,export_user,&visible,Default::default(),SyncScope::Watched),
+        [export_user,&visible],
+        1, sync_indexes,
+    );
+    check_page!(
+        "Watched episode export",
+        scrobble::list_syncable_episodes(&capture,export_user,&visible,Default::default(),SyncScope::Watched),
+        [export_user,&visible],
+        1, sync_indexes,
+    );
+    assert_stream_reference_plan(&pool,&capture).await;
+
+    // A home page fixture has only 100 series, cheap enough to read them
+    // all by type. Give the import checks a separate, catalog-sized set of
+    // provider keys, including shows that don't have a local file yet.
+    sqlx::query(
+        "WITH c AS (
+            INSERT INTO content_identities(type) SELECT 'Series' FROM generate_series(1,10000) RETURNING id
+         ) INSERT INTO media_entities (library_id,type,name,is_folder,content_id)
+           SELECT $1,'Series','Pending '||id,TRUE,id FROM c"
+    ).bind(tv).execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO media_entity_provider_ids(entity_id, library_id, media_type, provider, external_id)
+         SELECT id, library_id, type, 'imdb', 'tt' || primary_version_id FROM media_entities
+         WHERE primary_version_id IS NOT NULL
+         UNION ALL
+         SELECT id, library_id, type, provider, id::text FROM media_entities
+         CROSS JOIN (VALUES ('tmdb'),('tvdb')) AS sources(provider)"
+    ).execute(&pool).await.unwrap();
+    pool.execute("ANALYZE media_entities").await.unwrap();
+    pool.execute("ANALYZE media_entity_provider_ids").await.unwrap();
+    let ext = format!("tt{series}");
+    let providers = ["imdb".to_string()];
+    let ids = [ext.clone()];
+    let direct_key = ("Series".to_string(), "IMDB".to_string(), ext.to_ascii_uppercase());
+    let row = check_page!(
+        "Import by provider",
+        items::entity_candidates_by_providers(&capture, &[direct_key]),
+        [vec!["Series".to_string()], &providers[..], &ids[..]],
+        1, &[&["media_entity_provider_ids_lookup_idx"]], fetch_one,
+    );
+    assert_eq!(row.get::<i64,_>("version_id"), series);
+    let child_key = ("IMDB".into(), ext.to_ascii_uppercase(), "Episode".into(), Some(1), Some(2));
+    let child = check_page!(
+        "Import via series provider",
+        items::tv_child_candidates_by_series_providers(&capture, &[child_key]),
+        [&providers[..], &ids[..], vec!["Episode".to_string()], vec!["1".to_string()], vec!["2".to_string()]],
+        1, &[&["media_entity_provider_ids_lookup_idx"],&["media_entities_tv_idx"]], fetch_one,
+    );
+    let content_id = child.get::<i64,_>("content_id");
+    assert_eq!(child.get::<String,_>("series_external_id"), ext);
+    assert_eq!(child.get::<i32,_>("parent_index_number"), 1);
+    assert_eq!(child.get::<i32,_>("index_number"), 2);
+    assert_deferred_episode_match(&pool, &capture, ext, content_id).await;
+
+    // A rare non-collapsed type must seek by library and type while still
+    // returning both files. Do not equate version.id with primary_version_id.
+    sqlx::query(
+        "WITH identity AS (
+             INSERT INTO content_identities(type) VALUES ('Trailer') RETURNING id
+         ), entity AS (
+             INSERT INTO media_entities(library_id, type, name, sort_name, content_id)
+             SELECT $1, 'Trailer', 'Teaser', 'teaser', id FROM identity RETURNING id
+         ), presentation AS (
+             INSERT INTO media_presentations(entity_id, library_id)
+             SELECT id, $1 FROM entity RETURNING id, entity_id
+         )
+         INSERT INTO media_versions(entity_id, presentation_id, library_id, path)
+         SELECT entity_id, id, $1, '/tmp/plan/teaser-' || n || '.mkv'
+         FROM presentation CROSS JOIN generate_series(1,2) g(n)"
+    ).bind(movies).execute(&pool).await.unwrap();
+    let trailers = ItemQuery {
+        library_ids: Some(visible.clone()),
+        item_type: Some("Trailer".into()),
+        ..Default::default()
+    };
+    let rows = check_page!(
+        "Trailer versions by library and type",
+        items::query_items(&capture, &trailers),
+        [&visible,"Trailer",0_i64],
+        2, &[&["media_entities_library_type_sort_name_idx", "media_entities_library_type_created_idx",
+                 "media_entities_library_type_premiere_idx"]],
+        fetch_all,
+    );
+    assert_ne!(rows[0].get::<i64,_>("id"), rows[1].get::<i64,_>("id"));
+    assert_eq!(rows[0].get::<i64,_>("entity_id"), rows[1].get::<i64,_>("entity_id"));
     })
     .await;
+}
+
+/// Removing one stream must protect any other owner, including a path-only
+/// import. A negative lookup is important here: it must not read every file.
+async fn assert_stream_reference_plan(pool: &sqlx::PgPool, capture: &sqlx::PgPool) {
+    use sqlx::Row;
+    sqlx::query(
+        r#"UPDATE media_versions SET media_streams = CASE
+            WHEN id%10=0 THEN jsonb_build_array(jsonb_build_object('Path','/ext/'||id||'.srt'))
+            WHEN id%10=1 THEN '[{"Type":"Video"}, {"Path":"/shared.srt"}]'::jsonb
+            WHEN id%10=2 THEN '[[{"Path":"/nested.srt"}], {"Path":null}]'::jsonb
+            ELSE '[{"Type":"Video"},{"Type":"Subtitle","Codec":"mov_text"}]'::jsonb END"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("VACUUM (ANALYZE) media_versions")
+        .execute(pool)
+        .await
+        .unwrap();
+    clear_search_statements(capture).await;
+    for (path, expected) in [
+        ("/shared.srt", true),
+        ("/nested.srt", false),
+        ("/missing.srt", false),
+    ] {
+        assert_eq!(
+            items::has_stream_path(capture, path).await.unwrap(),
+            expected,
+            "{path}"
+        );
+    }
+    let sql: String = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements
+           WHERE statement LIKE 'SELECT % FROM "media_versions" WHERE %jsonb_path_query_array%'
+           AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    )
+    .fetch_one(capture)
+    .await
+    .unwrap();
+    let actual: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+    )))
+    .bind("/missing.srt")
+    .bind(1_i64)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let generic: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (GENERIC_PLAN, COSTS OFF, FORMAT JSON) {sql}"
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+    .get(0);
+    crate::common::report_query_plan("External stream path", &sql, &actual);
+    let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&actual);
+    assert!(
+        !nodes.iter().any(|node| node.contains("Seq Scan")),
+        "{actual}"
+    );
+    assert!(
+        indexes
+            .iter()
+            .any(|i| i == "media_versions_stream_paths_idx"),
+        "{actual}"
+    );
+    // GENERIC_PLAN has no Actual Loops. Check the selected access path
+    // separately, without counting unexecuted nodes in ANALYZE plans.
+    let generic = generic.to_string();
+    assert!(!generic.contains("Seq Scan"), "{generic}");
+    assert!(
+        generic.contains("media_versions_stream_paths_idx"),
+        "{generic}"
+    );
+}
+
+/// Metadata edits have both an existing content ID and incoming provider
+/// aliases. Capture the real edit statement, including its bind parameter order.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_pg19_identity_lookup_reads_only_candidate_aliases() {
+    use sqlx::Row;
+    with_isolated_planner_db(|pool, capture| async move {
+        let library = crate::common::insert_test_library(&pool, "Identity", "movies").await;
+        let mut item = crate::common::empty_media_insert("Test".into(), "Movie", library);
+        item.provider_ids = json!({"Tmdb":"120"});
+        let id = items::insert(&pool, &item).await.unwrap();
+        let owner = crate::common::content_for_version(&pool, id).await;
+        sqlx::raw_sql(
+            "WITH owners AS (
+                INSERT INTO content_identities (type)
+                SELECT 'Movie' FROM generate_series(1, 20000) RETURNING id
+             )
+             INSERT INTO content_keys (data_key, content_id)
+             SELECT 'alias-' || id, id FROM owners;
+             ANALYZE content_keys",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        clear_search_statements(&capture).await;
+        let update = items::MediaItemUpdate {
+            provider_ids: Some(json!({"Tmdb":"120","Imdb":"tt0000120"})),
+            ..Default::default()
+        };
+        items::update_metadata(&capture, id, &update).await.unwrap();
+        assert_eq!(crate::common::content_for_version(&pool, id).await, owner);
+        let sql: String = sqlx::query_scalar(
+            r#"SELECT statement FROM pg_prepared_statements
+               WHERE statement LIKE 'SELECT "content_keys"."data_key"%'
+                 AND statement LIKE '%"content_keys"."data_key" = ANY%'
+                 AND cardinality(parameter_types)=2"#,
+        )
+        .fetch_one(&capture)
+        .await
+        .unwrap();
+
+        // The supplied ID and a matching alias may refer to the same identity.
+        let other: (i64, String) = sqlx::query_as(
+            "SELECT content_id, data_key FROM content_keys WHERE data_key LIKE 'alias-%' LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let alias: String =
+            sqlx::query_scalar("SELECT data_key FROM content_keys WHERE content_id = $1 LIMIT 1")
+                .bind(owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let aliases = vec![other.1, alias];
+        let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&aliases)
+            .bind([owner].as_slice())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let expected: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM content_keys WHERE content_id=$1")
+                .bind(owner)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len() as i64, expected + 1);
+        assert_eq!(rows.iter().filter(|r| r.1 == other.0).count(), 1);
+        assert_eq!(
+            rows.iter().filter(|r| r.1 == owner).count() as i64,
+            expected
+        );
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+        )))
+        .bind(&aliases)
+        .bind([owner].as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        crate::common::report_query_plan("Metadata content aliases", &sql, &plan);
+        let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&plan);
+        assert!(
+            !nodes.iter().any(|node| node.contains("Seq Scan")),
+            "{plan}"
+        );
+        for name in ["content_keys_pkey", "content_keys_content_idx"] {
+            assert!(indexes.iter().any(|i| i == name), "{plan}");
+        }
+        let generic: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN, COSTS OFF, FORMAT JSON) {sql}"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        assert!(!generic.to_string().contains("Seq Scan"), "{generic}");
+        assert_deferred_alias_batch(&pool, &capture).await;
+    })
+    .await;
+}
+
+async fn assert_deferred_episode_match(
+    pool: &sqlx::PgPool,
+    capture: &sqlx::PgPool,
+    ext: String,
+    content_id: i64,
+) {
+    use emby_db::repo::user_data_key::{ResolvedMediaRef, resolve_media_refs_locked_in_tx};
+    let reference = ResolvedMediaRef::DeferredProviderKey {
+        canonical_key: format!("episode:imdb:{ext}:s1:e2"),
+        media_type: "Episode".into(),
+        lookup_providers: vec![("imdb".into(), ext.clone())],
+        item_providers: vec![],
+        parent_index_number: Some(1),
+        index_number: Some(2),
+    };
+    clear_search_statements(capture).await;
+    let tx = emby_db::begin_tx(capture).await.unwrap();
+    let result = resolve_media_refs_locked_in_tx(&tx, &[reference])
+        .await
+        .unwrap();
+    let row = result[0].as_ref().unwrap();
+    assert!(!row.is_deferred);
+    assert_eq!(row.content_id, content_id);
+    tx.commit().await.unwrap();
+    let sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement LIKE 'WITH queries AS (%via_series%'",
+    ).fetch_one(capture).await.unwrap();
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+    )))
+    .bind(
+        json!([{"slot":0,"media_type":"Episode","provider":"imdb","external_id":ext,
+          "via_series":true,"parent_idx":1,"idx":2}]),
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    crate::common::report_query_plan("Deferred episode by series provider", &sql, &plan);
+    assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(1.0));
+    let (_, indexes) = collect_explain_json_nodes_and_indexes(&plan);
+    for index in [
+        "media_entity_provider_ids_lookup_idx",
+        "media_entities_tv_idx",
+    ] {
+        assert!(indexes.iter().any(|name| name == index), "{plan}");
+    }
+}
+
+async fn assert_deferred_alias_batch(pool: &sqlx::PgPool, capture: &sqlx::PgPool) {
+    use emby_db::repo::user_data_key::{ResolvedMediaRef, resolve_media_refs_locked_in_tx};
+    let mut refs: Vec<_> = (0..64)
+        .rev()
+        .map(|i| ResolvedMediaRef::DeferredProviderKey {
+            canonical_key: format!("movie:tmdb:pending-{i}"),
+            media_type: "Movie".into(),
+            lookup_providers: vec![("tmdb".into(), format!("pending-{i}"))],
+            item_providers: vec![],
+            parent_index_number: None,
+            index_number: None,
+        })
+        .collect();
+    refs.push(ResolvedMediaRef::DeferredProviderKey {
+        canonical_key: "episode:tmdb:pending-s:s1:e2".into(),
+        media_type: "Episode".into(),
+        lookup_providers: vec![("tmdb".into(), "pending-s".into())],
+        item_providers: vec![],
+        parent_index_number: Some(1),
+        index_number: Some(2),
+    });
+    refs.push(refs[0].clone());
+    clear_search_statements(capture).await;
+    let tx = emby_db::begin_tx(capture).await.unwrap();
+    let result = resolve_media_refs_locked_in_tx(&tx, &refs).await.unwrap();
+    let ids: Vec<_> = result
+        .iter()
+        .map(|r| {
+            let row = r.as_ref().unwrap();
+            assert!(row.is_deferred);
+            row.content_id
+        })
+        .collect();
+    assert_eq!(ids[0], ids[65]);
+    assert_eq!(
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        65
+    );
+
+    // The batch must take exactly the same lock scopes as a single import.
+    let obtained: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+             SELECT pg_try_advisory_xact_lock(hashtextextended(k, 0)) AS got
+               FROM (SELECT 'udk:movie:tmdb:pending-' || i AS k FROM generate_series(0,63) g(i)
+                     UNION ALL SELECT 'udk:show:tmdb:pending-s') scopes
+         ) locks WHERE got",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(obtained, 0);
+    tx.commit().await.unwrap();
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT c.type FROM unnest($1::bigint[]) WITH ORDINALITY AS input(id, pos)
+         JOIN content_identities c ON c.id = input.id ORDER BY pos",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(kinds[..64].iter().all(|kind| kind == "Movie"));
+    assert_eq!(kinds[64], "Episode");
+    let tx = emby_db::begin_tx(capture).await.unwrap();
+    let again = resolve_media_refs_locked_in_tx(&tx, &refs).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        ids,
+        again
+            .into_iter()
+            .map(|r| r.unwrap().content_id)
+            .collect::<Vec<_>>()
+    );
+
+    let prepared: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT statement, cardinality(parameter_types) FROM pg_prepared_statements
+         WHERE statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_all(capture)
+    .await
+    .unwrap();
+    assert!(
+        prepared.iter().any(
+            |(sql, _)| sql.contains("pg_advisory_xact_lock") && sql.contains("WITH ORDINALITY")
+        )
+    );
+    assert!(
+        !prepared
+            .iter()
+            .any(|(sql, _)| sql.contains("pg_advisory_xact_lock(hashtextextended($1,"))
+    );
+    for (table, params) in [("content_identities", 64), ("content_keys", 128)] {
+        assert!(
+            prepared.iter().any(
+                |(sql, n)| sql.starts_with(&format!("INSERT INTO \"{table}\"")) && *n == params
+            )
+        );
+    }
+    let (sql, _) = prepared
+        .iter()
+        .find(|(sql, _)| sql.starts_with("SELECT \"content_keys\""))
+        .unwrap();
+    let keys: Vec<_> = (0..64).map(|i| format!("movie:tmdb:pending-{i}")).collect();
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+    )))
+    .bind(&keys)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    crate::common::report_query_plan("Deferred import aliases", sql, &plan);
+    assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(64.0));
+    let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&plan);
+    assert!(!nodes.iter().any(|n| n == "Seq Scan"), "{plan}");
+    assert!(indexes.iter().any(|i| i == "content_keys_pkey"), "{plan}");
 }
 
 fn collect_explain_json_nodes_and_indexes(plan: &serde_json::Value) -> (Vec<String>, Vec<String>) {
@@ -2353,6 +3330,8 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         json!([{"Index": 0, "Type": "Video", "Codec": "hevc", "BitRate": 15_000_000}]),
         json!([{"Id": actor_a_key, "Name": actor_a_name, "Type": "Actor"}]),
     );
+    heavy_movie.overview = Some("Only when requested".into());
+    heavy_movie.provider_ids = json!({"Tmdb":"12345"});
     heavy_movie.container = Some("strm".into());
     heavy_movie.media_sources = json!([{
         "Container": "mkv",
@@ -2395,7 +3374,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     .await
     .unwrap();
 
-    // 3. Verify `ItemQuery { lite_projection: true }` omits wide JSONB columns while
+    // 3. Verify `ItemQuery { fields: items::MediaItemFields::BASIC }` omits wide JSONB columns while
     //    retaining trigger-maintained `run_time_ticks` across browse & search.
     for search_term in [None, Some("猫".to_string())] {
         let lite_rows = items::query_items(
@@ -2406,7 +3385,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
                 name_contains: search_term.clone(),
                 enable_chinese_search: true,
                 collapse_media_versions: true,
-                lite_projection: true,
+                fields: items::MediaItemFields::BASIC,
                 ..Default::default()
             },
         )
@@ -2416,6 +3395,8 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         let r = &lite_rows.items[0];
         assert_eq!(r.id, m_a_id);
         assert_eq!(r.run_time_ticks, Some(45_000_000_000));
+        assert_eq!(r.overview, None);
+        assert_eq!(r.provider_ids, json!({}));
         assert_eq!(r.people, json!([]));
         assert_eq!(r.media_sources, json!([]));
         assert_eq!(r.media_streams, json!([]));
@@ -2448,7 +3429,46 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         .await
         .unwrap();
     assert_eq!(http_lite["Items"][0]["RunTimeTicks"], 52_000_000_000_i64);
-    assert!(http_lite["Items"][0].get("People").is_none());
+    for key in [
+        "ProviderIds",
+        "Overview",
+        "People",
+        "MediaSources",
+        "Chapters",
+        "Genres",
+    ] {
+        assert!(http_lite["Items"][0].get(key).is_none(), "{key}");
+    }
+    for field in ["Overview", "ProviderIds", "Genres", "Chapters", "People"] {
+        let result: serde_json::Value = app.get_auth(
+            &format!("/Users/{admin_id}/Items?ParentId={lib_a}&IncludeItemTypes=Movie&Recursive=true&Fields={field}"),
+            &token,
+        ).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let item = &result["Items"][0];
+        assert_eq!(item["Id"], m_a_id.to_string());
+        for key in [
+            "ProviderIds",
+            "Overview",
+            "People",
+            "MediaSources",
+            "Chapters",
+            "Genres",
+        ] {
+            assert_eq!(
+                item.get(key).is_some(),
+                field == key,
+                "{field} returned {item}"
+            );
+        }
+        match field {
+            "Overview" => assert_eq!(item[field], "Only when requested"),
+            "ProviderIds" => assert_eq!(item[field]["Tmdb"], "12345"),
+            "Genres" => assert_eq!(item[field], json!(["Sci-Fi", "Drama"])),
+            "Chapters" => assert_eq!(item[field][0]["Name"], "Intro"),
+            "People" => assert_eq!(item[field][0]["Name"], actor_a_name),
+            _ => unreachable!(),
+        }
+    }
 
     let http_full: serde_json::Value = app
         .get_auth(
@@ -2574,6 +3594,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         0,
         10,
         true,
+        None,
     )
     .await
     .unwrap();
@@ -2625,6 +3646,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         0,
         10,
         true,
+        None,
     )
     .await
     .unwrap();
@@ -2727,7 +3749,7 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
             sort_by: Some("DateCreated".into()),
             sort_order: Some("Descending".into()),
             collapse_media_versions: true,
-            lite_projection: true,
+            fields: items::MediaItemFields::BASIC,
             skip_total_count: true,
             start_index: 40,
             limit: Some(10),
@@ -2798,6 +3820,92 @@ async fn library_date_created_desc_deep_offset_uses_covering_index_only_scan() {
             !has_inner_sort,
             "DateCreated DESC inner pagination Limit must stream in index order without any Sort node:\n{plan_json:#}"
         );
+    })
+    .await;
+}
+
+/// A credit can refer to an existing person by either identity or provider.
+/// Both probes must stay selective as the number of unrelated people grows.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_pg19_identity_lookup_matches_known_person_or_provider() {
+    use emby_db::repo::people::{self, PersonStub};
+    use sqlx::Row;
+    with_isolated_planner_db(|pool, capture| async move {
+        sqlx::raw_sql(
+            "WITH actors AS (
+                INSERT INTO people (identity_key,name)
+                SELECT 'known-' || n, 'Cast ' || n FROM generate_series(1, 20000) n
+                RETURNING id, identity_key
+             )
+             INSERT INTO person_provider_ids (person_id,provider,external_id)
+             SELECT id, 'tmdb', substr(identity_key,7) FROM actors;
+             ANALYZE people;
+             ANALYZE person_provider_ids",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut stubs = [PersonStub {
+            identity_key: "imported".into(),
+            name: "Cast 2".into(),
+            provider_ids: json!({"Tmdb":"2"}),
+            image_url: None,
+        }];
+        people::upsert_import_stubs(&capture, &mut stubs)
+            .await
+            .unwrap();
+        assert_eq!(stubs[0].identity_key, "known-2");
+        let sql: String = sqlx::query_scalar(
+            "SELECT statement FROM pg_prepared_statements
+             WHERE statement LIKE 'SELECT p.identity_key, b.provider, b.external_id FROM people%'",
+        )
+        .fetch_one(&capture)
+        .await
+        .unwrap();
+        // One identity-only hit, one provider-only hit, one overlapping hit.
+        let keys = vec!["known-1".to_owned(), "known-3".to_owned()];
+        let providers = vec!["tmdb".to_owned(); 2];
+        let ids = vec!["2".to_owned(), "3".to_owned()];
+        let mut found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.clone()))
+            .bind(&keys)
+            .bind(&providers)
+            .bind(&ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        found.sort();
+        assert_eq!(found, ["known-1", "known-2", "known-3"]);
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON) {sql}"
+        )))
+        .bind(&keys)
+        .bind(&providers)
+        .bind(&ids)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        crate::common::report_query_plan("Credit person identities", &sql, &plan);
+        let (nodes, indexes) = collect_explain_json_nodes_and_indexes(&plan);
+        assert!(
+            !nodes.iter().any(|node| node.contains("Seq Scan")),
+            "{plan}"
+        );
+        for name in [
+            "people_identity_key_key",
+            "person_provider_ids_pkey",
+            "person_provider_ids_person_id_provider_key",
+        ] {
+            assert!(indexes.iter().any(|i| i == name), "{plan}");
+        }
+        let generic: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN, COSTS OFF, FORMAT JSON) {sql}"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .get(0);
+        assert!(!generic.to_string().contains("Seq Scan"), "{generic}");
     })
     .await;
 }

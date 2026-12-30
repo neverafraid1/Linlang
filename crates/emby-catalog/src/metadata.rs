@@ -35,9 +35,17 @@ pub async fn find(
     {
         return Ok(Some(MetadataReadResource::Collection(collection)));
     }
-    Ok(item_if_accessible(service, user_id, item_id)
-        .await?
-        .map(|item| MetadataReadResource::Item(Box::new(item))))
+    Ok(item_if_accessible(
+        service,
+        user_id,
+        item_id,
+        emby_db::repo::items::MediaItemFields {
+            provider_ids: true,
+            ..emby_db::repo::items::MediaItemFields::ACCESS
+        },
+    )
+    .await?
+    .map(|item| MetadataReadResource::Item(Box::new(item))))
 }
 async fn collection_for_metadata_access(
     service: AccessService<'_>,

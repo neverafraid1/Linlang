@@ -2,13 +2,11 @@
 use crate::{
     access::{AccessService, UserAccessContext},
     item_dto::row_to_dto_with_server_id,
-    lists::{ListAccessError, ListActor},
+    lists::{ListAccessError, ListActor, ListEnrichmentTargets},
     presentation::{emby_date, stable_tag},
-    projection::{ItemProjection, project_item_dto_with_image_options},
+    projection::{ItemProjection, media_fields_for, project_item_dto_with_image_options},
     tv_metadata::attach_tv_folder_metadata_for_projection,
-    user_data::{
-        apply_download_capability, attach_user_data_with_access, default_user_data_with_favorite,
-    },
+    user_data::{apply_download_capability, default_user_data_with_favorite},
 };
 use emby_db::{DbError, DbResult, repo::playlists};
 use emby_dto::base_item::BaseItemDto;
@@ -171,11 +169,15 @@ impl Playlist<'_> {
         };
         let total = i32::try_from(total).unwrap_or(i32::MAX);
         let item_ids: Vec<i64> = entries.iter().map(|entry| entry.item_id).collect();
-        let rows_by_id: HashMap<i64, _> = emby_db::repo::items::get_by_ids(pool, &item_ids)
-            .await?
-            .into_iter()
-            .map(|row| (row.id, row))
-            .collect();
+        let columns = media_fields_for(ItemProjection::Browse, fields, enable_images, None);
+        let policy = access.visibility_policy();
+        let rows_by_id: HashMap<i64, _> =
+            emby_db::repo::items::get_visible_by_ids_projected(pool, &item_ids, columns, policy)
+                .await?
+                .into_iter()
+                .filter(|row| access.visible_library_ids.contains(&row.library_id))
+                .map(|row| (row.id, row))
+                .collect();
 
         let (entry_ids, mut dtos): (Vec<_>, Vec<_>) = entries
             .into_iter()
@@ -187,19 +189,34 @@ impl Playlist<'_> {
                 })
             })
             .unzip();
-        attach_tv_folder_metadata_for_projection(
-            pool,
-            &mut dtos,
-            ItemProjection::Browse,
-            fields,
-            enable_images,
-            None,
-            access.visibility_policy(),
-        )
-        .await?;
-        if include_user_data && let Some(user_id) = requested_user_id {
-            attach_user_data_with_access(pool, &mut dtos, user_id, access.can_download, None)
-                .await?;
+        let ((), data) = tokio::try_join!(
+            attach_tv_folder_metadata_for_projection(
+                pool,
+                self.actor.media_cache,
+                &mut dtos,
+                ItemProjection::Browse,
+                fields,
+                enable_images,
+                &[],
+                policy,
+            ),
+            async {
+                let Some(user_id) = requested_user_id.filter(|_| include_user_data) else {
+                    return Ok(None);
+                };
+                ListEnrichmentTargets::collect(
+                    rows_by_id
+                        .values()
+                        .map(|row| (row.id, row.content_id, row.r#type.as_str())),
+                    false,
+                )
+                .preload(pool, user_id, policy)
+                .await
+                .map(Some)
+            },
+        )?;
+        if let Some(data) = data {
+            data.apply_to(&mut dtos, access.can_download);
         }
 
         Ok(PlaylistPage {
@@ -397,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn empty_edits_and_denied_creation_do_not_invalidate_playlist_pages() {
         let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let authorization = crate::AuthorizationCache::new(None, std::sync::Arc::default());
+        let authorization = crate::AuthorizationCache::new(std::sync::Arc::default());
         let media_cache = crate::MediaReadCache::new(None);
         let actor = ListActor {
             service: AccessService {

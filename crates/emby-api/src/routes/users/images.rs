@@ -1,4 +1,8 @@
 use super::*;
+use crate::artwork::{
+    ImageQuery, image_cache_control_for_query, image_response_builder,
+    not_modified_image_response_with_cache_control,
+};
 
 /// GET/HEAD /Users/{user_id}/Images/{image_type} — 获取用户头像
 pub(super) async fn get_user_image(
@@ -6,12 +10,16 @@ pub(super) async fn get_user_image(
     State(state): State<Users>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type)): Path<(String, String)>,
+    Query(query): Query<ImageQuery>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
     serve_user_image(
         &state,
         &user_id_str,
         &image_type,
         0,
+        &query,
+        &headers,
         method != axum::http::Method::HEAD,
     )
     .await
@@ -22,12 +30,16 @@ pub(super) async fn get_user_image_by_index(
     State(state): State<Users>,
     Extension(_auth): Extension<AuthenticatedUser>,
     Path((user_id_str, image_type, index)): Path<(String, String, i32)>,
+    Query(query): Query<ImageQuery>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
     serve_user_image(
         &state,
         &user_id_str,
         &image_type,
         index,
+        &query,
+        &headers,
         method != axum::http::Method::HEAD,
     )
     .await
@@ -38,6 +50,8 @@ pub(super) async fn serve_user_image(
     user_id_str: &str,
     image_type: &str,
     index: i32,
+    query: &ImageQuery,
+    headers: &HeaderMap,
     include_body: bool,
 ) -> axum::response::Response {
     let uid = match Uuid::parse_str(user_id_str) {
@@ -70,6 +84,12 @@ pub(super) async fn serve_user_image(
                 .into_response();
         }
     };
+    let cache_control = image_cache_control_for_query(query, &img.tag);
+    if let Some(response) =
+        not_modified_image_response_with_cache_control(headers, &img.tag, cache_control)
+    {
+        return response;
+    }
     let mime = img
         .format
         .as_deref()
@@ -80,13 +100,7 @@ pub(super) async fn serve_user_image(
     } else {
         Body::empty()
     };
-    axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::ETAG, img.tag)
-        .header(header::CACHE_CONTROL, "public, max-age=31536000")
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, meta.len())
+    image_response_builder(mime, &img.tag, cache_control, Some(meta.len()))
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

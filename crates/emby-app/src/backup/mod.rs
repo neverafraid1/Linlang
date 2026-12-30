@@ -12,7 +12,9 @@ mod archive;
 use archive::*;
 mod filesystem;
 use filesystem::*;
+mod artwork;
 mod rollback;
+pub use rollback::check_interrupted_restore;
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -22,10 +24,11 @@ use std::{
 };
 
 use chrono::Utc;
+use emby_db::repo::images::{BackupImagePaths, BackupSnapshot};
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::watch};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -87,6 +90,7 @@ pub struct BackupContext {
     db: emby_db::PgPool,
     config: Arc<AppConfig>,
     jobs: crate::runtime::JobRuntime,
+    restore_window: watch::Sender<()>,
     caches: crate::runtime::CacheInvalidation,
     pub status: Arc<StdMutex<BackupStatus>>,
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -102,6 +106,7 @@ impl ServiceFactory {
             db: self.db.clone(),
             config: self.config.clone(),
             jobs: self.jobs.clone(),
+            restore_window: watch::channel(()).0,
             caches: self.caches(),
             status,
             server_control_tx,
@@ -109,6 +114,12 @@ impl ServiceFactory {
     }
 }
 impl BackupContext {
+    /// Called after job shutdown is signalled. Only the restore phase which
+    /// can leave the database and live directories mismatched must drain.
+    pub async fn wait_for_restore(&self) {
+        self.restore_window.closed().await;
+    }
+
     pub fn can_control_server(&self) -> bool {
         self.server_control_tx
             .as_ref()
@@ -123,8 +134,12 @@ impl BackupContext {
         lock_status(&self.status).message = Some(message.into());
     }
 
+    fn shutting_down(&self) -> bool {
+        *self.jobs.subscribe_job_shutdown().borrow()
+    }
+
     fn check_shutdown(&self) -> AppResult<()> {
-        if *self.jobs.subscribe_job_shutdown().borrow() {
+        if self.shutting_down() {
             return Err(AppError::ServiceUnavailable(
                 "Server is shutting down".into(),
             ));
@@ -145,6 +160,32 @@ struct BackupManifest {
     format: String,
     version: u32,
     created_at: chrono::DateTime<Utc>,
+    // Earlier v1 archives have no root metadata. Record only directories
+    // referenced by the dump, so external sidecars impose no local mapping.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_image_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_image_root: Option<PathBuf>,
+}
+
+impl BackupManifest {
+    fn check_image_roots(&self, config: &AppConfig) -> AppResult<()> {
+        for (source, target) in [
+            (&self.cache_image_root, config.cache_dir.clone()),
+            (&self.legacy_image_root, config.data_dir.join("images")),
+        ] {
+            if let Some(source) = source
+                && source != &target
+            {
+                return Err(AppError::ValidationError(format!(
+                    "Backup requires managed image root {} but the server uses {}",
+                    source.display(),
+                    target.display()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct RestorePoint {
@@ -328,9 +369,13 @@ pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
     let staging = StagingDirectory::create(&backups, "backup").await?;
     let result: AppResult<()> = async {
         state.set_message("Creating PostgreSQL logical dump");
-        create_database_dump(&params, &staging.path.join("database.dump")).await?;
+        let snapshot = BackupSnapshot::export(&state.db).await?;
+        let paths =
+            dump_with_images(&params, &staging.path.join("database.dump"), snapshot).await?;
         state.set_message("Archiving configuration, artwork and managed subtitles");
-        create_archive(config, &staging.path, &temporary_archive).await?;
+        stage_files(config, &staging.path, paths).await?;
+        run_tar_create(&staging.path, &temporary_archive).await?;
+        inspect_archive(&temporary_archive).await?;
         // Only a fully inspected archive may become visible to downloads.
         tokio::fs::rename(&temporary_archive, &archive).await?;
         partial.disarm();
@@ -344,11 +389,21 @@ pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
     Ok(())
 }
 
-async fn create_archive(config: &AppConfig, staging: &Path, archive: &Path) -> AppResult<()> {
+async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths) -> AppResult<()> {
+    let legacy = config.data_dir.join("images");
+    let references = |root: &Path| {
+        paths
+            .originals
+            .iter()
+            .any(|path| Path::new(path).starts_with(root))
+    };
     let manifest = BackupManifest {
         format: BACKUP_FORMAT.into(),
         version: BACKUP_VERSION,
         created_at: Utc::now(),
+        cache_image_root: (!paths.chapters.is_empty() || references(&config.cache_dir))
+            .then(|| config.cache_dir.clone()),
+        legacy_image_root: references(&legacy).then_some(legacy),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         AppError::InternalError(format!("Cannot encode backup manifest: {error}"))
@@ -362,19 +417,20 @@ async fn create_archive(config: &AppConfig, staging: &Path, archive: &Path) -> A
     let data = staging.join("data");
     tokio::fs::create_dir(&data).await?;
     for spec in &BACKUP_DIRECTORIES {
+        if spec.name == "cache" {
+            continue;
+        }
         let source = (spec.live_path)(config);
         let target = data.join(spec.name);
         if directory_exists(&source).await? {
-            let allow_transient_missing = spec.name == "cache";
-            copy_directory(&source, &target, Some(&mut limits), allow_transient_missing).await?;
+            copy_directory(&source, &target, Some(&mut limits)).await?;
         } else if !spec.preserve_if_missing {
             // A fresh installation may have no artwork yet.
             limits.record_entry(0)?;
             tokio::fs::create_dir(&target).await?;
         }
     }
-    run_tar_create(staging, archive).await?;
-    inspect_archive(archive).await
+    artwork::stage(config, &data, paths, limits).await
 }
 
 async fn run_restore(state: BackupContext, archive: tokio::fs::File, guard: BackupOperationGuard) {
@@ -386,7 +442,10 @@ async fn run_restore(state: BackupContext, archive: tokio::fs::File, guard: Back
         "Restore completed. Restart the server before serving requests"
     };
     guard.finish(&result, success);
-    if restart && let Some(tx) = &state.server_control_tx {
+    if restart
+        && !state.shutting_down()
+        && let Some(tx) = &state.server_control_tx
+    {
         tx.send_replace(ServerControl::Restart);
     }
 }
@@ -404,7 +463,9 @@ async fn restore_backup(
     let backups = backups_dir(state);
     let staging = StagingDirectory::create(&backups, "restore").await?;
     let result = async {
-        extract_archive(archive, &staging.path).await?;
+        extract_archive(archive, &staging.path)
+            .await?
+            .check_image_roots(&state.config)?;
         ensure_no_symlinks(&staging.path).await?;
         state.set_message("Verifying PostgreSQL backup dump");
         let incoming = verify_database_dump(&staging.path.join("database.dump")).await?;
@@ -433,36 +494,29 @@ async fn restore_verified_backup(
 
     // A large rollback dump can outlast a shutdown request. This is the
     // last safe place to stop before changing the live database.
+    let window = point.begin_restore(state).await?;
     *restart = false;
-    state.check_shutdown()?;
     let result = async {
         state.set_message("Restoring PostgreSQL database");
-        run_database_restore(params, incoming).await?;
+        let data = staging.join("data");
+        run_database_restore(params, incoming, Some((&state.config, &data))).await?;
         state.set_message("Replacing configuration, cache, artwork, managed subtitles and fonts");
-        point
-            .replace_directories(&state.config, &staging.join("data"))
-            .await
+        point.replace_directories(&state.config, &data).await
     }
     .await;
-    if let Err(error) = result {
+    if let Err(error) = &result {
         state.set_message("Restore failed. Rolling back files and database");
         let files = point.rollback_directories().await;
-        let database = run_database_restore(params, &rollback).await;
-        point.check_rollback(&error, files, database)?;
-        *restart = true;
-        return Err(error);
+        let database = run_database_restore(params, &rollback, None).await;
+        point.check_rollback(error, files, database)?;
+    } else {
+        state.set_message("Invalidating shared caches");
+        state.caches.invalidate_all_caches().await;
+        info!(rollback = %point.root.display(), "Restored backup and retained previous files");
     }
-
-    state.set_message("Invalidating shared caches");
-    state.caches.invalidate_all_caches().await.map_err(|_| {
-        AppError::InternalError(format!(
-            "Restore applied but Redis invalidation failed. Clear stale keys before restarting. Recovery files retained at {}",
-            point.root.display()
-        ))
-    })?;
+    window.finish().await?;
     *restart = true;
-    info!(rollback = %point.root.display(), "Restored backup and retained previous files");
-    Ok(())
+    result
 }
 
 pub fn backups_dir(app: &BackupContext) -> PathBuf {

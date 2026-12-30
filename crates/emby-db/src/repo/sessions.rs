@@ -44,14 +44,36 @@ fn model_to_row(m: Model) -> SessionRow {
     }
 }
 
-pub async fn get_by_token(pool: &PgPool, token: &str) -> DbResult<Option<SessionRow>> {
-    let row = Sessions::find()
+query_result! {
+    /// Fields consumed when accepting an access token. Session management
+    /// loads playback state and capabilities separately.
+    #[derive(Debug)]
+    pub struct TokenSession {
+        pub id: String,
+        pub user_id: Option<Uuid>,
+        pub device_id: String,
+        pub device_name: Option<String>,
+        pub client_name: Option<String>,
+        pub client_version: Option<String>,
+        pub app_version: Option<String>,
+        pub remote_end_point: Option<String>,
+        pub is_active: bool,
+    }
+
+    #[derive(sea_orm::DerivePartialModel)]
+    #[sea_orm(entity = "Sessions")]
+    struct TokenSessionQueryRow;
+}
+
+pub async fn get_by_token(pool: &PgPool, token: &str) -> DbResult<Option<TokenSession>> {
+    Sessions::find()
         .join(JoinType::InnerJoin, Relation::SessionAccessTokens.def())
         .filter(TokenColumn::Token.eq(token))
+        .into_partial_model::<TokenSessionQueryRow>()
         .one(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(row.map(model_to_row))
+        .map(|row| row.map(Into::into))
+        .map_err(orm_err)
 }
 
 pub async fn get_by_id(pool: &PgPool, id: &str) -> DbResult<Option<SessionRow>> {

@@ -197,6 +197,41 @@ async fn import_episode(pool: &PgPool, start: DateTime<Utc>) -> Result<(Uuid, i6
     Ok((user, episodes[0]))
 }
 
+async fn check_report_projection(pool: &PgPool, user: Uuid, episode: i64) -> Result<()> {
+    pool.acquire().await?.clear_cached_statements().await?;
+    let report = users::names_with_primary_tags(pool, &[user, user, Uuid::new_v4()]).await?;
+    assert_eq!(report, [(user, "Viewer".into(), None)]);
+    let items = emby_db::repo::items::now_playing_titles(pool, &[episode, episode, -1]).await?;
+    assert_eq!(
+        items,
+        [(
+            episode,
+            "Pilot".into(),
+            "Episode".into(),
+            Some(6_000_000_000)
+        )]
+    );
+    let sql: Vec<String> = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements WHERE statement NOT LIKE '%pg_prepared_statements%'
+         AND (statement LIKE '%user_images%' OR statement LIKE '%media_versions%')",
+    ).fetch_all(pool).await?;
+    assert_eq!(sql.len(), 2, "{sql:?}");
+    for query in sql {
+        for unrelated in [
+            "password_hash",
+            "configuration",
+            "policy",
+            "media_streams",
+            "person_credits",
+            "overview",
+            "media_sources",
+        ] {
+            assert!(!query.contains(unrelated), "{query}");
+        }
+    }
+    Ok(())
+}
+
 async fn check_reporting(pool: PgPool) -> Result<()> {
     emby_db::pool::run_migrations(&pool).await?;
     let pool = &pool;
@@ -210,6 +245,7 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
     let source = start + Duration::nanoseconds(700);
     let id = insert_missing_user_activity(pool, missing, source).await?;
     let (user, episode) = import_episode(pool, source).await?;
+    check_report_projection(pool, user, episode).await?;
 
     let filter = PlaybackStatsFilter {
         start_utc: Some(start),

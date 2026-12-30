@@ -2,7 +2,7 @@ use crate::execution::{ScrapeError, ScrapeService};
 use crate::refresh::metadata_provider_config;
 use crate::scraper::{ScrapeOptions, ScrapeSources, fetcher_matches};
 use emby_metadata::provider::{MediaType, MetadataProvider, MetadataSearchResult};
-use serde_json::{Value, json};
+use serde_json::Value;
 pub async fn search(
     service: &ScrapeService,
     item_type: &str,
@@ -168,14 +168,12 @@ pub fn media_type_from_item_type(item_type: &str) -> MediaType {
 pub async fn item_library_options(
     pool: &emby_db::PgPool,
     item_id: i64,
-) -> emby_db::DbResult<serde_json::Value> {
+) -> emby_db::DbResult<Option<Value>> {
     let library = emby_db::repo::libraries::get_options_and_type_for_version(pool, item_id).await?;
 
-    Ok(library
-        .map(|(options, collection_type)| {
-            emby_core::library_options::effective_library_options(&options, &collection_type)
-        })
-        .unwrap_or_else(|| json!({})))
+    Ok(library.map(|(options, collection_type)| {
+        emby_core::library_options::effective_library_options(&options, &collection_type)
+    }))
 }
 
 use emby_metadata::MetadataError;

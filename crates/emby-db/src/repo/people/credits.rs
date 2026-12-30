@@ -131,7 +131,9 @@ async fn canonical_keys(
         DbBackend::Postgres,
         "SELECT p.identity_key, b.provider, b.external_id FROM people p
           LEFT JOIN person_provider_ids b ON b.person_id = p.id
-          WHERE p.identity_key = ANY($1) OR p.id IN (
+          WHERE p.id IN (
+              SELECT id FROM people WHERE identity_key = ANY($1)
+              UNION ALL
               SELECT person_id FROM person_provider_ids
                JOIN unnest($2::text[], $3::text[]) AS input(provider, external_id)
                USING (provider, external_id))",
@@ -386,7 +388,7 @@ async fn load_profiles(pool: &PgPool, keys: Vec<String>) -> DbResult<Vec<PersonR
         .from_as("person_profiles", "person")
         .and_where(Expr::col(("person", people::Column::IdentityKey)).is_in(keys))
         .take();
-    person_rows(&orm_db(pool), select).await
+    person_rows(&orm_db(pool), select, None).await
 }
 
 pub async fn tmdb_keys_for_version(

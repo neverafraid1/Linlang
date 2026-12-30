@@ -1,19 +1,7 @@
-//! Virtual Person records, normalization, filtering, and mixed-list person projection.
+//! Normalize the person filters shared by media listings.
 
-use super::query::{ItemsQuery, csv_values};
+use super::query::csv_values;
 use emby_db::repo::items::ItemQuery;
-use serde_json::Value;
-
-pub(super) fn should_include_requested_virtual_people(q: &ItemsQuery, user_route: bool) -> bool {
-    if requested_item_types_exclude_person(q) {
-        return false;
-    }
-    if user_route {
-        return requested_item_types_are_only_person(q);
-    }
-    let include_types = csv_values(q.include_item_types.as_deref());
-    include_types.is_empty() || requested_item_types_include_person(q)
-}
 
 pub(super) fn apply_person_filters(
     query: &mut ItemQuery,
@@ -47,73 +35,4 @@ pub(super) fn person_type_filter_values(value: Option<&str>) -> Vec<String> {
         values.push("Actor".into());
     }
     values
-}
-
-pub(super) fn requested_item_types_include_person(q: &ItemsQuery) -> bool {
-    csv_values(q.include_item_types.as_deref())
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Person"))
-}
-
-pub(super) fn requested_item_types_are_only_person(q: &ItemsQuery) -> bool {
-    let item_types = csv_values(q.include_item_types.as_deref());
-    item_types.len() == 1 && item_types[0].eq_ignore_ascii_case("Person")
-}
-
-pub(super) fn requested_item_types_exclude_person(q: &ItemsQuery) -> bool {
-    csv_values(q.exclude_item_types.as_deref())
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Person"))
-}
-
-pub(super) fn should_include_people_in_mixed_items(q: &ItemsQuery, query: &ItemQuery) -> bool {
-    if q.parent_id.is_some()
-        || q.library_id.is_some()
-        || q.ids.is_some()
-        || q.is_folder.is_some()
-        || query.person_ids.is_some()
-        || query.person_names.is_some()
-        || query.person_types.is_some()
-    {
-        return false;
-    }
-
-    if requested_item_types_exclude_person(q) {
-        return false;
-    }
-
-    let include_types = csv_values(q.include_item_types.as_deref());
-    if !include_types.is_empty() {
-        return requested_item_types_include_person(q);
-    }
-
-    match (&query.item_type, &query.item_types) {
-        (Some(item_type), _) => item_type.eq_ignore_ascii_case("Person"),
-        (_, Some(item_types)) => item_types
-            .iter()
-            .any(|item_type| item_type.eq_ignore_ascii_case("Person")),
-        (None, None) => true,
-    }
-}
-
-pub(super) fn remove_person_aspect_ratio(items: &mut [Value]) {
-    for item in items {
-        let Value::Object(object) = item else {
-            continue;
-        };
-        if object.get("Type").and_then(Value::as_str) == Some("Person") {
-            object.remove("PrimaryImageAspectRatio");
-        }
-    }
-}
-
-pub(super) fn remove_series_runtime_ticks(items: &mut [Value]) {
-    for item in items {
-        let Value::Object(object) = item else {
-            continue;
-        };
-        if object.get("Type").and_then(Value::as_str) == Some("Series") {
-            object.remove("RunTimeTicks");
-        }
-    }
 }

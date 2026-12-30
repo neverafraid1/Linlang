@@ -50,11 +50,15 @@ pub(super) async fn inspect_archive(path: &Path) -> AppResult<()> {
         .map_err(|error| {
             AppError::InternalError(format!("Backup archive inspection stopped: {error}"))
         })?
+        .map(|_| ())
 }
 
 /// Restore validates while extracting into a private staging directory. No
 /// second decompression or second path lookup is needed before maintenance.
-pub(super) async fn extract_archive(archive: tokio::fs::File, target: &Path) -> AppResult<()> {
+pub(super) async fn extract_archive(
+    archive: tokio::fs::File,
+    target: &Path,
+) -> AppResult<BackupManifest> {
     let file = archive.into_std().await;
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || process_archive(file, Some(&target)))
@@ -69,11 +73,12 @@ pub(super) async fn extract_archive(archive: tokio::fs::File, target: &Path) -> 
 /// file name from owner and timestamp columns. Bounds protect the persistent
 /// volume from compressed bombs before the archive is extracted.
 // runtime-guard: allow-blocking(spawn_blocking-archive-validation-and-extraction)
-fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<()> {
+fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<BackupManifest> {
     use std::io::Read;
     let decoder = MultiGzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut contents = ArchiveContents::default();
+    let mut parsed_manifest = None;
     let entries = archive.entries().map_err(|error| {
         AppError::ValidationError(format!("Backup is not a readable tar.gz archive: {error}"))
     })?;
@@ -103,6 +108,7 @@ fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<
                     "Backup format or version is unsupported".into(),
                 ));
             }
+            parsed_manifest = Some(manifest);
             continue;
         }
 
@@ -132,7 +138,8 @@ fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<
         }
     }
     contents.finish()?;
-    ensure_no_trailing_archive_data(archive.into_inner())
+    ensure_no_trailing_archive_data(archive.into_inner())?;
+    parsed_manifest.ok_or_else(|| AppError::ValidationError("Missing backup manifest".into()))
 }
 
 #[derive(Default)]

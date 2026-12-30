@@ -121,6 +121,37 @@ pub async fn is_scrape_in_backoff(pool: &PgPool, entity_id: i64) -> DbResult<boo
     Ok(hit.is_some())
 }
 
+query_result! {
+    pub struct ScrapeTarget {
+        pub entity_id: i64,
+        pub library_id: i64,
+        pub item_type: String,
+        pub is_locked: bool,
+    }
+    #[derive(FromQueryResult)]
+    struct ScrapeTargetRow;
+}
+
+/// A provider match may rebind a version. Resolve its current owner at
+/// intake and again before dispatch without loading the catalog entry.
+pub async fn scrape_target(pool: &PgPool, version_id: i64) -> DbResult<Option<ScrapeTarget>> {
+    MediaEntities::find()
+        .select_only()
+        .column_as(EntCol::Id, "entity_id")
+        .column_as(EntCol::Type, "item_type")
+        .columns([EntCol::LibraryId, EntCol::IsLocked])
+        .join(
+            JoinType::InnerJoin,
+            media_versions::Relation::MediaEntities.def().rev(),
+        )
+        .filter(VerCol::Id.eq(version_id))
+        .into_model::<ScrapeTargetRow>()
+        .one(&orm_db(pool))
+        .await
+        .map(|row| row.map(Into::into))
+        .map_err(orm_err)
+}
+
 #[derive(Debug, DerivePartialModel)]
 #[sea_orm(entity = "MediaEntities")]
 struct EntityScrapePartial {

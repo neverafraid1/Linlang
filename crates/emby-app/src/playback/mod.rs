@@ -17,7 +17,7 @@ pub use capabilities::PlayerUpdate;
 use capabilities::effective_is_paused;
 use chrono::{DateTime, Utc};
 use emby_catalog::{
-    access::{AccessService, require_item_access},
+    access::{AccessService, require_item_with_permissions},
     resource_ids::parse_media_id,
 };
 use emby_db::{
@@ -318,15 +318,21 @@ async fn resolve_report_source(
     // `media_sources[*].Id` or a direct decimal version ID). Fall back to the
     // authorized item rather than rejecting playback reports from clients that
     // send opaque or stale MediaSourceId values.
-    if let Some(source_item) =
-        items::get_by_entity_media_source_id(db, item.entity_id, ms_id).await?
+    if let Some(source_item) = items::get_by_entity_media_source_id(
+        db,
+        item.entity_id,
+        ms_id,
+        items::MediaItemFields::PLAYBACK,
+    )
+    .await?
         && source_item.library_id == item.library_id
     {
         return Ok(source_item);
     }
     if let Some(alt_id) = parse_media_id(ms_id)
         && alt_id != item.id
-        && let Some(source_item) = items::get_by_id(db, alt_id).await?
+        && let Some(source_item) =
+            items::get_by_id_projected(db, alt_id, items::MediaItemFields::PLAYBACK).await?
         && source_item.entity_id == item.entity_id
         && source_item.library_id == item.library_id
     {
@@ -380,8 +386,15 @@ async fn resolve_runtime(
     });
     let resolved = if !reuse {
         let item = match user_id {
-            Some(user) => Some(require_item_access(state.catalog_access(), user, item_id).await?),
-            None => items::get_by_id(&state.db, item_id).await?,
+            Some(user) => Some(
+                require_item_with_permissions(state.catalog_access(), user, item_id)
+                    .await?
+                    .0,
+            ),
+            None => {
+                items::get_by_id_projected(&state.db, item_id, items::MediaItemFields::PLAYBACK)
+                    .await?
+            }
         };
         let item = match item {
             Some(row) => Some(resolve_report_source(&state.db, row, source).await?),
@@ -403,7 +416,11 @@ async fn resolve_runtime(
         runtime.last_subtitle_stream_index = None;
         item
     } else if reauthorize && let Some(user_id) = user_id {
-        Some(require_item_access(state.catalog_access(), user_id, item_id).await?)
+        Some(
+            require_item_with_permissions(state.catalog_access(), user_id, item_id)
+                .await?
+                .0,
+        )
     } else {
         None
     };

@@ -7,7 +7,7 @@
 //! browse, detail and streaming routes cannot drift apart.
 
 use crate::AuthorizationCache;
-use emby_db::{DbError, DbResult, PgPool};
+use emby_db::{DbError, DbResult, PgPool, repo::items::MediaItemFields};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -467,7 +467,15 @@ async fn inherited_series_official_rating(
     let Some(series_id) = item.series_id else {
         return Ok(None);
     };
-    let series = emby_db::repo::items::get_by_id_projected(service.db, series_id, true).await?;
+    let series = emby_db::repo::items::get_by_id_projected(
+        service.db,
+        series_id,
+        emby_db::repo::items::MediaItemFields {
+            images: false,
+            ..emby_db::repo::items::MediaItemFields::BASIC
+        },
+    )
+    .await?;
     Ok(series
         .filter(|row| row.r#type == "Series")
         .and_then(|row| row.official_rating))
@@ -500,9 +508,9 @@ pub async fn require_item_access(
     user_id: Uuid,
     item_id: i64,
 ) -> DbResult<emby_db::models::MediaItemRow> {
-    require_item_with_permissions(service, user_id, item_id)
-        .await
-        .map(|(row, _)| row)
+    item_if_accessible(service, user_id, item_id, MediaItemFields::ACCESS)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("Item {item_id} not found")))
 }
 
 pub async fn require_item_with_permissions(
@@ -510,7 +518,7 @@ pub async fn require_item_with_permissions(
     user_id: Uuid,
     item_id: i64,
 ) -> DbResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
-    accessible_item_with_permissions(service, user_id, item_id)
+    accessible_item_with_permissions(service, user_id, item_id, MediaItemFields::PLAYBACK)
         .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {item_id} not found")))
 }
@@ -523,18 +531,28 @@ pub async fn item_if_accessible(
     service: AccessService<'_>,
     user_id: Uuid,
     item_id: i64,
+    fields: MediaItemFields,
 ) -> DbResult<Option<emby_db::models::MediaItemRow>> {
-    Ok(accessible_item_with_permissions(service, user_id, item_id)
-        .await?
-        .map(|(row, _)| row))
+    Ok(
+        accessible_item_with_permissions(service, user_id, item_id, fields)
+            .await?
+            .map(|(row, _)| row),
+    )
 }
 
 async fn accessible_item_with_permissions(
     service: AccessService<'_>,
     user_id: Uuid,
     item_id: i64,
+    fields: MediaItemFields,
 ) -> DbResult<Option<(emby_db::models::MediaItemRow, MediaPermissions)>> {
-    let Some(item) = emby_db::repo::items::get_by_id(service.db, item_id).await? else {
+    // A caller's projection must never disable tag visibility checks.
+    let fields = MediaItemFields {
+        tags: true,
+        ..fields
+    };
+    let Some(item) = emby_db::repo::items::get_by_id_projected(service.db, item_id, fields).await?
+    else {
         return Ok(None);
     };
     let (access, permissions) = UserAccessContext::load_with_permissions(service, user_id).await?;
@@ -562,7 +580,7 @@ pub(crate) async fn require_items_access_with_context(
     ctx: &UserAccessContext,
     item_ids: &[i64],
 ) -> DbResult<()> {
-    let visible = visible_items_with_context(pool, ctx, item_ids).await?;
+    let visible = visible_items_with_context(pool, ctx, item_ids, MediaItemFields::ACCESS).await?;
     for item_id in item_ids {
         if !visible.contains_key(item_id) {
             return Err(DbError::NotFound(format!("Item {item_id} not found")));
@@ -582,15 +600,16 @@ pub async fn visible_items(
         return Ok(HashMap::new());
     }
     let ctx = UserAccessContext::load(service, user_id).await?;
-    visible_items_with_context(service.db, &ctx, item_ids).await
+    visible_items_with_context(service.db, &ctx, item_ids, MediaItemFields::default()).await
 }
 
 async fn visible_items_with_context(
     pool: &PgPool,
     ctx: &UserAccessContext,
     item_ids: &[i64],
+    fields: MediaItemFields,
 ) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
-    let items = emby_db::repo::items::get_by_ids(pool, item_ids).await?;
+    let items = emby_db::repo::items::get_by_ids_projected(pool, item_ids, fields).await?;
     let mut items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
     let inherited_series_ratings: HashMap<i64, Option<String>> =
         if ctx.parental_rating_limit.is_some() {
@@ -604,12 +623,19 @@ async fn visible_items_with_context(
             if series_ids.is_empty() {
                 HashMap::new()
             } else {
-                emby_db::repo::items::get_by_ids(pool, &series_ids)
-                    .await?
-                    .into_iter()
-                    .filter(|row| row.r#type == "Series")
-                    .map(|row| (row.id, row.official_rating))
-                    .collect()
+                emby_db::repo::items::get_by_ids_projected(
+                    pool,
+                    &series_ids,
+                    MediaItemFields {
+                        images: false,
+                        ..MediaItemFields::BASIC
+                    },
+                )
+                .await?
+                .into_iter()
+                .filter(|row| row.r#type == "Series")
+                .map(|row| (row.id, row.official_rating))
+                .collect()
             }
         } else {
             HashMap::new()
@@ -635,7 +661,12 @@ pub async fn require_item_media_source_access(
     item_id: i64,
     media_source_id: Option<&str>,
 ) -> DbResult<emby_db::models::MediaItemRow> {
-    require_media_source_with_permissions(service, user_id, item_id, media_source_id)
+    // Subtitle discovery also resolves provider IDs for the selected version.
+    let fields = MediaItemFields {
+        provider_ids: true,
+        ..MediaItemFields::PLAYBACK
+    };
+    resolve_media_source(service, user_id, item_id, media_source_id, fields)
         .await
         .map(|(row, _)| row)
 }
@@ -646,7 +677,26 @@ pub async fn require_media_source_with_permissions(
     item_id: i64,
     media_source_id: Option<&str>,
 ) -> DbResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
-    let (item, permissions) = require_item_with_permissions(service, user_id, item_id).await?;
+    resolve_media_source(
+        service,
+        user_id,
+        item_id,
+        media_source_id,
+        MediaItemFields::PLAYBACK,
+    )
+    .await
+}
+
+async fn resolve_media_source(
+    service: AccessService<'_>,
+    user_id: Uuid,
+    item_id: i64,
+    media_source_id: Option<&str>,
+    fields: MediaItemFields,
+) -> DbResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
+    let (item, permissions) = accessible_item_with_permissions(service, user_id, item_id, fields)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("Item {item_id} not found")))?;
     let Some(media_source_id) = media_source_id.filter(|value| !value.trim().is_empty()) else {
         return Ok((item, permissions));
     };
@@ -657,6 +707,7 @@ pub async fn require_media_source_with_permissions(
         service.db,
         item.entity_id,
         media_source_id,
+        fields,
     )
     .await?
     .ok_or_else(|| DbError::ValidationError("Invalid media source ID".into()))?;
@@ -853,7 +904,7 @@ mod tests {
     #[tokio::test]
     async fn pre_policy_epoch_prevents_caching_stale_visible_library_ids_after_revocation() {
         let db = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let authorization = AuthorizationCache::new(None, std::sync::Arc::default());
+        let authorization = AuthorizationCache::new(std::sync::Arc::default());
         let service = AccessService {
             db: &db,
             authorization: &authorization,
@@ -875,7 +926,7 @@ mod tests {
         // revokes library access before visible_library_ids finishes caching.
         let epoch_before_policy = service.authorization.visible_library_ids_epoch();
         let stale_policy = user_policy(service, user_id).await.unwrap();
-        authorization.invalidate_user(user_id).await;
+        authorization.invalidate_user(user_id);
 
         let computed = resolve_and_cache_visible_library_ids_at_epoch(
             service,

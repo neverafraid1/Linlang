@@ -188,9 +188,13 @@ pub async fn require_image_owner_access_for_kind(
     let not_found = || AppError::NotFound(format!("Item or library {id} not found"));
     match kind {
         Some(emby_core::state::MediaResourceKind::MediaVersion) => {
-            let item = emby_db::repo::items::get_by_id(pool, id)
-                .await?
-                .ok_or_else(not_found)?;
+            let item = emby_db::repo::items::get_by_id_projected(
+                pool,
+                id,
+                emby_db::repo::items::MediaItemFields::ACCESS,
+            )
+            .await?
+            .ok_or_else(not_found)?;
             let allowed = if user_id.is_nil() {
                 can_access_library(state.catalog_access(), user_id, item.library_id).await?
             } else {
@@ -332,7 +336,17 @@ pub async fn chapter_image_asset(
     let Some(index) = usize::try_from(index).ok() else {
         return Ok(None);
     };
-    let Some(item) = emby_db::repo::items::get_by_id(&state.db, item_id).await? else {
+    let Some(item) = emby_db::repo::items::get_by_id_projected(
+        &state.db,
+        item_id,
+        emby_db::repo::items::MediaItemFields {
+            chapters: true,
+            images: false,
+            ..emby_db::repo::items::MediaItemFields::BASIC
+        },
+    )
+    .await?
+    else {
         return Ok(None);
     };
     let Some(chapter) = item

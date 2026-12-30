@@ -50,16 +50,10 @@ pub async fn build_user_item_data_json(
     user_id: Uuid,
     item_id: i64,
 ) -> emby_db::DbResult<Value> {
-    let Some(row) = emby_db::repo::playstate::get(pool, user_id, item_id).await? else {
-        return Ok(default_user_data_json());
-    };
-    if row.playback_position_ticks == 0 {
-        return Ok(user_data_json(&row, None));
-    }
-    let runtime_ticks = emby_db::repo::items::get_by_id(pool, item_id)
-        .await?
-        .and_then(|item| item.run_time_ticks);
-    Ok(user_data_json(&row, runtime_ticks))
+    let data = emby_db::repo::playstate::get_with_runtime(pool, user_id, item_id).await?;
+    Ok(data
+        .map(|(row, runtime)| user_data_json(&row, runtime))
+        .unwrap_or_else(default_user_data_json))
 }
 
 pub struct ListUserData {
@@ -67,58 +61,22 @@ pub struct ListUserData {
     pub tv_counts: HashMap<i64, emby_db::repo::items::TvFolderCountRow>,
 }
 
-pub async fn attach_user_data_with_access(
-    pool: &emby_db::PgPool,
-    items: &mut [BaseItemDto],
-    user_id: Uuid,
-    downloads_allowed: bool,
-    preloaded: Option<&ListUserData>,
-) -> emby_db::DbResult<()> {
-    let mut ids: Vec<i64> = items
-        .iter()
-        .filter_map(|item| item.id.as_deref().and_then(parse_media_id))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let loaded;
-    let user_data = if let Some(data) = preloaded {
-        &data.user_data
-    } else {
-        loaded = emby_db::repo::playstate::get_for_user_and_ids(pool, user_id, &ids).await?;
-        &loaded
-    };
-    let has_people = items
-        .iter()
-        .any(|item| item.item_type.as_deref() == Some("Person"));
-    let person_favorites = if has_people {
-        emby_db::repo::people::favorite_ids(pool, user_id, &ids).await?
-    } else {
-        std::collections::HashSet::new()
-    };
-
-    for item in items {
-        let item_user_data = item
-            .id
-            .as_deref()
-            .and_then(parse_media_id)
-            .and_then(|id| user_data.get(&id));
-        let is_person = item.item_type.as_deref() == Some("Person");
-        item.user_data = Some(
-            item_user_data
-                .map(|data| user_data_json(data, item.run_time_ticks))
-                .unwrap_or_else(|| {
-                    let is_favorite = is_person
-                        && item
-                            .id
-                            .as_deref()
-                            .and_then(parse_media_id)
-                            .is_some_and(|id| person_favorites.contains(&id));
-                    default_user_data_with_favorite(is_favorite)
-                }),
-        );
-        apply_download_capability(item, downloads_allowed);
+impl ListUserData {
+    /// Only catalog versions enter this stage. People are projected separately.
+    pub fn apply_to(&self, items: &mut [BaseItemDto], downloads_allowed: bool) {
+        for item in items {
+            let data = item
+                .id
+                .as_deref()
+                .and_then(parse_media_id)
+                .and_then(|id| self.user_data.get(&id));
+            item.user_data = Some(
+                data.map(|data| user_data_json(data, item.run_time_ticks))
+                    .unwrap_or_else(default_user_data_json),
+            );
+            apply_download_capability(item, downloads_allowed);
+        }
     }
-    Ok(())
 }
 
 pub fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool) {
@@ -126,6 +84,35 @@ pub fn apply_download_capability(dto: &mut BaseItemDto, downloads_allowed: bool)
         dto.can_download = Some(false);
     }
 }
+
+pub(crate) async fn user_data_for_content_id(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    content_id: i64,
+    runtime_ticks: Option<i64>,
+) -> emby_db::DbResult<Value> {
+    Ok(
+        emby_db::repo::playstate::get_by_content_id(pool, user_id, content_id)
+            .await?
+            .map(|data| user_data_json(&data, runtime_ticks))
+            .unwrap_or_else(default_user_data_json),
+    )
+}
+
+/// The position belongs to the content, the duration to the displayed version.
+pub async fn attach_user_data_for_content_id(
+    pool: &emby_db::PgPool,
+    dto: &mut BaseItemDto,
+    user_id: Uuid,
+    content_id: i64,
+    downloads_allowed: bool,
+) -> emby_db::DbResult<()> {
+    dto.user_data =
+        Some(user_data_for_content_id(pool, user_id, content_id, dto.run_time_ticks).await?);
+    apply_download_capability(dto, downloads_allowed);
+    Ok(())
+}
+
 /// Attach user-scoped state when the caller already resolved the media-version ID.
 pub async fn attach_user_data_for_item_id(
     pool: &emby_db::PgPool,

@@ -21,8 +21,39 @@ use crate::{
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement, Value,
-    sea_query::{Expr, Query},
+    sea_query::{Expr, Query, SelectStatement, UnionType},
 };
+
+/// Parent keys of direct and season-linked children for a public series ID.
+/// Reverse lookups should not filter on catalog_entries' computed series_id.
+pub(in crate::repo) fn series_parent_ids(series_id: i64) -> SelectStatement {
+    use sea_orm::ExprTrait;
+    Query::select()
+        .column("parent_entity_id")
+        .from("tv_folder_scope")
+        .and_where(Expr::col("folder_id").eq(series_id))
+        .and_where(Expr::col("folder_type").eq(Expr::Constant("Series".into())))
+        .take()
+}
+
+/// Writes already hold entity IDs. A show has direct children and episodes
+/// under its seasons. A season only has direct children. Neither needs the
+/// computed series ID or a primary version to discover descendants.
+pub(super) fn tv_descendant_ids(roots: &[i64]) -> SelectStatement {
+    let mut children = Query::select()
+        .column(EntCol::Id)
+        .from(MediaEntities)
+        .and_where(col_eq_any(EntCol::TvParentId, roots.to_vec()))
+        .take();
+    let mut seasons = children.clone();
+    seasons.and_where(EntCol::Type.eq("Season"));
+    let episodes = Query::select()
+        .column(EntCol::Id)
+        .from(MediaEntities)
+        .and_where(EntCol::TvParentId.in_subquery(seasons))
+        .take();
+    children.union(UnionType::All, episodes).take()
+}
 
 query_result! {
     #[derive(Debug, Clone, Copy)]
@@ -364,7 +395,7 @@ pub async fn get_next_up_for_series(
         start_index,
         limit,
         include_total_count,
-        false,
+        Default::default(),
     )
     .await
 }
@@ -381,12 +412,12 @@ pub async fn get_next_up_for_series_projected(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-    lite_projection: bool,
+    fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
-    let select_cols = media_item_select_list_sql("media_items", "version", lite_projection);
+    let select_cols = media_item_select_list_sql("media_items", "version", fields);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
@@ -425,7 +456,7 @@ pub async fn get_next_up_for_series_projected(
         start: safe_start,
         limit: safe_limit,
         include_total_count,
-        lite_projection,
+        fields,
     };
     page.fetch(&orm_db(pool), rows_sql, || {
         series_query("COUNT(*) AS total")
@@ -487,7 +518,7 @@ pub async fn get_next_up_global_scoped(
         start_index,
         limit,
         include_total_count,
-        false,
+        Default::default(),
     )
     .await
 }
@@ -505,12 +536,12 @@ pub async fn get_next_up_global_scoped_projected(
     start_index: i64,
     limit: i64,
     include_total_count: bool,
-    lite_projection: bool,
+    fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
-    let select_cols = media_item_select_list_sql("media_items", "version", lite_projection);
+    let select_cols = media_item_select_list_sql("media_items", "version", fields);
     let count_sql = if include_total_count {
         "COUNT(*) OVER ()"
     } else {
@@ -562,7 +593,7 @@ pub async fn get_next_up_global_scoped_projected(
         start: safe_start,
         limit: safe_limit,
         include_total_count,
-        lite_projection,
+        fields,
     };
     page.fetch(&orm_db(pool), rows_sql, || {
         format!("{candidates_cte} SELECT COUNT(*) AS total FROM candidates")
@@ -575,7 +606,7 @@ struct NextUpPage {
     start: i64,
     limit: i64,
     include_total_count: bool,
-    lite_projection: bool,
+    fields: crate::repo::items::MediaItemFields,
 }
 
 impl NextUpPage {
@@ -592,13 +623,9 @@ impl NextUpPage {
             .chain([self.limit.into(), self.start.into()]);
         // arch-guard: allow-raw-sql(Next Up windowed pages over latest-watched and DISTINCT ON candidate CTEs)
         let stmt = Statement::from_sql_and_values(DbBackend::Postgres, rows_sql, params);
-        let (items, count) = fetch_counted_media_items_from_statement(
-            db,
-            stmt,
-            "__total_count",
-            self.lite_projection,
-        )
-        .await?;
+        let (items, count) =
+            fetch_counted_media_items_from_statement(db, stmt, "__total_count", self.fields)
+                .await?;
         let total = if !self.include_total_count {
             0
         } else if let Some(count) = count {

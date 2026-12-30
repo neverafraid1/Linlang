@@ -5,7 +5,7 @@ use emby_db::repo::{items, libraries, tasks};
 use emby_media::markers::{LinlangMediaRunner, SeasonGroups};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -150,6 +150,9 @@ pub async fn detect_intro_markers_scoped(
         }
         let episodes = items::list_marker_episodes(&analysis.db, series.id).await?;
 
+        // Detection returns only the version ID. Keep the revision of the
+        // actual input so a replacement during fingerprinting wins.
+        let mut revisions = HashMap::with_capacity(episodes.len());
         let mut groups = SeasonGroups::default();
         for episode in episodes {
             let Some(stream_url) = episode
@@ -168,6 +171,7 @@ pub async fn detect_intro_markers_scoped(
 
             let has_markers =
                 episode.intro_end_ticks.is_some() || episode.credits_start_ticks.is_some();
+            revisions.insert(episode.id, episode.content_revision);
             groups.add(
                 episode.id,
                 stream_url,
@@ -189,9 +193,13 @@ pub async fn detect_intro_markers_scoped(
             .map_err(|e| anyhow!("audio fingerprint pipeline: {e}"))?;
         let mut updated = Vec::new();
         for detected in results {
+            let revision = revisions
+                .get(&detected.item_id)
+                .ok_or_else(|| anyhow!("marker result for unknown episode {}", detected.item_id))?;
             if items::merge_intro_markers(
                 &analysis.db,
                 detected.item_id,
+                *revision,
                 detected.intro,
                 detected.credits,
             )

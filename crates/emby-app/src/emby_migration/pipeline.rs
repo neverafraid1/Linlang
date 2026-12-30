@@ -112,7 +112,7 @@ where
         // every queued and running input keeps either side free to make progress.
         let (done_tx, done_rx) = tokio::sync::mpsc::channel::<R>(buffer + concurrency);
         let worker = Arc::new(worker);
-        let worker_handle = tokio::spawn(async move {
+        let worker_handle = crate::runtime::spawn_job(async move {
             let stream = futures_util::stream::unfold(job_rx, |mut rx| async move {
                 rx.recv().await.map(|job| (job, rx))
             })

@@ -1412,14 +1412,21 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     )
     .await
     .unwrap();
-    items::mark_chapters_probed_empty(&pool, id).await.unwrap();
+    items::mark_chapters_probed_empty(&pool, id, renamed.content_revision)
+        .await
+        .unwrap();
     let empty = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(empty.extra_data["ChaptersProbedEmpty"], true);
     let image = json!({"StartPositionTicks": 0, "MarkerType": "Chapter", "ImageTag": "tag", "ImagePath": "preview.jpg"});
     assert!(
-        items::merge_chapter_images(&pool, id, &[image])
-            .await
-            .unwrap()
+        items::merge_chapter_images(
+            &pool,
+            id,
+            empty.content_revision,
+            std::slice::from_ref(&image)
+        )
+        .await
+        .unwrap()
     );
     let merged = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert!(merged.extra_data.get("ChaptersProbedEmpty").is_none());
@@ -1428,7 +1435,7 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     assert_eq!(merged.chapters[3]["MarkerType"], "CreditsStart");
 
     assert!(
-        items::merge_intro_markers(&pool, id, Some((11, 21)), Some(91))
+        items::merge_intro_markers(&pool, id, merged.content_revision, Some((11, 21)), Some(91))
             .await
             .unwrap()
     );
@@ -1442,6 +1449,51 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     assert_eq!(updated.intro_start_ticks, Some(11));
     assert_eq!(updated.intro_end_ticks, Some(21));
     assert_eq!(updated.credits_start_ticks, Some(91));
+
+    // A worker that probed before the source changed cannot publish its results.
+    items::replace_media_content(&pool, id, None).await.unwrap();
+    assert!(
+        !items::merge_chapter_images(&pool, id, updated.content_revision, &[image])
+            .await
+            .unwrap()
+    );
+    assert!(
+        !items::merge_intro_markers(&pool, id, updated.content_revision, Some((31, 41)), None)
+            .await
+            .unwrap()
+    );
+    items::mark_chapters_probed_empty(&pool, id, updated.content_revision)
+        .await
+        .unwrap();
+    let current = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_ne!(current.content_revision, updated.content_revision);
+    assert!(current.extra_data.get("ChaptersProbedEmpty").is_none());
+    assert!(current.chapters.as_array().unwrap().iter().all(|chapter| {
+        chapter.get("ImagePath").is_none() && chapter.get("ImageTag").is_none()
+    }));
+
+    let damaged = json!({"unexpected": true});
+    sqlx::query("UPDATE media_versions SET chapters = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&damaged)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        items::merge_chapter_images(&pool, id, current.content_revision, &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        items::merge_intro_markers(&pool, id, current.content_revision, None, Some(90))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        items::get_by_id(&pool, id).await.unwrap().unwrap().chapters,
+        damaged
+    );
+
     secondary_folder_move_keeps_shared_artwork_and_queue(&pool, lib_id)
         .await
         .unwrap();

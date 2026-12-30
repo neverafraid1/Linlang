@@ -48,10 +48,10 @@ impl SessionActor<'_> {
 
     async fn authorize(&self, pool: &PgPool, row: &SessionRow) -> AppResult<()> {
         if self.can_access(row)
-            || users::get_by_id(pool, self.user_id)
+            || users::get_policy(pool, self.user_id)
                 .await?
-                .is_some_and(|user| {
-                    user.policy
+                .is_some_and(|policy| {
+                    policy
                         .get("EnableRemoteControlOfOtherUsers")
                         .and_then(Value::as_bool)
                         == Some(true)
@@ -102,13 +102,13 @@ impl SessionUpdates {
             }
             SessionAction::Replace(body) => replace_capabilities(&mut caps, body)?,
             SessionAction::AddUser(id) => {
-                let user = users::get_by_id(pool, id)
+                let name = users::get_name_by_id(pool, id)
                     .await?
                     .ok_or_else(|| AppError::NotFound("User not found".into()))?;
                 if row.user_id.is_none() || row.user_id == Some(id) {
                     return Ok(());
                 }
-                change_member(&mut caps, id, Some(user.name))?;
+                change_member(&mut caps, id, Some(name))?;
             }
             SessionAction::RemoveUser(id) => change_member(&mut caps, id, None)?,
         }

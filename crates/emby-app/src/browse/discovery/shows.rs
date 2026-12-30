@@ -1,4 +1,5 @@
 use super::*;
+use emby_db::repo::items::{EpisodeAnchor, query_anchored_episode_page, query_episode_page};
 
 pub async fn get_next_up(
     state: Browse,
@@ -25,12 +26,11 @@ pub async fn get_next_up(
     // omitting SeriesId (or supplying another well-formed ID) returns the
     // global one-per-series Next Up feed.
     let selected_series_id = match series_id.and_then(parse_media_id) {
-        Some(item_id) => {
-            match emby_db::repo::items::get_by_id_projected(pool, item_id, true).await? {
-                Some(item) if item.r#type == "Series" => Some(item_id),
-                _ => None,
-            }
-        }
+        Some(item_id) => (emby_db::repo::items::item_type_for_version(pool, item_id)
+            .await?
+            .as_deref()
+            == Some("Series"))
+        .then_some(item_id),
         None => None,
     };
 
@@ -61,9 +61,7 @@ pub async fn get_next_up(
                     (vec![resolved], None)
                 }
                 ResolvedScope::Physical
-                    if emby_db::repo::libraries::get_by_id(pool, resolved)
-                        .await?
-                        .is_some() =>
+                    if emby_db::repo::libraries::exists(pool, resolved).await? =>
                 {
                     return Ok(empty_items_value());
                 }
@@ -85,77 +83,47 @@ pub async fn get_next_up(
     }
     let rating_limit = access.parental_rating_limit;
     let tag_policy = access.tag_visibility_policy.as_ref();
-    // Cache repeated home-screen polls per user and scope. Play state and
-    // visibility changes invalidate the user's media cache.
-    let cache_key = if state.media_cache.has_store() {
-        crate::browse::feed_cache_key(
-            "next-up",
-            user_id,
-            &access,
-            (
-                &q,
-                selected_series_id,
+    let options = q.list_options(ItemProjection::Suggestions, false);
+    let fields = options.media_fields(None);
+    let (next_up_rows, total) = match selected_series_id {
+        Some(series_id) => {
+            next_up_episode_rows_projected(
+                pool,
+                user_id,
                 &effective_library_ids,
-                allowed_series_ids
-                    .as_deref()
-                    .map(crate::browse::hash_sorted_id_list),
-            ),
-        )?
-    } else {
-        String::new()
+                tag_policy,
+                series_id,
+                rating_limit,
+                start,
+                limit,
+                q.enable_total_record_count != Some(false),
+                fields,
+            )
+            .await?
+        }
+        None => {
+            next_up_global_scoped_episode_rows_projected(
+                pool,
+                user_id,
+                &effective_library_ids,
+                allowed_series_ids.as_deref(),
+                tag_policy,
+                rating_limit,
+                start,
+                limit,
+                q.enable_total_record_count != Some(false),
+                fields,
+            )
+            .await?
+        }
     };
-    let value = state
-        .media_cache
-        .get_or_compute_user_media_read_json::<_, _, AppError>(
-            user_id,
-            &cache_key,
-            Duration::from_secs(30),
-            || async {
-                let options = q.list_options(ItemProjection::Suggestions, false);
-                let lite = options.can_use_lite_projection();
-                let (next_up_rows, total) = match selected_series_id {
-                    Some(series_id) => {
-                        next_up_episode_rows_projected(
-                            pool,
-                            user_id,
-                            &effective_library_ids,
-                            tag_policy,
-                            series_id,
-                            rating_limit,
-                            start,
-                            limit,
-                            q.enable_total_record_count != Some(false),
-                            lite,
-                        )
-                        .await?
-                    }
-                    None => {
-                        next_up_global_scoped_episode_rows_projected(
-                            pool,
-                            user_id,
-                            &effective_library_ids,
-                            allowed_series_ids.as_deref(),
-                            tag_policy,
-                            rating_limit,
-                            start,
-                            limit,
-                            q.enable_total_record_count != Some(false),
-                            lite,
-                        )
-                        .await?
-                    }
-                };
-                let items = options
-                    .finalize_rows(&state, next_up_rows, user_id, None, &access, None)
-                    .await?;
-                Ok(json!({
-                    "Items": items,
-                    "TotalRecordCount": total
-                }))
-            },
-        )
+    let items = options
+        .finalize_rows(&state, next_up_rows, user_id, &[], &access, None)
         .await?;
-    Ok(value)
+    Ok(json!({
+        "Items": items,
+        "TotalRecordCount": total
+    }))
 }
 
 async fn next_up_user_id(
@@ -173,10 +141,7 @@ async fn next_up_user_id(
         return Ok(auth.user_id);
     }
     let user_id = Uuid::parse_str(requested).map_err(|_| AppError::InvalidMediaId)?;
-    if emby_db::repo::users::get_by_id(&state.db, user_id)
-        .await?
-        .is_none()
-    {
+    if !emby_db::repo::users::exists(&state.db, user_id).await? {
         return Err(AppError::MissingObject);
     }
     Ok(user_id)
@@ -215,7 +180,7 @@ async fn virtual_episode_response(
         if !is_well_formed_media_id(parent_id) {
             return Err(AppError::InvalidMediaId);
         }
-        let series_row = require_show_series(state, parent_id, &access).await?;
+        let series_row = require_show_series(state, parent_id, &access, false).await?;
         Some(series_row.id)
     } else {
         None
@@ -317,7 +282,8 @@ pub async fn get_seasons(
 ) -> AppResult<Value> {
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let series_row = require_show_series(&state, &id, &access).await?;
+    let list_options = q.list_options(ItemProjection::ShowBrowse, true);
+    let series_row = require_show_series(&state, &id, &access, list_options.load_images()).await?;
     let series_id = series_row.id;
     let (sort_by, sort_order) = show_sort_options(&q);
     let SearchSortFlags {
@@ -339,15 +305,14 @@ pub async fn get_seasons(
     };
     access.apply_to_item_query(&mut query);
     apply_show_item_filters(&q, &mut query, user_id)?;
-    let list_options = q.list_options(ItemProjection::ShowBrowse, true);
-    query.lite_projection = list_options.can_use_lite_projection();
+    query.fields = list_options.media_fields(Some(&query));
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let items = list_options
         .finalize_rows(
             &state,
             result.items,
             user_id,
-            Some(&series_row),
+            std::slice::from_ref(&series_row),
             &access,
             None,
         )
@@ -379,7 +344,6 @@ fn episode_window_anchors(q: &BrowseQuery) -> (Option<i64>, Option<i64>) {
 }
 
 const SHOW_EPISODES_CACHE_TTL: Duration = Duration::from_secs(60);
-const SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 pub(super) fn show_episodes_cache_key(
     user_id: Uuid,
@@ -389,6 +353,8 @@ pub(super) fn show_episodes_cache_key(
     access: &UserAccessContext,
 ) -> Option<String> {
     if q.search_term.is_some()
+        || q.start_item_id.is_some()
+        || q.adjacent_to.is_some()
         || q.parent_id
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
@@ -405,30 +371,9 @@ pub(super) fn show_episodes_cache_key(
     {
         return None;
     }
-    let (sort_by, sort_order) = show_sort_options(q);
-    let (start_item_id, adjacent_to_id) = episode_window_anchors(q);
     let scope = catalog_cache_key_fragment(access, Some(path_item_id), false, None);
-    let key_payload = serde_json::to_vec(&json!({
-        "PathItemId": path_item_id,
-        "SeasonId": q.season_id.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-        "Season": q.season.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-        "SortBy": sort_by,
-        "SortOrder": sort_order,
-        "EnablePinyinSort": enable_pinyin_sort,
-        "StartIndex": q.start_index.unwrap_or(0).max(0),
-        "Limit": q.limit,
-        "Fields": q.fields.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-        "EnableImages": q.enable_images,
-        "EnableImageTypes": q.enable_image_types.as_deref(),
-        "ImageTypeLimit": q.image_type_limit,
-        "EnableUserData": q.enable_user_data,
-        "EnableTotalRecordCount": q.enable_total_record_count,
-        "StartItemId": start_item_id,
-        "AdjacentTo": adjacent_to_id,
-        "CanDownload": access.can_download,
-        "Scope": scope,
-    }))
-    .ok()?;
+    let key_payload =
+        serde_json::to_vec(&(scope, access.can_download, enable_pinyin_sort, q)).ok()?;
     Some(format!(
         "show-episodes:{user_id}:{path_item_id}:{}",
         hex::encode(sha2::Sha256::digest(key_payload))
@@ -463,13 +408,10 @@ pub async fn get_episodes(
     state
         .media_cache
         .user_media_bytes(
-            user_id,
-            None,
-            &cache_key,
             &cache_key,
             user_cache_epoch,
             SHOW_EPISODES_CACHE_TTL,
-            SHOW_EPISODES_LOCAL_CACHE_MAX_BYTES,
+            std::future::ready(Ok(())),
             |error| AppError::InternalError(format!("Cannot encode media response: {error}")),
             || compute_show_episodes(&state, user_id, path_item_id, &q, &access, sort_flags),
         )
@@ -484,15 +426,30 @@ async fn compute_show_episodes(
     access: &UserAccessContext,
     sort_flags: SearchSortFlags,
 ) -> AppResult<Value> {
-    let path = visible_show_item(state, path_item_id, access).await?;
-    let (preloaded_series, path_season) = if path.r#type == "Season" {
-        let series_id = path.series_id.ok_or_else(requested_show_item_not_found)?;
-        (
-            visible_show_item(state, series_id, access).await?,
-            Some(path.id),
-        )
+    let list_options = q.list_options(ItemProjection::ShowBrowse, false);
+    let images = list_options.load_images();
+    // Resolve the path and an explicit SeasonId in the same parent batch.
+    // A season path may additionally reveal a previously unknown series ID.
+    let season = q
+        .season_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let explicit_season = season.and_then(parse_media_id);
+    let mut ids = vec![path_item_id];
+    ids.extend(explicit_season);
+    let mut folders =
+        crate::browse::parent::visible_tv_folders(state, &ids, access, images).await?;
+    let path = folders
+        .iter()
+        .find(|row| row.id == path_item_id)
+        .ok_or_else(requested_show_item_not_found)?;
+    let (series_id, path_season) = if path.r#type == "Season" {
+        let id = path.series_id.ok_or_else(requested_show_item_not_found)?;
+        let season_id = path.id;
+        folders.push(visible_show_item(state, id, access, images).await?);
+        (id, Some(season_id))
     } else {
-        (path, None)
+        (path.id, None)
     };
     if let Some(parent_id) = q
         .parent_id
@@ -503,8 +460,6 @@ async fn compute_show_episodes(
         // TvShowsService does not use it to replace the series path scope.
         validate_recommendation_parent_id(parent_id)?;
     }
-    let (start_item_id, adjacent_to_id) = episode_window_anchors(q);
-    let anchor = start_item_id.or(adjacent_to_id);
     let (sort_by, sort_order) = show_sort_options(q);
     let mut query = ItemQuery {
         item_type: Some("Episode".into()),
@@ -512,30 +467,23 @@ async fn compute_show_episodes(
         sort_order: Some(sort_order),
         enable_chinese_search: sort_flags.enable_chinese_search,
         enable_pinyin_sort: sort_flags.enable_pinyin_sort,
-        start_index: if anchor.is_some() {
-            0
-        } else {
-            q.start_index.unwrap_or(0)
-        },
-        limit: if anchor.is_some() { None } else { q.limit },
+        start_index: q.start_index.unwrap_or(0),
+        limit: q.limit,
         skip_total_count: q.enable_total_record_count == Some(false),
         collapse_media_versions: true,
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
     apply_show_item_filters(q, &mut query, user_id)?;
-    let requested_season_id = if let Some(season_id) = q
-        .season_id
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-    {
-        // A supplied SeasonId takes precedence over the series path and may
-        // intentionally point to a season from another accessible show.
-        if !is_well_formed_media_id(season_id) {
+    // A supplied SeasonId can select a season from another visible show.
+    let requested_season_id = if let Some(raw) = season {
+        if !is_well_formed_media_id(raw) {
             return Err(AppError::InvalidMediaId);
         }
-        let id = parse_media_id(season_id).ok_or_else(requested_show_item_not_found)?;
-        if path_season != Some(id) && visible_show_item(state, id, access).await?.r#type != "Season"
+        let id = explicit_season.ok_or_else(requested_show_item_not_found)?;
+        if !folders
+            .iter()
+            .any(|row| row.id == id && row.r#type == "Season")
         {
             return Err(requested_show_item_not_found());
         }
@@ -545,49 +493,24 @@ async fn compute_show_episodes(
     };
     apply_episode_scope(
         &mut query,
-        preloaded_series.id,
+        series_id,
         requested_season_id,
         q.season.as_deref(),
     )?;
 
-    let list_options = q.list_options(ItemProjection::ShowBrowse, false);
-    query.lite_projection = list_options.can_use_episode_lite_projection();
-    let result = if query.lite_projection
-        && emby_db::repo::items::can_use_episode_browse_fast_path(&query)
-    {
-        emby_db::repo::items::query_episodes_lite(&state.db, &query).await?
-    } else {
-        emby_db::repo::items::query_items(&state.db, &query).await?
-    };
-    let mut total_count = result.total_count as i32;
-    let rows = if let Some(target) = anchor {
-        let all = result.items;
-        // Only a secondary version (or missing ID) needs an identity lookup.
-        let position = match all.iter().position(|row| row.id == target) {
-            Some(pos) => Some(pos),
-            None => {
-                let entity = emby_db::repo::items::entity_id_for_version(&state.db, target).await?;
-                all.iter().position(|row| Some(row.entity_id) == entity)
-            }
-        };
-        let offset = q.start_index.unwrap_or(0).max(0) as usize;
-        let start = match position {
-            Some(pos) if start_item_id.is_some() => {
-                total_count = (all.len() - pos) as i32;
-                pos.saturating_add(offset)
-            }
-            Some(pos) => pos.saturating_sub(1),
-            None => offset,
-        };
-        let take = q.limit.unwrap_or(i64::MAX).max(0) as usize;
-        all.into_iter().skip(start).take(take).collect()
-    } else {
-        result.items
+    query.fields = list_options.media_fields(Some(&query));
+    let (start, adjacent) = episode_window_anchors(q);
+    let anchor = start
+        .map(EpisodeAnchor::StartItem)
+        .or_else(|| adjacent.map(EpisodeAnchor::AdjacentTo));
+    let result = match anchor {
+        Some(anchor) => query_anchored_episode_page(&state.db, &query, anchor).await?,
+        None => query_episode_page(&state.db, &query).await?,
     };
     let items = list_options
-        .finalize_rows(state, rows, user_id, Some(&preloaded_series), access, None)
+        .finalize_rows(state, result.items, user_id, &folders, access, None)
         .await?;
-    let total = browse_total_record_count(q, total_count);
+    let total = browse_total_record_count(q, result.total_count as i32);
     Ok(json!({
         "Items": items,
         "TotalRecordCount": total
@@ -613,9 +536,10 @@ async fn require_show_series(
     state: &Browse,
     id: &str,
     access: &UserAccessContext,
-) -> AppResult<MediaItemRow> {
+    images: bool,
+) -> AppResult<std::sync::Arc<emby_db::repo::items::TvFolder>> {
     let id = parse_media_id(id).ok_or_else(requested_show_item_not_found)?;
-    let row = visible_show_item(state, id, access).await?;
+    let row = visible_show_item(state, id, access, images).await?;
     if row.r#type != "Series" {
         return Err(requested_show_item_not_found());
     }
@@ -626,8 +550,9 @@ async fn visible_show_item(
     state: &Browse,
     id: i64,
     access: &UserAccessContext,
-) -> AppResult<MediaItemRow> {
-    crate::browse::parent::visible_tv_folder(state, id, access)
+    images: bool,
+) -> AppResult<std::sync::Arc<emby_db::repo::items::TvFolder>> {
+    crate::browse::parent::visible_tv_folder(state, id, access, images)
         .await?
         .ok_or_else(requested_show_item_not_found)
 }

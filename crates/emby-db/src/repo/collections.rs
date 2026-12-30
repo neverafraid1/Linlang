@@ -106,6 +106,13 @@ pub async fn get_all(pool: &PgPool) -> DbResult<Vec<CollectionRow>> {
     list_filtered(pool, None, false).await
 }
 
+pub async fn exists(pool: &PgPool, id: i64) -> DbResult<bool> {
+    Collections::find_by_id(id)
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 pub async fn exists_any(pool: &PgPool) -> DbResult<bool> {
     Collections::find()
         .exists(&orm_db(pool))

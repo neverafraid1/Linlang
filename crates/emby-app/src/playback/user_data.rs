@@ -26,9 +26,13 @@ impl PlaybackService {
     ) -> AppResult<()> {
         let pool = &self.db;
         let service = self.catalog_access();
-        let item = emby_db::repo::items::get_by_id(pool, item_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
+        let item = emby_db::repo::items::get_by_id_projected(
+            pool,
+            item_id,
+            emby_db::repo::items::MediaItemFields::ACCESS,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {item_id} not found")))?;
         let access = UserAccessContext::load(service, user_id).await?;
         require_item_row_access_with_context(service, &access, &item).await?;
         let (target_ids, content_ids): (Vec<_>, HashSet<_>) =

@@ -37,12 +37,9 @@ use emby_catalog::{
     },
 };
 use emby_core::state::MediaResourceKind;
-use emby_db::{
-    models::MediaItemRow,
-    repo::{
-        episode_catalog::{VirtualEpisode, VirtualEpisodeKind},
-        items::ItemQuery,
-    },
+use emby_db::repo::{
+    episode_catalog::{VirtualEpisode, VirtualEpisodeKind},
+    items::ItemQuery,
 };
 use emby_dto::{base_item::BaseItemDto, enums::LocationType};
 
@@ -197,8 +194,9 @@ pub async fn get_video_additional_parts(
     };
     access.apply_to_item_query(&mut query);
     query.library_ids = None;
-    query.lite_projection =
-        crate::browse::can_use_lite_projection_for(ItemProjection::Browse, q.fields.as_deref());
+    query.fields = q
+        .list_options(ItemProjection::Browse, false)
+        .media_fields(Some(&query));
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let mut part_rows = result
         .items
@@ -334,50 +332,39 @@ pub async fn get_similar_items(
     };
 
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let lite_source = access.tag_visibility_policy.is_none();
-    let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, lite_source)
+    let source_fields = emby_db::repo::items::MediaItemFields {
+        images: false,
+        tags: access.tag_visibility_policy.is_some(),
+        ..emby_db::repo::items::MediaItemFields::BASIC
+    };
+    let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, source_fields)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
     require_item_row_access_with_context(state.catalog_access(), &access, &item).await?;
 
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
-    let cache_key = if state.media_cache.has_store() {
-        crate::browse::feed_cache_key("similar-items", user_id, &access, (uid, &item.r#type, &q))?
-    } else {
-        String::new()
-    };
-    let value = state
-        .media_cache
-        .get_or_compute_user_media_read_json::<_, _, AppError>(
-            user_id,
-            &cache_key,
-            Duration::from_secs(30),
-            || async {
-                let options = q.list_options(ItemProjection::Browse, true);
-                let rows = emby_db::repo::items::get_similar_items_projected(
-                    &state.db,
-                    uid,
-                    &item.r#type,
-                    &access.visible_library_ids,
-                    access.parental_rating_limit,
-                    access.policy_tags(),
-                    access.policy_inclusive(),
-                    limit,
-                    options.can_use_lite_projection(),
-                )
-                .await?;
-                let items = options
-                    .finalize_rows(&state, rows, user_id, None, &access, None)
-                    .await?;
-                let total = items.len() as i32;
-                Ok(json!({
-                    "Items": items,
-                    "TotalRecordCount": total
-                }))
-            },
-        )
+    // The source is checked on every request. Read the projected matches and current user data together.
+    let options = q.list_options(ItemProjection::Browse, true);
+    let rows = emby_db::repo::items::get_similar_items_projected(
+        &state.db,
+        uid,
+        &item.r#type,
+        &access.visible_library_ids,
+        access.parental_rating_limit,
+        access.policy_tags(),
+        access.policy_inclusive(),
+        limit,
+        options.media_fields(None),
+    )
+    .await?;
+    let items = options
+        .finalize_rows(&state, rows, user_id, &[], &access, None)
         .await?;
-    Ok(value)
+    let total = items.len() as i32;
+    Ok(json!({
+        "Items": items,
+        "TotalRecordCount": total
+    }))
 }
 
 pub use emby_db::repo::items::TagAction;
@@ -483,10 +470,11 @@ async fn theme_owner_id(state: &Browse, id: &str, inherit_from_parent: bool) -> 
         return Ok(1);
     }
     if let Some(item_id) = parse_media_id(id)
-        && let Some(item) =
-            emby_db::repo::items::get_by_id_projected(&state.db, item_id, true).await?
+        && emby_db::repo::items::entity_id_for_version(&state.db, item_id)
+            .await?
+            .is_some()
     {
-        return Ok(item.id);
+        return Ok(item_id);
     }
     // Emby uses its default theme owner for unknown numeric values rather
     // than reporting the missing resource.

@@ -164,6 +164,22 @@ pub struct SortSpec {
 }
 
 impl SortSpec {
+    /// Mixed Items pages compare names before falling back to each source's
+    /// stable identity. Add this key before either source applies its LIMIT.
+    pub fn with_name_tiebreaker(mut self) -> Self {
+        if !self
+            .clauses
+            .iter()
+            .any(|clause| clause.key == SortKey::SortName)
+        {
+            self.clauses.push(SortClause {
+                key: SortKey::SortName,
+                direction: self.primary_direction,
+            });
+        }
+        self
+    }
+
     pub fn parse(sort_by: Option<&str>, sort_order: Option<&str>) -> Self {
         let directions: Vec<SortDirection> = sort_order
             .unwrap_or_default()

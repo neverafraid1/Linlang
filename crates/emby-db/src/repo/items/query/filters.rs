@@ -22,7 +22,7 @@ use crate::{
     orm::{alias_col_eq_any, col_in_scope},
     projections::media_item::VersionComputed,
     repo::{
-        SearchPattern, can_use_bigram_index, can_use_catalog_search_index,
+        SearchPattern, can_use_bigram_index, can_use_cjk_search_index,
         items::inherited_official_rating_sql,
         search_patterns,
         visibility::{VisibilityPolicy, excluded_tags_sql, seaorm_visibility_condition},
@@ -209,32 +209,13 @@ fn sort_key_bound_value(raw: &str, enable_pinyin_sort: bool) -> String {
 }
 
 pub(in crate::repo::items) fn item_query_can_include_series(query: &ItemQuery) -> bool {
-    if let Some(item_types) = query.item_types.as_deref() {
-        return item_types.iter().any(|item_type| item_type == "Series");
-    }
-    query
-        .item_type
-        .as_deref()
-        .is_none_or(|item_type| item_type == "Series")
+    query.can_include_type("Series")
 }
 
 pub(super) fn item_query_can_include_tv_folder(query: &ItemQuery) -> bool {
-    if let Some(item_types) = query.item_types.as_deref() {
-        return item_types
-            .iter()
-            .any(|item_type| matches!(item_type.as_str(), "Series" | "Season"));
-    }
-    if let Some(item_type) = query.item_type.as_deref() {
-        return matches!(item_type, "Series" | "Season");
-    }
-    if let Some(excluded) = query.exclude_item_types.as_deref()
-        && excluded.iter().any(|item_type| item_type == "Series")
-        && excluded.iter().any(|item_type| item_type == "Season")
-    {
-        return false;
-    }
-    true
+    query.can_include_type("Series") || query.can_include_type("Season")
 }
+
 /// Returns true when the query strictly targets top-level catalog items
 /// (`Movie` and/or `Series`), enabling PostgreSQL's partial catalog indexes
 /// that exclude 140k+ Season/Episode rows.
@@ -336,15 +317,12 @@ pub(in crate::repo::items) fn hierarchy_scope(q: &ItemQuery) -> Condition {
             if q.item_type.as_deref() == Some("Season") {
                 children(id, "Series")
             } else {
-                Expr::cust_with_values(
-                    "media_items.tv_parent_id IN (SELECT parent_entity_id FROM tv_folder_scope WHERE folder_id=$1 AND folder_type='Series')",
-                    [id],
-                )
+                item(EntityCol::TvParentId).in_subquery(crate::repo::items::series_parent_ids(id))
             }
         }))
         .add_option(
             q.parent_index_number
-                .map(|n| item(Catalog::ParentIndexNumber).eq(n)),
+                .map(|n| item(q.parent_index_column()).eq(n)),
         )
 }
 
@@ -355,7 +333,24 @@ fn scope_condition(plan: &QueryPlan<'_>) -> Condition {
             q.collection_id
                 .map(|id| Expr::col(("member", "collection_id")).eq(id)),
         )
-        .add_option(q.parent_id.map(|id| item(Catalog::ParentId).eq(id)))
+        .add_option(q.parent_id.map(|id| {
+            // The public parent prefers a browse folder, then a season, then a
+            // series. Probe the two FKs first, including the rare episode under
+            // a versionless season, and check that precedence only on candidates.
+            item(Catalog::ParentId).eq(id).and(Expr::cust_with_values(
+                "media_items.id IN (
+                    SELECT child.id FROM media_versions v
+                      JOIN media_entities child ON child.browse_parent_id = v.entity_id OR child.tv_parent_id = v.entity_id
+                     WHERE v.id = $1
+                    UNION ALL
+                    SELECT episode.id FROM media_versions v
+                      JOIN media_entities season ON season.tv_parent_id = v.entity_id
+                      JOIN media_entities episode ON episode.tv_parent_id = season.id
+                     WHERE v.id = $1 AND season.type = 'Season' AND season.primary_version_id IS NULL
+                )",
+                [id],
+            ))
+        }))
         .add(hierarchy_scope(q));
     if let Some(ids) = q
         .ids
@@ -492,7 +487,7 @@ fn build_search_condition(
                 .iter()
                 .any(|kind| matches!(kind.as_str(), "Episode" | "Season")));
     let indexed = if catalog {
-        can_use_catalog_search_index(patterns)
+        can_use_cjk_search_index(patterns)
     } else {
         can_use_bigram_index(patterns)
     };
@@ -561,11 +556,7 @@ fn name_condition(plan: &QueryPlan<'_>) -> Condition {
             q,
         ));
     }
-    let effective_sort_key_sql = if q.enable_pinyin_sort {
-        "COALESCE(NULLIF(media_items.pinyin_sort_name, ''), LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name)))"
-    } else {
-        "LOWER(COALESCE(NULLIF(BTRIM(media_items.sort_name), ''), media_items.name))"
-    };
+    let effective_sort_key_sql = super::super::sort::sort_name_sql(q.enable_pinyin_sort);
 
     if let Some(prefix) = &q.name_starts_with {
         if q.enable_pinyin_sort && prefix.trim() == "#" {
@@ -872,15 +863,34 @@ fn user_exists(alias: &'static str, uid: Uuid, predicate: &'static str) -> Expr 
     )
 }
 
-// A folder must contain at least one visible episode and no visible unplayed episode.
+// Start with folders for which this user has played a visible episode.
+// A direct episode may have no season, so discard null IDs before NOT IN.
 fn folder_played(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
     let key = if plan.entity {
         ("media_items", "primary_version_id")
     } else {
         ("version", "id")
     };
-    let mut visible = Query::select();
-    visible
+    let watched = Query::select()
+        .expr(Expr::cust(
+            "unnest(array_remove(ARRAY[watched.series_id, watched.season_id], NULL))",
+        ))
+        .from_as(UserItemData, "history")
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            "watched",
+            Expr::col(("watched", "content_id")).equals(("history", "content_id")),
+        )
+        .and_where(Expr::col(("history", "user_id")).eq(uid))
+        .and_where(Expr::cust("history.played = TRUE"))
+        .and_where(Expr::cust(
+            "watched.type = 'Episode' AND watched.primary_version_id IS NOT NULL",
+        ))
+        .cond_where(seaorm_visibility_condition("watched", visibility(plan.q)))
+        .take();
+    // Only candidates can be complete. Stop at the first visible gap.
+    let unplayed = Query::select()
         .expr(Expr::cust("1"))
         .from_as("tv_folder_scope", "scope")
         .join_as(
@@ -893,12 +903,12 @@ fn folder_played(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
             "ep.type = 'Episode' AND ep.primary_version_id IS NOT NULL",
         ))
         .and_where(Expr::col(("scope", "folder_id")).equals(key))
-        .cond_where(seaorm_visibility_condition("ep", visibility(plan.q)));
-    let exists = Expr::exists(visible.clone());
-    let unplayed = visible
+        .cond_where(seaorm_visibility_condition("ep", visibility(plan.q)))
         .and_where(user_exists("ep", uid, "user_data.played = TRUE").not())
         .take();
-    exists.and(Expr::exists(unplayed).not())
+    Expr::col(key)
+        .in_subquery(watched)
+        .and(Expr::exists(unplayed).not())
 }
 
 pub(super) fn played_condition(plan: &QueryPlan<'_>, uid: Uuid) -> Expr {
@@ -988,9 +998,8 @@ fn external_ids(parsed: ParsedExternalIds) -> Option<Expr> {
     Some(item(EntityCol::Id).in_subquery(matched))
 }
 
-// Virtual-library rules may inspect a show's episodes only within the
-// viewer's visible set. Each rule retains its own matching episode.
-fn visible_series_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
+// Both folder sort keys and virtual rules must see only permitted episodes.
+fn visible_folder_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
     Query::select()
         .from_as("tv_folder_scope", "scope")
         .join_as(
@@ -1005,14 +1014,57 @@ fn visible_series_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
             "epv",
             Expr::col(("epv", "entity_id")).equals(("ep", "id")),
         )
-        .and_where(Expr::cust(
-            "scope.folder_type = 'Series' AND ep.type = 'Episode'",
-        ))
+        .and_where(Expr::cust("ep.type = 'Episode'"))
+        .cond_where(seaorm_visibility_condition("ep", policy))
+        .take()
+}
+
+fn visible_series_versions(policy: VisibilityPolicy<'_>) -> SelectStatement {
+    visible_folder_versions(policy)
+        .and_where(Expr::cust("scope.folder_type = 'Series'"))
         .and_where(
             Expr::col(("scope", "folder_id")).equals(("media_items", EntityCol::PrimaryVersionId)),
         )
-        .cond_where(seaorm_visibility_condition("ep", policy))
         .take()
+}
+
+impl QueryPlan<'_> {
+    pub(super) fn search_runtime(&self, term: &super::SqlSortTerm) -> bool {
+        term.key == Some(super::SortKey::Runtime)
+            && self
+                .q
+                .name_contains
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            && item_query_can_include_tv_folder(self.q)
+    }
+
+    pub(super) fn sort_expression(&self, term: &super::SqlSortTerm) -> Expr {
+        if term.key == Some(super::SortKey::IsPlayed)
+            && item_query_can_include_tv_folder(self.q)
+            && let Some(uid) = self.q.user_id
+        {
+            // Match the folder's visible episode counts before slicing either
+            // a plain catalog page or a page merged with person profiles.
+            return Expr::case(played_condition(self, uid), 0).finally(1).into();
+        }
+        if !self.search_runtime(term) {
+            return Expr::cust(term.expr.clone());
+        }
+        // Search exposes get_tv_folder_avg_runtimes when a folder has no
+        // stored runtime. Compute that same key before OFFSET and LIMIT.
+        let average = visible_folder_versions(visibility(self.q))
+            .expr(Expr::cust("AVG(epv.run_time_ticks)::BIGINT"))
+            .and_where(Expr::cust("media_items.type IN ('Series', 'Season')"))
+            .and_where(Expr::col(("scope", "folder_type")).equals(("media_items", "type")))
+            .and_where(Expr::col(("scope", "folder_id")).equals(("version", "id")))
+            .take();
+        Func::coalesce([
+            Expr::col(("version", "run_time_ticks")),
+            Expr::SubQuery(None, Box::new(average.into())),
+        ])
+        .into()
+    }
 }
 
 fn effective_runtime_ticks(policy: VisibilityPolicy<'_>) -> Expr {

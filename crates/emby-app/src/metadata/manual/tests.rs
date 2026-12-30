@@ -1,11 +1,45 @@
 use super::*;
 use super::{refresh::refresh_is_recursive, remote_images::*, search::*};
+use emby_dto::admin::IdentificationPreview;
 use emby_scraping::identify::{
     ManualProviderIds, include_bangumi_in_scrape_options, is_bangumi_search_result,
     series_search_ids_for_child_fields,
 };
 use emby_scraping::refresh::{DirCompanionCache, companion_metadata_files_cached};
 use emby_scraping::search::select_remote_search_indices;
+use std::path::Path;
+
+#[test]
+fn preview_keeps_parsed_coordinates_separate_from_the_binding_target() -> serde_json::Result<()> {
+    let mut preview: IdentificationPreview = serde_json::from_value(json!({
+        "Id": "42", "Type": "Episode", "Name": "Edited",
+        "ProductionYear": 2026, "ParentIndexNumber": 2, "IndexNumber": 8,
+        "ProviderIds": {}, "LockData": false, "LockedFields": ["ProductionYear"]
+    }))?;
+    read_filename_evidence(
+        &mut preview,
+        Path::new("/tv/Example (2021)/Season 01/03.mkv"),
+    );
+    assert_eq!(preview.file_name.as_deref(), Some("03.mkv"));
+    assert_eq!(
+        (
+            preview.parsed_year,
+            preview.parsed_season,
+            preview.parsed_episode
+        ),
+        (Some(2021), Some(1), Some(3))
+    );
+    assert_eq!(
+        (
+            preview.production_year,
+            preview.parent_index_number,
+            preview.index_number
+        ),
+        (Some(2026), Some(2), Some(8))
+    );
+    assert_eq!(preview.locked_fields, ["ProductionYear"]);
+    Ok(())
+}
 
 #[tokio::test]
 async fn manual_refresh_shares_movie_companions_only_across_versions() -> AppResult<()> {

@@ -200,6 +200,23 @@ impl Fixture {
             .await
     }
 
+    async fn limited_clients(&self) -> (String, String) {
+        let phone = self
+            .restricted_user("limited", json!({"SimultaneousStreamLimit": 1}))
+            .await;
+        let tv = self.app.authenticate_token("limited", "tv").await;
+        assert_ne!(phone, tv);
+        (phone, tv)
+    }
+
+    async fn stop(&self, token: &str, play_session: &str) {
+        let request = self
+            .app
+            .post_auth("/Sessions/Playing/Stopped", token)
+            .json(&json!({"ItemId": self.id.to_string(), "PlaySessionId": play_session}));
+        send(request, StatusCode::NO_CONTENT).await;
+    }
+
     async fn configure(&self, patch: Value) -> Value {
         json_ok(self.app.post_auth(CONFIG, &self.admin).json(&patch)).await
     }
@@ -515,6 +532,271 @@ async fn wan_direct_play_redirects_ranges_and_suppresses_session_prefetch() {
         assert_redirect(f.stream(WAN)).await;
         assert_redirect(f.stream(WAN).header(header::RANGE, "bytes=8-")).await;
         assert_eq!(f.resolver.count(), 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn stream_limit_shares_ranges_and_checks_redirects_before_resolution() {
+    with_app(|f| async move {
+        f.enable().await;
+        let (phone, tv) = f.limited_clients().await;
+        let stream = f.stream_path();
+        let file = format!("/Items/{}/File", f.id);
+
+        // Neither a probe nor an unsatisfiable range starts playback.
+        send(f.request(Method::HEAD, &stream, &tv, WAN), StatusCode::OK).await;
+        send(
+            f.request(Method::GET, &stream, &tv, LAN)
+                .header(header::RANGE, "bytes=999-"),
+            StatusCode::RANGE_NOT_SATISFIABLE,
+        )
+        .await;
+        for offset in [0, 8] {
+            let range = f
+                .request(Method::GET, &stream, &phone, LAN)
+                .header(header::CONNECTION, "close")
+                .header(header::RANGE, format!("bytes={offset}-"));
+            let response = send(range, StatusCode::PARTIAL_CONTENT).await;
+            assert_eq!(response.bytes().await.unwrap().as_ref(), &MEDIA[offset..]);
+        }
+        // A second login using the same client-supplied PlaySessionId is distinct.
+        for path in [&stream, &file] {
+            send(
+                f.request(Method::GET, path, &tv, WAN),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        }
+        assert_eq!(f.resolver.count(), 0);
+        assert_local(f.stream(LAN)).await; // A different account remains independent.
+
+        let start = f
+            .app
+            .post_auth("/Sessions/Playing", &phone)
+            .json(&json!({"ItemId": f.id.to_string(), "PlaySessionId": "ps-1"}));
+        send(start, StatusCode::NO_CONTENT).await;
+        let paused = f
+            .app
+            .post_auth("/Sessions/Playing/Progress", &phone)
+            .json(&json!({"PlaySessionId": "ps-1", "IsPaused": true}));
+        send(paused, StatusCode::NO_CONTENT).await;
+        f.stop(&phone, "older").await;
+        send(
+            f.request(Method::GET, &stream, &tv, WAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(f.resolver.count(), 0);
+        f.stop(&phone, "ps-1").await;
+
+        // The redirect alone occupies the slot, even before a Playing report.
+        assert_redirect(f.request(Method::GET, &stream, &tv, WAN)).await;
+        assert_redirect(f.request(Method::GET, &stream, &tv, WAN)).await;
+        assert_eq!(f.resolver.count(), 1);
+        send(
+            f.request(Method::GET, &file, &phone, LAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        let stop = |id| {
+            f.app
+                .post_auth("/Sessions/Playing/Stopped", &tv)
+                .json(&json!({"PlaySessionId":id}))
+        };
+        send(stop("wrong"), StatusCode::NO_CONTENT).await;
+        send(
+            f.request(Method::GET, &file, &phone, LAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        send(stop("ps-1"), StatusCode::NO_CONTENT).await;
+        assert_local(f.request(Method::GET, &file, &phone, LAN)).await;
+        send(
+            f.request(Method::GET, &stream, &tv, WAN),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    })
+    .await;
+}
+
+async fn prepare_clip_with_attachment(f: &Fixture) {
+    let guide = f.dir.path().join("guide.txt");
+    let contents = b"Linlang MKV attachment data";
+    tokio::fs::write(&guide, contents).await.unwrap();
+    let clip = emby_media::process::extraction_command(&f.app.state.config.ffmpeg_path)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=128x96:r=12:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg("-attach")
+        .arg(&guide)
+        .args(["-metadata:s:t:0", "mimetype=text/plain"])
+        .arg(&f.path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        clip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clip.stderr)
+    );
+    items::update_media_info(
+        &f.pool,
+        f.id,
+        &json!([]),
+        &json!([
+            {"Index":0,"Type":"Video","Codec":"h264"},
+            {"Index":1,"Type":"Audio","Codec":"pcm_s16le"},
+            {"Index":2,"Type":"Attachment","Title":"guide.txt","IsExternal":false,"Path":f.path}
+        ]),
+        Some("h264"),
+        Some("pcm_s16le"),
+        Some(128),
+        Some(96),
+        Some(12.0),
+        Some("mkv"),
+        Some(tokio::fs::metadata(&f.path).await.unwrap().len() as i64),
+        Some(10_000_000),
+    )
+    .await
+    .unwrap();
+    f.app.state.media_cache.invalidate_media_read_cache().await;
+    // The internal track carries the MKV path. It must never serve the whole movie.
+    let attachment = |index| {
+        let url = format!(
+            "/Videos/{0}/mediasource_{0}/Attachments/{index}/Stream",
+            f.id
+        );
+        f.app.get_auth(&url, &f.viewer)
+    };
+    send(attachment(2), StatusCode::NOT_FOUND).await;
+    send(
+        f.app
+            .post_auth("/System/Configuration", &f.admin)
+            .json(&json!({"EnableOnTheFlyAttachmentExtraction": true})),
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    // FFmpeg can dump video codec data for an arbitrary absolute index.
+    send(attachment(0), StatusCode::NOT_FOUND).await;
+    let response = send(attachment(2), StatusCode::OK).await;
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        r#"attachment; filename="guide.txt""#
+    );
+    assert_eq!(response.bytes().await.unwrap().as_ref(), contents);
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL test database and FFmpeg"]
+async fn stream_limit_covers_hls_reuse_segments_and_progressive_transcoding() {
+    with_app(|f| async move {
+        let (phone, tv) = f.limited_clients().await;
+        let base = format!("/Videos/{}", f.id);
+        let playlist = format!("{base}/main.m3u8?VideoCodec=copy&AudioCodec=aac&PlaySessionId=hls");
+        let progressive =
+            format!("{base}/stream.ts?VideoCodec=copy&AudioCodec=aac&PlaySessionId=pipe");
+        let other = format!("{base}/live.m3u8?PlaySessionId=second");
+        // The original fixture contains invalid media. A failed HLS launch must
+        // leave the other login free to play a valid file.
+        send(f.app.get_auth(&other, &tv), StatusCode::SERVICE_UNAVAILABLE).await;
+        let empty = send(f.app.get_auth(&progressive, &tv), StatusCode::OK).await;
+        assert!(empty.bytes().await.unwrap().is_empty());
+        prepare_clip_with_attachment(&f).await;
+        let manifest = send(f.app.get_auth(&playlist, &phone), StatusCode::OK)
+            .await
+            .text()
+            .await
+            .unwrap();
+        let segment = manifest
+            .lines()
+            .find(|line| line.starts_with("hls1/"))
+            .unwrap();
+        for url in [&playlist, &playlist.replace("main.m3u8", "live.m3u8")] {
+            let refreshed = send(f.app.get_auth(url, &phone), StatusCode::OK)
+                .await
+                .text()
+                .await
+                .unwrap();
+            assert!(refreshed.lines().any(|line| line == segment));
+        }
+        // Use each login's own token when requesting the retained segment.
+        let segment = format!("{base}/{}", segment.split('?').next().unwrap());
+        let response = send(f.app.get_auth(&segment, &phone), StatusCode::OK).await;
+        let bytes = response.bytes().await.unwrap();
+        assert!(!bytes.is_empty());
+        let alias = segment.replace("/hls1/", "/hls/");
+        let head = send(f.request(Method::HEAD, &alias, &phone, LAN), StatusCode::OK).await;
+        assert_eq!(
+            head.headers()[header::CONTENT_LENGTH],
+            bytes.len().to_string()
+        );
+        assert!(head.bytes().await.unwrap().is_empty());
+        let file = segment.rsplit('/').next().unwrap();
+        let stem = file.strip_suffix(".ts").unwrap();
+        for path in [alias, format!("{base}/{stem}/stream.ts")] {
+            let response = send(f.app.get_auth(&path, &phone), StatusCode::OK).await;
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "video/mp2t");
+            assert_eq!(response.bytes().await.unwrap(), bytes);
+        }
+        // The current encoder emits TS. The compatibility route may also
+        // serve an existing ADTS segment owned by this session.
+        let aac = format!("{base}/{stem}/stream.aac");
+        send(f.app.get_auth(&aac, &phone), StatusCode::NOT_FOUND).await;
+        let user = users::get_by_name(&f.pool, "limited")
+            .await
+            .unwrap()
+            .unwrap();
+        let ts = f
+            .app
+            .transcode_manager
+            .resolve_hls_segment(&f.id.to_string(), &user.id.to_string(), file)
+            .await
+            .unwrap()
+            .unwrap();
+        let audio = ts.with_extension("aac");
+        let output = emby_media::process::extraction_command(&f.app.state.config.ffmpeg_path)
+            .arg("-i")
+            .arg(&ts)
+            .args(["-map", "0:a:0", "-c:a", "copy", "-f", "adts"])
+            .arg(&audio)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = tokio::fs::read(&audio).await.unwrap();
+        assert!(!expected.is_empty());
+        let response = send(f.app.get_auth(&aac, &phone), StatusCode::OK).await;
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/aac");
+        assert_eq!(response.bytes().await.unwrap(), expected);
+        for path in [&segment, &aac, &progressive, &other] {
+            send(f.app.get_auth(path, &tv), StatusCode::FORBIDDEN).await;
+        }
+        f.stop(&phone, "hls").await;
+        let response = send(f.app.get_auth(&progressive, &tv), StatusCode::OK).await;
+        assert!(!response.bytes().await.unwrap().is_empty());
+        send(f.app.get_auth(&playlist, &phone), StatusCode::FORBIDDEN).await;
+        f.stop(&tv, "pipe").await;
+        send(f.app.get_auth(&f.stream_path(), &phone), StatusCode::OK).await;
     })
     .await;
 }

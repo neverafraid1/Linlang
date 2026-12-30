@@ -366,18 +366,22 @@ mod tests {
         let expected = include_str!("registered_api_routes.txt");
         let actual = format!("{}\n", REGISTERED_API_ROUTES.join("\n"));
         assert_eq!(actual, expected);
-        assert_eq!(REGISTERED_API_ROUTES.len(), 376);
+        assert_eq!(REGISTERED_API_ROUTES.len(), 377);
         assert_eq!(
             REGISTERED_API_ROUTES
                 .iter()
                 .filter(|p| p.starts_with("/Linlang/"))
                 .count(),
-            54
+            55
         );
     }
 
     #[test]
     fn canonicalizes_case_insensitive_routes_and_trailing_slashes() {
+        assert_eq!(
+            canonicalize_emby_path("/emby/linlang/system/health/"),
+            "/emby/Linlang/System/Health"
+        );
         assert_eq!(
             canonicalize_emby_path("/Users/authenticatebyname"),
             "/Users/AuthenticateByName"

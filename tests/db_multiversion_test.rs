@@ -93,24 +93,40 @@ async fn multi_version_user_state_filters_and_counts_use_entity_level() {
     m1_v1_in.path = Some(format!("/tmp/mv-filter-lib/m1-{suffix}-1080p.mkv"));
     m1_v1_in.source_group = Some(format!("group-m1-{suffix}"));
     m1_v1_in.run_time_ticks = Some(72_000_000_000);
-    let m1_v1 = emby_db::repo::items::insert(&pool, &m1_v1_in)
-        .await
-        .unwrap();
-
     let mut m1_v2_in = empty_media_insert(format!("Watched Fav Movie {suffix}"), "Movie", lib_id);
     m1_v2_in.path = Some(format!("/tmp/mv-filter-lib/m1-{suffix}-4k.mkv"));
     m1_v2_in.source_group = Some(format!("group-m1-{suffix}"));
     m1_v2_in.run_time_ticks = Some(72_000_000_000);
-    let m1_v2 = emby_db::repo::items::insert(&pool, &m1_v2_in)
-        .await
-        .unwrap();
 
     // Movie 2: 2 versions (V3 primary, V4 secondary), marked Resumable on V3 (not played, not favorite)
     let mut m2_v1_in = empty_media_insert(format!("Resumable Movie {suffix}"), "Movie", lib_id);
     m2_v1_in.path = Some(format!("/tmp/mv-filter-lib/m2-{suffix}-1080p.mkv"));
     m2_v1_in.source_group = Some(format!("group-m2-{suffix}"));
     m2_v1_in.run_time_ticks = Some(72_000_000_000);
-    let m2_v1 = emby_db::repo::items::insert(&pool, &m2_v1_in)
+
+    use emby_db::repo::items::insert_independent_scan_files;
+    // Files in a shared source group require version membership resolution.
+    assert!(
+        insert_independent_scan_files(&pool, &[&m1_v1_in, &m1_v2_in])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let files = [&m1_v1_in, &m2_v1_in];
+    let inserted = insert_independent_scan_files(&pool, &files)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(inserted[0].1, inserted[1].1);
+    let (m1_v1, m2_v1) = (inserted[0].0, inserted[1].0);
+    // Even a single occupied group rules out inserting all-new owners.
+    assert!(
+        insert_independent_scan_files(&pool, &files)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let m1_v2 = emby_db::repo::items::insert(&pool, &m1_v2_in)
         .await
         .unwrap();
 
@@ -1908,6 +1924,121 @@ async fn concurrent_target_claim_rolls_back_entire_directory_rename() {
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> anyhow::Result<()> {
+    use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
+    use anyhow::Context;
+    use emby_db::repo::{items, items::MediaItemUpdate, libraries};
+
+    let pool = test_pool().await;
+    let suffix = Uuid::new_v4().to_string();
+    let library = insert_test_library(&pool, &suffix, "mixed").await;
+    let old =
+        json!({"Tmdb": unique_tmdb_id().to_string(), "Imdb": format!("tt{}", unique_tmdb_id())});
+    let mut movie = empty_media_insert("Film".into(), "Movie", library);
+    movie.provider_ids = old.clone();
+    movie.source_group = Some("first".into());
+    movie.production_year = Some(2022);
+    movie.extra_data = json!({"ParsedName": "Film"});
+    movie.tmdb_collection_id = Some("731".into());
+    movie.tmdb_collection_name = Some("Old collection".into());
+    let (first, original, _) = items::insert_with_status(&pool, &movie).await?;
+    movie.path = Some(format!("/{suffix}/first/Film-4k.mkv"));
+    let sibling = items::insert(&pool, &movie).await?;
+    movie.source_group = Some("other".into());
+    movie.path = Some(format!("/{suffix}/other/Film.mkv"));
+    let other = items::insert(&pool, &movie).await?;
+
+    let binding = |ids: Value| MediaItemUpdate {
+        provider_ids: Some(ids),
+        replace_provider_ids: true,
+        ..Default::default()
+    };
+    for ids in [json!({}), json!({"TmdbSeries": "123"})] {
+        assert!(matches!(
+            binding(ids).bind_scraped(&pool, first, true).await,
+            Err(emby_db::DbError::ValidationError(_))
+        ));
+    }
+    // Confirming the same work must preserve aliases of other presentations.
+    binding(json!({"Tmdb": old["Tmdb"]}))
+        .bind_scraped(&pool, first, true)
+        .await?;
+    let new = json!({"Tmdb": unique_tmdb_id().to_string()});
+    // A PG check constraint fails after the provisional split and binding.
+    let invalid = MediaItemUpdate {
+        locked_fields: Some(json!([42])),
+        ..binding(new.clone())
+    };
+    let error = invalid
+        .bind_scraped(&pool, first, true)
+        .await
+        .err()
+        .context("invalid field locks")?;
+    assert_eq!(error.sqlstate_code().as_deref(), Some("23514"));
+    let before = items::get_by_id(&pool, first).await?.context("source")?;
+    assert_eq!(before.entity_id, original);
+    assert_eq!(before.provider_ids, old);
+    assert_eq!(before.tmdb_collection_id, movie.tmdb_collection_id);
+
+    let rebound = binding(new.clone())
+        .bind_scraped(&pool, first, true)
+        .await?;
+    assert_ne!(rebound.entity_id, original);
+    let peer = items::get_by_id(&pool, sibling).await?.context("sibling")?;
+    assert_eq!(peer.entity_id, rebound.entity_id);
+    assert_eq!(peer.presentation_id, before.presentation_id);
+    assert_eq!(peer.provider_ids, new);
+    assert_eq!(peer.production_year, movie.production_year);
+    assert_eq!(peer.extra_data["ParsedName"], "Film");
+    assert_eq!(peer.tmdb_collection_id, None);
+    assert_eq!(
+        items::get_provider_ids_for_version(&pool, other).await?,
+        Some(old)
+    );
+    // A new provider need not conflict with a previous one to reset a stale collection.
+    binding(json!({"Tvdb": unique_tmdb_id().to_string()}))
+        .bind_scraped(&pool, other, true)
+        .await?;
+    let moved = items::get_by_id(&pool, other).await?.context("other")?;
+    assert_eq!(moved.entity_id, original);
+    assert_eq!(
+        (moved.tmdb_collection_id, moved.tmdb_collection_name),
+        (None, None)
+    );
+
+    let (show, children) = insert_test_series_and_episodes(
+        &pool,
+        library,
+        &suffix,
+        unique_tmdb_id(),
+        100,
+        &[(1, 1, "locked"), (1, 2, "free")],
+    )
+    .await;
+    let child_ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+    let lock = MediaItemUpdate {
+        locked_fields: Some(json!(["Overview"])),
+        ..binding(child_ids.clone())
+    };
+    items::update_metadata(&pool, children[0], &lock).await?;
+    assert_eq!(
+        items::apply_manual_identification(&pool, children[0], &new).await?,
+        None
+    );
+    assert_eq!(
+        items::apply_manual_identification(&pool, show, &new).await?,
+        Some((show, vec![children[1]]))
+    );
+    assert_eq!(
+        items::get_provider_ids_for_version(&pool, children[0]).await?,
+        Some(child_ids)
+    );
+    libraries::delete(&pool, library).await?;
+    Ok(())
 }
 
 #[tokio::test]

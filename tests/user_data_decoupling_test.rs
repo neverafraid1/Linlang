@@ -1965,6 +1965,13 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
     ep_in.index_number = Some(1);
     ep_in.path = Some(format!("/tmp/reid-a/{suffix}/Show/S01E01.mkv"));
     let ep_id = emby_db::repo::items::insert(&pool, &ep_in).await.unwrap();
+    let mut episodes = vec![ep_id];
+    for number in 2..=4 {
+        ep_in.name = format!("Episode {number}");
+        ep_in.index_number = Some(number);
+        ep_in.path = Some(format!("/tmp/reid-a/{suffix}/Show/S01E{number:02}.mkv"));
+        episodes.push(emby_db::repo::items::insert(&pool, &ep_in).await.unwrap());
+    }
     emby_db::repo::items::update_metadata(
         &pool,
         ep_id,
@@ -2005,8 +2012,11 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
     .unwrap();
 
     // Direct DB re-identification of Series A -> B while Episode STILL holds stale `TmdbSeries = A`!
+    let capture = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(pool.connect_options().as_ref().clone());
     emby_db::repo::items::update_metadata(
-        &pool,
+        &capture,
         ser_id,
         &emby_db::repo::items::MediaItemUpdate {
             provider_ids: Some(json!({ "Tmdb": series_b_tmdb })),
@@ -2016,6 +2026,35 @@ async fn series_reidentify_with_stale_tmdb_series_and_safe_merge_semantics() {
     )
     .await
     .unwrap();
+    let allocations: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(custom_plans + generic_plans), 0)::bigint
+         FROM pg_prepared_statements WHERE statement ILIKE 'INSERT INTO %content_identities%'",
+    )
+    .fetch_one(&capture)
+    .await
+    .unwrap();
+    assert_eq!(
+        allocations, 3,
+        "one INSERT each for Series, Season, Episode"
+    );
+    capture.close().await;
+    let assigned: Vec<String> = sqlx::query_scalar(
+        "SELECT k.data_key FROM media_versions v
+         JOIN media_entities e ON e.id = v.entity_id
+         JOIN content_keys k ON k.content_id = e.content_id
+         WHERE v.id = ANY($1) AND k.data_key LIKE 'episode:tmdb:%'
+         ORDER BY array_position($1::bigint[], v.id)",
+    )
+    .bind(&episodes)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        assigned,
+        (1..=4)
+            .map(|n| format!("episode:tmdb:{series_b_tmdb}:s1:e{n}"))
+            .collect::<Vec<_>>()
+    );
 
     assert!(
         emby_db::repo::playstate::get(&pool, user_id, ep_id)

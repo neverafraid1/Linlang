@@ -9,6 +9,7 @@ pub mod cover_generator;
 pub mod direct_link;
 pub mod enhancements;
 pub mod external_lists;
+pub mod health;
 pub mod import_emby;
 pub mod metadata_issues;
 pub mod playback_stats;
@@ -23,6 +24,7 @@ pub use cover_generator::*;
 pub use direct_link::*;
 pub use enhancements::*;
 pub use external_lists::*;
+pub use health::*;
 pub use import_emby::*;
 pub use metadata_issues::*;
 pub use playback_stats::*;
@@ -104,6 +106,7 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         };
     }
     export!(
+        SystemHealthReport,
         EmbyMigrationPreviewRequest,
         EmbyMigrationPreview,
         EmbyMigrationRequest,
@@ -150,6 +153,7 @@ fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
         UserNotificationInfo,
         WebhookTestResult,
         WebhookDeliveryRecord,
+        IdentificationPreview,
         MetadataIssueFilter,
         MetadataScrapeStatus,
         MetadataIssueQuery,

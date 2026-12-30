@@ -101,10 +101,18 @@ mod tests {
 
         // A concurrent probe fails after the opening health check and discovery.
         record_mount_failure(&protection, &root);
-        let complete = scan
-            .finish_catalog(&ingestion.scanned_paths, &mut ingestion.changes, false)
-            .await?;
-        assert!(!complete);
+        for traversal_failed in [false, true] {
+            let failure = scan
+                .finish_catalog(
+                    &ingestion.scanned_paths,
+                    &mut ingestion.changes,
+                    traversal_failed,
+                )
+                .await
+                .unwrap_err();
+            assert!(failure.is::<emby_library::reconcile::MountUnavailable>());
+            assert!(failure.to_string().contains("backoff"), "{failure}");
+        }
         assert!(
             libraries::get_by_id(&state.db, library_id)
                 .await?

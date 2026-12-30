@@ -39,6 +39,246 @@ async fn test_system_configuration_requires_auth() {
     assert_eq!(resp.status(), 401);
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn admin_health_reports_failures_without_mutating_rules() {
+    use emby_db::repo::{collections, items, libraries, tasks};
+    use serde_json::{Value, json};
+
+    const HEALTH: &str = "/Linlang/System/Health";
+    crate::common::with_isolated_app(|app, pool| async move {
+        let (admin_id, admin, _) = app.create_and_login_user(&pool, "admin", true).await;
+        let (_, viewer, _) = app.create_and_login_user(&pool, "viewer", false).await;
+        assert_eq!(app.get(HEALTH).send().await.unwrap().status(), 401);
+        assert_eq!(app.get_auth(HEALTH, &viewer).send().await.unwrap().status(), 403);
+
+        let config = &app.state.config;
+        for path in [&config.config_dir, &config.cache_dir, &config.transcode_dir] {
+            tokio::fs::create_dir_all(path).await.unwrap();
+        }
+        let root = tempfile::tempdir().unwrap();
+        let library = libraries::insert(
+            &pool,
+            "Movies",
+            "movies",
+            &json!([root.path()]),
+            &json!({"LinlangMountSentinelFile": ".mounted"}),
+        )
+        .await
+        .unwrap();
+        let mut film = crate::common::empty_media_insert("Boundary".into(), "Movie", library);
+        film.path = Some(root.path().join("Boundary.mkv").to_str().unwrap().into());
+        film.community_rating = Some(9.9);
+        let movie = items::insert(&pool, &film).await.unwrap();
+        let create = async |name: &str| {
+            let response = app.post_auth("/Linlang/VirtualLibraries", &admin)
+                .json(&json!({
+                    "Name": name, "CollectionType": "movies", "OutputMode": "collection",
+                    "Config": {"SourceLibraryIds": [library.to_string()], "MaxCommunityRating": 9.9}
+                }))
+                .send().await.unwrap();
+            assert_eq!(response.status(), 201);
+            let created: Value = response.json().await.unwrap();
+            assert_eq!(created["MatchedCount"], 1);
+            created["Id"].as_str().unwrap().parse::<i64>().unwrap()
+        };
+        let good = create("Valid rule").await;
+        let bad = create("Damaged rule").await;
+        let report = async || {
+            let response = app.get_auth(HEALTH, &admin).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let result: Value = response.json().await.unwrap();
+            result["Items"].as_array().unwrap().clone()
+        };
+        let initial = report().await;
+        for (kind, status) in [("Tmdb", "Skipped"), ("Mount", "Error"), ("Database", "Ok")] {
+            assert!(initial.iter().any(|row| row["Kind"] == kind && row["Status"] == status), "{initial:?}");
+        }
+        let cache = if std::env::var_os("LINLANG_TEST_REDIS_URL").is_some() { "Ok" } else { "Skipped" };
+        assert!(initial.iter().any(|row| row["Kind"] == "Cache" && row["Status"] == cache));
+        assert!(!initial.iter().any(|row| row["Kind"] == "SmartCollection" && row["Status"] == "Error"));
+        assert!(!root.path().join(".mounted").exists());
+        tokio::fs::write(root.path().join(".mounted"), b"ready").await.unwrap();
+
+        sqlx::query("UPDATE smart_collections SET config = $1 WHERE collection_id = $2")
+            .bind(json!({"Mode":"rules","SourceLibraryIds":"private-invalid-value"}))
+            .bind(bad)
+            .execute(&pool).await.unwrap();
+        let rules = async || {
+            sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT collection_id, config::text, xmin::text FROM smart_collections ORDER BY collection_id"
+            ).fetch_all(&pool).await.unwrap()
+        };
+        let before = rules().await;
+        let task = tasks::get_by_key(&pool, "RefreshLibrary").await.unwrap().unwrap();
+        let reason = "catalog-sync-failed";
+        tasks::set_last_execution_result_for_test(&pool, &task.id, json!({
+            "Id": task.id, "Name": task.name, "Key": task.key,
+            "Status": "Failed", "ErrorMessage": format!("{reason} https://example.invalid/?api_key=unpublished-key")
+        })).await.unwrap();
+        let other = tasks::list(&pool, None).await.unwrap().into_iter()
+            .find(|row| row.id != task.id).unwrap();
+        sqlx::query("UPDATE scheduled_tasks SET triggers = $1 WHERE id = $2")
+            .bind(json!([{"Type":"UnknownSchedule"}])).bind(&other.id)
+            .execute(&pool).await.unwrap();
+        tokio::fs::remove_dir(&config.transcode_dir).await.unwrap();
+
+        // Exercise a failed provider without sending any credentials outside the fixture.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, mut requests) = tokio::sync::mpsc::channel(1);
+        let mock = axum::Router::new().route(
+            "/3/configuration",
+            axum::routing::get(move |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+                seen.try_send(()).unwrap();
+                if headers.get("authorization").is_some_and(|value| value == "Bearer eyJ-health-key") {
+                    return (axum::http::StatusCode::OK, r#"{"images":{"secure_base_url":"https://example.invalid/"}}"#);
+                }
+                assert_eq!(uri.query(), Some("api_key=test-health-api-key"));
+                (axum::http::StatusCode::SERVICE_UNAVAILABLE, "private-provider-body")
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        {
+            let mut runtime = app.state.runtime_config.write().await;
+            runtime.tmdb_api_base_override = Some(base);
+            runtime.tmdb_api_key = Some("test-health-api-key".into());
+        }
+        let ping = app.get("/System/Ping").send().await.unwrap();
+        assert_eq!(ping.status(), 200);
+        assert!(requests.try_recv().is_err());
+        let result = report().await;
+        requests.try_recv().unwrap();
+        app.state.runtime_config.write().await.tmdb_api_key = Some("eyJ-health-key".into());
+        let recovered = report().await;
+        requests.try_recv().unwrap();
+        assert!(recovered.iter().any(|row| row["Kind"] == "Tmdb" && row["Status"] == "Ok"));
+        server.abort();
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("test-health-api-key"));
+        assert!(!serialized.contains("private-provider-body"));
+        assert!(result.iter().any(|row| row["Kind"] == "Tmdb" && row["Message"].as_str().unwrap().contains("503")));
+        assert!(!serialized.contains("private-invalid-value"));
+        assert!(!serialized.contains("unpublished-key"));
+        for (kind, status) in [("Tmdb", "Error"), ("Mount", "Ok"), ("Database", "Ok"), ("Directory", "Ok")] {
+            assert!(result.iter().any(|row| row["Kind"] == kind && row["Status"] == status), "{result:?}");
+        }
+        assert!(result.iter().any(|row| row["Kind"] == "Directory" && row["Status"] == "Error"));
+        assert!(!config.transcode_dir.exists());
+        for tool in ["ffmpeg", "ffprobe"] {
+            let executable = result.iter().find(|row| row["Kind"] == "Probe" && row["Name"] == tool).unwrap();
+            assert_eq!(executable["Status"], "Ok", "{executable}");
+        }
+        let failed = result.iter().find(|row| row["Kind"] == "Task" && row["Id"] == task.id).unwrap();
+        assert_eq!(failed["Status"], "Error");
+        assert!(failed["Message"].as_str().unwrap().contains(reason));
+        let invalid = result.iter().find(|row| row["Kind"] == "Task" && row["Name"] == other.name).unwrap();
+        assert_eq!(invalid["Status"], "Error");
+        assert!(invalid.get("Id").is_none());
+        let task_detail = app.get_auth(&format!("/ScheduledTasks/{}", task.id), &admin).send().await.unwrap();
+        assert_eq!(task_detail.status(), 200);
+        let mut affected = result.iter().filter(|row| row["Kind"] == "SmartCollection" && row["Status"] == "Error");
+        let damaged = affected.next().unwrap();
+        assert_eq!(damaged["Id"], bad.to_string());
+        assert!(damaged["Name"].as_str().unwrap().contains("Damaged rule"));
+        assert!(damaged["Message"].as_str().unwrap().contains("SourceLibraryIds"));
+        assert!(affected.next().is_none());
+
+        let detail = app.get_auth(&format!("/Users/{admin_id}/Items/{bad}"), &admin).send().await.unwrap();
+        assert_eq!(detail.status(), 200);
+        let box_set: Value = detail.json().await.unwrap();
+        assert_eq!(box_set["Type"], "BoxSet");
+        assert_eq!(box_set["Id"], bad.to_string());
+        assert_eq!(rules().await, before);
+        for id in [good, bad] {
+            assert_eq!(collections::get_item_ids(&pool, id).await.unwrap(), [movie]);
+        }
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn full_scan_reports_offline_mount_and_acknowledges_only_healthy_libraries() {
+    use emby_app::indexing::run_library_scan;
+    use emby_db::repo::{items, libraries, settings};
+    use serde_json::{Value, json};
+
+    const INTERRUPTED: &str = "indexing.interrupted_libraries";
+    crate::common::with_isolated_app(|app, pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let add_library = async |name: &str| {
+            let root = dir.path().join(name);
+            tokio::fs::create_dir(&root).await.unwrap();
+            tokio::fs::write(root.join("Arrival (2016).mkv"), b"fixture")
+                .await
+                .unwrap();
+            libraries::insert(
+                &pool,
+                name,
+                "movies",
+                &json!([root]),
+                &json!({"LinlangMountSentinelFile": ".ready"}),
+            )
+            .await
+            .unwrap()
+        };
+        // The offline library sorts first in the scheduled full-scan work list.
+        let offline = add_library("A").await;
+        let healthy = add_library("B").await;
+        tokio::fs::write(dir.path().join("B/.ready"), b"ok")
+            .await
+            .unwrap();
+        let plan = json!({(offline.to_string()): [], (healthy.to_string()): []});
+        settings::set(&pool, INTERRUPTED, &plan.to_string())
+            .await
+            .unwrap();
+        let pending = async || {
+            let raw = settings::get(&pool, INTERRUPTED).await.unwrap().unwrap();
+            serde_json::from_str::<Value>(&raw).unwrap()
+        };
+        let indexer = app.state.indexer();
+        let scan = |cancel| run_library_scan(&indexer, None, None, true, false, cancel, None);
+        let (_stop, cancelled) = tokio::sync::watch::channel(true);
+        scan(Some(cancelled)).await.unwrap();
+        assert_eq!(pending().await, plan);
+
+        let failure = scan(None).await.unwrap_err().to_string();
+        assert!(
+            failure.contains("Library 'A'") && failure.contains(".ready"),
+            "{failure}"
+        );
+        assert_eq!(
+            items::count_library_physical_versions(&pool, offline)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            items::count_library_physical_versions(&pool, healthy)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(pending().await, json!({(offline.to_string()): []}));
+
+        tokio::fs::write(dir.path().join("A/.ready"), b"ok")
+            .await
+            .unwrap();
+        scan(None).await.unwrap();
+        assert_eq!(pending().await, json!({}));
+        for id in [offline, healthy] {
+            assert_eq!(
+                items::count_library_physical_versions(&pool, id)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+    })
+    .await;
+}
+
 /// GET /ScheduledTasks — requires auth → 401 without token
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
@@ -133,6 +373,17 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
     let user_token = app
         .authenticate_token(&user_name, &format!("dev-m11-usr-{suffix}"))
         .await;
+
+    // Only the in-process supervisor receives these commands.
+    use emby_app::types::ServerControl;
+    for (path, action) in [
+        ("/System/Restart", ServerControl::Restart),
+        ("/System/Shutdown", ServerControl::Shutdown),
+    ] {
+        let response = app.post_auth(path, &admin_token).send().await.unwrap();
+        assert_eq!(response.status(), 204);
+        assert_eq!(*app.control_rx.borrow(), action);
+    }
 
     // Bug #6: Unauthenticated malformed query must return 401 (auth BEFORE query normalization)
     let unauth_bad_query = app.get("/Items?Limit=abc").send().await.unwrap();
@@ -431,6 +682,31 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         .unwrap();
     assert_eq!(logs["TotalRecordCount"], 1);
     assert_eq!(logs["Items"][0]["Name"], temp_log_name);
+    for path in [
+        format!("/System/Logs/{temp_log_name}"),
+        format!("/System/Logs/Log?Name={temp_log_name}"),
+    ] {
+        let response = app.get_auth(&path, &admin_token).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().await.unwrap(), "initial line\n");
+    }
+    let lines = app
+        .get_auth(
+            &format!("/System/Logs/{temp_log_name}/Lines?Limit=1"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        lines,
+        json!({"Items":["initial line"], "TotalRecordCount":1})
+    );
     for unavailable in ["folder.log", "alias.log"] {
         let response = app
             .get_auth(&format!("/System/Logs/{unavailable}/Lines"), &admin_token)

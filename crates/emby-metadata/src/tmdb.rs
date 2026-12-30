@@ -523,6 +523,7 @@ impl TmdbProvider {
             MediaType::Series => "tv",
             _ => return Ok(()),
         };
+        // Finish the bounded sample: the second alias may tie or outrank the first.
         for index in alternative_title_candidate_indices(query, results) {
             let Ok(id) = validate_numeric_external_id(&results[index].external_id, "TMDB") else {
                 continue;
@@ -540,9 +541,6 @@ impl TmdbProvider {
                     .map(|entry| entry.title)
                     .filter(|title| !title.trim().is_empty()),
             );
-            if score_search_result(query, &results[index]) >= MIN_AUTO_MATCH_SCORE {
-                break;
-            }
         }
         Ok(())
     }
@@ -1473,7 +1471,9 @@ fn alternative_title_candidate_indices(
             Some((priority, index))
         })
         .collect();
-    ranked.sort_by_key(|&(priority, index)| (priority, index));
+    // ID stabilizes which two lookups we spend, never the final match score.
+    ranked.sort_by_key(|&(priority, index)| (priority, results[index].external_id.as_str()));
+    ranked.dedup_by_key(|entry| results[entry.1].external_id.as_str());
     ranked.into_iter().take(2).map(|(_, index)| index).collect()
 }
 

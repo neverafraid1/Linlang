@@ -187,13 +187,13 @@ async fn virtual_episode_response(
     };
     // Missing and Upcoming always use aired order, independent of browse sorting.
     let options = q.list_options(ItemProjection::ShowBrowse, false);
-    let image_requested = |kind: &str| {
-        options.load_images()
-            && options.enable_image_types.is_none_or(|types| {
-                types
-                    .split(',')
-                    .any(|name| name.trim().eq_ignore_ascii_case(kind))
-            })
+    let image_requested = |kind| {
+        crate::browse::image_requested(
+            options.enable_images,
+            options.enable_image_types,
+            options.image_type_limit,
+            kind,
+        )
     };
     let page = emby_db::repo::episode_catalog::virtual_episode_page(
         &state.db,
@@ -352,8 +352,14 @@ pub(super) fn show_episodes_cache_key(
         return None;
     }
     let scope = catalog_cache_key_fragment(access, Some(path_item_id), false, None);
-    let key_payload =
-        serde_json::to_vec(&(scope, access.can_download, enable_pinyin_sort, q)).ok()?;
+    let key_payload = serde_json::to_vec(&(
+        scope,
+        access.can_download,
+        access.stream_limited,
+        enable_pinyin_sort,
+        q,
+    ))
+    .ok()?;
     Some(format!(
         "show-episodes:{user_id}:{path_item_id}:{}",
         hex::encode(sha2::Sha256::digest(key_payload))

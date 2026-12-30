@@ -133,7 +133,29 @@ impl QueuedMetadataItem {
     }
 }
 
+const SCRAPE_BATCH_SIZE: usize = 256;
+
 impl MetadataWork {
+    fn batches(&self) -> impl Iterator<Item = &[QueuedMetadataItem]> {
+        self.hierarchy_items
+            .chunks(SCRAPE_BATCH_SIZE)
+            .chain(self.media_items.chunks(SCRAPE_BATCH_SIZE))
+    }
+
+    /// A spill can hold multiple batches. Do not read the whole spool twice.
+    pub fn has_multiple_scrape_batches(&self, has_sources: bool) -> bool {
+        self.spool.is_some()
+            || self
+                .batches()
+                .filter(|batch| {
+                    batch
+                        .iter()
+                        .any(|item| item.needs_durable_scrape(has_sources))
+                })
+                .nth(1)
+                .is_some()
+    }
+
     /// Persist the whole scan before the first provider call, including the
     /// cold portion of large scans. Rewind for normal probe/notification work.
     pub async fn persist_scrapes(
@@ -161,12 +183,7 @@ impl MetadataWork {
             Ok(())
         };
         let cancelled = || cancel.is_some_and(|rx| *rx.borrow());
-        const BATCH: usize = 256;
-        for chunk in self
-            .hierarchy_items
-            .chunks(BATCH)
-            .chain(self.media_items.chunks(BATCH))
-        {
+        for chunk in self.batches() {
             if cancelled() {
                 return Ok(local_edits);
             }
@@ -179,7 +196,7 @@ impl MetadataWork {
         }
         if let Some(file) = &mut self.spool {
             let mut lines = BufReader::new(&mut *file).lines();
-            let mut batch = Vec::with_capacity(BATCH);
+            let mut batch = Vec::with_capacity(SCRAPE_BATCH_SIZE);
             while let Some(line) = lines.next_line().await? {
                 if cancelled() {
                     return Ok(local_edits);
@@ -188,7 +205,7 @@ impl MetadataWork {
                 if item.needs_durable_scrape(has_sources) {
                     batch.push(item.durable_scrape(library_id));
                 }
-                if batch.len() == BATCH {
+                if batch.len() == SCRAPE_BATCH_SIZE {
                     enqueue(&batch).await?;
                     batch.clear();
                 }
@@ -703,6 +720,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_checkpoint_counts_only_batches_with_scrape_work() -> anyhow::Result<()> {
+        let mut work = MetadataWorkQueue::new(false).finish().await?;
+        work.media_items
+            .resize_with(SCRAPE_BATCH_SIZE, Default::default);
+        assert!(!work.has_multiple_scrape_batches(true));
+        work.media_items.push(QueuedMetadataItem::default());
+        assert!(work.has_multiple_scrape_batches(true));
+        assert!(!work.has_multiple_scrape_batches(false));
+        work.media_items[SCRAPE_BATCH_SIZE].metadata = MetadataPlan::Skip;
+        assert!(!work.has_multiple_scrape_batches(true));
+        work.hierarchy_items.push(QueuedMetadataItem::default());
+        assert!(work.has_multiple_scrape_batches(true));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn metadata_work_queue_creates_spool_lazily_only_on_spill() -> anyhow::Result<()> {
         let mut queue = MetadataWorkQueue::new(false);
         assert!(queue.spool.is_none());
@@ -724,6 +757,7 @@ mod tests {
         assert!(queue.spool.is_some());
         assert_eq!(queue.spooled_items, MAX_IN_MEMORY_METADATA_ITEMS);
         assert_eq!(queue.media_items.len(), 1);
+        assert!(queue.finish().await?.has_multiple_scrape_batches(true));
         Ok(())
     }
 

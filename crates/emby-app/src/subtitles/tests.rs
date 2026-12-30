@@ -39,13 +39,50 @@ fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::Del
         ..Default::default()
     }
 }
+
+#[tokio::test]
+async fn attachments_respect_stream_kind_and_external_paths_before_opening_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
+    let mut row = test_media_row("/media/local.mkv", None);
+    row.media_streams = serde_json::json!([
+        {"Type":"Video","Index":0,"Path":row.path},
+        {"Type":"Attachment","Index":1,"Path":"/media/font.ttf","IsExternal":true},
+        {"Type":"Attachment","Index":2,"Path":"/media/legacy.otf"},
+        {"Type":"Attachment","Index":3,"Path":row.path},
+        {"Type":"Attachment","Index":4,"Path":row.path,"IsExternal":true},
+        {"Type":"Attachment","Index":5,"Path":"/media/font.ttf","IsExternal":"false"}
+    ]);
+    for (index, name) in [(1, "font.ttf"), (2, "legacy.otf")] {
+        let (path, filename) = resolve_attachment(&state, &row, index).await.unwrap();
+        assert_eq!(path, PathBuf::from("/media").join(name));
+        assert_eq!(filename, name);
+    }
+    for index in [-1, 0, 3, 4, 6] {
+        assert!(matches!(
+            resolve_attachment(&state, &row, index).await,
+            Err(AppError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        resolve_attachment(&state, &row, 5).await,
+        Err(AppError::ValidationError(_))
+    ));
+}
+
 #[tokio::test]
 async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
     let dir = tempfile::tempdir().unwrap();
     let (state, cloud) =
         test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
-    let local_row = test_media_row("/media/local.mkv", None);
-    let remote_row = test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
+    let mut local_row = test_media_row("/media/local.mkv", None);
+    let mut remote_row =
+        test_media_row("/media/remote.strm", Some("https://cdn.example/movie.mkv"));
+    for row in [&mut local_row, &mut remote_row] {
+        row.media_streams = serde_json::json!([
+            {"Type":"Attachment","Index":3,"Title":"font.ttf","Path":row.play_path()}
+        ]);
+    }
 
     // 1. Default off blocks even local embedded extraction without touching cache/ffmpeg.
     assert!(matches!(
@@ -53,7 +90,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
         Err(crate::AppError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(matches!(
-        extract_attachment_to_cache(&state, &local_row, 3, "font.ttf").await,
+        resolve_attachment(&state, &local_row, 3).await,
         Err(crate::AppError::NotFound(msg)) if msg.contains("disabled")
     ));
     assert!(!dir.path().join("subtitles").exists());
@@ -70,7 +107,7 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
         Err(crate::AppError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(matches!(
-        extract_attachment_to_cache(&state, &remote_row, 3, "font.ttf").await,
+        resolve_attachment(&state, &remote_row, 3).await,
         Err(crate::AppError::NotFound(msg)) if msg.contains("remote")
     ));
     assert!(!dir.path().join("subtitles").exists());

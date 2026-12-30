@@ -1137,6 +1137,17 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
     assert_eq!(sum_filtered["Totals"]["TotalPlays"], 1);
     assert_eq!(sum_filtered["Totals"]["TotalDurationSecs"], 120);
     assert_eq!(sum_filtered["TopMovies"].as_array().unwrap().len(), 1);
+    for (group, label) in [
+        ("ByClient", "Infuse"),
+        ("ByDevice", "LivingRoomTV"),
+        ("ByMethod", "DirectPlay"),
+        ("ByItemType", "Movie"),
+    ] {
+        assert_eq!(
+            sum_filtered[group],
+            json!([{"Label": label, "Count": 1, "DurationSecs": 120}])
+        );
+    }
     for kind in ["Movie", "Episode"] {
         let page: Value = app
             .get_auth(
@@ -1151,6 +1162,9 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
         } else {
             assert_eq!(page["TopMovies"], json!([]));
             assert_eq!(page["TopUsers"], json!([]));
+            for group in ["ByClient", "ByDevice", "ByMethod", "ByItemType"] {
+                assert_eq!(page[group], json!([]));
+            }
         }
     }
     assert!(

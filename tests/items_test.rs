@@ -1834,6 +1834,102 @@ async fn item_response(request: reqwest::RequestBuilder) -> serde_json::Value {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn taxonomy_filters_public_ids_before_counting_and_pagination() -> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_db::repo::{items, libraries, users};
+    use serde_json::json;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("facets-{}", uuid::Uuid::new_v4().simple());
+    let visible = insert_test_library(&pool, &name, "movies").await;
+    let hidden = insert_test_library(&pool, &format!("{name}-hidden"), "movies").await;
+    for (label, library) in [
+        ("A", visible),
+        ("B", visible),
+        ("C", visible),
+        ("D", hidden),
+    ] {
+        let value = format!("{label}-{name}");
+        let mut film = empty_media_insert(value.clone(), "Movie", library);
+        film.path = Some(format!("/media/{value}.mkv"));
+        film.people = json!([{"Id": value, "Name": value, "Type": "Actor"}]);
+        // IDs are issued for the trimmed labels, including non-ASCII whitespace.
+        let padded = format!("\u{3000}{value}\t");
+        film.studios = json!([{"Name": padded}]);
+        film.genres = json!([padded]);
+        film.tags = json!([padded]);
+        items::insert(&pool, &film).await?;
+    }
+    let policy = json!({
+        "IsAdministrator": false,
+        "EnableAllDevices": true,
+        "EnableAllFolders": false,
+        "EnabledFolders": [visible.to_string()]
+    });
+    let viewer = users::insert(&pool, &name, "", &policy, &json!({})).await?;
+    let token = app.authenticate_token(&name, &name).await;
+    let (owner, owner_token, _) = app
+        .create_and_login_user(&pool, &format!("owner-{name}"), true)
+        .await;
+
+    // Use each endpoint's own public IDs: numeric people and genres,
+    // hashed studios and the literal tag label.
+    for endpoint in ["Persons", "Studios", "Genres", "Tags"] {
+        let fetch = async |query: &str| {
+            item_response(app.get_auth(&format!("/{endpoint}?{query}"), &token)).await
+        };
+        let all = fetch("SortOrder=Ascending").await;
+        assert_eq!(all["TotalRecordCount"], 3, "{endpoint}: {all}");
+        let [a, b, c] = all["Items"].as_array().unwrap().as_slice() else {
+            panic!("{endpoint}: {all}");
+        };
+        let [first, second, third] = [a, b, c].map(|item| item["Id"].as_str().unwrap());
+        let other =
+            item_response(app.get_auth(&format!("/{endpoint}?ParentId={hidden}"), &owner_token))
+                .await;
+        assert_eq!(other["TotalRecordCount"], 1, "{endpoint}: {other}");
+        let private = other["Items"][0]["Id"].as_str().unwrap();
+        let missing = if endpoint == "Studios" {
+            "0000000000000000"
+        } else {
+            "2147483647"
+        };
+        for (query, total, expected) in [
+            (format!("Ids={second}"), 1, json!([b])),
+            ("Ids=invalid".to_owned(), 0, json!([])),
+            (format!("Ids={missing}"), 0, json!([])),
+            (format!("Ids={private}"), 0, json!([])),
+            (format!("ExcludeItemIds={first},{third}"), 1, json!([b])),
+            (
+                format!("Ids={first},{second},{private}&ExcludeItemIds={first}"),
+                1,
+                json!([b]),
+            ),
+            (
+                format!("Ids={second},{third},{second}&StartIndex=1&Limit=1"),
+                2,
+                json!([c]),
+            ),
+            (format!("Ids={second}&Limit=0"), 1, json!([])),
+        ] {
+            let page = fetch(&query).await;
+            assert_eq!(
+                page["TotalRecordCount"], total,
+                "{endpoint}?{query}: {page}"
+            );
+            assert_eq!(page["Items"], expected, "{endpoint}?{query}");
+        }
+    }
+    users::delete(&pool, viewer).await?;
+    users::delete(&pool, owner).await?;
+    libraries::delete(&pool, visible).await?;
+    libraries::delete(&pool, hidden).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting() {
     use crate::common::{insert_test_library, insert_test_series_and_episodes, unique_tmdb_id};
     use chrono::{Duration, Utc};
@@ -2000,6 +2096,129 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
     }
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, user).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn virtual_episode_catalog_respects_series_scope_and_local_versions() -> anyhow::Result<()> {
+    use crate::common::{
+        empty_media_insert, insert_test_library, insert_test_series_and_episodes, unique_tmdb_id,
+    };
+    use chrono::{Duration, Utc};
+    use emby_db::repo::{episode_catalog, items, libraries, users};
+    use serde_json::json;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("catalog-{}", uuid::Uuid::new_v4());
+    let visible = insert_test_library(&pool, &name, "tvshows").await;
+    let hidden = insert_test_library(&pool, &format!("{name}-private"), "tvshows").await;
+    let policy = json!({
+        "IsAdministrator": false, "EnableAllDevices": true,
+        "EnableAllFolders": false, "EnabledFolders": [visible.to_string()]
+    });
+    let user = users::insert(&pool, &name, "", &policy, &json!({})).await?;
+    let token = app.authenticate_token(&name, &name).await;
+    let (series, local) = insert_test_series_and_episodes(
+        &pool,
+        visible,
+        &name,
+        unique_tmdb_id(),
+        100_000_000,
+        &[(1, 1, "First"), (1, 8, "Eighth")],
+    )
+    .await;
+    let mut alternate = empty_media_insert("Eighth".into(), "Episode", visible);
+    alternate.parent_id = Some(series);
+    alternate.series_id = Some(series);
+    alternate.parent_index_number = Some(1);
+    alternate.index_number = Some(8);
+    let alternate = items::insert(&pool, &alternate).await?;
+    assert!(matches!(
+        items::merge_versions_into_primary(&pool, local[1], &[alternate]).await?,
+        items::MergeVersionsResult::Merged(_)
+    ));
+
+    let now = Utc::now();
+    let entry = |number, date| episode_catalog::RemoteEpisodeCatalogEntry {
+        season_number: 1,
+        episode_number: number,
+        premiere_date: date,
+        name: None,
+        overview: None,
+        production_year: None,
+    };
+    let known = [
+        entry(4, Some(now - Duration::days(2))),
+        entry(10, Some(now + Duration::days(1))),
+    ];
+    let sibling = async |library| -> anyhow::Result<i64> {
+        let (id, _) = insert_test_series_and_episodes(
+            &pool,
+            library,
+            &format!("{name}-{library}"),
+            unique_tmdb_id(),
+            0,
+            &[],
+        )
+        .await;
+        episode_catalog::replace_series_catalog(&pool, id, "Tmdb", &known).await?;
+        Ok(id)
+    };
+    let other = sibling(visible).await?;
+    let private = sibling(hidden).await?;
+    // A gap in local numbering alone is not evidence of a missing episode.
+    for kind in ["Missing", "Upcoming"] {
+        let url = format!("/Shows/{kind}?ParentId={series}&UserId={user}");
+        let page = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(page, json!({"Items": [], "TotalRecordCount": 0}));
+    }
+    let mut entries = known.to_vec();
+    entries.push(entry(7, None));
+    entries.push(entry(8, Some(now - Duration::days(1))));
+    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries).await?;
+
+    for (kind, number) in [("Missing", 4), ("Upcoming", 10)] {
+        let url = format!("/Shows/{kind}?UserId={user}&EnableImages=false");
+        let page = item_response(app.get_auth(&format!("{url}&ParentId={series}"), &token)).await;
+        assert_eq!(page["TotalRecordCount"], 1, "{kind}: {page}");
+        let item = &page["Items"][0];
+        assert_eq!(item["SeriesId"], series.to_string());
+        assert_eq!(item["IndexNumber"], number);
+        assert_eq!(item["LocationType"], "Virtual");
+        for field in [
+            "Id",
+            "Path",
+            "MediaSources",
+            "MediaStreams",
+            "PlayAccess",
+            "Name",
+            "Overview",
+        ] {
+            assert!(item.get(field).is_none(), "{field}: {item}");
+        }
+        let all = item_response(app.get_auth(&url, &token)).await;
+        assert_eq!(all["TotalRecordCount"], 2, "{kind}: {all}");
+        for id in [series, other] {
+            let key = id.to_string();
+            assert!(
+                all["Items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["SeriesId"] == key)
+            );
+        }
+        let hidden_url = format!("{url}&ParentId={private}");
+        assert_eq!(
+            app.get_auth(&hidden_url, &token).send().await?.status(),
+            404
+        );
+    }
+    users::delete(&pool, user).await?;
+    libraries::delete(&pool, visible).await?;
+    libraries::delete(&pool, hidden).await?;
+    Ok(())
 }
 
 #[tokio::test]

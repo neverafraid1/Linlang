@@ -116,10 +116,13 @@ impl PlaybackService {
                     } else {
                         false
                     };
-                    playstate::update_from_user_data(
+                    let changed = playstate::update_from_user_data(
                         pool, user_id, item_id, position, played, play_count,
                     )
                     .await?;
+                    if !changed {
+                        return Ok(());
+                    }
                     (played == Some(true), notify)
                 }
             };

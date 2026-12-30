@@ -1,10 +1,14 @@
 //! PG19 coverage for durable scraping and the administrator work list.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use emby_db::PgPool;
 use emby_db::models::{EntityScrapeState, ScrapeQueueItem};
-use emby_db::repo::{items, libraries, scrape_tracking as tracking, users};
+use emby_db::repo::{images, items, libraries, scrape_tracking as tracking, users};
 use emby_metadata::error::{MetadataError, ProviderResult};
 use emby_metadata::provider::{
     MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
@@ -16,6 +20,7 @@ use emby_scraping::scraper::{ScrapeOptions, ScrapeOutcome, ScrapeSource};
 use emby_scraping::search::item_library_options;
 use serde_json::{Value, json};
 use sqlx::Connection;
+use tokio::fs;
 use uuid::Uuid;
 
 use crate::common::{
@@ -79,12 +84,17 @@ enum OfflineProvider {
     Invalid,
     Cancelled,
     Poster(String),
+    Tied([u64; 2], Option<String>),
+    ForbiddenFallback,
 }
 
 #[async_trait::async_trait]
 impl MetadataProvider for OfflineProvider {
     fn name(&self) -> &str {
-        "TheMovieDb"
+        match self {
+            Self::ForbiddenFallback => "TheTvDb",
+            _ => "TheMovieDb",
+        }
     }
 
     fn priority(&self) -> u32 {
@@ -95,11 +105,42 @@ impl MetadataProvider for OfflineProvider {
         true
     }
 
-    async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
-        Err(MetadataError::GatewayTimeout(format!(
-            "offline https://user:private@example.org/?api_\0key=hidden {}",
-            "错".repeat(550)
-        )))
+    async fn search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Vec<MetadataSearchResult>> {
+        let (ids, imdb) = match self {
+            Self::Tied(ids, imdb) => (ids, imdb),
+            Self::ForbiddenFallback => panic!("searched past a tie"),
+            _ => {
+                return Err(MetadataError::GatewayTimeout(format!(
+                    "offline https://user:private@example.org/?api_\0key=hidden {}",
+                    "错".repeat(550)
+                )));
+            }
+        };
+        assert_eq!(query.provider_ids.get("Imdb"), imdb.as_ref());
+        assert_eq!(query.provider_ids.len(), usize::from(imdb.is_some()));
+        assert_eq!(query.year, Some(2025));
+        Ok(ids
+            .iter()
+            .map(|id| {
+                let mut provider_ids = query.provider_ids.clone();
+                provider_ids.insert("Tmdb".into(), id.to_string());
+                MetadataSearchResult {
+                    provider_name: self.name().into(),
+                    external_id: id.to_string(),
+                    provider_ids,
+                    name: if imdb.is_some() {
+                        format!("Localized {id}")
+                    } else {
+                        query.name.clone()
+                    },
+                    year: query.year,
+                    ..Default::default()
+                }
+            })
+            .collect())
     }
 
     async fn get_metadata(
@@ -116,12 +157,17 @@ impl MetadataProvider for OfflineProvider {
                 provider_ids: [("Tmdb".to_owned(), id.to_owned())].into(),
                 ..Default::default()
             }),
+            Self::Tied(..) | Self::ForbiddenFallback => {
+                panic!("fetched unconfirmed details for {id}")
+            }
         }
     }
 
     async fn get_images(&self, _: &str, _: MediaType) -> ProviderResult<Vec<RemoteImageResult>> {
-        let Self::Poster(url) = self else {
-            return Ok(Vec::new());
+        let url = match self {
+            Self::Tied(..) | Self::ForbiddenFallback => panic!("requested unconfirmed artwork"),
+            Self::Poster(url) => url,
+            _ => return Ok(Vec::new()),
         };
         Ok(vec![RemoteImageResult {
             url: url.clone(),
@@ -303,9 +349,48 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
     Ok(())
 }
 
-async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
+struct PosterFixture {
+    url: String,
+    requests: Arc<AtomicUsize>,
+    png: Vec<u8>,
+    _server: tokio::task::JoinSet<std::io::Result<()>>,
+}
+
+async fn serve_poster(block_directory: Option<PathBuf>) -> Result<PosterFixture> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+    let png = STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/poster.png", listener.local_addr()?);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let bytes = png.clone();
+    let router = axum::Router::new().route(
+        "/poster.png",
+        axum::routing::get(move || async move {
+            // The scraper has read the original NFO but has not yet exported either file.
+            if count.fetch_add(1, Ordering::Relaxed) == 0
+                && let Some(dir) = block_directory
+            {
+                fs::rename(&dir, dir.with_extension("saved")).await.unwrap();
+                fs::write(dir, b"blocked").await.unwrap();
+            }
+            ([("content-type", "image/png")], bytes)
+        }),
+    );
+    let mut server = tokio::task::JoinSet::new();
+    server.spawn(axum::serve(listener, router).into_future());
+    Ok(PosterFixture {
+        url,
+        requests,
+        png,
+        _server: server,
+    })
+}
+
+async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
     // Only this connection sees the injected serialization failure. Other
     // tests and the HTTP server continue to use the real images table.
     let mut service = app.state.scraping();
@@ -320,16 +405,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
     ] {
         sqlx::query(ddl).execute(pool).await?;
     }
-    let png = STANDARD.decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
-    )?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/poster.png", listener.local_addr()?);
-    let router = axum::Router::new().route(
-        "/poster.png",
-        axum::routing::get(move || async move { ([("content-type", "image/png")], png) }),
-    );
-    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let poster = serve_poster(None).await?;
 
     let item = movie(pool, lib, "Detail failure", true).await?;
     let id = item.item_id;
@@ -339,7 +415,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
     for provider in [
         OfflineProvider::Cancelled,
         OfflineProvider::Timeout,
-        OfflineProvider::Poster(url),
+        OfflineProvider::Poster(poster.url),
         OfflineProvider::Invalid,
     ] {
         let sources = [ScrapeSource {
@@ -396,6 +472,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
                 );
                 assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 1, 0));
             }
+            OfflineProvider::Tied(..) | OfflineProvider::ForbiddenFallback => unreachable!(),
         }
         assert_eq!(state.status.as_deref(), Some("failed"));
         assert!(!tracking::can_catch_up(pool, id).await?);
@@ -407,7 +484,295 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
         );
         assert!(tracking::scrape_queue_item_due(pool, id).await?);
     }
-    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn scrape_sidecar_write_failures_recover_without_repeating_downloads() -> Result<()> {
+    let app = TestApp::spawn().await;
+    let (admin, token, _) = app
+        .create_and_login_user(&app.state.db, &format!("sidecar-{}", Uuid::new_v4()), true)
+        .await;
+    for save_nfo in [true, false] {
+        verify_sidecar_recovery(&app, &token, save_nfo).await?;
+    }
+    users::delete(&app.state.db, admin).await?;
+    Ok(())
+}
+
+async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> Result<()> {
+    let pool = &app.state.db;
+    // Set only for the isolated drill with a dedicated 64 KiB tmpfs. Normal
+    // CI simulates an unavailable directory at the same point in the scrape.
+    let mount = std::env::var_os("LINLANG_TEST_SIDECAR_DIR");
+    let root = match &mount {
+        Some(path) => tempfile::tempdir_in(path)?,
+        None => tempfile::tempdir()?,
+    };
+    let dir = root.path().join("movie");
+    fs::create_dir(&dir).await?;
+    let media = dir.join("Film.mkv");
+    let original = "<movie><title>Film</title><custom>keep</custom></movie>";
+    fs::write(&media, b"original video").await?;
+    fs::write(dir.join("Film.nfo"), original).await?;
+    let filler = root.path().join("filler");
+    if mount.is_some() {
+        let error = fs::write(&filler, vec![0u8; 128 * 1024]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    }
+    let poster = serve_poster(mount.is_none().then(|| dir.clone())).await?;
+    let opts = json!({
+        "SaveLocalMetadata": save_nfo,
+        "SaveArtworkIntoMediaFolders": !save_nfo,
+    });
+    let lib = libraries::insert(
+        pool,
+        &Uuid::new_v4().to_string(),
+        "movies",
+        &json!([root.path()]),
+        &opts,
+    )
+    .await?;
+    let tmdb = unique_tmdb_id().to_string();
+    let mut row = empty_media_insert("Film".into(), "Movie", lib);
+    row.path = Some(media.to_string_lossy().into_owned());
+    row.provider_ids = json!({"Tmdb": tmdb});
+    row.overview = Some("Keep this synopsis".into());
+    let id = items::insert(pool, &row).await?;
+    let entity = items::entity_id_for_version(pool, id)
+        .await?
+        .context("entity")?;
+    let job = ScrapeQueueItem {
+        library_id: lib,
+        item_id: id,
+        name: row.name,
+        item_type: row.item_type,
+        observed_version_path: row.path.clone(),
+        media_path: row.path,
+        ..Default::default()
+    };
+    assert_eq!(tracking::enqueue_scrape_queue_items(pool, &[job]).await?, 1);
+    let sources = [ScrapeSource {
+        name: "TheMovieDb",
+        priority: 1,
+        provider: &OfflineProvider::Poster(poster.url),
+    }];
+    // Missing Primary forces the first scrape. The retry sees a complete
+    // catalog, which must not be mistaken for a completed sidecar export.
+    let mut options = ScrapeOptions::from_library_options(&opts, "Movie");
+    options.reuse_existing_canonical = true;
+    let service = app.state.scraping();
+    let run = || {
+        service.run(
+            ScrapeRequest {
+                item_id: id,
+                name: "Film",
+                year: None,
+                item_type: "Movie",
+                sources: &sources,
+                media_path: Some(&media),
+                nfo_path: None,
+                image_paths: &[],
+                language: "en",
+                proxy_url: None,
+                options: &options,
+            },
+            ScrapeMode::Queued,
+            None,
+        )
+    };
+    assert!(run().await.is_err());
+    assert_eq!(poster.requests.load(Ordering::Relaxed), 1);
+    let state = history(pool, id).await?;
+    assert_eq!(state.status.as_deref(), Some("failed"));
+    let error = state.error.context("sidecar write error")?;
+    assert!(
+        error.contains(if save_nfo { "NFO" } else { "artwork" }),
+        "{error}"
+    );
+    if mount.is_some() {
+        assert!(error.contains("os error 28"), "{error}");
+        fs::remove_file(filler).await?;
+    } else {
+        assert_eq!(fs::read(&dir).await?, b"blocked");
+        fs::remove_file(&dir).await?;
+        fs::rename(dir.with_extension("saved"), &dir).await?;
+    }
+    assert!(state.next_retry_at.is_none());
+    assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 1, 0));
+    assert!(run().await?.is_none());
+    assert_eq!(fs::read_to_string(dir.join("Film.nfo")).await?, original);
+    assert_eq!(fs::read(&media).await?, b"original video");
+    let mut entries = fs::read_dir(&dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        assert!(entry.file_name() == "Film.nfo" || entry.file_name() == "Film.mkv");
+    }
+    let primary = || images::get_owner_image(pool, "Entity", entity, "Primary", 0);
+    let stored = primary().await?.context("stored poster")?;
+    assert_eq!(fs::read(&stored.path).await?, poster.png);
+
+    let retry: Value = app
+        .post_auth("/Linlang/Metadata/RetryFailed", token)
+        .json(&json!({"LibraryId": lib.to_string(), "IssueFilter": "failed"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(retry["EnqueuedCount"], 1);
+    assert!(run().await?.is_some());
+    assert!(run().await?.is_none());
+    let state = history(pool, id).await?;
+    assert_eq!(state.status.as_deref(), Some("ok"));
+    assert!(state.error.is_none() && state.next_retry_at.is_none());
+    assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 0, 0));
+    assert_eq!(poster.requests.load(Ordering::Relaxed), 1);
+    assert_eq!(primary().await?.context("reused poster")?.id, stored.id);
+    let saved = items::get_by_id(pool, id).await?.context("movie")?;
+    assert_eq!(saved.entity_id, entity);
+    assert_eq!(saved.overview.as_deref(), Some("Keep this synopsis"));
+    let nfo = fs::read_to_string(dir.join("Film.nfo")).await?;
+    if save_nfo {
+        assert!(
+            nfo.contains("<custom>keep</custom>") && nfo.contains(&tmdb),
+            "{nfo}"
+        );
+        assert!(!fs::try_exists(dir.join("poster.png")).await?);
+    } else {
+        assert_eq!(nfo, original);
+        assert_eq!(fs::read(dir.join("poster.png")).await?, poster.png);
+    }
+    libraries::delete(pool, lib).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn scrape_batches_resume_after_enqueue_and_settlement_interruptions() {
+    crate::common::with_isolated_app(|app, pool| async move {
+        check_batch_replay(app, pool).await.unwrap();
+    })
+    .await;
+}
+
+async fn check_batch_replay(app: TestApp, pool: PgPool) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for index in 0..257 {
+        let name = format!("Film{index:03}");
+        let nfo = format!("<movie><title>{name}</title><plot>Recovered {index}</plot></movie>");
+        fs::write(dir.path().join(format!("{name}.mkv")), b"fixture").await?;
+        fs::write(dir.path().join(format!("{name}.nfo")), nfo).await?;
+    }
+    let lib = libraries::insert(
+        &pool,
+        "Restart",
+        "movies",
+        &json!([dir.path()]),
+        &json!({
+            "LinlangRefreshMetadataDuringLibraryScan": true,
+            "LinlangExtractMediaInfoDuringLibraryScan": false,
+            "LocalMetadataReaderOrder": ["Nfo"],
+            "TypeOptions": [{"Type":"Movie", "MetadataFetchers":[], "ImageFetchers":[]}]
+        }),
+    )
+    .await?;
+    // Check the checkpoint at the first INSERT, before error handling can
+    // run. Reject the next statement only after the first page has committed.
+    sqlx::query(
+        "CREATE FUNCTION check_enqueue() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF NOT EXISTS (SELECT FROM server_settings
+                           WHERE key = 'indexing.interrupted_libraries' AND value <> '{}') THEN
+                RAISE EXCEPTION 'missing recovery checkpoint';
+            END IF;
+            IF EXISTS (SELECT FROM metadata_scrape_queue) THEN
+                RAISE EXCEPTION 'interrupt_batch';
+            END IF;
+            RETURN NULL;
+         END $$;",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "CREATE TRIGGER stop_enqueue BEFORE INSERT ON metadata_scrape_queue
+         FOR EACH STATEMENT EXECUTE FUNCTION check_enqueue();",
+    )
+    .execute(&pool)
+    .await?;
+    let indexer = app.state.indexer();
+    let scan = || {
+        emby_app::indexing::run_library_scan(&indexer, Some(lib), None, false, false, None, None)
+    };
+    let service = app.state.scraping();
+    let mut wake = std::pin::pin!(service.notify.notified());
+    assert!(futures_util::poll!(&mut wake).is_pending());
+    let error = scan().await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("interrupt_batch"),
+        "{error:#}"
+    );
+    assert!(futures_util::poll!(&mut wake).is_ready());
+    let interrupted = || emby_db::repo::settings::get(&pool, "indexing.interrupted_libraries");
+    let plan: Value = serde_json::from_str(&interrupted().await?.context("recovery plan")?)?;
+    assert_eq!(plan, json!({(lib.to_string()): []}));
+    assert!(
+        libraries::get_by_id(&pool, lib)
+            .await?
+            .context("library")?
+            .last_scan_at
+            .is_none()
+    );
+    sqlx::query("DROP TRIGGER stop_enqueue ON metadata_scrape_queue")
+        .execute(&pool)
+        .await?;
+    verify_batch_settlement(&pool, &app.state.db).await?;
+    // Rebuild the plan from the files, with no access to the failed in-memory work.
+    scan().await?;
+    assert_eq!(interrupted().await?.as_deref(), Some("{}"));
+    assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 0, 0));
+    let recovered: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT overview) FROM media_entities WHERE library_id=$1 AND scrape_status='ok'")
+        .bind(lib).fetch_one(&pool).await?;
+    assert_eq!(recovered, 257);
+    Ok(())
+}
+
+async fn verify_batch_settlement(pool: &PgPool, reopened: &PgPool) -> Result<()> {
+    let due = tracking::list_due_scrape_queue_items(pool, 1000).await?;
+    assert_eq!(due.len(), 256);
+    assert!(due.iter().all(|job| job.is_new));
+    let rows = || {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT version_id, xmin::text FROM metadata_scrape_queue ORDER BY version_id",
+        )
+        .fetch_all(reopened)
+    };
+    let committed = rows().await?;
+    tracking::enqueue_scrape_queue_items(pool, &due).await?;
+    assert!(
+        rows().await? == committed,
+        "an unchanged batch must not be rewritten"
+    );
+
+    // Force the history write to fail after the queue DELETE in the same transaction.
+    let id = due[0].item_id;
+    sqlx::query(
+        "ALTER TABLE media_entities ADD CONSTRAINT interrupt_settle CHECK (scrape_status IS NULL)",
+    )
+    .execute(pool)
+    .await?;
+    let error = tracking::finish_scrape_attempt(pool, id, tracking::ScrapeResult::Ok)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("interrupt_settle"),
+        "{error:#}"
+    );
+    assert!(tracking::scrape_queue_item_due(reopened, id).await?);
+    assert!(history(reopened, id).await?.status.is_none());
+    sqlx::query("ALTER TABLE media_entities DROP CONSTRAINT interrupt_settle")
+        .execute(reopened)
+        .await?;
     Ok(())
 }
 
@@ -648,6 +1013,252 @@ async fn scrape_issues_and_retry_are_admin_only_and_scoped_to_the_library() -> R
     libraries::delete(pool, lib).await?;
     libraries::delete(pool, other).await?;
     users::delete(pool, user).await?;
+    users::delete(pool, admin).await?;
+    Ok(())
+}
+
+async fn run_ambiguous_search(
+    app: &TestApp,
+    job: &ScrapeQueueItem,
+    ids: [u64; 2],
+    imdb: Option<&str>,
+) -> Result<()> {
+    let pool = &app.state.db;
+    let jobs = std::slice::from_ref(job);
+    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 1);
+    let sources = [
+        ScrapeSource {
+            name: "TheMovieDb",
+            priority: 1,
+            provider: &OfflineProvider::Tied(ids, imdb.map(str::to_owned)),
+        },
+        ScrapeSource {
+            name: "TheTvDb",
+            priority: 2,
+            provider: &OfflineProvider::ForbiddenFallback,
+        },
+    ];
+    let options = ScrapeOptions::default();
+    let request = || ScrapeRequest {
+        item_id: job.item_id,
+        name: &job.name,
+        year: job.production_year,
+        item_type: &job.item_type,
+        sources: if imdb.is_some() {
+            &sources[..1]
+        } else {
+            &sources
+        },
+        media_path: None,
+        nfo_path: None,
+        image_paths: &[],
+        language: "en",
+        proxy_url: None,
+        options: &options,
+    };
+    let result = app
+        .state
+        .scraping()
+        .run(request(), ScrapeMode::Queued, None)
+        .await;
+    assert!(result.is_err());
+    let state = history(pool, job.item_id).await?;
+    assert_eq!(state.status.as_deref(), Some("needs_confirmation"));
+    let error = state.error.context("missing ambiguity explanation")?;
+    assert!(
+        error.contains("待确认") && error.contains("TheMovieDb"),
+        "{error}"
+    );
+    let mut sorted = ids;
+    sorted.sort_unstable();
+    let first = error.find(&sorted[0].to_string()).context("lower ID")?;
+    let second = error.find(&sorted[1].to_string()).context("higher ID")?;
+    assert!(first < second, "{error}");
+    assert!(state.next_retry_at.is_none());
+    assert!(!tracking::can_catch_up(pool, job.item_id).await?);
+    assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
+    // A recursive refresh of a parent is not a manual selection.
+    assert_eq!(
+        app.state.scraping().manual(request(), None).await?,
+        ScrapeOutcome::SkippedLocked
+    );
+    assert_eq!(
+        history(pool, job.item_id).await?.status.as_deref(),
+        Some("needs_confirmation")
+    );
+    Ok(())
+}
+
+async fn verify_confirmation_worklist(app: &TestApp, token: &str, lib: i64) -> Result<()> {
+    for filter in ["all", "failed"] {
+        let result: Value = app
+            .post_auth("/Linlang/Metadata/RetryFailed", token)
+            .json(&json!({"LibraryId": lib.to_string(), "IssueFilter": filter}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(result["EnqueuedCount"], 0);
+    }
+    for (filter, expected) in [("needs_confirmation", 4), ("failed", 0)] {
+        let path = format!("/Linlang/Metadata/Issues?LibraryId={lib}&IssueFilter={filter}");
+        let page: Value = app
+            .get_auth(&path, token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(page["TotalRecordCount"], expected);
+        assert_eq!(page["PendingQueueCount"], 0);
+        assert_eq!(page["FailedCount"], 0);
+        assert_eq!(page["NoMatchCount"], 0);
+        let items = page["Items"].as_array().context("confirmation worklist")?;
+        assert_eq!(items.len(), expected);
+        for item in items {
+            assert_eq!(item["ScrapeStatus"], "needs_confirmation");
+            assert!(
+                item["ScrapeError"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("待确认"))
+            );
+            assert!(item["ScrapeNextRetryAt"].is_null());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore]
+async fn ambiguous_title_search_keeps_metadata_until_manual_identification() -> Result<()> {
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let (admin, token, _) = app
+        .create_and_login_user(pool, &format!("tie-{suffix}"), true)
+        .await;
+    let lib = insert_test_library(pool, &suffix, "movies").await;
+    let mut original = movie(pool, lib, "Original (2025)", true).await?;
+    original.force_title_search = true;
+    let mut editable = movie(pool, lib, "Editable", true).await?;
+    editable.force_title_search = true;
+    let new = movie(pool, lib, "Unidentified", false).await?;
+    let crosswalk = movie(pool, lib, "Crosswalk", false).await?;
+    let imdb = format!("tt{}", unique_tmdb_id());
+    items::update_metadata(
+        pool,
+        crosswalk.item_id,
+        &items::MediaItemUpdate {
+            provider_ids: Some(json!({"Imdb": imdb})),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let id = original.item_id;
+    items::update_metadata(
+        pool,
+        id,
+        &items::MediaItemUpdate {
+            name: Some("Original title".into()),
+            production_year: Some(2024),
+            locked_fields: Some(json!(["Images", "Overview"])),
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::common::set_artwork(pool, id, &[("Primary", "original-poster")]).await;
+    let original_row = items::get_by_id(pool, id)
+        .await?
+        .context("original movie")?;
+    assert!(original_row.provider_ids["Tmdb"].is_string());
+
+    // Only scrape history may change. Even rewriting identical bindings, files
+    // or images would change their row stamps.
+    let snapshot = |version: i64| {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT jsonb_build_array(
+                to_jsonb(e) - ARRAY['scrape_status', 'scrape_error', 'scrape_attempted_at', 'scrape_next_retry_at'],
+                v.xmin::text,
+                ARRAY(SELECT xmin::text FROM media_entity_provider_ids WHERE entity_id=e.id ORDER BY provider),
+                ARRAY(SELECT xmin::text FROM images WHERE entity_id=e.id ORDER BY id))
+             FROM media_versions v JOIN media_entities e ON e.id=v.entity_id WHERE v.id=$1",
+        )
+        .bind(version)
+        .fetch_one(pool)
+    };
+    // Keep both choices outside movie()'s range of existing identities.
+    let low = unique_tmdb_id() / 2;
+    let high = low + 1;
+    for (job, candidates, imdb_id) in [
+        (&original, [high, low], None),
+        (&editable, [low, high], None),
+        (&new, [high, low], None),
+        (&crosswalk, [low, high], Some(imdb.as_str())),
+    ] {
+        let before = snapshot(job.item_id).await?;
+        run_ambiguous_search(&app, job, candidates, imdb_id).await?;
+        if job.item_id == id {
+            let preview: Value = app
+                .get_auth(
+                    &format!("/Items/{id}/MetadataEditor?Fields=Identification"),
+                    &token,
+                )
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            assert_eq!(preview["Id"], id.to_string());
+            assert_eq!(preview["Type"], "Movie");
+            assert_eq!(preview["Name"], "Original title");
+            assert_eq!(preview["ProductionYear"], 2024);
+            assert_eq!(preview["FileName"], "Original (2025).mkv");
+            assert_eq!(preview["ParsedYear"], 2025);
+            assert_eq!(preview["ProviderIds"], original_row.provider_ids);
+            assert_eq!(preview["LockData"], false);
+            assert_eq!(preview["LockedFields"], json!(["Images", "Overview"]));
+            assert!(preview.get("Path").is_none());
+        }
+        assert_eq!(snapshot(job.item_id).await?, before);
+    }
+    // Include an untouched item so an ignored status filter cannot pass.
+    movie(pool, lib, "Untouched", false).await?;
+    verify_confirmation_worklist(&app, &token, lib).await?;
+
+    items::update_metadata(
+        pool,
+        id,
+        &items::MediaItemUpdate {
+            locked_fields: Some(json!(["Images", "Overview", "ProviderIds"])),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let locked = snapshot(id).await?;
+    let selected = high.to_string();
+    for target in [id, editable.item_id] {
+        let response = app
+            .post_auth(&format!("/Items/RemoteSearch/Apply/{target}"), &token)
+            .json(&json!({"ProviderIds": {"Tmdb": selected}}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), 204);
+    }
+    assert_eq!(snapshot(id).await?, locked);
+    assert_eq!(
+        history(pool, id).await?.status.as_deref(),
+        Some("needs_confirmation")
+    );
+    // TestApp has no live providers. The explicit selection survives the
+    // background refresh even when no additional metadata is available.
+    let state = wait_for_status(pool, editable.item_id, "no_match").await?;
+    assert!(state.error.is_none());
+    let row = items::get_by_id(pool, editable.item_id)
+        .await?
+        .context("identified movie")?;
+    assert_eq!(row.provider_ids["Tmdb"], selected);
+    libraries::delete(pool, lib).await?;
     users::delete(pool, admin).await?;
     Ok(())
 }

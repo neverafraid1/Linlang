@@ -1214,7 +1214,26 @@ async fn mount_health_check_validates_roots_and_optional_sentinel() {
             .is_err()
     );
 
-    std::fs::write(root.join(".linlang-mount-ok"), b"ok").unwrap();
+    let sentinel = root.join(".linlang-mount-ok");
+    std::fs::create_dir(&sentinel).unwrap();
+    let error = check_library_mount_health(std::slice::from_ref(&root), Some(".linlang-mount-ok"))
+        .await
+        .unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+    std::fs::remove_dir(&sentinel).unwrap();
+    #[cfg(unix)]
+    {
+        let other = root.join("unrelated");
+        std::fs::write(&other, b"ok").unwrap();
+        std::os::unix::fs::symlink(&other, &sentinel).unwrap();
+        assert!(
+            check_library_mount_health(std::slice::from_ref(&root), Some(".linlang-mount-ok"))
+                .await
+                .is_err()
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+    }
+    std::fs::write(sentinel, b"ok").unwrap();
     assert!(
         check_library_mount_health(std::slice::from_ref(&root), Some(".linlang-mount-ok"))
             .await
@@ -2195,29 +2214,68 @@ async fn full_scan_aborts_when_mount_sentinel_file_missing() -> anyhow::Result<(
     let options = json!({ "LinlangMountSentinelFile": sentinel });
     let library_id =
         seed_mount_test_library_and_movies(&state.db, &lib_root, &options, &paths).await?;
+    let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+    let indexer = state.indexer();
+    let scan = || {
+        run_library_scan(
+            &indexer,
+            Some(library_id),
+            None,
+            true,
+            false,
+            None,
+            Some(&protection),
+        )
+    };
+    let versions = || items::list_scoped_physical_paths_after(&state.db, library_id, &[], None, 62);
+    let original = versions().await?;
     let sentinel_path = lib_root.join(sentinel);
     tokio::fs::write(&sentinel_path, b"ok").await?;
-    tokio::fs::remove_file(sentinel_path).await?;
+    tokio::fs::remove_file(&sentinel_path).await?;
     // Five missing movies alone would be below the 20% deletion threshold.
     for path in &paths[..5] {
         tokio::fs::remove_file(path).await?;
     }
-
-    run_library_scan(
-        &state.indexer(),
-        Some(library_id),
-        None,
-        true,
-        false,
-        None,
-        None,
-    )
-    .await?;
+    let added = lib_root.join("New Arrival (2025).mkv");
+    tokio::fs::write(&added, b"fake-video").await?;
+    let before_probe = std::time::Instant::now();
+    let error = scan().await.unwrap_err().to_string();
     let library = libraries::get_by_id(&state.db, library_id).await?.unwrap();
-    let remaining = count_library_physical_versions(&state.db, library_id).await?;
-    libraries::delete(&state.db, library_id).await?;
+    assert!(
+        error.contains(&library.name) && error.contains(sentinel),
+        "{error}"
+    );
     assert!(library.last_scan_at.is_none());
-    assert_eq!(remaining, 60);
+    assert_eq!(versions().await?, original);
+
+    for path in &paths[..5] {
+        tokio::fs::write(path, b"fake-video").await?;
+    }
+    tokio::fs::write(sentinel_path, b"ok").await?;
+    // Advance the shared probe's clock past its cooldown without sleeping
+    // or replacing the scanner's protection state.
+    with_mount_protection(&protection, |guard| {
+        assert!(guard.probe_backoff.is_backed_off(&lib_root, before_probe));
+        let expired = std::time::Instant::now() + MOUNT_PROBE_FAILURE_BACKOFF;
+        assert!(!guard.probe_backoff.is_backed_off(&lib_root, expired));
+    });
+    scan().await?;
+    let restored = versions().await?;
+    assert_eq!(restored.len(), original.len() + 1);
+    assert!(restored.starts_with(&original));
+    assert_eq!(Path::new(&restored[original.len()].1), added);
+    assert!(
+        libraries::get_by_id(&state.db, library_id)
+            .await?
+            .unwrap()
+            .last_scan_at
+            .is_some()
+    );
+    let epoch = state.media_cache.media_read_cache_epoch();
+    scan().await?;
+    assert_eq!(versions().await?, restored);
+    assert_eq!(state.media_cache.media_read_cache_epoch(), epoch);
+    libraries::delete(&state.db, library_id).await?;
     Ok(())
 }
 
@@ -3530,10 +3588,12 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires PostgreSQL via TEST_DATABASE_URL"]
-async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only()
--> anyhow::Result<()> {
+async fn with_watcher_database<F>(
+    check: impl FnOnce(String, emby_db::PgPool) -> F + Send + 'static,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     use sqlx::ConnectOptions;
 
     // Restart restores a database-wide plan, and the scheduled refresh scans
@@ -3546,9 +3606,9 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
         .execute(&admin)
         .await?;
     let result = tokio::spawn(async move {
-        let pool = create_pool(&url, 4).await.unwrap();
-        run_migrations(&pool).await.unwrap();
-        check_watcher_sidecar_recovery(url, pool).await;
+        let pool = create_pool(&url, 4).await?;
+        run_migrations(&pool).await?;
+        check(url, pool).await
     })
     .await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3556,11 +3616,204 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     )))
     .execute(&admin)
     .await?;
-    result?;
+    result?
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn interrupted_library_scan_preserves_old_items_and_resumes_without_duplicates()
+-> anyhow::Result<()> {
+    with_watcher_database(check_interrupted_scan).await
+}
+
+async fn stop_watcher_after_first_insert(
+    mut state: ServiceFactory,
+    tx: mpsc::Sender<FsEvent>,
+    rx: mpsc::Receiver<FsEvent>,
+    id: i64,
+    root: PathBuf,
+) -> anyhow::Result<Vec<(i64, String)>> {
+    use emby_core::jobs::CancelReason;
+    use std::time::Instant;
+    let inventory = || items::list_library_physical_paths_after(&state.db, id, None, 4);
+    state.budget.io_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+    tx.send(FsEvent {
+        library_id: Some(id),
+        path: root,
+        kind: emby_core::state::FsEventKind::ManualRefresh,
+    })
+    .await?;
+    let (workers, _) = start_fs_watcher(
+        rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        state.jobs.subscribe_job_shutdown(),
+    )
+    .await;
+    // The one-slot input frees capacity when the debounce worker takes the event.
+    drop(tx.reserve().await?);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(
+        emby_core::config::DEFAULT_FS_WATCHER_DEBOUNCE_SECS,
+    ))
+    .await;
+    tokio::time::resume();
+    let pause = tokio::time::timeout(
+        Duration::from_secs(10),
+        pause_after_first_directory(&state.budget.io_semaphore),
+    )
+    .await??;
+    // A directory has been read, but its insert may still be in flight.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let partial = loop {
+        let rows = inventory().await?;
+        if rows.len() > 1 {
+            break rows;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "first directory never committed");
+        tokio::task::yield_now().await;
+    };
+    state.jobs.cancel_all_jobs(CancelReason::ServerShutdown);
+    drop(pause);
+    for (_, worker) in workers {
+        worker.await?;
+    }
+    Ok(partial)
+}
+
+async fn scan_recovery_pending(pool: &emby_db::PgPool, id: i64) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    let raw = emby_db::repo::settings::get(pool, "indexing.interrupted_libraries")
+        .await?
+        .context("missing scan recovery plan")?;
+    let plan: std::collections::HashMap<i64, HashSet<PathBuf>> = serde_json::from_str(&raw)?;
+    Ok(plan.contains_key(&id))
+}
+
+async fn wait_for_scan_recovery(pool: &emby_db::PgPool, id: i64) -> anyhow::Result<()> {
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scan_recovery_pending(pool, id).await? {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "scan was not acknowledged on restart"
+        );
+        tokio::task::yield_now().await;
+    }
     Ok(())
 }
 
-async fn check_watcher_sidecar_recovery(database_url: String, pool: emby_db::PgPool) {
+async fn scan_completed(pool: &emby_db::PgPool, id: i64) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    Ok(libraries::get_by_id(pool, id)
+        .await?
+        .context("library")?
+        .last_scan_at
+        .is_some())
+}
+
+async fn check_interrupted_scan(database_url: String, pool: emby_db::PgPool) -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let [a, b] = ["A", "B"].map(|name| temp.path().join(name));
+    let previous = b.join("Previous.mkv");
+    let first = a.join("First.mkv");
+    let last = b.join("Last.mkv");
+    let options = json!({
+        "LinlangAllowMassDelete": true,
+        "LinlangRefreshMetadataDuringLibraryScan": false,
+        "LinlangExtractMediaInfoDuringLibraryScan": false,
+    });
+    let id =
+        seed_mount_test_library_and_movies(&pool, &b, &options, std::slice::from_ref(&previous))
+            .await?;
+    tokio::fs::create_dir_all(&a).await?;
+    libraries::update(&pool, id, None, Some(&json!([a, b])), None).await?;
+    let inventory = || items::list_library_physical_paths_after(&pool, id, None, 4);
+    let old = inventory().await?;
+    tokio::fs::remove_file(&previous).await?;
+    tokio::fs::write(&first, b"first").await?;
+    tokio::fs::write(&last, b"last").await?;
+
+    let service = || {
+        let config = server_test_config(&temp.path().join("data"), database_url.clone());
+        let (tx, rx) = mpsc::channel(1);
+        let (state, _, _) = ServiceFactory::new(pool.clone(), config, tx.clone(), None);
+        (state, tx, rx)
+    };
+    let (state, tx, rx) = service();
+    let partial = stop_watcher_after_first_insert(state, tx, rx, id, a).await?;
+    assert_eq!(partial.len(), 2);
+    assert!(partial.starts_with(&old));
+    assert_eq!(partial[1].1, first.to_string_lossy());
+    assert_eq!(inventory().await?, partial);
+    assert!(!scan_completed(&pool, id).await?);
+    assert!(scan_recovery_pending(&pool, id).await?);
+
+    // The new dispatcher must replay the interrupted scan without another event.
+    tokio::fs::write(&previous, b"fake-video").await?;
+    let (restarted, _tx, rx) = service();
+    check_resumed_library(&restarted, rx, id, &partial, &last).await
+}
+
+async fn check_resumed_library(
+    restarted: &ServiceFactory,
+    rx: mpsc::Receiver<FsEvent>,
+    id: i64,
+    partial: &[(i64, String)],
+    last: &std::path::Path,
+) -> anyhow::Result<()> {
+    use emby_core::jobs::CancelReason;
+    let pool = &restarted.db;
+    let inventory = || items::list_library_physical_paths_after(pool, id, None, 4);
+    let mut events = restarted.ws_broadcast_tx.subscribe();
+    let (workers, handle) = start_fs_watcher(
+        rx,
+        restarted.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        restarted.jobs.subscribe_job_shutdown(),
+    )
+    .await;
+    wait_for_scan_recovery(pool, id).await?;
+    let complete = inventory().await?;
+    assert_eq!(complete.len(), 3);
+    assert!(complete.starts_with(partial));
+    assert_eq!(complete[2].1, last.to_string_lossy());
+    assert!(scan_completed(pool, id).await?);
+    let event: serde_json::Value = serde_json::from_str(&events.try_recv()?)?;
+    assert_eq!(
+        event["Data"]["ItemsAdded"],
+        json!([complete[2].0.to_string()])
+    );
+    assert_eq!(event["Data"]["ItemsRemoved"], json!([]));
+
+    let (_cancel, cancel_rx) = watch::channel(false);
+    emby_app::tasks::ScanHandle::refresh_library(&handle, cancel_rx)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    restarted.jobs.cancel_all_jobs(CancelReason::ServerShutdown);
+    for (_, worker) in workers {
+        worker.await?;
+    }
+    assert_eq!(inventory().await?, complete);
+    assert!(
+        events.is_empty(),
+        "unchanged rescan published another change"
+    );
+    assert!(!scan_recovery_pending(pool, id).await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL via TEST_DATABASE_URL"]
+async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only()
+-> anyhow::Result<()> {
+    with_watcher_database(check_watcher_sidecar_recovery).await
+}
+
+async fn check_watcher_sidecar_recovery(
+    database_url: String,
+    pool: emby_db::PgPool,
+) -> anyhow::Result<()> {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();
     let media_root = temp_dir.path().join("movies");
@@ -3756,9 +4009,8 @@ async fn check_watcher_sidecar_recovery(database_url: String, pool: emby_db::PgP
         .await
         .unwrap();
 
-    emby_db::repo::libraries::delete(&pool, library_id)
-        .await
-        .unwrap();
+    emby_db::repo::libraries::delete(&pool, library_id).await?;
+    Ok(())
 }
 
 async fn check_partial_watcher_nfo(

@@ -60,7 +60,9 @@ pub fn field_locked(fields: &[String], field: &str) -> bool {
     fn key(name: &str) -> &str {
         match name {
             "title" => "name",
-            "sorttitle" => "sortname",
+            "sorttitle" | "forcedsortname" => "sortname",
+            "taglines" => "tagline",
+            "runtimeticks" => "runtime",
             "plot" => "overview",
             "year" => "productionyear",
             "premiered" | "aired" => "premieredate",
@@ -88,6 +90,20 @@ pub fn field_locked(fields: &[String], field: &str) -> bool {
         .any(|f| key(&f.trim().to_ascii_lowercase()) == wanted)
 }
 
+/// Keep existing spellings and order. A source may add locks but never unlock a local field.
+pub fn merged_lock_fields(existing: &[String], local: &[String]) -> Option<serde_json::Value> {
+    if local.is_empty() {
+        return None;
+    }
+    let mut fields = existing.to_vec();
+    for field in local {
+        if !field_locked(&fields, field) {
+            fields.push(field.clone());
+        }
+    }
+    Some(serde_json::json!(fields))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +113,9 @@ mod tests {
         for (api, alias) in [
             ("Name", "Title"),
             ("SortName", "SortTitle"),
+            ("SortName", "ForcedSortName"),
+            ("Tagline", "Taglines"),
+            ("Runtime", "RunTimeTicks"),
             ("Overview", "Plot"),
             ("ProductionYear", "Year"),
             ("PremiereDate", "Aired"),

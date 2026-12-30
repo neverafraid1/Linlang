@@ -5,6 +5,7 @@
 //! 3. PG19 planner verification for pruned indexes and the path-only stream GIN.
 //! 4. Short and mixed-length search branches across items, people, taxonomy and collections.
 //! 5. Home, TV browse and person-credit page plans against an analyzed catalog.
+//! 6. Full TV scan statement counts and the rows changed by one replacement.
 
 use serde_json::json;
 use sqlx::Connection;
@@ -420,6 +421,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         0,
         20,
         Default::default(),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -446,6 +448,7 @@ async fn test_search_text_superset_and_chinese_toggle_parity() {
         false,
         0,
         20,
+        Default::default(),
         Default::default(),
     )
     .await
@@ -542,6 +545,136 @@ async fn with_isolated_planner_db<F>(
 async fn clear_search_statements(pool: &sqlx::PgPool) {
     let mut conn = pool.acquire().await.unwrap();
     conn.clear_cached_statements().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn test_pg19_episode_scan_batch_sql_and_writes() {
+    use emby_app::indexing::run_library_scan;
+    use emby_db::repo::libraries;
+
+    crate::common::with_isolated_app(|mut app, pool| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let season = dir.path().join("Fable/Season 1");
+        std::fs::create_dir_all(&season).unwrap();
+        let episode = |number: usize| season.join(format!("Fable.S01E{number:03}.mkv"));
+        let library = libraries::insert(&pool, "Fable", "tvshows", &json!([dir.path()]), &json!({}))
+            .await
+            .unwrap();
+
+        // Only the scanner uses this session. Fixture writes and row checks use pool.
+        const CAPACITY: usize = 256;
+        app.state.db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false)
+            .connect_lazy_with(pool.connect_options().as_ref().clone().statement_cache_capacity(CAPACITY));
+        let indexer = app.state.indexer();
+        let scan = async |episodes: usize, phase: &str| {
+            clear_search_statements(&app.state.db).await;
+            run_library_scan(&indexer, Some(library), None, true, false, None, None)
+                .await
+                .unwrap();
+            let statements: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT statement, custom_plans + generic_plans FROM pg_prepared_statements
+                 WHERE statement NOT LIKE '%pg_prepared_statements%'",
+            )
+            .persistent(false)
+            .fetch_all(&app.state.db)
+            .await
+            .unwrap();
+            assert!(statements.len() < CAPACITY, "statement eviction could hide SQL");
+            let total: i64 = statements.iter().map(|(_, n)| n).sum();
+            if phase == "add" && episodes == 256 && std::env::var_os("LINLANG_PRINT_QUERY_PLANS").is_some() {
+                for (sql, calls) in &statements {
+                    println!("PG19_SCAN_SQL calls={calls} {}", sql.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
+            }
+            let batches: i64 = statements.iter()
+                .filter(|(sql, _)| sql.contains("content_revision") && sql.contains("media_streams") && sql.contains("ANY("))
+                .map(|(_, n)| n)
+                .sum();
+            // One directory streams into recv_many(256). Its first read can be partial.
+            let minimum = episodes.div_ceil(256) as i64;
+            assert!((minimum..=minimum + 1).contains(&batches), "{phase} {episodes}: {statements:?}");
+            println!("PG19_SCAN {phase} episodes={episodes} statements={total} path_batches={batches}");
+            (total - batches, batches)
+        };
+        let snapshot = async || {
+            sqlx::query_as::<_, (String, i64, String)>(
+                "SELECT 'entity', id, xmin::text FROM media_entities WHERE library_id = $1
+                 UNION ALL SELECT 'presentation', id, xmin::text FROM media_presentations WHERE library_id = $1
+                 UNION ALL SELECT 'version', id, xmin::text FROM media_versions WHERE library_id = $1
+                 ORDER BY 1, 2",
+            )
+            .bind(library)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let mut baseline = None;
+        let mut previous = 0;
+        for count in [1, 256, 257] {
+            for number in previous + 1..=count {
+                std::fs::write(episode(number), b"old").unwrap();
+            }
+            let (added, batches) = scan(count, "add").await;
+            let mut rows = snapshot().await;
+            assert_eq!(rows.len(), 3 * (count + 2), "one series, one season and all episodes");
+            let owners: Vec<(i32, String, i64)> = sqlx::query_as(
+                "SELECT e.index_number, v.path, e.content_id
+                   FROM media_entities e
+                   JOIN media_versions v ON v.id=e.primary_version_id AND v.entity_id=e.id
+                   JOIN media_presentations p ON p.id=v.presentation_id AND p.entity_id=e.id
+                   JOIN media_entities season ON season.id=e.tv_parent_id AND season.type='Season'
+                   JOIN media_entities series ON series.id=season.tv_parent_id AND series.type='Series'
+                  WHERE e.library_id=$1 AND e.type='Episode' ORDER BY e.index_number",
+            ).bind(library).fetch_all(&pool).await.unwrap();
+            assert_eq!(owners.len(), count);
+            let mut identities = std::collections::HashSet::new();
+            for (i, (number, path, content)) in owners.into_iter().enumerate() {
+                assert_eq!(number as usize, i + 1);
+                assert_eq!(std::path::Path::new(&path), episode(i + 1));
+                assert!(identities.insert(content), "episodes must not share playback state");
+            }
+            let (unchanged, _) = scan(count, "unchanged").await;
+            assert_eq!(snapshot().await, rows);
+            // Once the series and season exist, allow one smart-collection lookup
+            // per changed scan and at most 15 statements per discovery batch.
+            if previous > 0 {
+                let new_files = (count - previous) as i64;
+                let limit = unchanged + 1 + batches * 15;
+                assert!(added <= limit, "{new_files} new episodes: {added} non-batch statements, limit {limit}");
+            }
+            previous = count;
+
+            let path = episode(count);
+            let version = async || {
+                sqlx::query_as::<_, (i64, i64, i64)>(
+                    "SELECT id, size, content_revision FROM media_versions WHERE library_id = $1 AND path = $2",
+                )
+                .bind(library)
+                .bind(path.to_str().unwrap())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            let (id, size, revision) = version().await;
+            assert_eq!(size, 3);
+            std::fs::write(&path, b"replacement").unwrap();
+            let (replaced, _) = scan(count, "replace").await;
+            assert_eq!(version().await, (id, 11, revision + 1));
+            let after = snapshot().await;
+            let target = rows.iter().position(|(table, key, _)| table == "version" && *key == id).unwrap();
+            assert_ne!(rows[target].2, after[target].2);
+            rows[target].2.clone_from(&after[target].2);
+            assert_eq!(after, rows, "only the replacement version can be rewritten");
+
+            // All work except the path batches must cost the same as one episode.
+            let calls = (unchanged, replaced);
+            assert_eq!(calls, *baseline.get_or_insert(calls), "episodes={count}");
+        }
+    })
+    .await;
 }
 
 fn catalog_search_query(library_id: i64, term: &str, chinese: bool, limit: i64) -> ItemQuery {
@@ -684,6 +817,7 @@ async fn test_pg19_short_search_across_repositories() {
             false,
             0,
             20,
+            Default::default(),
             Default::default(),
         )
         .await
@@ -1647,6 +1781,7 @@ async fn test_pg19_catalog_count_and_movie_people_plans() {
             0,
             50,
             Default::default(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -2098,8 +2233,10 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
             false,
             false,
             0,
-            20, Default::default(),
-),
+            20,
+            Default::default(),
+            Default::default(),
+        ),
         [
             &visible,
             video_types,
@@ -2119,8 +2256,8 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         "/Persons single Han character",
         taxonomy::list_person_page_scoped(
             &capture, video_types, &visible, None, None, true, None, None, false,
-            None, Some("周"), true, false, 0, 20, Default::default(),
-),
+            None, Some("周"), true, false, 0, 20, Default::default(), Default::default(),
+        ),
         [&visible, video_types, "周", "%周%", 0_i64, 20_i64],
         1,
         &[&["people_cjk_unigram_idx"], &["credits_by_person"]],
@@ -2129,6 +2266,26 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
     assert_eq!(by_surname.get::<i64, _>("total"), 1);
     assert_eq!(by_surname.get::<String, _>("name"), "周演员");
     let page_ids = vec![person.get::<i64, _>("id")];
+    let targeted = check_page!(
+        "/Persons by ID without images",
+        taxonomy::list_person_page_scoped(
+            &capture, video_types, &visible, None, None, true, None, None, false,
+            None, None, false, false, 0, 1,
+            people::PersonListFields {
+                skip_total_count: true,
+                skip_images: true,
+                ..Default::default()
+            },
+            taxonomy::TaxonomyIds { include: Some(page_ids.clone()), ..Default::default() },
+        ),
+        [&visible, &page_ids, 0_i64, 1_i64],
+        1,
+        &[&["people_pkey"], &["credits_by_person"]],
+        fetch_one,
+    );
+    assert_eq!(targeted.get::<i64, _>("id"), page_ids[0]);
+    let sql = captured_page_sql(&capture, "/Persons by ID without images").await;
+    assert!(!sql.replace('"', "").contains(".primary_image_tag"), "{sql}");
     check_page!(
         "Visible records by person ID",
         people::get_by_ids_in_libraries(&capture, &page_ids, &visible, VisibilityPolicy::default()),
@@ -2140,8 +2297,8 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         "/Persons search with rating limit",
         taxonomy::list_person_page_scoped(
             &capture, video_types, &visible, None, None, true, Some(100), None, false,
-            None, Some(actor), false, false, 0, 20, Default::default(),
-),
+            None, Some(actor), false, false, 0, 20, Default::default(), Default::default(),
+        ),
         [&visible, 100_i32, video_types, actor, &pattern, 0_i64, 20_i64],
         1,
         credit_index,

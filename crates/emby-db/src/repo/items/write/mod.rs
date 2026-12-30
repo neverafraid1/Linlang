@@ -174,10 +174,12 @@ impl super::lookup::MigrationSeasonTarget {
     /// season and its still-unnumbered children together, including children
     /// imported on previous pages, and migrate their fallback keys once.
     pub async fn supply_number(self, pool: &PgPool, series_id: i64, number: i32) -> DbResult<Self> {
+        use emby_core::metadata_fields::field_locked;
+
         let tx = orm_db(pool).begin().await.map_err(orm_err)?;
         // Keep the two indexed lookups separate, then lock all show scopes
         // before taking any version or entity row locks.
-        let mut candidates = Query::select()
+        let mut base = Query::select()
             .column((MediaVersions, VerCol::Id))
             .from(MediaVersions)
             .inner_join(
@@ -185,12 +187,15 @@ impl super::lookup::MigrationSeasonTarget {
                 Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
             )
             .take();
-        let mut children = candidates.clone();
-        children.and_where(unnumbered_episodes(self.id));
-        candidates
-            .and_where(VerCol::Id.is_in([self.id, series_id]))
-            .union(UnionType::All, children);
-        let ids = fetch_values::<i64>(&tx, &candidates).await?;
+        let candidates = |mut query: SelectStatement| {
+            let mut children = query.clone();
+            children.and_where(unnumbered_episodes(self.id));
+            query
+                .and_where(VerCol::Id.is_in([self.id, series_id]))
+                .union(UnionType::All, children)
+                .take()
+        };
+        let ids = fetch_values::<i64>(&tx, &candidates(base.clone())).await?;
         let providers = series_providers(&tx, Some(series_id)).await?;
         if let Some(ids) = providers.as_ref() {
             lock_udk_scopes_advisory_orm(
@@ -200,14 +205,30 @@ impl super::lookup::MigrationSeasonTarget {
             .await?;
         }
         pin_version_libraries(&tx, &ids, None).await?;
-        let entities = lock_item_rows(&tx, &ids, &[], &[], LockType::NoKeyUpdate).await?;
-        let current = fetch_values::<i64>(&tx, &candidates).await?;
+        lock_item_rows(&tx, &ids, &[], &[], LockType::NoKeyUpdate).await?;
+        // Only the post-lock membership check may decide which empty fields
+        // the import can fill. A locked null is an intentional value.
+        base.column((MediaVersions, VerCol::EntityId))
+            .column((MediaEntities, EntCol::LockedFields));
+        let current = fetch_values::<(i64, i64, JsonValue)>(&tx, &candidates(base)).await?;
         if providers != series_providers(&tx, Some(series_id)).await?
-            || ids.iter().collect::<HashSet<_>>() != current.iter().collect::<HashSet<_>>()
+            || ids.iter().collect::<HashSet<_>>()
+                != current.iter().map(|row| &row.0).collect::<HashSet<_>>()
         {
             return Err(DbError::Conflict(
                 "Season membership changed during number reconciliation".into(),
             ));
+        }
+
+        let mut season_locked = false;
+        let mut children = Vec::new();
+        for (id, entity, fields) in current {
+            let fields = decode_locked_fields(&fields)?;
+            if id == self.id {
+                season_locked = field_locked(&fields, "IndexNumber");
+            } else if id != series_id && !field_locked(&fields, "ParentIndexNumber") {
+                children.push(entity);
+            }
         }
 
         let mut synthetic = version_entity(self.id);
@@ -224,41 +245,44 @@ impl super::lookup::MigrationSeasonTarget {
             .and_where(Expr::col(EntCol::IsLocked).not())
             .returning_col(EntCol::Id)
             .take();
-        let effective_number = if let Some(row) = tx.query_one(&update).await.map_err(orm_err)? {
-            let season_id: i64 = row.try_get_by_index(0).map_err(orm_err)?;
-            let update = Query::update()
-                .table(MediaEntities)
-                .value(EntCol::ObservedSeasonNumber, number)
-                .and_where(col_eq_any(EntCol::Id, entities))
-                .and_where(unnumbered_episodes(self.id))
-                .returning_col(EntCol::Id)
-                .take();
-            let mut changed = vec![season_id];
-            for row in tx.query_all(&update).await.map_err(orm_err)? {
-                changed.push(row.try_get_by_index(0).map_err(orm_err)?);
-            }
-            sync_locked_entities_user_data_keys_orm(
-                &tx,
-                &changed,
-                &KeySyncExtra::default(),
-                KeySyncMode::Enrich,
-            )
-            .await?;
-            number
-        } else {
-            // A locked parent retains its catalog. A concurrently assigned
-            // number wins over the incoming hint.
-            MediaEntities::find()
-                .select_only()
-                .column(EntCol::IndexNumber)
-                .filter(season)
-                .into_tuple::<Option<i32>>()
-                .one(&tx)
-                .await
-                .map_err(orm_err)?
-                .ok_or_else(|| orm_err(DbErr::RecordNotFound("synthetic season".into())))?
-                .unwrap_or(number)
-        };
+        let effective_number =
+            if !season_locked && let Some(row) = tx.query_one(&update).await.map_err(orm_err)? {
+                let season_id: i64 = row.try_get_by_index(0).map_err(orm_err)?;
+                let mut changed = vec![season_id];
+                if !children.is_empty() {
+                    let update = Query::update()
+                        .table(MediaEntities)
+                        .value(EntCol::ObservedSeasonNumber, number)
+                        .and_where(col_eq_any(EntCol::Id, children))
+                        .and_where(unnumbered_episodes(self.id))
+                        .returning_col(EntCol::Id)
+                        .take();
+                    for row in tx.query_all(&update).await.map_err(orm_err)? {
+                        changed.push(row.try_get_by_index(0).map_err(orm_err)?);
+                    }
+                }
+                sync_locked_entities_user_data_keys_orm(
+                    &tx,
+                    &changed,
+                    &KeySyncExtra::default(),
+                    KeySyncMode::Enrich,
+                )
+                .await?;
+                number
+            } else {
+                // A locked parent retains its catalog. A concurrently assigned
+                // number wins over the incoming hint.
+                MediaEntities::find()
+                    .select_only()
+                    .column(EntCol::IndexNumber)
+                    .filter(season)
+                    .into_tuple::<Option<i32>>()
+                    .one(&tx)
+                    .await
+                    .map_err(orm_err)?
+                    .ok_or_else(|| orm_err(DbErr::RecordNotFound("synthetic season".into())))?
+                    .unwrap_or(number)
+            };
         tx.commit().await.map_err(orm_err)?;
         Ok(Self {
             id: self.id,
@@ -590,7 +614,12 @@ impl Default for MediaItemInsert {
     }
 }
 
-#[derive(Debug, Default)]
+pub(crate) fn decode_locked_fields(value: &JsonValue) -> DbResult<Vec<String>> {
+    serde::Deserialize::deserialize(value)
+        .map_err(|error| DbError::ValidationError(format!("Invalid LockedFields: {error}")))
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct MediaItemUpdate {
     pub name: Option<String>,
     pub original_title: Option<String>,

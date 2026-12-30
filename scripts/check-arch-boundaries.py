@@ -3506,6 +3506,9 @@ def pg19_registration_errors(data, definite_inventory, possible_inventory, desti
                 elif moving:
                     migrated.add(dest["test"])
 
+    if sum(owner == "linlang-server" for owner, _ in registered) != 24:
+        yield "W1 requires exactly 24 linlang-server PG19 destinations"
+
     for index, entry in enumerate(data.get("additional_tests", [])):
         label = f"additional_tests[{index}]"
         if (not isinstance(entry, dict) or entry.get("kind") != "pg19"
@@ -3530,9 +3533,6 @@ def pg19_registration_errors(data, definite_inventory, possible_inventory, desti
 
     if len(migrated) < 5:
         yield "the four W1 origins require at least five distinct emby-app destinations"
-    if sum(owner == "linlang-server" for owner, _ in registered) != 24:
-        yield "W1 requires exactly 24 linlang-server PG19 destinations"
-
     packages = {"linlang-server", "emby-app"}
     packages.update(group["package"] for group in data["ci_groups"].values()
                     if named_fields(group, "package"))

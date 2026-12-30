@@ -64,16 +64,30 @@ pub struct ItemListOptions<'a> {
     pub include_tv_counts: bool,
 }
 
+fn image_requested(
+    enable_images: Option<bool>,
+    types: Option<&str>,
+    limit: Option<i32>,
+    kind: &str,
+) -> bool {
+    enable_images != Some(false)
+        && limit.is_none_or(|n| n > 0)
+        && types.is_none_or(|list| {
+            list.split(',')
+                .any(|name| name.trim().eq_ignore_ascii_case(kind))
+        })
+}
+
 fn person_list_fields(
     fields: Option<&str>,
-    enable_images: Option<bool>,
+    load_primary: bool,
     skip_total_count: bool,
 ) -> emby_db::repo::people::PersonListFields {
     let keys = projection_keys(ItemProjection::Person, fields, "Person", false);
     emby_db::repo::people::PersonListFields {
         provider_ids: keys.contains("ProviderIds"),
         external_urls: keys.contains("ExternalUrls"),
-        skip_images: enable_images == Some(false),
+        skip_images: !load_primary,
         skip_total_count,
     }
 }
@@ -166,6 +180,7 @@ impl<'a> ItemListOptions<'a> {
                 apply_download_capability(item, access.can_download);
             }
         }
+        access.apply_stream_limit(&mut items);
         Ok(project_items_with_image_options(
             items,
             self.projection,

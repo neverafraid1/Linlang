@@ -24,7 +24,7 @@ use crate::resource_ids::parse_media_id;
 use emby_catalog::libraries::collection_folder_items;
 use emby_catalog::{
     feeds::{ResumePage, latest_item_types, resume_item_page},
-    projection::ItemProjection,
+    projection::{ItemProjection, apply_image_options_to_values},
 };
 
 #[derive(Deserialize, Default)]
@@ -49,7 +49,7 @@ pub async fn get_user_views(
 
     let include_hidden = q.include_hidden == Some(true);
     let (libs, _, _) = ordered_user_view_libraries(&state, user_id, include_hidden).await?;
-    let items = collection_folder_items(&state.db, &state.server_id, &libs, true).await?;
+    let items = collection_folder_items(&state.db, &state.server_id, &libs, true, true).await?;
     let total = items.len() as i32;
     Ok(json!({
         "Items": items,
@@ -435,8 +435,10 @@ pub async fn get_home_sections(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
 
-    let (libs, _, _) = ordered_user_view_libraries(&state, user_id, false).await?;
-    let parent_items = collection_folder_items(&state.db, &state.server_id, &libs, true).await?;
+    let (mut libs, _, _) = ordered_user_view_libraries(&state, user_id, false).await?;
+    libs.retain(|lib| !emby_db::repo::libraries::is_boxsets_library(lib));
+    let parent_items =
+        collection_folder_items(&state.db, &state.server_id, &libs, true, true).await?;
 
     let mut sections = Vec::with_capacity(libs.len() + 2);
     sections.push(home_section_base(
@@ -455,9 +457,6 @@ pub async fn get_home_sections(
     ));
 
     for (lib, parent_item) in libs.iter().zip(parent_items) {
-        if emby_db::repo::libraries::is_boxsets_library(lib) {
-            continue;
-        }
         let mut section = home_section_base(
             home_section_id(&format!("latestmedia:{}", lib.id)),
             format!("最新{}", lib.name),
@@ -543,14 +542,20 @@ pub async fn get_section_items(
     };
 
     if section_id.eq_ignore_ascii_case(&home_section_id("userviews")) {
-        let all_items = collection_folder_items(pool, &state.server_id, &libs, true).await?;
-        let total = all_items.len() as i32;
-        let paged: Vec<Value> = all_items
-            .into_iter()
-            .skip(start as usize)
-            .take(limit as usize)
-            .collect();
-        return Ok(page(paged, total));
+        let first = (start as usize).min(libs.len());
+        let end = first.saturating_add(limit as usize).min(libs.len());
+        let types = q.enable_image_types.as_deref();
+        let primary = super::image_requested(q.enable_images, types, q.image_type_limit, "Primary");
+        let mut items = collection_folder_items(
+            pool,
+            &state.server_id,
+            &libs[first..end],
+            q.enable_user_data != Some(false),
+            primary,
+        )
+        .await?;
+        apply_image_options_to_values(&mut items, q.enable_images, types, q.image_type_limit);
+        return Ok(page(items, libs.len() as i32));
     }
 
     let options = ItemListOptions {

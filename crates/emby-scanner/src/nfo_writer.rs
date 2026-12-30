@@ -54,6 +54,7 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
     let existing = match crate::nfo::read_xml(path).await {
         Ok(xml) => Some(xml),
         Err(ScannerError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error @ ScannerError::IoError(_)) => return Err(error),
         Err(error) => {
             tracing::warn!(
                 path = %path.display(),

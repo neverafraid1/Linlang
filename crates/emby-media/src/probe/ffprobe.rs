@@ -160,6 +160,8 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
     Ok(MediaFacts {
         container,
         size,
+        #[cfg(all(test, feature = "native-probe"))]
+        bytes_read: 0,
         run_time_ticks,
         bitrate,
         tracks: streams,

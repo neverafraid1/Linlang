@@ -24,7 +24,7 @@ use crate::{
     projections::person::person_select_list_sql,
     repo::{
         PagedResult, VisibilityPolicy, normalize_policy_tags, parent_scope_sql,
-        people::{PersonListFields, PersonRow, person_search},
+        people::{PersonListFields, PersonRow, filter_person_ids, person_search},
         positional_policy_filter, seaorm_visibility_condition,
     },
 };
@@ -53,6 +53,13 @@ pub enum TaxonomyKind {
     Genres,
     Studios,
     People,
+}
+
+/// An explicit list with no valid public IDs must match nothing.
+#[derive(Default)]
+pub struct TaxonomyIds {
+    pub include: Option<Vec<i64>>,
+    pub exclude: Vec<i64>,
 }
 
 struct FacetScope<'a> {
@@ -243,6 +250,7 @@ pub async fn list_values(
         policy_tags,
         policy_inclusive,
         None,
+        TaxonomyIds::default(),
     )
     .await
 }
@@ -260,6 +268,7 @@ pub async fn list_values_scoped(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
     scoped_entity_ids: Option<&[i64]>,
+    genre_ids: TaxonomyIds,
 ) -> DbResult<Vec<String>> {
     let facets = FacetScope {
         visible_library_ids,
@@ -271,12 +280,12 @@ pub async fn list_values_scoped(
         policy_inclusive,
         scoped_entity_ids,
     };
-    if facets.is_empty() {
+    if facets.is_empty() || genre_ids.include.as_ref().is_some_and(Vec::is_empty) {
         return Ok(Vec::new());
     }
-    let (scope, values) = facets.video_sql(video_item_types);
+    let (scope, mut values) = facets.video_sql(video_item_types);
     let values_source = facet_source(kind, &scope);
-    let sql = format!(
+    let labels = format!(
         r#"WITH values_with_source AS (
                {values_source}
            )
@@ -285,6 +294,37 @@ pub async fn list_values_scoped(
             WHERE taxonomy_name <> ''
             ORDER BY LOWER(taxonomy_name), sort_name, name, ordinality, source_id, taxonomy_name"#,
     );
+    // Only genres use dictionary IDs. An excluded ID must not hide new
+    // labels that have never been assigned a dictionary row.
+    let mut filter = String::new();
+    if matches!(kind, TaxonomyKind::Genres) {
+        for (op, ids) in [
+            ("IN", genre_ids.include),
+            ("NOT IN", Some(genre_ids.exclude)),
+        ] {
+            if let Some(ids) = ids.filter(|ids| !ids.is_empty()) {
+                values.push(ids.into());
+                filter.push_str(&format!(
+                    " AND lower(label) {op} (SELECT lower(name) FROM taxonomy_items \
+                     WHERE item_type='Genre' AND id = ANY(${}::bigint[]))",
+                    values.len()
+                ));
+            }
+        }
+    }
+    let sql = if filter.is_empty() {
+        labels
+    } else {
+        // Match the str::trim used when assigning IDs. Normalize only distinct
+        // labels, not every genre occurrence in the library.
+        format!(
+            r#"SELECT label FROM (
+                 SELECT regexp_replace(taxonomy_name COLLATE "pg_unicode_fast",
+                          '^[[:space:]]+|[[:space:]]+$', '', 'g') COLLATE "default" AS label
+                   FROM ({labels}) names
+               ) genres WHERE label <> ''{filter}"#
+        )
+    };
     // arch-guard: allow-raw-sql(DISTINCT ON selects the first credit or JSONB element by source order and ordinality)
     let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
     fetch_values(pool, stmt).await
@@ -586,6 +626,7 @@ pub async fn list_person_page_fast(
         start,
         limit,
         fields,
+        TaxonomyIds::default(),
     )
     .await
 }
@@ -619,6 +660,7 @@ pub async fn list_person_page_scoped(
     start: i64,
     limit: i64,
     fields: PersonListFields,
+    ids: TaxonomyIds,
 ) -> DbResult<PagedResult<PersonRow>> {
     let unfiltered = can_use_fast_person_taxonomy(
         video_item_types,
@@ -649,7 +691,11 @@ pub async fn list_person_page_scoped(
         policy_inclusive,
         scoped_entity_ids,
     };
-    if facets.is_empty() || selected.is_empty() || (limit <= 0 && fields.skip_total_count) {
+    if facets.is_empty()
+        || selected.is_empty()
+        || ids.include.as_ref().is_some_and(Vec::is_empty)
+        || (limit <= 0 && fields.skip_total_count)
+    {
         return Ok(PagedResult {
             items: Vec::new(),
             total_count: 0,
@@ -658,7 +704,10 @@ pub async fn list_person_page_scoped(
     let term = search.map(str::trim).filter(|term| !term.is_empty());
     // A bounded first page can stop at the last visible name. Deep offsets
     // and exact totals need the whole set of matching display names.
-    let library_wide = term.is_none() && parent_id.is_none() && scoped_entity_ids.is_none();
+    let library_wide = ids.include.is_none()
+        && term.is_none()
+        && parent_id.is_none()
+        && scoped_entity_ids.is_none();
     let first_page = library_wide && fields.skip_total_count && start <= 0 && limit < i64::MAX;
     let mut credit = facets.entities();
     let join = Expr::col((Credits, CreditCol::EntityId)).equals((MediaEntities, EntCol::Id));
@@ -688,6 +737,7 @@ pub async fn list_person_page_scoped(
         .from_as(People, "person")
         .and_where(Expr::cust("btrim(person.name) <> ''"))
         .and_where(Expr::exists(credit));
+    filter_person_ids(&mut candidates, ids.include.as_deref(), &ids.exclude);
     if let Some(term) = term {
         candidates.cond_where(person_search(term, enable_chinese_search));
     }
@@ -695,10 +745,15 @@ pub async fn list_person_page_scoped(
     let (source, values) = candidates.build(PostgresQueryBuilder);
     let mut binds: Vec<_> = values.into_iter().collect();
     if limit <= 0 {
+        let count = if ids.include.is_some() {
+            "COUNT(*)"
+        } else {
+            r#"COUNT(DISTINCT LOWER(BTRIM(p.name)) COLLATE "C")"#
+        };
         // arch-guard: allow-raw-sql(PostgreSQL DISTINCT count uses locale folding with bytewise COLLATE C equality)
         let stmt = Statement::from_sql_and_values(
             DbBackend::Postgres,
-            format!(r#"SELECT COUNT(DISTINCT LOWER(BTRIM(p.name)) COLLATE "C") FROM ({source}) p"#),
+            format!("SELECT {count} FROM ({source}) p"),
             binds,
         );
         let total_count = orm_db(pool)
@@ -741,7 +796,12 @@ pub async fn list_person_page_scoped(
             total_count: 0,
         });
     }
-    let distinct = distinct_people_sql(&source);
+    // Explicit IDs address distinct people, even when they share a name.
+    let distinct = if ids.include.is_some() {
+        format!("SELECT id, BTRIM(name) AS taxonomy_name, identity_key FROM ({source}) p")
+    } else {
+        distinct_people_sql(&source)
+    };
     let page = person_page_sql(dir, binds.len() + 1);
     binds.extend([Value::from(Ord::max(start, 0)), Ord::max(limit, 0).into()]);
     let totals = if fields.skip_total_count {

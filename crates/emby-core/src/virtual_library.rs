@@ -391,22 +391,32 @@ impl VirtualLibraryConfig {
         use serde::de::Error;
         let fields = raw
             .as_object()
-            .ok_or_else(|| serde_json::Error::custom("expected a rule object"))?;
+            .ok_or_else(|| serde_json::Error::custom("规则应为 JSON 对象"))?;
         if !fields.contains_key("Mode") {
-            return Err(serde_json::Error::custom("missing rule Mode"));
+            return Err(serde_json::Error::custom("规则缺少 Mode 字段"));
         }
-        let rule = serde_json::from_value::<Self>(raw.clone())?.normalized();
+        // Report the field path to administrators without disclosing the
+        // rejected value, which serde's default error message may contain.
+        let rule = serde_path_to_error::deserialize::<_, Self>(raw)
+            .map_err(|error| {
+                serde_json::Error::custom(format!("规则字段 {} 格式无效", error.path()))
+            })?
+            .normalized();
         let canonical = serde_json::to_value(&rule)?;
-        if fields
-            .iter()
-            .any(|(key, value)| canonical.get(key) != Some(value))
-        {
-            return Err(serde_json::Error::custom(
-                "unknown or noncanonical rule field",
-            ));
+        for (key, value) in fields {
+            let Some(expected) = canonical.get(key) else {
+                return Err(serde_json::Error::custom("规则包含未知字段"));
+            };
+            if value != expected {
+                return Err(serde_json::Error::custom(format!(
+                    "规则字段 {key} 超出范围或无法无损读取"
+                )));
+            }
         }
         if (rule.mode == VirtualLibraryMode::ExternalList) != rule.external_list_id.is_some() {
-            return Err(serde_json::Error::custom("invalid external list binding"));
+            return Err(serde_json::Error::custom(
+                "规则模式与 ExternalListId 不匹配",
+            ));
         }
         Ok(rule)
     }
@@ -638,6 +648,53 @@ mod tests {
             cfg.random_seed_bucket(42, now),
             Some("vl:42:week:2026-W01".into())
         );
+    }
+
+    #[test]
+    fn stored_rule_errors_name_the_field_without_echoing_rejected_data() {
+        for (raw, field) in [
+            (
+                json!({"Mode":"rules", "SourceLibraryIds":[1, "secret"]}),
+                "SourceLibraryIds[1]",
+            ),
+            (
+                json!({"Mode":"rules", "MaxCommunityRating":11}),
+                "MaxCommunityRating",
+            ),
+            (json!({"Mode":"rules", "secret":"secret"}), "未知字段"),
+        ] {
+            let message = VirtualLibraryConfig::from_persisted(&raw)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains(field), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
+    }
+
+    #[test]
+    fn persisted_ratings_survive_json_text_without_relaxing_field_validation() {
+        for tenth in 0..=100 {
+            let rating = tenth as f32 / 10.0;
+            let rule = VirtualLibraryConfig {
+                min_community_rating: Some(rating),
+                max_community_rating: Some(rating),
+                ..Default::default()
+            };
+            // JSONB travels through JSON text, unlike an in-memory Value clone.
+            let value = serde_json::to_value(&rule).unwrap();
+            let reloaded = serde_json::from_str::<Value>(&value.to_string()).unwrap();
+            assert_eq!(
+                VirtualLibraryConfig::from_persisted(&reloaded).unwrap(),
+                rule
+            );
+        }
+        for invalid in [
+            json!({"Mode":"rules","MinCommunityRating":-0.5}),
+            json!({"Mode":"rules","MaxCommunityRating":10.5}),
+            json!({"Mode":"rules","MaxCommunityRating":9.899999618530272_f64}),
+        ] {
+            assert!(VirtualLibraryConfig::from_persisted(&invalid).is_err());
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub async fn login(
                 &state.accounts.db,
                 std::slice::from_ref(&row),
                 Some((&state.accounts.authorization, login.user.id)),
+                &state.accounts.server_id,
             ).await {
                 Ok(mut items) => items.remove(&item_id),
                 Err(error) => {
@@ -73,7 +74,8 @@ pub async fn login(
         }))
     }).await
 }
-pub async fn logout(state: Users, token: String) -> AppResult<()> {
+pub async fn logout(state: Users, auth: crate::authentication::AuthenticatedUser) -> AppResult<()> {
+    let token = auth.token;
     state
         .accounts
         .jobs
@@ -88,6 +90,13 @@ pub async fn logout(state: Users, token: String) -> AppResult<()> {
                 .remove_cached_session(&token)
                 .await;
             result?;
+            state.accounts.session_cache.streams.report(
+                auth.user_id,
+                &auth.session_id,
+                None,
+                None,
+                true,
+            );
             Ok(())
         })
         .await

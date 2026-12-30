@@ -148,6 +148,7 @@ impl<'a> ServiceWiring<'a> {
             subtitles: app.subtitles(delivery.clone()),
             streams: app.streams(delivery.clone(), encoders.clone(), tm.clone()),
             segments: crate::streaming::HlsSegments::new(
+                app.session_cache.streams.clone(),
                 emby_catalog::access::CatalogAccess::new(app.db.clone(), app.authorization.clone()),
                 app.media_cache.clone(),
                 tm.clone(),

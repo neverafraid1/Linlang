@@ -1,7 +1,7 @@
 //! Repository for `playlists` and content-addressed `playlist_items` tables.
 
 use crate::error::{DbError, DbResult};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
@@ -20,7 +20,7 @@ use crate::{
         playlists::{self, Column as Col, Entity as Playlists},
     },
     models::{PlaylistItemRow, PlaylistRow},
-    orm::{alias_col_eq_any, col_eq_any, fetch_all, orm_db, orm_err},
+    orm::{alias_col_eq_any, col_eq_any, col_in_scope, fetch_all, orm_db, orm_err},
     repo::{
         locks::lock_id_exists,
         pagination::saturating_count,
@@ -72,13 +72,44 @@ pub async fn owner_id(pool: &PgPool, id: i64) -> DbResult<Option<Uuid>> {
         .map_err(orm_err)
 }
 
-pub async fn get_by_user(pool: &PgPool, user_id: Uuid) -> DbResult<Vec<PlaylistRow>> {
-    let rows = Playlists::find()
-        .filter(Col::UserId.eq(user_id))
+query_result! {
+    pub struct PlaylistFolder {
+        pub id: i64,
+        pub name: String,
+        pub created_at: DateTime<Utc>,
+        pub date_modified: DateTime<Utc>,
+    }
+
+    #[derive(sea_orm::DerivePartialModel)]
+    #[sea_orm(entity = "Playlists")]
+    struct PlaylistFolderQueryRow;
+}
+
+pub async fn get_by_user(
+    pool: &PgPool,
+    user_id: Uuid,
+    requested: Option<&[i64]>,
+    excluded: &[String],
+) -> DbResult<Vec<PlaylistFolder>> {
+    let mut query = Playlists::find().filter(Col::UserId.eq(user_id));
+    if let Some(ids) = requested {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(col_in_scope(Col::Id, ids.iter().copied()));
+    }
+    if !excluded.is_empty() {
+        query = query.filter(Expr::cust_with_values(
+            "playlists.id::text <> ALL($1)",
+            [excluded.to_vec()],
+        ));
+    }
+    query
+        .into_partial_model::<PlaylistFolderQueryRow>()
         .all(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(rows.into_iter().map(playlist_row).collect())
+        .map(|rows| rows.into_iter().map(Into::into).collect())
+        .map_err(orm_err)
 }
 
 fn new_playlist(name: &str, user_id: Uuid, media_type: Option<&str>) -> playlists::ActiveModel {
@@ -743,6 +774,12 @@ mod entry_tests {
     #[tokio::test]
     async fn empty_membership_changes_skip_the_transaction() {
         let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        assert!(
+            get_by_user(&pool, Uuid::new_v4(), Some(&[]), &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(add_items(&pool, 1, &[]).await.unwrap(), 0);
         remove_entries(&pool, 1, &[]).await.unwrap();
         reorder_entries(&pool, 1, &[]).await.unwrap();

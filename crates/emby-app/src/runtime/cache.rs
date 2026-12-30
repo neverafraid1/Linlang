@@ -63,6 +63,18 @@ impl RedisCache {
         })
     }
 
+    pub(crate) async fn ping(&self) -> Result<(), RedisCacheError> {
+        let mut connection = self.connection.clone();
+        let reply: String = self
+            .execute("ping", redis::cmd("PING").query_async(&mut connection))
+            .await?;
+        if reply == "PONG" {
+            Ok(())
+        } else {
+            Err(RedisCacheError)
+        }
+    }
+
     fn key(&self, key: &str) -> String {
         format!("{}:{key}", self.key_prefix)
     }

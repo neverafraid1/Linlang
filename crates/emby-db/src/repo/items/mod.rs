@@ -137,10 +137,12 @@ pub use lookup::{
     playback_history_item_meta_by_versions, playback_versions, playlist_targets,
     removal_candidates, removal_is_visible, tv_child_candidates_by_series_providers,
     version_candidates_by_emby_import, version_candidates_by_paths, version_paths_for_entity,
+    visible_version_ids,
 };
 pub use query::{
-    ItemQuery, MixedPage, VirtualLibraryQuery, canonical_item_type, query_cover_artwork,
-    query_items, query_matching_targets, query_mixed_items, query_ordered_version_ids,
+    ItemQuery, MixedPage, VirtualLibraryQuery, canonical_item_type, count_rule_libraries,
+    query_cover_artwork, query_items, query_matching_targets, query_mixed_items,
+    query_ordered_version_ids,
 };
 pub use series_metadata::{SeriesHierarchy, series_hierarchy};
 pub type VirtualRuleQuery = VirtualLibraryQuery;
@@ -151,19 +153,21 @@ pub use versions::{
     attach_version_to_existing_entity, canonical_hierarchy_version_id, merge_versions_into_primary,
     remove_alternate_media_sources, visible_version_identity,
 };
+pub(crate) use write::decode_locked_fields;
 pub use write::{
-    DeletedMediaCleanup, EpisodeStructureUpdate, MediaItemInsert, MediaItemUpdate, MigrationWrite,
-    RemovalScope, RenamedPathOutcome, ScanUpdate, ScanWrite, ScannedEpisode, StagedDeletion,
-    TagAction, apply_manual_identification, delete, delete_many, delete_many_matching_paths,
-    delete_orphaned_synthetic_tv_containers, detach_library_root, edit_media_streams,
-    has_stream_path, insert, insert_migrated_item, insert_with_status,
-    invalidate_media_info_for_version, mark_chapters_probed_empty, merge_chapter_images,
-    merge_intro_markers, migrate_renamed_directory_paths, migrate_renamed_file_path,
-    persist_probed_media, replace_media_content, replace_scanned_version,
-    replace_version_with_insert, reset_metadata_fields_for_versions,
-    reset_provider_identity_for_version, set_item_public, stage_planned_versions,
-    sync_external_subtitles, update_chapters, update_item_tags, update_media_info, update_metadata,
-    update_strm_target, update_tv_episode_structure, update_version_path,
+    DeletedMediaCleanup, EpisodeStructureUpdate, MediaItemInsert, MediaItemUpdate,
+    MigrationArtwork, MigrationWrite, RemovalScope, RenamedPathOutcome, ScanUpdate, ScanWrite,
+    ScannedEpisode, StagedDeletion, TagAction, apply_manual_identification, delete, delete_many,
+    delete_many_matching_paths, delete_orphaned_synthetic_tv_containers, detach_library_root,
+    edit_media_streams, has_stream_path, insert, insert_independent_scan_files,
+    insert_migrated_item, insert_with_status, invalidate_media_info_for_version,
+    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers,
+    migrate_renamed_directory_paths, migrate_renamed_file_path, persist_probed_media,
+    replace_media_content, replace_scanned_version, replace_version_with_insert,
+    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
+    stage_planned_versions, sync_external_subtitles, update_chapters, update_item_tags,
+    update_media_info, update_metadata, update_strm_target, update_tv_episode_structure,
+    update_version_path,
 };
 
 pub(super) use crate::repo::visibility::inherited_official_rating_sql;

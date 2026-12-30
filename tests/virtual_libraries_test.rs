@@ -735,6 +735,41 @@ async fn virtual_library_rules_runtime_hdr_4k_series_penetration_and_pinned() {
         .json()
         .await
         .unwrap();
+    let views_section = sections_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["SectionType"] == "userviews")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    let views_page: Value = app
+        .get_auth(
+            &format!("/Users/{admin_id}/Sections/{views_section}/Items?StartIndex=1&Limit=1&EnableImages=false&EnableUserData=false"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(views_page["Items"].as_array().unwrap().len(), 1);
+    assert!(views_page["TotalRecordCount"].as_i64().unwrap() >= 2);
+    let folder = &views_page["Items"][0];
+    for field in [
+        "ImageTags",
+        "BackdropImageTags",
+        "PrimaryImageAspectRatio",
+        "UserData",
+    ] {
+        assert!(
+            folder.get(field).is_none(),
+            "unexpected {field} on {folder}"
+        );
+    }
     let dv_section_id = sections_body
         .as_array()
         .unwrap()
@@ -945,6 +980,14 @@ async fn virtual_library_acl_isolation_and_per_user_watched_state() {
         json!({"SourceLibraryIds": [lib_b.to_string()], "PinnedItemIds": [movie_a_id.to_string()]}),
     )
     .await;
+    let (capped, _) = create_virtual_library(
+        &app,
+        &admin_token,
+        &format!("Capped_{suffix}"),
+        "movies",
+        json!({"SourceLibraryIds": [lib_a.to_string(), lib_b.to_string()], "MaxItems": 1}),
+    )
+    .await;
     // U1: allowed [LibA, AllMovies] — MUST NOT see LibB or MovieB even though pinned!
     let (u1_id, u1_token) = create_restricted_user(
         &app,
@@ -958,12 +1001,45 @@ async fn virtual_library_acl_isolation_and_per_user_watched_state() {
         &app,
         &pool,
         &format!("vl_u2_{suffix}"),
-        &[lib_a, lib_b, all_movies_vlib],
+        &[lib_a, lib_b, all_movies_vlib, only_b, capped],
     )
     .await;
     // U3: allowed [LibA] only (NOT AllMovies) — querying AllMovies returns 0 items
     let (u3_id, u3_token) =
         create_restricted_user(&app, &pool, &format!("vl_u3_{suffix}"), &[lib_a]).await;
+
+    // Root counts share a round trip, but not each other's sources or caps.
+    for (uid, token, expected) in [
+        (u1_id, &u1_token, vec![(all_movies_vlib, 1), (only_b, 0)]),
+        (
+            u2_id,
+            &u2_token,
+            vec![(all_movies_vlib, 2), (only_b, 1), (capped, 1)],
+        ),
+    ] {
+        let root: Value = app
+            .get_auth(
+                &format!(
+                    "/Users/{uid}/Items?Recursive=false&Fields=ChildCount&EnableImageTypes=Logo"
+                ),
+                token,
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let folders = root["Items"].as_array().unwrap();
+        for (id, count) in expected {
+            let id = id.to_string();
+            let folder = folders.iter().find(|row| row["Id"] == id).unwrap();
+            assert_eq!(folder["ChildCount"], count);
+            assert_eq!(folder["ImageTags"], json!({}));
+        }
+    }
 
     let disjoint: Value = app
         .get_auth(
@@ -1107,7 +1183,7 @@ async fn virtual_library_acl_isolation_and_per_user_watched_state() {
     assert_eq!(u1_after["TotalRecordCount"], 1);
     assert_eq!(item_ids_from_envelope(&u1_after), vec![movie_a_id]);
 
-    for lib in [all_movies_vlib, lib_a, lib_b] {
+    for lib in [all_movies_vlib, only_b, capped, lib_a, lib_b] {
         let _ = emby_db::repo::libraries::delete(&pool, lib).await;
     }
     for uid in [admin_id, u1_id, u2_id, u3_id] {
@@ -1514,6 +1590,106 @@ async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
         let _ = emby_db::repo::libraries::delete(&pool, lib).await;
     }
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn smart_collection_rating_roundtrips_and_refreshes_after_scan() {
+    crate::common::with_isolated_app(|app, pool| async move {
+        let (_, token, _) = app.create_and_login_user(&pool, "admin", true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Movies");
+        tokio::fs::create_dir(&root).await.unwrap();
+        let library = emby_db::repo::libraries::insert(
+            &pool,
+            "Movies",
+            "movies",
+            &json!([root]),
+            &json!({
+                "LinlangRefreshMetadataDuringLibraryScan": true,
+                "LinlangExtractMediaInfoDuringLibraryScan": false,
+                "LocalMetadataReaderOrder": ["Nfo"],
+                "TypeOptions": [{"Type":"Movie", "MetadataFetchers":[], "ImageFetchers":[]}]
+            }),
+        )
+        .await
+        .unwrap();
+        let create = async |name: &str| {
+            let response = app
+                .post_auth("/Linlang/VirtualLibraries", &token)
+                .json(&json!({
+                    "Name": name, "CollectionType": "movies", "OutputMode": "collection",
+                    "Config": {"SourceLibraryIds": [library.to_string()], "MaxCommunityRating": 9.9}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 201);
+            let row: Value = response.json().await.unwrap();
+            assert_eq!(row["Config"]["MaxCommunityRating"], 9.9);
+            assert_eq!(row["MatchedCount"], 0);
+            row["Id"].as_str().unwrap().parse::<i64>().unwrap()
+        };
+        let current = create("New rule").await;
+        let existing = create("Stored rule").await;
+        // Inject the exact JSONB decimal from v0.1.2 without parsing it in the test client.
+        sqlx::query(
+            "UPDATE smart_collections SET config = jsonb_set(
+                config, '{MaxCommunityRating}', '9.899999618530273'::jsonb)
+             WHERE collection_id = $1",
+        )
+        .bind(existing)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for (name, rating) in [("Boundary", "9.9"), ("Above", "10")] {
+            let nfo = format!("<movie><title>{name}</title><rating>{rating}</rating></movie>");
+            tokio::fs::write(root.join(format!("{name}.mkv")), b"fixture").await.unwrap();
+            tokio::fs::write(root.join(format!("{name}.nfo")), nfo).await.unwrap();
+        }
+        emby_app::indexing::run_library_scan(
+            &app.state.indexer(), Some(library), None, false, false, None, None,
+        )
+        .await
+        .unwrap();
+
+        let movie = async |name: &str| {
+            let path = root.join(format!("{name}.mkv"));
+            emby_db::repo::items::get_by_path_in_library(&pool, library, path.to_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let boundary = movie("Boundary").await;
+        assert_eq!(boundary.community_rating, Some(9.9));
+        assert_eq!(movie("Above").await.community_rating, Some(10.0));
+        let response = app.get_auth("/Linlang/VirtualLibraries", &token).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let list: Value = response.json().await.unwrap();
+        for id in [current, existing] {
+            let key = id.to_string();
+            let rule = list["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["Id"] == key)
+                .unwrap();
+            assert_eq!(rule["Config"]["MaxCommunityRating"], 9.9);
+            assert_eq!(rule["MatchedCount"], 1);
+            let ids = emby_db::repo::collections::get_item_ids(&pool, id).await.unwrap();
+            assert_eq!(ids, [boundary.id]);
+        }
+        let stored: String = sqlx::query_scalar(
+            "SELECT config ->> 'MaxCommunityRating' FROM smart_collections WHERE collection_id = $1",
+        )
+        .bind(existing)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, "9.899999618530273");
+    })
+    .await;
 }
 
 /// Rule-based Smart Collection (`OutputMode: "collection"`) end-to-end CRUD,

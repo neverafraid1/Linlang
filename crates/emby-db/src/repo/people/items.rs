@@ -28,12 +28,11 @@ fn birth_year() -> Expr {
 }
 
 fn profile_filters(scope: &mut SelectStatement, q: &ItemQuery) {
-    if let Some(ids) = &q.ids {
-        scope.and_where(person_col(Col::Id).eq(PgFunc::any(ids.clone())));
-    }
-    if let Some(ids) = q.exclude_ids.as_ref().filter(|v| !v.is_empty()) {
-        scope.and_where(person_col(Col::Id).ne(PgFunc::all(ids.clone())));
-    }
+    filter_person_ids(
+        scope,
+        q.ids.as_deref(),
+        q.exclude_ids.as_deref().unwrap_or_default(),
+    );
     if let Some(term) = q
         .name_contains
         .as_deref()

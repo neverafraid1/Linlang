@@ -334,6 +334,8 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
         include_str!("../../../../migrations/pg19/002_catalog_query_indexes.sql");
     const PATHS: &str = include_str!("../../../../migrations/pg19/003_stream_path_references.sql");
     const SORT: &str = include_str!("../../../../migrations/pg19/004_catalog_sort_name.sql");
+    const CONFIRMATION: &str =
+        include_str!("../../../../migrations/pg19/005_scrape_needs_confirmation.sql");
     const CATALOG: &str = "SELECT c.relname::text, c.oid::bigint, pg_get_indexdef(c.oid)
         FROM pg_index i JOIN pg_class c ON i.indexrelid = c.oid
         WHERE c.relnamespace = 'public'::regnamespace AND i.indisvalid AND i.indisready
@@ -342,11 +344,14 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
                             'people_cjk_unigram_idx', 'media_entities_facets_idx',
                             'people_display_order_idx', 'people_display_name_idx',
                             'media_versions_stream_paths_idx', 'media_entities_library_type_sort_name_idx',
-                            'media_entities_catalog_type_sort_name_idx')
+                            'media_entities_catalog_type_sort_name_idx', 'media_entities_scrape_issues_idx')
         ORDER BY c.relname";
     let installed: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
-    assert_eq!(installed.len(), 10);
+    assert_eq!(installed.len(), 11);
     for (name, _, definition) in &installed {
+        if name == "media_entities_scrape_issues_idx" {
+            assert!(definition.contains("needs_confirmation"), "{definition}");
+        }
         if name.ends_with("_sort_name_idx") {
             assert!(
                 definition.contains("btrim(sort_name)") && definition.contains("btrim(name)"),
@@ -359,6 +364,7 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(MIGRATION).execute(pool).await?;
     sqlx::raw_sql(PATHS).execute(pool).await?;
     sqlx::raw_sql(SORT).execute(pool).await?;
+    sqlx::raw_sql(CONFIRMATION).execute(pool).await?;
     let reapplied: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
     assert_eq!(installed, reapplied);
     Ok(())
@@ -417,7 +423,10 @@ async fn target_schema_roundtrip() -> TestResult {
             sqlx::query_as("SELECT version, success FROM public._sqlx_migrations ORDER BY version")
                 .fetch_all(&pool)
                 .await?;
-        assert_eq!(installed, [(1, true), (2, true), (3, true), (4, true)]);
+        assert_eq!(
+            installed,
+            [(1, true), (2, true), (3, true), (4, true), (5, true)]
+        );
         check_repeatable_catalog_indexes(&pool).await?;
         let mapping = Mapping::entities();
         let catalog = Mapping::catalog(&pool).await?;

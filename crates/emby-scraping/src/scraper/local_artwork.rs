@@ -187,23 +187,21 @@ pub(super) fn local_artwork_destination(
     Some(target_dir.join(file_name))
 }
 
-async fn parent_has_multiple_videos(media_path: &Path) -> bool {
+async fn parent_has_multiple_videos(media_path: &Path) -> std::io::Result<bool> {
     let Some(parent) = media_path.parent() else {
-        return false;
+        return Ok(false);
     };
-    let Ok(mut entries) = tokio::fs::read_dir(parent).await else {
-        return false;
-    };
+    let mut entries = tokio::fs::read_dir(parent).await?;
     let mut video_count = 0usize;
-    while let Ok(Some(entry)) = entries.next_entry().await {
+    while let Some(entry) = entries.next_entry().await? {
         if emby_scanner::formats::is_media_file(&entry.path()) {
             video_count += 1;
             if video_count >= 2 {
-                return true;
+                return Ok(true);
             }
         }
     }
-    false
+    Ok(false)
 }
 
 pub(super) async fn save_local_artwork_copy(
@@ -214,20 +212,17 @@ pub(super) async fn save_local_artwork_copy(
     blob_path: &Path,
     format: &str,
     overwrite: bool,
-) {
+) -> std::io::Result<()> {
     let Some(media_path) = media_path else {
-        return;
+        return Ok(());
     };
-    let is_directory = tokio::fs::metadata(media_path)
-        .await
-        .map(|meta| meta.is_dir())
-        .unwrap_or(false);
+    let is_directory = tokio::fs::metadata(media_path).await?.is_dir();
     let shared_movie_folder = if !is_directory
         && !item_type.eq_ignore_ascii_case("Series")
         && !item_type.eq_ignore_ascii_case("Season")
         && !item_type.eq_ignore_ascii_case("Episode")
     {
-        parent_has_multiple_videos(media_path).await
+        parent_has_multiple_videos(media_path).await?
     } else {
         false
     };
@@ -240,33 +235,24 @@ pub(super) async fn save_local_artwork_copy(
         is_directory,
         shared_movie_folder,
     ) else {
-        return;
+        return Ok(());
     };
-    if !overwrite && tokio::fs::try_exists(&dest).await.unwrap_or(false) {
-        return;
+    if !overwrite && emby_scanner::sidecar_file_exists(&dest).await? {
+        return Ok(());
     }
-    let bytes = match tokio::fs::read(blob_path).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            warn!(
-                src = %blob_path.display(),
-                %error,
-                "Cannot read cached artwork blob for local folder export"
-            );
-            return;
-        }
-    };
-    write_artwork_copy(&dest, &bytes, overwrite).await;
+    let bytes = tokio::fs::read(blob_path).await?;
+    write_artwork_copy(&dest, &bytes, overwrite).await
 }
 
-pub(super) async fn write_artwork_copy(dest: &Path, bytes: &[u8], overwrite: bool) {
-    let result = if overwrite {
+pub(super) async fn write_artwork_copy(
+    dest: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+) -> std::io::Result<()> {
+    if overwrite {
         emby_scanner::atomic_write_bytes(dest, bytes, "artwork").await
     } else {
         emby_scanner::create_sidecar_if_absent(dest, bytes).await
-    };
-    if let Err(error) = result {
-        warn!(dest = %dest.display(), %error, "Cannot save local artwork copy alongside media file");
     }
 }
 

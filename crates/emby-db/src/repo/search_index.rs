@@ -26,7 +26,21 @@ pub fn entity_search_and_sort_keys(
     extra_data: &Value,
 ) -> (String, String) {
     // TV labels belong to the parent. Indexing them here bypasses its visibility policy.
-    let parsed_name = extra_data.get("ParsedName").and_then(Value::as_str);
+    entity_keys(
+        name,
+        original_title,
+        sort_name,
+        extra_data.get("ParsedName"),
+    )
+}
+
+fn entity_keys(
+    name: &str,
+    original_title: Option<&str>,
+    sort_name: Option<&str>,
+    parsed_name: Option<&Value>,
+) -> (String, String) {
+    let parsed_name = parsed_name.and_then(Value::as_str);
     let search_text = build_search_tokens(&[Some(name), original_title, sort_name, parsed_name]);
     let sort_key = pinyin_sort_key(name, sort_name);
     (search_text, sort_key)
@@ -53,16 +67,13 @@ pub struct SearchIndexBackfillStats {
     pub collections_updated: u64,
 }
 
-// SeaORM 2 derives FromQueryResult implicitly. Disable that copy since
-// each seed derives the decoder explicitly alongside DerivePartialModel.
-#[derive(DerivePartialModel, FromQueryResult)]
-#[sea_orm(entity = "media_entities::Entity", from_query_result = "false")]
+#[derive(FromQueryResult)]
 struct EntityBackfillSeed {
     id: i64,
     name: String,
     original_title: Option<String>,
     sort_name: Option<String>,
-    extra_data: Value,
+    parsed_name: Option<Value>,
 }
 
 #[derive(DerivePartialModel, FromQueryResult)]
@@ -119,9 +130,17 @@ pub async fn backfill_search_indexes(
                 .filter(Column::PinyinSortName.eq("").or(Column::SearchText.eq("")));
         }
         let rows = query
+            .select_only()
+            .columns([
+                Column::Id,
+                Column::Name,
+                Column::OriginalTitle,
+                Column::SortName,
+            ])
+            .column_as(Expr::cust("extra_data -> 'ParsedName'"), "parsed_name")
             .order_by_asc(Column::Id)
             .limit(BACKFILL_BATCH_SIZE as u64)
-            .into_partial_model::<EntityBackfillSeed>()
+            .into_model::<EntityBackfillSeed>()
             .all(&db)
             .await
             .map_err(orm_err)?;
@@ -136,11 +155,11 @@ pub async fn backfill_search_indexes(
         let mut src_names = Vec::with_capacity(rows.len());
         let mut sources = Vec::with_capacity(rows.len());
         for row in rows {
-            let (search_text, sort_key) = entity_search_and_sort_keys(
+            let (search_text, sort_key) = entity_keys(
                 &row.name,
                 row.original_title.as_deref(),
                 row.sort_name.as_deref(),
-                &row.extra_data,
+                row.parsed_name.as_ref(),
             );
             ids.push(row.id);
             search_texts.push(search_text);
@@ -151,7 +170,7 @@ pub async fn backfill_search_indexes(
             sources.push(json!({
                 "original_title": row.original_title,
                 "sort_name": row.sort_name,
-                "ParsedName": row.extra_data.get("ParsedName"),
+                "ParsedName": row.parsed_name,
             }));
         }
 

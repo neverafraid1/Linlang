@@ -103,9 +103,60 @@ async fn listing_after_missing_backdrop_returns_compacted_deletion_indices() {
     verify_local_backdrop_edits(&app, &token, library)
         .await
         .unwrap();
+    verify_import_artwork_locks(&app, entity).await.unwrap();
 
     libraries::delete(&pool, library).await.unwrap();
     users::delete(&pool, admin).await.unwrap();
+}
+
+async fn verify_import_artwork_locks(app: &TestApp, entity: i64) -> anyhow::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use emby_app::image_store::save_imported_image_bytes;
+
+    let pool = &app.state.db;
+    let store = app.state.image_store();
+    let import = async |png: &str| -> anyhow::Result<()> {
+        save_imported_image_bytes(
+            &store,
+            "Entity",
+            entity,
+            "Primary",
+            0,
+            STANDARD.decode(png)?,
+            Some("image/png"),
+        )
+        .await?;
+        Ok(())
+    };
+    import(POSTER).await?;
+    let original = primary_row(pool, "Entity", entity).await;
+    // The downloaded replacement reaches publication before the lock edit
+    // commits. Only a check under the owner lock can observe this edit.
+    let mut edit = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar(
+        "UPDATE media_entities SET locked_fields = $2 WHERE id = $1 RETURNING pg_backend_pid()",
+    )
+    .bind(entity)
+    .bind(json!(["iMaGeS"]))
+    .fetch_one(&mut *edit)
+    .await?;
+    let (result, locked) = tokio::join!(import(RESTRICTED), async move {
+        crate::common::wait_for_blocked_query(&mut edit, blocker).await?;
+        edit.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    locked?;
+    result?;
+    assert_eq!(primary_row(pool, "Entity", entity).await.id, original.id);
+    assert!(tokio::fs::try_exists(&original.path).await?);
+
+    sqlx::query("UPDATE media_entities SET is_locked = TRUE, locked_fields = '[]' WHERE id = $1")
+        .bind(entity)
+        .execute(pool)
+        .await?;
+    import(LEGACY).await?;
+    assert_eq!(primary_row(pool, "Entity", entity).await.id, original.id);
+    Ok(())
 }
 
 async fn verify_local_backdrop_edits(
@@ -639,6 +690,69 @@ async fn poster_wall_hot_path_enforces_access_tag_caching_variant_304_and_lazy_b
     users::delete(&pool, admin).await.unwrap();
 }
 
+async fn replace_from_remote_image(
+    app: &TestApp,
+    token: &str,
+    endpoint: &str,
+    entity: i64,
+) -> anyhow::Result<ImageRow> {
+    use axum::{Router, response::Redirect, routing::get};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    // Use the application's configured HTTP proxy for the .test origin.
+    // The real image client still validates each URL and redirect.
+    let origin = "http://artwork.example.test/poster.png";
+    let png = STANDARD.decode(LEGACY)?;
+    let body = png.clone();
+    let proxy = Router::new()
+        .route(
+            "/poster.png",
+            get(move || async move { ([(CONTENT_TYPE, "image/png")], body) }),
+        )
+        .route(
+            "/redirect",
+            get(|| async { Redirect::temporary("http://127.0.0.1/poster.png") }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move { axum::serve(listener, proxy).await });
+    let previous = app
+        .state
+        .runtime_config
+        .write()
+        .await
+        .http_proxy
+        .replace(format!("http://{addr}"));
+    for route in ["/Images/Remote", "/Items/RemoteSearch/Image"] {
+        let result = app
+            .get_auth(route, token)
+            .query(&[("ImageUrl", origin)])
+            .send()
+            .await?;
+        assert_eq!(result.status(), 200);
+        assert_eq!(result.headers()[CONTENT_TYPE], "image/png");
+        assert_eq!(result.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(result.bytes().await?, png);
+    }
+    let blocked = app
+        .get_auth("/Images/Remote", token)
+        .query(&[("ImageUrl", "http://artwork.example.test/redirect")])
+        .send()
+        .await?;
+    assert_eq!(blocked.status(), 400);
+    let update = app
+        .post_auth(&format!("{endpoint}/0/Url"), token)
+        .query(&[("Url", origin)])
+        .send()
+        .await?;
+    assert_eq!(update.status(), 204);
+    app.state.runtime_config.write().await.http_proxy = previous;
+    task.abort();
+    let row = primary_row(&app.state.db, "Entity", entity).await;
+    assert_eq!(tokio::fs::read(&row.path).await?, png);
+    Ok(row)
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn image_target_cache_hits_locally_enforces_acl_and_invalidates_on_mutations() {
@@ -738,10 +852,24 @@ async fn image_target_cache_hits_locally_enforces_acl_and_invalidates_on_mutatio
     let replaced_etag = variant_etag(&after_upload, &replaced_row.tag, REVALIDATE);
     assert_ne!(replaced_etag, first_etag);
 
+    // A URL-based replacement must invalidate the same warmed variant.
+    let downloaded = replace_from_remote_image(&app, &admin_token, &endpoint, entity)
+        .await
+        .unwrap();
+    let after_download = app
+        .get_auth(&variant_url, &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        variant_etag(&after_download, &downloaded.tag, REVALIDATE),
+        replaced_etag
+    );
+
     // 6. Removing the backing file on disk (without rendered cache hit via raw original)
     //    evicts the cached target and deletes the stale DB row (Emby returns 500 for a
     //    playable Movie's missing Primary image).
-    tokio::fs::remove_file(&replaced_row.path).await.unwrap();
+    tokio::fs::remove_file(&downloaded.path).await.unwrap();
     let after_missing = app.get_auth(&endpoint, &admin_token).send().await.unwrap();
     assert_eq!(after_missing.status(), 500);
     assert!(

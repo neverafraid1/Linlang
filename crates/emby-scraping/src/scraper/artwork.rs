@@ -172,6 +172,15 @@ pub(super) async fn refresh_artwork(
     } else {
         session.load_local_artwork(item_id).await?
     };
+    // Already committed slots do not enter the download plan again. Complete
+    // missing local copies on a retry, without replacing the user's files.
+    if session.retrying
+        && options.save_artwork_into_media_folders
+        && !options.replace_images
+        && (!local.tags.is_empty() || !local.backdrops.is_empty())
+    {
+        restore_missing_copies(session, existing_row.entity_id).await?;
+    }
     let mut result = ArtworkResult {
         changed: local.added,
         dispatch: false,
@@ -247,12 +256,15 @@ impl<'a> ArtworkDownload<'a> {
         client: &reqwest::Client,
         cache_dir: &Path,
         existing_backdrops: &[String],
-    ) -> Vec<(&'static str, StoredImageBlob, &'a RemoteImageResult)> {
+    ) -> ProviderResult<Vec<(&'static str, StoredImageBlob, &'a RemoteImageResult)>> {
         let mut found = Vec::new();
         let mut tags = HashSet::new();
         for image in self.candidates {
             let stored = match download_image(client, &image.url, cache_dir).await {
                 Ok(blob) => blob,
+                // The remote bytes were valid. Trying another URL cannot
+                // repair a failed write to the local blob store.
+                Err(error @ MetadataError::IoError(_)) => return Err(error),
                 Err(error) => {
                     warn!(kind = self.kind, %error, "Artwork download failed");
                     continue;
@@ -271,7 +283,7 @@ impl<'a> ArtworkDownload<'a> {
                 break;
             }
         }
-        found
+        Ok(found)
     }
 }
 
@@ -337,17 +349,13 @@ impl ArtworkRefresh<'_> {
         if width < session.options.image_min_width(kind) {
             return Ok(());
         }
-        let Ok(mut stored) = emby_metadata::images::store_image_blob(
+        let mut stored = emby_metadata::images::store_image_blob(
             session.cache_dir,
             &bytes,
             Some(content_type),
             None,
         )
-        .await
-        else {
-            warn!(kind, "Cannot store Posterizarr image");
-            return Ok(());
-        };
+        .await?;
         stored.width = Some(width);
         stored.height = Some(height);
         self.record(session, kind, stored, None).await
@@ -366,9 +374,6 @@ impl ArtworkRefresh<'_> {
         if changed {
             session.catalog_written.store(true, Ordering::Relaxed);
         }
-        for image in &self.staged {
-            save_published_copy(session, image).await;
-        }
         if !removed_paths.is_empty()
             && let Err(error) = session
                 .artwork
@@ -376,6 +381,16 @@ impl ArtworkRefresh<'_> {
                 .await
         {
             warn!(%error, "Cannot remove replaced item artwork after commit");
+        }
+        for image in &self.staged {
+            save_published_copy(
+                session,
+                &image.image_type,
+                image.image_index,
+                Path::new(&image.path),
+                &image.format,
+            )
+            .await?;
         }
         Ok(changed)
     }
@@ -467,8 +482,10 @@ impl ArtworkRefresh<'_> {
             .buffered(4)
             .collect::<Vec<_>>()
             .await;
-        for (kind, stored, image) in batches.into_iter().flatten() {
-            self.record(session, kind, stored, Some(image)).await?;
+        for batch in batches {
+            for (kind, stored, image) in batch? {
+                self.record(session, kind, stored, Some(image)).await?;
+            }
         }
         Ok(())
     }
@@ -510,7 +527,7 @@ impl ArtworkRefresh<'_> {
                 return Ok(());
             }
             session.catalog_written.store(true, Ordering::Relaxed);
-            save_published_copy(session, &image).await;
+            save_published_copy(session, kind, index, &stored.path, &stored.format).await?;
         }
         self.changed = true;
         if backdrop {
@@ -522,19 +539,46 @@ impl ArtworkRefresh<'_> {
     }
 }
 
-async fn save_published_copy(session: &ScrapeSession<'_>, image: &StagedImage) {
+async fn restore_missing_copies(session: &ScrapeSession<'_>, entity_id: i64) -> anyhow::Result<()> {
+    let blobs = session.cache_dir.join("images/blobs");
+    let images =
+        emby_db::repo::images::list_owner_images_ordered(session.pool, "Entity", entity_id).await?;
+    for image in images {
+        let path = Path::new(&image.path);
+        // Only a managed blob is an export source. A local image may be the
+        // user's own sidecar, or belong to a sibling media directory.
+        if path.parent().and_then(Path::parent) != Some(blobs.as_path()) {
+            continue;
+        }
+        if let Some(format) = path.extension().and_then(|s| s.to_str()) {
+            save_published_copy(session, &image.image_type, image.image_index, path, format)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn save_published_copy(
+    session: &ScrapeSession<'_>,
+    kind: &str,
+    index: i32,
+    path: &Path,
+    format: &str,
+) -> anyhow::Result<()> {
     if session.options.save_artwork_into_media_folders {
         save_local_artwork_copy(
             session.media_path,
             session.item_type,
-            &image.image_type,
-            image.image_index,
-            Path::new(&image.path),
-            &image.format,
+            kind,
+            index,
+            path,
+            format,
             session.options.replace_images,
         )
-        .await;
+        .await
+        .map_err(|error| anyhow::anyhow!("Cannot save {kind} artwork beside the media: {error}"))?;
     }
+    Ok(())
 }
 
 /// 构建带代理的 HTTP client（用于图片下载）

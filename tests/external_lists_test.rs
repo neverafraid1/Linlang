@@ -161,6 +161,26 @@ async fn external_list_snapshot_rejects_damage_and_preserves_unchanged_rows() {
     assert_eq!(sync().await, StatusCode::BAD_GATEWAY);
     assert_eq!(members().await, [movie]);
     assert!(list().await.last_synced_at.is_none());
+    let revision = async || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM external_lists WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let first_failure = revision().await;
+    assert_eq!(sync().await, StatusCode::BAD_GATEWAY);
+    assert_eq!(revision().await, first_failure);
+    *payload.lock().unwrap() = json!({"error":"source unavailable"});
+    assert_eq!(sync().await, StatusCode::BAD_GATEWAY);
+    assert_ne!(revision().await, first_failure);
+    assert!(
+        list()
+            .await
+            .last_error
+            .unwrap()
+            .contains("source unavailable")
+    );
 
     // Hold the due batch at the dispatch boundary while an administrator
     // disables the list. A manual refresh must still be possible.
@@ -3107,9 +3127,11 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
         "/users/alex/lists/top-scifi/items",
         // The upstream server may use a smaller page size than requested.
         get(
-            move |axum::extract::Query(query): axum::extract::Query<
+            move |headers: axum::http::HeaderMap,
+                  axum::extract::Query(query): axum::extract::Query<
                 std::collections::HashMap<String, String>,
             >| {
+                assert_eq!(headers["trakt-api-key"], "test-trakt-client-id");
                 let page = query["page"].parse::<usize>().unwrap();
                 let (count, body) = if page == 2 && shrink_on_second_page.load(Ordering::SeqCst) {
                     ("1", json!([]))

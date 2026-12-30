@@ -1,7 +1,6 @@
 //! Playlist access, visible paging and editing. Entry IDs identify occurrences.
 use crate::{
     access::{AccessService, UserAccessContext},
-    item_dto::row_to_dto_with_server_id,
     lists::{ListAccessError, ListActor, ListEnrichmentTargets},
     presentation::{emby_date, stable_tag},
     projection::{ItemProjection, media_fields_for, project_item_dto_with_image_options},
@@ -183,7 +182,7 @@ impl Playlist<'_> {
             .into_iter()
             .filter_map(|entry| {
                 rows_by_id.get(&entry.item_id).cloned().map(|row| {
-                    let mut dto = row_to_dto_with_server_id(row, Some(server_id));
+                    let mut dto = access.item_dto(row, server_id);
                     apply_download_capability(&mut dto, access.can_download);
                     (entry.entry_id.to_string(), dto)
                 })
@@ -345,7 +344,7 @@ pub async fn folders(
     pool: &emby_db::PgPool,
     flags: crate::SearchSortFlags,
     query: FolderQuery<'_>,
-) -> DbResult<(Vec<emby_db::models::PlaylistRow>, i32)> {
+) -> DbResult<(Vec<playlists::PlaylistFolder>, i32)> {
     let FolderQuery {
         owner_user_id,
         start_index,
@@ -366,21 +365,21 @@ pub async fn folders(
         enable_pinyin_sort,
     } = flags;
     let search_term = search_term.map(str::trim).filter(|term| !term.is_empty());
-    let mut rows = emby_db::repo::playlists::get_by_user(pool, owner_user_id).await?;
-    rows.retain(|row| {
-        let id_str = row.id.to_string();
-        let not_excluded =
-            excluded_tokens.is_empty() || !excluded_tokens.iter().any(|tok| tok == &id_str);
-        not_excluded
-            && (!restrict_to_requested_ids || requested_ids.contains(&row.id))
-            && search_term.is_none_or(|term| {
-                if enable_chinese_search {
-                    emby_core::chinese::matches_chinese_search(&[Some(row.name.as_str())], term)
-                } else {
-                    row.name.to_lowercase().contains(&term.to_lowercase())
-                }
-            })
-    });
+    let mut rows = playlists::get_by_user(
+        pool,
+        owner_user_id,
+        restrict_to_requested_ids.then_some(requested_ids),
+        excluded_tokens,
+    )
+    .await?;
+    if let Some(term) = search_term {
+        if enable_chinese_search {
+            rows.retain(|row| emby_core::chinese::matches_chinese_search(&[Some(&row.name)], term));
+        } else {
+            let term = term.to_lowercase();
+            rows.retain(|row| row.name.to_lowercase().contains(&term));
+        }
+    }
     let sort = emby_db::repo::items::SortSpec::parse(sort_by, sort_order);
     use emby_db::repo::SortKey;
     // Sort once, after filtering. A stable final ID keeps equal titles on

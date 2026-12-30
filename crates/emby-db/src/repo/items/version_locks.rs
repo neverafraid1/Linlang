@@ -27,13 +27,17 @@ use crate::{
     repo::{lock_text_advisory_orm, locks::pin_libraries_ordered},
 };
 
+pub(super) fn source_group_key(library_id: i64, item_type: &str, source_group: &str) -> String {
+    format!("source-group:{library_id}:{item_type}:{source_group}")
+}
+
 pub(super) async fn lock_source_group(
     tx: &DatabaseTransaction,
     library_id: i64,
     item_type: &str,
     source_group: &str,
 ) -> DbResult<()> {
-    let key = format!("source-group:{library_id}:{item_type}:{source_group}");
+    let key = source_group_key(library_id, item_type, source_group);
     lock_text_advisory_orm(tx, &key).await
 }
 
@@ -410,7 +414,15 @@ pub(super) async fn create_provisional_entity(
     tx: &DatabaseTransaction,
     source_entity_id: i64,
 ) -> DbResult<i64> {
-    let local = [
+    create_provisional_entity_with_hints(tx, source_entity_id, false).await
+}
+
+pub(super) async fn create_provisional_entity_with_hints(
+    tx: &DatabaseTransaction,
+    source_entity_id: i64,
+    keep_search_hints: bool,
+) -> DbResult<i64> {
+    let mut local = vec![
         EntCol::Name,
         EntCol::SortName,
         EntCol::Type,
@@ -425,24 +437,32 @@ pub(super) async fn create_provisional_entity(
         EntCol::OfficialRating,
         EntCol::Tags,
     ];
-    let (kind, name, sort_name) = MediaEntities::find_by_id(source_entity_id)
+    // A title reset keeps the parsed search hints of this presentation.
+    // Other splits start from a local shell with no inherited aliases.
+    let extra = if keep_search_hints {
+        local.extend([EntCol::ExtraData, EntCol::ProductionYear]);
+        Expr::col(EntCol::ExtraData)
+    } else {
+        Expr::val(serde_json::json!({}))
+    };
+    let (kind, name, sort_name, hints) = MediaEntities::find_by_id(source_entity_id)
         .select_only()
         .columns([EntCol::Type, EntCol::Name, EntCol::SortName])
-        .into_tuple::<(String, String, Option<String>)>()
+        .column_as(extra, "hints")
+        .into_tuple::<(String, String, Option<String>, serde_json::Value)>()
         .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing insert source".into())))?;
-    // The source's original title and parsed alias do not belong to this shell.
     let (search, pinyin) = crate::repo::search_index::entity_search_and_sort_keys(
         &name,
         None,
         sort_name.as_deref(),
-        &serde_json::Value::Null,
+        &hints,
     );
     let content = crate::repo::user_data_key::allocate(tx, &kind).await?;
     let source = Query::select()
-        .columns(local)
+        .columns(local.iter().copied())
         .expr(Expr::val(search))
         .expr(Expr::val(pinyin))
         .expr(Expr::val(content))

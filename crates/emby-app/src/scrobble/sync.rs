@@ -691,14 +691,11 @@ struct LibraryAccount {
 }
 
 impl LibraryAccount {
-    fn eligible(row: UserScrobbleAccountRow) -> Option<Self> {
-        if !row.import_watched_enabled && !row.import_playback_progress {
-            return None;
-        }
+    fn from_binding((user_id, provider, binding_version): (Uuid, String, i64)) -> Option<Self> {
         Some(Self {
-            user_id: row.user_id,
-            provider: ScrobbleProvider::parse(&row.provider)?,
-            binding_version: row.binding_version,
+            user_id,
+            provider: ScrobbleProvider::parse(&provider)?,
+            binding_version,
         })
     }
 }
@@ -779,9 +776,9 @@ pub async fn import_newly_identified_items(
     if batch.is_empty() || is_cancelled(Some(shutdown_rx)) {
         return Ok(LibrarySyncBatch::default());
     }
-    let accounts = emby_db::repo::scrobble::list_enabled_active(&app_state.db)
+    let accounts = emby_db::repo::scrobble::library_import_bindings(&app_state.db)
         .await
-        .map(|rows| rows.into_iter().filter_map(LibraryAccount::eligible));
+        .map(|rows| rows.into_iter().filter_map(LibraryAccount::from_binding));
     import_for_accounts(
         scrobble_state,
         batch,
@@ -1121,11 +1118,10 @@ pub async fn run_scheduled_provider_sync(
     sync_direction: SyncDirection,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let accounts =
-        emby_db::repo::scrobble::list_enabled_active_by_provider(&app_state.db, provider.as_str())
-            .await
-            .map_err(|e| e.to_string())?;
-    let total = accounts.len();
+    let user_ids = emby_db::repo::scrobble::list_active_user_ids(&app_state.db, provider.as_str())
+        .await
+        .map_err(|e| e.to_string())?;
+    let total = user_ids.len();
     if total == 0 {
         return Ok(());
     }
@@ -1135,7 +1131,7 @@ pub async fn run_scheduled_provider_sync(
         "import"
     };
     let mut failures = Vec::new();
-    for (idx, account) in accounts.into_iter().enumerate() {
+    for (idx, user_id) in user_ids.into_iter().enumerate() {
         if *cancel_rx.borrow() {
             return Err("Cancelled".into());
         }
@@ -1143,14 +1139,14 @@ pub async fn run_scheduled_provider_sync(
             export_user(
                 app_state,
                 scrobble_state,
-                account.user_id,
+                user_id,
                 provider,
                 Some(cancel_rx),
             )
             .await
             .map(|report| {
                 info!(
-                    user_id = %account.user_id,
+                    %user_id,
                     %provider,
                     movies = report.movies_exported,
                     episodes = report.episodes_exported,
@@ -1162,7 +1158,7 @@ pub async fn run_scheduled_provider_sync(
             import_user(
                 app_state,
                 scrobble_state,
-                account.user_id,
+                user_id,
                 provider,
                 false,
                 Some(cancel_rx),
@@ -1170,7 +1166,7 @@ pub async fn run_scheduled_provider_sync(
             .await
             .map(|report| {
                 info!(
-                    user_id = %account.user_id,
+                    %user_id,
                     %provider,
                     movies = report.movies_marked,
                     episodes = report.episodes_marked,
@@ -1185,13 +1181,13 @@ pub async fn run_scheduled_provider_sync(
             Err(ScrobbleClientError::Cancelled) => return Err("Cancelled".into()),
             Err(err) => {
                 warn!(
-                    user_id = %account.user_id,
+                    %user_id,
                     %provider,
                     direction,
                     error = %err,
                     "Scheduled scrobble {direction} failed for account"
                 );
-                failures.push(format!("{}({}): {}", account.user_id, provider, err));
+                failures.push(format!("{user_id}({provider}): {err}"));
             }
         }
         let progress = (((idx + 1) as f32) / (total as f32)) * 100.0;

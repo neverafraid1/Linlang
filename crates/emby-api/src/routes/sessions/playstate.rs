@@ -136,7 +136,7 @@ pub(super) async fn ping_playback(
 
     state
         .playback
-        .ping(auth.session_id, play_session_id.to_owned());
+        .ping(auth.user_id, auth.session_id, play_session_id.to_owned());
     Ok(StatusCode::NO_CONTENT)
 }
 

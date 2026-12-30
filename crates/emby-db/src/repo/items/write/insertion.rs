@@ -6,6 +6,8 @@ use sea_orm::{
 };
 
 use super::*;
+
+mod batch;
 use crate::entities::{
     media_entities::{self, Column as EntCol, Entity as MediaEntities},
     media_presentations::{self, Column as PresCol, Entity as Presentations},
@@ -15,6 +17,7 @@ use crate::orm::{fetch_optional_value, orm_db, orm_err};
 use crate::projections::media_item::Catalog;
 use crate::repo::items::provider_bindings::{self, ProviderSource};
 use crate::repo::items::version_locks::{self as locks, lock_source_group, pin_library_key_share};
+pub use batch::insert_independent_scan_files;
 use emby_core::media_name::{is_movie_segment, movie_release_signature};
 
 pub(super) fn parent_versions(row: &MediaItemInsert) -> Vec<i64> {
@@ -167,6 +170,13 @@ pub async fn replace_scanned_version(
     .await
 }
 
+fn source_group(row: &MediaItemInsert) -> Option<&str> {
+    row.source_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 async fn insert_or_replace(
     db: &DatabaseConnection,
     replace_id: Option<i64>,
@@ -176,11 +186,7 @@ async fn insert_or_replace(
         &super::super::ScannerMediaItemRow,
     )>,
 ) -> DbResult<(i64, i64, bool, DeletedMediaCleanup)> {
-    let group = row
-        .source_group
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let group = source_group(row);
     let parents = parent_versions(row);
     let extracted = extract_insert_fields(row);
     let bindings = provider_bindings::provider_pairs(&row.provider_ids)?;
@@ -452,26 +458,14 @@ impl<'a> InsertMode<'a> {
     }
 }
 
-pub(super) async fn insert_new_entity(
-    tx: &DatabaseTransaction,
+fn entity_model(
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-    provider_ids: &JsonValue,
-    aliases: &EntityUserDataKeys,
-    mode: InsertMode<'_>,
-) -> DbResult<(i64, i64)> {
+    parents: &Parents,
+    content_id: i64,
+) -> media_entities::ActiveModel {
     let (search_text, pinyin_sort_name) = insert_search_keys(row, extracted);
-    let parents = resolve_parents(
-        tx,
-        row.library_id,
-        &row.item_type,
-        row.parent_id,
-        row.series_id,
-        row.season_id,
-    )
-    .await?;
-    let content_id = user_data_key::for_insert(tx, &row.item_type, aliases).await?;
-    let entity_id = MediaEntities::insert(media_entities::ActiveModel {
+    media_entities::ActiveModel {
         name: Set(row.name.clone()),
         original_title: Set(row.original_title.clone()),
         sort_name: Set(row.sort_name.clone()),
@@ -506,11 +500,32 @@ pub(super) async fn insert_new_entity(
         tmdb_collection_name: Set(extracted.tmdb_collection_name.clone()),
         content_id: Set(content_id),
         ..Default::default()
-    })
-    .exec(tx)
-    .await
-    .map_err(orm_err)?
-    .last_insert_id;
+    }
+}
+
+pub(super) async fn insert_new_entity(
+    tx: &DatabaseTransaction,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    provider_ids: &JsonValue,
+    aliases: &EntityUserDataKeys,
+    mode: InsertMode<'_>,
+) -> DbResult<(i64, i64)> {
+    let parents = resolve_parents(
+        tx,
+        row.library_id,
+        &row.item_type,
+        row.parent_id,
+        row.series_id,
+        row.season_id,
+    )
+    .await?;
+    let content_id = user_data_key::for_insert(tx, &row.item_type, aliases).await?;
+    let entity_id = MediaEntities::insert(entity_model(row, extracted, &parents, content_id))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?
+        .last_insert_id;
     let bindings = provider_bindings::provider_pairs(provider_ids)?;
     provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
         .await?;
@@ -521,6 +536,21 @@ pub(super) async fn insert_new_entity(
     Ok((version_id, entity_id))
 }
 
+fn presentation_model(
+    row: &MediaItemInsert,
+    mode: InsertMode<'_>,
+    entity_id: i64,
+) -> media_presentations::ActiveModel {
+    media_presentations::ActiveModel {
+        entity_id: Set(entity_id),
+        library_id: Set(row.library_id),
+        source_group: Set(mode.source_group().map(str::to_owned)),
+        date_created: Set(row.date_created.fixed_offset()),
+        date_modified: Set(row.date_modified.map(|dt| dt.fixed_offset())),
+        ..Default::default()
+    }
+}
+
 pub(super) async fn insert_singleton(
     tx: &DatabaseTransaction,
     row: &MediaItemInsert,
@@ -528,45 +558,23 @@ pub(super) async fn insert_singleton(
     mode: InsertMode<'_>,
     entity_id: i64,
 ) -> DbResult<i64> {
-    let presentation_id = Presentations::insert(media_presentations::ActiveModel {
-        entity_id: Set(entity_id),
-        library_id: Set(row.library_id),
-        source_group: Set(mode.source_group().map(str::to_owned)),
-        date_created: Set(row.date_created.fixed_offset()),
-        date_modified: Set(row.date_modified.map(|dt| dt.fixed_offset())),
-        ..Default::default()
-    })
-    .exec(tx)
-    .await
-    .map_err(orm_err)?
-    .last_insert_id;
+    let presentation_id = Presentations::insert(presentation_model(row, mode, entity_id))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?
+        .last_insert_id;
     insert_version(tx, row, extracted, mode, presentation_id, entity_id).await
 }
 
-async fn insert_version(
-    tx: &DatabaseTransaction,
+fn version_model(
     row: &MediaItemInsert,
     extracted: &ExtractedInsertFields,
-    mode: InsertMode<'_>,
     presentation_id: i64,
     entity_id: i64,
-) -> DbResult<i64> {
-    let (id, sources) = match mode {
-        InsertMode::Scan(_) => (NotSet, row.media_sources.clone()),
-        InsertMode::Migration => {
-            let mut sources = row.media_sources.as_array().cloned().unwrap_or_default();
-            let id = if sources.is_empty() {
-                NotSet
-            } else {
-                let id = next_version_id(tx).await?;
-                rewrite_migrated_sources(&mut sources, id);
-                Set(id)
-            };
-            (id, JsonValue::Array(sources))
-        }
-    };
-    let version = media_versions::ActiveModel {
-        id,
+    sources: JsonValue,
+) -> media_versions::ActiveModel {
+    media_versions::ActiveModel {
+        id: NotSet,
         entity_id: Set(entity_id),
         presentation_id: Set(presentation_id),
         library_id: Set(row.library_id),
@@ -591,7 +599,33 @@ async fn insert_version(
         intro_end_ticks: Set(extracted.intro_end_ticks),
         credits_start_ticks: Set(extracted.credits_start_ticks),
         content_revision: NotSet,
+    }
+}
+
+async fn insert_version(
+    tx: &DatabaseTransaction,
+    row: &MediaItemInsert,
+    extracted: &ExtractedInsertFields,
+    mode: InsertMode<'_>,
+    presentation_id: i64,
+    entity_id: i64,
+) -> DbResult<i64> {
+    let (id, sources) = match mode {
+        InsertMode::Scan(_) => (NotSet, row.media_sources.clone()),
+        InsertMode::Migration => {
+            let mut sources = row.media_sources.as_array().cloned().unwrap_or_default();
+            let id = if sources.is_empty() {
+                NotSet
+            } else {
+                let id = next_version_id(tx).await?;
+                rewrite_migrated_sources(&mut sources, id);
+                Set(id)
+            };
+            (id, JsonValue::Array(sources))
+        }
     };
+    let mut version = version_model(row, extracted, presentation_id, entity_id, sources);
+    version.id = id;
     Ok(MediaVersions::insert(version)
         .exec(tx)
         .await

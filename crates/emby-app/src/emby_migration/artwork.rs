@@ -6,7 +6,7 @@ pub(super) async fn import_artwork(
     source: &SourceEmby,
     source_item: &Value,
     owner_type: &'static str,
-    owner_id: i64,
+    (owner_id, lock_after_import): (i64, bool),
     imported_images: &Arc<ImportedImageCache>,
     mut cancel_rx: ImportCancellation,
 ) -> AppResult<()> {
@@ -20,46 +20,57 @@ pub(super) async fn import_artwork(
         let key = (owner_type.to_owned(), owner_id, image_type.clone(), index);
         let image_lock = imported_images.locks.lock_for(key.clone());
         let _image_guard = image_lock.lock().await;
-        if imported_images.completed.lock().await.contains(&key) {
-            continue;
-        }
+        let cached = imported_images.completed.lock().await.get(&key).copied();
         // A cancelled download is disposable. Once the blob write starts,
         // finish publishing its database reference before releasing this key.
-        let download = source.image("Items", &source_id, &image_type, index);
-        let Some(image) = until_cancelled(&mut cancel_rx, download).await else {
-            break;
-        };
-        let result = match image {
-            Ok(Some(image)) => {
-                save_imported_image_bytes(
+        let result = if let Some(saved) = cached {
+            Ok(saved)
+        } else {
+            let download = source.image("Items", &source_id, &image_type, index);
+            let Some(image) = until_cancelled(&mut cancel_rx, download).await else {
+                break;
+            };
+            let result = match image {
+                Ok(Some(image)) => save_imported_image_bytes(
                     &state.images,
                     owner_type,
                     owner_id,
                     &image_type,
-                    index,
+                    Some(index),
                     image.bytes,
                     image.content_type.as_deref(),
                 )
                 .await
+                .map(|()| true),
+                Ok(None) => Ok(false),
+                Err(error) => Err(error),
+            };
+            if let Ok(saved) = result {
+                imported_images.completed.lock().await.insert(key, saved);
             }
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+            result
         };
-        if let Err(error) = result {
-            if first_error.is_none() {
-                first_error = Some(error);
+        match result {
+            Ok(false) if lock_after_import => {
+                first_error.get_or_insert_with(|| {
+                    AppError::BadGateway(format!(
+                        "源 Emby 缺少已声明的图片 {image_type} #{index}，未锁定图片"
+                    ))
+                });
             }
-            continue;
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+            _ => {}
         }
-        // Mark a missing image as completed too: the source explicitly
-        // advertised the tag but returned 404, and retrying it for every
-        // physical version would only multiply the same failed request.
-        imported_images.completed.lock().await.insert(key);
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if let Some(error) = first_error {
+        return Err(error);
     }
+    if lock_after_import && !is_cancelled(&cancel_rx) {
+        emby_db::repo::images::lock_imported_images(&state.db, owner_id).await?;
+    }
+    Ok(())
 }
 
 pub fn image_descriptors(item: &Value) -> Vec<(String, i32)> {

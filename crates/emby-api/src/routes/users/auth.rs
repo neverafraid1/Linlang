@@ -196,7 +196,7 @@ pub(super) async fn logout(
     State(state): State<Users>,
     Extension(auth): Extension<AuthenticatedUser>,
 ) -> ApiResult<impl IntoResponse> {
-    users::logout(state, auth.token).await?;
+    users::logout(state, auth).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

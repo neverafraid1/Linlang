@@ -58,6 +58,7 @@ unsafe fn dict_get_str<'a>(
 struct ProbeInterruptState {
     deadline: std::time::Instant,
     timed_out: std::sync::atomic::AtomicBool,
+    caller: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 unsafe extern "C" fn probe_interrupt_callback(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
@@ -67,6 +68,9 @@ unsafe extern "C" fn probe_interrupt_callback(opaque: *mut std::ffi::c_void) -> 
     // SAFETY: `opaque` points to a heap-pinned `ProbeInterruptState` that outlives
     // the `AVFormatContext` and is only dropped after `avformat_close_input`.
     let state = unsafe { &*opaque.cast::<ProbeInterruptState>() };
+    if state.caller.as_ref().is_some_and(|tx| tx.is_closed()) {
+        return 1;
+    }
     if std::time::Instant::now() >= state.deadline {
         state
             .timed_out
@@ -87,6 +91,7 @@ impl AvFormatInput {
         input: &str,
         error_path: &str,
         timeout: std::time::Duration,
+        caller: Option<tokio::sync::oneshot::Sender<()>>,
         mut options: Option<AvDictionary>,
     ) -> MediaResult<Self> {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +104,7 @@ impl AvFormatInput {
         let interrupt = Box::new(ProbeInterruptState {
             deadline: std::time::Instant::now() + timeout,
             timed_out: AtomicBool::new(false),
+            caller,
         });
 
         // SAFETY: `avformat_alloc_context` allocates a fresh context; on `avformat_open_input`
@@ -249,13 +255,30 @@ fn rational_frame_rate(rate: ffmpeg_sys_next::AVRational) -> Option<f32> {
 
 /// Synchronous probe implementation — runs in a blocking thread.
 pub fn probe_sync(input: &str, force_direct_http: bool) -> MediaResult<MediaFacts> {
-    probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT)
+    probe_sync_with_timeout(input, force_direct_http, MEDIA_PROBE_TIMEOUT, None)
+}
+
+/// Keep the permits until FFmpeg actually closes its input, including when
+/// dropping the caller signals a remote read to stop via AVIOInterruptCB.
+pub async fn probe_with_permits(
+    input: String,
+    remote: bool,
+    permits: impl Send + 'static,
+) -> MediaResult<MediaFacts> {
+    let (caller, _owner) = remote.then(tokio::sync::oneshot::channel).unzip();
+    tokio::task::spawn_blocking(move || {
+        let _permits = permits;
+        probe_sync_with_timeout(&input, remote, MEDIA_PROBE_TIMEOUT, caller)
+    })
+    .await
+    .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?
 }
 
 pub(super) fn probe_sync_with_timeout(
     input: &str,
     force_direct_http: bool,
     timeout: std::time::Duration,
+    caller: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> MediaResult<MediaFacts> {
     use ffmpeg_sys_next::AVMediaType;
 
@@ -290,7 +313,7 @@ pub(super) fn probe_sync_with_timeout(
         None
     };
 
-    let format_input = AvFormatInput::open(input, &error_path, timeout, options)?;
+    let format_input = AvFormatInput::open(input, &error_path, timeout, caller, options)?;
     let ctx = format_input.ctx;
 
     let mut streams: Vec<Track> = Vec::new();
@@ -460,6 +483,10 @@ pub(super) fn probe_sync_with_timeout(
     Ok(MediaFacts {
         container: Some(container),
         size,
+        // SAFETY: the AVIO context is owned by the still-open input. Measure
+        // bytes consumed by FFmpeg, excluding any unread socket buffers.
+        #[cfg(test)]
+        bytes_read: unsafe { (*ctx).pb.as_ref().map_or(0, |io| io.bytes_read) },
         run_time_ticks,
         bitrate,
         tracks: streams,

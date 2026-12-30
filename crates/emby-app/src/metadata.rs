@@ -38,6 +38,7 @@ fn issue_query(q: MetadataIssueQuery) -> AppResult<ItemQuery> {
         MetadataIssueFilter::Unmatched => Some(MetadataIssue::Unmatched),
         MetadataIssueFilter::Failed => Some(MetadataIssue::Failed),
         MetadataIssueFilter::NoMatch => Some(MetadataIssue::NoMatch),
+        MetadataIssueFilter::NeedsConfirmation => Some(MetadataIssue::NeedsConfirmation),
         MetadataIssueFilter::MissingOverview => Some(MetadataIssue::MissingOverview),
     };
     let types = ["Movie", "Series", "Season", "Episode"];
@@ -98,6 +99,7 @@ fn issue_item(row: MediaItemRow, scrape: EntityScrapeState) -> MetadataIssueItem
     let scrape_status = match scrape.status.as_deref() {
         Some("ok") => Some(MetadataScrapeStatus::Ok),
         Some("no_match") => Some(MetadataScrapeStatus::NoMatch),
+        Some("needs_confirmation") => Some(MetadataScrapeStatus::NeedsConfirmation),
         Some("failed") => Some(MetadataScrapeStatus::Failed),
         _ => None,
     };

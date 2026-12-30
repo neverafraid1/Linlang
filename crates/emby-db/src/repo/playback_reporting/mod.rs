@@ -227,7 +227,7 @@ query_result! {
 }
 
 query_result! {
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BreakdownRow {
         pub label: String,
         pub count: i64,

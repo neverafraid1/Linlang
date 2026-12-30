@@ -2951,7 +2951,8 @@ path = "external.rs"
         destinations = [dest for entry in tests for dest in entry["destinations"]]
         server_tests = {dest["test"] for dest in destinations if dest["package"] == "linlang-server"}
         self.assertEqual(len(server_tests), 24)
-        self.assertEqual(server_tests, self.guard.collect_ignored_pg_tests(root, "linlang-server"))
+        server_extra = {"tests::interrupted_library_scan_preserves_old_items_and_resumes_without_duplicates"}
+        self.assertEqual(server_tests | server_extra, self.guard.collect_ignored_pg_tests(root, "linlang-server"))
 
         app_filter = ledger["ci_groups"]["app"]["filter"]
         self.assertEqual(app_filter, "tasks::pg19::")
@@ -2979,12 +2980,16 @@ path = "external.rs"
             {"package": "emby-db", "test": test, "ci_group": "db",
              "environment": "TEST_DATABASE_URL", "kind": "pg19"}
             for test in sorted(db_tests)
+        ] + [
+            {"package": "linlang-server", "test": test, "ci_group": "server",
+             "environment": "TEST_DATABASE_URL", "kind": "pg19"}
+            for test in sorted(server_extra)
         ])
 
         # CI runs the full API suite on a separate database. Track new
         # regressions without duplicating its historical test inventory.
         regressions = ledger["integration_regressions"]
-        self.assertEqual(len(regressions), 6)
+        self.assertEqual(len(regressions), 21)
         self.assertEqual(regressions, sorted(set(regressions)))
         integration = self.guard.collect_ignored_pg_tests(root, "emby-integration-tests")
         self.assertLessEqual(set(regressions), integration)

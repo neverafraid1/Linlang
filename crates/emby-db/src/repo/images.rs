@@ -918,6 +918,60 @@ pub async fn upsert_owner_image(
     Ok(index)
 }
 
+fn editable_image_fields(locked: bool, fields: JsonValue) -> DbResult<Option<Vec<String>>> {
+    let fields = super::items::decode_locked_fields(&fields)?;
+    Ok((!locked && !emby_core::metadata_fields::field_locked(&fields, "Images")).then_some(fields))
+}
+
+// A local edit during network I/O always wins, including when the source
+// requests a lock of its own.
+async fn imported_image_fields(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+) -> DbResult<Option<Vec<String>>> {
+    let (locked, fields) = MediaEntities::find_by_id(entity_id)
+        .select_only()
+        .columns([EntCol::IsLocked, EntCol::LockedFields])
+        .lock(LockType::NoKeyUpdate)
+        .into_tuple::<(bool, JsonValue)>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| DbError::NotFound(format!("Entity {entity_id} not found")))?;
+    editable_image_fields(locked, fields)
+}
+
+/// Adopt the source lock only after every advertised image has been saved.
+pub async fn lock_imported_images(pool: &PgPool, entity_id: i64) -> DbResult<()> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    if let Some(mut fields) = imported_image_fields(&tx, entity_id).await? {
+        fields.push("Images".into());
+        let mut update = Query::update();
+        update
+            .table(MediaEntities)
+            .value(EntCol::LockedFields, serde_json::json!(fields))
+            .value(EntCol::DateModified, Expr::current_timestamp())
+            .and_where(EntCol::Id.eq(entity_id));
+        tx.execute(&update).await.map_err(orm_err)?;
+    }
+    tx.commit().await.map_err(orm_err)
+}
+
+pub async fn publish_imported_entity_image(
+    pool: &PgPool,
+    entity_id: i64,
+    index: Option<i32>,
+    image: &StagedImage,
+) -> DbResult<bool> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let allowed = imported_image_fields(&tx, entity_id).await?.is_some();
+    if allowed {
+        insert_image_at(&tx, "Entity", entity_id, image, index).await?;
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok(allowed)
+}
+
 /// Only automatic imports obey LockData. Read this under the same owner lock
 /// that protects the slot write, after any network download has completed.
 async fn accepts_scraped_images(
@@ -962,10 +1016,7 @@ async fn accepts_scraped_images(
                 // this download before it can replace a slot or a local copy.
                 return Ok(false);
             };
-            let fields: Vec<String> = serde_json::from_value(fields).map_err(|error| {
-                DbError::ValidationError(format!("Invalid locked fields: {error}"))
-            })?;
-            Ok(!locked && !emby_core::metadata_fields::field_locked(&fields, "Images"))
+            Ok(editable_image_fields(locked, fields)?.is_some())
         }
         "Collection" => {
             let tmdb_id = expected_provider_ids
@@ -1058,7 +1109,7 @@ pub async fn publish_local_images(
             tags.insert(kind, tag);
         }
     }
-    let mut changed = false;
+    let mut changes = BTreeMap::new();
     for image in images {
         let index = if image.image_type == "Backdrop" {
             let Some(index) = local_backdrop_slot(&mut backdrops, image)? else {
@@ -1077,11 +1128,25 @@ pub async fn publish_local_images(
             tags.insert(image.image_type.clone(), image.tag.clone());
             0
         };
-        insert_image_at(&tx, "Entity", entity_id, image, Some(index)).await?;
-        changed = true;
+        // Multiple local filenames can target the same slot. Preserve the
+        // last accepted value without updating that row twice in one INSERT.
+        changes.insert((image.image_type.as_str(), index), image);
+    }
+    if !changes.is_empty() {
+        let models = changes.iter().map(|(&(_, index), image)| {
+            let mut model = image.active_model(Col::EntityId, entity_id);
+            model.image_index = Set(index);
+            model
+        });
+        Images::insert_many(models)
+            .on_conflict(image_conflict(Col::EntityId))
+            .exec_without_returning(&tx)
+            .await
+            .map_err(orm_err)?;
     }
     tx.commit().await.map_err(orm_err)?;
-    Ok(changed.then(|| (tags, backdrops.into_iter().map(|(_, _, tag)| tag).collect())))
+    Ok((!changes.is_empty())
+        .then(|| (tags, backdrops.into_iter().map(|(_, _, tag)| tag).collect())))
 }
 
 fn local_backdrop_slot(
@@ -1134,26 +1199,28 @@ async fn insert_image_at(
     let mut model = image.active_model(owner, owner_id);
     model.image_index = Set(index);
     Images::insert(model)
-        .on_conflict(
-            OnConflict::columns([owner, Col::ImageType, Col::ImageIndex])
-                .target_and_where(Expr::col(owner).is_not_null())
-                .update_columns([
-                    // A replacement is a new image even when repairing the same
-                    // path. Missing-file cleanup acts only on the observed ID.
-                    Col::Id,
-                    Col::Path,
-                    Col::Tag,
-                    Col::Width,
-                    Col::Height,
-                    Col::Size,
-                    Col::Format,
-                ])
-                .to_owned(),
-        )
+        .on_conflict(image_conflict(owner))
         .exec_without_returning(tx)
         .await
         .map_err(orm_err)?;
     Ok(index)
+}
+
+fn image_conflict(owner: Col) -> OnConflict {
+    OnConflict::columns([owner, Col::ImageType, Col::ImageIndex])
+        .target_and_where(Expr::col(owner).is_not_null())
+        .update_columns([
+            // A replacement is a new image even when repairing the same
+            // path. Missing-file cleanup acts only on the observed ID.
+            Col::Id,
+            Col::Path,
+            Col::Tag,
+            Col::Width,
+            Col::Height,
+            Col::Size,
+            Col::Format,
+        ])
+        .to_owned()
 }
 
 pub struct StagedImage {
@@ -1442,6 +1509,21 @@ pub async fn upsert_user_image(
             .await?
         }
     };
+    let fields = [
+        UserCol::Path,
+        UserCol::Tag,
+        UserCol::Width,
+        UserCol::Height,
+        UserCol::Size,
+        UserCol::Format,
+    ];
+    let mut changed = sea_orm::Condition::any();
+    for col in fields {
+        changed = changed.add(Expr::cust_with_exprs(
+            "$1 IS DISTINCT FROM $2",
+            [Expr::col((UserImages, col)), Expr::col(("excluded", col))],
+        ));
+    }
     UserImages::insert(user_images::ActiveModel {
         user_id: Set(user_id),
         image_type: Set(image_type.to_owned()),
@@ -1456,14 +1538,8 @@ pub async fn upsert_user_image(
     })
     .on_conflict(
         OnConflict::columns([UserCol::UserId, UserCol::ImageType, UserCol::ImageIndex])
-            .update_columns([
-                UserCol::Path,
-                UserCol::Tag,
-                UserCol::Width,
-                UserCol::Height,
-                UserCol::Size,
-                UserCol::Format,
-            ])
+            .update_columns(fields)
+            .action_cond_where(changed)
             .to_owned(),
     )
     .exec_without_returning(&tx)

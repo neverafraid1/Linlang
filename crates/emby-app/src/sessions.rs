@@ -9,19 +9,21 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, broadcast, watch};
 const SESSION_CAPABILITY_CACHE_LIMIT: usize = 4096;
 use emby_db::{DbResult, PgPool};
+use emby_dto::base_item::BaseItemDto;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub struct SessionDetails {
     pub user_names: HashMap<Uuid, String>,
-    pub now_playing_items: HashMap<i64, emby_db::models::MediaItemRow>,
+    pub now_playing_items: HashMap<i64, BaseItemDto>,
     pub device_internal_ids: HashMap<String, i64>,
 }
 pub(crate) async fn load_now_playing_items(
     pool: &PgPool,
     rows: &[emby_db::models::SessionRow],
     viewer: Option<(&emby_catalog::AuthorizationCache, Uuid)>,
-) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
+    server_id: &str,
+) -> DbResult<HashMap<i64, BaseItemDto>> {
     let item_ids: Vec<i64> = rows
         .iter()
         .filter_map(|row| row.now_playing_item_id)
@@ -33,7 +35,8 @@ pub(crate) async fn load_now_playing_items(
             db: pool,
             authorization,
         };
-        return emby_catalog::access::visible_items(access, user_id, &item_ids).await;
+        return emby_catalog::access::visible_item_dtos(access, user_id, &item_ids, server_id)
+            .await;
     }
     if item_ids.is_empty() {
         return Ok(HashMap::new());
@@ -41,7 +44,12 @@ pub(crate) async fn load_now_playing_items(
     Ok(emby_db::repo::items::get_by_ids(pool, &item_ids)
         .await?
         .into_iter()
-        .map(|item| (item.id, item))
+        .map(|item| {
+            (
+                item.id,
+                emby_catalog::item_dto::row_to_dto_with_server_id(item, Some(server_id)),
+            )
+        })
         .collect())
 }
 
@@ -50,6 +58,7 @@ impl SessionDetails {
         pool: &PgPool,
         rows: &[emby_db::models::SessionRow],
         viewer: Option<(&emby_catalog::AuthorizationCache, Uuid)>,
+        server_id: &str,
     ) -> DbResult<Self> {
         let user_ids = rows
             .iter()
@@ -66,7 +75,7 @@ impl SessionDetails {
             .into_iter()
             .collect::<HashMap<_, _>>();
 
-        let now_playing_items = load_now_playing_items(pool, rows, viewer).await?;
+        let now_playing_items = load_now_playing_items(pool, rows, viewer, server_id).await?;
 
         let device_ids: Vec<String> = rows
             .iter()

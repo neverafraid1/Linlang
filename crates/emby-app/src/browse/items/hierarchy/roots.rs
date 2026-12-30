@@ -176,7 +176,12 @@ async fn root_folder_items(
         return Ok((Vec::new(), total as i32));
     }
     let requested_fields = requested_fields(q.fields.as_deref());
-    let primary_image_tags = if q.enable_images != Some(false) {
+    let primary_image_tags = if crate::browse::image_requested(
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
+        "Primary",
+    ) {
         library_primary_image_tags(
             &state.db,
             &page_libraries
@@ -261,35 +266,37 @@ async fn root_folder_items(
     Ok((items, total as i32))
 }
 
-async fn count_rule_library_children(
+async fn rule_library_child_query(
     state: &Browse,
     visibility_user_id: Uuid,
     access: &emby_catalog::access::UserAccessContext,
     library: &emby_db::models::LibraryRow,
     config: &emby_core::virtual_library::VirtualLibraryConfig,
-) -> AppResult<i64> {
-    let pool = &state.db;
+    visible_sources: &[i64],
+) -> AppResult<ItemQuery> {
     let mut query = ItemQuery {
         user_id: Some(visibility_user_id),
         limit: Some(0),
-        skip_total_count: false,
-        collapse_media_versions: true,
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    emby_catalog::virtual_libraries::apply_virtual_library_to_item_query(
-        pool,
-        library,
+    let sources = visible_sources
+        .iter()
+        .copied()
+        .filter(|id| config.source_library_ids.is_empty() || config.source_library_ids.contains(id))
+        .collect();
+    emby_catalog::virtual_libraries::apply_rules(
+        &state.db,
+        library.id,
+        &library.r#type,
         config,
-        access,
+        sources,
         Some(visibility_user_id),
         &mut query,
         false,
     )
     .await?;
-    Ok(emby_db::repo::items::query_items(pool, &query)
-        .await?
-        .total_count)
+    Ok(query)
 }
 
 pub(in crate::browse::items) async fn library_root_child_counts(
@@ -342,11 +349,29 @@ pub(in crate::browse::items) async fn library_root_child_counts(
         };
         result.insert(library.id, count);
     }
-    for (library, config) in rule_libraries {
-        let count =
-            count_rule_library_children(state, visibility_user_id, &access, library, &config)
+    if !rule_libraries.is_empty() {
+        // A rule may include physical libraries outside the current root page.
+        let sources =
+            emby_catalog::virtual_libraries::visible_physical_library_ids(&state.db, None, &access)
                 .await?;
-        result.insert(library.id, count);
+        let mut queries = Vec::with_capacity(rule_libraries.len());
+        for (library, config) in rule_libraries {
+            if !access.visible_library_ids.contains(&library.id) {
+                result.insert(library.id, 0);
+                continue;
+            }
+            let query = rule_library_child_query(
+                state,
+                visibility_user_id,
+                &access,
+                library,
+                &config,
+                &sources,
+            )
+            .await?;
+            queries.push((library.id, query));
+        }
+        result.extend(emby_db::repo::items::count_rule_libraries(&state.db, queries).await?);
     }
     if !boxsets_libraries.is_empty() {
         let count =

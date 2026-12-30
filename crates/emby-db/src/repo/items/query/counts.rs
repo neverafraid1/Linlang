@@ -1,14 +1,16 @@
 //! Filtered page totals and exact live aggregates.
-use super::{ItemQuery, QueryPlan, filters};
+use super::{ItemQuery, Projection, QueryPlan, filters};
 use crate::error::DbResult;
 use crate::{
-    orm::{fetch_optional_value, orm_err},
+    orm::{fetch_optional_value, fetch_values, orm_db, orm_err},
     repo::items::derived_total_from_page,
 };
 use sea_orm::{
     DatabaseConnection, DbErr,
-    sea_query::{Asterisk, Expr, Func},
+    sea_query::{Asterisk, Expr, Func, SelectStatement, UnionType},
 };
+use sqlx::PgPool;
+use std::collections::HashMap;
 
 pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Option<i64>) -> bool {
     !q.skip_total_count
@@ -19,14 +21,64 @@ pub(super) fn should_use_window_total_count(q: &ItemQuery, effective_limit: Opti
                 && filters::item_query_can_include_tv_folder(q)))
 }
 
-async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
+fn count_select(plan: &QueryPlan<'_>) -> SelectStatement {
     let mut select = plan.filtered_select(false);
     if plan.collapse && !plan.entity {
         select.expr(Func::count_distinct(Expr::cust(plan.version_group())));
     } else {
         select.expr(Func::count(Expr::col(Asterisk)));
     }
-    fetch_optional_value(db, &select)
+    select
+}
+
+fn capped_total(q: &ItemQuery, total: i64) -> i64 {
+    q.virtual_rule
+        .as_ref()
+        .and_then(|rule| rule.max_pool_items)
+        .map_or(total, |cap| Ord::min(total, Ord::max(cap, 0)))
+}
+
+/// Each rule has its own indexed predicates and version grouping. Keep those
+/// plans independent and batch the round trips for root ChildCount requests.
+pub async fn count_rule_libraries(
+    pool: &PgPool,
+    mut queries: Vec<(i64, ItemQuery)>,
+) -> DbResult<HashMap<i64, i64>> {
+    let db = orm_db(pool);
+    let mut counts = HashMap::with_capacity(queries.len());
+    // Bound the size of the UNION even for unpaged library listings.
+    for batch in queries.chunks_mut(32) {
+        let mut union: Option<SelectStatement> = None;
+        for (id, query) in batch.iter_mut() {
+            if query.force_empty {
+                counts.insert(*id, 0);
+                continue;
+            }
+            query.normalize_types();
+            let mut select = count_select(&QueryPlan::new(query, Projection::Rows));
+            select.expr(Expr::val(*id));
+            if let Some(combined) = &mut union {
+                combined.union(UnionType::All, select);
+            } else {
+                union = Some(select);
+            }
+        }
+        if let Some(select) = union {
+            for (total, id) in fetch_values::<(i64, i64)>(&db, &select).await? {
+                counts.insert(id, total);
+            }
+        }
+        for (id, query) in batch {
+            if let Some(total) = counts.get_mut(id) {
+                *total = capped_total(query, *total);
+            }
+        }
+    }
+    Ok(counts)
+}
+
+async fn live_count(db: &DatabaseConnection, plan: &QueryPlan<'_>) -> DbResult<i64> {
+    fetch_optional_value(db, &count_select(plan))
         .await?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("item count".into())))
 }
@@ -51,10 +103,7 @@ pub(super) async fn total_count(
     } else {
         live_count(db, plan).await?
     };
-    Ok(q.virtual_rule
-        .as_ref()
-        .and_then(|rule| rule.max_pool_items)
-        .map_or(total, |cap| Ord::min(total, Ord::max(cap, 0))))
+    Ok(capped_total(q, total))
 }
 
 #[cfg(test)]

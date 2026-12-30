@@ -104,7 +104,7 @@ pub(super) async fn try_prepare_reusable_hls(
     {
         return Err(Box::new(response));
     }
-    state
+    let reused = state
         .reuse_hls(
             q,
             candidate.video_codec,
@@ -116,5 +116,19 @@ pub(super) async fn try_prepare_reusable_hls(
             head,
         )
         .await
-        .map_err(|e| Box::new(ApiError::from(e).into_response()))
+        .map_err(|e| Box::new(ApiError::from(e).into_response()))?;
+    if matches!(
+        reused,
+        Some(ReusedPlaylist::Body(
+            emby_core::hls::PlaylistOutcome::Ready(_)
+        ))
+    ) && let Some(mut permit) = state
+        .delivery
+        .reserve_stream(auth, &permissions, parsed_id, q.play_session_id.as_deref())
+        .map_err(|e| Box::new(ApiError::from(e).into_response()))?
+        && !permit.deliver()
+    {
+        return Err(Box::new(StatusCode::GONE.into_response()));
+    }
+    Ok(reused)
 }

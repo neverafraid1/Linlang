@@ -7,6 +7,18 @@ use tokio::sync::OwnedMutexGuard;
 type ScrapeResult<T> = Result<T, ScrapeError>;
 pub type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
 
+const IDENTIFICATION_FIELDS: items::MediaItemFields = items::MediaItemFields {
+    images: false,
+    locked_fields: true,
+    ..items::MediaItemFields::BASIC
+};
+
+// Rebinding can move all fields to another work. A locked field on the
+// current work must survive even if it isn't an external ID.
+fn can_reidentify(row: &MediaItemRow) -> bool {
+    !row.is_locked() && matches!(&row.locked_fields, Value::Array(fields) if fields.is_empty())
+}
+
 pub struct Identification {
     row: MediaItemRow,
     descendants: Vec<i64>,
@@ -29,10 +41,10 @@ impl ScrapeService {
     ) -> ScrapeResult<Option<Identification>> {
         let requested_item_id = item_id;
         let mut guard = lock_version_scrape(item_id).await;
-        let mut row = items::get_by_id(&self.db, item_id)
+        let mut row = items::get_by_id_projected(&self.db, item_id, IDENTIFICATION_FIELDS)
             .await?
             .ok_or(ScrapeError::MissingTarget)?;
-        if row.is_locked() {
+        if !can_reidentify(&row) {
             return Ok(None);
         }
         let selected_is_bangumi = is_bangumi_search_result(body, &provider_ids);
@@ -91,9 +103,6 @@ impl ScrapeService {
 }
 
 impl Identification {
-    pub fn item_id(&self) -> i64 {
-        self.row.id
-    }
     pub async fn complete(self, service: &ScrapeService) -> ScrapeResult<Vec<String>> {
         let Self {
             row,
@@ -153,8 +162,8 @@ impl Identification {
             }
             let mut next = None;
             for id in targets.by_ref() {
-                match items::get_by_id(&service.db, id).await {
-                    Ok(Some(child)) if !child.is_locked() => {
+                match items::get_by_id_projected(&service.db, id, IDENTIFICATION_FIELDS).await {
+                    Ok(Some(child)) if can_reidentify(&child) => {
                         next = Some(child);
                         break;
                     }

@@ -14,12 +14,12 @@ use crate::{
         media_entity_provider_ids::{Column as ProviderCol, Entity as ProviderIds},
         media_versions::{Column as VerCol, Entity as Versions, Relation as VerRel},
     },
-    orm::{col_eq_any, fetch_rows, orm_db, orm_err},
+    orm::{alias_col_eq_any, col_eq_any, col_in_scope, fetch_rows, orm_db, orm_err},
     projections::media_item::Catalog,
 };
 
 pub struct AssetLookup<'a> {
-    pub library_id: i64,
+    pub library_ids: &'a [i64],
     pub item_type: &'a str,
     pub tmdb: Option<&'a str>,
     pub tvdb: Option<&'a str>,
@@ -78,14 +78,22 @@ fn target_ids_subquery(
             ))
             .in_subquery(root_ids_subquery),
         )
-        .and_where(Expr::col((child.clone(), EntCol::LibraryId)).eq(key.library_id))
+        .and_where(alias_col_eq_any(
+            child.clone(),
+            EntCol::LibraryId,
+            key.library_ids.to_vec(),
+        ))
         .and_where(Expr::col((child, EntCol::Type)).eq(key.item_type))
         .cond_where(child_cond)
         .to_owned()
 }
 
-// Return at most two candidates. The caller rejects ambiguous matches.
-pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(i64, i64)>> {
+/// Return up to two (version, entity, library) candidates across the entire
+/// allowed scope. A second hit, even in another library, is ambiguous.
+pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(i64, i64, i64)>> {
+    if key.library_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let root_type = if key.item_type == "Movie" {
         "Movie"
     } else {
@@ -94,7 +102,10 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
     let mut roots = MediaEntities::find()
         .select_only()
         .column(EntCol::Id)
-        .filter(EntCol::LibraryId.eq(key.library_id))
+        .filter(col_in_scope(
+            EntCol::LibraryId,
+            key.library_ids.iter().copied(),
+        ))
         .filter(EntCol::Type.eq(root_type));
 
     // An explicit provider identity never authorizes a title match. This also
@@ -105,7 +116,10 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
             let owner = ProviderIds::find()
                 .select_only()
                 .column(ProviderCol::EntityId)
-                .filter(ProviderCol::LibraryId.eq(key.library_id))
+                .filter(col_in_scope(
+                    ProviderCol::LibraryId,
+                    key.library_ids.iter().copied(),
+                ))
                 .filter(ProviderCol::MediaType.eq(root_type))
                 .filter(ProviderCol::Provider.eq(provider))
                 .filter(ProviderCol::ExternalId.eq(id.trim()));
@@ -139,13 +153,13 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
     let targets = target_ids_subquery(roots.into_query(), root_type, key);
     MediaEntities::find()
         .select_only()
-        .columns([EntCol::PrimaryVersionId, EntCol::Id])
+        .columns([EntCol::PrimaryVersionId, EntCol::Id, EntCol::LibraryId])
         .filter(EntCol::Id.in_subquery(targets))
         .filter(EntCol::IsLocked.eq(false))
         .filter(EntCol::PrimaryVersionId.is_not_null())
         .order_by_asc(EntCol::Id)
         .limit(2)
-        .into_tuple::<(i64, i64)>()
+        .into_tuple::<(i64, i64, i64)>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)

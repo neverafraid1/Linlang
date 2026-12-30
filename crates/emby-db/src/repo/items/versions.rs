@@ -21,9 +21,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::error::{DbError, DbResult};
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr,
-    EntityTrait, ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, ExprTrait,
+    FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
+    TransactionTrait,
     sea_query::{Expr, NullOrdering, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
@@ -63,12 +63,38 @@ pub(super) enum CanonicalResolution {
     /// MUST roll back; normal updates retry cleanly while conditional attach
     /// returns `TargetChanged`.
     TargetChanged,
-    /// Returned when `abort_if_source_locked` is enabled and the locked source
-    /// entity has `is_locked = TRUE`.
-    SourceLocked(i64),
+    /// The locked source is protected against this operation.
+    SourceLocked(i64, Vec<String>),
 }
 
 type ExpectedTarget = (i64, Option<(i64, i32, i32)>);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum IdentityReset {
+    #[default]
+    None,
+    /// A verified title match replaces one presentation's old identity.
+    TitleSearch,
+    /// An explicit Series identification also resets its unlocked children.
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MetadataLocks {
+    #[default]
+    ManualEdit,
+    RespectItem,
+    Import,
+}
+
+impl MetadataLocks {
+    fn import_fields(self, fields: &JsonValue) -> DbResult<Vec<String>> {
+        match self {
+            Self::Import => super::decode_locked_fields(fields),
+            Self::ManualEdit | Self::RespectItem => Ok(Vec::new()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct CanonicalResolveOptions {
@@ -76,8 +102,8 @@ pub(super) struct CanonicalResolveOptions {
     pub(super) write_provider_bindings: bool,
     pub(super) will_sync_key: bool,
     pub(super) expected_target: Option<ExpectedTarget>,
-    pub(super) abort_if_source_locked: bool,
-    pub(super) reset_before_identify: bool,
+    pub(super) locks: MetadataLocks,
+    pub(super) reset: IdentityReset,
 }
 
 /// Bulk pre-mutation snapshot of already-locked `media_entities` rows and
@@ -88,6 +114,7 @@ struct LockedEntitySnapshot {
     id: i64,
     item_type: String,
     is_locked: bool,
+    locked_fields: JsonValue,
     provider_ids: JsonValue,
     content_id: i64,
     series_id: Option<i64>,
@@ -123,6 +150,7 @@ impl LockedEntitySnapshot {
 async fn load_locked_entity_snapshots(
     transaction: &DatabaseTransaction,
     entity_ids: &[i64],
+    reset: IdentityReset,
 ) -> DbResult<HashMap<i64, LockedEntitySnapshot>> {
     let mut ids = entity_ids.to_vec();
     ids.sort_unstable();
@@ -132,8 +160,17 @@ async fn load_locked_entity_snapshots(
     }
 
     let mut query = user_data_key::entity_identity_query();
+    // A reset can move the presentation off this entity entirely, losing
+    // even unrelated locked fields. Normal enrichment uses per-field locks.
+    let mut locked = Expr::col((MediaEntities, EntCol::IsLocked));
+    if reset != IdentityReset::None {
+        locked =
+            locked.or(Expr::col((MediaEntities, EntCol::LockedFields)).ne(serde_json::json!([])));
+    }
     query
-        .columns([EntCol::Id, EntCol::IsLocked].map(|col| (MediaEntities, col)))
+        .column((MediaEntities, EntCol::Id))
+        .column((MediaEntities, EntCol::LockedFields))
+        .expr_as(locked, "is_locked")
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
         .and_where(col_eq_any(EntCol::Id, ids.clone()));
     let rows = fetch_rows::<LockedEntitySnapshot>(transaction, &query).await?;
@@ -272,26 +309,9 @@ async fn verify_post_lock_target(
     Ok(true)
 }
 
-pub(super) async fn entity_shared_elsewhere(
-    tx: &DatabaseTransaction,
-    entity_id: i64,
-    presentation_id: i64,
-) -> DbResult<bool> {
-    Ok(MediaVersions::find()
-        .select_only()
-        .column(VerCol::Id)
-        .filter(VerCol::EntityId.eq(entity_id))
-        .filter(VerCol::PresentationId.ne(presentation_id))
-        .into_tuple::<i64>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
-        .is_some())
-}
-
 /// Detach or clear `current_entity_id` before re-binding or redirecting:
-/// - If `split_multi_version_on_conflict` is true and the presentation has >1
-///   version, split ONLY `version_id` into a singleton presentation.
+/// - A conflict during ordinary enrichment splits only this version, whereas
+///   an explicit reset keeps the whole presentation together.
 /// - Otherwise, if `current_entity_id` is shared with other presentations,
 ///   detach the whole presentation onto a fresh provisional entity.
 /// - Otherwise (unshared singleton), clear provider bindings in place so
@@ -302,9 +322,10 @@ async fn detach_or_clear_source_entity(
     presentation_id: i64,
     current_entity_id: i64,
     presentation_version_count: usize,
-    split_multi_version_on_conflict: bool,
+    shared_entity: bool,
+    reset: IdentityReset,
 ) -> DbResult<(i64, i64)> {
-    if split_multi_version_on_conflict && presentation_version_count > 1 {
+    if reset == IdentityReset::None && presentation_version_count > 1 {
         return locks::split_version_into_singleton_presentation(
             transaction,
             version_id,
@@ -314,9 +335,13 @@ async fn detach_or_clear_source_entity(
         .await;
     }
 
-    if entity_shared_elsewhere(transaction, current_entity_id, presentation_id).await? {
-        let provisional_entity_id =
-            locks::create_provisional_entity(transaction, current_entity_id).await?;
+    if shared_entity {
+        let provisional_entity_id = locks::create_provisional_entity_with_hints(
+            transaction,
+            current_entity_id,
+            reset == IdentityReset::TitleSearch,
+        )
+        .await?;
         let _ = locks::move_presentation_to_entity(
             transaction,
             presentation_id,
@@ -340,11 +365,12 @@ struct CanonicalLockPlan<'a> {
     target_synthetic_version_id: Option<i64>,
     item_type: &'a str,
     is_synthetic: bool,
-    reset_before_identify: bool,
+    reset_descendants: bool,
 }
 
 struct CanonicalLocks {
     presentation_size: usize,
+    shared_entity: bool,
     locked_entities: Vec<i64>,
     locked_descendant_entity_ids: Vec<i64>,
     source_series_child_entities: Vec<i64>,
@@ -411,7 +437,7 @@ async fn lock_canonical_rows(
         target_synthetic_version_id,
         item_type,
         is_synthetic,
-        reset_before_identify,
+        reset_descendants,
     } = *plan;
     locks::pin_library_key_share(transaction, library_id).await?;
     let mut roots = vec![current_entity_id];
@@ -436,7 +462,7 @@ async fn lock_canonical_rows(
             locked_descendant_entity_ids.push(id);
             if series == Some(current_entity_id) {
                 source_series_child_entities.push(id);
-                if reset_before_identify {
+                if reset_descendants {
                     update.extend(primary);
                 }
             }
@@ -474,53 +500,13 @@ async fn lock_canonical_rows(
         .count();
     Ok(Some(CanonicalLocks {
         presentation_size,
+        shared_entity: versions
+            .iter()
+            .any(|v| v.entity_id == current_entity_id && v.presentation_id != presentation_id),
         locked_entities: entities,
         locked_descendant_entity_ids,
         source_series_child_entities,
     }))
-}
-
-pub(super) struct LockedReset {
-    pub(super) transaction: DatabaseTransaction,
-    pub(super) presentation_id: i64,
-    pub(super) entity_id: i64,
-    pub(super) descendant_ids: Vec<i64>,
-}
-
-/// A reset can detach the same presentation as a normal provider change.
-pub(super) async fn lock_reset_source(
-    db: &DatabaseConnection,
-    version_id: i64,
-) -> DbResult<LockedReset> {
-    for _ in 0..4 {
-        let transaction = db.begin().await.map_err(orm_err)?;
-        let (presentation_id, library_id, item_type, is_synthetic) =
-            locks::version_scope(&transaction, version_id).await?;
-        let entity_id = locks::required_entity_id_for_version_tx(&transaction, version_id).await?;
-        let plan = CanonicalLockPlan {
-            library_id,
-            version_id,
-            presentation_id,
-            current_entity_id: entity_id,
-            matching_entity_id: None,
-            target_synthetic_version_id: None,
-            item_type: &item_type,
-            is_synthetic,
-            reset_before_identify: false,
-        };
-        if let Some(locks) = lock_canonical_rows(&transaction, &plan).await? {
-            return Ok(LockedReset {
-                transaction,
-                presentation_id,
-                entity_id,
-                descendant_ids: locks.locked_descendant_entity_ids,
-            });
-        }
-        transaction.rollback().await.map_err(orm_err)?;
-    }
-    Err(DbError::InternalError(
-        "Version membership changed repeatedly while resetting provider identity".into(),
-    ))
 }
 
 fn source_has_conflict(
@@ -571,6 +557,7 @@ async fn reset_unlocked_descendants(
         .and_where(Expr::col(EntCol::TvParentId).in_subquery(super::series_parent_ids(version_id)))
         .and_where(Expr::col(EntCol::Type).is_in(["Season", "Episode"]))
         .and_where(Expr::col(EntCol::IsLocked).eq(false))
+        .and_where(Expr::col(EntCol::LockedFields).eq(serde_json::json!([])))
         .order_by_expr(Expr::col(EntCol::Type).eq("Season"), Order::Desc)
         .order_by_with_nulls(Entry::ParentIndexNumber, Order::Asc, NullOrdering::Last)
         .order_by_with_nulls(EntCol::IndexNumber, Order::Asc, NullOrdering::Last)
@@ -589,6 +576,16 @@ async fn reset_unlocked_descendants(
             .table(MediaEntities)
             .value(EntCol::TmdbCollectionId, None::<String>)
             .value(EntCol::TmdbCollectionName, None::<String>)
+            .value(EntCol::ScrapeStatus, None::<String>)
+            .value(EntCol::ScrapeError, None::<String>)
+            .value(
+                EntCol::ScrapeAttemptedAt,
+                None::<chrono::DateTime<chrono::Utc>>,
+            )
+            .value(
+                EntCol::ScrapeNextRetryAt,
+                None::<chrono::DateTime<chrono::Utc>>,
+            )
             .value(EntCol::DateModified, Expr::current_timestamp())
             .and_where(col_eq_any(EntCol::Id, unlocked_ids))
             .take();
@@ -616,7 +613,7 @@ async fn resolve_without_provider_change(
     version_id: i64,
     provider_ids: Option<&JsonValue>,
     will_sync_key: bool,
-    abort_if_source_locked: bool,
+    locks: MetadataLocks,
 ) -> DbResult<CanonicalResolution> {
     // When updating Episode/Season coordinates (`index_number` /
     // `parent_index_number`) or `TmdbSeries` without changing normalized
@@ -644,19 +641,23 @@ async fn resolve_without_provider_change(
     if probed_entity.is_some_and(|id| id != entity_id) {
         return Ok(CanonicalResolution::TargetChanged);
     }
-    if abort_if_source_locked
-        && MediaEntities::find_by_id(entity_id)
+    let mut import_locks = Vec::new();
+    if locks != MetadataLocks::ManualEdit {
+        let (locked, fields) = MediaEntities::find_by_id(entity_id)
             .select_only()
-            .column(EntCol::IsLocked)
-            .into_tuple::<bool>()
+            .columns([EntCol::IsLocked, EntCol::LockedFields])
+            .into_tuple::<(bool, JsonValue)>()
             .one(transaction)
             .await
             .map_err(orm_err)?
-            .ok_or_else(|| orm_err(DbErr::RecordNotFound("source entity".into())))?
-    {
-        return Ok(CanonicalResolution::SourceLocked(entity_id));
+            .ok_or_else(|| orm_err(DbErr::RecordNotFound("source entity".into())))?;
+        import_locks = locks.import_fields(&fields)?;
+        if locked {
+            return Ok(CanonicalResolution::SourceLocked(entity_id, import_locks));
+        }
     }
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
+        import_locks,
         bindings_changed: false,
         entity_id,
         version_id,
@@ -696,8 +697,8 @@ pub(super) async fn canonical_entity_for_version_with_options(
         write_provider_bindings,
         will_sync_key,
         expected_target,
-        abort_if_source_locked,
-        reset_before_identify,
+        locks,
+        reset,
     } = options;
     let identities = provider_ids
         .map(user_data_key::trusted_provider_pairs_from_json)
@@ -712,7 +713,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
             version_id,
             provider_ids,
             will_sync_key,
-            abort_if_source_locked,
+            locks,
         )
         .await;
     }
@@ -768,6 +769,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
 
     let Some(CanonicalLocks {
         presentation_size,
+        shared_entity,
         locked_entities,
         locked_descendant_entity_ids,
         source_series_child_entities,
@@ -782,7 +784,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
             target_synthetic_version_id,
             item_type: &item_type,
             is_synthetic,
-            reset_before_identify,
+            reset_descendants: reset == IdentityReset::Manual,
         },
     )
     .await?
@@ -796,12 +798,16 @@ pub(super) async fn canonical_entity_for_version_with_options(
     if let Some(target_id) = matching_entity_id {
         snapshot_ids.push(target_id);
     }
-    let snapshots = load_locked_entity_snapshots(transaction, &snapshot_ids).await?;
+    let snapshots = load_locked_entity_snapshots(transaction, &snapshot_ids, reset).await?;
     let Some(source_snapshot) = snapshots.get(&initial_entity_id) else {
         return Ok(CanonicalResolution::TargetChanged);
     };
-    if abort_if_source_locked && source_snapshot.is_locked {
-        return Ok(CanonicalResolution::SourceLocked(initial_entity_id));
+    let mut import_locks = locks.import_fields(&source_snapshot.locked_fields)?;
+    if locks != MetadataLocks::ManualEdit && source_snapshot.is_locked {
+        return Ok(CanonicalResolution::SourceLocked(
+            initial_entity_id,
+            import_locks,
+        ));
     }
 
     let redirected_to_existing_entity =
@@ -834,7 +840,18 @@ pub(super) async fn canonical_entity_for_version_with_options(
     };
 
     let source_conflicted = source_has_conflict(source_snapshot, target_snapshot, &identities);
-    if !reset_before_identify && (redirected_to_existing_entity || source_conflicted) {
+    // A move would discard even unrelated local fields. If a move is
+    // allowed, the surviving entity's locks decide which fields can change.
+    if (redirected_to_existing_entity || source_conflicted) && !import_locks.is_empty() {
+        return Ok(CanonicalResolution::SourceLocked(
+            initial_entity_id,
+            import_locks,
+        ));
+    }
+    if let Some(target) = target_snapshot {
+        import_locks = locks.import_fields(&target.locked_fields)?;
+    }
+    if reset != IdentityReset::Manual && (redirected_to_existing_entity || source_conflicted) {
         // The group lock is held. Automatic identification may enrich a
         // manual group, but cannot move it or split any member out of it.
         let mode = Presentations::find_by_id(presentation_id)
@@ -873,20 +890,27 @@ pub(super) async fn canonical_entity_for_version_with_options(
         key_sync_extra.forbidden_source_keys.extend(forbidden);
     }
 
-    let unlocked_descendant_representative_ids = if reset_before_identify && item_type == "Series" {
-        reset_unlocked_descendants(transaction, version_id).await?
-    } else {
-        Vec::new()
-    };
+    let unlocked_descendant_representative_ids =
+        if reset == IdentityReset::Manual && item_type == "Series" {
+            reset_unlocked_descendants(transaction, version_id).await?
+        } else {
+            Vec::new()
+        };
 
-    if reset_before_identify || source_conflicted {
+    // A confirmed match back to the shared source is enrichment. Detaching
+    // and immediately rejoining it would discard the other groups' aliases.
+    let confirmed_shared = reset != IdentityReset::None
+        && shared_entity
+        && matching_entity_id == Some(initial_entity_id);
+    if !confirmed_shared && (reset != IdentityReset::None || source_conflicted) {
         (presentation_id, current_entity_id) = detach_or_clear_source_entity(
             transaction,
             version_id,
             presentation_id,
             current_entity_id,
             presentation_size,
-            !reset_before_identify,
+            shared_entity,
+            reset,
         )
         .await?;
     }
@@ -958,22 +982,25 @@ pub(super) async fn canonical_entity_for_version_with_options(
         current_entity_id = target_entity_id;
     }
 
-    let bindings_changed =
-        if write_provider_bindings && !(redirected_to_existing_entity && target_is_locked) {
-            bind_canonical_provider_ids(
-                transaction,
-                current_entity_id,
-                library_id,
-                &item_type,
-                bindings,
-                replace_provider_ids && !redirected_to_existing_entity,
-            )
-            .await?
-        } else {
-            false
-        };
+    let bindings_changed = if write_provider_bindings
+        && !target_is_locked
+        && !emby_core::metadata_fields::field_locked(&import_locks, "ProviderIds")
+    {
+        bind_canonical_provider_ids(
+            transaction,
+            current_entity_id,
+            library_id,
+            &item_type,
+            bindings,
+            replace_provider_ids && !redirected_to_existing_entity && !confirmed_shared,
+        )
+        .await?
+    } else {
+        false
+    };
 
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
+        import_locks,
         bindings_changed,
         entity_id: current_entity_id,
         version_id: canonical_version_id,
@@ -987,6 +1014,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
 }
 
 pub(super) struct CanonicalVersion {
+    pub(super) import_locks: Vec<String>,
     pub(super) bindings_changed: bool,
     pub(super) entity_id: i64,
     pub(super) version_id: i64,
@@ -1042,8 +1070,8 @@ pub async fn attach_version_to_existing_entity(
             write_provider_bindings: false,
             will_sync_key: true,
             expected_target: Some((expected_target_entity_id, expected_episode_coords)),
-            abort_if_source_locked: true,
-            reset_before_identify: false,
+            locks: MetadataLocks::RespectItem,
+            reset: IdentityReset::None,
         },
     )
     .await?

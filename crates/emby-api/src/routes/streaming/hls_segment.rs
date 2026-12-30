@@ -156,7 +156,17 @@ async fn serve_hls_segment(
         .await
     {
         Ok(SegmentLookup::Tracked(Some(path))) => {
-            serve_hls_segment_file(&path, content_type, dynamic_hls, include_body).await
+            let permit = if include_body {
+                match state.reserve_stream(auth, segment_name).await {
+                    Ok(permit) => permit,
+                    Err(error) => return ApiError::from(error).into_response(),
+                }
+            } else {
+                None
+            };
+            let response =
+                serve_hls_segment_file(&path, content_type, dynamic_hls, include_body).await;
+            playback_response(permit, response)
         }
         Ok(SegmentLookup::Tracked(None)) => {
             hls_segment_not_found_response(dynamic_hls, include_body)

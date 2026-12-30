@@ -46,7 +46,7 @@ use tokio_util::io::ReaderStream;
 use crate::access::{
     MediaPermissions, media_playback_denial, require_media_source_with_permissions,
 };
-use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
+use crate::delivery::{DirectLinkRequest, playback_response, try_direct_link_redirect};
 use crate::media_io::container_to_mime;
 use crate::middleware::auth::AuthenticatedUser;
 use crate::range::RangePlan;

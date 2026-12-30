@@ -71,6 +71,11 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     let id = collections::insert_with_items(&pool, &name, None, &[v2, v3], false)
         .await
         .unwrap();
+    let initial_revision = async |id| {
+        let row = collections::get_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!(row.created_at, row.date_modified);
+    };
+    initial_revision(id).await;
     let cover = add_cover(&pool, id).await;
     assert!(
         collections::set_favorite(&pool, user, id, true)
@@ -94,6 +99,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         .await
         .unwrap();
     assert!(created);
+    initial_revision(other).await;
     assert_eq!(
         collections::upsert_tmdb_collection(&pool, &tmdb, "A", None, &[v3])
             .await
@@ -104,6 +110,8 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         collections::get_item_ids(&pool, other).await.unwrap(),
         [v2, v3]
     );
+    let appended = collections::get_by_id(&pool, other).await.unwrap().unwrap();
+    assert!(appended.date_modified > appended.created_at);
     let scope = collections::PublicCollectionSampleScope {
         allowed_library_ids: Some(&[library]),
         blocked_tags: &["hidden".into()],

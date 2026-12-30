@@ -996,6 +996,37 @@ pub async fn existing_version_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<i6
     fetch_values(&orm_db(pool), &query).await
 }
 
+/// Bulk membership checks only need IDs. The composite entity/library FK
+/// lets us check library grants on the version even without joining metadata.
+pub async fn visible_version_ids(
+    pool: &PgPool,
+    ids: &[i64],
+    library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<HashSet<i64>> {
+    if ids.is_empty() || library_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut query = Query::select();
+    query
+        .column((MediaVersions, VerCol::Id))
+        .from(MediaVersions)
+        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
+        .and_where(col_eq_any(VerCol::LibraryId, library_ids.to_vec()));
+    if policy.is_restricted() {
+        query
+            .inner_join(
+                MediaEntities,
+                Expr::col((MediaVersions, VerCol::EntityId)).equals((MediaEntities, EntCol::Id)),
+            )
+            .cond_where(seaorm_visibility_condition("media_entities", policy));
+    }
+    Ok(fetch_values::<i64>(&orm_db(pool), &query)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 /// Read the `provider_ids` JSON object for the entity backing a version.
 pub async fn get_provider_ids_for_version(
     pool: &PgPool,

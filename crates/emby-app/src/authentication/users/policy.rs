@@ -5,6 +5,71 @@ pub(crate) use crate::user_helpers::{
     effective_user_policy, generate_password_reset_pin, password_hash_for,
 };
 
+/// Project only the selected grants. Never clone the source account or its
+/// entire policy, which also contains identity, device and management fields.
+pub(super) fn initial_policy(source: &Value, groups: &[String]) -> AppResult<Value> {
+    if !source.is_object() || source.get("IsAdministrator").is_some_and(|v| v != false) {
+        return Err(AppError::ValidationError("只能沿用普通用户的权限".into()));
+    }
+    let mut policy = default_user_policy();
+    for group in groups {
+        let fields: &[&str] = match group.as_str() {
+            "Libraries" => &["EnableAllFolders", "EnabledFolders"],
+            "ParentalControl" => &[
+                "MaxParentalRating",
+                "BlockedTags",
+                "IsTagBlockingModeInclusive",
+                "BlockUnratedItems",
+            ],
+            "Playback" => {
+                emby_catalog::user_policy::stream_limit(source)?;
+                &[
+                    "EnableMediaPlayback",
+                    "EnableAudioPlaybackTranscoding",
+                    "EnableVideoPlaybackTranscoding",
+                    "EnablePlaybackRemuxing",
+                    "RemoteClientBitrateLimit",
+                    "SimultaneousStreamLimit",
+                ]
+            }
+            _ => return Err(AppError::ValidationError("未知权限组".into())),
+        };
+        for &field in fields {
+            let Some(value) = source.get(field) else {
+                continue;
+            };
+            if !valid_permission(field, value) {
+                return Err(AppError::ValidationError(format!("来源权限 {field} 无效")));
+            }
+            policy[field] = value.clone();
+        }
+    }
+    Ok(policy)
+}
+
+fn valid_permission(field: &str, value: &Value) -> bool {
+    match field {
+        "EnabledFolders" => value.as_array().is_some_and(|ids| {
+            ids.iter().all(|id| {
+                id.as_i64().is_some_and(|n| n > 3)
+                    || id
+                        .as_str()
+                        .and_then(crate::resource_ids::parse_media_id)
+                        .is_some()
+            })
+        }),
+        "MaxParentalRating" => {
+            value.is_null() || value.as_i64().is_some_and(|n| i32::try_from(n).is_ok())
+        }
+        "BlockUnratedItems" if value.is_boolean() => true,
+        "BlockedTags" | "BlockUnratedItems" => value
+            .as_array()
+            .is_some_and(|tags| tags.iter().all(Value::is_string)),
+        "RemoteClientBitrateLimit" | "SimultaneousStreamLimit" => value.is_u64(),
+        _ => value.is_boolean(),
+    }
+}
+
 pub(super) async fn verify_password_off_thread(
     state: &Users,
     password: &str,

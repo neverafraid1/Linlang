@@ -64,12 +64,17 @@ pub async fn collection_folder_items(
     server_id: &str,
     libraries: &[emby_db::models::LibraryRow],
     include_user_data: bool,
+    load_primary: bool,
 ) -> emby_db::DbResult<Vec<Value>> {
-    let ids = libraries
-        .iter()
-        .map(|library| library.id)
-        .collect::<Vec<_>>();
-    let primary_tags = library_primary_image_tags(pool, &ids).await?;
+    let primary_tags = if load_primary {
+        let ids = libraries
+            .iter()
+            .map(|library| library.id)
+            .collect::<Vec<_>>();
+        library_primary_image_tags(pool, &ids).await?
+    } else {
+        Default::default()
+    };
     Ok(libraries
         .iter()
         .map(|library| {

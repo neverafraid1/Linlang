@@ -406,63 +406,76 @@ pub(crate) async fn save_image_bytes_inner(
         StoredImage::Updated(blob, dimensions) => (blob, dimensions),
     };
     let image_path_string = stored.path.to_string_lossy().into_owned();
-    let old_path = if let ImageInput::Scraped {
-        provider_ids,
-        replace,
-        ..
-    } = input
-    {
-        let image = emby_db::repo::images::StagedImage {
-            reused_blob: stored.already_existed,
-            image_type: image_type.to_owned(),
-            image_index: index.unwrap_or(0),
-            path: image_path_string.clone(),
-            tag: stored.tag.clone(),
-            width,
-            height,
-            size: Some(stored.size),
-            format: stored.format.clone(),
-        };
-        if !emby_db::repo::images::publish_scraped_image(
-            &state.db,
-            owner_type,
-            owner_id,
-            index,
-            &image,
-            &provider_ids,
-            replace,
-        )
-        .await?
-        {
-            remove_unreferenced_image_paths(state, &[image_path_string]).await;
-            return Ok(false);
-        }
-        existing.map(|(path, _)| path)
-    } else if owner_type == "Person" {
-        emby_db::repo::people::set_local_image_by_id(
-            &state.db,
-            owner_id,
-            &image_path_string,
-            &stored.tag,
-        )
-        .await?
-    } else {
-        emby_db::repo::images::upsert_owner_image(
-            &state.db,
-            owner_type,
-            owner_id,
-            image_type,
-            index,
-            &image_path_string,
-            &stored.tag,
-            width,
-            height,
-            stored.size,
-            &stored.format,
-        )
-        .await?;
-        existing.map(|(path, _)| path)
+    let mut old_path = existing.map(|(path, _)| path);
+    let staged = || emby_db::repo::images::StagedImage {
+        reused_blob: stored.already_existed,
+        image_type: image_type.to_owned(),
+        image_index: index.unwrap_or(0),
+        path: image_path_string.clone(),
+        tag: stored.tag.clone(),
+        width,
+        height,
+        size: Some(stored.size),
+        format: stored.format.clone(),
     };
+    let published = match input {
+        ImageInput::Scraped {
+            provider_ids,
+            replace,
+            ..
+        } => {
+            emby_db::repo::images::publish_scraped_image(
+                &state.db,
+                owner_type,
+                owner_id,
+                index,
+                &staged(),
+                &provider_ids,
+                replace,
+            )
+            .await?
+        }
+        ImageInput::Imported(_) if owner_type == "Entity" => {
+            emby_db::repo::images::publish_imported_entity_image(
+                &state.db,
+                owner_id,
+                index,
+                &staged(),
+            )
+            .await?
+        }
+        _ if owner_type == "Person" => {
+            old_path = emby_db::repo::people::set_local_image_by_id(
+                &state.db,
+                owner_id,
+                &image_path_string,
+                &stored.tag,
+            )
+            .await?;
+            true
+        }
+        _ => {
+            emby_db::repo::images::upsert_owner_image(
+                &state.db,
+                owner_type,
+                owner_id,
+                image_type,
+                index,
+                &image_path_string,
+                &stored.tag,
+                width,
+                height,
+                stored.size,
+                &stored.format,
+            )
+            .await?;
+            true
+        }
+    };
+    if !published {
+        remove_unreferenced_image_paths(state, &[image_path_string]).await;
+        return Ok(false);
+    }
     if let Some(old_path) = old_path.filter(|path| path != &image_path_string) {
         remove_unreferenced_image_paths(state, &[old_path]).await;
     }

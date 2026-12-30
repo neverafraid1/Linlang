@@ -67,6 +67,19 @@ const FIRST_PLAYED_DATE: &str =
 const FRESH_PROGRESS: &str = "user_item_data.playback_position_updated_at IS NULL
     OR EXCLUDED.playback_position_updated_at >= user_item_data.playback_position_updated_at";
 
+// A Stop without a position may replay the exact observation already flushed
+// by the batch writer. Preserve corrections within one PostgreSQL microsecond.
+fn progress_update_filter() -> String {
+    format!(
+        "({FRESH_PROGRESS}) AND (
+            user_item_data.last_played_date IS NULL OR user_item_data.hide_from_resume OR
+            (user_item_data.playback_position_updated_at, user_item_data.playback_position_ticks,
+             user_item_data.resume_version_id, user_item_data.played) IS DISTINCT FROM
+            (EXCLUDED.playback_position_updated_at, EXCLUDED.playback_position_ticks,
+             EXCLUDED.resume_version_id, EXCLUDED.played))"
+    )
+}
+
 fn is_explicit_reset(
     played: Option<bool>,
     play_count: Option<i32>,
@@ -77,6 +90,7 @@ fn is_explicit_reset(
 
 /// Only supplied fields participate in the conflict update. A count correction
 /// cannot move the resume watermark or reset playback in another session.
+/// Returns whether a row changed so idempotent edits can keep cached reads.
 pub async fn update_from_user_data(
     pool: &PgPool,
     user_id: Uuid,
@@ -84,14 +98,14 @@ pub async fn update_from_user_data(
     position_ticks: Option<i64>,
     played: Option<bool>,
     play_count: Option<i32>,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     if position_ticks.is_none() && played.is_none() && play_count.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let position_ticks = position_ticks.map(|position| position.max(0));
     let play_count = play_count.map(|count| count.max(0));
     if is_explicit_reset(played, play_count, position_ticks) {
-        return mark_unplayed(pool, user_id, item_id).await;
+        return set_played_many(pool, user_id, &[item_id], None).await;
     }
     with_locked_version_key(pool, item_id, async move |tx, content_id| {
         let mut changes = user_item_conflict();
@@ -128,6 +142,8 @@ pub async fn update_from_user_data(
         if played.is_some() || position_ticks.is_some() {
             data.playback_position_updated_at = Set(Some(now));
             changes.update_column(Column::PlaybackPositionUpdatedAt);
+        } else {
+            changes.action_and_where(Expr::cust("user_item_data.play_count <> EXCLUDED.play_count"));
         }
         if position_ticks.is_some_and(|ticks| ticks > 0) || played == Some(true) {
             data.last_played_date = Set(Some(now));
@@ -136,12 +152,12 @@ pub async fn update_from_user_data(
         if position_ticks.is_some_and(|ticks| ticks > 0) {
             changes.update_column(Column::HideFromResume);
         }
-        UserItemData::insert(data)
+        let changed = UserItemData::insert(data)
             .on_conflict(changes)
             .exec_without_returning(tx)
             .await
             .map_err(orm_err)?;
-        Ok(())
+        Ok(changed > 0)
     })
     .await
 }
@@ -210,7 +226,7 @@ pub(super) async fn record_playback_progress_on(
                 Column::HideFromResume,
             ])
             .value(Column::LastPlayedDate, Expr::cust(FIRST_PLAYED_DATE))
-            .action_and_where(Expr::cust(FRESH_PROGRESS))
+            .action_and_where(Expr::cust(progress_update_filter()))
             .to_owned(),
     )
     .exec_without_returning(tx)
@@ -315,6 +331,7 @@ pub async fn record_playback_progress_batch(
         reported_at.push(ts);
     }
 
+    let progress_update = progress_update_filter();
     let sql = format!(
         r#"WITH incoming AS (
                 SELECT *
@@ -353,7 +370,7 @@ pub async fn record_playback_progress_batch(
                     last_played_date = {FIRST_PLAYED_DATE},
                     playback_position_updated_at = EXCLUDED.playback_position_updated_at,
                     hide_from_resume = FALSE
-                WHERE {FRESH_PROGRESS}
+                WHERE {progress_update}
                 RETURNING user_id
             )
             SELECT DISTINCT user_id FROM persisted"#

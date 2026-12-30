@@ -123,13 +123,14 @@ impl Sessions {
             db: &self.db,
             authorization: &self.authorization,
         };
-        let queue_items = emby_catalog::access::visible_items(access, user_id, &item_ids).await?;
+        let queue_items =
+            emby_catalog::access::visible_item_dtos(access, user_id, &item_ids, &self.server_id)
+                .await?;
 
         let items: Vec<_> = entries
             .into_iter()
             .filter_map(|(id, playlist_id)| {
-                let row = queue_items.get(&id)?;
-                let mut item = row_to_dto_with_server_id(row.clone(), Some(&self.server_id));
+                let mut item = queue_items.get(&id)?.clone();
                 item.playlist_item_id = playlist_id;
                 Some(item)
             })
@@ -141,7 +142,7 @@ impl Sessions {
         })
     }
 }
-use emby_catalog::{item_dto::row_to_dto_with_server_id, presentation::emby_date};
+use emby_catalog::presentation::emby_date;
 use serde_json::{Value, json};
 use uuid::Uuid;
 pub fn json_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -315,7 +316,7 @@ pub(crate) fn session_row_to_emby_json(
     user_name: &str,
     member_names: &std::collections::HashMap<Uuid, String>,
     internal_device_id: Option<i64>,
-    now_playing_item: Option<&emby_db::models::MediaItemRow>,
+    now_playing_item: Option<&BaseItemDto>,
 ) -> Value {
     // Only the UUID is authoritative. Older documents also contain names,
     // which can outlive a rename or deletion.
@@ -384,10 +385,10 @@ pub(crate) fn session_row_to_emby_json(
         session["PlaylistItemId"] = json!(playlist_item_id);
     }
     if let Some(item) = now_playing_item {
-        match serde_json::to_value(row_to_dto_with_server_id(item.clone(), Some(server_id))) {
+        match serde_json::to_value(item) {
             Ok(dto) => session["NowPlayingItem"] = dto,
             Err(error) => {
-                tracing::warn!(item_id = item.id, %error, "Cannot serialize now-playing item");
+                tracing::warn!(item_id = ?item.id, %error, "Cannot serialize now-playing item");
             }
         }
     }
@@ -404,6 +405,7 @@ async fn session_rows_to_emby_json(
         &state.db,
         &rows,
         viewer.map(|id| (&state.authorization, id)),
+        &state.server_id,
     )
     .await?;
     if controllable_by.is_some_and(|id| !details.user_names.contains_key(&id)) {

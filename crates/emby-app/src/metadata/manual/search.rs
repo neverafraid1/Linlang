@@ -1,5 +1,77 @@
 use super::*;
+use emby_dto::admin::IdentificationPreview;
+use emby_scanner::naming::{parse_episode_name_for_path, parse_season_directory};
 use emby_scraping::identify::ManualProviderIds;
+use emby_scraping::scraper::clean_title_and_year;
+use std::path::Path;
+
+impl Metadata {
+    pub async fn identification_preview(
+        &self,
+        user: Uuid,
+        id: i64,
+    ) -> AppResult<Option<IdentificationPreview>> {
+        let access = emby_catalog::access::AccessService {
+            db: &self.db,
+            authorization: &self.authorization,
+        };
+        let fields = emby_db::repo::items::MediaItemFields {
+            provider_ids: true,
+            locked_fields: true,
+            ..emby_db::repo::items::MediaItemFields::ACCESS
+        };
+        let Some(row) = emby_catalog::access::item_if_accessible(access, user, id, fields).await?
+        else {
+            return Ok(None);
+        };
+        let mut preview = IdentificationPreview {
+            id: row.id.to_string(),
+            item_type: row.r#type,
+            name: row.name,
+            production_year: row.production_year,
+            index_number: row.index_number,
+            parent_index_number: row.parent_index_number,
+            provider_ids: serde_json::from_value(row.provider_ids).map_err(|e| {
+                AppError::InternalError(format!("Invalid ProviderIds for {id}: {e}"))
+            })?,
+            lock_data: row.is_locked,
+            locked_fields: serde_json::from_value(row.locked_fields).map_err(|e| {
+                AppError::InternalError(format!("Invalid LockedFields for {id}: {e}"))
+            })?,
+            file_name: None,
+            parsed_year: None,
+            parsed_season: None,
+            parsed_episode: None,
+        };
+        if let Some(path) = row.path {
+            read_filename_evidence(&mut preview, Path::new(&path.replace('\\', "/")));
+        }
+        Ok(Some(preview))
+    }
+}
+
+pub(super) fn read_filename_evidence(preview: &mut IdentificationPreview, path: &Path) {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    preview.file_name = Some(name.to_owned());
+    let stem = match preview.item_type.as_str() {
+        "Series" | "Season" => name,
+        _ => path.file_stem().and_then(|s| s.to_str()).unwrap_or(name),
+    };
+    preview.parsed_year = clean_title_and_year(stem).1;
+    match preview.item_type.as_str() {
+        "Episode" => {
+            let parsed = parse_episode_name_for_path(stem, path, &[]);
+            preview.parsed_year = parsed.year.or(preview.parsed_year);
+            preview.parsed_season = parsed.season_number;
+            preview.parsed_episode = parsed.episode_number;
+        }
+        "Season" => preview.parsed_season = parse_season_directory(name),
+        _ => {}
+    }
+}
+
 pub async fn search_remote(state: Metadata, body: Value, item_type: &str) -> AppResult<Value> {
     let search_info = body.get("SearchInfo").or_else(|| body.get("searchInfo"));
     let name = search_info
@@ -248,12 +320,13 @@ pub async fn apply(
                     .await?;
                 Ok(job.map(|job| (permit, job)))
             },
-            |state, (permit, job)| async move {
+            move |state, (permit, job)| async move {
                 let _permit = permit;
-                let id = job.item_id();
+                // The request was made against the original ID, even when a
+                // synthetic series was merged into a different surviving ID.
                 match job.complete(&state.service).await {
-                    Ok(updated) => broadcast_refresh_success(&state, id, &updated),
-                    Err(error) => broadcast_refresh_failure(&state, id, &error),
+                    Ok(updated) => broadcast_refresh_success(&state, item_id, &updated),
+                    Err(error) => broadcast_refresh_failure(&state, item_id, &error),
                 }
             },
         )

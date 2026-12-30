@@ -47,6 +47,29 @@ pub(super) async fn restore_interrupted(
     }
 }
 
+/// Leave one discovery checkpoint for the whole library, independent of
+/// batch count. Two libraries can start their first scan concurrently.
+pub(super) async fn checkpoint_batches(
+    db: &emby_db::PgPool,
+    id: i64,
+    sidecars: &HashSet<PathBuf>,
+) -> anyhow::Result<bool> {
+    let initial = serde_json::to_string(&BTreeMap::from([(id, sidecars)]))?;
+    if settings::insert_if_absent(db, INTERRUPTED, &initial).await? {
+        return Ok(true);
+    }
+    settings::update_locked(db, INTERRUPTED, |raw| {
+        let mut plan = recovery_plan(raw)?;
+        let created = !plan.contains_key(&id);
+        if plan.get(&id).is_some_and(|paths| sidecars.is_subset(paths)) {
+            return Ok((None, false));
+        }
+        extend_changed_sidecars_bounded(plan.entry(id).or_default(), sidecars.iter().cloned());
+        Ok((Some(serde_json::to_string(&plan)?), created))
+    })
+    .await
+}
+
 pub(super) async fn record_interrupted(
     db: &emby_db::PgPool,
     mut interrupted: InterruptedScans,

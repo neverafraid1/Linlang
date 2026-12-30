@@ -713,12 +713,32 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     );
     let basic = &no_total["Items"][0];
     assert_eq!(basic["ImageTags"]["Primary"], "alice-photo");
-    let no_images = fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableImages=False").await;
-    assert_eq!(no_images["Items"][0]["Id"], basic["Id"]);
-    assert!(no_images["Items"][0].get("ImageTags").is_none());
-    assert!(no_images["Items"][0].get("BackdropImageTags").is_none());
-    let restored = fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableImages=true").await;
-    assert_eq!(restored["Items"][0], *basic);
+    for option in [
+        "EnableImages=False",
+        "ImageTypeLimit=0",
+        "EnableImageTypes=Logo",
+        "EnableImageTypes=Primary&ImageTypeLimit=0",
+    ] {
+        let page = fetch_persons(&format!("&Limit=2&EnableTotalRecordCount=false&{option}")).await;
+        assert_eq!(page["TotalRecordCount"], 0);
+        assert_eq!(response_names(&page), response_names(&no_total), "{option}");
+        for index in 0..2 {
+            let person = &page["Items"][index];
+            assert_eq!(person["Id"], no_total["Items"][index]["Id"], "{option}");
+            assert!(person["ImageTags"].get("Primary").is_none(), "{option}");
+            assert!(person.get("PrimaryImageTag").is_none(), "{option}");
+            assert!(person.get("PrimaryImageItemId").is_none(), "{option}");
+            if option == "EnableImages=False" {
+                assert!(person.get("ImageTags").is_none());
+                assert!(person.get("BackdropImageTags").is_none());
+            }
+        }
+    }
+    let restored = fetch_persons(
+        "&Limit=2&EnableTotalRecordCount=false&EnableImages=true&EnableImageTypes=Logo,Primary&ImageTypeLimit=1",
+    )
+    .await;
+    assert_eq!(restored, no_total);
     for key in [
         "Overview",
         "ProviderIds",
@@ -835,6 +855,34 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         assert_ne!(page["Items"][0]["Id"], alice_id);
         assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], false);
     }
+    // A requested identity must survive another visible Alice winning the
+    // unfiltered name tie. A matching name alone cannot satisfy the scope.
+    let selected = fetch_persons(&format!("&Ids={alice_id}")).await;
+    assert_eq!(selected["TotalRecordCount"], 1);
+    assert_eq!(selected["Items"], json!([series_only["Items"][0]]));
+    let first_id = basic["Id"].as_str().unwrap();
+    let both = fetch_persons(&format!("&Ids={first_id},{alice_id}")).await;
+    assert_eq!(both["TotalRecordCount"], 2);
+    assert_eq!(both["Items"], json!([basic, selected["Items"][0]]));
+    let counted = fetch_persons(&format!("&Ids={first_id},{alice_id}&Limit=0")).await;
+    assert_eq!(counted["TotalRecordCount"], 2);
+    let explicit = fetch_persons(&format!(
+        "&Ids={alice_id}&Limit=1&EnableTotalRecordCount=false"
+    ))
+    .await;
+    assert_eq!(explicit["Items"], selected["Items"]);
+    for args in [
+        format!("Ids={alice_id}&ParentId={lib_a}"),
+        format!("Ids={alice_id}&IncludeItemTypes=Movie"),
+        format!("Ids={alice_id}&IsFavorite=false"),
+        format!("ExcludeItemIds={alice_id}&IsFavorite=true"),
+    ] {
+        let empty = fetch_persons(&format!("&{args}")).await;
+        assert_eq!(empty["TotalRecordCount"], 0, "{args}: {empty}");
+        assert_eq!(empty["Items"], json!([]), "{args}");
+    }
+    let favorite = fetch_persons(&format!("&Ids={alice_id}&IsFavorite=true")).await;
+    assert_eq!(favorite, selected);
     let read_person = async |path: &str| {
         app.get(path)
             .header("X-Emby-Token", &token)
@@ -977,6 +1025,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         false,
         10,
         2,
+        Default::default(),
         Default::default(),
     )
     .await
@@ -1219,6 +1268,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                     skip_images,
                     ..Default::default()
                 },
+                Default::default(),
             )
             .await
             .unwrap();
@@ -1330,6 +1380,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 skip_total_count: true,
                 ..Default::default()
             },
+            Default::default(),
         )
         .await
         .unwrap();

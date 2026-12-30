@@ -1,5 +1,82 @@
 use super::*;
-pub async fn extract_attachment_to_cache(
+
+pub async fn resolve_attachment(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    index: i32,
+) -> AppResult<(PathBuf, String)> {
+    // FFmpeg's dump_attachment also dumps codec headers for video streams.
+    // Resolve the requested track before consulting either file or cache.
+    let stream = row
+        .media_streams
+        .as_array()
+        .and_then(|streams| {
+            streams
+                .iter()
+                .find(|s| s["Index"].as_i64() == Some(i64::from(index)))
+        })
+        .filter(|s| {
+            index >= 0
+                && s["Type"]
+                    .as_str()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("Attachment"))
+        })
+        .ok_or_else(|| AppError::NotFound("Attachment stream not found".into()))?;
+    if let Some(path) = external_attachment_path(row, stream)? {
+        let path = PathBuf::from(path);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin");
+        let filename = sanitize_attachment_filename(name);
+        return Ok((path, filename));
+    }
+    let name = stream["Title"]
+        .as_str()
+        .or_else(|| stream["DisplayTitle"].as_str())
+        .unwrap_or("attachment.bin");
+    let filename = sanitize_attachment_filename(name);
+    let path = extract_attachment_to_cache(state, row, index, &filename).await?;
+    Ok((path, filename))
+}
+
+fn external_attachment_path<'a>(
+    row: &DeliverySource,
+    stream: &'a Value,
+) -> AppResult<Option<&'a str>> {
+    // Imported embedded tracks may repeat the containing file's path.
+    let path = stream["Path"].as_str().filter(|path| {
+        !path.is_empty() && Some(*path) != row.path.as_deref() && Some(*path) != row.play_path()
+    });
+    match stream.get("IsExternal") {
+        None => Ok(path),
+        Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) if path.is_some() => Ok(path),
+        Some(Value::Bool(true)) => Err(AppError::NotFound("Attachment path not found".into())),
+        Some(_) => Err(AppError::ValidationError(
+            "Invalid attachment stream".into(),
+        )),
+    }
+}
+
+pub fn sanitize_attachment_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "attachment.bin".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn extract_attachment_to_cache(
     state: &SubtitleState,
     row: &DeliverySource,
     index: i32,

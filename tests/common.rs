@@ -140,6 +140,8 @@ async fn persist_background_updates(
 /// A running test application instance.
 pub struct TestApp {
     pub(crate) state: ServiceFactory,
+    /// Observe requests for the process supervisor without acting on the test process.
+    pub(crate) control_rx: watch::Receiver<emby_app::types::ServerControl>,
     pub(crate) posterizarr: Arc<emby_app::posterizarr::PosterizarrService>,
     pub(crate) transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
     pub(crate) clouddrive: Arc<emby_clouddrive::CloudDriveService>,
@@ -334,7 +336,9 @@ impl TestApp {
             config.transcode_dir.clone(),
         ));
         let task_wiring = linlang_server::wiring::build_task_wiring(app_state.task_context());
+        let (control_tx, control_rx) = watch::channel(emby_app::types::ServerControl::None);
         let mut wiring = ServiceWiring::new(&app_state, transcode_manager.clone())
+            .with_server_control(control_tx)
             .with_tasks(task_wiring.service);
         if let Some(scrobble) = scrobble_state.as_ref() {
             scrobble
@@ -406,6 +410,7 @@ impl TestApp {
             posterizarr,
             clouddrive,
             client,
+            control_rx,
             fs_event_rx: Some(fs_event_rx),
             _task_rx: task_wiring.commands,
             _webhook_shutdown_tx: webhook_shutdown_tx,
@@ -1020,14 +1025,29 @@ pub async fn wait_for_blocked_query(
 ) -> anyhow::Result<(i32, String)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
+        // pg_stat_activity can snapshot the preceding statement before
+        // pg_blocking_pids observes the next one waiting. Identify the waiter
+        // from live locks first, then read its SQL under a fresh snapshot.
+        let waiter = sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_locks
+             WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(waiter) = waiter else {
+            tokio::task::yield_now().await;
+            continue;
+        };
         sqlx::query("SELECT pg_stat_clear_snapshot()")
             .execute(&mut *conn)
             .await?;
         if let Some(peer) = sqlx::query_as(
             "SELECT pid, query FROM pg_stat_activity
-             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))",
+             WHERE datname = current_database() AND pid = $2 AND $1 = ANY(pg_blocking_pids(pid))",
         )
         .bind(blocker)
+        .bind(waiter)
         .fetch_optional(&mut *conn)
         .await?
         {

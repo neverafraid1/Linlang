@@ -138,7 +138,7 @@ fn media_update_kind(update_type: Option<&str>) -> FsEventKind {
 
 pub async fn get_media_folders(state: &LibraryAdmin, user_id: uuid::Uuid) -> AppResult<Value> {
     let libs = load_visible_libraries(state, user_id).await?;
-    let items = collection_folder_items(&state.db, &state.server_id, &libs, false).await?;
+    let items = collection_folder_items(&state.db, &state.server_id, &libs, false, true).await?;
     let total = items.len();
     Ok(json!({ "Items": items, "TotalRecordCount": total }))
 }

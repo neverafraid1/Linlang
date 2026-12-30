@@ -369,6 +369,7 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
     let base_access = UserAccessContext {
         is_admin: false,
         can_download: true,
+        stream_limited: false,
         visible_library_ids: vec![10, 20],
         parental_rating_limit: None,
         tag_visibility_policy: None,
@@ -433,6 +434,12 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
     no_download_access.can_download = false;
     assert_ne!(
         show_episodes_cache_key(user_a, 67257, &base_query, false, &no_download_access).unwrap(),
+        base_key
+    );
+    let mut limited = base_access.clone();
+    limited.stream_limited = true;
+    assert_ne!(
+        show_episodes_cache_key(user_a, 67257, &base_query, false, &limited).unwrap(),
         base_key
     );
 

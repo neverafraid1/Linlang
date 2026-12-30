@@ -102,6 +102,7 @@ pub struct PersonListFields {
 }
 
 pub struct PeopleFavoriteFilter<'a> {
+    pub person_ids: super::taxonomy::TaxonomyIds,
     pub entity_ids: Option<&'a [i64]>,
     pub user_id: Uuid,
     pub is_favorite: bool,
@@ -112,6 +113,19 @@ pub struct PeopleFavoriteFilter<'a> {
 
 fn person_col(col: Col) -> Expr {
     Expr::col((Alias::new("person"), col))
+}
+
+pub(super) fn filter_person_ids(
+    scope: &mut SelectStatement,
+    include: Option<&[i64]>,
+    exclude: &[i64],
+) {
+    if let Some(ids) = include {
+        scope.and_where(person_col(Col::Id).eq(PgFunc::any(ids.to_vec())));
+    }
+    if !exclude.is_empty() {
+        scope.and_where(person_col(Col::Id).ne(PgFunc::all(exclude.to_vec())));
+    }
 }
 
 fn favorite_condition(user_id: Uuid) -> Condition {
@@ -247,6 +261,11 @@ fn scoped_people(
         favorite.map_or_else(Condition::all, entity_scope),
     );
     if let Some(fav) = favorite {
+        filter_person_ids(
+            &mut select,
+            fav.person_ids.include.as_deref(),
+            &fav.person_ids.exclude,
+        );
         let exists = person_favorite(fav.user_id);
         select.and_where(if fav.is_favorite {
             exists
@@ -960,6 +979,7 @@ mod scope_tests {
     #[test]
     fn person_facet_filter_embeds_scoped_entity_ids_when_present() {
         let filter = super::PeopleFavoriteFilter {
+            person_ids: Default::default(),
             user_id: uuid::Uuid::nil(),
             is_favorite: true,
             include_item_types: None,

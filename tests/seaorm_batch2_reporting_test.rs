@@ -362,6 +362,22 @@ async fn check_reporting(pool: PgPool) -> Result<()> {
         (breakdown[0].label.as_str(), breakdown[0].time_secs),
         ("Web", 3600)
     );
+    // Every group applies its own limit and matches the individual Emby
+    // report, including normalized labels on imported rows with no client.
+    for limit in [1, 10] {
+        let groups = query_summary_breakdowns(pool, &filter, limit).await?;
+        for (dimension, rows) in [
+            (BreakdownDimension::ClientName, groups.by_client),
+            (BreakdownDimension::DeviceName, groups.by_device),
+            (BreakdownDimension::PlaybackMethod, groups.by_method),
+            (BreakdownDimension::ItemType, groups.by_item_type),
+        ] {
+            assert_eq!(
+                rows,
+                query_breakdown_with_limit(pool, &filter, dimension, Some(limit)).await?
+            );
+        }
+    }
     assert_eq!(
         query_top_movies(pool, &filter, None).await?[0].item_id,
         Some(101)

@@ -79,10 +79,10 @@ pub(crate) async fn record_scrape_outcome_on<C: ConnectionTrait>(
     next_retry_at: Option<DateTime<Utc>>,
 ) -> DbResult<()> {
     let sanitized_error = error
-        .filter(|_| status == "failed")
+        .filter(|_| matches!(status, "failed" | "needs_confirmation"))
         .map(sanitize_scrape_error);
     let effective_retry = next_retry_at
-        .filter(|_| status != "ok")
+        .filter(|_| matches!(status, "failed" | "no_match"))
         .map(DateTimeWithTimeZone::from);
 
     MediaEntities::update_many()
@@ -127,6 +127,7 @@ query_result! {
         pub library_id: i64,
         pub item_type: String,
         pub is_locked: bool,
+        pub scrape_status: Option<String>,
     }
     #[derive(FromQueryResult)]
     struct ScrapeTargetRow;
@@ -139,7 +140,7 @@ pub async fn scrape_target(pool: &PgPool, version_id: i64) -> DbResult<Option<Sc
         .select_only()
         .column_as(EntCol::Id, "entity_id")
         .column_as(EntCol::Type, "item_type")
-        .columns([EntCol::LibraryId, EntCol::IsLocked])
+        .columns([EntCol::LibraryId, EntCol::IsLocked, EntCol::ScrapeStatus])
         .join(
             JoinType::InnerJoin,
             media_versions::Relation::MediaEntities.def().rev(),
@@ -287,11 +288,13 @@ pub async fn enqueue_scan_scrapes<'a>(
         tx.commit().await.map_err(orm_err)?;
         return Ok((0, deferred));
     }
+    // Report eligible versions even if a pending job already has exactly
+    // this payload. A replay after a partial enqueue must not rewrite it.
+    let accepted = batch.len() as u64;
     let payload = serde_json::to_value(batch)
         .map_err(|e| DbError::InternalError(format!("serialize scrape queue items: {e}")))?;
     // arch-guard: allow-raw-sql(PG19 ordered jsonb_to_recordset upsert preserves companions for stale scanner snapshots)
-    let result = tx
-        .execute_raw(Statement::from_sql_and_values(
+    tx.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"INSERT INTO metadata_scrape_queue AS q
                    (version_id, observed_type, name, production_year, media_path,
@@ -311,22 +314,36 @@ pub async fn enqueue_scan_scrapes<'a>(
                    nfo_path = CASE WHEN q.version_id = ANY($2::bigint[]) THEN q.nfo_path ELSE EXCLUDED.nfo_path END,
                    image_paths = CASE WHEN q.version_id = ANY($2::bigint[]) THEN q.image_paths ELSE EXCLUDED.image_paths END,
                    force_title_search = EXCLUDED.force_title_search OR q.force_title_search,
-                   is_new = EXCLUDED.is_new OR q.is_new, updated_at = NOW()"#,
+                   is_new = EXCLUDED.is_new OR q.is_new, updated_at = NOW()
+               WHERE (q.name, q.observed_type, q.production_year) IS DISTINCT FROM
+                     (EXCLUDED.name, EXCLUDED.observed_type, EXCLUDED.production_year)
+                  OR (EXCLUDED.force_title_search AND NOT q.force_title_search)
+                  OR (EXCLUDED.is_new AND NOT q.is_new)
+                  OR CASE WHEN q.version_id = ANY($2::bigint[])
+                          THEN q.media_path IS NULL AND EXCLUDED.media_path IS NOT NULL
+                          ELSE (q.media_path, q.nfo_path, q.image_paths) IS DISTINCT FROM
+                               (EXCLUDED.media_path, EXCLUDED.nfo_path, EXCLUDED.image_paths)
+                     END"#,
             [payload.into(), stale.into()],
         ))
         .await
         .map_err(orm_err)?;
     tx.commit().await.map_err(orm_err)?;
-    Ok((result.rows_affected(), deferred))
+    Ok((accepted, deferred))
 }
 
-// A failed entity with no deadline is terminal until an explicit retry.
+// A tie requires manual identification. Other failures with no deadline
+// are terminal until an explicit retry.
 // The queue, rescans and catch-up jobs must all respect this distinction.
 fn automatic_retry_allowed() -> Condition {
     Condition::any()
         .add(EntCol::ScrapeStatus.is_null())
-        .add(EntCol::ScrapeStatus.ne("failed"))
-        .add(EntCol::ScrapeNextRetryAt.is_not_null())
+        .add(EntCol::ScrapeStatus.is_in(["ok", "no_match"]))
+        .add(
+            Condition::all()
+                .add(EntCol::ScrapeStatus.eq("failed"))
+                .add(EntCol::ScrapeNextRetryAt.is_not_null()),
+        )
 }
 
 fn scrape_due_condition() -> Condition {
@@ -474,6 +491,7 @@ pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
 pub enum ScrapeResult<'a> {
     Ok,
     NoMatch,
+    NeedsConfirmation(&'a str),
     RetryableFailure(&'a str),
     PermanentFailure(&'a str),
     Locked,
@@ -510,6 +528,7 @@ pub async fn finish_scrape_attempt(
         ScrapeResult::Locked => return complete_scrape_queue_item(pool, item_id).await,
         ScrapeResult::Ok => ("ok", None),
         ScrapeResult::NoMatch => ("no_match", None),
+        ScrapeResult::NeedsConfirmation(reason) => ("needs_confirmation", Some(reason)),
         ScrapeResult::PermanentFailure(error) | ScrapeResult::RetryableFailure(error) => {
             ("failed", Some(error))
         }
@@ -576,6 +595,7 @@ pub async fn finish_scrape_attempt(
 pub enum MetadataIssue {
     Unmatched,
     NoMatch,
+    NeedsConfirmation,
     Failed,
     MissingOverview,
 }
@@ -591,6 +611,7 @@ impl MetadataIssue {
                 )"#
             }
             Self::NoMatch => " AND media_items.scrape_status = 'no_match'",
+            Self::NeedsConfirmation => " AND media_items.scrape_status = 'needs_confirmation'",
             Self::Failed => " AND media_items.scrape_status = 'failed'",
             Self::MissingOverview => " AND COALESCE(media_items.overview, '') !~ '[^[:space:]]'",
         }

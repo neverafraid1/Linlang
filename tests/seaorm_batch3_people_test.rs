@@ -579,6 +579,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         0,
         10,
         Default::default(),
+        Default::default(),
     )
     .await?
     .items;
@@ -631,6 +632,7 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         people::set_favorite(&pool, user, person.id, true).await?;
     }
     let favorite = PeopleFavoriteFilter {
+        person_ids: Default::default(),
         user_id: user,
         is_favorite: true,
         entity_ids: Some(&[entity]),

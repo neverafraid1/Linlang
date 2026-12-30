@@ -232,7 +232,7 @@ async fn import_collection_page_artwork(
                     &source,
                     &source_collection,
                     "Collection",
-                    collection_id,
+                    (collection_id, false),
                     &imported_images,
                     cancel_rx,
                 )

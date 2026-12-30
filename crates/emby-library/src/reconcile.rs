@@ -19,6 +19,22 @@ struct ReconciliationPlan {
     roots: Vec<RootInventory>,
 }
 
+/// A mount failure is local to this library. The global scan can still
+/// process independent libraries before reporting the failure.
+#[derive(Debug)]
+pub struct MountUnavailable {
+    library: String,
+    reason: String,
+}
+
+impl std::fmt::Display for MountUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Library '{}': {}", self.library, self.reason)
+    }
+}
+
+impl std::error::Error for MountUnavailable {}
+
 #[derive(Default)]
 pub struct ScanChanges {
     pub hierarchy_changed: bool,
@@ -75,15 +91,17 @@ impl LibraryIndexer<'_> {
         })
     }
 
-    pub async fn mounts_healthy(&self) -> bool {
-        let sentinel = &self.delete_policy.sentinel;
-        if let Err(reason) =
-            check_scan_mounts(self.library_paths, sentinel.as_deref(), self.protection).await
-        {
-            error!(library = %self.lib.name, reason, "Mount check failed, preserving catalog");
-            return false;
-        }
-        true
+    pub async fn check_mounts(&self) -> Result<(), MountUnavailable> {
+        check_scan_mounts(
+            self.library_paths,
+            self.delete_policy.sentinel.as_deref(),
+            self.protection,
+        )
+        .await
+        .map_err(|reason| MountUnavailable {
+            library: self.lib.name.clone(),
+            reason,
+        })
     }
 
     /// Returns false when a scan cannot confirm a complete reconciliation.
@@ -100,7 +118,8 @@ impl LibraryIndexer<'_> {
         if self.is_incremental_scan && pending.candidates.is_empty() {
             return Ok(true);
         }
-        if !self.mounts_healthy().await || self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        self.check_mounts().await?;
+        if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Ok(false);
         }
         if pending.candidates.is_empty() {
@@ -319,9 +338,8 @@ impl LibraryIndexer<'_> {
                     Vec::new()
                 };
             // Recheck immediately before each write, including after webhook reads.
-            if !self.mounts_healthy().await
-                || self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
-            {
+            self.check_mounts().await?;
+            if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Ok(false);
             }
             if !allow_mass_delete

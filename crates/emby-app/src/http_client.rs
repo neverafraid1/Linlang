@@ -53,20 +53,59 @@ impl ProxyHttpClientCache {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
             return Ok(entry.client.clone());
         }
-        let mut builder = configure(reqwest::Client::builder());
-        if let Some(proxy_url) = proxy.as_deref() {
-            let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|error| {
-                ProxyClientBuildError::InvalidProxy(format!("Invalid proxy URL: {error}"))
-            })?;
-            builder = builder.proxy(proxy_cfg);
-        }
-        let client = builder.build().map_err(|error| {
-            ProxyClientBuildError::Build(format!("Failed to build HTTP client: {error}"))
-        })?;
+        let client = build_proxy_client(proxy.as_deref(), configure(reqwest::Client::builder()))?;
         *cached = Some(CachedHttpClient {
             proxy,
             client: client.clone(),
         });
         Ok(client)
+    }
+}
+
+pub(crate) fn build_proxy_client(
+    proxy: Option<&str>,
+    mut builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, ProxyClientBuildError> {
+    if let Some(proxy_url) = proxy.map(str::trim).filter(|proxy| !proxy.is_empty()) {
+        let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|error| {
+            ProxyClientBuildError::InvalidProxy(format!("Invalid proxy URL: {error}"))
+        })?;
+        builder = builder.proxy(proxy_cfg);
+    }
+    builder.build().map_err(|error| {
+        ProxyClientBuildError::Build(format!("Failed to build HTTP client: {error}"))
+    })
+}
+
+pub(crate) const DEFAULT_TMDB_API_BASE: &str = "https://api.themoviedb.org";
+
+pub(crate) fn resolve_tmdb_api_base(test_override: Option<&str>) -> String {
+    test_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| DEFAULT_TMDB_API_BASE.to_owned())
+}
+
+pub(crate) fn build_tmdb_endpoint(base: &str, path_after_v3: &str) -> String {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with("/3") {
+        format!("{trimmed}/{path_after_v3}")
+    } else {
+        format!("{trimmed}/3/{path_after_v3}")
+    }
+}
+
+pub(crate) fn apply_tmdb_auth(
+    req: reqwest::RequestBuilder,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
+        return req;
+    };
+    if key.starts_with("eyJ") {
+        req.bearer_auth(key)
+    } else {
+        req.query(&[("api_key", key)])
     }
 }

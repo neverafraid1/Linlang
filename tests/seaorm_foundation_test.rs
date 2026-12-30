@@ -310,29 +310,55 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
             .is_empty()
     );
 
-    let found_assets = posterizarr::find_assets(
+    let second = libraries::insert(
         &pool,
-        &posterizarr::AssetLookup {
-            library_id: lib_id,
-            item_type: "Series",
-            tmdb: Some(&format!("9911_{suffix}")),
-            tvdb: None,
-            tagged: true,
-            folder: "ShowA",
-            title: &format!("LeafSeries_{suffix}"),
-            season: None,
-            episode: None,
-        },
+        &format!("Second_{suffix}"),
+        "tvshows",
+        &json!([format!("/tmp/second_{suffix}")]),
+        &json!({}),
     )
     .await
     .unwrap();
-    assert_eq!(found_assets.len(), 1);
-    assert_eq!(found_assets[0].0, series_vid);
+    series_ins.library_id = second;
+    series_ins.path = Some(format!("/tmp/second_{suffix}/ShowA"));
+    let (second_vid, second_eid) = items::insert_migrated_item(&pool, &series_ins)
+        .await
+        .unwrap();
+    let candidates = async |library_ids: &[i64]| {
+        posterizarr::find_assets(
+            &pool,
+            &posterizarr::AssetLookup {
+                library_ids,
+                item_type: "Series",
+                tmdb: Some(&format!("9911_{suffix}")),
+                tvdb: None,
+                tagged: true,
+                folder: "ShowA",
+                title: &format!("LeafSeries_{suffix}"),
+                season: None,
+                episode: None,
+            },
+        )
+        .await
+        .unwrap()
+    };
+    assert!(candidates(&[]).await.is_empty());
+    assert_eq!(
+        candidates(&[lib_id]).await,
+        [(series_vid, series_eid, lib_id)]
+    );
+    assert_eq!(
+        candidates(&[second, lib_id]).await,
+        [
+            (series_vid, series_eid, lib_id),
+            (second_vid, second_eid, second)
+        ]
+    );
 
     let found_ep_untagged = posterizarr::find_assets(
         &pool,
         &posterizarr::AssetLookup {
-            library_id: lib_id,
+            library_ids: &[lib_id],
             item_type: "Episode",
             tmdb: None,
             tvdb: None,
@@ -359,23 +385,12 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         .execute(&pool)
         .await
         .unwrap();
-    let locked_indexed = posterizarr::find_assets(
-        &pool,
-        &posterizarr::AssetLookup {
-            library_id: lib_id,
-            item_type: "Series",
-            tmdb: Some(&format!("9911_{suffix}")),
-            tvdb: None,
-            tagged: true,
-            folder: "ShowA_Decoy",
-            title: &format!("LeafSeries_{suffix}"),
-            season: None,
-            episode: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(locked_indexed.is_empty());
+    assert!(candidates(&[lib_id]).await.is_empty());
+    assert_eq!(
+        candidates(&[lib_id, second]).await,
+        [(second_vid, second_eid, second)]
+    );
+    libraries::delete(&pool, second).await.unwrap();
 
     let past = Utc::now() - Duration::days(2);
     let future = Utc::now() + Duration::days(5);
@@ -1998,14 +2013,38 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     .await
     .unwrap();
     assert!(
-        scrobble::list_active_user_ids(&pool)
+        scrobble::list_active_user_ids(&pool, "trakt")
             .await
             .unwrap()
             .contains(&uid)
     );
+    assert!(
+        !scrobble::list_active_user_ids(&pool, "ducklog")
+            .await
+            .unwrap()
+            .contains(&uid)
+    );
+    let eligible = async || {
+        scrobble::library_import_bindings(&pool)
+            .await
+            .unwrap()
+            .contains(&(uid, "trakt".into(), bv))
+    };
+    assert!(eligible().await);
+    let policies = scrobble::delivery_policies(&pool, Some(uid)).await.unwrap();
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].binding_version, bv);
+    assert!(policies[0].sync_favorites);
     scrobble::disable_with_error(&pool, uid, "trakt", bv, "ref_3", "invalid_grant")
         .await
         .unwrap();
+    assert!(!eligible().await);
+    assert!(
+        scrobble::delivery_policies(&pool, Some(uid))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let revoked = scrobble::delete_returning_token(&pool, uid, "trakt")
         .await
         .unwrap();

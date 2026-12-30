@@ -462,29 +462,38 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
     movie.provider_ids = json!({"Tmdb": crate::common::unique_tmdb_id().to_string()});
     let (version, entity, _) = items::insert_with_status(&pool, &movie).await.unwrap();
     let path = |tag: &str| format!("/tmp/{name}-{tag}.jpg");
-    for (kind, index, tag) in [
-        ("Backdrop", 0, "a"),
-        ("Backdrop", 1, "b"),
-        ("Backdrop", 2, "c"),
-        ("Primary", 0, "poster"),
-    ] {
-        let slot = images::upsert_owner_image(
-            &pool,
-            "Entity",
-            entity,
-            kind,
-            None,
-            &path(tag),
-            tag,
-            None,
-            None,
-            42,
-            "jpg",
-        )
+    let local = |kind: &str, file: &str, tag: &str| images::StagedImage {
+        reused_blob: false,
+        image_type: kind.into(),
+        image_index: 0,
+        path: path(file),
+        tag: tag.into(),
+        width: None,
+        height: None,
+        size: Some(42),
+        format: "jpg".into(),
+    };
+    let artwork = [
+        local("Primary", "old", "old"),
+        local("Backdrop", "a", "old-a"),
+        local("Backdrop", "a", "a"),
+        local("Backdrop", "b", "b"),
+        local("Backdrop", "c", "c"),
+        local("Primary", "poster", "poster"),
+    ];
+    let replacements = [std::path::PathBuf::from(path("poster"))];
+    let first = images::publish_local_images(&pool, entity, &artwork, &replacements)
         .await
+        .unwrap()
         .unwrap();
-        assert_eq!(slot, index);
-    }
+    assert_eq!(first.0["Primary"], "poster");
+    assert_eq!(first.1, ["a", "b", "c"]);
+    assert!(
+        images::publish_local_images(&pool, entity, &artwork[2..], &replacements)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_movie_artwork(&pool, entity, &["a", "b", "c"]).await;
     let removed = images::delete_owner_images(&pool, "Entity", entity, "Backdrop", Some(1))
         .await
@@ -802,6 +811,28 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
             .unwrap();
         assert_eq!(avatars.len(), 1);
         assert_eq!(avatars[0].tag, "avatar");
+        let avatar_revision = async || {
+            sqlx::query_scalar::<_, String>("SELECT xmin::text FROM user_images WHERE user_id=$1 AND image_type='Primary' AND image_index=0")
+                .bind(uid).fetch_one(&pool).await.unwrap()
+        };
+        let before = avatar_revision().await;
+        for width in [None, Some(100)] {
+            images::upsert_user_image(
+                &pool,
+                uid,
+                "Primary",
+                0,
+                &path("avatar"),
+                "avatar",
+                width,
+                None,
+                42,
+                "jpg",
+            )
+            .await
+            .unwrap();
+            assert_eq!(avatar_revision().await == before, width.is_none());
+        }
         let candidates = [
             path("a"),
             path("avatar"),
@@ -897,6 +928,28 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
             .await
             .unwrap();
     assert_eq!(count, 3);
+    let extra = playlists::insert(&pool, "Not requested", user, None)
+        .await
+        .unwrap();
+    let selected = playlists::get_by_user(&pool, user, Some(&[playlist_id, playlist_id]), &[])
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, playlist_id);
+    assert_eq!(selected[0].name, name);
+    assert!(
+        playlists::get_by_user(&pool, user, Some(&[extra]), &[extra.to_string()])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        playlists::get_by_user(&pool, Uuid::new_v4(), Some(&[playlist_id]), &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    playlists::delete(&pool, extra).await.unwrap();
     let entries = playlists::get_items(&pool, playlist_id).await.unwrap();
     let (e1, e2, e3) = (
         entries[0].entry_id,

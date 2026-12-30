@@ -213,14 +213,17 @@ fn non_empty_trimmed_string(value: Option<String>) -> Option<String> {
 pub(super) async fn resolve_trakt_credentials(
     state: &LibraryAdmin,
 ) -> AppResult<TraktRuntimeCredentials> {
-    let db_client_id = match non_empty_trimmed_string(
-        emby_db::repo::settings::get(&state.db, "trakt_client_id").await?,
-    ) {
-        Some(id) => Some(id),
-        None => non_empty_trimmed_string(
-            emby_db::repo::settings::get(&state.db, "scrobble_trakt_client_id").await?,
-        ),
-    };
+    let mut settings = emby_db::repo::settings::get_values(
+        &state.db,
+        &[
+            "trakt_client_id",
+            "scrobble_trakt_client_id",
+            "trakt_api_base",
+        ],
+    )
+    .await?;
+    let db_client_id = non_empty_trimmed_string(settings.remove("trakt_client_id"))
+        .or_else(|| non_empty_trimmed_string(settings.remove("scrobble_trakt_client_id")));
     let env_client_id = non_empty_trimmed_string(std::env::var("LINLANG_TRAKT_CLIENT_ID").ok())
         .or_else(|| non_empty_trimmed_string(std::env::var("TRAKT_CLIENT_ID").ok()));
     let builtin_client_id = crate::scrobble::ScrobbleProvider::Trakt
@@ -232,19 +235,15 @@ pub(super) async fn resolve_trakt_credentials(
         .or(builtin_client_id)
         .ok_or_else(|| AppError::ValidationError(MISSING_TRAKT_CLIENT_ID_ERROR.into()))?;
 
-    let api_base = match non_empty_trimmed_string(std::env::var("LINLANG_TRAKT_API_BASE").ok()) {
-        Some(base) => base,
-        None => non_empty_trimmed_string(
-            emby_db::repo::settings::get(&state.db, "trakt_api_base").await?,
-        )
+    let api_base = non_empty_trimmed_string(std::env::var("LINLANG_TRAKT_API_BASE").ok())
+        .or_else(|| non_empty_trimmed_string(settings.remove("trakt_api_base")))
         .unwrap_or_else(|| {
             crate::scrobble::ScrobbleProvider::Trakt
                 .default_api_base_url()
                 .to_owned()
-        }),
-    }
-    .trim_end_matches('/')
-    .to_owned();
+        })
+        .trim_end_matches('/')
+        .to_owned();
 
     Ok(TraktRuntimeCredentials {
         client_id,

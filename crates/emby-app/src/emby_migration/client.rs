@@ -1086,7 +1086,8 @@ fn parse_source_playback_history_row(row: &Value) -> Option<SourcePlaybackHistor
 pub(super) type ImportedImageKey = (String, i64, String, i32);
 
 pub(super) struct ImportedImageCache {
-    pub(super) completed: Mutex<HashSet<ImportedImageKey>>,
+    // Cache an advertised 404 per job too, without treating it as a saved image.
+    pub(super) completed: Mutex<HashMap<ImportedImageKey, bool>>,
     pub(super) locks: emby_core::concurrency::KeyedAsyncLocks<ImportedImageKey>,
 }
 

@@ -173,6 +173,7 @@
 /Linlang/Scrobble/{provider}/Status
 /Linlang/Scrobble/{provider}/Sync/Export
 /Linlang/Scrobble/{provider}/Sync/Import
+/Linlang/System/Health
 /Linlang/Users
 /Linlang/VirtualLibraries
 /Linlang/VirtualLibraries/Preview

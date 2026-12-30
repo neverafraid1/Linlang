@@ -1,4 +1,7 @@
 //! Apply live playback policy consistently to HEAD, new and reused media sessions.
+mod limits;
+pub use limits::StreamPermit;
+pub(crate) use limits::StreamSlots;
 mod params;
 mod segments;
 use crate::runtime::RuntimeConfigStore;

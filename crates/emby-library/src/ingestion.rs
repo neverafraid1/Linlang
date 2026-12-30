@@ -61,6 +61,11 @@ pub trait IndexBatchSink: SourceResolverPort + Send + Sync {
     fn invalidated(&self, id: i64, path: &Path) -> impl Future<Output = ()> + Send;
     fn replaced(&self, cleanup: &items::DeletedMediaCleanup) -> impl Future<Output = ()> + Send;
 }
+struct NewFile {
+    discovered: DiscoveredItem,
+    row: MediaItemInsert,
+}
+
 pub struct ScanIngestion<S> {
     // A sorted vector avoids retaining an additional hash table for full scans.
     pub scanned_paths: Vec<String>,
@@ -111,6 +116,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 .into_iter()
                 .map(|item| (item.path.clone(), item))
                 .collect::<std::collections::HashMap<_, _>>();
+        let mut pending = Vec::new();
         for (discovered, path_str) in
             pending_batch_items(discovered_batch, &batch_paths, scan.cancel_rx)
         {
@@ -135,7 +141,13 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                     .push(format!("Media path conflicts with a container: {path_str}"));
                 continue;
             }
-            if let Err(error) = self.ingest_item(scan, discovered, existing).await {
+            if existing.is_some() {
+                self.flush_new(scan, &mut pending).await?;
+            }
+            if let Err(error) = self
+                .ingest_item(scan, discovered, existing, &mut pending)
+                .await
+            {
                 let Some(failure) = error.downcast_ref::<ScanReadError>() else {
                     return Err(error);
                 };
@@ -147,6 +159,32 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 self.errors.push(failure.to_string());
             }
         }
+        self.flush_new(scan, &mut pending).await
+    }
+
+    async fn flush_new(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        pending: &mut Vec<NewFile>,
+    ) -> anyhow::Result<()> {
+        if pending.is_empty() || scan_is_cancelled(scan.cancel_rx) {
+            pending.clear();
+            return Ok(());
+        }
+        let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
+        if let Some(ids) = items::insert_independent_scan_files(scan.db, &rows).await? {
+            for (file, (id, entity)) in pending.drain(..).zip(ids) {
+                self.record_insert(scan, file, (id, entity, true)).await?;
+            }
+        } else {
+            for file in pending.drain(..) {
+                if scan_is_cancelled(scan.cancel_rx) {
+                    break;
+                }
+                let result = items::insert_with_status(scan.db, &file.row).await?;
+                self.record_insert(scan, file, result).await?;
+            }
+        }
         Ok(())
     }
 
@@ -155,6 +193,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         scan: &LibraryIndexer<'_>,
         discovered: DiscoveredItem,
         existing: Option<ScannerMediaItemRow>,
+        pending: &mut Vec<NewFile>,
     ) -> anyhow::Result<()> {
         let raw_file_stem = discovered
             .media_path
@@ -232,15 +271,24 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             }
             None => None,
         };
-        self.insert_new(
-            scan,
-            discovered,
-            file_stem,
-            tv,
-            resolved_strm_target,
-            replacement,
-        )
-        .await
+        let row = Self::new_row(scan, &discovered, file_stem, tv, resolved_strm_target).await?;
+        let file = NewFile { discovered, row };
+        if let Some(observed) = replacement {
+            let (id, entity, created, cleanup) =
+                items::replace_scanned_version(scan.db, scan.lib, &observed, &file.row).await?;
+            self.sink.replaced(&cleanup).await;
+            return self.record_insert(scan, file, (id, entity, created)).await;
+        }
+        // Share parent validation within one season. Never span a discovery
+        // page, existing-file mutation or a change of TV hierarchy.
+        if pending
+            .last()
+            .is_some_and(|last| last.row.season_id != file.row.season_id)
+        {
+            self.flush_new(scan, pending).await?;
+        }
+        pending.push(file);
+        Ok(())
     }
 
     async fn update_existing(
@@ -338,15 +386,13 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         Ok(())
     }
 
-    async fn insert_new(
-        &mut self,
+    async fn new_row(
         scan: &LibraryIndexer<'_>,
-        discovered: DiscoveredItem,
+        discovered: &DiscoveredItem,
         file_stem: String,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
-        replacement: Option<ScannerMediaItemRow>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<MediaItemInsert> {
         let lib = scan.lib;
         let parsed_file_name = parse_media_name(&file_stem);
         let movie_folder = (lib.r#type == "movies")
@@ -404,9 +450,9 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
 
         let external_subtitle_streams =
             build_external_subtitle_streams(&discovered.subtitle_paths, &file_stem);
-        let row = MediaItemInsert {
-            name: name.clone(),
+        Ok(MediaItemInsert {
             sort_name: Some(name.to_lowercase()),
+            name,
             item_type: item_type.to_string(),
             library_id: lib.id,
             parent_id,
@@ -434,17 +480,23 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             },
             extra_data,
             ..MediaItemInsert::default()
-        };
+        })
+    }
 
-        let (id, entity_id, created_new_entity) = match replacement {
-            Some(observed) => {
-                let (id, entity_id, created, cleanup) =
-                    items::replace_scanned_version(scan.db, lib, &observed, &row).await?;
-                self.sink.replaced(&cleanup).await;
-                (id, entity_id, created)
-            }
-            None => items::insert_with_status(scan.db, &row).await?,
-        };
+    async fn record_insert(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        file: NewFile,
+        (id, entity_id, created_new_entity): (i64, i64, bool),
+    ) -> anyhow::Result<()> {
+        let NewFile { discovered, row } = file;
+        let MediaItemInsert {
+            name,
+            item_type,
+            production_year: year,
+            series_id,
+            ..
+        } = row;
         self.changes.inserted += 1;
         if let Some(sid) = series_id {
             self.changes.touched_series_ids.insert(sid);

@@ -4,7 +4,7 @@ use crate::{AppError, AppResult, browse::access::UserAccessContext, resource_ids
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-fn csv_tokens(value: Option<&str>) -> impl Iterator<Item = &str> {
+pub(super) fn csv_tokens(value: Option<&str>) -> impl Iterator<Item = &str> {
     value
         .unwrap_or_default()
         .split(',')

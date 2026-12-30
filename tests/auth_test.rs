@@ -295,9 +295,18 @@ async fn user_insert_policy_revocation_logout_and_delete_are_atomic() {
             .is_some()
     );
 
+    let token_stamp = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM session_access_tokens WHERE token = $1",
+        )
+        .bind(&token_1)
+        .fetch_one(&pool)
+    };
+    let initial = token_stamp().await.unwrap();
     let reused = login_for_session_lock_test(&pool, user_id, &device_id).await;
     assert_eq!(reused.0, session_1);
     assert_eq!(reused.1, token_1);
+    assert_eq!(token_stamp().await.unwrap(), initial);
 
     // Hold T until logout owns S and is waiting for T. A second login must
     // wait on S before reading any token, then see the committed logout.
@@ -1555,8 +1564,169 @@ async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_del
     );
 }
 
-// The surrounding test supplies a database dedicated to this app. Its rollback
-// probe has left an invalid PIN record which must never be silently replaced.
+#[tokio::test]
+#[ignore = "requires running PostgreSQL (run with --include-ignored)"]
+async fn linlang_creation_copies_only_selected_permissions() {
+    use crate::common::{detached_content, insert_test_library, with_isolated_app};
+    use emby_db::repo::users;
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    with_isolated_app(|app, pool| async move {
+        let (admin, token, _) = app.create_and_login_user(&pool, "admin", true).await;
+        let allowed = insert_test_library(&pool, "Family", "movies")
+            .await
+            .to_string();
+        let hidden = insert_test_library(&pool, "Private", "movies")
+            .await
+            .to_string();
+        let source = users::insert(
+            &pool,
+            "source",
+            "",
+            &json!({
+                "IsAdministrator": false, "EnableAllFolders": false, "EnabledFolders": [allowed],
+                "MaxParentalRating": 9, "BlockedTags": ["Violence"],
+                "EnableVideoPlaybackTranscoding": false, "RemoteClientBitrateLimit": 4000000,
+                "SimultaneousStreamLimit": 2, "EnableContentDeletion": true,
+                "EnableContentDownloading": true, "EnableRemoteControlOfOtherUsers": true,
+                "EnableAllDevices": false, "EnabledDevices": ["phone"]
+            }),
+            &json!({"AudioLanguagePreference": "jpn"}),
+        )
+        .await
+        .unwrap();
+        let ordinary = app.authenticate_token("source", "phone").await;
+        sqlx::query(
+            "INSERT INTO user_item_data (user_id, content_id, played) VALUES ($1, $2, true)",
+        )
+        .bind(source)
+        .bind(detached_content(&pool, "Movie").await)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let create = |actor: &str, name: &str, from: Option<Uuid>, groups: &[&str]| {
+            app.post_auth("/Linlang/Users", actor)
+                .json(&json!({
+                    "Name": name, "Password": "MemberPass!7",
+                    "CopyFromUserId": from, "UserCopyOptions": groups
+                }))
+                .send()
+        };
+        let all: &[&str] = &["Libraries", "ParentalControl", "Playback"];
+        let denied = create(&ordinary, "member", Some(source), all)
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+        let created = create(&token, "member", Some(source), all).await.unwrap();
+        assert_eq!(created.status(), 200);
+        let user: Value = created.json().await.unwrap();
+        let id = Uuid::parse_str(user["Id"].as_str().unwrap()).unwrap();
+        let policy = &user["Policy"];
+        assert_eq!(policy["EnableAllFolders"], false);
+        assert_eq!(policy["EnabledFolders"], json!([allowed]));
+        assert_eq!(policy["MaxParentalRating"], 9);
+        assert_eq!(policy["BlockedTags"], json!(["Violence"]));
+        assert_eq!(policy["EnableVideoPlaybackTranscoding"], false);
+        assert_eq!(policy["RemoteClientBitrateLimit"], 4_000_000);
+        assert_eq!(policy["SimultaneousStreamLimit"], 2);
+        for key in [
+            "IsAdministrator",
+            "EnableContentDeletion",
+            "EnableContentDownloading",
+            "EnableRemoteControlOfOtherUsers",
+        ] {
+            assert_eq!(policy[key], false, "{key}");
+        }
+        assert_eq!(policy["EnableAllDevices"], true);
+        assert_eq!(policy["EnabledDevices"], json!([]));
+        assert!(policy.get("AuthenticationProviderId").is_none());
+        assert!(
+            user["Configuration"]
+                .get("AudioLanguagePreference")
+                .is_none()
+        );
+        let inherited: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM sessions WHERE user_id = $1)
+                 OR EXISTS (SELECT FROM user_item_data WHERE user_id = $1)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!inherited);
+
+        let login = |password: &str| {
+            app.post("/Users/AuthenticateByName")
+                .json(&json!({"Username":"member", "Pw":password}))
+                .send()
+        };
+        assert_eq!(login("").await.unwrap().status(), 401);
+        let logged_in = login("MemberPass!7").await.unwrap();
+        assert_eq!(logged_in.status(), 200);
+        let member: Value = logged_in.json().await.unwrap();
+        // Login initializes AuthenticationProviderId on the new account.
+        for (key, value) in policy.as_object().unwrap() {
+            assert_eq!(&member["User"]["Policy"][key], value, "{key}");
+        }
+        let views = app
+            .get_auth(
+                &format!("/Users/{id}/Views"),
+                member["AccessToken"].as_str().unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(views.status(), 200);
+        let views: Value = views.json().await.unwrap();
+        let libraries = views["Items"].as_array().unwrap();
+        assert!(libraries.iter().any(|v| v["Id"] == allowed));
+        assert!(libraries.iter().all(|v| v["Id"] != hidden));
+
+        let partial = create(&token, "limited", Some(source), &["Libraries"])
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), 200);
+        let partial: Value = partial.json().await.unwrap();
+        assert_eq!(partial["Policy"]["EnabledFolders"], json!([allowed]));
+        assert!(partial["Policy"].get("MaxParentalRating").is_none());
+        assert_eq!(partial["Policy"]["BlockedTags"], json!([]));
+        assert_eq!(partial["Policy"]["EnableVideoPlaybackTranscoding"], true);
+        assert_eq!(partial["Policy"]["SimultaneousStreamLimit"], 0);
+
+        let broken = users::insert(
+            &pool,
+            "broken",
+            "",
+            &json!({
+                "IsAdministrator": false, "EnableAllFolders": false, "EnabledFolders": "bad"
+            }),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        for (from, groups, status) in [
+            (Some(admin), all, 400),
+            (Some(broken), all, 400),
+            (Some(Uuid::new_v4()), all, 404),
+            (None, all, 400),
+            (Some(source), &[], 400),
+            (Some(source), &["Libraries", "UserPolicy"], 400),
+        ] {
+            let response = create(&token, "rejected", from, groups).await.unwrap();
+            assert_eq!(response.status(), status, "{from:?} {groups:?}");
+        }
+        assert!(
+            users::get_by_name(&pool, "rejected")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    })
+    .await;
+}
+
 // This database is private to the administrator test. An audit failure must
 // roll back the mutation and session revocations together before a retry.
 async fn assert_account_audits_atomic(
@@ -1570,6 +1740,15 @@ async fn assert_account_audits_atomic(
     use serde_json::json;
 
     let before = users::get_by_id(pool, id).await.unwrap().unwrap();
+    let source = users::insert(
+        pool,
+        "copy-source",
+        "",
+        &json!({"IsAdministrator":false}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
     sqlx::query(
         "ALTER TABLE activity_log ADD CONSTRAINT fail_account_audit CHECK (
             type NOT IN ('user.created','user.passwordchanged','user.policyupdated','user.deleted')
@@ -1578,13 +1757,16 @@ async fn assert_account_audits_atomic(
     .execute(pool)
     .await
     .unwrap();
-    for path in ["/Users/New", "/Linlang/Users"] {
+    for (path, from, options) in [
+        ("/Users/New", id, json!(["UserConfiguration", "UserData"])),
+        ("/Linlang/Users", source, json!(["Libraries"])),
+    ] {
         let failed = app
             .post_auth(path, admin)
             .json(&json!({
                 "Name": "rolled-back",
-                "CopyFromUserId": id,
-                "UserCopyOptions": ["UserConfiguration", "UserData"]
+                "CopyFromUserId": from,
+                "UserCopyOptions": options
             }))
             .send()
             .await
@@ -1631,6 +1813,8 @@ async fn assert_account_audits_atomic(
         .unwrap();
 }
 
+// The surrounding test supplies a database dedicated to this app. Its rollback
+// probe has left an invalid PIN record which must never be silently replaced.
 async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool, admin: &str) {
     use emby_db::repo::settings;
     use serde_json::{Value, json};

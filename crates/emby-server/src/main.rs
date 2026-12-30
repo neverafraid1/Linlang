@@ -20,6 +20,7 @@ mod tests;
 
 use emby_app::workers::{spawn_session_maintenance_worker, start_search_backfill};
 use std::net::SocketAddr;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,7 +232,7 @@ async fn initialize_storage(
     recover_startup_jobs_and_tasks(&pool).await;
 
     // 5. Verify FFmpeg
-    verify_ffmpeg(&config.ffmpeg_path);
+    verify_ffmpeg(&config.ffmpeg_path).await;
 
     // 6. Create required directories
     if let Err(error) = create_dirs(config).await {
@@ -1087,26 +1088,10 @@ fn init_tracing(
     (filter_handle, log_broadcast_tx, [stdout_guard, file_guard])
 }
 
-fn verify_ffmpeg(ffmpeg_path: &PathBuf) {
-    // runtime-guard: allow-blocking(boot-ffmpeg-version)
-    match std::process::Command::new(ffmpeg_path)
-        .arg("-version")
-        .output()
-    {
-        Ok(output) if output.status.success() => {
-            let version_line = String::from_utf8_lossy(&output.stdout);
-            let version = version_line.lines().next().unwrap_or("unknown");
-            info!("FFmpeg found: {version}");
-        }
-        Ok(_) => {
-            warn!("FFmpeg found but returned non-zero exit code");
-        }
-        Err(e) => {
-            warn!(
-                "FFmpeg not found at {}: {e}. Transcoding will be unavailable.",
-                ffmpeg_path.display()
-            );
-        }
+async fn verify_ffmpeg(path: &std::path::Path) {
+    match emby_media::process::binary_version(path, "ffmpeg").await {
+        Ok(version) => info!("FFmpeg found: {version}"),
+        Err(error) => warn!(path = %path.display(), %error, "FFmpeg check failed"),
     }
 }
 

@@ -216,7 +216,7 @@ struct EpisodePathContext {
     pub season_dir: Option<PathBuf>,
 }
 
-pub(crate) fn parse_season_directory(name: &str) -> Option<i32> {
+pub fn parse_season_directory(name: &str) -> Option<i32> {
     static SEASON_DIRECTORY: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?ix)^(?:

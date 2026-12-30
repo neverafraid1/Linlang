@@ -288,7 +288,7 @@ pub(super) async fn send_ssrf_safe_get(
     unreachable!("redirect loop has a bounded return path")
 }
 
-pub(super) async fn read_response_text_limited(
+pub(crate) async fn read_response_text_limited(
     mut response: reqwest::Response,
     context: &str,
 ) -> AppResult<String> {

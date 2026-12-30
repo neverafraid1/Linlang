@@ -125,6 +125,45 @@ async fn query_items_multi_version_user_state_collapse_virtual_pool_and_targets_
         max_pool_items: Some(1),
         ..Default::default()
     };
+    // Different per-rule filters, caps and empty grants must not turn into
+    // one trip per folder. Count actual executions on this one-connection pool.
+    let count_calls = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(sum(custom_plans + generic_plans), 0)::bigint
+             FROM pg_prepared_statements
+             WHERE statement LIKE '%catalog_entries%' AND statement NOT LIKE '%pg_prepared_statements%'",
+        )
+        .fetch_one(&pool)
+    };
+    let before = count_calls().await?;
+    let counts = items::count_rule_libraries(
+        &pool,
+        vec![
+            (1, base.clone()),
+            (2, wide.clone()),
+            (
+                3,
+                ItemQuery {
+                    virtual_rule: Some(rule.clone()),
+                    ..base.clone()
+                },
+            ),
+            (
+                4,
+                ItemQuery {
+                    force_empty: true,
+                    ..base.clone()
+                },
+            ),
+        ],
+    )
+    .await?;
+    assert_eq!(
+        (counts[&1], counts[&2], counts[&3], counts[&4]),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(count_calls().await? - before, 1);
+
     for virtual_rule in [None, Some(rule)] {
         let q = ItemQuery {
             virtual_rule,

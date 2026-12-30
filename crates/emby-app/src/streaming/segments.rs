@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct HlsSegments {
+    streams: super::StreamSlots,
     access: CatalogAccess,
     media_cache: emby_catalog::MediaReadCache,
     manager: Arc<TranscodeManager>,
@@ -17,16 +18,40 @@ pub enum SegmentLookup {
     Tracked(Option<PathBuf>),
 }
 impl HlsSegments {
-    pub fn new(
+    pub(crate) fn new(
+        streams: super::StreamSlots,
         access: CatalogAccess,
         media_cache: emby_catalog::MediaReadCache,
         manager: Arc<TranscodeManager>,
     ) -> Self {
         Self {
+            streams,
             access,
             media_cache,
             manager,
         }
+    }
+    pub async fn reserve_stream(
+        &self,
+        auth: &crate::authentication::AuthenticatedUser,
+        name: &str,
+    ) -> AppResult<Option<super::StreamPermit>> {
+        let permissions =
+            emby_catalog::access::MediaPermissions::load(self.catalog_access(), auth.user_id)
+                .await?;
+        let limit = permissions.stream_limit()?;
+        if limit == 0 {
+            return Ok(None);
+        }
+        let owner = self
+            .manager
+            .hls_segment_owner_meta(&auth.user_id.to_string(), name)
+            .ok_or_else(|| AppError::NotFound("Segment not found".into()))?;
+        let item = parse_media_id(&owner.item_id).ok_or(AppError::InvalidMediaId)?;
+        // Segment URLs can omit PlaySessionId. Bind to the verified output.
+        let play_id =
+            (!owner.session_id.starts_with("implicit-")).then_some(owner.session_id.as_str());
+        self.streams.reserve(auth, limit, item, play_id)
     }
     fn epochs(&self) -> (u64, u64) {
         (

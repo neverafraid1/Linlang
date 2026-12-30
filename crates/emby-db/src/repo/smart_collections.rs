@@ -190,9 +190,7 @@ async fn publish_on(
             smart
                 .create(tx, Some(collection_id), name, overview)
                 .await?;
-            if !content_ids.is_empty() {
-                collections::sync_collection_items(tx, collection_id, &content_ids).await?;
-            }
+            collections::insert_initial_items(tx, collection_id, &content_ids).await?;
         }
     }
     let matched_count = i32::try_from(content_ids.len()).unwrap_or(i32::MAX);

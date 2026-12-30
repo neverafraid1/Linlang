@@ -368,34 +368,67 @@ pub(super) fn metadata_provider_key(source: &str) -> Option<&'static str> {
     }
 }
 
-fn best_search_hit(
+#[derive(Debug, thiserror::Error)]
+#[error("待确认：{provider} 有多个最高分候选，ID 为 {ids}。请手动识别。")]
+pub(super) struct AmbiguousMatch {
+    provider: String,
+    ids: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum SearchMatch {
+    Missing,
+    Unique {
+        external_id: String,
+        provider_ids: HashMap<String, String>,
+    },
+    Ambiguous(Vec<String>),
+}
+
+pub(super) fn best_search_hit(
     query: &MetadataSearchQuery,
     results: Vec<MetadataSearchResult>,
-) -> Option<MetadataSearchResult> {
-    let mut best = None;
-    let mut best_score = MIN_AUTO_MATCH_SCORE - 1;
+) -> SearchMatch {
+    // Only the highest eligible rank matters. Providers may repeat an ID
+    // under multiple localized names or return the tied rows in any order.
+    let mut best = std::collections::BTreeMap::new();
+    let mut best_score = MIN_AUTO_MATCH_SCORE;
     for hit in results {
-        if hit.external_id.trim().is_empty() {
+        let id = hit.external_id.trim();
+        if id.is_empty() {
             continue;
         }
         let score = match compare_identity(&query.provider_ids, &hit.provider_ids) {
             IdentityMatch::Conflict => continue,
             // An explicit external ID crosswalk can return a localized title.
-            IdentityMatch::Corroborated => return Some(hit),
+            IdentityMatch::Corroborated => i32::MAX,
             IdentityMatch::Unrelated => score_search_result(query, &hit),
         };
+        if score < best_score {
+            continue;
+        }
         if score > best_score {
             best_score = score;
-            best = Some(hit);
+            best.clear();
         }
+        best.entry(id.to_owned()).or_insert(hit.provider_ids);
     }
-    best
+    if best.len() > 1 {
+        return SearchMatch::Ambiguous(best.into_keys().collect());
+    }
+    match best.pop_first() {
+        Some((external_id, provider_ids)) => SearchMatch::Unique {
+            external_id,
+            provider_ids,
+        },
+        None => SearchMatch::Missing,
+    }
 }
 
 pub(super) async fn search_candidates(
     provider: &dyn MetadataProvider,
     mut query: MetadataSearchQuery,
-) -> ProviderResult<Option<MetadataSearchResult>> {
+) -> ProviderResult<SearchMatch> {
     let year = query.year;
     let mut names = title_search_candidates(&query.name);
     if names.is_empty() && !query.provider_ids.is_empty() {
@@ -412,12 +445,13 @@ pub(super) async fn search_candidates(
             };
             // Dropping the upstream filter must not drop local year evidence.
             query.year = year;
-            if let Some(hit) = best_search_hit(&query, results) {
-                return Ok(Some(hit));
+            match best_search_hit(&query, results) {
+                SearchMatch::Missing => continue,
+                decision => return Ok(decision),
             }
         }
     }
-    Ok(None)
+    Ok(SearchMatch::Missing)
 }
 
 // A genuine miss at a different provider does not settle an interrupted
@@ -645,21 +679,31 @@ impl ScrapeSession<'_> {
             language: Some(self.lang.to_string()),
             include_adult: self.options.enable_adult_metadata,
         };
-        let first = match search_candidates(source.provider, query).await {
-            Ok(Some(hit)) => hit,
-            Ok(None) => return Ok(None),
+        let (external_id, provider_ids) = match search_candidates(source.provider, query).await {
+            Ok(SearchMatch::Unique {
+                external_id,
+                provider_ids,
+            }) => (external_id, provider_ids),
+            Ok(SearchMatch::Missing) => return Ok(None),
+            Ok(SearchMatch::Ambiguous(ids)) => {
+                return Err(AmbiguousMatch {
+                    provider: source.name.into(),
+                    ids: ids.join("、"),
+                }
+                .into());
+            }
             Err(error) => {
                 remember_provider_failure(last_error, source.name, "search", error)?;
                 return Ok(None);
             }
         };
         let mut evidence = HashMap::new();
-        merge_provider_ids(&mut evidence, &first.provider_ids);
+        merge_provider_ids(&mut evidence, &provider_ids);
         if let Some(key) = key {
-            evidence.insert(key.to_string(), first.external_id.clone());
+            evidence.insert(key.to_string(), external_id.clone());
         }
         Ok(Some(ProviderLookup::Search {
-            external_id: first.external_id,
+            external_id,
             evidence,
         }))
     }
@@ -695,10 +739,6 @@ impl ScrapeSession<'_> {
         results: &mut Vec<(u32, MetadataResult)>,
         image_providers: &[&ScrapeSource<'_>],
     ) -> anyhow::Result<Option<ScrapeOutcome>> {
-        if self.options.force_title_search {
-            emby_db::repo::items::reset_provider_identity_for_version(self.pool, self.item_id)
-                .await?;
-        }
         let (fallback_name, fallback_year) =
             metadata_search_query_hint(self.name, year, self.media_path);
         let nfo = results.first().map(|(_, result)| result);
@@ -709,6 +749,7 @@ impl ScrapeSession<'_> {
             .unwrap_or(fallback_name);
         let search_year = nfo.and_then(|result| result.year).or(fallback_year);
         let mut last_error = None;
+        let mut pending_confirmation = None;
         let series = SeriesLookup::new(self.pool, self.item_id);
         let mut attempted_metadata_provider = false;
         for (index, source) in sources.iter().enumerate() {
@@ -718,7 +759,7 @@ impl ScrapeSession<'_> {
                 continue;
             }
             attempted_metadata_provider = true;
-            let Some(lookup) = self
+            let lookup = self
                 .provider_lookup(
                     &series,
                     source,
@@ -727,9 +768,17 @@ impl ScrapeSession<'_> {
                     search_year,
                     &mut last_error,
                 )
-                .await?
-            else {
-                continue;
+                .await;
+            let lookup = match lookup {
+                Ok(Some(lookup)) => lookup,
+                Ok(None) => continue,
+                // A known ID can still be resolved directly by its own provider.
+                // A tie in a supplemental search must never replace it.
+                Err(error) if identity.is_anchored() && error.is::<AmbiguousMatch>() => {
+                    pending_confirmation.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
 
             // A search hit cannot bypass corroboration by attaching an existing
@@ -761,6 +810,11 @@ impl ScrapeSession<'_> {
             results.push((priority, detail));
         }
         if results.is_empty() {
+            if let Some(error) = pending_confirmation {
+                // Retry a temporary outage of the known source before asking
+                // the administrator to resolve a supplemental provider's tie.
+                return Err(last_error.filter(retryable_scrape_error).unwrap_or(error));
+            }
             if !attempted_metadata_provider
                 && last_error.is_none()
                 && !identity.replace_stored
@@ -799,7 +853,7 @@ fn metadata_search_query_hint(
     (title, year.or(name_year).or(path_year))
 }
 
-pub(super) fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
+pub fn clean_title_and_year(raw: &str) -> (String, Option<i32>) {
     let stripped = strip_provider_id_tags(raw);
     let trimmed = stripped.trim();
     if trimmed.is_empty() {

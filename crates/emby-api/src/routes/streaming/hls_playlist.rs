@@ -302,6 +302,15 @@ pub(super) async fn hls_media_playlist(
         .await;
     }
 
+    let permit = match state.delivery.reserve_stream(
+        &auth,
+        &permissions,
+        item_id,
+        q.play_session_id.as_deref(),
+    ) {
+        Ok(permit) => permit,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     let request_meta = emby_core::hls::HlsRequestMetadata {
         requested_item_id: parse_media_id(&id).unwrap_or(item_id).to_string(),
         media_source_id,
@@ -313,9 +322,12 @@ pub(super) async fn hls_media_playlist(
         .execution
         .playlist(target, params, request_meta, force_software_fallback)
         .await;
-    playlist_response(
-        result.map_err(Into::into),
-        &auth,
-        q.media_source_id.as_deref(),
+    playback_response(
+        permit,
+        playlist_response(
+            result.map_err(Into::into),
+            &auth,
+            q.media_source_id.as_deref(),
+        ),
     )
 }

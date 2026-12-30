@@ -183,37 +183,6 @@ pub(super) fn parse_tmdb_list_page(
     })
 }
 
-pub(super) fn resolve_tmdb_api_base(test_override: Option<&str>) -> String {
-    test_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| DEFAULT_TMDB_API_BASE.to_owned())
-}
-
-pub(super) fn build_tmdb_endpoint(base: &str, path_after_v3: &str) -> String {
-    let trimmed = base.trim_end_matches('/');
-    if trimmed.ends_with("/3") {
-        format!("{trimmed}/{path_after_v3}")
-    } else {
-        format!("{trimmed}/3/{path_after_v3}")
-    }
-}
-
-pub(super) fn apply_tmdb_auth(
-    req: reqwest::RequestBuilder,
-    api_key: Option<&str>,
-) -> reqwest::RequestBuilder {
-    let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) else {
-        return req;
-    };
-    if key.starts_with("eyJ") {
-        req.bearer_auth(key)
-    } else {
-        req.query(&[("api_key", key)])
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_tmdb_list_items(
     state: &LibraryAdmin,

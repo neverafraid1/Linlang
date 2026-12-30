@@ -12,7 +12,7 @@ use emby_playback::direct_link::DirectLinkRequestType;
 
 use super::ItemRoutes;
 use crate::access::require_item_with_permissions;
-use crate::delivery::{DirectLinkRequest, try_direct_link_redirect};
+use crate::delivery::{DirectLinkRequest, playback_response, try_direct_link_redirect};
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::browse::items::query::parse_item_resource_id;
 
@@ -86,6 +86,13 @@ pub(super) async fn serve_item_file(
         .play_path()
         .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;
 
+    let permit = if method == Method::GET && !enforce_download_policy {
+        state
+            .delivery
+            .reserve_stream(&auth, &permissions, row.id, None)?
+    } else {
+        None
+    };
     if method == Method::GET
         && let Some(response) = try_direct_link_redirect(
             &state.delivery,
@@ -101,12 +108,12 @@ pub(super) async fn serve_item_file(
         )
         .await
     {
-        return Ok(response);
+        return Ok(playback_response(permit, response));
     }
 
-    if row.remote() {
+    let response = if row.remote() {
         let download_name = safe_remote_download_filename(&row);
-        return Ok(crate::media_io::relay_remote_media(
+        crate::media_io::relay_remote_media(
             &state.delivery,
             path,
             "application/octet-stream",
@@ -114,10 +121,11 @@ pub(super) async fn serve_item_file(
             Some(attachment_header(&download_name)),
             method == Method::HEAD,
         )
-        .await);
-    }
-
-    serve_local_download(path, headers).await
+        .await
+    } else {
+        serve_local_download(path, headers).await?
+    };
+    Ok(playback_response(permit, response))
 }
 
 pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiResult<Response> {

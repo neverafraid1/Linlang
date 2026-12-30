@@ -166,6 +166,7 @@ pub async fn get_user_item(
                             &access.visible_library_ids,
                         )
                         .await?;
+                        access.apply_stream_limit_to_detail(&mut payload);
                         attach_user_data_to_detail_payload(
                             &detail,
                             &mut payload,
@@ -194,6 +195,7 @@ pub async fn get_user_item(
                 let is_tv_folder = matches!(row.r#type.as_str(), "Series" | "Season");
                 let mut dto =
                     dto_with_playable_versions(&detail, row, Some(detail.server_id)).await?;
+                access.apply_stream_limit(std::slice::from_mut(&mut dto));
                 attach_tv_folder_metadata(
                     pool,
                     detail.media_cache,

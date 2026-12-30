@@ -3,16 +3,16 @@ use super::local::{
     normalized_playback_state, record_playback_progress_on, record_playback_started_on,
 };
 use crate::{
-    DbError, DbResult, DbTransaction, PgPool, begin_tx,
+    DbError, DbResult, PgPool, begin_tx,
     entities::sessions::{Column, Entity as Sessions},
-    orm::orm_err,
+    orm::{orm_db, orm_err},
     repo::{
         activity, locks::pin_users_ordered, track_selections::TrackSelectionWrite,
         user_data_key::resolve_version_content_ids_locked_orm,
     },
 };
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, sea_query::Expr};
+use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -110,7 +110,12 @@ impl NowPlaying<'_> {
         )
     }
 
-    async fn apply(self, tx: &DbTransaction, session_id: &str, item_id: i64) -> DbResult<bool> {
+    async fn apply(
+        self,
+        db: &impl ConnectionTrait,
+        session_id: &str,
+        item_id: i64,
+    ) -> DbResult<bool> {
         if self.is_empty() {
             return Ok(false);
         }
@@ -146,7 +151,7 @@ impl NowPlaying<'_> {
         if let Some(caps) = capabilities {
             update = update.col_expr(Column::Capabilities, Expr::val(caps.clone()));
         }
-        Ok(update.exec(tx.conn()).await.map_err(orm_err)?.rows_affected > 0)
+        Ok(update.exec(db).await.map_err(orm_err)?.rows_affected > 0)
     }
 }
 
@@ -167,11 +172,15 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         .chain(history.map(|change| (item_id, change)))
         .filter_map(|(item, change)| Some((item, change.prepare(item)?)))
         .collect();
-    if now_playing.is_empty() && observations.is_empty() && activity.is_none() {
-        if let Some(tracks) = tracks {
+    if observations.is_empty() && activity.is_none() {
+        // A pause or player-state change needs only the guarded session UPDATE.
+        let Some(tracks) = &tracks else {
+            return now_playing.apply(&orm_db(pool), session_id, item_id).await;
+        };
+        if now_playing.is_empty() {
             tracks.save(pool).await?;
+            return Ok(false);
         }
-        return Ok(false);
     }
     let tx = begin_tx(pool).await?;
     // Follow the batch writer's lock order: version, entity, users, history.
@@ -224,7 +233,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
             None => record_playback_started_on(tx.conn(), change.user_id, key, change.at).await?,
         }
     }
-    let updated = now_playing.apply(&tx, session_id, item_id).await?;
+    let updated = now_playing.apply(tx.conn(), session_id, item_id).await?;
     if let Some(tracks) = tracks {
         tracks.write(tx.conn()).await?;
     }

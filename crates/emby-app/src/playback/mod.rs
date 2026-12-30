@@ -49,6 +49,7 @@ pub struct PlaybackService {
     events: PlaybackEvents,
     playback_progress_tx: tokio::sync::mpsc::Sender<PlaybackProgressUpdate>,
     playback: Arc<PlaybackRuntime>,
+    streams: crate::streaming::StreamSlots,
     sessions: Arc<SessionUpdates>,
     transcode_manager: Arc<emby_media::transcode::TranscodeManager>,
     clouddrive: Arc<emby_clouddrive::CloudDriveService>,
@@ -106,6 +107,7 @@ impl ServiceFactory {
             jobs: self.jobs.clone(),
             events: self.playback_events(),
             playback_progress_tx: self.playback_progress_tx.clone(),
+            streams: self.session_cache.streams.clone(),
             playback,
             sessions,
             transcode_manager,
@@ -121,7 +123,9 @@ impl PlaybackService {
         }
     }
 
-    pub fn ping(&self, session_id: String, play_session_id: String) {
+    pub fn ping(&self, user_id: Uuid, session_id: String, play_session_id: String) {
+        self.streams
+            .report(user_id, &session_id, None, Some(&play_session_id), false);
         let occurred_at = Utc::now();
         self.events
             .emit_playback_reporting(PlaybackReportingEvent::Ping {
@@ -149,6 +153,15 @@ impl PlaybackService {
             input.item_id,
             input.report.play_session_id.as_deref(),
         ) else {
+            // Direct clients may send only a Stop after the GET/302. Require
+            // the exact issued PlaySessionId when no item was reported.
+            if kind == PlaybackReportKind::Stop
+                && input.item_id.is_none()
+                && let Some(id) = input.report.play_session_id.as_deref()
+            {
+                self.streams
+                    .report(auth.user_id, &auth.session_id, None, Some(id), true);
+            }
             return Ok(());
         };
         let user = bind_playback_user(&mut target, kind, input.playback_user, input.inherit)?;

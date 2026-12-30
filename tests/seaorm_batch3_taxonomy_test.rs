@@ -197,6 +197,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
                 Some(tags),
                 inclusive,
                 Some(&scope),
+                Default::default(),
             )
             .await?;
             assert_eq!(values, [expected], "{kind:?}, inclusive={inclusive}");
@@ -255,6 +256,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
             false,
             offset,
             1,
+            Default::default(),
             Default::default(),
         )
         .await?;

@@ -4,6 +4,15 @@ use super::*;
 use crate::orm::fetch_optional_row;
 use crate::repo::items::{provider_bindings, version_locks as locks, versions};
 use crate::repo::user_data_key::cross_library_scopes_for_provider_ids;
+use emby_core::metadata_fields::field_locked;
+
+/// Attaching a file may supply artwork but never changes an existing owner's locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationArtwork {
+    Preserve,
+    Import,
+    Attach,
+}
 
 /// Identifies the survivor of a migration write. Only a newly created version
 /// belongs to the caller for the purpose of rolling back an empty hierarchy.
@@ -13,6 +22,7 @@ pub struct MigrationWrite {
     pub entity_id: i64,
     pub created: bool,
     pub preserved_locked_target: bool,
+    pub artwork: MigrationArtwork,
 }
 
 impl MigrationWrite {
@@ -22,6 +32,7 @@ impl MigrationWrite {
             entity_id,
             created: false,
             preserved_locked_target: true,
+            artwork: MigrationArtwork::Preserve,
         }
     }
 
@@ -31,6 +42,7 @@ impl MigrationWrite {
             entity_id,
             created: true,
             preserved_locked_target: false,
+            artwork: MigrationArtwork::Import,
         }
     }
 }
@@ -42,6 +54,7 @@ pub async fn insert_migrated_item(pool: &PgPool, row: &MediaItemInsert) -> DbRes
 
 impl MediaItemInsert {
     pub async fn insert_migrated_with_status(&self, pool: &PgPool) -> DbResult<MigrationWrite> {
+        decode_locked_fields(&self.locked_fields)?;
         let db = orm_db(pool);
         let extracted = extract_insert_fields(self);
         let identities = user_data_key::trusted_provider_pairs_from_json(&self.provider_ids);
@@ -81,6 +94,7 @@ struct ProviderOwner {
     id: i64,
     series_id: Option<i64>,
     is_locked: bool,
+    locked_fields: JsonValue,
     primary_version_id: Option<i64>,
     provider_ids: JsonValue,
     series_provider_ids: Option<JsonValue>,
@@ -114,8 +128,13 @@ impl MigrationPlan {
             let mut query = user_data_key::entity_identity_query();
             query
                 .columns(
-                    [EntCol::Id, EntCol::IsLocked, EntCol::PrimaryVersionId]
-                        .map(|col| (MediaEntities, col)),
+                    [
+                        EntCol::Id,
+                        EntCol::IsLocked,
+                        EntCol::LockedFields,
+                        EntCol::PrimaryVersionId,
+                    ]
+                    .map(|col| (MediaEntities, col)),
                 )
                 .and_where(EntCol::Id.eq(id));
             fetch_optional_row::<ProviderOwner>(tx, &query).await?
@@ -240,19 +259,25 @@ async fn attach_to_owner(
     } else {
         insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
     };
+    let fields = decode_locked_fields(&owner.locked_fields)?;
     if !owner.is_locked {
-        let bindings_changed = provider_bindings::bind_canonical_provider_ids(
-            tx,
-            owner.id,
-            row.library_id,
-            &row.item_type,
-            provider_bindings::provider_pairs(&row.provider_ids)?,
-            false,
-        )
-        .await?;
+        let bindings_changed = !field_locked(&fields, "ProviderIds")
+            && provider_bindings::bind_canonical_provider_ids(
+                tx,
+                owner.id,
+                row.library_id,
+                &row.item_type,
+                provider_bindings::provider_pairs(&row.provider_ids)?,
+                false,
+            )
+            .await?;
         let update = MediaItemUpdate {
-            index_number: row.index_number,
-            parent_index_number: row.parent_index_number,
+            index_number: row
+                .index_number
+                .filter(|_| !field_locked(&fields, "IndexNumber")),
+            parent_index_number: row
+                .parent_index_number
+                .filter(|_| !field_locked(&fields, "ParentIndexNumber")),
             ..Default::default()
         };
         write_current_metadata(tx, owner.id, &update, None, bindings_changed).await?;
@@ -272,5 +297,10 @@ async fn attach_to_owner(
         entity_id: owner.id,
         created: !reuse,
         preserved_locked_target: owner.is_locked,
+        artwork: if owner.is_locked || field_locked(&fields, "Images") {
+            MigrationArtwork::Preserve
+        } else {
+            MigrationArtwork::Attach
+        },
     })
 }

@@ -7,28 +7,28 @@ pub(super) struct LocalNfo {
 }
 
 impl LocalNfo {
-    pub(super) async fn read_checked(path: &Path) -> Result<Option<NfoMetadata>, ()> {
-        match parse_file(path).await {
-            Ok(metadata) => Ok(Some(metadata)),
-            // Opening follows symlinks. Only a missing directory entry is safe
-            // to replace with an automatically generated sidecar.
-            Err(emby_scanner::ScannerError::IoError(error))
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && tokio::fs::symlink_metadata(path)
-                        .await
-                        .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
+    async fn read_checked(path: &Path) -> emby_scanner::ScannerResult<Self> {
+        use emby_scanner::ScannerError::IoError;
+        let metadata = match parse_file(path).await {
+            Ok(metadata) => Some(nfo_to_metadata_result(metadata)),
+            Err(IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink must never be replaced by a generated NFO.
+                match tokio::fs::symlink_metadata(path).await {
+                    Ok(_) => return Ok(Self::default()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(IoError(error)),
+                }
             }
+            Err(error @ IoError(_)) => return Err(error),
             Err(error) => {
-                warn!(
-                    path = %path.display(),
-                    reason = %error,
-                    "Cannot read local NFO, suppressing automatic NFO write for this scrape"
-                );
-                Err(())
+                warn!(path = %path.display(), %error, "Preserving invalid local NFO");
+                return Ok(Self::default());
             }
-        }
+        };
+        Ok(Self {
+            metadata,
+            write_path: Some(path.to_owned()),
+        })
     }
 
     pub(super) async fn prepare(
@@ -36,50 +36,39 @@ impl LocalNfo {
         nfo_path: Option<&Path>,
         item_type: &str,
         options: &ScrapeOptions,
-    ) -> Self {
+    ) -> emby_scanner::ScannerResult<Self> {
         let save = options.save_local_metadata && !options.fill_missing_only;
         let canonical = media_path.map(|path| nfo_path_for_media_item(path, item_type));
-        let source = if options.read_local_metadata {
-            nfo_path.or(canonical.as_deref())
-        } else {
-            None
-        };
-        let metadata = match source {
-            Some(path) => match Self::read_checked(path).await {
-                Ok(metadata) => metadata.map(nfo_to_metadata_result),
-                Err(()) => return Self::default(),
-            },
-            None => None,
-        };
-
-        // A scanner-supplied sidecar can differ from the canonical write target.
-        // Validate the target even when local metadata import is disabled.
-        let write_path = if save
-            && let Some(path) = canonical.as_deref()
-            && (source == Some(path) || Self::read_checked(path).await.is_ok())
+        let mut local = Self::default();
+        if options.read_local_metadata
+            && let Some(source) = nfo_path.or(canonical.as_deref())
         {
-            canonical
-        } else {
-            None
-        };
-        Self {
-            metadata,
-            write_path,
+            local = Self::read_checked(source).await?;
+            if local.write_path.is_none() {
+                return Ok(local);
+            }
         }
+        // A separate scan source never authorizes replacing an unchecked target.
+        if !save || canonical.is_none() {
+            local.write_path = None;
+        } else if let Some(path) = canonical.as_deref()
+            && local.write_path.as_deref() != Some(path)
+        {
+            local.write_path = Self::read_checked(path).await?.write_path;
+        }
+        Ok(local)
     }
 }
 
-pub(super) async fn save_local_nfo(path: Option<&Path>, merged: &MetadataResult, item_type: &str) {
-    let Some(path) = path else {
-        return;
-    };
-    let nfo_data = build_nfo_data(merged, item_type);
-    match write_nfo(path, &nfo_data).await {
-        Ok(()) => info!("Wrote NFO: {}", path.display()),
-        Err(error) => {
-            warn!(path = %path.display(), %error, "Failed to write local NFO after saving metadata");
-        }
+pub(super) async fn save_local_nfo(
+    path: Option<&Path>,
+    merged: &MetadataResult,
+    item_type: &str,
+) -> anyhow::Result<()> {
+    if let Some(path) = path {
+        write_nfo(path, &build_nfo_data(merged, item_type)).await?;
     }
+    Ok(())
 }
 
 /// 把 NfoMetadata 转换为 MetadataResult

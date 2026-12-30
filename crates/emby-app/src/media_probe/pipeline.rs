@@ -87,30 +87,15 @@ async fn resolve_live_probe(
         .await
         .map_err(|_| MediaError::InternalError("Probe semaphore closed".into()))?;
 
-    // Dropping the async caller cannot interrupt a running FFmpeg probe.
-    // Move `probe_permit` and `cpu_permit` into `spawn_blocking` so they remain
-    // held if the caller is cancelled mid-probe, then drop them immediately
-    // once probing completes so follow-up HEAD / sidecar disk I/O does not hold
-    // FFmpeg or CPU slots.
+    // Release the budgets when FFmpeg exits, before follow-up HEAD / sidecar I/O.
     let is_remote = req.source.is_remote();
+    let permits = (gate_permit, probe_permit, cpu_permit);
     let facts = if req.intent == ProbeIntent::IsolatedScan && !is_remote {
         let result = emby_media::probe::probe_local(&resolved_target).await;
-        drop((probe_permit, cpu_permit, gate_permit));
+        drop(permits);
         result?
     } else {
-        let input = resolved_target.clone();
-        let (result, (_gate_permit, probe_permit, cpu_permit)) =
-            tokio::task::spawn_blocking(move || {
-                (
-                    emby_media::probe::probe_sync(&input, is_remote),
-                    (gate_permit, probe_permit, cpu_permit),
-                )
-            })
-            .await
-            .map_err(|e| MediaError::InternalError(format!("Probe task panicked: {e}")))?;
-        drop(probe_permit);
-        drop(cpu_permit);
-        result?
+        emby_media::probe::probe_with_permits(resolved_target.clone(), is_remote, permits).await?
     };
     let mut result = parse::project(facts, &resolved_target);
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;

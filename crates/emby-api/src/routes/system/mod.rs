@@ -104,6 +104,7 @@ where
 pub(crate) fn router() -> Router<SystemRoutes> {
     Router::new()
         .route("/System/Info", get(get_system_info))
+        .route("/Linlang/System/Health", get(get_system_health))
         .merge(public_router())
         // 日志 — `/System/Logs` 返回数组，`/System/Logs/Query` 返回分页 QueryResult
         .route("/System/Logs/Query", get(query_log_files))

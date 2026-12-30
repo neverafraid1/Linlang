@@ -133,6 +133,12 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         .fetch_one(&pool)
     };
     let initial = stamp().await.unwrap();
+    assert!(
+        !playstate::update_from_user_data(&pool, user, movie, None, None, Some(before.play_count))
+            .await
+            .unwrap()
+    );
+    assert_eq!(stamp().await.unwrap(), initial);
     let (unchanged, changed) = playstate::set_hide_from_resume(&pool, user, movie, true)
         .await
         .unwrap();
@@ -283,6 +289,39 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
             .await
             .unwrap();
     assert_eq!(preferred, copy);
+    // A batch retry and Stop replaying the same observation leave the
+    // stored row, including the preferred version, untouched.
+    let stamp = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM user_item_data WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+    };
+    let flushed = stamp().await.unwrap();
+    assert!(
+        playstate::record_playback_progress_batch(pool, &[heartbeat(200, 0)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    playstate::record_playback_progress(pool, user, copy, 200, None, None, now)
+        .await
+        .unwrap();
+    assert_eq!(stamp().await.unwrap(), flushed);
+    // Different observations can share a PostgreSQL timestamp.
+    assert_eq!(
+        playstate::record_playback_progress_batch(pool, &[heartbeat(201, 0)])
+            .await
+            .unwrap(),
+        [user]
+    );
+    assert_eq!(
+        playstate::get(pool, user, copy)
+            .await
+            .unwrap()
+            .unwrap()
+            .playback_position_ticks,
+        201
+    );
     // Even a switch to a copy with the same data key invalidates the old item ID.
     for current in [Some(copy), None] {
         sessions::update_now_playing(pool, &session, current, None)
@@ -295,7 +334,7 @@ async fn check_heartbeat_guard(pool: &PgPool, user: Uuid, movie: i64, copy: i64)
                 .is_empty()
         );
         let state = playstate::get(pool, user, movie).await.unwrap().unwrap();
-        assert_eq!(state.playback_position_ticks, 200);
+        assert_eq!(state.playback_position_ticks, 201);
         assert_eq!(state.last_played_date, Some(STORED_TIME.parse().unwrap()));
     }
 }

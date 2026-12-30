@@ -550,6 +550,11 @@ async fn sync_on(
             patch.matched_entries = Set(matched);
         }
         SyncChange::Failed(error) => {
+            // A failed fetch neither changes membership nor advances the last
+            // successful sync. The locked snapshot already contains this error.
+            if current.last_sync_status == "error" && current.last_error.as_deref() == Some(error) {
+                return Ok(current.clone());
+            }
             patch.last_sync_status = Set("error".into());
             patch.last_error = Set(Some(error.into()));
         }

@@ -24,6 +24,33 @@ use emby_playback::{
 };
 use std::net::{IpAddr, SocketAddr};
 
+/// Keep long transfers live even without player reports. Invalid ranges,
+/// failed resolution and unavailable playlists never start the idle timer.
+pub(crate) fn playback_response(
+    permit: Option<emby_app::streaming::StreamPermit>,
+    response: Response,
+) -> Response {
+    let Some(mut permit) = permit else {
+        return response;
+    };
+    match response.status() {
+        StatusCode::FOUND if !permit.deliver() => StatusCode::GONE.into_response(),
+        StatusCode::OK | StatusCode::PARTIAL_CONTENT => {
+            use futures_util::StreamExt;
+            response.map(|body| {
+                Body::from_stream(body.into_data_stream().scan(permit, |permit, chunk| {
+                    let deliver = match &chunk {
+                        Ok(data) if !data.is_empty() => permit.deliver(),
+                        _ => true,
+                    };
+                    std::future::ready(deliver.then_some(chunk))
+                }))
+            })
+        }
+        _ => response,
+    }
+}
+
 pub(crate) async fn diagnostic_context(
     state: &Delivery,
     auth: &AuthenticatedUser,

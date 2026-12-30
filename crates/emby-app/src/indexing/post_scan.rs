@@ -431,6 +431,38 @@ impl PostScan {
         Ok(())
     }
 
+    async fn persist_work(&self, work: &mut MetadataWork) -> anyhow::Result<HashSet<i64>> {
+        let scan = &self.scan;
+        let has_sources = scan
+            .provider_bundle
+            .has_effective_sources_for_library(&scan.opts, &scan.lib.r#type);
+        // A process exit between two commits leaves no trace of the missing
+        // suffix in the queue. Record discovery before publishing page one.
+        let checkpoint = work.has_multiple_scrape_batches(has_sources)
+            && super::recovery::checkpoint_batches(
+                &scan.state.db,
+                scan.lib.id,
+                &scan.changed_sidecars,
+            )
+            .await?;
+        let edits = work
+            .persist_scrapes(
+                &scan.state.db,
+                scan.lib.id,
+                has_sources,
+                &scan.changed_sidecars,
+                scan.cancel_rx.as_ref(),
+            )
+            .await?;
+        // Full scans acknowledge after enrichment. An incremental pass can
+        // only clear its own checkpoint, never an interrupted full scan.
+        if checkpoint && scan.is_incremental_scan && !scan_is_cancelled(&scan.cancel_rx) {
+            super::recovery::acknowledge_scan(&scan.state, scan.lib.id, &scan.changed_sidecars)
+                .await?;
+        }
+        Ok(edits)
+    }
+
     async fn process_work(self: &Arc<Self>, mut work: MetadataWork) -> anyhow::Result<()> {
         let state = &self.scan.state;
         let cancel_rx = &self.scan.cancel_rx;
@@ -439,23 +471,15 @@ impl PostScan {
             let Some(guard) = until_cancelled(cancel_rx.as_ref(), lock.lock_owned()).await else {
                 return Ok(());
             };
-            let local_edits = work
-                .persist_scrapes(
-                    &state.db,
-                    self.scan.lib.id,
-                    self.scan
-                        .provider_bundle
-                        .has_effective_sources_for_library(&self.scan.opts, &self.scan.lib.r#type),
-                    &self.scan.changed_sidecars,
-                    cancel_rx.as_ref(),
-                )
-                .await?;
-            let mut tracking = lock_unpoisoned(&self.tracking);
-            tracking.deferred_edits = local_edits;
-            tracking.scrape_guard = Some(guard);
+            lock_unpoisoned(&self.tracking).scrape_guard = Some(guard);
         }
+        // Even a failed batch may follow committed ones. Always release the
+        // library and wake the resume worker before propagating the error.
+        let captured_ids = work.captured_ids.take();
         let media_result = async {
             if self.scan.refresh_metadata {
+                let local_edits = self.persist_work(&mut work).await?;
+                lock_unpoisoned(&self.tracking).deferred_edits = local_edits;
                 run_hierarchy_phases(
                     self,
                     &work.hierarchy_items,
@@ -474,7 +498,7 @@ impl PostScan {
         }
         self.sync_collections().await;
         if !scan_is_cancelled(cancel_rx)
-            && let Some(ids) = work.captured_ids
+            && let Some(ids) = captured_ids
             && let Err(error) = video_previews::extract_new_video_previews(
                 &state.analysis,
                 self.scan.lib.id,
@@ -579,7 +603,7 @@ impl PostScan {
                 Some(service) => service.isolate_probe(path).await,
                 None => false,
             };
-        let outcome =
+        let probe =
             crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
                 content: (stored_row.id, stored_row.content_revision),
                 intent: if isolate {
@@ -602,8 +626,13 @@ impl PostScan {
                 known_sibling_sidecar,
                 check_central_sidecar: central_mediainfo_dir_exists,
                 known_local_file_size: stored_row.size,
-            })
-            .await;
+            });
+        // Only interrupt read-only remote work. Once persistence starts it
+        // must run to completion independently of scan cancellation.
+        let cancel_rx = self.scan.cancel_rx.as_ref().filter(|_| source.is_remote());
+        let Some(outcome) = until_cancelled(cancel_rx, probe).await else {
+            return;
+        };
         if let Some(parent) = super::recovery::missing_parent(
             path,
             source.is_remote(),

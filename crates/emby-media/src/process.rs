@@ -35,6 +35,31 @@ pub fn media_command(path: impl AsRef<OsStr>) -> tokio::process::Command {
     command
 }
 
+/// Shared by the startup check and administrator diagnostics. A successful
+/// exit alone would also accept an unrelated executable.
+pub async fn binary_version(path: &std::path::Path, tool: &str) -> crate::MediaResult<String> {
+    use crate::MediaError;
+    let mut command = media_command(path);
+    command.arg("-version");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| MediaError::GatewayTimeout(format!("{tool} 版本检查超时")))??;
+    if !output.status.success() {
+        return Err(MediaError::InternalError(format!(
+            "{tool} 退出状态为 {}",
+            output.status
+        )));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(&format!("{tool} version ")))
+        .and_then(|line| line.split_whitespace().next())
+        .ok_or_else(|| MediaError::InternalError(format!("未识别到 {tool} 版本")))?;
+    Ok(version.to_owned())
+}
+
 pub fn extraction_command(ffmpeg_path: &std::path::Path) -> tokio::process::Command {
     let mut command = media_command(ffmpeg_path);
     command

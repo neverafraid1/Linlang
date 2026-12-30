@@ -1391,6 +1391,25 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
     assert_eq!(after.now_playing_position_ticks, Some(120_000_000));
     assert_eq!(after.capabilities, before.capabilities);
 
+    // A player-only report takes the same guarded path without a history write.
+    let position_only = ReportWrite {
+        session_id: &f.session_id,
+        item_id: f.b,
+        now_playing: NowPlaying::Progress {
+            replace: Some(Some(130_000_000)),
+            capabilities: None,
+        },
+        previous: None,
+        history: None,
+        activity: None,
+        tracks: None,
+    };
+    assert!(commit_report(&f.pool, position_only).await?);
+    let updated = f.session().await;
+    assert_eq!(updated.now_playing_item_id, Some(f.b));
+    assert_eq!(updated.now_playing_position_ticks, Some(130_000_000));
+    assert_eq!(updated.capabilities, before.capabilities);
+
     // A bound API key without a device still owns history even though the
     // middleware did not insert a session row.
     let key_report = ReportWrite {

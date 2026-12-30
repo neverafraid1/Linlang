@@ -544,19 +544,21 @@ pub async fn check_library_mount_health_with_timeout(
         }
         if let Some(sentinel) = sentinel_name {
             let sentinel_path = root.join(sentinel);
-            run_mount_probe_with_timeout(
-                timeout,
-                "sentinel metadata",
-                tokio::fs::metadata(&sentinel_path),
-            )
-            .await
-            .map_err(|error| {
-                format!(
-                    "Mount sentinel '{}' missing under library root '{}': {error}",
-                    sentinel.display(),
-                    root.display()
-                )
-            })?;
+            let metadata = probe_symlink_metadata_with_timeout(&sentinel_path, timeout)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Mount sentinel '{}' missing under library root '{}': {error}",
+                        sentinel.display(),
+                        root.display()
+                    )
+                })?;
+            if !metadata.file_type().is_file() {
+                return Err(format!(
+                    "Mount sentinel '{}' is not a regular file",
+                    sentinel_path.display()
+                ));
+            }
         }
     }
     Ok(())

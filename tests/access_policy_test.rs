@@ -8,6 +8,100 @@ use uuid::Uuid;
 
 use crate::common::{TestApp, test_pool};
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL test database"]
+async fn stream_limit_keeps_remote_playback_behind_server_urls() {
+    use crate::common::{empty_media_insert, insert_test_library, with_isolated_app};
+    use emby_db::repo::{items, playlists, sessions, users};
+
+    with_isolated_app(|app, pool| async move {
+        let remote = "https://media.invalid/film.mkv?token=source-secret";
+        let library = insert_test_library(&pool, "Streams", "movies").await;
+        let mut movie = empty_media_insert("Film".into(), "Movie", library);
+        movie.path = Some("/media/film.strm".into());
+        movie.strm_target = Some(remote.into());
+        movie.container = Some("mkv".into());
+        movie.size = Some(4096);
+        movie.run_time_ticks = Some(60_000_000);
+        movie.media_streams = json!([{"Type":"Video", "Codec":"h264", "Index":0}]);
+        movie.media_sources = json!([{
+            "Path":remote, "ProbePath":remote, "EncoderPath":remote,
+            "RequiredHttpHeaders":{"Authorization":"source-secret"}
+        }]);
+        let item = items::insert(&pool, &movie).await.unwrap();
+        let viewer = users::insert(
+            &pool,
+            "viewer",
+            "",
+            &json!({"SimultaneousStreamLimit":1}),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+        let (token, sid) = app.authenticate("viewer", "phone").await;
+        let (other, unrestricted, _) = app.create_and_login_user(&pool, "other", false).await;
+        let read = async |path: &str, token: &str| {
+            let response = app.get_auth(path, token).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            response.json::<Value>().await.unwrap()
+        };
+        let check = |dto: &Value| {
+            let source = &dto["MediaSources"][0];
+            assert_eq!(source["ItemId"], item.to_string(), "{dto}");
+            assert_eq!(source["IsRemote"], true);
+            assert_eq!(source["SupportsDirectPlay"], false);
+            assert_eq!(source["SupportsDirectStream"], true);
+            assert!(source.get("Path").is_none());
+            assert!(!dto.to_string().contains("source-secret"));
+        };
+
+        // Cold detail, cached detail and explicit-fields detail share a policy,
+        // while another viewer can still use the original source.
+        let detail = format!("/Users/{viewer}/Items/{item}");
+        check(&read(&detail, &token).await);
+        check(&read(&detail, &token).await);
+        check(&read(&format!("{detail}?Fields=MediaSources"), &token).await);
+        let full = read(&format!("/Users/{other}/Items/{item}"), &unrestricted).await;
+        assert_eq!(full["MediaSources"][0]["Path"], remote);
+        assert_eq!(full["MediaSources"][0]["SupportsDirectPlay"], true);
+
+        let playlist =
+            playlists::insert_with_items(&pool, "Favorites", viewer, Some("Video"), &[item])
+                .await
+                .unwrap()
+                .0;
+        sessions::update_now_playing(&pool, &sid, Some(item), Some(100))
+            .await
+            .unwrap();
+        for path in [
+            format!("/Items?Ids={item}&Fields=MediaSources&EnableUserData=false"),
+            format!("/Users/{viewer}/Items?Ids={item}&Fields=MediaSources"),
+            format!("/Playlists/{playlist}/Items?UserId={viewer}&Fields=MediaSources"),
+            "/Sessions/PlayQueue".into(),
+        ] {
+            check(&read(&path, &token).await["Items"][0]);
+        }
+        let sessions = read(&format!("/Sessions?Id={sid}"), &token).await;
+        check(&sessions[0]["NowPlayingItem"]);
+
+        let playback = format!("/Items/{item}/PlaybackInfo");
+        let info = read(&playback, &token).await;
+        check(&info);
+        let source = &info["MediaSources"][0];
+        for key in ["DirectStreamUrl", "TranscodingUrl"] {
+            let url = source[key].as_str().unwrap();
+            assert!(url.starts_with('/'));
+            assert!(url.contains(&format!(
+                "PlaySessionId={}",
+                info["PlaySessionId"].as_str().unwrap()
+            )));
+        }
+        let unrestricted = read(&playback, &unrestricted).await;
+        assert_eq!(unrestricted["MediaSources"][0]["Path"], remote);
+    })
+    .await;
+}
+
 /// Contract 1: A non-admin whose stored `users.policy` is a partial JSON omitting
 /// `EnableContentDeletion` (e.g. after a partial `POST /Users/{id}/Policy`) must
 /// be denied `DELETE /Items/{id}` with Emby's 400 `"Item cannot be deleted"`

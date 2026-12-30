@@ -8,7 +8,7 @@ use crate::{
 use emby_catalog::{
     access::{CatalogAccess, require_item_with_permissions},
     detail::MediaProbeQueue,
-    item_dto::playback_media_sources_for_row,
+    item_dto::{playback_media_sources_for_row, require_server_playback},
 };
 use emby_db::{models::MediaItemRow, repo::items};
 use emby_dto::{
@@ -153,6 +153,7 @@ impl PlaybackInfo {
         let audio_transcoding_allowed = permissions.allows("EnableAudioPlaybackTranscoding");
         let remuxing_allowed = permissions.allows("EnablePlaybackRemuxing");
         let allow_direct_play = q.enable_direct_play.unwrap_or(true);
+        let stream_limited = permissions.stream_limit()? > 0;
         let allow_direct_stream = q.enable_direct_stream.unwrap_or(true);
         let allow_transcoding = q.enable_transcoding.unwrap_or(true)
             && (video_transcoding_allowed || audio_transcoding_allowed || remuxing_allowed);
@@ -250,6 +251,9 @@ impl PlaybackInfo {
                 ) {
                     write.save(pool).await?;
                 }
+            }
+            if stream_limited {
+                require_server_playback(&mut source);
             }
             sources.push(source);
         }

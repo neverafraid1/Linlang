@@ -4,8 +4,9 @@ use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, JoinType,
-    QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Statement,
+    TransactionTrait,
     sea_query::{Expr, LockType, OnConflict, Query},
 };
 use serde_json::Value as JsonValue;
@@ -439,19 +440,29 @@ pub async fn login_tx(
         }
         None => (Uuid::new_v4().simple().to_string(), None),
     };
-    let token = token.unwrap_or_else(|| Uuid::new_v4().simple().to_string());
-    let row = write_session_with_token(
-        tx,
+    let row = session_upsert(
         &session_id,
+        None,
         Some(user_id),
         device,
         device.version,
         &serde_json::json!({}),
-        &token,
     )
-    .await?;
+    .exec_with_returning(tx)
+    .await
+    .map_err(orm_err)?;
+    // Reuse was resolved under the session lock. Logout and revocation take
+    // that lock before removing the token, so its mapping is already stable.
+    let token = match token {
+        Some(token) => token,
+        None => {
+            let token = Uuid::new_v4().simple().to_string();
+            write_access_token(tx, &session_id, &token).await?;
+            token
+        }
+    };
     Ok(Some(IssuedSession {
-        row,
+        row: model_to_row(row),
         token,
         internal_device_id: internal_id,
     }))
@@ -476,9 +487,9 @@ pub async fn upsert_with_access_token(
     if let Some(id) = user_id {
         lock_user(&tx, id).await?;
     }
-    write_session_with_token(
-        &tx,
+    session_upsert(
         session_id,
+        None,
         user_id,
         SessionDevice {
             id: device_id,
@@ -489,41 +500,39 @@ pub async fn upsert_with_access_token(
         },
         app_version,
         capabilities,
-        token,
     )
-    .await?;
+    .exec_without_returning(&tx)
+    .await
+    .map_err(orm_err)?;
+    write_access_token(&tx, session_id, token).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(())
 }
 
-async fn write_session_with_token(
+async fn write_access_token(
     tx: &DatabaseTransaction,
     session_id: &str,
-    user_id: Option<Uuid>,
-    device: SessionDevice<'_>,
-    app_version: Option<&str>,
-    capabilities: &JsonValue,
     token: &str,
-) -> DbResult<SessionRow> {
-    let row = session_upsert(session_id, None, user_id, device, app_version, capabilities)
-        .exec_with_returning(tx)
-        .await
-        .map_err(orm_err)?;
+) -> DbResult<()> {
     let token_model = TokenActiveModel {
         token: Set(token.to_owned()),
-        session_id: Set(row.id.clone()),
+        session_id: Set(session_id.to_owned()),
         ..Default::default()
     };
     SessionAccessTokens::insert(token_model)
         .on_conflict(
             OnConflict::column(TokenColumn::Token)
                 .update_column(TokenColumn::SessionId)
+                .action_and_where(
+                    Expr::col((SessionAccessTokens, TokenColumn::SessionId))
+                        .ne(Expr::col(("excluded", TokenColumn::SessionId))),
+                )
                 .to_owned(),
         )
-        .exec(tx)
+        .exec_without_returning(tx)
         .await
         .map_err(orm_err)?;
-    Ok(model_to_row(row))
+    Ok(())
 }
 
 pub async fn update_now_playing(

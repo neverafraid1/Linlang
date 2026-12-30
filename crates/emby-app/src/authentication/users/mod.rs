@@ -308,7 +308,7 @@ async fn finish_user_creation(
     state
         .accounts
         .emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
-    // Creation copies configuration and playstate only, never an avatar.
+    // Neither creation endpoint copies the avatar.
     let user = user_row_to_emby_json(&row, &state.accounts.server_id, &mode, None);
     Ok(user)
 }
@@ -357,19 +357,38 @@ pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(rename_all = "PascalCase", default)]
+#[serde(rename_all = "PascalCase", default, deny_unknown_fields)]
 pub struct CreateLinlangUserBody {
     #[serde(alias = "name")]
     pub name: Option<String>,
     #[serde(alias = "password")]
     pub password: Option<String>,
+    #[serde(alias = "copyFromUserId")]
+    pub copy_from_user_id: Option<String>,
+    #[serde(alias = "userCopyOptions")]
+    pub user_copy_options: Vec<String>,
 }
 
 pub async fn create_with_password(state: Users, body: CreateLinlangUserBody) -> AppResult<Value> {
     let name = user_name(body.name.as_deref().unwrap_or_default())?;
+    let policy = match (body.copy_from_user_id, body.user_copy_options.as_slice()) {
+        (None, []) => default_user_policy(),
+        (None, _) | (Some(_), []) => {
+            return Err(AppError::ValidationError(
+                "请选择权限来源和至少一组权限".into(),
+            ));
+        }
+        (Some(id), options) => {
+            let id = Uuid::parse_str(&id)
+                .map_err(|_| AppError::ValidationError("权限来源用户 ID 无效".into()))?;
+            let source = user_repo::get_policy(&state.accounts.db, id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("权限来源用户不存在".into()))?;
+            initial_policy(&source, options)?
+        }
+    };
     let hash =
         hash_password_off_thread(&state, body.password.as_deref().unwrap_or_default()).await?;
-    let policy = default_user_policy();
     let configuration = default_user_configuration();
     finish_user_creation(&state, name, &hash, &policy, &configuration, None).await
 }
@@ -470,6 +489,7 @@ pub async fn update_policy(
     user_id: String,
     mut body: Value,
 ) -> AppResult<()> {
+    emby_catalog::user_policy::stream_limit(&body)?;
     if let Some(policy) = body.as_object_mut() {
         policy.insert("EnableLiveTvManagement".into(), Value::Bool(false));
         policy.insert("EnableLiveTvAccess".into(), Value::Bool(false));

@@ -304,7 +304,7 @@ async fn prepare_media_target<'a>(
 }
 
 type ArtworkPipeline =
-    BoundedStreamPipeline<(Value, i64, MediaItemInfo), (MediaItemInfo, AppResult<()>)>;
+    BoundedStreamPipeline<(Value, (i64, bool), MediaItemInfo), (MediaItemInfo, AppResult<()>)>;
 
 struct MediaLibraryProgress<'a> {
     library: &'a SourceLibrary,
@@ -553,15 +553,31 @@ async fn import_media_page_item(
                 "已导入：{name}（{} / {pass_total}）",
                 global_index.min(pass_total)
             ));
-            if write.preserved_locked_target || image_descriptors(&source_item).is_empty() {
-                progress
-                    .budget
-                    .record_item_processed(&mut reporter.progress);
-            } else {
-                let send = progress.artwork.send((source_item, write.entity_id, info));
+            let lock_after_import = write.artwork == items::MigrationArtwork::Import
+                && source_item
+                    .get("LockedFields")
+                    .and_then(Value::as_array)
+                    .is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|field| field.trim().eq_ignore_ascii_case("Images"))
+                    });
+            if write.artwork != items::MigrationArtwork::Preserve
+                && (lock_after_import || !image_descriptors(&source_item).is_empty())
+            {
+                let send = progress.artwork.send((
+                    source_item,
+                    (write.entity_id, lock_after_import),
+                    info,
+                ));
                 if until_cancelled(cancel_rx, send).await.is_none() {
                     return false;
                 }
+            } else {
+                progress
+                    .budget
+                    .record_item_processed(&mut reporter.progress);
             }
         }
         Ok(None) => {
@@ -747,7 +763,7 @@ pub(super) async fn import_media_library(
     let artwork = BoundedStreamPipeline::spawn(
         IMPORT_IMAGE_CONCURRENCY,
         ARTWORK_PIPELINE_BUFFER,
-        move |(source_item, entity_id, info): (Value, i64, MediaItemInfo)| {
+        move |(source_item, owner, info): (Value, (i64, bool), MediaItemInfo)| {
             let state = artwork_state.clone();
             let source = artwork_source.clone();
             let imported_images = Arc::clone(&artwork_images);
@@ -758,7 +774,7 @@ pub(super) async fn import_media_library(
                     &source,
                     &source_item,
                     "Entity",
-                    entity_id,
+                    owner,
                     &imported_images,
                     cancel_rx,
                 )
@@ -926,7 +942,7 @@ mod tests {
             &info,
             &AppError::ValidationError("invalid metadata".into()),
         );
-        media.artwork.send((item, 42, info)).await;
+        media.artwork.send((item, (42, false), info)).await;
         media.artwork.join().await.unwrap();
         media.collect_artwork(&mut progress);
 

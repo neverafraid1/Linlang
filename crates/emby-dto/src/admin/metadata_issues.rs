@@ -7,6 +7,36 @@ use serde::{Deserialize, Serialize};
 
 use super::deserialize_opt_media_id_str;
 
+/// Current binding and local filename evidence, read only on administrator request.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
+#[serde(rename_all = "PascalCase")]
+pub struct IdentificationPreview {
+    pub id: String,
+    #[serde(rename = "Type")]
+    pub item_type: String,
+    pub name: String,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub production_year: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub index_number: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub parent_index_number: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub file_name: Option<String>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub parsed_year: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub parsed_season: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(optional))]
+    pub parsed_episode: Option<i32>,
+    #[cfg_attr(feature = "ts-bindings", ts(type = "Record<string, string>"))]
+    pub provider_ids: HashMap<String, String>,
+    pub lock_data: bool,
+    pub locked_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +44,7 @@ pub enum MetadataIssueFilter {
     All,
     Unmatched,
     NoMatch,
+    NeedsConfirmation,
     Failed,
     MissingOverview,
 }
@@ -24,6 +55,7 @@ pub enum MetadataIssueFilter {
 pub enum MetadataScrapeStatus {
     Ok,
     NoMatch,
+    NeedsConfirmation,
     Failed,
 }
 

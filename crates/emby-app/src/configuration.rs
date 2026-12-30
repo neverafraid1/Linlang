@@ -1,4 +1,5 @@
 //! System configuration and live resource controls.
+mod health;
 use crate::runtime::non_empty_config_value;
 use crate::{
     AppError, AppResult,
@@ -70,6 +71,7 @@ pub struct LiveLimits {
 #[derive(Clone)]
 pub struct Configuration {
     db: emby_db::PgPool,
+    redis: Option<crate::runtime::cache::RedisCache>,
     config: Arc<emby_core::config::AppConfig>,
     runtime_config: Arc<RuntimeConfigStore>,
     media_cache: emby_catalog::MediaReadCache,
@@ -85,6 +87,7 @@ impl crate::runtime::ServiceFactory {
     ) -> Configuration {
         Configuration {
             db: self.db.clone(),
+            redis: self.redis.clone(),
             config: self.config.clone(),
             runtime_config: self.runtime_config.clone(),
             media_cache: self.media_cache.clone(),

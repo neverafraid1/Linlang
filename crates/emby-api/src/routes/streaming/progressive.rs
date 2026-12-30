@@ -215,7 +215,20 @@ async fn stream_item(
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
 
-    // Check if direct play (static=true)
+    let permit = if method == Method::HEAD {
+        None
+    } else {
+        match state.delivery.reserve_stream(
+            auth,
+            &permissions,
+            item_id,
+            q.play_session_id.as_deref(),
+        ) {
+            Ok(permit) => permit,
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    };
+
     if is_direct_stream_request(&q) {
         let direct_content_type =
             direct_stream_content_type(&row, &path, content_type, explicit_container);
@@ -236,10 +249,10 @@ async fn stream_item(
         )
         .await
         {
-            return response;
+            return playback_response(permit, response);
         }
-        if row.remote() {
-            return crate::media_io::relay_remote_media(
+        let response = if row.remote() {
+            crate::media_io::relay_remote_media(
                 &state.delivery,
                 &path,
                 &direct_content_type,
@@ -247,9 +260,11 @@ async fn stream_item(
                 None,
                 false,
             )
-            .await;
-        }
-        return serve_file_with_range(&path, &direct_content_type, headers).await;
+            .await
+        } else {
+            serve_file_with_range(&path, &direct_content_type, headers).await
+        };
+        return playback_response(permit, response);
     }
 
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
@@ -317,7 +332,7 @@ async fn stream_item(
         item_id,
         user_id: auth.user_id,
     };
-    match state.execution.progressive(target, params).await {
+    let response = match state.execution.progressive(target, params).await {
         Ok(stream) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
@@ -325,7 +340,8 @@ async fn stream_item(
             .body(Body::from_stream(stream))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         Err(error) => ApiError::from(emby_app::AppError::from(error)).into_response(),
-    }
+    };
+    playback_response(permit, response)
 }
 
 fn media_io_error_response(path: &str, op: &'static str, error: std::io::Error) -> Response {

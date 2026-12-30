@@ -9,7 +9,7 @@ use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
-    Statement,
+    SelectExt, Statement,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockBehavior, LockType, OnConflict, Query, UpdateStatement},
 };
@@ -566,10 +566,14 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Db
 
 pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbResult<()> {
     let db = orm_db(pool);
-    for task in list(pool, None).await? {
-        if task.state != "Running" && task.state != "Cancelling" {
-            continue;
-        }
+    let interrupted = ScheduledTasks::find()
+        .filter(Column::State.is_in(["Running", "Cancelling"]))
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .all(&db)
+        .await
+        .map_err(orm_err)?;
+    for task in interrupted.into_iter().map(model_to_row) {
         let started_at = task.run_start()?;
         let end_time = Utc::now();
         let result = json!({
@@ -711,9 +715,12 @@ pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
 }
 
 pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
-    Ok(get_by_key(pool, key)
-        .await?
-        .is_some_and(|task| task.state == "Cancelling"))
+    ScheduledTasks::find()
+        .filter(Column::Key.eq(key))
+        .filter(Column::State.eq("Cancelling"))
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbResult<()> {
@@ -1709,8 +1716,12 @@ mod tests {
             request_cancel(&pool, cancelling).await?,
             CancelTaskResult::CancelRequested(k) if k == cancelling_key
         ));
+        assert!(is_cancelling(&pool, cancelling_key).await?);
+        assert!(!is_cancelling(&pool, running_key).await?);
+        assert!(!is_cancelling(&pool, unique("missing")).await?);
 
         recover_interrupted_tasks_with(&pool, custom_next).await?;
+        assert!(!is_cancelling(&pool, cancelling_key).await?);
         for id in [running, cancelling] {
             let row = task_row(&pool, id).await?;
             let result = assert_finished(&row, "Cancelled", custom_next)?;

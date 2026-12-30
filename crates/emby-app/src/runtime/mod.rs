@@ -240,6 +240,7 @@ pub struct JobRuntime {
 pub struct ServiceFactory {
     /// PostgreSQL 连接池
     pub db: PgPool,
+    pub(crate) redis: Option<RedisCache>,
 
     /// 应用配置（只读，Arc 共享）
     pub config: Arc<AppConfig>,
@@ -323,13 +324,17 @@ impl ServiceFactory {
         let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
         let defaults = EnhancementConfig::default();
         let runtime_config = Arc::new(RuntimeConfigStore::default());
-        let store = redis.map(|r| Arc::new(r) as Arc<dyn emby_catalog::CatalogCacheStore>);
+        let store = redis
+            .clone()
+            .map(|r| Arc::new(r) as Arc<dyn emby_catalog::CatalogCacheStore>);
         let auth_cache_epoch = Arc::new(AtomicU64::new(0));
         let state = Self {
+            redis,
             media_cache: emby_catalog::MediaReadCache::new(store),
             authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
             providers: emby_metadata::provider::ProviderResources::default(),
             session_cache: SessionRegistry {
+                streams: Default::default(),
                 sessions: Arc::new(DashMap::new()),
                 api_key_sessions: Arc::new(DashMap::new()),
                 token_loads: Arc::default(),

@@ -4,6 +4,13 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub async fn ping(pool: &PgPool) -> DbResult<()> {
+    crate::orm::orm_db(pool)
+        .ping()
+        .await
+        .map_err(crate::orm::orm_err)
+}
+
 /// 创建 PostgreSQL 连接池。迁移由 [`run_migrations`] 显式执行。
 ///
 /// Linlang 作为单进程常驻 Rust 服务，直接通过 `sqlx::PgPool` 维护持久化连接池即可

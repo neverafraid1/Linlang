@@ -826,7 +826,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
 
     // Verify personal video playlist preserved exact [Movie, Ep1, Movie] order + duplicates,
     // while Audio playlist was skipped!
-    let user_playlists = emby_db::repo::playlists::get_by_user(&pool, admin_id)
+    let user_playlists = emby_db::repo::playlists::get_by_user(&pool, admin_id, None, &[])
         .await
         .unwrap();
     assert_eq!(user_playlists.len(), 1);
@@ -5171,12 +5171,22 @@ async fn assert_cancel_finishes_started_image_write(
 mod lazy_tv {
     use super::*;
     use crate::common::empty_media_insert;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use emby_db::{
         PgPool,
         models::MediaItemRow,
         repo::{items, libraries},
     };
     use tokio::sync::{Mutex, Notify};
+
+    const POSTER: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
+    async fn poster() -> impl IntoResponse {
+        (
+            [("content-type", "image/png")],
+            STANDARD.decode(POSTER).unwrap(),
+        )
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
@@ -5187,6 +5197,7 @@ mod lazy_tv {
         TwoSeasons { numbered: bool },
         MixedUnnumbered { explicit_first: bool },
         Reimport,
+        ParentFieldLocks,
         CancelAfterFailure,
         CancelPrefetch,
         FailPrefetch,
@@ -5220,15 +5231,21 @@ mod lazy_tv {
                 self.scenario,
                 Scenario::MixedUnnumbered { .. }
                     | Scenario::Reimport
+                    | Scenario::ParentFieldLocks
                     | Scenario::CancelAfterFailure
             ) {
-                return vec![
-                    series,
-                    json!({
-                        "Id": "season-u", "Type": "Season", "SeriesId": "series-a",
-                        "Name": "Volume U", "Overview": "Explicit overview"
-                    }),
-                ];
+                let mut season = json!({
+                    "Id": "season-u", "Type": "Season", "SeriesId": "series-a",
+                    "Name": "Volume U", "Overview": "Explicit overview"
+                });
+                if self.scenario == Scenario::ParentFieldLocks {
+                    season["People"] = series["People"].clone();
+                    for parent in [&mut series, &mut season] {
+                        parent["LockedFields"] = json!(["Cast", "Images"]);
+                        parent["ImageTags"] = json!({"Primary": "imported"});
+                    }
+                }
+                return vec![series, season];
             }
             if self.scenario == Scenario::SeasonCollision {
                 let shared = json!({"Tmdb": format!("{}:1", self.tmdb)});
@@ -5281,7 +5298,10 @@ mod lazy_tv {
         }
 
         async fn episodes(&self) -> Vec<Value> {
-            if self.scenario == Scenario::Reimport {
+            if matches!(
+                self.scenario,
+                Scenario::Reimport | Scenario::ParentFieldLocks
+            ) {
                 return self.reimport_episodes.lock().await.clone();
             }
             if self.scenario == Scenario::CancelAfterFailure {
@@ -5393,6 +5413,7 @@ mod lazy_tv {
         token: String,
         root: tempfile::TempDir,
         source: Arc<TvSource>,
+        posters_broken: bool,
     }
 
     impl Fixture {
@@ -5425,6 +5446,7 @@ mod lazy_tv {
                 token,
                 root,
                 source,
+                posters_broken: false,
             }
         }
 
@@ -5447,14 +5469,24 @@ mod lazy_tv {
                 )
                 .route("/Users/Query", get(|| async { Json(json!({"Items": []})) }))
                 .route("/Items", get(TvSource::page))
+                .route("/Items/series-a/Images/Primary", get(poster))
+                .route("/Items/season-u/Images/Primary", get(poster))
+                .route("/Items/ep-1/Images/Logo", get(poster))
                 .route(
                     "/Items/ep-1/Images/Primary",
-                    get(|| async {
-                        (
-                            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
-                            JPEG_HEADER,
-                        )
-                    }),
+                    if self.posters_broken {
+                        get(|| async { ([("content-type", "image/jpeg")], JPEG_HEADER) })
+                    } else {
+                        get(poster)
+                    },
+                )
+                .route(
+                    "/Items/ep-2/Images/Primary",
+                    if self.posters_broken {
+                        get(|| async { StatusCode::NOT_FOUND })
+                    } else {
+                        get(poster)
+                    },
                 )
                 .route(
                     "/Items/series-a/Images/Logo",
@@ -5790,11 +5822,28 @@ mod lazy_tv {
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
     async fn locked_season_on_an_existing_path_preserves_curated_fields() {
-        let f = Fixture::new(Scenario::Reimport).await;
+        let f = Fixture::new(Scenario::ParentFieldLocks).await;
         let episodes = vec![episode(1, "season-u", Some(7))];
         f.import_episodes(episodes.clone(), 3).await;
         let child = f.episode_at(f.library_id().await, 1).await;
         let id = child.season_id.unwrap();
+        // Hierarchy is created before finalizing cast and artwork. New source
+        // locks must allow their own values through on that first import.
+        let series = f.series().await;
+        let season = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
+        for row in [&series, &season] {
+            assert_eq!(row.locked_fields, json!(["Cast", "Images"]));
+            assert_eq!(row.people[0]["Name"], "Actor A");
+            assert!(row.image_tags["Primary"].is_string());
+        }
+        let local_cast = items::MediaItemUpdate {
+            people: Some(json!([{"Name": "Local actor"}])),
+            ..Default::default()
+        };
+        items::update_metadata(&f.pool, series.id, &local_cast)
+            .await
+            .unwrap();
+        crate::common::set_artwork(&f.pool, series.id, &[("Primary", "local")]).await;
         let curated = items::MediaItemUpdate {
             name: Some("Curated Volume".into()),
             is_locked: Some(true),
@@ -5816,6 +5865,10 @@ mod lazy_tv {
         .unwrap();
         assert!(write.preserved_locked_target);
         f.import_episodes(episodes, 3).await;
+        let reimported = f.series().await;
+        assert_eq!(reimported.locked_fields, series.locked_fields);
+        assert_eq!(reimported.people[0]["Name"], "Local actor");
+        assert_eq!(reimported.image_tags["Primary"], "local");
         let after = items::get_by_id(&f.pool, id).await.unwrap().unwrap();
         assert!(after.is_locked);
         assert_eq!(after.name, before.name);
@@ -6094,33 +6147,96 @@ mod lazy_tv {
         f.import_episodes(vec![episode(1, "season-u", Some(7))], 3)
             .await;
         assert_eq!(credits().await.unwrap(), rows);
+        item["LockedFields"] = json!(["Cast"]);
         for id in ["unavailable", "missing"] {
             item["People"] = json!([cast("Casta"), cast(id)]);
             let mut other = episode(2, "season-u", Some(7));
             other["People"] = json!([cast("Casta")]);
+            other["LockedFields"] = json!(["People"]);
             let job = f.run_episodes(vec![item.clone(), other]).await;
             assert_eq!(
                 job["SummaryJson"]["Failures"][0]["Stage"], "people",
                 "{job}"
             );
             assert_eq!(credits().await.unwrap(), rows);
-            assert_eq!(f.episode_at(library_id, 1).await.people, before);
+            let existing = f.episode_at(library_id, 1).await;
+            assert_eq!(existing.people, before);
+            assert_eq!(existing.locked_fields, json!([]));
             let other = f.episode_at(library_id, 2).await;
             if id == "missing" {
                 assert_eq!(other.people[0]["Name"], "Casta");
+                assert_eq!(other.locked_fields, json!(["People"]));
             } else {
                 assert_eq!(other.people, json!([]));
+                assert_eq!(other.locked_fields, json!([]));
             }
         }
+        item.as_object_mut().unwrap().remove("LockedFields");
         item["People"] = json!([cast("Castb"), cast("Casta")]);
         f.import_episodes(vec![item.clone()], 3).await;
         let reordered = f.episode_at(library_id, 1).await;
         assert_eq!(reordered.people[0]["Name"], "Castb");
         assert_eq!(reordered.people[1]["Name"], "Casta");
         item["People"] = json!([]);
-        f.import_episodes(vec![item], 3).await;
-        assert_eq!(f.episode_at(library_id, 1).await.people, json!([]));
+        item["LockedFields"] = json!(["Cast"]);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let cleared = f.episode_at(library_id, 1).await;
+        assert_eq!(cleared.people, json!([]));
+        assert_eq!(cleared.locked_fields, json!(["Cast"]));
         assert!(credits().await.unwrap().is_empty());
+
+        let invalid = items::MediaItemUpdate {
+            name: Some("Must not be applied".into()),
+            locked_fields: Some(json!(["Title", 7])),
+            ..Default::default()
+        };
+        assert!(matches!(
+            invalid
+                .apply_imported(&f.pool, original.id, None, None, false)
+                .await,
+            Err(emby_db::DbError::ValidationError(_))
+        ));
+        assert_eq!(f.episode_at(library_id, 1).await.name, original.name);
+
+        // A local field lock protects both the value and the lock itself.
+        // The same explicit clear above must now leave the cast untouched.
+        let curated = items::MediaItemUpdate {
+            name: Some("Local title".into()),
+            people: Some(json!([{"Name":"Local actor","Type":"Actor"}])),
+            locked_fields: Some(json!(["Title", "Cast"])),
+            ..Default::default()
+        };
+        items::update_metadata(&f.pool, original.id, &curated)
+            .await
+            .unwrap();
+        let local_credits = credits().await.unwrap();
+        assert_eq!(local_credits.len(), 1);
+        item["Name"] = json!("Remote title");
+        item["Overview"] = json!("First revision");
+        item["LockedFields"] = json!([]);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let updated = f.episode_at(library_id, 1).await;
+        assert_eq!(updated.name, "Local title");
+        assert_eq!(credits().await.unwrap(), local_credits);
+        assert_eq!(updated.locked_fields, json!(["Title", "Cast"]));
+        assert_eq!(updated.overview.as_deref(), Some("First revision"));
+
+        // Import a newly locked value once, without duplicating Title as Name.
+        item["LockedFields"] = json!(["Name", "Overview"]);
+        item["Overview"] = json!("Final revision");
+        item["People"] = json!([cast("Casta")]);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let merged = f.episode_at(library_id, 1).await;
+        assert_eq!(merged.locked_fields, json!(["Title", "Cast", "Overview"]));
+        assert_eq!(merged.overview.as_deref(), Some("Final revision"));
+        item["Overview"] = json!("Must not replace");
+        item.as_object_mut().unwrap().remove("LockedFields");
+        f.import_episodes(vec![item], 3).await;
+        let final_row = f.episode_at(library_id, 1).await;
+        assert_eq!(final_row.name, "Local title");
+        assert_eq!(final_row.overview, merged.overview);
+        assert_eq!(final_row.locked_fields, merged.locked_fields);
+        assert_eq!(credits().await.unwrap(), local_credits);
     }
 
     // The response has a complete HTTP body and valid 1x1 frame dimensions,
@@ -6137,18 +6253,29 @@ mod lazy_tv {
             (1, 1)
         );
         assert!(decode_image_with_limits(JPEG_HEADER).is_err());
-        let f = Fixture::new(Scenario::Reimport).await;
+        let mut f = Fixture::new(Scenario::Reimport).await;
         let mut item = episode(1, "season-u", Some(7));
         f.import_episodes(vec![item.clone()], 3).await;
         let row = f.episode_at(f.library_id().await, 1).await;
-        let upload = f.app.post_auth(&format!("/Items/{}/Images/Primary", row.id), &f.token)
-            .body("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
-            .send().await.unwrap();
+        const LOCAL_POSTER: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC";
+        let upload = f
+            .app
+            .post_auth(&format!("/Items/{}/Images/Primary", row.id), &f.token)
+            .body(LOCAL_POSTER)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(upload.status(), StatusCode::NO_CONTENT);
         let slot = || get_owner_image_path_and_tag(&f.pool, "Entity", row.entity_id, "Primary", 0);
         let before = slot().await.unwrap().unwrap();
-        item["ImageTags"] = json!({"Primary":"new-tag"});
-        let job = f.run_episodes(vec![item]).await;
+        item["ImageTags"] = json!({"Logo":"valid","Primary":"truncated"});
+        item["LockedFields"] = json!(["Images"]);
+        let mut fresh = episode(2, "season-u", Some(7));
+        fresh["ImageTags"] = json!({"Primary":"missing"});
+        fresh["LockedFields"] = json!(["Images"]);
+        f.posters_broken = true;
+        let job = f.run_episodes(vec![item.clone(), fresh.clone()]).await;
+        assert_eq!(job["Failed"], 2, "{job}");
         assert_eq!(
             job["SummaryJson"]["Failures"][0]["Stage"], "artwork",
             "{job}"
@@ -6156,6 +6283,32 @@ mod lazy_tv {
         assert_eq!(slot().await.unwrap().unwrap(), before);
         let bytes = tokio::fs::read(&before.0).await.unwrap();
         assert!(decode_image_with_limits(&bytes).is_ok());
+        let partial = f.episode_at(row.library_id, 1).await;
+        assert!(partial.image_tags["Logo"].is_string());
+        assert_eq!(partial.locked_fields, json!([]));
+        let failed = f.episode_at(row.library_id, 2).await;
+        assert!(failed.image_tags.get("Primary").is_none());
+        assert_eq!(failed.locked_fields, json!([]));
+
+        f.posters_broken = false;
+        f.import_episodes(vec![item.clone(), fresh], 4).await;
+        let repaired = slot().await.unwrap().unwrap();
+        assert_ne!(repaired.1, before.1);
+        assert_eq!(
+            tokio::fs::read(&repaired.0).await.unwrap(),
+            STANDARD.decode(POSTER).unwrap()
+        );
+        for n in [1, 2] {
+            let restored = f.episode_at(row.library_id, n).await;
+            assert_eq!(restored.locked_fields, json!(["Images"]));
+            assert_eq!(restored.image_tags["Primary"], repaired.1);
+        }
+
+        // Once locked, the corrupt source must no longer be fetched.
+        f.posters_broken = true;
+        item["LockedFields"] = json!([]);
+        f.import_episodes(vec![item], 3).await;
+        assert_eq!(slot().await.unwrap().unwrap(), repaired);
     }
 
     fn reimport_order(parent: &str, existing_first: bool, old_number: Option<i32>) -> Vec<Value> {
@@ -6225,6 +6378,7 @@ mod lazy_tv {
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL test database"]
     async fn explicit_reimport_adds_a_season_number_in_both_episode_orders() {
+        reimport_respects_locks_on_missing_season_numbers().await;
         for existing_first in [false, true] {
             let f = Fixture::new(Scenario::Reimport).await;
             f.import_episodes(vec![episode(1, "season-u", None)], 3)
@@ -6272,6 +6426,54 @@ mod lazy_tv {
                 );
             }
         }
+    }
+
+    async fn reimport_respects_locks_on_missing_season_numbers() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        f.import_episodes(
+            vec![episode(1, "season-u", None), episode(2, "season-u", None)],
+            4,
+        )
+        .await;
+        let series = f.series().await;
+        let child = f.episode_at(series.library_id, 1).await;
+        let season = items::get_by_id(&f.pool, child.season_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let set_locks = async |id: i64, locks: Value| {
+            sqlx::query("UPDATE media_entities SET locked_fields=$2 WHERE id=$1")
+                .bind(id)
+                .bind(locks)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        };
+        // The public projection coalesces the parent's number with the hint.
+        // Check the stored hints separately, including an unlocked sibling.
+        let numbers = async || {
+            sqlx::query_as::<_, (Option<i32>, Option<i32>, Option<i32>)>(
+                "SELECT season.index_number, a.observed_season_number, b.observed_season_number
+                   FROM media_entities season
+                   JOIN media_entities a ON a.tv_parent_id=season.id AND a.index_number=1
+                   JOIN media_entities b ON b.tv_parent_id=season.id AND b.index_number=2
+                  WHERE season.id=$1",
+            )
+            .bind(season.entity_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
+        set_locks(season.entity_id, json!(["Episode"])).await;
+        set_locks(child.entity_id, json!(["parentIndexNumber"])).await;
+        f.import_episodes(vec![episode(3, "season-u", Some(7))], 3)
+            .await;
+        assert_eq!(numbers().await, (None, None, None));
+
+        set_locks(season.entity_id, json!([])).await;
+        f.import_episodes(vec![episode(3, "season-u", Some(7))], 3)
+            .await;
+        assert_eq!(numbers().await, (Some(7), None, Some(7)));
     }
 
     #[tokio::test]
@@ -6432,7 +6634,7 @@ mod lazy_tv {
 
         // Migrate a second physical version (4K) matching the same TMDB ID with
         // full media streams, chapters, runtime, and conflicting catalog metadata.
-        let incoming = json!({
+        let mut incoming = json!({
             "Id": "ep-4k",
             "Name": "Incoming Overwrite Title",
             "Type": "Episode",
@@ -6461,7 +6663,7 @@ mod lazy_tv {
                 {"Name": "Opening", "StartPositionTicks": 0}
             ]
         });
-        f.import_episodes(vec![incoming], 3).await;
+        f.import_episodes(vec![incoming.clone()], 3).await;
 
         let incoming_row = f.episode_at(library, 1).await;
         assert_ne!(incoming_row.id, locked_ver_id);
@@ -6484,6 +6686,37 @@ mod lazy_tv {
             .unwrap()
             .unwrap();
         assert_eq!(locked_ver.run_time_ticks, Some(18_000_000_000));
+
+        // LockData alone permits file facts. Explicit field locks must still
+        // protect an existing version when the same path is imported again.
+        items::update_metadata(
+            &f.pool,
+            incoming_row.id,
+            &items::MediaItemUpdate {
+                locked_fields: Some(json!(["MediaStreams", "Chapters"])),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        incoming["MediaSources"][0]["MediaStreams"][0]["Width"] = json!(1920);
+        incoming["MediaSources"][0]["RunTimeTicks"] = json!(29_000_000_000_i64);
+        incoming["Chapters"][0]["Name"] = json!("Replacement");
+        // The seeded locked owner has no series or season. The path match
+        // reimports the file alone, without associating unrelated parents.
+        assert_eq!(incoming_row.series_id, None);
+        assert_eq!(incoming_row.season_id, None);
+        let job = f.run_episodes(vec![incoming]).await;
+        assert_eq!(job["Failed"], 0, "{job}");
+        assert_eq!(job["Imported"], 1, "{job}");
+        assert_eq!(job["Skipped"], 2, "{job}");
+        let protected = f.episode_at(library, 1).await;
+        assert_eq!(protected.id, incoming_row.id);
+        assert_eq!(protected.entity_id, locked_entity_id);
+        assert_eq!(protected.media_streams, incoming_row.media_streams);
+        assert_eq!(protected.media_sources, incoming_row.media_sources);
+        assert_eq!(protected.run_time_ticks, incoming_row.run_time_ticks);
+        assert_eq!(protected.chapters, incoming_row.chapters);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7447,7 +7680,7 @@ async fn migration_season_ranks_only_matches_in_the_same_series() -> anyhow::Res
 #[ignore = "requires PostgreSQL"]
 async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Result<()> {
     use crate::common::{empty_media_insert, insert_test_library};
-    use emby_db::repo::libraries;
+    use emby_db::repo::{items, libraries};
 
     let pool = test_pool().await;
     let suffix = Uuid::new_v4();
@@ -7481,6 +7714,51 @@ async fn migration_duplicate_path_rolls_back_provider_attachment() -> anyhow::Re
     .fetch_one(&pool)
     .await?;
     assert_eq!(counts, (2, 2, 2, 2));
+
+    // UniqueId is the NFO alias of ProviderIds. Preserve both the canonical
+    // binding and the playback identity while importing an unlocked title.
+    let local = items::MediaItemUpdate {
+        locked_fields: Some(json!(["UniqueId"])),
+        ..Default::default()
+    };
+    items::update_metadata(&pool, first.version_id, &local).await?;
+    let identity = migrated_identity(&pool, first.entity_id).await?;
+    let mut incoming = items::MediaItemUpdate {
+        provider_ids: Some(row.provider_ids.clone()),
+        name: Some("Imported title".into()),
+        locked_fields: Some(json!([])),
+        ..Default::default()
+    };
+    incoming
+        .apply_imported(&pool, first.version_id, None, None, false)
+        .await?;
+    assert_eq!(migrated_identity(&pool, first.entity_id).await?, identity);
+    let current = items::get_by_id(&pool, first.version_id).await?.unwrap();
+    assert_eq!(current.name, "Imported title");
+    assert_eq!(current.locked_fields, json!(["UniqueId"]));
+
+    // A match to the second movie must not move the locked file to that owner.
+    incoming.provider_ids = Some(json!({"Imdb": format!("tt{suffix}")}));
+    let preserved = incoming
+        .apply_imported(&pool, first.version_id, None, None, false)
+        .await?;
+    assert!(preserved.preserved_locked_target);
+    let current = items::get_by_id(&pool, first.version_id).await?.unwrap();
+    assert_eq!(current.entity_id, first.entity_id);
+    assert_eq!(current.locked_fields, json!(["UniqueId"]));
+
+    // A new path can join the movie, but cannot add the TVDB alias either.
+    row.path = Some(format!("/{suffix}/three.mkv"));
+    let attached = row.insert_migrated_with_status(&pool).await?;
+    assert_eq!(attached.entity_id, first.entity_id);
+    assert_ne!(attached.version_id, first.version_id);
+    assert_eq!(migrated_identity(&pool, first.entity_id).await?, identity);
+    let alias: Option<i64> =
+        sqlx::query_scalar("SELECT content_id FROM content_keys WHERE data_key=$1")
+            .bind(format!("movie:tvdb:{suffix}"))
+            .fetch_optional(&pool)
+            .await?;
+    assert_eq!(alias, None);
     libraries::delete(&pool, library).await?;
     Ok(())
 }

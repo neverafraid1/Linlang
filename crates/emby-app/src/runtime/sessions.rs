@@ -7,6 +7,7 @@ pub(super) struct TimedSession {
 
 #[derive(Clone)]
 pub struct SessionRegistry {
+    pub(crate) streams: crate::streaming::StreamSlots,
     pub(super) sessions: Arc<DashMap<String, TimedSession>>,
     pub(super) api_key_sessions: Arc<DashMap<(String, String), TimedSession>>,
     pub(super) token_loads: Arc<emby_core::concurrency::KeyedAsyncLocks<([u8; 32], String)>>,

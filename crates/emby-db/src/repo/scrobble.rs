@@ -88,7 +88,6 @@ query_result! {
     #[derive(Debug, Clone)]
     pub struct SyncableMovieRow {
         pub version_id: i64,
-        pub library_id: i64,
         pub content_id: i64,
         pub name: String,
         pub production_year: Option<i32>,
@@ -97,7 +96,6 @@ query_result! {
         pub played: bool,
         pub play_count: i32,
         pub last_played_date: Option<DateTime<Utc>>,
-        pub playback_position_ticks: i64,
         pub playback_position_updated_at: Option<DateTime<Utc>>,
     }
 
@@ -126,22 +124,16 @@ query_result! {
     #[derive(Debug, Clone)]
     pub struct SyncableEpisodeRow {
         pub version_id: i64,
-        pub library_id: i64,
         pub content_id: i64,
-        pub name: String,
         pub season_number: Option<i32>,
         pub episode_number: Option<i32>,
         pub episode_end_number: Option<i32>,
         pub media_path: Option<String>,
-        pub series_name: Option<String>,
-        pub series_year: Option<i32>,
         pub series_provider_ids: Option<JsonValue>,
         pub episode_provider_ids: JsonValue,
         pub run_time_ticks: Option<i64>,
         pub played: bool,
-        pub play_count: i32,
         pub last_played_date: Option<DateTime<Utc>>,
-        pub playback_position_ticks: i64,
         pub playback_position_updated_at: Option<DateTime<Utc>>,
     }
 
@@ -153,9 +145,6 @@ query_result! {
     /// Deduplicated local series candidate (e.g. Trakt Collection diff).
     #[derive(Debug, Clone)]
     pub struct SyncableSeriesRow {
-        pub version_id: i64,
-        pub library_id: i64,
-        pub content_id: i64,
         pub name: String,
         pub production_year: Option<i32>,
         pub provider_ids: JsonValue,
@@ -220,11 +209,15 @@ query_result! {
 
 // Read options and exclusions from one statement snapshot. Mixing a binding
 // from an older revision with a later scope could send a now excluded title.
-fn accounts() -> sea_orm::Select<UserScrobbleAccounts> {
-    UserScrobbleAccounts::find().column_as(Expr::cust(
+fn exclusion_ids() -> Expr {
+    Expr::cust(
         "ARRAY(SELECT x.library_id FROM scrobble_excluded_libraries x
           WHERE x.user_id=user_scrobble_accounts.user_id AND x.provider=user_scrobble_accounts.provider
-          ORDER BY x.library_id)"),"excluded_library_ids")
+          ORDER BY x.library_id)")
+}
+
+fn accounts() -> sea_orm::Select<UserScrobbleAccounts> {
+    UserScrobbleAccounts::find().column_as(exclusion_ids(), "excluded_library_ids")
 }
 
 async fn excluded_libraries(
@@ -277,10 +270,14 @@ fn account_model_to_row(
     }
 }
 
-fn active_account_condition() -> Condition {
-    Condition::all()
-        .add(AccCol::Enabled.eq(true))
-        .add(super::users::active_user())
+fn active_accounts() -> sea_orm::Select<UserScrobbleAccounts> {
+    UserScrobbleAccounts::find()
+        .select_only()
+        .join(JoinType::InnerJoin, AccRel::Users.def())
+        .filter(AccCol::Enabled.eq(true))
+        .filter(super::users::active_user())
+        .order_by_asc(AccCol::UserId)
+        .order_by_asc(AccCol::Provider)
 }
 
 pub async fn get(
@@ -339,52 +336,72 @@ pub async fn request_credentials(
         .map_err(orm_err)
 }
 
-/// Lists all enabled accounts whose owning Linlang user is NOT disabled.
-pub async fn list_enabled_active(pool: &PgPool) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    active_accounts(pool, Condition::all()).await
+query_result! {
+    pub struct DeliveryPolicy {
+        pub user_id: Uuid,
+        pub provider: String,
+        pub binding_version: i64,
+        pub scrobble_enabled: bool,
+        pub sync_manual_playstate: bool,
+        pub sync_favorites: bool,
+        pub excluded_library_ids: Vec<i64>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct DeliveryPolicyQueryRow;
 }
 
-pub async fn list_enabled_active_by_user(
+/// Cache delivery policy and exclusions from one snapshot, without reading
+/// OAuth tokens or potentially large synchronization cursors.
+pub async fn delivery_policies(
     pool: &PgPool,
-    user_id: Uuid,
-) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    active_accounts(pool, Condition::all().add(AccCol::UserId.eq(user_id))).await
-}
-
-async fn active_accounts(pool: &PgPool, scope: Condition) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    let rows = accounts()
-        .join(JoinType::InnerJoin, AccRel::Users.def())
-        .filter(active_account_condition())
-        .filter(scope)
-        .order_by_asc(AccCol::UserId)
-        .order_by_asc(AccCol::Provider)
-        .into_model::<AccountSnapshot>()
+    user_id: Option<Uuid>,
+) -> DbResult<Vec<DeliveryPolicy>> {
+    let mut query = active_accounts();
+    if let Some(id) = user_id {
+        query = query.filter(AccCol::UserId.eq(id));
+    }
+    query
+        .columns([
+            AccCol::UserId,
+            AccCol::Provider,
+            AccCol::BindingVersion,
+            AccCol::ScrobbleEnabled,
+            AccCol::SyncManualPlaystate,
+            AccCol::SyncFavorites,
+        ])
+        .column_as(exclusion_ids(), "excluded_library_ids")
+        .into_model::<DeliveryPolicyQueryRow>()
         .all(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(rows.into_iter().map(account_model_to_row).collect())
+        .map(|rows| rows.into_iter().map(Into::into).collect())
+        .map_err(orm_err)
 }
 
-pub async fn list_active_user_ids(pool: &PgPool) -> DbResult<Vec<Uuid>> {
-    let db = orm_db(pool);
-    UserScrobbleAccounts::find()
-        .join(JoinType::InnerJoin, AccRel::Users.def())
-        .filter(active_account_condition())
-        .select_only()
-        .column(AccCol::UserId)
-        .distinct()
-        .into_tuple::<Uuid>()
-        .all(&db)
+/// The worker reloads the live account after claiming its sync slot. Dispatch
+/// needs only its identity and the binding that owns any pending retries.
+pub async fn library_import_bindings(pool: &PgPool) -> DbResult<Vec<(Uuid, String, i64)>> {
+    active_accounts()
+        .filter(
+            Condition::any()
+                .add(AccCol::ImportWatchedEnabled.eq(true))
+                .add(AccCol::ImportPlaybackProgress.eq(true)),
+        )
+        .columns([AccCol::UserId, AccCol::Provider, AccCol::BindingVersion])
+        .into_tuple::<(Uuid, String, i64)>()
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)
 }
 
-/// Lists all enabled accounts for a specific provider whose owning Linlang user is NOT disabled.
-pub async fn list_enabled_active_by_provider(
-    pool: &PgPool,
-    provider: &str,
-) -> DbResult<Vec<UserScrobbleAccountRow>> {
-    active_accounts(pool, Condition::all().add(AccCol::Provider.eq(provider))).await
+pub async fn list_active_user_ids(pool: &PgPool, provider: &str) -> DbResult<Vec<Uuid>> {
+    active_accounts()
+        .filter(AccCol::Provider.eq(provider))
+        .column(AccCol::UserId)
+        .into_tuple::<Uuid>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
 }
 
 /// Inserts or updates OAuth tokens on initial connect or re-authorization.
@@ -899,7 +916,6 @@ pub async fn list_syncable_movies(
         .select_only()
         .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
         .column_as(VerCol::Id, "version_id")
-        .column(EntCol::LibraryId)
         .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
@@ -914,10 +930,6 @@ pub async fn list_syncable_movies(
             "play_count",
         )
         .column(UidCol::LastPlayedDate)
-        .column_as(
-            Expr::cust("COALESCE(user_item_data.playback_position_ticks, 0)"),
-            "playback_position_ticks",
-        )
         .column(UidCol::PlaybackPositionUpdatedAt);
 
     attach_primary_version_and_user_data_joins(&mut select, user_id);
@@ -974,9 +986,7 @@ pub async fn list_syncable_episodes(
         .select_only()
         .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
         .column_as(VerCol::Id, "version_id")
-        .column(EntCol::LibraryId)
         .column_as(EntCol::ContentId, "content_id")
-        .column(EntCol::Name)
         .column_as(
             Expr::col((MediaEntities, Catalog::ParentIndexNumber)),
             "season_number",
@@ -984,11 +994,6 @@ pub async fn list_syncable_episodes(
         .column_as(EntCol::IndexNumber, "episode_number")
         .column_as(Expr::cust(EPISODE_END_NUMBER_SQL), "episode_end_number")
         .column_as(VerCol::Path, "media_path")
-        .column_as(Expr::col((se.clone(), EntCol::Name)), "series_name")
-        .column_as(
-            Expr::col((se.clone(), EntCol::ProductionYear)),
-            "series_year",
-        )
         .column_as(
             Expr::col((se.clone(), Catalog::ProviderIds)),
             "series_provider_ids",
@@ -1002,15 +1007,7 @@ pub async fn list_syncable_episodes(
             Expr::cust("COALESCE(user_item_data.played, FALSE)"),
             "played",
         )
-        .column_as(
-            Expr::cust("COALESCE(user_item_data.play_count, 0)"),
-            "play_count",
-        )
         .column(UidCol::LastPlayedDate)
-        .column_as(
-            Expr::cust("COALESCE(user_item_data.playback_position_ticks, 0)"),
-            "playback_position_ticks",
-        )
         .column(UidCol::PlaybackPositionUpdatedAt);
 
     attach_primary_version_and_user_data_joins(&mut select, user_id);
@@ -1037,7 +1034,8 @@ pub async fn list_syncable_episodes(
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
-/// Lists deduplicated local series accessible to `user_id` (used for Trakt Collection export).
+/// Trakt Collection only consumes identity and display fields. The catalog
+/// scope requires a primary version and its composite FK guarantees ownership.
 pub async fn list_syncable_series(
     pool: &PgPool,
     effective_library_ids: &[i64],
@@ -1047,24 +1045,12 @@ pub async fn list_syncable_series(
         return Ok(Vec::new());
     }
     let db = orm_db(pool);
-    let mut select = MediaEntities::find()
+    let select = MediaEntities::find()
         .select_only()
         .distinct_on([(EntCol::ContentId.entity_name(), EntCol::ContentId)])
-        .column_as(VerCol::Id, "version_id")
-        .column(EntCol::LibraryId)
-        .column_as(EntCol::ContentId, "content_id")
         .column(EntCol::Name)
         .column(EntCol::ProductionYear)
         .expr(Expr::col((MediaEntities, Catalog::ProviderIds)));
-
-    QueryTrait::query(&mut select).join(
-        JoinType::InnerJoin,
-        MediaVersions,
-        Expr::col((VerCol::Id.entity_name(), VerCol::Id)).equals((
-            EntCol::PrimaryVersionId.entity_name(),
-            EntCol::PrimaryVersionId,
-        )),
-    );
 
     let select = apply_syncable_entity_filters(
         select,

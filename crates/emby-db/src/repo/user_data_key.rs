@@ -17,7 +17,7 @@ use crate::{
     },
     orm::{col_eq_any, fetch_all, fetch_rows, orm_db, orm_err},
 };
-pub(crate) use identity::{allocate, for_insert};
+pub(crate) use identity::{allocate, for_insert, for_scan_batch};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QuerySelect, Statement,
@@ -1308,39 +1308,39 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
     let forbidden: HashSet<_> = extra.forbidden_source_keys.iter().copied().collect();
     let corrected: HashSet<_> = extra.reidentify_entity_ids.iter().copied().collect();
     let repointed: HashSet<_> = extra.repointed_descendant_ids.iter().copied().collect();
-    let mut assignments = HashMap::new();
-    let mut changed = Vec::new();
-    let mut merge = Vec::new();
+    let mut mergeable = Vec::with_capacity(rows.len());
     for (row, aliases) in rows.iter().zip(&candidates) {
         let action = if corrected.contains(&row.id) {
             KeySyncMode::Reidentify
         } else {
             mode
         };
-        let provisional = !identities.known(row.content_id);
-        let keys: Vec<_> = aliases.confirmed().collect();
-        let id = identities
-            .resolve(
-                tx,
-                &row.media_type,
-                Some(row.content_id),
-                &keys,
-                action,
-                &forbidden,
-            )
-            .await?;
+        mergeable.push(
+            action == KeySyncMode::Enrich
+                && !forbidden.contains(&row.content_id)
+                && (!identities.known(row.content_id) || repointed.contains(&row.id)),
+        );
+        identities.plan(
+            &row.media_type,
+            Some(row.content_id),
+            &aliases.confirmed().collect::<Vec<_>>(),
+            action,
+            &forbidden,
+        );
+    }
+    let owners = identities.publish(tx).await?;
+    let mut assignments = HashMap::new();
+    let mut changed = Vec::new();
+    let mut merge = Vec::new();
+    for ((row, id), can_merge) in rows.iter().zip(owners).zip(mergeable) {
         assignments.insert(row.id, id);
         if id != row.content_id {
             changed.push((row.id, id));
-            if action == KeySyncMode::Enrich
-                && !forbidden.contains(&row.content_id)
-                && (provisional || repointed.contains(&row.id))
-            {
+            if can_merge {
                 merge.push((row.content_id, id));
             }
         }
     }
-    identities.publish(tx).await?;
     if mode == KeySyncMode::Enrich {
         for &(source, target) in &extra.absorbed_source_keys {
             if !forbidden.contains(&source)

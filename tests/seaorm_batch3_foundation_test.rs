@@ -50,7 +50,7 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
     item.sort_name = None;
     item.people =
         json!([{"Id": "actor-1", "Name": "小明", "Type": "Actor", "ProviderIds":{"Tmdb":"42"}}]);
-    item.extra_data = json!({"SeriesName": "故事"});
+    item.extra_data = json!({"SeriesName": "故事", "ParsedName": "Kitten"});
     let movie = items::insert(&pool, &item).await?;
     let playlist = playlists::insert(&pool, "watch", user, None).await?;
     let collection = collections::insert(&pool, "动物", Some(user), false).await?;
@@ -93,6 +93,19 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
         .await?;
     let first = search_index::backfill_search_indexes(&pool, false).await?;
     assert_eq!(counts(first), (1, 1, 1));
+    let projection: String = sqlx::query_scalar(
+        r#"SELECT split_part(replace(statement, '"', ''), ' FROM ', 1)
+           FROM pg_prepared_statements
+           WHERE statement LIKE 'SELECT %ParsedName%FROM "media_entities"%'
+             AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        projection.contains("extra_data -> 'ParsedName'"),
+        "{projection}"
+    );
+    assert_eq!(projection.matches("extra_data").count(), 1);
     assert_eq!(
         settings::get(&pool, "search_index_backfill_v1")
             .await?
@@ -130,7 +143,11 @@ async fn check_foundation(pool: PgPool) -> Result<()> {
         .await?;
     let second = search_index::backfill_search_indexes(&pool, false).await?;
     assert_eq!(counts(second), (0, 0, 0));
-    sqlx::query("UPDATE media_entities SET name = '大狗'")
+    // Non-string ParsedName must still match the JSONB source guard without
+    // contributing text to the index. Parent labels also stay out of search.
+    item.extra_data["ParsedName"] = json!(12345);
+    sqlx::query("UPDATE media_entities SET name = '大狗', extra_data = $1")
+        .bind(&item.extra_data)
         .execute(&pool)
         .await?;
     let forced = search_index::backfill_search_indexes(&pool, true).await?;

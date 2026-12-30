@@ -23,14 +23,13 @@ pub(super) async fn lock_smart_collection_sync(
 }
 
 pub fn parse_smart_collection_config(raw: &Value) -> AppResult<VirtualLibraryConfig> {
-    let config = VirtualLibraryConfig::from_persisted(raw).map_err(|_| {
-        crate::error::AppError::InternalError("Invalid persisted smart collection rule".into())
-    })?;
+    let config = VirtualLibraryConfig::from_persisted(raw)
+        .map_err(|error| crate::error::AppError::InternalError(error.to_string()))?;
     if config.mode != VirtualLibraryMode::Rules
         || config.watched_filter != VirtualWatchedFilter::Any
     {
         return Err(crate::error::AppError::InternalError(
-            "Smart collections require a global rule".into(),
+            "智能合集仅支持全局条件规则，请检查 Mode 和 WatchedFilter".into(),
         ));
     }
     Ok(config)

@@ -13,7 +13,7 @@ use crate::{
     orm::{col_eq_any, orm_err},
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
     sea_query::{Expr, Query, UnionType},
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,23 +28,50 @@ impl EntityUserDataKeys {
 }
 
 pub(crate) async fn allocate(tx: &DatabaseTransaction, media_type: &str) -> DbResult<i64> {
-    let row = content_identities::ActiveModel {
+    allocate_batch(tx, media_type, 1)
+        .await?
+        .pop()
+        .ok_or_else(|| DbError::InternalError("Missing content assignment".into()))
+}
+
+async fn allocate_batch(
+    tx: &DatabaseTransaction,
+    media_type: &str,
+    count: usize,
+) -> DbResult<Vec<i64>> {
+    let fresh = (0..count).map(|_| content_identities::ActiveModel {
         r#type: Set(media_type.to_owned()),
         ..Default::default()
+    });
+    let ids = content_identities::Entity::insert_many(fresh)
+        .exec_with_returning_keys(tx)
+        .await
+        .map_err(orm_err)?;
+    if ids.len() != count {
+        return Err(DbError::InternalError(
+            "Incomplete content identity allocation".into(),
+        ));
     }
-    .insert(tx)
-    .await
-    .map_err(orm_err)?;
-    Ok(row.id)
+    Ok(ids)
+}
+
+// Later rows in a batch can match aliases assigned to an earlier row before
+// it has a database ID. A file without aliases always receives its own slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Owner {
+    Existing(i64),
+    New(usize),
 }
 
 /// One batch (including all descendants of a TV update) sees the same set
 /// of aliases. Callers hold ordered provider scopes before locking media rows.
 #[derive(Default)]
 pub(super) struct Identities {
-    by_key: HashMap<String, i64>,
-    by_content: HashMap<i64, HashSet<String>>,
-    pending: BTreeMap<String, i64>,
+    by_key: HashMap<String, Owner>,
+    by_content: HashMap<Owner, HashSet<String>>,
+    pending: BTreeMap<String, Owner>,
+    new_types: Vec<String>,
+    assignments: Vec<Owner>,
 }
 
 impl Identities {
@@ -77,23 +104,23 @@ impl Identities {
         };
         let records = Keys::find().filter(scope).all(tx).await.map_err(orm_err)?;
         for row in records {
-            index.record(row.content_id, row.data_key);
+            index.record(Owner::Existing(row.content_id), row.data_key);
         }
         Ok(index)
     }
 
-    fn record(&mut self, id: i64, key: String) {
+    fn record(&mut self, id: Owner, key: String) {
         self.by_key.insert(key.clone(), id);
         self.by_content.entry(id).or_default().insert(key);
     }
 
     pub(super) fn known(&self, id: i64) -> bool {
-        self.by_content.contains_key(&id)
+        self.by_content.contains_key(&Owner::Existing(id))
     }
 
     // A weaker match (for example IMDb) cannot join two different TMDb
     // works. Coordinate keys include the season and episode in the value.
-    fn contradicts(&self, owner: i64, key: &str) -> bool {
+    fn contradicts(&self, owner: Owner, key: &str) -> bool {
         let mut parts = key.splitn(3, ':');
         let (Some(kind), Some(provider), Some(_)) = (parts.next(), parts.next(), parts.next())
         else {
@@ -111,36 +138,48 @@ impl Identities {
         keys: &[&str],
         mode: KeySyncMode,
         excluded: &HashSet<i64>,
-    ) -> Option<i64> {
+    ) -> Option<Owner> {
         // Prefer a positive match in provider-priority order. A correction
         // must not land back on the old work through a stale secondary ID.
         for (index, key) in keys.iter().enumerate() {
-            if let Some(&owner) = self.by_key.get(*key)
-                && !excluded.contains(&owner)
-                && !(mode == KeySyncMode::Reidentify && index != 0 && Some(owner) == current)
-                && !keys[..index]
-                    .iter()
-                    .any(|stronger| self.contradicts(owner, stronger))
+            let Some(&owner) = self.by_key.get(*key) else {
+                continue;
+            };
+            if let Owner::Existing(id) = owner
+                && (excluded.contains(&id)
+                    || (mode == KeySyncMode::Reidentify && index != 0 && Some(id) == current))
             {
-                return Some(owner);
+                continue;
             }
+            if keys[..index]
+                .iter()
+                .any(|stronger| self.contradicts(owner, stronger))
+            {
+                continue;
+            }
+            return Some(owner);
         }
-        current.filter(|&id| mode == KeySyncMode::Enrich && !self.known(id))
+        current
+            .filter(|&id| mode == KeySyncMode::Enrich && !self.known(id))
+            .map(Owner::Existing)
     }
 
-    pub(super) async fn resolve(
+    pub(super) fn plan(
         &mut self,
-        tx: &DatabaseTransaction,
         media_type: &str,
         current: Option<i64>,
         keys: &[&str],
         mode: KeySyncMode,
         excluded: &HashSet<i64>,
-    ) -> DbResult<i64> {
-        let selected = match self.choose(current, keys, mode, excluded) {
-            Some(owner) => owner,
-            None => allocate(tx, media_type).await?,
-        };
+    ) {
+        let selected = self
+            .choose(current, keys, mode, excluded)
+            .unwrap_or_else(|| {
+                let slot = self.new_types.len();
+                self.new_types.push(media_type.to_owned());
+                Owner::New(slot)
+            });
+        self.assignments.push(selected);
         for &key in keys {
             if self.by_key.contains_key(key) || self.contradicts(selected, key) {
                 continue;
@@ -148,11 +187,35 @@ impl Identities {
             self.pending.insert(key.to_owned(), selected);
             self.record(selected, key.to_owned());
         }
-        Ok(selected)
     }
 
-    pub(super) async fn publish(self, tx: &DatabaseTransaction) -> DbResult<()> {
-        publish_aliases(tx, self.pending).await
+    pub(super) async fn publish(self, tx: &DatabaseTransaction) -> DbResult<Vec<i64>> {
+        // A series edit can also change seasons and episodes. Generated IDs
+        // are interchangeable only within one type, regardless of RETURNING order.
+        let mut groups = BTreeMap::<&str, Vec<usize>>::new();
+        for (slot, kind) in self.new_types.iter().enumerate() {
+            groups.entry(kind).or_default().push(slot);
+        }
+        let mut ids = vec![0; self.new_types.len()];
+        for (kind, slots) in groups {
+            for batch in slots.chunks(u16::MAX as usize) {
+                let fresh = allocate_batch(tx, kind, batch.len()).await?;
+                for (&slot, id) in batch.iter().zip(fresh) {
+                    ids[slot] = id;
+                }
+            }
+        }
+        let resolve = |owner| match owner {
+            Owner::Existing(id) => id,
+            Owner::New(slot) => ids[slot],
+        };
+        let aliases = self
+            .pending
+            .into_iter()
+            .map(|(k, v)| (k, resolve(v)))
+            .collect();
+        publish_aliases(tx, aliases).await?;
+        Ok(self.assignments.into_iter().map(resolve).collect())
     }
 }
 
@@ -160,17 +223,19 @@ async fn publish_aliases(tx: &DatabaseTransaction, aliases: BTreeMap<String, i64
     if aliases.is_empty() {
         return Ok(());
     }
-    let rows = aliases
+    let mut rows = aliases
         .into_iter()
         .map(|(key, owner)| content_keys::ActiveModel {
             data_key: Set(key),
             content_id: Set(owner),
         });
     // Never overwrite or silently drop a concurrently claimed alias.
-    Keys::insert_many(rows)
-        .exec_without_returning(tx)
-        .await
-        .map_err(orm_err)?;
+    while rows.len() > 0 {
+        Keys::insert_many(rows.by_ref().take(u16::MAX as usize / 2))
+            .exec_without_returning(tx)
+            .await
+            .map_err(orm_err)?;
+    }
     Ok(())
 }
 
@@ -206,19 +271,7 @@ pub(super) async fn resolve_deferred(
     for (kind, keys) in missing {
         // Each alias INSERT below uses two bind parameters per row.
         for batch in keys.chunks(u16::MAX as usize / 2) {
-            let fresh = batch.iter().map(|_| content_identities::ActiveModel {
-                r#type: Set(kind.to_owned()),
-                ..Default::default()
-            });
-            let ids = content_identities::Entity::insert_many(fresh)
-                .exec_with_returning_keys(tx)
-                .await
-                .map_err(orm_err)?;
-            if ids.len() != batch.len() {
-                return Err(DbError::InternalError(
-                    "Incomplete content identity allocation".into(),
-                ));
-            }
+            let ids = allocate_batch(tx, kind, batch.len()).await?;
             let rows = batch.iter().cloned().zip(ids).collect::<BTreeMap<_, _>>();
             owners.extend(rows.iter().map(|(k, id)| (k.clone(), *id)));
             publish_aliases(tx, rows).await?;
@@ -232,24 +285,37 @@ pub(crate) async fn for_insert(
     media_type: &str,
     aliases: &EntityUserDataKeys,
 ) -> DbResult<i64> {
-    let keys: Vec<_> = aliases.confirmed().collect();
+    for_scan_batch(tx, media_type, std::slice::from_ref(aliases))
+        .await?
+        .pop()
+        .ok_or_else(|| DbError::InternalError("Missing content assignment".into()))
+}
+
+pub(crate) async fn for_scan_batch(
+    tx: &DatabaseTransaction,
+    media_type: &str,
+    aliases: &[EntityUserDataKeys],
+) -> DbResult<Vec<i64>> {
+    let keys = aliases
+        .iter()
+        .flat_map(EntityUserDataKeys::confirmed)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
     if keys.is_empty() {
-        return allocate(tx, media_type).await;
+        return allocate_batch(tx, media_type, aliases.len()).await;
     }
-    let mut index =
-        Identities::load(tx, vec![], keys.iter().map(|k| k.to_string()).collect()).await?;
-    let owner = index
-        .resolve(
-            tx,
+    let mut index = Identities::load(tx, vec![], keys).await?;
+    let excluded = HashSet::new();
+    for row in aliases {
+        index.plan(
             media_type,
             None,
-            &keys,
+            &row.confirmed().collect::<Vec<_>>(),
             KeySyncMode::Enrich,
-            &HashSet::new(),
-        )
-        .await?;
-    index.publish(tx).await?;
-    Ok(owner)
+            &excluded,
+        );
+    }
+    index.publish(tx).await
 }
 
 pub(super) fn validate_merge(old: &[i64], new: &[i64]) -> DbResult<Vec<(i64, i64)>> {
@@ -286,18 +352,18 @@ mod tests {
         let keys = ["movie:tmdb:10", "movie:imdb:tt10"];
         assert_eq!(
             index.choose(Some(1), &keys, KeySyncMode::Enrich, &excluded),
-            Some(1)
+            Some(Owner::Existing(1))
         );
-        index.record(1, keys[1].into());
+        index.record(Owner::Existing(1), keys[1].into());
         assert_eq!(
             index.choose(None, &keys, KeySyncMode::Enrich, &excluded),
-            Some(1)
+            Some(Owner::Existing(1))
         );
         assert_eq!(
             index.choose(Some(1), &keys, KeySyncMode::Reidentify, &excluded),
             None
         );
-        index.record(1, keys[0].into());
+        index.record(Owner::Existing(1), keys[0].into());
         assert_eq!(
             index.choose(
                 None,
@@ -315,6 +381,39 @@ mod tests {
             index.choose(Some(1), &[], KeySyncMode::Reidentify, &excluded),
             None
         );
+    }
+
+    #[test]
+    fn scan_shares_confirmed_aliases_but_keeps_unknown_and_conflicting_files_separate() {
+        let mut index = Identities::default();
+        let excluded = HashSet::new();
+        index.record(Owner::Existing(42), "movie:tmdb:42".into());
+        for keys in [
+            &[][..],
+            &["movie:tmdb:1", "movie:imdb:tt1"],
+            &["movie:imdb:tt1"],
+            &["movie:tmdb:42", "movie:imdb:tt42"],
+            &["movie:tmdb:2", "movie:imdb:tt1"],
+            &["movie:imdb:tt42"],
+            &[],
+        ] {
+            index.plan("Movie", None, keys, KeySyncMode::Enrich, &excluded);
+        }
+        assert_eq!(
+            index.assignments,
+            [
+                Owner::New(0),
+                Owner::New(1),
+                Owner::New(1),
+                Owner::Existing(42),
+                Owner::New(2),
+                Owner::Existing(42),
+                Owner::New(3),
+            ]
+        );
+        assert_eq!(index.pending["movie:imdb:tt1"], Owner::New(1));
+        assert_eq!(index.pending["movie:tmdb:2"], Owner::New(2));
+        assert_eq!(index.new_types.len(), 4);
     }
 
     #[test]

@@ -7,7 +7,7 @@ mod recovery;
 pub mod source;
 
 use emby_core::concurrency::wait_for_shutdown;
-use emby_library::reconcile::{LibraryIndexer, RemovalSink, ScanChanges};
+use emby_library::reconcile::{LibraryIndexer, MountUnavailable, RemovalSink, ScanChanges};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1832,12 +1832,13 @@ async fn run_library_scan_with_sidecars(
     let protection = mount_protection
         .cloned()
         .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(MountProtectionState::new())));
+    let mut mount_failures = Vec::new();
     for library_id in targets {
         if scan_is_cancelled(&cancel_rx) {
             info!(library_id, "Library scan cancelled before starting library");
             break;
         }
-        let missing = scan_single_library(
+        let result = scan_single_library(
             state,
             library_id,
             include_active_imports,
@@ -1848,10 +1849,23 @@ async fn run_library_scan_with_sidecars(
             &protection,
             &rt,
         )
-        .await?;
-        if !missing.is_empty() && !scan_is_cancelled(&cancel_rx) {
-            recovery::rescan_missing(state, library_id, missing, &protection, &cancel_rx).await?;
+        .await;
+        let result = match result {
+            Ok(missing) if !missing.is_empty() && !scan_is_cancelled(&cancel_rx) => {
+                recovery::rescan_missing(state, library_id, missing, &protection, &cancel_rx).await
+            }
+            Ok(_) => continue,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            if !error.is::<MountUnavailable>() {
+                return Err(error);
+            }
+            mount_failures.push(error.to_string());
         }
+    }
+    if !mount_failures.is_empty() && !scan_is_cancelled(&cancel_rx) {
+        anyhow::bail!("{}", mount_failures.join("; "));
     }
     Ok(())
 }
@@ -1925,8 +1939,8 @@ async fn scan_single_library(
         scan.reconcile_dirs =
             recovery::eligible_dirs(&scan.library_paths, input.paths, &scan_targets);
     }
-    if !is_incremental_scan && !scan.indexer().mounts_healthy().await {
-        return Ok(HashSet::new());
+    if !is_incremental_scan {
+        scan.indexer().check_mounts().await?;
     }
     let result = scan
         .run(scan_targets, library_scan_guard, changed_sidecars)
@@ -2081,11 +2095,14 @@ impl LibraryScan {
         );
         let complete = self
             .finish_catalog(&scanned_paths, &mut changes, scan_had_errors)
-            .await?;
+            .await;
         drop(scanned_paths);
+        // A mount can fail after discovery or a committed deletion batch.
+        // Publish those changes even though the scan cannot be acknowledged.
         self.broadcast_changes(&mut changes);
         // Long-running provider and preview work does not use the discovery snapshot.
         drop(mutation);
+        let complete = complete?;
         if !scan_is_cancelled(&self.cancel_rx) {
             let state = self.state.clone();
             let id = lib.id;
@@ -2094,6 +2111,7 @@ impl LibraryScan {
                 .enrich(changes, has_metadata_work.then_some(metadata_work))
                 .await?;
             if complete && !scan_is_cancelled(&cancel) {
+                libraries::touch_scan(&state.db, id).await?;
                 recovery::acknowledge_scan(&state, id, original_sidecars).await?;
             }
             if !scan_had_errors {
@@ -2133,6 +2151,14 @@ impl LibraryScan {
             }
         };
 
+        // A failed traversal or deletion safeguard can bypass reconciliation's
+        // mount probe. Distinguish an offline root from a normal safety stop.
+        if reconciliation_blocked
+            && !self.is_incremental_scan
+            && !scan_is_cancelled(&self.cancel_rx)
+        {
+            self.indexer().check_mounts().await?;
+        }
         let reconciled = !reconciliation_blocked && !scan_is_cancelled(&self.cancel_rx);
         let deferred_orphan_prune =
             reconciled && state.indexing.take_tv_orphan_prune_needed(lib.id);
@@ -2163,9 +2189,6 @@ impl LibraryScan {
         // A partial scan cannot establish freshness outside its own scope.
         let complete =
             !self.is_incremental_scan && reconciled && !scan_is_cancelled(&self.cancel_rx);
-        if complete {
-            libraries::touch_scan(&state.db, lib.id).await?;
-        }
         if complete && changes.removed_count == 0 {
             with_mount_protection(&self.protection, |guard| {
                 guard

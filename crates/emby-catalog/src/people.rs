@@ -297,6 +297,7 @@ pub async fn virtual_people_page(
         let filter = query
             .is_favorite
             .map(|is_favorite| people::PeopleFavoriteFilter {
+                person_ids: Default::default(),
                 user_id,
                 is_favorite,
                 include_item_types: None,

@@ -1,6 +1,7 @@
 //! Dynamic Emby catalog reads. Build a single normalized plan for rows, IDs,
 //! and virtual-library membership so filters and representative selection agree.
 mod counts;
+pub use counts::count_rule_libraries;
 mod filters;
 mod mixed;
 pub use mixed::{MixedPage, query_mixed_items};

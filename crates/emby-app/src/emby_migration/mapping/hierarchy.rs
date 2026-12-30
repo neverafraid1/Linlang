@@ -246,7 +246,7 @@ fn build_prefetched_hierarchy_insert(
         index_number: i32_field(source_item, "IndexNumber").or(season_number),
         path,
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
-        ..build_migrated_metadata(source_item, source_server_id, name)
+        ..build_migrated_metadata(source_item, source_server_id, name, None)
     }
 }
 
@@ -570,9 +570,12 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         item_type: item_type.to_owned(),
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        people: normalized_people(source_item, source_server_id, people_cache)?
-            .unwrap_or_else(|| json!([])),
-        ..build_migrated_metadata(source_item, source_server_id, name)
+        ..build_migrated_metadata(
+            source_item,
+            source_server_id,
+            name,
+            normalized_people(source_item, source_server_id, people_cache)?,
+        )
     };
     fill_file_fields(&mut row, source_item, target_path, mappings).await?;
     let hierarchy = if item_type == "Episode" {

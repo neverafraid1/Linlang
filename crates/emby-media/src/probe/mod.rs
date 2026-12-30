@@ -15,10 +15,10 @@ use crate::{
     command::{REMOTE_IO_TIMEOUT_MICROS, supports_rw_timeout},
     strm::{RemoteProtocol, redact_media_url},
 };
-#[cfg(feature = "native-probe")]
-pub use native::probe_sync;
 #[cfg(all(test, feature = "native-probe"))]
 use native::*;
+#[cfg(feature = "native-probe")]
+pub use native::{probe_sync, probe_with_permits};
 #[cfg(feature = "native-probe")]
 use native_codec::*;
 use serde::{Deserialize, Serialize};
@@ -35,10 +35,21 @@ pub async fn probe_local(_path: &str) -> MediaResult<MediaFacts> {
 pub fn probe_sync(_input: &str, _remote: bool) -> MediaResult<MediaFacts> {
     Err(MediaError::NativeProbeUnavailable)
 }
+#[cfg(not(feature = "native-probe"))]
+pub async fn probe_with_permits(
+    _input: String,
+    _remote: bool,
+    _permits: impl Send + 'static,
+) -> MediaResult<MediaFacts> {
+    Err(MediaError::NativeProbeUnavailable)
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaFacts {
     pub container: Option<String>,
     pub size: Option<i64>,
+    #[cfg(all(test, feature = "native-probe"))]
+    #[serde(skip)]
+    bytes_read: i64,
     pub run_time_ticks: Option<i64>,
     pub bitrate: Option<i32>,
     pub tracks: Vec<Track>,
@@ -122,3 +133,6 @@ pub fn estimate_bitrate_from_size_and_ticks(size_bytes: i64, run_time_ticks: i64
 #[cfg(all(test, feature = "native-probe"))]
 #[path = "tests/native_probe.rs"]
 mod native_tests;
+#[cfg(all(test, feature = "native-probe"))]
+#[path = "tests/remote.rs"]
+mod remote_tests;

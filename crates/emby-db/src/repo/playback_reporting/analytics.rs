@@ -283,6 +283,77 @@ pub async fn query_breakdown_with_limit(
         .map_err(orm_err)
 }
 
+#[derive(Default)]
+pub struct SummaryBreakdowns {
+    pub by_client: Vec<BreakdownRow>,
+    pub by_device: Vec<BreakdownRow>,
+    pub by_method: Vec<BreakdownRow>,
+    pub by_item_type: Vec<BreakdownRow>,
+}
+
+/// Rank the four dashboard dimensions independently over the same filtered
+/// activities. The individual Emby reports still request just one dimension.
+pub async fn query_summary_breakdowns(
+    pool: &PgPool,
+    filter: &PlaybackStatsFilter,
+    limit: i64,
+) -> DbResult<SummaryBreakdowns> {
+    #[derive(FromQueryResult)]
+    struct Ranked {
+        dimension: String,
+        #[sea_orm(nested)]
+        row: super::BreakdownQueryRow,
+    }
+    let (filtered, mut values) = filtered_activity(filter)
+        .column_as(BreakdownDimension::ClientName.column_expr(), "client")
+        .column_as(BreakdownDimension::DeviceName.column_expr(), "device")
+        .column_as(BreakdownDimension::PlaybackMethod.column_expr(), "method")
+        .column_as(BreakdownDimension::ItemType.column_expr(), "kind")
+        .column_as(net_seconds(), "net_secs")
+        .into_query()
+        .build(PostgresQueryBuilder);
+    values.0.push(limit.into());
+    // All four labels are non-null. Each grouping set keeps exactly one.
+    let sql = format!(
+        r#"WITH grouped AS (
+               SELECT CASE WHEN client IS NOT NULL THEN 'client'
+                           WHEN device IS NOT NULL THEN 'device'
+                           WHEN method IS NOT NULL THEN 'method'
+                           ELSE 'kind' END AS dimension,
+                      COALESCE(client, device, method, kind) AS label,
+                      COUNT(*) AS count, SUM(net_secs) AS time_secs
+                 FROM ({filtered}) AS activities
+                GROUP BY GROUPING SETS ((client), (device), (method), (kind))
+           ), ranked AS (
+               SELECT *, ROW_NUMBER() OVER (
+                   PARTITION BY dimension ORDER BY time_secs DESC, count DESC, label
+               ) AS position
+               FROM grouped
+           )
+           SELECT dimension, label, count, time_secs
+             FROM ranked WHERE position <= ${} ORDER BY dimension, position"#,
+        values.0.len()
+    );
+    // arch-guard: allow-raw-sql(PG GROUPING SETS and window ranking share a single filtered scan across dashboard dimensions)
+    let stmt = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
+    let mut groups = SummaryBreakdowns::default();
+    for ranked in fetch_all::<Ranked>(&orm_db(pool), stmt).await? {
+        let group = match ranked.dimension.as_str() {
+            "client" => &mut groups.by_client,
+            "device" => &mut groups.by_device,
+            "method" => &mut groups.by_method,
+            "kind" => &mut groups.by_item_type,
+            _ => {
+                return Err(crate::DbError::InternalError(
+                    "Unknown playback dimension".into(),
+                ));
+            }
+        };
+        group.push(ranked.row.into());
+    }
+    Ok(groups)
+}
+
 // Build the inner SELECT with the same bound filters as every other report.
 // PostgreSQL treats a NULL LIMIT as unlimited.
 fn ranking_statement(

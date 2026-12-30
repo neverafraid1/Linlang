@@ -1,14 +1,12 @@
 use sea_orm::{DatabaseConnection, DatabaseTransaction, sea_query::UpdateStatement};
 
 use super::super::versions::{
-    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, LockedReset,
-    canonical_entity_for_version_with_options, entity_shared_elsewhere, lock_reset_source,
+    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, IdentityReset, MetadataLocks,
+    canonical_entity_for_version_with_options,
 };
 use super::*;
-use crate::repo::items::version_locks::{
-    clear_entity_provider_identity_tx, create_provisional_entity, move_presentation_to_entity,
-};
 use emby_core::media_info::ProbedMediaFields;
+use emby_core::metadata_fields::{field_locked, merged_lock_fields};
 
 async fn sync_canonical_keys_in_tx_orm(
     tx: &DatabaseTransaction,
@@ -41,10 +39,39 @@ pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> D
 }
 
 impl MediaItemUpdate {
+    fn affects_identity(&self) -> bool {
+        self.provider_ids.is_some()
+            || self.index_number.is_some()
+            || self.parent_index_number.is_some()
+    }
+
     /// Background writes must honor locks on both a direct target
     /// and a survivor selected under canonical provider locks.
     pub async fn apply_unlocked(&self, pool: &PgPool, id: i64) -> DbResult<MigrationWrite> {
         update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::Background).await
+    }
+
+    /// A title lookup must supply a trusted replacement before we may reset
+    /// the old presentation. Both changes commit together.
+    pub async fn bind_scraped(
+        &self,
+        pool: &PgPool,
+        id: i64,
+        force_title_search: bool,
+    ) -> DbResult<MigrationWrite> {
+        if !force_title_search {
+            return self.apply_unlocked(pool, id).await;
+        }
+        if self
+            .provider_ids
+            .as_ref()
+            .is_none_or(|ids| user_data_key::trusted_provider_pairs_from_json(ids).is_empty())
+        {
+            return Err(DbError::ValidationError(
+                "A title match requires a trusted provider ID".into(),
+            ));
+        }
+        update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::TitleSearch).await
     }
 
     /// Store the imported file facts with their metadata, after resolving
@@ -70,6 +97,57 @@ impl MediaItemUpdate {
         .await
     }
 
+    /// Use the locks of the owner selected under the transaction's row locks.
+    /// Incoming locks take effect after their values have been imported once.
+    fn preserve_import_fields(&mut self, local: &[String], incoming: &[String]) {
+        let locked = |name: &str| field_locked(local, name);
+        for (name, field) in [
+            ("Name", &mut self.name),
+            ("OriginalTitle", &mut self.original_title),
+            ("SortName", &mut self.sort_name),
+            ("Overview", &mut self.overview),
+            ("Tagline", &mut self.tagline),
+            ("OfficialRating", &mut self.official_rating),
+            ("Collection", &mut self.tmdb_collection_id),
+            ("Collection", &mut self.tmdb_collection_name),
+        ] {
+            if locked(name) {
+                *field = None;
+            }
+        }
+        for (name, field) in [
+            ("Cast", &mut self.people),
+            ("Genres", &mut self.genres),
+            ("Studios", &mut self.studios),
+            ("Tags", &mut self.tags),
+            ("ExternalUrls", &mut self.external_urls),
+            ("RemoteTrailers", &mut self.remote_trailers),
+            ("ProviderIds", &mut self.provider_ids),
+        ] {
+            if locked(name) {
+                *field = None;
+            }
+        }
+        if locked("ProductionYear") {
+            self.production_year = None;
+            self.clear_production_year = false;
+        }
+        if locked("CommunityRating") {
+            self.community_rating = None;
+            self.clear_community_rating = false;
+        }
+        self.premiere_date = self.premiere_date.filter(|_| !locked("PremiereDate"));
+        self.end_date = self.end_date.filter(|_| !locked("EndDate"));
+        self.index_number = self.index_number.filter(|_| !locked("IndexNumber"));
+        self.parent_index_number = self
+            .parent_index_number
+            .filter(|_| !locked("ParentIndexNumber"));
+        if let Some(JsonValue::Object(extra)) = &mut self.extra_data {
+            extra.retain(|key, _| key == "LinlangEmbyImport" || !locked(key));
+        }
+        self.locked_fields = merged_lock_fields(local, incoming);
+    }
+
     /// The final scrape patch was computed from this entity's field locks.
     /// Discard it if a concurrent edit changed the entity or its lock set.
     pub async fn apply_scraped(
@@ -91,6 +169,7 @@ impl MediaItemUpdate {
 enum MetadataSource<'a> {
     Manual,
     Background,
+    TitleSearch,
     Scrape(&'a crate::models::MediaItemRow),
     Import {
         media: Option<&'a ProbedMediaFields>,
@@ -104,15 +183,24 @@ async fn write_version_fields(
     id: i64,
     runtime: Option<i64>,
     source: MetadataSource<'_>,
+    local: &[String],
 ) -> DbResult<()> {
     let mut update = Query::update();
     update.table(MediaVersions).and_where(VerCol::Id.eq(id));
+    // Duration, streams and the embedded playback source describe the same
+    // file. Keep them consistent even when the shared metadata is locked.
+    let protect_media = ["Runtime", "MediaSources", "MediaStreams"]
+        .iter()
+        .any(|field| field_locked(local, field));
     if let MetadataSource::Import {
         media: Some(media), ..
     } = source
+        && !protect_media
     {
         streams::set_media_info(tx, id, &mut update, media, None).await?;
-    } else if let Some(ticks) = runtime {
+    } else if let Some(ticks) = runtime
+        && !protect_media
+    {
         // Compare the effective value enforced by set_version_runtime. A
         // metadata hint must not touch the version when its source owns this field.
         update.value(
@@ -127,6 +215,7 @@ async fn write_version_fields(
         chapters: Some(entries),
         ..
     } = source
+        && !field_locked(local, "Chapters")
     {
         chapters::set_chapters(
             &mut update,
@@ -148,16 +237,24 @@ async fn update_metadata_with_status(
     row: &MediaItemUpdate,
     source: MetadataSource<'_>,
 ) -> DbResult<MigrationWrite> {
-    let abort_if_source_locked = !matches!(source, MetadataSource::Manual);
+    let locks = match source {
+        MetadataSource::Manual => MetadataLocks::ManualEdit,
+        MetadataSource::Import { .. } => MetadataLocks::Import,
+        _ => MetadataLocks::RespectItem,
+    };
+    let incoming = match (locks, &row.locked_fields) {
+        (MetadataLocks::Import, Some(fields)) => decode_locked_fields(fields)?,
+        _ => Vec::new(),
+    };
     let observed = match source {
         MetadataSource::Scrape(row) => Some(row),
         _ => None,
     };
     let provider_ids_obj = row.provider_ids.as_ref();
-    let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
-    let will_sync_key = provider_ids_obj.is_some()
-        || row.index_number.is_some()
-        || row.parent_index_number.is_some();
+    let title_search = matches!(source, MetadataSource::TitleSearch);
+    let replace_provider_ids =
+        (row.replace_provider_ids || title_search) && provider_ids_obj.is_some();
+    let will_sync_key = row.affects_identity();
 
     for _attempt in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
@@ -169,8 +266,13 @@ async fn update_metadata_with_status(
                 replace_provider_ids,
                 write_provider_bindings: true,
                 will_sync_key,
-                abort_if_source_locked,
-                ..Default::default()
+                locks,
+                reset: if title_search {
+                    IdentityReset::TitleSearch
+                } else {
+                    IdentityReset::None
+                },
+                expected_target: None,
             },
         )
         .await?
@@ -180,7 +282,7 @@ async fn update_metadata_with_status(
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
             }
-            CanonicalResolution::SourceLocked(entity_id) => {
+            CanonicalResolution::SourceLocked(entity_id, local) => {
                 // LockData protects shared metadata. A physical file may still
                 // receive its own tracks and chapters, never those of a sibling.
                 if matches!(
@@ -190,7 +292,7 @@ async fn update_metadata_with_status(
                         ..
                     }
                 ) {
-                    write_version_fields(&transaction, id, None, source).await?;
+                    write_version_fields(&transaction, id, None, source, &local).await?;
                     transaction.commit().await.map_err(orm_err)?;
                 } else {
                     transaction.rollback().await.map_err(orm_err)?;
@@ -201,6 +303,15 @@ async fn update_metadata_with_status(
         let entity_id = canonical.entity_id;
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
+        let local = &canonical.import_locks;
+        let mut filtered;
+        let row = if local.is_empty() {
+            row
+        } else {
+            filtered = row.clone();
+            filtered.preserve_import_fields(local, &incoming);
+            &filtered
+        };
         if !preserved_locked_target
             && !write_current_metadata(
                 &transaction,
@@ -216,7 +327,12 @@ async fn update_metadata_with_status(
             return Ok(MigrationWrite::preserved(id, entity_id));
         }
 
-        if will_sync_key || canonical.key_sync_extra.has_pending_work() {
+        // Resolve with the full candidate scope, then sync only identities
+        // that survived the owner's field locks.
+        if row.affects_identity()
+            || canonical.redirected_to_existing_entity
+            || canonical.key_sync_extra.has_pending_work()
+        {
             sync_canonical_keys_in_tx_orm(&transaction, &canonical, replace_provider_ids).await?;
         }
 
@@ -226,6 +342,7 @@ async fn update_metadata_with_status(
                 canonical.version_id,
                 row.run_time_ticks,
                 source,
+                local,
             )
             .await?;
         }
@@ -235,6 +352,11 @@ async fn update_metadata_with_status(
             entity_id,
             created: false,
             preserved_locked_target,
+            artwork: if preserved_locked_target || field_locked(local, "Images") {
+                MigrationArtwork::Preserve
+            } else {
+                MigrationArtwork::Import
+            },
         });
     }
 
@@ -399,7 +521,7 @@ pub(super) async fn write_current_metadata(
 }
 
 /// Atomically apply manual remote-search identification in ONE transaction:
-/// verifies `is_locked = FALSE`, resets the source entity (+ unlocked Series
+/// verifies the source has neither item nor field locks, resets it (+ unlocked Series
 /// descendants & `remote_episode_catalog` when identifying a Series), binds or
 /// redirects onto the newly chosen `provider_ids`, and synchronizes
 /// `user_data_key` without leaking old source state.
@@ -429,8 +551,8 @@ pub async fn apply_manual_identification(
                 write_provider_bindings: true,
                 will_sync_key: true,
                 expected_target: None,
-                abort_if_source_locked: true,
-                reset_before_identify: true,
+                locks: MetadataLocks::RespectItem,
+                reset: IdentityReset::Manual,
             },
         )
         .await?
@@ -440,7 +562,7 @@ pub async fn apply_manual_identification(
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
             }
-            CanonicalResolution::SourceLocked(_) => {
+            CanonicalResolution::SourceLocked(..) => {
                 transaction.rollback().await.map_err(orm_err)?;
                 return Ok(None);
             }
@@ -448,8 +570,20 @@ pub async fn apply_manual_identification(
 
         let entity_id = canonical.entity_id;
         if !(canonical.redirected_to_existing_entity && canonical.target_is_locked) {
+            // The selection ends the previous identity's scrape history, even
+            // if the process exits before the background refresh starts.
             let update = Query::update()
                 .table(MediaEntities)
+                .value(EntCol::ScrapeStatus, None::<String>)
+                .value(EntCol::ScrapeError, None::<String>)
+                .value(
+                    EntCol::ScrapeAttemptedAt,
+                    None::<chrono::DateTime<chrono::Utc>>,
+                )
+                .value(
+                    EntCol::ScrapeNextRetryAt,
+                    None::<chrono::DateTime<chrono::Utc>>,
+                )
                 .value(EntCol::DateModified, Expr::current_timestamp())
                 .and_where(EntCol::Id.eq(entity_id))
                 .take();
@@ -470,64 +604,58 @@ pub async fn apply_manual_identification(
     ))
 }
 
-/// Clear a version presentation's scraped provider identity before an
-/// intentional title-based re-identification.
-///
-/// Metadata entities may be shared by multiple physical presentations. In
-/// that case detach only the current presentation first, so repairing one
-/// scanner grouping cannot erase another directory's trusted identity.
+/// Explicitly forget the presentation's identity. A title lookup uses
+/// `bind_scraped` instead so its reset and binding commit together.
 pub async fn reset_provider_identity_for_version(pool: &PgPool, id: i64) -> DbResult<bool> {
-    let LockedReset {
-        transaction,
-        presentation_id,
-        mut entity_id,
-        descendant_ids,
-    } = lock_reset_source(&orm_db(pool), id).await?;
-    let (extra_data, production_year, locked) = MediaEntities::find_by_id(entity_id)
-        .select_only()
-        .columns([EntCol::ExtraData, EntCol::ProductionYear, EntCol::IsLocked])
-        .into_tuple::<(JsonValue, Option<i32>, bool)>()
-        .one(&transaction)
-        .await
-        .map_err(orm_err)?
-        .ok_or_else(|| orm_err(DbErr::RecordNotFound("reset source".into())))?;
+    let reset = MediaItemUpdate {
+        provider_ids: Some(serde_json::json!({})),
+        ..Default::default()
+    };
+    let result =
+        update_metadata_with_status(&orm_db(pool), id, &reset, MetadataSource::TitleSearch).await?;
+    Ok(!result.preserved_locked_target)
+}
 
-    if locked {
-        transaction.commit().await.map_err(orm_err)?;
-        return Ok(false);
-    }
-    if entity_shared_elsewhere(&transaction, entity_id, presentation_id).await? {
-        let provisional_entity_id = create_provisional_entity(&transaction, entity_id).await?;
-        let update = Query::update()
-            .table(MediaEntities)
-            .value(EntCol::ExtraData, extra_data)
-            .value(EntCol::ProductionYear, production_year)
-            .value(EntCol::DateModified, Expr::current_timestamp())
-            .and_where(EntCol::Id.eq(provisional_entity_id))
-            .take();
-        transaction.execute(&update).await.map_err(orm_err)?;
-        let _ = move_presentation_to_entity(
-            &transaction,
-            presentation_id,
-            entity_id,
-            provisional_entity_id,
-        )
-        .await?;
-        entity_id = provisional_entity_id;
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-    clear_entity_provider_identity_tx(&transaction, entity_id).await?;
-    let mut entities_to_sync = vec![entity_id];
-    entities_to_sync.extend(descendant_ids);
-    entities_to_sync.sort_unstable();
-    entities_to_sync.dedup();
-    sync_locked_entities_user_data_keys_orm(
-        &transaction,
-        &entities_to_sync,
-        &KeySyncExtra::default(),
-        KeySyncMode::Reidentify,
-    )
-    .await?;
-    transaction.commit().await.map_err(orm_err)?;
-    Ok(true)
+    #[test]
+    fn import_keeps_locked_sort_and_extra_fields_in_sync() {
+        let mut update = MediaItemUpdate {
+            sort_name: Some("New sort".into()),
+            genres: Some(json!([])),
+            overview: Some("New overview".into()),
+            production_year: Some(2026),
+            clear_production_year: true,
+            extra_data: Some(json!({
+                "ForcedSortName":"New sort", "ProductionLocations":["New location"],
+                "Status":"Returning", "LinlangEmbyImport":{"ItemId":"source"}
+            })),
+            ..Default::default()
+        };
+        let fields = ["SortTitle", "Country", "Genre", "Year", "Unrecognized"].map(String::from);
+        update.preserve_import_fields(&fields, &["Genres".into(), "Overview".into()]);
+        assert_eq!(update.sort_name, None);
+        assert_eq!(update.genres, None);
+        assert_eq!(update.production_year, None);
+        assert!(!update.clear_production_year);
+        assert_eq!(update.overview.as_deref(), Some("New overview"));
+        assert_eq!(
+            update.extra_data,
+            Some(json!({"Status":"Returning", "LinlangEmbyImport":{"ItemId":"source"}}))
+        );
+        assert_eq!(
+            update.locked_fields,
+            Some(json!([
+                "SortTitle",
+                "Country",
+                "Genre",
+                "Year",
+                "Unrecognized",
+                "Overview"
+            ]))
+        );
+    }
 }

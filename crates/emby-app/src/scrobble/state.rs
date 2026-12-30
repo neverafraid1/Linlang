@@ -4,7 +4,7 @@ use crate::error::AppResult;
 use chrono::Utc;
 use dashmap::DashMap;
 use emby_core::concurrency::InflightClaimSet;
-use emby_db::models::UserScrobbleAccountRow;
+use emby_db::repo::scrobble::DeliveryPolicy;
 pub use emby_dto::admin::ScrobbleLogEntry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex as StdMutex;
@@ -48,7 +48,7 @@ impl CachedAccountPolicy {
         }
     }
 
-    fn from_row(row: &UserScrobbleAccountRow) -> Option<Self> {
+    fn from_row(row: &DeliveryPolicy) -> Option<Self> {
         let provider = ScrobbleProvider::parse(&row.provider)?;
         Some(Self {
             user_id: row.user_id,
@@ -190,10 +190,7 @@ impl ScrobbleState {
         use emby_db::repo::scrobble;
         loop {
             let observed = self.accounts.read().await.revision;
-            let rows = match user {
-                Some(id) => scrobble::list_enabled_active_by_user(&state.db, id).await?,
-                None => scrobble::list_enabled_active(&state.db).await?,
-            };
+            let rows = scrobble::delivery_policies(&state.db, user).await?;
             let mut next = HashMap::<_, Vec<_>>::new();
             for row in rows {
                 let policy = CachedAccountPolicy::from_row(&row).ok_or_else(|| {

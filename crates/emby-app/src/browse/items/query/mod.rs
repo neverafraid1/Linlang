@@ -20,7 +20,6 @@ use sha2::Digest;
 
 use uuid::Uuid;
 
-use super::dto::row_to_dto_with_server_id;
 use super::hierarchy::{
     BoxSetBrowseFilters, BoxSetParentScope, ItemListOptions, aggregate_root_item_value,
     collection_child_items, collection_detail_item, collection_type_is_allowed,
@@ -254,6 +253,16 @@ impl ItemsQuery {
             self.enable_image_types.as_deref(),
             self.image_type_limit,
         )
+    }
+
+    fn person_fields(&self, skip_total_count: bool) -> emby_db::repo::people::PersonListFields {
+        let primary = crate::browse::image_requested(
+            self.enable_images,
+            self.enable_image_types.as_deref(),
+            self.image_type_limit,
+            "Primary",
+        );
+        crate::browse::person_list_fields(self.fields.as_deref(), primary, skip_total_count)
     }
 
     fn paged_items(&self, items: Vec<Value>, total: i32) -> Value {
@@ -753,11 +762,7 @@ async fn execute_items_query(
             pool,
             &query,
             &excluded_person_ids(&exclude_tokens),
-            crate::browse::person_list_fields(
-                q.fields.as_deref(),
-                q.enable_images,
-                query.skip_total_count,
-            ),
+            q.person_fields(query.skip_total_count),
         )
         .await?;
         (page.media, page.people, page.total_count)
@@ -1052,11 +1057,7 @@ async fn person_items(
     exclude_tokens: &[String],
     global: bool,
 ) -> AppResult<(Vec<Value>, i64)> {
-    let fields = crate::browse::person_list_fields(
-        q.fields.as_deref(),
-        q.enable_images,
-        query.skip_total_count,
-    );
+    let fields = q.person_fields(query.skip_total_count);
     let (people, total) = virtual_people_page(
         people_context(state),
         user_id,
@@ -1119,7 +1120,7 @@ async fn get_child_items_by_type(
         .items
         .into_iter()
         .map(|row| {
-            let mut dto = row_to_dto_with_server_id(row, Some(server_id));
+            let mut dto = access.item_dto(row, server_id);
             if !access.can_download {
                 dto.can_download = Some(false);
             }

@@ -9,9 +9,9 @@ mod provider_tests {
     use emby_metadata::error::ProviderResult;
 
     use super::{
-        ScrapeOptions, ScrapeSource, ScrapeSources, clean_title_and_year,
-        image_requirements_satisfied, local_image_type, metadata_result_priority, order_sources,
-        person_id,
+        ScrapeOptions, ScrapeSource, ScrapeSources, SearchMatch, best_search_hit,
+        clean_title_and_year, image_requirements_satisfied, local_image_type,
+        metadata_result_priority, order_sources, person_id,
     };
     use emby_metadata::provider::{
         MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
@@ -91,7 +91,7 @@ mod provider_tests {
             ..Default::default()
         };
         let hit = super::search_candidates(&provider, query).await?;
-        assert_eq!(hit.map(|h| h.external_id).as_deref(), Some("3"));
+        assert!(matches!(hit, SearchMatch::Unique { external_id, .. } if external_id == "3"));
         let calls = provider.0.into_inner().unwrap_or_else(|e| e.into_inner());
         let expected = [Some(2020), None]
             .into_iter()
@@ -109,8 +109,78 @@ mod provider_tests {
             year: Some(2020),
             ..Default::default()
         };
-        assert!(super::search_candidates(&provider, query).await?.is_none());
+        assert_eq!(
+            super::search_candidates(&provider, query).await?,
+            SearchMatch::Missing
+        );
         Ok(())
+    }
+
+    #[test]
+    fn title_matching_uses_distinct_ids_at_the_best_eligible_rank() {
+        let query = MetadataSearchQuery {
+            name: "Dune".into(),
+            year: Some(2021),
+            ..Default::default()
+        };
+        let hit = |id: &str, year| MetadataSearchResult {
+            name: query.name.clone(),
+            year: Some(year),
+            external_id: id.into(),
+            ..Default::default()
+        };
+        let mut results = vec![hit("2", 2020), hit("1", 2020), hit(" ", 2021)];
+        for _ in 0..2 {
+            assert_eq!(
+                best_search_hit(&query, results.clone()),
+                SearchMatch::Ambiguous(vec!["1".into(), "2".into()])
+            );
+            results.reverse();
+        }
+        results.extend([hit("3", 2021), hit(" 3 ", 2021)]);
+        for _ in 0..2 {
+            assert!(matches!(best_search_hit(&query, results.clone()),
+                SearchMatch::Unique { external_id, .. } if external_id == "3"));
+            results.reverse();
+        }
+        assert_eq!(
+            best_search_hit(&query, vec![hit("1", 1984), hit("2", 1984)]),
+            SearchMatch::Missing
+        );
+    }
+
+    #[test]
+    fn crosswalks_outrank_titles_but_do_not_break_ties_by_response_order() {
+        let query = MetadataSearchQuery {
+            name: "Dune".into(),
+            provider_ids: HashMap::from([("Imdb".into(), "tt1".into())]),
+            ..Default::default()
+        };
+        let crosswalk = |id: &str, imdb: &str| MetadataSearchResult {
+            name: "沙丘".into(),
+            external_id: id.into(),
+            provider_ids: HashMap::from([("Imdb".into(), imdb.into())]),
+            ..Default::default()
+        };
+        let mut hits = vec![
+            MetadataSearchResult {
+                name: "Dune".into(),
+                external_id: "1".into(),
+                ..Default::default()
+            },
+            crosswalk("2", "tt1"),
+            crosswalk("3", "tt2"),
+        ];
+        assert!(matches!(best_search_hit(&query, hits.clone()),
+            SearchMatch::Unique { external_id, .. } if external_id == "2"));
+        hits.push(crosswalk("4", "tt1"));
+        for _ in 0..2 {
+            assert_eq!(
+                best_search_hit(&query, hits.clone()),
+                SearchMatch::Ambiguous(vec!["2".into(), "4".into()])
+            );
+            hits.reverse();
+        }
     }
 
     #[async_trait]
@@ -1006,22 +1076,28 @@ mod decoupling_unit_tests {
             ("Episode", dir.join("S01E01.mkv"), "S01E01.nfo"),
         ] {
             let path = dir.join(sidecar);
-            let absent = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            tokio::fs::create_dir(&path).await?;
+            assert!(matches!(
+                LocalNfo::prepare(Some(&media), None, kind, &options).await,
+                Err(emby_scanner::ScannerError::IoError(_))
+            ));
+            tokio::fs::remove_dir(&path).await?;
+            let absent = LocalNfo::prepare(Some(&media), None, kind, &options).await?;
             let remote = MetadataResult {
                 title: Some("Remote".into()),
                 ..Default::default()
             };
-            save_local_nfo(absent.write_path.as_deref(), &remote, kind).await;
+            save_local_nfo(absent.write_path.as_deref(), &remote, kind).await?;
             assert_eq!(parse_file(&path).await?.title.as_deref(), Some("Remote"));
             let invalid = "<title>Original</broken>";
             tokio::fs::write(&path, invalid).await?;
-            let failed = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            let failed = LocalNfo::prepare(Some(&media), None, kind, &options).await?;
             assert!(failed.metadata.is_none());
-            save_local_nfo(failed.write_path.as_deref(), &remote, kind).await;
+            save_local_nfo(failed.write_path.as_deref(), &remote, kind).await?;
             assert_eq!(tokio::fs::read_to_string(&path).await?, invalid);
 
             tokio::fs::write(&path, "<movie><title>Original</title></movie>").await?;
-            let loaded = LocalNfo::prepare(Some(&media), None, kind, &options).await;
+            let loaded = LocalNfo::prepare(Some(&media), None, kind, &options).await?;
             assert_eq!(loaded.write_path.as_ref(), Some(&path));
             assert_eq!(
                 loaded
@@ -1042,21 +1118,20 @@ mod decoupling_unit_tests {
         let path = media.with_extension("nfo");
         let target = media.with_extension("missing");
         tokio::fs::symlink(&target, &path).await?;
-        assert!(LocalNfo::read_checked(&path).await.is_err());
         for read_local_metadata in [true, false] {
             let options = ScrapeOptions {
                 read_local_metadata,
                 save_local_metadata: true,
                 ..Default::default()
             };
-            let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await;
+            let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await?;
             assert!(local.write_path.is_none());
             save_local_nfo(
                 local.write_path.as_deref(),
                 &MetadataResult::default(),
                 "Movie",
             )
-            .await;
+            .await?;
             assert_eq!(tokio::fs::read_link(&path).await?, target);
         }
         tokio::fs::remove_file(path).await?;
@@ -1077,7 +1152,8 @@ mod decoupling_unit_tests {
                 save_local_metadata: true,
                 ..Default::default()
             };
-            let local = LocalNfo::prepare(Some(&media), Some(&alternate), "Movie", &options).await;
+            let local =
+                LocalNfo::prepare(Some(&media), Some(&alternate), "Movie", &options).await?;
             assert_eq!(local.metadata.is_some(), read_local_metadata);
             assert!(local.write_path.is_none());
         }
@@ -1097,7 +1173,7 @@ mod decoupling_unit_tests {
             save_local_metadata: true,
             ..Default::default()
         };
-        let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await;
+        let local = LocalNfo::prepare(Some(&media), None, "Movie", &options).await?;
         tokio::fs::remove_file(path).await?;
         assert!(local.write_path.is_none());
         assert!(local.metadata.is_none());
@@ -1136,6 +1212,7 @@ mod decoupling_unit_tests {
             has_image_providers: true,
             tvdb_available: false,
             allow_dedup_reuse: false,
+            retrying: false,
             catalog_written: AtomicBool::new(false),
             provider_guard: None,
         }
@@ -1259,13 +1336,20 @@ mod decoupling_unit_tests {
         Ok(())
     }
 
-    async fn serve_artwork(listener: tokio::net::TcpListener) -> anyhow::Result<Vec<String>> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let mut seen = Vec::new();
+    fn artwork_png() -> anyhow::Result<Vec<u8>> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png)?;
-        // Require all four independent types before sending any response.
-        for count in [4, 1, 1] {
+        Ok(png.into_inner())
+    }
+
+    async fn serve_artwork(
+        listener: tokio::net::TcpListener,
+        batches: &[usize],
+    ) -> anyhow::Result<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut seen = Vec::new();
+        let png = artwork_png()?;
+        for &count in batches {
             let mut sockets = Vec::new();
             for _ in 0..count {
                 let (socket, _) = listener.accept().await?;
@@ -1281,7 +1365,7 @@ mod decoupling_unit_tests {
                 let (status, body): (&str, &[u8]) = match path {
                     "/missing" => ("404 Not Found", b""),
                     "/broken" => ("200 OK", b"invalid"),
-                    _ => ("200 OK", png.get_ref()),
+                    _ => ("200 OK", &png),
                 };
                 let headers = format!(
                     "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
@@ -1294,12 +1378,8 @@ mod decoupling_unit_tests {
         Ok(seen)
     }
 
-    #[tokio::test]
-    async fn downloads_four_slots_concurrently_and_falls_back_in_rank_order() -> anyhow::Result<()>
-    {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let image = |kind: &str, path: &str| RemoteImageResult {
+    fn remote_artwork(address: std::net::SocketAddr, kind: &str, path: &str) -> RemoteImageResult {
+        RemoteImageResult {
             url: format!("http://{address}/{path}"),
             thumbnail_url: None,
             image_type: kind.into(),
@@ -1309,7 +1389,73 @@ mod decoupling_unit_tests {
             provider_name: "test".into(),
             rating: None,
             vote_count: None,
+        }
+    }
+
+    fn staged_artwork(row: &MediaItemRow) -> anyhow::Result<ArtworkRefresh<'_>> {
+        Ok(ArtworkRefresh {
+            client: reqwest::Client::builder().no_proxy().build()?,
+            observed: row,
+            tags: HashMap::new(),
+            backdrops: Vec::new(),
+            downloaded: HashSet::new(),
+            staged: Vec::new(),
+            changed: false,
+        })
+    }
+
+    #[tokio::test]
+    async fn cache_write_errors_stop_remote_and_posterizarr_artwork() -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let row = sample_row("Movie");
+        let mut artwork = staged_artwork(&row)?;
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("images");
+        tokio::fs::write(&blocked, b"keep").await?;
+        let options = ScrapeOptions {
+            replace_images: true,
+            ..Default::default()
         };
+        let session = artwork_session(&pool, &row, &options, dir.path());
+        let posterizarr = artwork
+            .store_asset(&session, "Primary", artwork_png()?, "image/png")
+            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let images = [remote_artwork(listener.local_addr()?, "Primary", "ok")];
+        let (seen, remote) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                serve_artwork(listener, &[1]),
+                artwork.fill(&session, &images, "en")
+            )
+        })
+        .await?;
+        assert_eq!(seen?, ["/ok"]);
+        for result in [posterizarr, remote] {
+            let Err(error) = result else {
+                anyhow::bail!("cache write failure was reported as success");
+            };
+            assert!(matches!(
+                error.downcast_ref::<MetadataError>(),
+                Some(MetadataError::IoError(_))
+            ));
+            assert!(!retryable_scrape_error(&error));
+        }
+        assert!(artwork.staged.is_empty() && artwork.tags.is_empty());
+        assert_eq!(tokio::fs::read(&blocked).await?, b"keep");
+        tokio::fs::remove_file(blocked).await?;
+        artwork
+            .store_asset(&session, "Primary", artwork_png()?, "image/png")
+            .await?;
+        assert_eq!(artwork.staged.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_four_slots_concurrently_and_falls_back_in_rank_order() -> anyhow::Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let image = |kind: &str, path: &str| remote_artwork(address, kind, path);
         let images = [
             image("Primary", "missing"),
             image("Primary", "missing"),
@@ -1322,15 +1468,7 @@ mod decoupling_unit_tests {
             image("Banner", "banner"),
         ];
         let row = sample_row("Movie");
-        let mut artwork = ArtworkRefresh {
-            client: reqwest::Client::builder().no_proxy().build()?,
-            observed: &row,
-            tags: HashMap::new(),
-            backdrops: Vec::new(),
-            downloaded: HashSet::new(),
-            staged: Vec::new(),
-            changed: false,
-        };
+        let mut artwork = staged_artwork(&row)?;
         let dir = std::env::temp_dir().join(format!("art-{}", Uuid::new_v4()));
         let pool = closed_pool().await?;
         let options = ScrapeOptions {
@@ -1352,7 +1490,8 @@ mod decoupling_unit_tests {
         assert_eq!(artwork.plan(&images, "en", &options)[0].candidates.len(), 4);
         let (seen, published) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
-                serve_artwork(listener),
+                // Require all four independent types before sending any response.
+                serve_artwork(listener, &[4, 1, 1]),
                 artwork.fill(&session, &images, "en")
             )
         })
@@ -1478,6 +1617,7 @@ mod decoupling_unit_tests {
             has_image_providers: false,
             tvdb_available: true,
             allow_dedup_reuse: true,
+            retrying: false,
             catalog_written: AtomicBool::new(false),
             provider_guard: None,
         };
@@ -1922,12 +2062,16 @@ mod decoupling_unit_tests {
     }
 
     #[tokio::test]
-    async fn staged_no_clobber_artwork_write_publishes_atomically_and_preserves_existing() {
+    async fn staged_no_clobber_artwork_write_publishes_atomically_and_preserves_existing()
+    -> std::io::Result<()> {
         let dir = std::env::temp_dir().join(format!("linlang-art-write-{}", Uuid::new_v4()));
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let dest = dir.join("poster.jpg");
 
-        write_artwork_copy(&dest, b"initial-artwork-bytes", false).await;
+        tokio::fs::create_dir(&dest).await?;
+        assert!(write_artwork_copy(&dest, b"blocked", false).await.is_err());
+        tokio::fs::remove_dir(&dest).await?;
+        write_artwork_copy(&dest, b"initial-artwork-bytes", false).await?;
         assert_eq!(
             tokio::fs::read(&dest).await.unwrap(),
             b"initial-artwork-bytes"
@@ -1935,7 +2079,7 @@ mod decoupling_unit_tests {
         assert!(emby_scanner::is_recent_linlang_self_write_sync(&dest));
 
         // Second no-clobber write must leave existing bytes untouched and leave no staging temp files.
-        write_artwork_copy(&dest, b"replacement-bytes", false).await;
+        write_artwork_copy(&dest, b"replacement-bytes", false).await?;
         assert_eq!(
             tokio::fs::read(&dest).await.unwrap(),
             b"initial-artwork-bytes"
@@ -1948,7 +2092,7 @@ mod decoupling_unit_tests {
         }
         assert_eq!(names, vec!["poster.jpg"]);
 
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::remove_dir_all(&dir).await
     }
 
     #[tokio::test]

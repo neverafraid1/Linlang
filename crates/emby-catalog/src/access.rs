@@ -85,6 +85,7 @@ pub struct TagVisibilityPolicy {
 pub struct UserAccessContext {
     pub is_admin: bool,
     pub can_download: bool,
+    pub stream_limited: bool,
     pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
     pub tag_visibility_policy: Option<TagVisibilityPolicy>,
@@ -107,6 +108,7 @@ impl UserAccessContext {
             let ctx = Self {
                 is_admin: false,
                 can_download: true,
+                stream_limited: false,
                 visible_library_ids: visible_library_ids(service, user_id).await?,
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
@@ -123,6 +125,7 @@ impl UserAccessContext {
         let ctx = Self {
             is_admin,
             can_download: permissions.allows("EnableContentDownloading"),
+            stream_limited: permissions.stream_limit()? > 0,
             visible_library_ids,
             parental_rating_limit: policy_parental_rating_limit(policy),
             tag_visibility_policy: extract_tag_visibility_policy(policy),
@@ -405,6 +408,12 @@ pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
 pub struct MediaPermissions(Option<Value>);
 
 impl MediaPermissions {
+    pub fn stream_limit(&self) -> DbResult<u32> {
+        self.0
+            .as_ref()
+            .map_or(Ok(0), crate::user_policy::stream_limit)
+    }
+
     pub async fn load(service: AccessService<'_>, user_id: Uuid) -> DbResult<Self> {
         if user_id.is_nil() {
             return Ok(Self(None));
@@ -580,9 +589,15 @@ pub(crate) async fn require_items_access_with_context(
     ctx: &UserAccessContext,
     item_ids: &[i64],
 ) -> DbResult<()> {
-    let visible = visible_items_with_context(pool, ctx, item_ids, MediaItemFields::ACCESS).await?;
+    let visible = emby_db::repo::items::visible_version_ids(
+        pool,
+        item_ids,
+        &ctx.visible_library_ids,
+        ctx.visibility_policy(),
+    )
+    .await?;
     for item_id in item_ids {
-        if !visible.contains_key(item_id) {
+        if !visible.contains(item_id) {
             return Err(DbError::NotFound(format!("Item {item_id} not found")));
         }
     }
@@ -591,65 +606,28 @@ pub(crate) async fn require_items_access_with_context(
 
 /// Historical queues can outlive a library grant or a parental-policy change.
 /// Filter them in one batch using exactly the same rules as bulk writes.
-pub async fn visible_items(
+pub async fn visible_item_dtos(
     service: AccessService<'_>,
     user_id: Uuid,
     item_ids: &[i64],
-) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
+    server_id: &str,
+) -> DbResult<HashMap<i64, emby_dto::base_item::BaseItemDto>> {
     if item_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let ctx = UserAccessContext::load(service, user_id).await?;
-    visible_items_with_context(service.db, &ctx, item_ids, MediaItemFields::default()).await
-}
-
-async fn visible_items_with_context(
-    pool: &PgPool,
-    ctx: &UserAccessContext,
-    item_ids: &[i64],
-    fields: MediaItemFields,
-) -> DbResult<HashMap<i64, emby_db::models::MediaItemRow>> {
-    let items = emby_db::repo::items::get_by_ids_projected(pool, item_ids, fields).await?;
-    let mut items_by_id: HashMap<i64, _> = items.into_iter().map(|item| (item.id, item)).collect();
-    let inherited_series_ratings: HashMap<i64, Option<String>> =
-        if ctx.parental_rating_limit.is_some() {
-            let mut series_ids: Vec<i64> = items_by_id
-                .values()
-                .filter(|item| item.official_rating.is_none())
-                .filter_map(|item| item.series_id)
-                .collect();
-            series_ids.sort_unstable();
-            series_ids.dedup();
-            if series_ids.is_empty() {
-                HashMap::new()
-            } else {
-                emby_db::repo::items::get_by_ids_projected(
-                    pool,
-                    &series_ids,
-                    MediaItemFields {
-                        images: false,
-                        ..MediaItemFields::BASIC
-                    },
-                )
-                .await?
-                .into_iter()
-                .filter(|row| row.r#type == "Series")
-                .map(|row| (row.id, row.official_rating))
-                .collect()
-            }
-        } else {
-            HashMap::new()
-        };
-
-    items_by_id.retain(|_, item| {
-        let effective_rating = item.official_rating.as_deref().or_else(|| {
-            item.series_id
-                .and_then(|sid| inherited_series_ratings.get(&sid))
-                .and_then(Option::as_deref)
-        });
-        ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags)
-    });
-    Ok(items_by_id)
+    let rows = emby_db::repo::items::get_visible_by_ids_projected(
+        service.db,
+        item_ids,
+        MediaItemFields::default(),
+        ctx.visibility_policy(),
+    )
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| ctx.visible_library_ids.contains(&row.library_id))
+        .map(|row| (row.id, ctx.item_dto(row, server_id)))
+        .collect())
 }
 
 /// Resolves an optional media source within the item's canonical work after
@@ -839,6 +817,7 @@ mod tests {
         let base = UserAccessContext {
             is_admin: false,
             can_download: true,
+            stream_limited: false,
             visible_library_ids: vec![10, 20],
             parental_rating_limit: Some(7), // PG-13
             tag_visibility_policy: Some(TagVisibilityPolicy {

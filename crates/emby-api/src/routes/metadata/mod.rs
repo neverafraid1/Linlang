@@ -220,11 +220,27 @@ pub(super) async fn get_external_id_infos(
     Ok(Json(json!(external_id_infos_for_resource(&resource))))
 }
 
+#[derive(Deserialize)]
+pub(super) struct MetadataEditorQuery {
+    #[serde(rename = "Fields", alias = "fields")]
+    fields: Option<String>,
+}
+
 pub(super) async fn get_metadata_editor(
     State(state): State<Metadata>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+    Query(query): Query<MetadataEditorQuery>,
+) -> ApiResult<Response> {
+    if query.fields.as_deref() == Some("Identification") {
+        require_admin(&auth)?;
+        let id = parse_metadata_read_resource_id(&id)?.ok_or_else(emby_object_ref_error)?;
+        let preview = state
+            .identification_preview(auth.user_id, id)
+            .await?
+            .ok_or_else(emby_object_ref_error)?;
+        return Ok(Json(preview).into_response());
+    }
     let resource = require_metadata_read_resource(&state, &auth, &id).await?;
     let item_type = resource.item_type();
     let provider_ids = resource.provider_ids();
@@ -235,7 +251,8 @@ pub(super) async fn get_metadata_editor(
         "Cultures": localization_payload(crate::localization_data::CULTURES_JSON),
         "ExternalIdInfos": external_id_infos_for_item(item_type, &provider_ids),
         "PersonExternalIdInfos": external_id_infos_for_item("Person", &provider_ids),
-    })))
+    }))
+    .into_response())
 }
 
 pub(super) fn localization_payload(payload: &str) -> Value {

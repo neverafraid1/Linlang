@@ -465,7 +465,7 @@ pub async fn insert_with_items(
     // Tier 2a -> Tier 2c BEFORE Tier 3 collection writes.
     let content_ids = resolve_ordered_unique_keys_orm(&tx, item_ids).await?;
     let id = insert_on_orm(&tx, name, user_id, is_locked).await?;
-    append_locked_items(&tx, id, &content_ids).await?;
+    insert_initial_items(&tx, id, &content_ids).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(id)
 }
@@ -608,8 +608,8 @@ pub async fn upsert_imported_with_refs(
         Err(err) => return Err(orm_err(err)),
     };
 
-    if !existed && !content_ids.is_empty() {
-        sync_collection_items(&tx, id, &content_ids).await?;
+    if !existed {
+        insert_initial_items(&tx, id, &content_ids).await?;
     }
     tx.commit().await.map_err(orm_err)?;
     if existed {
@@ -1082,9 +1082,31 @@ pub async fn get_item_ids(pool: &PgPool, collection_id: i64) -> DbResult<Vec<i64
     Ok(rows.into_iter().map(|row| row.primary_version_id).collect())
 }
 
-/// The parent must already be locked or newly inserted. Keep duplicate adds
+/// Creation already sets the parent timestamp. All keys have been resolved
+/// and deduplicated in display order, and no previous membership exists.
+pub(super) async fn insert_initial_items(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+    content_ids: &[i64],
+) -> DbResult<()> {
+    if content_ids.is_empty() {
+        return Ok(());
+    }
+    // arch-guard: allow-raw-sql(PostgreSQL UNNEST WITH ORDINALITY writes the initial member order with two binds)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"INSERT INTO collection_items (collection_id, content_id, sort_order)
+           SELECT $1, content_id, ord - 1
+           FROM unnest($2::bigint[]) WITH ORDINALITY AS entry(content_id, ord)"#,
+        [collection_id.into(), content_ids.to_vec().into()],
+    );
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    Ok(())
+}
+
+/// The existing parent must already be locked. Keep duplicate adds
 /// idempotent, including the modification timestamp used by BoxSet ETags.
-pub(super) async fn append_locked_items(
+async fn append_locked_items(
     tx: &DatabaseTransaction,
     collection_id: i64,
     content_ids: &[i64],
@@ -1689,6 +1711,7 @@ pub async fn upsert_tmdb_collection(
             tx.commit().await.map_err(orm_err)?;
             return Ok((id, false));
         }
+        append_locked_items(&tx, id, &content_ids).await?;
         (id, false)
     } else {
         let result = Collections::insert(collections::ActiveModel {
@@ -1699,9 +1722,9 @@ pub async fn upsert_tmdb_collection(
         .exec(&tx)
         .await
         .map_err(orm_err)?;
+        insert_initial_items(&tx, result.last_insert_id, &content_ids).await?;
         (result.last_insert_id, true)
     };
-    append_locked_items(&tx, collection_id, &content_ids).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok((collection_id, created))
 }

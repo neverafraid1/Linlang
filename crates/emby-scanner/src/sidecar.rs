@@ -180,6 +180,19 @@ pub async fn create_sidecar_if_absent(path: &Path, bytes: &[u8]) -> std::io::Res
     publish(path, bytes, "artwork", PublishMode::Create).await
 }
 
+/// A directory or special file cannot satisfy an artwork export.
+pub async fn sidecar_file_exists(path: &Path) -> std::io::Result<bool> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Expected a regular file at {}", path.display()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 enum PublishMode {
     Create,
     Replace,
@@ -227,7 +240,7 @@ async fn publish(
     fallback_name: &str,
     mode: PublishMode,
 ) -> std::io::Result<()> {
-    if matches!(mode, PublishMode::Create) && tokio::fs::try_exists(path).await.unwrap_or(false) {
+    if matches!(mode, PublishMode::Create) && sidecar_file_exists(path).await? {
         return Ok(());
     }
     let name = path
@@ -257,22 +270,26 @@ async fn publish(
         let _ = tokio::fs::remove_file(&temp).await;
     }
     if let Err(error) = result {
-        let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
-        if registry
-            .records
-            .get(path)
-            .is_some_and(|current| current.write_id == record.write_id)
         {
-            match previous {
-                Some(previous) => {
-                    registry.records.insert(path.to_path_buf(), previous);
-                }
-                None => {
-                    registry.records.remove(path);
+            let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
+            if registry
+                .records
+                .get(path)
+                .is_some_and(|current| current.write_id == record.write_id)
+            {
+                match previous {
+                    Some(previous) => {
+                        registry.records.insert(path.to_path_buf(), previous);
+                    }
+                    None => {
+                        registry.records.remove(path);
+                    }
                 }
             }
         }
-        if matches!(mode, PublishMode::Create) && error.kind() == std::io::ErrorKind::AlreadyExists
+        if matches!(mode, PublishMode::Create)
+            && error.kind() == std::io::ErrorKind::AlreadyExists
+            && sidecar_file_exists(path).await?
         {
             return Ok(());
         }

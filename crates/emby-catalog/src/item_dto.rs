@@ -62,6 +62,76 @@ pub fn row_to_dto(row: emby_db::models::MediaItemRow) -> BaseItemDto {
     row_to_dto_with_server_id(row, None)
 }
 
+impl crate::access::UserAccessContext {
+    pub fn item_dto(&self, row: emby_db::models::MediaItemRow, server_id: &str) -> BaseItemDto {
+        let mut item = row_to_dto_with_server_id(row, Some(server_id));
+        self.apply_stream_limit(std::slice::from_mut(&mut item));
+        item
+    }
+
+    pub fn apply_stream_limit(&self, items: &mut [BaseItemDto]) {
+        if !self.stream_limited {
+            return;
+        }
+        for item in items {
+            if item.path.as_deref().is_some_and(is_remote_path) {
+                item.path = None;
+                item.file_name = None;
+            }
+            for source in &mut item.media_sources {
+                require_server_playback(source);
+            }
+        }
+    }
+
+    // The shared detail cache holds serialized catalog data. Change only the
+    // requesting viewer's decoded copy, leaving it usable for other viewers.
+    pub fn apply_stream_limit_to_detail(&self, item: &mut Value) {
+        if !self.stream_limited {
+            return;
+        }
+        if let Some(fields) = item.as_object_mut()
+            && fields
+                .get("Path")
+                .and_then(Value::as_str)
+                .is_some_and(is_remote_path)
+        {
+            fields.remove("Path");
+            fields.remove("FileName");
+        }
+        if let Some(sources) = item.get_mut("MediaSources").and_then(Value::as_array_mut) {
+            for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+                if source.get("IsRemote") == Some(&Value::Bool(true)) {
+                    for field in ["Path", "EncoderPath", "ProbePath"] {
+                        source.remove(field);
+                    }
+                    source.insert("SupportsDirectPlay".into(), Value::Bool(false));
+                    source.insert(
+                        "RequiredHttpHeaders".into(),
+                        Value::Object(Default::default()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn is_remote_path(path: &str) -> bool {
+    MediaProtocol::for_path(path).is_remote()
+}
+
+/// Keep the server-generated delivery URLs. Exposing the original STRM URL
+/// would let players skip playback admission completely.
+pub fn require_server_playback(source: &mut MediaSourceInfo) {
+    if source.is_remote {
+        source.supports_direct_play = false;
+        source.path = None;
+        source.probe_path = None;
+        source.encoder_path = None;
+        source.required_http_headers.clear();
+    }
+}
+
 pub fn row_to_dto_with_server_id(
     row: emby_db::models::MediaItemRow,
     server_id: Option<&str>,
@@ -1095,6 +1165,39 @@ mod tests {
         for source in dto.media_sources {
             assert_eq!(source.run_time_ticks, dto.run_time_ticks);
         }
+    }
+
+    #[test]
+    fn stream_limit_projects_only_remote_sources_in_cached_and_typed_details() {
+        let mut row =
+            emby_db::sample_media_row(false, serde_json::json!([]), serde_json::json!({}));
+        row.path = Some("/media/film.mkv".into());
+        row.media_sources = serde_json::json!([
+            {"Path":"/media/film.mkv"},
+            {"Path":"https://media.invalid/film.mp4?token=secret", "Id":"remote"}
+        ]);
+        let mut access = crate::access::UserAccessContext {
+            is_admin: false,
+            can_download: false,
+            stream_limited: false,
+            visible_library_ids: vec![row.library_id],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+        };
+        let unrestricted = access.item_dto(row.clone(), "server");
+        assert!(unrestricted.media_sources[1].supports_direct_play);
+        let mut cached = serde_json::json!(unrestricted);
+        access.stream_limited = true;
+        access.apply_stream_limit_to_detail(&mut cached);
+        let limited = access.item_dto(row, "server");
+        assert_eq!(cached, serde_json::json!(limited));
+        assert_eq!(
+            limited.media_sources[0].path,
+            unrestricted.media_sources[0].path
+        );
+        assert!(limited.media_sources[0].supports_direct_play);
+        assert!(limited.media_sources[1].path.is_none());
+        assert!(!limited.media_sources[1].supports_direct_play);
     }
 
     #[test]

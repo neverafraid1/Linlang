@@ -35,7 +35,9 @@ use tracing::{debug, info, warn};
 
 use crate::http_client::ProxyHttpClientCache;
 
-const DEFAULT_TMDB_API_BASE: &str = "https://api.themoviedb.org";
+#[cfg(test)]
+use crate::http_client::DEFAULT_TMDB_API_BASE;
+use crate::http_client::{apply_tmdb_auth, build_tmdb_endpoint, resolve_tmdb_api_base};
 const OFFICIAL_TMDB_API_HOST: &str = "api.themoviedb.org";
 const TMDB_POSTER_BASE: &str = "https://image.tmdb.org/t/p/w500";
 const TMDB_BACKDROP_BASE: &str = "https://image.tmdb.org/t/p/w1280";

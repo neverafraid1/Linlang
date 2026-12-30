@@ -52,7 +52,23 @@ fn extract_tagline(source_item: &Value) -> Option<String> {
         .or_else(|| string_field(source_item, "Tagline"))
 }
 
-fn metadata_fields(source_item: &Value) -> MediaItemUpdate {
+// A source lock belongs to the value we actually received. An explicit
+// empty cast is a value. Missing or unresolved credits must remain retryable.
+fn metadata_fields(source_item: &Value, people: Option<Value>) -> MediaItemUpdate {
+    let mut locked_fields = source_item.get("LockedFields").cloned();
+    if let Some(Value::Array(fields)) = &mut locked_fields
+        && !fields.is_empty()
+    {
+        let mut deferred = vec!["Images".into()];
+        if people.is_none() {
+            deferred.push("Cast".into());
+        }
+        fields.retain(|field| {
+            field
+                .as_str()
+                .is_none_or(|name| !emby_core::metadata_fields::field_locked(&deferred, name))
+        });
+    }
     MediaItemUpdate {
         original_title: string_field(source_item, "OriginalTitle"),
         sort_name: string_field(source_item, "SortName"),
@@ -69,7 +85,8 @@ fn metadata_fields(source_item: &Value) -> MediaItemUpdate {
         tags: source_item.get("Tags").cloned(),
         external_urls: source_item.get("ExternalUrls").cloned(),
         remote_trailers: source_item.get("RemoteTrailers").cloned(),
-        locked_fields: source_item.get("LockedFields").cloned(),
+        people,
+        locked_fields,
         ..Default::default()
     }
 }
@@ -78,8 +95,9 @@ pub(super) fn build_migrated_metadata(
     source_item: &Value,
     source_server_id: &str,
     name: String,
+    people: Option<Value>,
 ) -> items::MediaItemInsert {
-    let fields = metadata_fields(source_item);
+    let fields = metadata_fields(source_item, people);
     let array = |value: Option<Value>| value.filter(Value::is_array).unwrap_or_else(|| json!([]));
     items::MediaItemInsert {
         sort_name: fields.sort_name.or_else(|| Some(name.to_lowercase())),
@@ -98,6 +116,7 @@ pub(super) fn build_migrated_metadata(
             .provider_ids
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({})),
+        people: array(fields.people),
         genres: array(fields.genres),
         studios: array(fields.studios),
         tags: array(fields.tags),
@@ -131,9 +150,8 @@ pub(in crate::emby_migration) async fn import_source_item(
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber").or(target.season_number),
-        people,
         extra_data: Some(Value::Object(extra_data)),
-        ..metadata_fields(source_item)
+        ..metadata_fields(source_item, people)
     };
     let media = match string_field(source_item, "Type").as_deref() {
         Some("Movie" | "Episode" | "Video") => {
@@ -160,8 +178,9 @@ mod tests {
 
     #[test]
     fn import_defaults_missing_locks_but_never_erases_invalid_values_before_validation() {
-        let locks =
-            |json: Value| build_migrated_metadata(&json, "server", "Movie".into()).locked_fields;
+        let locks = |json: Value| {
+            build_migrated_metadata(&json, "server", "Movie".into(), None).locked_fields
+        };
         assert_eq!(locks(json!({})), json!([]));
         for value in [
             json!(null),

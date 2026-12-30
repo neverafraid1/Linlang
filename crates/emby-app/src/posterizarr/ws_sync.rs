@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -5,7 +6,7 @@ use crate::error::AppResult;
 use crate::image_store::{ImageInput, ImageStore, save_image_bytes_inner};
 use emby_core::outbound::{transient_http_status, transient_network_cause};
 use emby_db::{
-    models::{LibraryRow, MediaItemRow},
+    models::MediaItemRow,
     repo::{
         items, libraries,
         posterizarr::{AssetLookup, find_assets},
@@ -143,10 +144,7 @@ impl Event {
         }
     }
 
-    fn scoped(&self, lib: &LibraryRow) -> Option<(&'static str, &'static str)> {
-        if lib.is_virtual() {
-            return None;
-        }
+    fn scoped(&self, lib: &libraries::LibraryOptionsRow) -> Option<(&'static str, &'static str)> {
         if self
             .library_name
             .as_ref()
@@ -219,16 +217,23 @@ async fn resolve(state: &ImageStore, event: &Event) -> AppResult<Option<Target>>
     if !tagged && (event.library_name.is_none() || title.is_empty()) {
         return Ok(None);
     }
+    // One event can target many libraries, but only a movie and/or series
+    // root. Group eligible libraries before the provider lookup.
+    let mut scopes = HashMap::<_, Vec<i64>>::new();
+    let mut names = HashMap::new();
+    for lib in libraries::physical_options(&state.db).await? {
+        if let Some(target) = event.scoped(&lib) {
+            scopes.entry(target).or_default().push(lib.id);
+            names.insert(lib.id, lib.name);
+        }
+    }
     let mut found = None;
-    for lib in libraries::get_all(&state.db).await? {
-        let Some((item_type, kind)) = event.scoped(&lib) else {
-            continue;
-        };
+    for ((item_type, kind), library_ids) in scopes {
         let Some(media_type) = media_type_for_item(item_type) else {
             continue;
         };
         let lookup = AssetLookup {
-            library_id: lib.id,
+            library_ids: &library_ids,
             item_type,
             folder,
             title: &title,
@@ -238,7 +243,7 @@ async fn resolve(state: &ImageStore, event: &Event) -> AppResult<Option<Target>>
             season: event.season_number,
             episode: event.episode_number,
         };
-        for (item_id, entity_id) in find_assets(&state.db, &lookup).await? {
+        for (item_id, entity_id, library_id) in find_assets(&state.db, &lookup).await? {
             if found.is_some() {
                 return Ok(None);
             }
@@ -247,7 +252,9 @@ async fn resolve(state: &ImageStore, event: &Event) -> AppResult<Option<Target>>
                 entity_id,
                 media_type,
                 kind,
-                library_name: lib.name.clone(),
+                library_name: names.remove(&library_id).ok_or_else(|| {
+                    crate::AppError::InternalError("Asset outside eligible libraries".into())
+                })?,
             });
         }
     }

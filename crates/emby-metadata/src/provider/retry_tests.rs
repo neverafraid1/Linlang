@@ -852,6 +852,54 @@ async fn tvdb_search_matches_chinese_translations_aliases_and_preserves_remote_i
 }
 
 #[tokio::test]
+async fn tmdb_alias_search_preserves_ties_in_both_result_orders() -> ProviderResult<()> {
+    let query = MetadataSearchQuery {
+        name: "Shared Alias".into(),
+        year: Some(2025),
+        media_type: Some(MediaType::Movie),
+        language: Some("en-US".into()),
+        ..Default::default()
+    };
+    for ids in [[30, 20, 10, 10], [10, 10, 20, 30]] {
+        let results = ids.map(|id| {
+            serde_json::json!({
+                "id": id, "title": "Unrelated", "release_date": "2025-01-01"
+            })
+        });
+        let page = serde_json::json!({"results": results}).to_string();
+        let alias = r#"{"titles":[{"title":"Shared Alias"}]}"#;
+        let server = MockServer::start([
+            (200, None, page),
+            (200, None, alias.to_owned()),
+            (200, None, alias.to_owned()),
+        ])
+        .await;
+        let hits = server.tmdb().search(&query).await?;
+        let best = score_search_result(&query, &hits[0]);
+        assert!(best >= MIN_AUTO_MATCH_SCORE);
+        let mut tied: Vec<_> = hits
+            .iter()
+            .filter(|hit| score_search_result(&query, hit) == best)
+            .map(|hit| hit.external_id.as_str())
+            .collect();
+        tied.sort_unstable();
+        assert_eq!(tied, ["10", "20"]);
+        let requests = server.finish().await;
+        assert!(
+            requests[1]
+                .raw
+                .starts_with("GET /movie/10/alternative_titles?")
+        );
+        assert!(
+            requests[2]
+                .raw
+                .starts_with("GET /movie/20/alternative_titles?")
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn tmdb_incomplete_alias_search_does_not_return_an_unmatched_candidate() {
     let weak_hit = (
         200,

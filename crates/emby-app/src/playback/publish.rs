@@ -128,6 +128,15 @@ impl PlaybackService {
                 changed = true;
             }
         }
+        if let Some(change) = observation {
+            self.streams.report(
+                auth.user_id,
+                id,
+                Some((runtime.item_id, runtime.resolved_item_id)),
+                runtime.play_session_id.as_deref(),
+                matches!(change, PlaybackChange::Stopped { .. }),
+            );
+        }
         if let Some((kind, position_ticks, played_to_completion)) = webhook {
             self.events.emit_webhook(WebhookEvent::Playback {
                 kind,

@@ -63,7 +63,7 @@ async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes
     let started = std::time::Instant::now();
     let url = format!("http://{addr}/stalled.mkv");
     let err = tokio::task::spawn_blocking(move || {
-        probe_sync_with_timeout(&url, true, std::time::Duration::from_millis(200))
+        probe_sync_with_timeout(&url, true, std::time::Duration::from_millis(200), None)
     })
     .await
     .unwrap()
@@ -89,7 +89,7 @@ async fn probe_interrupt_callback_aborts_stalled_remote_and_expired_local_probes
         .unwrap();
     let path_str = temp_file.to_string_lossy().into_owned();
     let local_err = tokio::task::spawn_blocking(move || {
-        probe_sync_with_timeout(&path_str, false, std::time::Duration::ZERO)
+        probe_sync_with_timeout(&path_str, false, std::time::Duration::ZERO, None)
     })
     .await
     .unwrap()
@@ -349,7 +349,7 @@ fn native_probe_fixture_requirement_respects_explicit_override_and_ci() {
 }
 
 #[cfg(test)]
-fn ensure_ffmpeg_available() -> bool {
+pub(super) fn ensure_ffmpeg_available() -> bool {
     match std::process::Command::new("ffmpeg")
         .arg("-version")
         .output()

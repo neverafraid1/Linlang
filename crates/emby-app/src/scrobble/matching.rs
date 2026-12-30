@@ -666,7 +666,6 @@ mod tests {
         let now = Utc::now();
         let local = SyncableMovieRow {
             version_id: 101,
-            library_id: 10,
             content_id: 101,
             name: "Movie".into(),
             production_year: None,
@@ -675,7 +674,6 @@ mod tests {
             played: true,
             play_count: 1,
             last_played_date: Some(now - chrono::Duration::days(1)),
-            playback_position_ticks: 0,
             playback_position_updated_at: Some(now),
         };
         let movies = std::slice::from_ref(&local);
@@ -708,22 +706,16 @@ mod tests {
     fn episode_matching_preserves_season_zero_specials_and_ignores_missing_season() {
         let ep_special = SyncableEpisodeRow {
             version_id: 100,
-            library_id: 10,
             content_id: 11,
-            name: "Special".into(),
             season_number: Some(0),
             episode_number: Some(1),
             episode_end_number: None,
             media_path: None,
-            series_name: Some("Show".into()),
-            series_year: Some(2020),
             series_provider_ids: Some(json!({"Tmdb": "1396"})),
             episode_provider_ids: json!({}),
             run_time_ticks: Some(1000),
             played: false,
-            play_count: 0,
             last_played_date: None,
-            playback_position_ticks: 0,
             playback_position_updated_at: None,
         };
         let ep_missing_season = SyncableEpisodeRow {
@@ -758,7 +750,6 @@ mod tests {
         let runtime = 100_000_000_000_i64;
         let mk_movie = |tmdb: i64| SyncableMovieRow {
             version_id: tmdb,
-            library_id: 10,
             content_id: tmdb,
             name: format!("Movie {tmdb}"),
             production_year: Some(2024),
@@ -767,7 +758,6 @@ mod tests {
             played: false,
             play_count: 0,
             last_played_date: None,
-            playback_position_ticks: 0,
             playback_position_updated_at: None,
         };
         let movies = vec![
@@ -877,22 +867,16 @@ mod tests {
         let t2 = Utc::now() - chrono::Duration::hours(1);
         let combined = SyncableEpisodeRow {
             version_id: 200,
-            library_id: 10,
             content_id: 13,
-            name: "Pilot Parts 1 & 2".into(),
             season_number: Some(1),
             episode_number: Some(1),
             episode_end_number: None,
             media_path: Some("/media/Show/Show.S01E01-E02.mkv".into()),
-            series_name: Some("Show".into()),
-            series_year: Some(2024),
             series_provider_ids: Some(json!({ "Tmdb": "1396" })),
             episode_provider_ids: json!({ "Tmdb": "62085" }),
             run_time_ticks: Some(60_000_000_000),
             played: true,
-            play_count: 1,
             last_played_date: Some(t2),
-            playback_position_ticks: 0,
             playback_position_updated_at: Some(t2),
         };
         let show_ids = ExternalMediaIds {
@@ -950,22 +934,16 @@ mod tests {
         // Locally scraped as Season 2 Episode 1 (TVDB/Bangumi cour split) with episode TVDB ID 1012345.
         let anime_ep = SyncableEpisodeRow {
             version_id: 300,
-            library_id: 10,
             content_id: 14,
-            name: "Cour 2 Ep 1".into(),
             season_number: Some(2),
             episode_number: Some(1),
             episode_end_number: None,
             media_path: Some("/media/Frieren/Season 2/Frieren.S02E01.mkv".into()),
-            series_name: Some("Frieren".into()),
-            series_year: Some(2023),
             series_provider_ids: Some(json!({ "Tmdb": "209867", "Tvdb": "424536" })),
             episode_provider_ids: json!({ "Tvdb": "1012345" }),
             run_time_ticks: Some(24_000_000_000),
             played: false,
-            play_count: 0,
             last_played_date: None,
-            playback_position_ticks: 0,
             playback_position_updated_at: None,
         };
         let remote_show_ids = ExternalMediaIds {
@@ -1016,7 +994,6 @@ mod tests {
     fn missing_collection_movies_attaches_trakt_technical_media_specs() {
         let movie = SyncableMovieRow {
             version_id: 400,
-            library_id: 10,
             content_id: 438631,
             name: "Dune".into(),
             production_year: Some(2021),
@@ -1025,7 +1002,6 @@ mod tests {
             played: false,
             play_count: 0,
             last_played_date: None,
-            playback_position_ticks: 0,
             playback_position_updated_at: None,
         };
         let mut specs = HashMap::new();

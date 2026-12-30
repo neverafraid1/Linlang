@@ -1,4 +1,14 @@
 use super::*;
+
+pub(super) async fn get_system_health(
+    State(state): State<SystemRoutes>,
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<impl IntoResponse> {
+    require_server_feature(&state.accounts, &auth, "ManageServer").await?;
+    let report = state.configuration.system_health().await;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)))
+}
+
 pub(super) async fn get_configuration(
     State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,

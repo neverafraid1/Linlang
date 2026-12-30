@@ -115,6 +115,20 @@ pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str)
     Ok(())
 }
 
+/// Seed a setting shared by concurrent writers before its first row lock.
+pub async fn insert_if_absent(pool: &PgPool, key: &str, value: &str) -> DbResult<bool> {
+    let inserted = ServerSettings::insert(ActiveModel {
+        key: Set(key.to_owned()),
+        value: Set(value.to_owned()),
+        updated_at: NotSet,
+    })
+    .on_conflict(OnConflict::column(Column::Key).do_nothing().to_owned())
+    .exec_without_returning(&orm_db(pool))
+    .await
+    .map_err(orm_err)?;
+    Ok(inserted == 1)
+}
+
 /// Lock the current row through validation and write-back. Returning no
 /// replacement leaves the row untouched. Callers serialize first-time inserts.
 pub async fn update_locked<T, E: From<crate::DbError>>(

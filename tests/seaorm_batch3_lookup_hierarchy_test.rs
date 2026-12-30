@@ -1006,6 +1006,32 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
     assert_eq!(played.len(), 2, "{played:?}");
     assert!(played.contains(&a.season) && played.contains(&b.season));
     assert!(!played.contains(&b.series));
+    // Bulk access needs only version IDs. Episodes inherit their TV series
+    // rating even when a separate browse parent has been assigned.
+    sqlx::query("UPDATE media_entities SET official_rating = 'R' WHERE primary_version_id = $1")
+        .bind(b.series)
+        .execute(&pool)
+        .await?;
+    let ids = [a.season, b.season, ep, a.episodes[2], a.season, -1];
+    let plain = items::visible_version_ids(&pool, &ids, &[library], Default::default()).await?;
+    assert_eq!(plain.len(), 4);
+    assert!(
+        items::visible_version_ids(&pool, &ids, &[-1], Default::default())
+            .await?
+            .is_empty()
+    );
+    let limited = VisibilityPolicy {
+        parental_rating_limit: Some(5),
+        ..policy
+    };
+    let visible = items::visible_version_ids(&pool, &ids, &[library], limited).await?;
+    assert_eq!(visible, std::collections::HashSet::from([a.season]));
+    let rows =
+        items::get_visible_by_ids_projected(&pool, &ids, Default::default(), limited).await?;
+    assert_eq!(
+        rows.into_iter().map(|row| row.id).collect::<Vec<_>>(),
+        [a.season]
+    );
     Ok(())
 }
 

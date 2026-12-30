@@ -3,7 +3,7 @@
 use crate::error::{AppError, AppResult};
 use emby_db::repo::items::{SortDirection, SortSpec};
 use emby_db::repo::people::PersonRow;
-use emby_db::repo::taxonomy::{GenreRow, TaxonomyKind, VisibleTaxonomyValue};
+use emby_db::repo::taxonomy::{GenreRow, TaxonomyIds, TaxonomyKind, VisibleTaxonomyValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -11,15 +11,15 @@ use std::collections::{BTreeMap, HashSet};
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::parse_emby_query_user_id;
-use crate::browse::params::{empty_items_value, favorite_filter};
-use crate::resource_ids::parse_optional_parent_id;
+use crate::browse::params::{csv_tokens, empty_items_value, favorite_filter};
+use crate::resource_ids::{parse_media_id, parse_optional_parent_id};
 use emby_catalog::taxonomy::{
     VIDEO_ITEM_TYPES, genre_base_item, genre_detail_item, genre_primary_tags, taxonomy_detail_item,
     taxonomy_id,
 };
 use emby_catalog::{
     people::{PersonRecord, person_record_from_stored, person_record_to_dto},
-    projection::{ItemProjection, apply_image_options_to_values, project_item_dto},
+    projection::{ItemProjection, apply_image_options_to_values, item_projector},
     user_data::{attach_user_data, default_user_data_json, default_user_data_with_favorite},
 };
 use uuid::Uuid;
@@ -50,6 +50,10 @@ where
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct TaxonomyQuery {
+    #[serde(alias = "ids", alias = "IDs")]
+    ids: Option<String>,
+    #[serde(alias = "excludeItemIds", alias = "excludeitemids")]
+    exclude_item_ids: Option<String>,
     #[serde(alias = "userId", alias = "userid", alias = "UserID")]
     user_id: Option<String>,
     #[serde(alias = "parentId", alias = "parentid", alias = "ParentID")]
@@ -94,6 +98,57 @@ pub struct TaxonomyQuery {
         deserialize_with = "optional_bool_ci"
     )]
     enable_images: Option<bool>,
+    #[serde(alias = "enableImageTypes", alias = "enableimagetypes")]
+    enable_image_types: Option<String>,
+    #[serde(
+        alias = "imageTypeLimit",
+        alias = "imagetypelimit",
+        deserialize_with = "emby_dto::paging::empty_i32_as_none"
+    )]
+    image_type_limit: Option<i32>,
+}
+
+impl TaxonomyQuery {
+    fn numeric_ids(&self) -> TaxonomyIds {
+        let mut requested = csv_tokens(self.ids.as_deref()).peekable();
+        TaxonomyIds {
+            include: requested
+                .peek()
+                .is_some()
+                .then(|| requested.filter_map(parse_media_id).collect()),
+            exclude: csv_tokens(self.exclude_item_ids.as_deref())
+                .filter_map(parse_media_id)
+                .collect(),
+        }
+    }
+
+    // Studios expose a hash of their label. Tags expose the label itself.
+    // Both dictionaries are small and already de-duplicated by PostgreSQL.
+    fn filter_labels(&self, values: &mut Vec<&str>, public_id: impl Fn(&str) -> String) {
+        let ids = |raw| {
+            csv_tokens(raw)
+                .map(str::to_lowercase)
+                .collect::<HashSet<_>>()
+        };
+        let include = ids(self.ids.as_deref());
+        let exclude = ids(self.exclude_item_ids.as_deref());
+        if include.is_empty() && exclude.is_empty() {
+            return;
+        }
+        values.retain(|name| {
+            let id = public_id(name);
+            (include.is_empty() || include.contains(&id)) && !exclude.contains(&id)
+        });
+    }
+
+    fn load_primary(&self) -> bool {
+        super::image_requested(
+            self.enable_images,
+            self.enable_image_types.as_deref(),
+            self.image_type_limit,
+            "Primary",
+        )
+    }
 }
 
 fn taxonomy_item(kind: &str, name: &str, server_id: &str, include_user_data: bool) -> Value {
@@ -202,6 +257,10 @@ async fn taxonomy_values_for_query(
         resolved.access.policy_tags(),
         resolved.access.policy_inclusive(),
         resolved.scoped_entity_ids.as_deref(),
+        match kind {
+            TaxonomyKind::Genres => q.numeric_ids(),
+            _ => TaxonomyIds::default(),
+        },
     )
     .await
     .map_err(Into::into)
@@ -326,24 +385,13 @@ fn include_taxonomy_user_data(query: &TaxonomyQuery) -> bool {
 }
 
 fn taxonomy_page(mut items: Vec<Value>, total: usize, q: &TaxonomyQuery) -> Value {
-    apply_image_options_to_values(&mut items, q.enable_images, None, None);
+    apply_image_options_to_values(
+        &mut items,
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
+    );
     json!({"Items": items, "TotalRecordCount": total})
-}
-
-fn taxonomy_result(
-    values: Vec<String>,
-    q: &TaxonomyQuery,
-    kind: &str,
-    server_id: &str,
-    enable_chinese_search: bool,
-) -> Value {
-    let page = paged_taxonomy_values(values, q, enable_chinese_search, false);
-    let items: Vec<Value> = page
-        .items
-        .iter()
-        .map(|name| taxonomy_item(kind, name, server_id, include_taxonomy_user_data(q)))
-        .collect();
-    taxonomy_page(items, page.total, q)
 }
 
 async fn genre_taxonomy_result(
@@ -352,15 +400,15 @@ async fn genre_taxonomy_result(
     q: &TaxonomyQuery,
 ) -> AppResult<Value> {
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
-    let page = paged_taxonomy_values(values, q, enable_chinese_search, false);
+    let page = paged_taxonomy_values(values, q, enable_chinese_search, LabelKind::Name);
     let records = ensure_genre_rows(state, &page.items).await?;
     // Generating a composite poster requires scanning candidate artwork and
     // decoding image files.  Do it only when that genre is opened/requested,
     // never in the latency-sensitive taxonomy listing.
-    let primary_tags = if q.enable_images == Some(false) {
-        Default::default()
-    } else {
+    let primary_tags = if q.load_primary() {
         genre_primary_tags(&state.db, records.iter().map(|record| record.id)).await?
+    } else {
+        Default::default()
     };
     let items = records
         .into_iter()
@@ -428,11 +476,18 @@ async fn visible_taxonomy_value(
     Ok(found)
 }
 
+enum LabelKind {
+    Name,
+    Studio,
+    Tag,
+    Year,
+}
+
 fn paged_taxonomy_values(
     values: Vec<String>,
     q: &TaxonomyQuery,
     enable_chinese_search: bool,
-    numeric_years: bool,
+    kind: LabelKind,
 ) -> PagedTaxonomyValues {
     let search = q
         .search_term
@@ -460,9 +515,12 @@ fn paged_taxonomy_values(
         *label = (*label).min(value);
     }
     let mut all_values: Vec<_> = unique.into_values().collect();
-    if numeric_years {
-        // Years come from an integer column. Preserve numeric order for all widths.
-        all_values.sort_by_key(|year| year.parse::<i32>().ok());
+    // Compute public IDs from the same spelling that the response will expose.
+    match kind {
+        LabelKind::Studio => q.filter_labels(&mut all_values, |name| taxonomy_id("Studio", name)),
+        LabelKind::Tag => q.filter_labels(&mut all_values, str::to_lowercase),
+        LabelKind::Year => all_values.sort_by_key(|year| year.parse::<i32>().ok()),
+        LabelKind::Name => {}
     }
     if SortDirection::parse_first(q.sort_order.as_deref()).is_descending() {
         all_values.reverse();
@@ -515,12 +573,14 @@ async fn person_taxonomy_page_for_query(
     if limit == 0 && !include_total {
         return Ok((Vec::new(), 0));
     }
-    let fields = super::person_list_fields(q.fields.as_deref(), q.enable_images, !include_total);
+    let fields = super::person_list_fields(q.fields.as_deref(), q.load_primary(), !include_total);
+    let person_ids = q.numeric_ids();
     if let Some(is_favorite) = favorite {
         // Favorites are identity-based and user-specific. Never cache them
         // as a shared, name-deduplicated taxonomy page.
         let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
         let filter = emby_db::repo::people::PeopleFavoriteFilter {
+            person_ids,
             user_id,
             is_favorite,
             include_item_types: resolved.include_types.as_deref(),
@@ -563,6 +623,7 @@ async fn person_taxonomy_page_for_query(
         start,
         limit,
         fields,
+        person_ids,
     )
     .await?;
     Ok((page.items, if include_total { page.total_count } else { 0 }))
@@ -624,15 +685,17 @@ pub async fn list_persons(
     };
     let server_id = Some(state.server_id.as_str());
     let mut items = Vec::with_capacity(rows.len());
+    let mut project = item_projector(
+        ItemProjection::Person,
+        q.fields.as_deref(),
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
+    );
     for row in rows {
         let person_id = row.id;
         let dto = person_record_to_dto(person_record_from_stored(row), server_id);
-        let mut item = project_item_dto(
-            dto,
-            ItemProjection::Person,
-            q.fields.as_deref(),
-            q.enable_images,
-        );
+        let mut item = project(dto);
         if include_user_data {
             item["UserData"] = default_user_data_with_favorite(
                 favorite.unwrap_or_else(|| favorite_person_ids.contains(&person_id)),
@@ -715,13 +778,14 @@ pub async fn list_studios(
     }
     let values = taxonomy_values_for_query(&state, &q, &auth, TaxonomyKind::Studios).await?;
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
-    Ok(taxonomy_result(
-        values,
-        &q,
-        "Studio",
-        &state.server_id,
-        enable_chinese_search,
-    ))
+    let page = paged_taxonomy_values(values, &q, enable_chinese_search, LabelKind::Studio);
+    let user_data = include_taxonomy_user_data(&q);
+    let items = page
+        .items
+        .iter()
+        .map(|name| taxonomy_item("Studio", name, &state.server_id, user_data))
+        .collect();
+    Ok(taxonomy_page(items, page.total, &q))
 }
 
 pub async fn get_studio(
@@ -769,7 +833,7 @@ pub async fn list_official_ratings(
     )
     .await?;
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
-    let page = paged_taxonomy_values(rows, &q, enable_chinese_search, false);
+    let page = paged_taxonomy_values(rows, &q, enable_chinese_search, LabelKind::Name);
     let ratings: Vec<Value> = page.items.iter().map(|r| json!({ "Name": r })).collect();
     Ok(json!({
         "Items": ratings,
@@ -814,13 +878,17 @@ pub async fn list_tag_dictionary(
     )
     .await?;
     let chinese = q.search_term.is_some() && state.search_sort_flags().await.enable_chinese_search;
-    let years = matches!(kind, DictionaryKind::Years);
-    let page = paged_taxonomy_values(values, &q, chinese, years);
+    let labels = match kind {
+        DictionaryKind::Years => LabelKind::Year,
+        DictionaryKind::Tags => LabelKind::Tag,
+        _ => LabelKind::Name,
+    };
+    let page = paged_taxonomy_values(values, &q, chinese, labels);
     let items: Vec<_> = page
         .items
         .into_iter()
         .map(|name| {
-            if years {
+            if matches!(kind, DictionaryKind::Years) {
                 json!({"Name": name})
             } else {
                 json!({"Name": name, "Id": name})
@@ -845,7 +913,6 @@ pub async fn find_trailers(
     auth: AuthenticatedUser,
     q: TrailersQuery,
 ) -> AppResult<emby_dto::query::QueryResult<emby_dto::base_item::BaseItemDto>> {
-    use emby_catalog::item_dto::row_to_dto_with_server_id;
     use emby_db::repo::items::ItemQuery;
     use emby_dto::base_item::BaseItemDto;
     use emby_dto::query::QueryResult;
@@ -864,7 +931,7 @@ pub async fn find_trailers(
     let items: Vec<BaseItemDto> = result
         .items
         .into_iter()
-        .map(|row| row_to_dto_with_server_id(row, Some(state.server_id.as_str())))
+        .map(|row| access.item_dto(row, &state.server_id))
         .collect();
     let total = result.total_count as i32;
     Ok(QueryResult {
@@ -892,8 +959,8 @@ fn requested_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppRe
 #[cfg(test)]
 mod tests {
     use super::{
-        TaxonomyQuery, default_user_data_json, paged_taxonomy_values, taxonomy_detail_item,
-        taxonomy_requested_is_favorite,
+        LabelKind, TaxonomyQuery, default_user_data_json, paged_taxonomy_values,
+        taxonomy_detail_item, taxonomy_requested_is_favorite,
     };
     use chrono::TimeZone;
     use serde_json::json;
@@ -907,9 +974,46 @@ mod tests {
         };
         for names in [["ÉTÉ", "été"], ["été", "ÉTÉ"]] {
             let values = vec![names[0].into(), names[1].into(), "Aventure".into()];
-            let page = paged_taxonomy_values(values, &query, false, false);
+            let page = paged_taxonomy_values(values, &query, false, LabelKind::Tag);
             assert_eq!(page.total, 2);
             assert_eq!(page.items, ["ÉTÉ"]);
+        }
+    }
+
+    #[test]
+    fn public_ids_use_the_trimmed_representative_label() {
+        for (kind, id) in [
+            (LabelKind::Studio, super::taxonomy_id("Studio", "ÉTÉ")),
+            (LabelKind::Tag, "été".to_owned()),
+        ] {
+            let query = TaxonomyQuery {
+                ids: Some(id),
+                ..Default::default()
+            };
+            let values = vec!["été".into(), "\u{3000}ÉTÉ\t".into(), "Other".into()];
+            let page = paged_taxonomy_values(values, &query, false, kind);
+            assert_eq!(page.total, 1);
+            assert_eq!(page.items, ["ÉTÉ"]);
+        }
+    }
+
+    #[test]
+    fn person_projection_only_reads_requested_avatars() {
+        for (enabled, types, limit, read) in [
+            (None, None, None, true),
+            (Some(false), Some("Primary"), None, false),
+            (None, Some("Logo"), None, false),
+            (None, None, Some(0), false),
+            (Some(true), Some("Logo, primary"), Some(1), true),
+        ] {
+            let query = TaxonomyQuery {
+                enable_images: enabled,
+                enable_image_types: types.map(str::to_owned),
+                image_type_limit: limit,
+                ..Default::default()
+            };
+            let fields = super::super::person_list_fields(None, query.load_primary(), false);
+            assert_eq!(fields.skip_images, !read);
         }
     }
 

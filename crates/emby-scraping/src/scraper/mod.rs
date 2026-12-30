@@ -21,7 +21,7 @@ use emby_db::PgPool;
 use futures_util::{StreamExt, stream};
 use tracing::{debug, info, warn};
 
-use emby_core::metadata_fields::field_locked;
+use emby_core::metadata_fields::{field_locked, merged_lock_fields};
 use emby_db::models::MediaItemRow;
 use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, publish_scraped_catalog},
@@ -159,6 +159,7 @@ struct ScrapeSession<'a> {
     has_image_providers: bool,
     tvdb_available: bool,
     allow_dedup_reuse: bool,
+    retrying: bool,
     // Artwork helpers share &self across awaits. A later failure must not
     // hide catalog writes that already committed.
     catalog_written: AtomicBool,
@@ -234,7 +235,9 @@ pub(crate) async fn scrape_tracked(
                     return result;
                 }
                 error = err.to_string();
-                if retryable_scrape_error(err) {
+                if err.is::<AmbiguousMatch>() {
+                    ScrapeResult::NeedsConfirmation(&error)
+                } else if retryable_scrape_error(err) {
                     ScrapeResult::RetryableFailure(&error)
                 } else {
                     ScrapeResult::PermanentFailure(&error)
@@ -276,11 +279,11 @@ async fn scrape_version(
             return Ok(ScrapeOutcome::NoMatch);
         }
     };
-    if initial_row.is_locked {
+    if initial_row.is_locked || initial_row.scrape_status.as_deref() == Some("needs_confirmation") {
         info!(
             item_id = %item_id,
             name = %name,
-            "Skipping metadata scrape because item has LockData enabled"
+            "Skipping metadata scrape of a locked item or pending identification"
         );
         return Ok(ScrapeOutcome::SkippedLocked);
     }
@@ -293,7 +296,11 @@ async fn scrape_version(
         _ => MediaType::Movie,
     };
 
+    // A failed attempt may have committed the catalog but not its sidecars.
+    // Reusing that same row would incorrectly acknowledge the unfinished work.
+    let retrying = initial_row.scrape_status.as_deref() == Some("failed");
     let allow_dedup_reuse = options.reuse_existing_canonical
+        && !retrying
         && !options.replace_metadata
         && !options.replace_images
         && options.replace_local_image_paths.is_empty()
@@ -308,7 +315,7 @@ async fn scrape_version(
         .await;
 
     // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
-    let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await;
+    let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await?;
     let local = local_nfo.metadata.as_ref();
     let lock_data = local.is_some_and(|nfo| nfo.lock_data);
     let allow_dedup_reuse =
@@ -352,6 +359,7 @@ async fn scrape_version(
         has_image_providers,
         tvdb_available,
         allow_dedup_reuse,
+        retrying,
         catalog_written: AtomicBool::new(false),
         provider_guard: None,
     };
@@ -382,6 +390,10 @@ async fn scrape_version(
 
         // ── Step 3: 合并所有结果 ──────────────────────────────────────────
         let mut merged = merge(&all_results);
+        // A local title without an ID is not evidence for replacing a binding.
+        if options.force_title_search && !identity.is_anchored() {
+            return Ok(ScrapeOutcome::NoMatch);
+        }
         // A path tag can guide lookup, but only a verified provider or local
         // metadata may persist it. Preserve aliases from the accepted DB identity.
         if !identity.replace_stored {
@@ -431,7 +443,7 @@ async fn persist_scrape(
         replace_provider_ids,
         ..Default::default()
     }
-    .apply_unlocked(pool, session.item_id)
+    .bind_scraped(pool, session.item_id, session.options.force_title_search)
     .await?;
     let item_id = binding.version_id;
     session.item_id = item_id;
@@ -475,12 +487,11 @@ async fn persist_scrape(
         ));
     }
     refresh_related_metadata(session, write, ordered_providers, merged, &update).await;
-    info!("Scraped '{}' successfully", name);
-
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
     if !merged.lock_data {
-        save_local_nfo(nfo_write_path, merged, item_type).await;
+        save_local_nfo(nfo_write_path, merged, item_type).await?;
     }
+    info!("Scraped '{}' successfully", name);
 
     Ok(finish_collection(
         session,
@@ -689,19 +700,6 @@ fn metadata_update(
             .map(str::to_string),
         ..Default::default()
     }
-}
-
-fn merged_lock_fields(existing: &[String], local: &[String]) -> Option<serde_json::Value> {
-    if local.is_empty() {
-        return None;
-    }
-    let mut fields = existing.to_vec();
-    for field in local {
-        if !field_locked(&fields, field) {
-            fields.push(field.clone());
-        }
-    }
-    Some(serde_json::json!(fields))
 }
 
 async fn persist_series_episode_catalog(

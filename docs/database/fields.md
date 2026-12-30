@@ -333,7 +333,7 @@
 - `CHECK (browse_parent_id <> id)`
 - `CHECK (community_rating IS NULL OR community_rating::text <> 'NaN'::text AND community_rating >= 0::double precision AND community_rating <= 10::double precision)`
 - `CHECK (library_kind = 'physical'::text)`
-- `CHECK (scrape_status = ANY (ARRAY['ok'::text, 'no_match'::text, 'failed'::text]))`
+- `CHECK (scrape_status IN ('ok', 'no_match', 'failed', 'needs_confirmation'))`，见[待确认状态迁移](../../migrations/pg19/005_scrape_needs_confirmation.sql)。
 - `CHECK (tv_parent_id IS NULL AND tv_parent_type IS NULL OR tv_parent_id IS NOT NULL AND tv_parent_type IS NOT NULL AND (type = 'Season'::text AND tv_parent_type = 'Series'::text OR type = 'Episode'::text AND (tv_parent_type = ANY (ARRAY['Series'::text, 'Season'::text]))))`
 
 | 字段 | 类型 | 必填 | 默认值或生成规则 |

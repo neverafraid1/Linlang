@@ -63,7 +63,7 @@ class HttpSqlAudit(unittest.TestCase):
         routes = audit.inventory()
         self.assertEqual({route for _, route in routes}, set(audit.SNAPSHOT.read_text().splitlines()))
         self.assertEqual(collections.Counter(k[0] for k in routes),
-                         dict(GET=226, HEAD=29, POST=177, DELETE=36, PUT=2, ANY=2))
+                         dict(GET=227, HEAD=29, POST=177, DELETE=36, PUT=2, ANY=2))
 
     def test_chains_factories_and_closure_literals(self):
         self.assertEqual(list(audit.bindings("get(read).head(info).delete(remove)")),
@@ -147,6 +147,13 @@ class HttpSqlAudit(unittest.TestCase):
             self.assertEqual((row["old_peak"], row["peak"]), ("2", "3"))
             self.assertEqual((row["added"], row["removed"]), ("job,read", "old"))
             self.assertEqual((row["job_sql"], row["repeated"]), ("job", "jobx2"))
+            # A second capture must compare against the previous observation,
+            # including owned jobs, rather than the historic audit.
+            next_capture = Path(tmp) / "next.tsv"
+            audit.write_comparison(rows, out, next_capture)
+            with next_capture.open() as stream:
+                same, = csv.DictReader(stream, delimiter="\t")
+            self.assertEqual((same["old_peak"], same["added"], same["removed"]), ("3", "-", "-"))
             with self.assertRaisesRegex(ValueError, "inventory"):
                 audit.write_comparison([], old, out)
 

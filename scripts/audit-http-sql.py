@@ -53,7 +53,7 @@ def bindings(expression):
 
 def declarations(file):
     text = file.read_text()
-    text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, 1)[0]
+    text = re.split(r"#\[cfg\(test\)\]\s*mod\s+\w+\s*\{", text, maxsplit=1)[0]
     tok = [t for t in tokens(text) if not t[0].startswith("//")]
     w = [t[0] for t in tok]
     pairs = delimiter_pairs(w)
@@ -275,8 +275,12 @@ def main():
                         help="PostgreSQL jsonlog[.gz] with auto_explain, isolated *_test databases only")
     parser.add_argument("--plans", type=Path, help="private SQL and JSON plans from synthetic tests")
     parser.add_argument("--compare", type=Path, metavar="TSV",
-                        help="compare observed SQL with docs/pg19-http-sql-coverage.tsv")
+                        help="write the per-operation SQL comparison")
+    parser.add_argument("--baseline", type=Path, metavar="TSV",
+                        help="use a previous comparison as the baseline (default: docs/pg19-http-sql-coverage.tsv)")
     args = parser.parse_args()
+    if args.baseline and not args.compare:
+        parser.error("--baseline requires --compare")
     if args.compare and not args.events:
         parser.error("--compare requires --events")
     if args.pg_log and not (args.events and args.plans):
@@ -293,7 +297,7 @@ def main():
               sum(bool(r["succeeded"]) for r in report), "with at least one 2xx/3xx or 101,",
               dict(skipped), "unmapped responses by status")
     if args.compare:
-        write_comparison(report, ROOT / "docs/pg19-http-sql-coverage.tsv", args.compare)
+        write_comparison(report, args.baseline or ROOT / "docs/pg19-http-sql-coverage.tsv", args.compare)
     if args.json:
         args.json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     if args.plans:

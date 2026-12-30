@@ -2,7 +2,9 @@
 
 2026-12-30，以本地 `36ce547` 加本轮工作区变更为准。核对范围包括路由、鉴权、业务查询、写入事务和由请求启动的工作。使用独立 PostgreSQL 19.0 和合成媒体。手机预览库只用于核对查询计划和先前的只读场景验证，未在其上重放写入、跑集成测试或测 debug 耗时。
 
-> 本文与两张原始清单保留首次审计的证据。后续两轮更新依次见[接口 SQL 复核](pg19-http-sql-recheck.md)和[存储与缓存改造复核](pg19-storage-cache-review.md)。
+> 本文与两张原始清单保留首次审计的证据。后续更新见[接口 SQL 复核](pg19-http-sql-recheck.md)、[存储与缓存改造复核](pg19-storage-cache-review.md)和[业务 SQL 与写放大复核](pg19-business-sql-review.md)。
+
+v0.1.2 后的定向复核在[逐接口清单](pg19-http-sql-coverage.tsv)补录了 `GET /Linlang/System/Health`，并更新了 `POST /Linlang/Users`。隔离 PG19 分别采集 5 次体检和 12 次建号请求，单次最多 3 条和 6 条 SQL，没有重复语句。双端并发测试中，已生成的 HLS 分片分别返回 200 和 403，两次均未发出 SQL。现有 377 条路径、473 个操作。下文统计保留首次审计口径。
 
 ## 覆盖和证据
 

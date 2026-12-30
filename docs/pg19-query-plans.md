@@ -19,8 +19,43 @@
 | 导出观看记录 | 以一个只看过一部电影和一集剧的用户验证已看过滤。其他用户的状态不应被读入。 |
 | 删除外挂字幕 | 有共享文件时保留文件。未命中时仍通过路径部分索引查找，包含只有 Path 的导入记录。 |
 | 浏览预告片 | 同一个条目的两个版本均可返回，查询可以使用库和类型索引。 |
+| 重扫一季剧集 | 对比 1、256、257 集的整轮 SQL 次数。无变化时不改媒体行，替换一集时只更新该文件版本。 |
 
 测试会从独立连接的 `pg_prepared_statements` 提取实际业务 SQL，用相同参数在合成数据上运行 `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON)`。覆盖索引的测试在一次性数据库中写入样本并执行 `VACUUM (ANALYZE)`，模拟已维护的目录。检查返回内容、执行的索引、扫描关系、行数和循环次数。计划允许 PostgreSQL 选择不同的连接方式，不比较耗时或整棵树的文本。
+
+## 整季重扫的批次和写入范围
+
+[`test_pg19_episode_scan_batch_sql_and_writes`](../tests/search_and_index_regression_test.rs) 在临时目录里逐步扩充同一季。每次新增文件后走完整扫库，再原样重扫，最后只改变该季最后一集的文件大小。跳过远端刮削和媒体探测，保留本地发现、剧季识别、文件比对、缺失对账和扫描完成登记。
+
+每次扫描独占一个 PostgreSQL 会话，开始前清空已准备语句，结束后累加 `pg_prepared_statements` 的 `custom_plans + generic_plans`。若语句缓存已满，测试失败，避免漏计被驱逐的 SQL。计数包含同一语句的重复执行，排除建库、测试断言和未预编译的事务控制命令。日志里的 `PG19_SCAN` 分别报告本轮总次数和按路径批量查询的次数。
+
+同一目录的文件通过队列交给扫描器，[`recv_many`](../crates/emby-library/src/ingestion.rs) 每次最多取 256 个，首批可能提前返回。257 集至少需要两次路径查询。扣除实际的路径查询后，无变化重扫和单集替换分别与单集样本比较，防止剧季查找或写前复核随集数增长。
+
+对比 `media_entities`、`media_presentations`、`media_versions` 的主键和 PostgreSQL 行版本 `xmin`，即使写回的数据值相同也能发现重写。替换后还要核对文件 ID 不变、大小正确、内容修订号只增加一次。库级 `last_scan_at` 正常更新，不计作媒体行重写。
+
+2026-12-30 在隔离 PG19 上对照原版和批量入库版。每个阶段的总数包含路径查询。下表选择同样分成两批的样本。
+
+| 季内集数 | 本轮新增 | 原新增 SQL | 批量版新增 SQL | 无变化重扫 SQL | 替换一集 SQL | 每轮路径查询 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 集及剧、季 | 44 | 44 | 9 | 18 | 1 |
+| 256 | 255 集 | 3,836 | 41 | 10 | 19 | 2 |
+| 257 | 1 集 | 26 | 26 | 10 | 19 | 2 |
+
+从 1 集扩到 256 集，原先基础扫描 10 次、智能合集查询 1 次，另有 255 × 15 次逐集操作。[批量路径](../crates/emby-db/src/repo/items/write/insertion/batch.rs)把这部分降为 2 × 15 次。每批共用来源组锁、父级检查和 ID 分配，分别向内容身份、媒体实体、展示分组和文件版本执行一条多行插入。四张表仍各新增 255 行。已有剧季且没有外部身份的样本才适用这个计数。剧集已识别时还需批量匹配可信别名。
+
+批次沿用文件发现队列的上限。同库、同类型、同父级且来源组独立的新文件可以合写。组已存在、组重复、仅一个新文件或需要逐项解析归属时，沿用[原有归属判定](../crates/emby-db/src/repo/items/write/insertion.rs)。替换文件仍按已观察到的原文件检查。回归同时核对每集的集号、路径、剧季归属、主版本和独立播放身份。扣除实际路径查询后，新增上限为不变重扫成本加一次智能合集查询，再加每个发现批次最多 15 次 SQL。设置 `LINLANG_PRINT_QUERY_PLANS=1` 可查看 `PG19_SCAN_SQL` 的分项计数。
+
+### 表内写入和触发器成本
+
+在仅运行这个用例的独立 PG19 实例开启 `pg_stat_statements.track = all`，重置该实例统计后各执行一次。下表跨完整三轮样本，包括剧、季和 257 集。触发器内的 SQL 单独统计，不加到上表的客户端 SQL 中。
+
+| 动作 | 原执行次数 | 批量版执行次数 | 原影响行数 | 批量版影响行数 |
+| --- | ---: | ---: | ---: | ---: |
+| 四张表的 INSERT，按每张表计 | 259 | 6 | 259 | 259 |
+| 触发器按实体查主版本 | 259 | 259 | 259 | 259 |
+| 触发器写回主版本 | 259 | 259 | 259 | 4 |
+
+新实体的唯一版本已知，插入时直接填 `primary_version_id`，延迟外键在提交时验证归属。[触发器](../migrations/pg19/001_initial_schema.sql#L124)仍逐行复核，值一致时跳过写回。剩余 4 行来自首次建剧、建季、首集和第 257 集。该测量能说明 SQL 数和改写行数的变化，不能按比例推算总耗时、锁数量或 WAL 字节数。
 
 ## 混合分页的边界
 
@@ -53,6 +88,7 @@ mkdir -p target
 cargo test --locked -p emby-integration-tests -- --ignored --test-threads=1 --nocapture \
   test_pg19_core_home_and_credits_explain_plans \
   test_pg19_catalog_count_and_movie_people_plans \
+  test_pg19_episode_scan_batch_sql_and_writes \
   test_pg19_identity_lookup \
   persons_explain_reads_visible_credits_without_version_or_profile_expansion \
   | tee target/pg19-query-plans.log
@@ -62,7 +98,7 @@ test -s target/pg19-query-plans.jsonl
 
 每条 JSON 记录包含 `case`、参数化的 `sql` 和实际执行的 `plan`。回归数据来自测试夹具，禁止把业务库日志、连接串或用户令牌放进仓库。完整 HTTP 覆盖和后台操作的边界见[接口 SQL 审核](pg19-http-sql-audit.md)。
 
-`target_schema_roundtrip` 有独立的数据库名称保护。在全新的隔离实例中另开 Bash 子进程运行。测试会自行新建和删除子库，重新执行 [002](../migrations/pg19/002_catalog_query_indexes.sql)、[003](../migrations/pg19/003_stream_path_references.sql) 和 [004](../migrations/pg19/004_catalog_sort_name.sql)，校验十个索引的有效性、定义和对象 ID。下面的命令只在成功创建固定名称的库后才登记清理动作。
+`target_schema_roundtrip` 有独立的数据库名称保护。在全新的隔离实例中另开 Bash 子进程运行。测试会自行新建和删除子库，重新执行 [002](../migrations/pg19/002_catalog_query_indexes.sql)、[003](../migrations/pg19/003_stream_path_references.sql)、[004](../migrations/pg19/004_catalog_sort_name.sql) 和 [005](../migrations/pg19/005_scrape_needs_confirmation.sql)，校验十一个索引的有效性、定义和对象 ID。下面的命令只在成功创建固定名称的库后才登记清理动作。
 
 ```bash
 (

@@ -1,6 +1,7 @@
 // Linlang API 客户端
 import type {
   BackgroundTriggerResponse,
+  SystemHealthReport,
   BackupFile,
   BackupListResponse,
   BackupStatus,
@@ -39,6 +40,7 @@ import type {
   ExternalListPresetDto,
   ExternalListProviderDto,
   ExternalListSyncResponse,
+  IdentificationPreview,
   MetadataIssuePage,
   MetadataIssueQuery,
   MetadataProviderSettings,
@@ -196,15 +198,24 @@ export interface UserPolicy {
   SimultaneousStreamLimit: number
   MaxParentalRating?: number | null
   BlockedTags?: string[]
+  IsTagBlockingModeInclusive?: boolean
+  BlockUnratedItems?: boolean | string[]
   EnableAllDevices: boolean
   EnabledDevices?: string[]
   EnableAllChannels: boolean
   EnableAllFolders: boolean
-  EnabledFolders?: string[]
+  EnabledFolders?: (string | number)[]
   BlockedFolders?: string[] | null
   InvalidLoginAttemptCount: number
   EnablePublicSharing: boolean
   RemoteClientBitrateLimit: number
+}
+
+export type UserCopyOption = 'Libraries' | 'ParentalControl' | 'Playback'
+
+export interface UserPermissionCopy {
+  userId: string
+  options: UserCopyOption[]
 }
 
 export interface ParentalRatingOption {
@@ -351,7 +362,7 @@ export interface RemoteImage {
 
 export interface RemoteSearchResult {
   Name: string
-  ProductionYear?: number
+  ProductionYear?: number | null
   ImageUrl?: string
   Overview?: string
   SearchProviderName?: string
@@ -489,6 +500,18 @@ export type ItemMetadataUpdate = Partial<Pick<BaseItem,
 >> & {
   ProductionYear?: number | null
   CommunityRating?: number | null
+}
+
+// Remote catalogue rows have no local media ID or playback source.
+export interface VirtualEpisode {
+  Type: 'Episode'
+  LocationType: 'Virtual'
+  SeriesId: string
+  ParentIndexNumber: number
+  IndexNumber: number
+  PremiereDate: string
+  Name?: string
+  Overview?: string
 }
 
 interface QueryResult<T> {
@@ -698,7 +721,7 @@ function getOrCreateDeviceId(): string {
   return deviceId
 }
 
-interface AdminWsEvent {
+export interface AdminWsEvent {
   MessageType: string
   Data?: Record<string, unknown>
   MessageId?: string
@@ -792,10 +815,6 @@ export function subscribeAdminEvents(listener: AdminEventListener): () => void {
       }, 300)
     }
   }
-}
-
-export function isAdminEventsConnected(): boolean {
-  return adminWs?.readyState === WebSocket.OPEN
 }
 
 let authGeneration = 0
@@ -958,6 +977,7 @@ export const api = {
 
   // 系统
   getSystemInfo: noBody<SystemInfo>('GET', '/System/Info'),
+  getSystemHealth: noBody<SystemHealthReport>('GET', '/Linlang/System/Health'),
 
   // 用户
   async getUsers(startIndex = 0, limit = 50): Promise<{ Items: User[]; TotalRecordCount: number }> {
@@ -973,8 +993,11 @@ export const api = {
     return user
   },
 
-  async createUser(name: string, password: string): Promise<User> {
-    return request<User>('POST', '/Linlang/Users', { Name: name, Password: password })
+  async createUser(name: string, password: string, copy?: UserPermissionCopy): Promise<User> {
+    if (copy && (!copy.userId || !copy.options.length)) throw new Error('请选择来源用户和至少一组权限')
+    return request<User>('POST', '/Linlang/Users', {
+      Name: name, Password: password, CopyFromUserId: copy?.userId, UserCopyOptions: copy?.options,
+    })
   },
 
   async deleteUser(id: string) {
@@ -1199,6 +1222,10 @@ export const api = {
     })
   },
 
+  async getIdentificationPreview(id: string) {
+    return request<IdentificationPreview>('GET', `/Items/${encodeURIComponent(id)}/MetadataEditor?Fields=Identification`)
+  },
+
   async applySearchResult(
     id: string,
     providerIds: Record<string, string>,
@@ -1338,6 +1365,10 @@ export const api = {
   // 计划任务
   getScheduledTasks: noBody<ScheduledTask[]>('GET', '/ScheduledTasks'),
 
+  getScheduledTask(id: string) {
+    return request<ScheduledTask>('GET', `/ScheduledTasks/${encodeURIComponent(id)}`)
+  },
+
   async runTask(id: string) {
     return request('POST', `/ScheduledTasks/Running/${id}`)
   },
@@ -1420,6 +1451,16 @@ export const api = {
 
   async getNextUp(userId = currentUserId(), limit = 12, fields?: string): Promise<QueryResult<BaseItem>> {
     return request('GET', `/Shows/NextUp${queryString({ UserId: userId, Limit: limit, Fields: fields })}`)
+  },
+
+  async getVirtualEpisodes(
+    kind: 'Missing' | 'Upcoming', seriesId: string, startIndex: number, limit: number,
+  ): Promise<QueryResult<VirtualEpisode>> {
+    if (!seriesId.trim()) throw new Error('缺少剧集 ID')
+    const query = queryString({
+      ParentId: seriesId, UserId: currentUserId(), StartIndex: startIndex, Limit: limit, EnableImages: false,
+    })
+    return request('GET', `/Shows/${kind}${query}`)
   },
 
   // 文件浏览器

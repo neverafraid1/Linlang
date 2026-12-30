@@ -149,29 +149,29 @@ function MediaRow({
 
 async function fetchHome(): Promise<HomeSnapshot> {
   const userId = api.getCurrentUserId()
-  const partialFailures: string[] = []
-  const [viewsResult, resumeResult, nextUpResult, latestResult, movieResult, seriesResult] = await Promise.all([
-    api.getUserViews(userId),
-    api.getResumeItems(userId, 16, ITEM_FIELDS).catch(() => {
-      partialFailures.push('继续观看')
-      return { Items: [], TotalRecordCount: 0 }
-    }),
-    api.getNextUp(userId, 16, ITEM_FIELDS).catch(() => {
-      partialFailures.push('下一集')
-      return { Items: [], TotalRecordCount: 0 }
-    }),
-    api.getLatestItems(userId, { Limit: 24, IncludeItemTypes: 'Movie,Episode,Series', Fields: ITEM_FIELDS }),
-    api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Movie', SortBy: 'DateCreated', SortOrder: 'Descending', Limit: 24, Fields: ITEM_FIELDS }),
-    api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Series', SortBy: 'SortName', SortOrder: 'Ascending', Limit: 24, Fields: ITEM_FIELDS }),
-  ])
+  const sections = [
+    ['媒体库', api.getUserViews(userId)],
+    ['继续观看', api.getResumeItems(userId, 16, ITEM_FIELDS)],
+    ['下一集', api.getNextUp(userId, 16, ITEM_FIELDS)],
+    ['最新添加', api.getLatestItems(userId, { Limit: 24, IncludeItemTypes: 'Movie,Episode,Series', Fields: ITEM_FIELDS })],
+    ['电影', api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Movie', SortBy: 'DateCreated', SortOrder: 'Descending', Limit: 24, Fields: ITEM_FIELDS })],
+    ['剧集', api.getItems({ UserId: userId, Recursive: true, IncludeItemTypes: 'Series', SortBy: 'SortName', SortOrder: 'Ascending', Limit: 24, Fields: ITEM_FIELDS })],
+  ] as const
+  const results = await Promise.allSettled(sections.map(([, request]) => request))
+  const failed: string[] = []
+  const [views, resume, nextUp, latest, movies, series] = results.map((result, i) => {
+    if (result.status === 'fulfilled') {
+      const items = Array.isArray(result.value) ? result.value : result.value?.Items
+      if (Array.isArray(items)) return items
+    }
+    failed.push(sections[i][0])
+    return []
+  })
+  // Do not replace a previously usable snapshot with six empty rows during an outage.
+  if (failed.length === sections.length) throw new Error('首页加载失败，请刷新重试')
   return {
-    warning: partialFailures.length ? `部分栏目加载失败：${partialFailures.join('、')}` : '',
-    views: viewsResult.Items || [],
-    resume: resumeResult.Items || [],
-    nextUp: nextUpResult.Items || [],
-    latest: latestResult || [],
-    movies: movieResult.Items || [],
-    series: seriesResult.Items || [],
+    warning: failed.length ? `部分栏目加载失败：${failed.join('、')}` : '',
+    views, resume, nextUp, latest, movies, series,
   }
 }
 
@@ -201,14 +201,14 @@ export default function HomePage() {
 
   const hero = resume[0] || latest[0] || movies[0] || series[0]
   const heroBackdrop = hero ? backdropUrl(hero, 1800) : null
+  const refresh = <RefreshButton variant="ghost" onClick={() => void loadHome()} spinning={refreshing} disabled={refreshing} />
 
   if (!hasLoaded && refreshing) return <LoadingState />
-  if (!hasLoaded && error) return <AlertBanner tone="error">{error}</AlertBanner>
+  if (!hasLoaded && error) return <AlertBanner action={refresh}>{error}</AlertBanner>
 
   return (
     <div className="space-y-7 pb-8">
-      {error && <AlertBanner tone="error">{error}</AlertBanner>}
-      {warning && <AlertBanner tone="error">{warning}</AlertBanner>}
+      {(error || warning) && <AlertBanner action={views.length ? undefined : refresh}>{error || warning}</AlertBanner>}
 
       {hero && (
         <section
@@ -255,12 +255,7 @@ export default function HomePage() {
         <section className="space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-[15px] font-semibold tracking-tight text-ink">媒体库</h2>
-            <RefreshButton
-              variant="ghost"
-              onClick={() => void loadHome()}
-              spinning={refreshing}
-              disabled={refreshing}
-            />
+            {refresh}
           </div>
           <div className="flex gap-3 overflow-x-auto pb-1">
             {views.map(view => (
@@ -309,7 +304,7 @@ export default function HomePage() {
       <MediaRow title="电影" items={movies} onOpen={openItemDetail} />
       <MediaRow title="剧集" items={series} onOpen={openItemDetail} />
 
-      {!hero && (
+      {!hero && !nextUp.length && !warning && !error && (
         <Card>
           <EmptyState icon={<Film className="h-5 w-5" />} title="媒体库为空" />
         </Card>

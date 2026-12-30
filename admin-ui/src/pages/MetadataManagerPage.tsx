@@ -429,14 +429,14 @@ function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
   const badge = scrapeBadge(item)
   const locked = itemIsLocked(item)
   return (
-    <div className="min-w-24 max-w-52 space-y-1">
+    <div className="min-w-24 max-w-64 space-y-1">
       <div className="flex flex-wrap gap-1">
         {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
         {locked && <Badge tone="warning"><Lock className="h-3 w-3" />已锁定</Badge>}
         {!locked && !badge && <span className="text-xs text-ink-faint">可更新</span>}
       </div>
       {badge?.detail && (
-        <div title={badge.detail} className="truncate text-xs text-ink-muted">{badge.detail}</div>
+        <div title={badge.detail} className="line-clamp-3 text-xs text-ink-muted [overflow-wrap:anywhere]">{badge.detail}</div>
       )}
     </div>
   )
@@ -457,6 +457,7 @@ export default function MetadataManagerPage() {
     Items: [], TotalRecordCount: 0, PendingQueueCount: 0, FailedCount: 0, NoMatchCount: 0,
   })
   const { Items: items, TotalRecordCount: total } = list
+  const currentIssue = identifying && items.find(row => row.Id === identifying.Id)
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -585,6 +586,8 @@ export default function MetadataManagerPage() {
     () => rowsCurrent ? selectedRows(items, selected) : [],
     [rowsCurrent, items, selected],
   )
+  const refreshable = selectedItems.filter(item => item.ScrapeStatus !== 'needs_confirmation')
+  const skipped = selectedItems.length - refreshable.length
 
   function toggle(id: string) {
     setSelected(current => {
@@ -596,13 +599,13 @@ export default function MetadataManagerPage() {
   }
 
   async function bulkRefresh(replaceAll: boolean) {
-    if (!selectedItems.length) return
+    if (!refreshable.length) return
     setBusy('refresh')
     try {
-      await forEachWithConcurrency(selectedItems, 4, item =>
+      await forEachWithConcurrency(refreshable, 4, item =>
         api.refreshItemMetadata(item.Id, replaceAll, item.Type === 'Series' || item.Type === 'Season'),
       )
-      toast.info(`已提交 ${selectedItems.length} 项刷新`)
+      toast.info(`已提交 ${refreshable.length} 项刷新`)
     } catch (err) {
       toast.exception(err, '批量刷新失败')
     } finally {
@@ -656,7 +659,7 @@ export default function MetadataManagerPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {rowsCurrent && list.PendingQueueCount > 0 && <Badge tone="accent">待刮削 {list.PendingQueueCount}</Badge>}
-            {rowsCurrent && list.FailedCount > 0 && (
+            {rowsCurrent && issueFilter !== 'needs_confirmation' && list.FailedCount > 0 && (
               <Button variant="ghost" size="sm" disabled={!!busy || loading} onClick={() => void retryIssues('failed')}>
                 重试失败项
               </Button>
@@ -704,10 +707,12 @@ export default function MetadataManagerPage() {
 
       {selectedItems.length > 0 && (
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/25 bg-accent-soft px-4 py-2.5">
-          <span className="text-xs font-semibold text-accent tabular-nums">已选 {selectedItems.length} 项</span>
+          <span className="text-xs font-semibold text-accent tabular-nums">
+            已选 {selectedItems.length} 项{skipped > 0 && `，批量刷新将跳过 ${skipped} 项待确认条目`}
+          </span>
           <div className="flex flex-wrap items-center gap-1.5">
-            <RefreshButton onClick={() => void bulkRefresh(false)} disabled={!!busy} />
-            <Button variant="secondary" size="sm" disabled={!!busy} onClick={() => void bulkRefresh(true)}>
+            <RefreshButton onClick={() => void bulkRefresh(false)} disabled={!!busy || !refreshable.length} />
+            <Button variant="secondary" size="sm" disabled={!!busy || !refreshable.length} onClick={() => void bulkRefresh(true)}>
               重新刮削
             </Button>
             <Button variant="secondary" size="sm" disabled={!!busy} onClick={() => void bulkLock(true)}>
@@ -736,7 +741,7 @@ export default function MetadataManagerPage() {
           <EmptyState icon={<PenLine className="h-5 w-5" />} title="无匹配媒体" />
         ) : (
           <div className={cn('overflow-x-auto transition-opacity duration-150', (loading || !rowsCurrent) && 'opacity-60 pointer-events-none')}>
-            <table className="w-full border-collapse text-left">
+            <table className="w-full table-fixed border-collapse text-left md:table-auto">
               <thead>
                 <tr className="border-b border-line text-xs font-semibold text-ink-faint">
                   <th className="w-10 px-4 py-3">
@@ -748,12 +753,12 @@ export default function MetadataManagerPage() {
                       onChange={e => setSelected(e.target.checked ? new Set(items.map(item => item.Id)) : new Set())}
                     />
                   </th>
-                  <th className="px-4 py-3">媒体</th>
-                  <th className="px-4 py-3">类型</th>
-                  <th className="px-4 py-3">年份</th>
-                  <th className="px-4 py-3">来源 ID</th>
-                  <th className="px-4 py-3">状态</th>
-                  <th className="px-4 py-3">操作</th>
+                  <th className="px-2 py-3 md:px-4">媒体</th>
+                  <th className="hidden px-4 py-3 md:table-cell">类型</th>
+                  <th className="hidden px-4 py-3 md:table-cell">年份</th>
+                  <th className="hidden px-4 py-3 md:table-cell">来源 ID</th>
+                  <th className="hidden px-4 py-3 md:table-cell">状态</th>
+                  <th className="w-20 px-2 py-3 md:w-auto md:px-4">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-line text-[13.5px]">
@@ -772,30 +777,34 @@ export default function MetadataManagerPage() {
                         onChange={() => toggle(item.Id)}
                       />
                     </td>
-                    <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-3 min-w-[200px]">
+                    <td className="px-2 py-2.5 md:px-4">
+                      <div className="flex items-center gap-3 md:min-w-[200px]">
                         <ItemThumbnail item={item} compact />
                         <div className="min-w-0">
                           <div className="font-medium text-ink truncate max-w-[340px]">{item.Name}</div>
-                          <div className="text-xs text-ink-faint truncate max-w-[340px]">
+                          <div className="hidden text-xs text-ink-faint truncate max-w-[340px] md:block">
                             {item.SeriesName || item.Overview || '-'}
+                          </div>
+                          <div className="text-xs text-ink-faint md:hidden">
+                            {[VIDEO_TYPE_LABELS[item.Type] || item.Type, item.ProductionYear].filter(Boolean).join(' · ')}
                           </div>
                         </div>
                       </div>
+                      <div className="mt-2 md:hidden"><ScrapeStatus item={item} /></div>
                     </td>
-                    <td className="px-4 py-2.5 text-xs text-ink-muted">{VIDEO_TYPE_LABELS[item.Type] || item.Type}</td>
-                    <td className="px-4 py-2.5 text-xs text-ink-muted tabular-nums">{item.ProductionYear || '-'}</td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-ink-faint">
+                    <td className="hidden px-4 py-2.5 text-xs text-ink-muted md:table-cell">{VIDEO_TYPE_LABELS[item.Type] || item.Type}</td>
+                    <td className="hidden px-4 py-2.5 text-xs text-ink-muted tabular-nums md:table-cell">{item.ProductionYear || '-'}</td>
+                    <td className="hidden px-4 py-2.5 font-mono text-xs text-ink-faint md:table-cell">
                       {item.ProviderIds.Tmdb || item.ProviderIds.Tvdb || item.ProviderIds.Imdb || item.ProviderIds.Bangumi || '-'}
                     </td>
-                    <td className="px-4 py-2.5">
+                    <td className="hidden px-4 py-2.5 md:table-cell">
                       <ScrapeStatus item={item} />
                     </td>
-                    <td className="px-4 py-2.5" onClick={event => event.stopPropagation()}>
+                    <td className="px-2 py-2.5 md:px-4" onClick={event => event.stopPropagation()}>
                       <Button
                         variant="ghost"
                         size="sm"
-                        disabled={itemIsLocked(item) || !rowsCurrent || loading}
+                        disabled={!rowsCurrent || loading}
                         onClick={() => setIdentifying(item)}
                         aria-label={`识别 ${item.Name}`}
                       >
@@ -824,6 +833,7 @@ export default function MetadataManagerPage() {
           itemId={identifying.Id}
           initialItem={identifying}
           initialTab="scrape"
+          scrapeIssue={currentIssue ? scrapeBadge(currentIssue)?.detail : undefined}
           onClose={() => setIdentifying(null)}
           onRefresh={() => {
             invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])

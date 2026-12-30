@@ -9,10 +9,12 @@ import {
   Tv,
   Upload,
 } from 'lucide-react'
-import { api, isAdminEventsConnected, subscribeAdminEvents, type BaseItem, type RemoteSearchResult, type RemoteSubtitle } from '../api'
+import { api, subscribeAdminEvents, type BaseItem, type RemoteSearchResult, type RemoteSubtitle } from '../api'
 import { useCurrentUser } from '../lib/useCurrentUser'
 import { formatBytes, formatRuntime, itemImageUrl } from '../lib/format'
+import { identificationReview, metadataRefreshResult } from '../lib/identification'
 import SafeImage from './SafeImage'
+import VirtualEpisodes, { episodeTabs } from './VirtualEpisodes'
 import { useFeedback } from './Feedback'
 import { Button, DeleteIconButton } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
@@ -22,17 +24,7 @@ import { Select } from './ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { cn } from '../lib/utils'
 
-export function matchesMetadataRefreshEvent(data: Record<string, unknown> | undefined, targetId: string): boolean {
-  if (!data || !targetId) return false
-  const itemId = typeof data.ItemId === 'string'
-    ? data.ItemId
-    : typeof data.ItemId === 'number'
-      ? String(data.ItemId)
-      : ''
-  return targetId === itemId
-}
-
-export type DetailTab = 'info' | 'media' | 'people' | 'subtitles' | 'scrape'
+export type DetailTab = 'info' | 'media' | 'people' | 'subtitles' | 'scrape' | typeof episodeTabs[number]['value']
 
 export const ITEM_FIELDS = [
   'Overview',
@@ -94,6 +86,8 @@ const SEARCH_PROVIDER_OPTIONS = [
   { value: 'Bangumi', label: 'Bangumi' },
 ]
 
+const ID_PROVIDERS = { Tmdb: 'TMDB', Tvdb: 'TVDB', Imdb: 'IMDb', Bangumi: 'Bangumi' }
+
 function normalizeProviderKey(name?: string): string {
   const key = (name || '').trim().toLowerCase()
   if (key === 'themoviedb' || key === 'tmdb') return 'themoviedb'
@@ -153,6 +147,7 @@ interface ItemDetailModalProps {
   initialItem?: Partial<BaseItem> | null
   initialItemComplete?: boolean
   initialTab?: DetailTab
+  scrapeIssue?: string | null
   onClose: () => void
   onRefresh?: () => void
 }
@@ -162,6 +157,7 @@ export default function ItemDetailModal({
   initialItem,
   initialItemComplete = false,
   initialTab = 'info',
+  scrapeIssue,
   onClose,
   onRefresh,
 }: ItemDetailModalProps) {
@@ -176,6 +172,7 @@ export default function ItemDetailModal({
   const [detailError, setDetailError] = useState('')
   const [activeTab, setActiveTab] = useState<DetailTab>(() => clampTab(initialTab))
   const [scraping, setScraping] = useState(false)
+  const [reviewing, setReviewing] = useState(false)
   const [scrapeMsg, setScrapeMsg] = useState('')
   const [scrapeError, setScrapeError] = useState('')
   const [searchResults, setSearchResults] = useState<RemoteSearchResult[]>([])
@@ -186,10 +183,7 @@ export default function ItemDetailModal({
   const [searchProvider, setSearchProvider] = useState('')
   const [searchName, setSearchName] = useState('')
   const [searchYear, setSearchYear] = useState('')
-  const [tmdbId, setTmdbId] = useState('')
-  const [tvdbId, setTvdbId] = useState('')
-  const [imdbId, setImdbId] = useState('')
-  const [bangumiId, setBangumiId] = useState('')
+  const [manualIds, setManualIds] = useState<Record<string, string>>({})
   const [subtitleLanguage, setSubtitleLanguage] = useState('chi')
   const [subtitleResults, setSubtitleResults] = useState<RemoteSubtitle[]>([])
   const [subtitleBusy, setSubtitleBusy] = useState(false)
@@ -197,6 +191,7 @@ export default function ItemDetailModal({
   const [subtitleError, setSubtitleError] = useState('')
   const [recursiveRefresh, setRecursiveRefresh] = useState(false)
   const mounted = useRef(true)
+  const finishRefresh = useRef<((result: ReturnType<typeof metadataRefreshResult>) => void) | null>(null)
   const detailRequestSeq = useRef(0)
   const initialItemRef = useRef(initialItem)
   initialItemRef.current = initialItem
@@ -204,7 +199,10 @@ export default function ItemDetailModal({
 
   useEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false }
+    return () => {
+      mounted.current = false
+      finishRefresh.current?.(null)
+    }
   }, [])
 
   useEffect(() => {
@@ -243,6 +241,7 @@ export default function ItemDetailModal({
     setScrapeMsg('')
     setScrapeError('')
     setSearchProvider('')
+    setManualIds({})
     setSubtitleMessage('')
     setSubtitleError('')
     setSubtitleResults([])
@@ -268,12 +267,8 @@ export default function ItemDetailModal({
       setSearchYear(item.ProductionYear?.toString() || '')
       resetSearch()
     }
-    setTmdbId(item.ProviderIds?.Tmdb || '')
-    setTvdbId(item.ProviderIds?.Tvdb || '')
-    setImdbId(item.ProviderIds?.Imdb || '')
-    setBangumiId(item.ProviderIds?.Bangumi || '')
     setRecursiveRefresh(item.Type === 'Series' || item.Type === 'Season')
-  }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName, item?.ProviderIds?.Tmdb, item?.ProviderIds?.Tvdb, item?.ProviderIds?.Imdb, item?.ProviderIds?.Bangumi])
+  }, [resetSearch, item?.Id, item?.Name, item?.ProductionYear, item?.Type, item?.SeriesId, item?.SeriesName])
 
   useEffect(() => {
     if (!isAdmin || activeTab !== 'scrape' || detailLoading || item?.Id !== itemId) return
@@ -301,135 +296,56 @@ export default function ItemDetailModal({
     : null
   const canProbeMedia = isAdmin && !!item && (item.Type === 'Movie' || item.Type === 'Episode') && Boolean(item.Path)
   const canRefreshChildren = !!item && (item.Type === 'Series' || item.Type === 'Season')
+  const canIdentify = !!item && ['Movie', 'Series', 'Season', 'Episode'].includes(item.Type)
 
-  async function runAndWaitForRefresh(trigger: () => Promise<void>) {
+  async function runAndWaitForRefresh(trigger: () => Promise<void>, mode: 'identify' | 'refresh') {
     if (!item) return
-    const successText = '刮削完成'
-    const startOverview = item.Overview
-    const startRating = item.CommunityRating
-    const startDateModified = item.DateModified
-
-    let resolveEvent: ((result: { status: string; error: string }) => void) | null = null
-    const eventPromise = new Promise<{ status: string; error: string }>(resolve => {
-      resolveEvent = resolve
+    // Subscribe first so a fast completion can arrive before the HTTP response.
+    // Applying IDs changes the item before scraping starts, so a changed row
+    // cannot establish the outcome of the background job.
+    const completion = new Promise<ReturnType<typeof metadataRefreshResult>>(resolve => {
+      finishRefresh.current = resolve
     })
     const unsubscribe = subscribeAdminEvents(event => {
-      if (event.MessageType !== 'MetadataRefreshCompleted') return
-      if (!matchesMetadataRefreshEvent(event.Data, item.Id)) return
-      resolveEvent?.({
-        status: typeof event.Data?.Status === 'string' ? event.Data.Status : 'Completed',
-        error: typeof event.Data?.Error === 'string' ? event.Data.Error : '',
-      })
+      const result = metadataRefreshResult(event)
+      if (result?.id === item.Id) finishRefresh.current?.(result)
     })
-
-    let lastCheckError = ''
-    const checkItemUpdated = async (): Promise<boolean> => {
-      try {
-        const updated = await api.getItem(
-          item.Id,
-          'Overview,CommunityRating,ProviderIds,DateModified',
-        )
-        if (!mounted.current) return true
-        const providerChanged = Boolean(
-          updated.ProviderIds
-          && Object.keys(updated.ProviderIds).length > 0
-          && JSON.stringify(updated.ProviderIds) !== JSON.stringify(item.ProviderIds || {}),
-        )
-        const modified = Boolean(updated.DateModified && updated.DateModified !== startDateModified)
-        return modified || updated.Overview !== startOverview || updated.CommunityRating !== startRating || providerChanged
-      } catch (reason) {
-        lastCheckError = reason instanceof Error ? reason.message : String(reason)
-        return false
-      }
-    }
-
+    let timer: number | undefined
     try {
       await trigger()
-      if (!mounted.current) return
-
-      const wsResult = await new Promise<{ status: string; error: string } | null>(resolve => {
-        let settled = false
-        let fallbackTimer: number | undefined
-        const done = (value: { status: string; error: string } | null) => {
-          if (settled) return
-          settled = true
-          if (timeoutTimer !== undefined) window.clearTimeout(timeoutTimer)
-          if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer)
-          resolve(value)
-        }
-
-        const timeoutTimer = window.setTimeout(() => done(null), 20_000)
-        void eventPromise.then(done)
-
-        const scheduleFallback = (attempt: number) => {
-          if (settled || !mounted.current) return
-          if (isAdminEventsConnected()) {
-            fallbackTimer = window.setTimeout(() => scheduleFallback(attempt), 3000)
-            return
-          }
-          if (attempt >= 8) {
-            done(null)
-            return
-          }
-          fallbackTimer = window.setTimeout(async () => {
-            if (settled || !mounted.current) return
-            if (await checkItemUpdated()) {
-              done({ status: 'Completed', error: '' })
-              return
-            }
-            scheduleFallback(attempt + 1)
-          }, attempt === 0 ? 1000 : 2000)
-        }
-
-        scheduleFallback(0)
-      })
-
-      if (!mounted.current) return
-
-      if (wsResult) {
-        if (wsResult.status === 'Failed') {
-          setScrapeMsg('')
-          setScrapeError(wsResult.error || '后台处理失败，请检查服务器日志')
-          notifyRefresh()
-          return
-        }
-        setScrapeMsg(successText)
-        notifyRefresh()
-        return
-      }
-
-      if (await checkItemUpdated()) {
-        if (!mounted.current) return
-        setScrapeMsg(successText)
-        notifyRefresh()
-        return
-      }
-
-      if (!mounted.current) return
-      if (lastCheckError) {
+      if (!mounted.current) return onRefresh?.()
+      if (mode === 'identify') setManualIds({})
+      const submitted = mode === 'identify' ? '识别请求已提交' : '刷新请求已提交'
+      setScrapeMsg(`${submitted}，正在等待后台刮削结果。`)
+      timer = window.setTimeout(() => finishRefresh.current?.(null), 20_000)
+      const result = await completion
+      if (!mounted.current) return onRefresh?.()
+      if (result?.status === 'Failed') {
         setScrapeMsg('')
-        setScrapeError(`无法确认刷新状态：${lastCheckError}`)
+        setScrapeError(`${submitted}，后台刮削失败。${result.error || '请检查服务器日志。'}`)
       } else {
-        setScrapeMsg('刷新请求已提交，暂未检测到元数据变化')
+        setScrapeMsg(result ? '后台刮削完成' : `${submitted}，尚未收到后台刮削结果，请稍后查看。`)
       }
       notifyRefresh()
     } finally {
+      window.clearTimeout(timer)
+      finishRefresh.current = null
       unsubscribe()
     }
   }
 
-  async function runScrape(trigger: () => Promise<void>, probeOnly = false) {
+  async function runScrape(trigger: () => Promise<void>, mode: 'refresh' | 'probe' | 'identify' = 'refresh') {
     setScraping(true)
-    setScrapeMsg(probeOnly ? '探测中，请稍候...' : '刮削中，请稍候...')
+    setScrapeMsg(mode === 'probe' ? '探测中，请稍候...' : '正在提交请求…')
     setScrapeError('')
     try {
-      if (probeOnly) {
+      if (mode === 'probe') {
         await trigger()
         if (!mounted.current) return
         setScrapeMsg('媒体探测完成')
         notifyRefresh()
       } else {
-        await runAndWaitForRefresh(trigger)
+        await runAndWaitForRefresh(trigger, mode)
       }
     } catch (e: unknown) {
       setScrapeMsg('')
@@ -486,24 +402,51 @@ export default function ItemDetailModal({
     }
   }
 
-  async function handleApply(providerIds: Record<string, string>, fromSeriesSearch = false) {
-    if (!item) return
-    await runScrape(() => api.applySearchResult(item.Id, providerIds, fromSeriesSearch ? 'Series' : undefined))
+  async function handleApply(candidate?: RemoteSearchResult) {
+    if (!item || !canIdentify || item.Id !== itemId || scraping || reviewing) return
+    const seq = detailRequestSeq.current
+    setReviewing(true)
+    setScrapeError('')
+    setScrapeMsg('')
+    try {
+      const preview = await api.getIdentificationPreview(item.Id)
+      if (!mounted.current || seq !== detailRequestSeq.current) return
+      const review = identificationReview(item, preview, candidate ? { candidate } : { manualIds })
+      const accepted = await confirm({
+        title: review.locked ? '识别预览 · 已锁定' : '核对识别结果',
+        readOnly: review.locked,
+        confirmLabel: '确认并刮削',
+        description: (
+          <span className="mt-4 block space-y-2.5">
+            {review.rows.map(([label, value]) => (
+              <span key={label} className="grid grid-cols-[4.5rem_1fr] gap-2">
+                <span className="text-ink-faint">{label}</span>
+                <span className="font-medium text-ink [overflow-wrap:anywhere]">{value}</span>
+              </span>
+            ))}
+            <span className="block border-t border-line pt-3 leading-relaxed">
+              {review.locked
+                ? '此条目已锁定，请解除锁定后再识别。'
+                : `${review.scope}随后在后台刷新标题、年份、简介及演职人员等资料，最终内容以刷新结果为准。`}
+            </span>
+          </span>
+        ),
+      })
+      if (!accepted || review.locked || !mounted.current || seq !== detailRequestSeq.current) return
+      await runScrape(() => api.applySearchResult(item.Id, review.providerIds, review.searchResultType), 'identify')
+    } catch (error) {
+      if (mounted.current && seq === detailRequestSeq.current) {
+        setScrapeError(error instanceof Error ? error.message : '读取识别预览失败')
+        if (tabBodyRef.current) tabBodyRef.current.scrollTop = 0
+      }
+    } finally {
+      setReviewing(false)
+    }
   }
 
   async function handleMediaProbe() {
     if (!item || !canProbeMedia) return
-    await runScrape(() => api.probeItemMediaInfo(item.Id), true)
-  }
-
-  async function handleApplyIds() {
-    const providerIds: Record<string, string> = {}
-    if (tmdbId.trim()) providerIds['Tmdb'] = tmdbId.trim()
-    if (tvdbId.trim()) providerIds['Tvdb'] = tvdbId.trim()
-    if (imdbId.trim()) providerIds['Imdb'] = imdbId.trim()
-    if (bangumiId.trim()) providerIds['Bangumi'] = bangumiId.trim()
-    if (Object.keys(providerIds).length === 0) return
-    await handleApply(providerIds)
+    await runScrape(() => api.probeItemMediaInfo(item.Id), 'probe')
   }
 
   const visibleSearchResults = searchProvider
@@ -646,13 +589,16 @@ export default function ItemDetailModal({
             </div>
 
             <Tabs
-              value={activeTab}
+              value={item.Type !== 'Series' && episodeTabs.some(tab => tab.value === activeTab) ? 'info' : activeTab}
               onValueChange={v => setActiveTab(v as DetailTab)}
               className="flex min-h-0 flex-1 flex-col"
             >
               <div className="px-6 border-b border-line shrink-0 bg-surface">
                 <TabsList className="border-b-0">
                   <TabsTrigger value="info">基本信息</TabsTrigger>
+                  {item.Type === 'Series' && episodeTabs.map(tab => (
+                    <TabsTrigger key={tab.value} value={tab.value}>{tab.label}</TabsTrigger>
+                  ))}
                   <TabsTrigger value="media">媒体信息</TabsTrigger>
                   <TabsTrigger value="people">演职人员</TabsTrigger>
                   {(item.Type === 'Movie' || item.Type === 'Episode') && (
@@ -664,6 +610,12 @@ export default function ItemDetailModal({
 
               <div ref={tabBodyRef} className="flex-1 overflow-y-auto px-6 py-5">
                 {detailError && <AlertBanner tone="error">{detailError}</AlertBanner>}
+
+                {item.Type === 'Series' && episodeTabs.map(tab => (
+                  <TabsContent key={tab.value} value={tab.value}>
+                    <VirtualEpisodes key={item.Id} seriesId={item.Id} tab={tab} />
+                  </TabsContent>
+                ))}
 
                 <TabsContent value="info">
                   <div className="divide-y divide-line text-[13px]">
@@ -890,7 +842,7 @@ export default function ItemDetailModal({
                 </TabsContent>
 
                 {isAdmin && <TabsContent value="scrape" className="space-y-5">
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2" inert={reviewing}>
                     {canRefreshChildren && (
                       <label className="mr-2 inline-flex items-center gap-2 text-xs text-ink-muted cursor-pointer">
                         <input
@@ -899,7 +851,7 @@ export default function ItemDetailModal({
                           checked={recursiveRefresh}
                           onChange={e => setRecursiveRefresh(e.target.checked)}
                         />
-                        包含子项目
+                        刷新时包含子项目
                       </label>
                     )}
                     <Button variant="secondary" size="sm" disabled={scraping} onClick={() => void handleScrape(false)}>
@@ -911,37 +863,37 @@ export default function ItemDetailModal({
                     </Button>
                   </div>
 
+                  {scrapeIssue && <AlertBanner tone="info">上次刮削 · {scrapeIssue}</AlertBanner>}
+                  {reviewing && !scraping && <AlertBanner tone="info">正在核对条目与锁定状态…</AlertBanner>}
                   {scrapeMsg && <AlertBanner tone="info">{scrapeMsg}</AlertBanner>}
                   {scrapeError && <AlertBanner tone="error">{scrapeError}</AlertBanner>}
 
-                  <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
-                    <div className="text-xs font-semibold text-ink-muted">指定 Provider ID</div>
+                  {canIdentify && <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4" inert={reviewing}>
+                    <div className="text-xs font-semibold text-ink-muted">指定外部 ID · 仅提交本次填写的值</div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                      <Field label="TheMovieDb">
-                        <Input value={tmdbId} onChange={e => setTmdbId(e.target.value)} placeholder="TMDB ID" />
-                      </Field>
-                      <Field label="TheTVDB">
-                        <Input value={tvdbId} onChange={e => setTvdbId(e.target.value)} placeholder="TVDB ID" />
-                      </Field>
-                      <Field label="IMDb">
-                        <Input value={imdbId} onChange={e => setImdbId(e.target.value)} placeholder="tt0000000" />
-                      </Field>
-                      <Field label="Bangumi">
-                        <Input value={bangumiId} onChange={e => setBangumiId(e.target.value)} placeholder="Bangumi ID" />
-                      </Field>
+                      {Object.entries(ID_PROVIDERS).map(([provider, label]) => (
+                        <Field key={provider} label={label}>
+                          <Input
+                            aria-label={`${label} ID`}
+                            value={manualIds[provider] || ''}
+                            onChange={e => setManualIds({ ...manualIds, [provider]: e.target.value })}
+                            placeholder={item.ProviderIds?.[provider] ? `当前 ${item.ProviderIds[provider]}` : `${label} ID`}
+                          />
+                        </Field>
+                      ))}
                     </div>
                     <Button
                       variant="secondary"
                       size="sm"
-                      disabled={scraping || (!tmdbId.trim() && !tvdbId.trim() && !imdbId.trim() && !bangumiId.trim())}
-                      onClick={() => void handleApplyIds()}
+                      disabled={scraping || reviewing || detailLoading || !Object.values(manualIds).some(value => value.trim())}
+                      onClick={() => void handleApply()}
                     >
                       <Check className="h-3.5 w-3.5" />
-                      应用 ID 并刮削
+                      核对 ID
                     </Button>
-                  </div>
+                  </div>}
 
-                  <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4">
+                  {canIdentify && <div className="space-y-3 rounded-xl border border-line bg-canvas/40 p-4" inert={reviewing}>
                     <div className="text-xs font-semibold text-ink-muted">搜索匹配</div>
                     <div className="flex flex-wrap sm:flex-nowrap gap-2">
                       <div className="w-28 shrink-0">
@@ -1010,10 +962,10 @@ export default function ItemDetailModal({
                               <Button
                                 variant="secondary"
                                 size="sm"
-                                disabled={scraping}
-                                onClick={() => void handleApply(r.ProviderIds, item.Type === 'Episode' || item.Type === 'Season')}
+                                disabled={scraping || reviewing || detailLoading}
+                                onClick={() => void handleApply(r)}
                               >
-                                应用
+                                核对
                               </Button>
                             </div>
                           )
@@ -1026,7 +978,7 @@ export default function ItemDetailModal({
                         当前来源下无匹配结果，可切换来源或修改搜索词后重试。
                       </div>
                     )}
-                  </div>
+                  </div>}
                 </TabsContent>}
               </div>
             </Tabs>

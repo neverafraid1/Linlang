@@ -15,8 +15,9 @@ import { Field, Input } from './ui/input'
 
 interface ConfirmOptions {
   title: string
-  description?: string
+  description?: ReactNode
   confirmLabel?: string
+  readOnly?: boolean
   danger?: boolean
 }
 
@@ -150,14 +151,16 @@ export function FeedbackProvider({ children }: { children: ReactNode }) {
           </DialogHeader>
           <DialogFooter>
             <Button variant="ghost" onClick={() => closeConfirm(false)}>
-              取消
+              {confirmState?.options.readOnly ? '返回' : '取消'}
             </Button>
-            <Button
-              variant={confirmState?.options.danger ? 'danger' : 'primary'}
-              onClick={() => closeConfirm(true)}
-            >
-              {confirmState?.options.confirmLabel || '确认'}
-            </Button>
+            {!confirmState?.options.readOnly && (
+              <Button
+                variant={confirmState?.options.danger ? 'danger' : 'primary'}
+                onClick={() => closeConfirm(true)}
+              >
+                {confirmState?.options.confirmLabel || '确认'}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

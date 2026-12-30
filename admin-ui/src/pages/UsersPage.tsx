@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ChevronDown, ChevronRight, Download, Pencil, Plus, RotateCcw, UserRound } from 'lucide-react'
-import { changedFields, policyChanges } from './usersLogic'
+import { changedFields, enabledLibraryIds, maxStreamLimit, policyChanges, userPermissionPreview, validStreamLimit } from './usersLogic'
 import {
   api,
   type Device,
@@ -9,9 +9,11 @@ import {
   type ParentalRatingOption,
   type User,
   type UserConfiguration,
+  type UserPermissionCopy,
   type UserPolicy,
 } from '../api'
-import { pageAfterRemoval } from '../lib/pagination'
+import { collectAllPages, pageAfterRemoval } from '../lib/pagination'
+import { useCachedList } from '../lib/useCachedList'
 import { useLibraries } from '../lib/useLibraries'
 import SafeImage from '../components/SafeImage'
 import LibraryDisplayPreferencesEditor from '../components/LibraryDisplayPreferencesEditor'
@@ -88,6 +90,8 @@ function EditUserModal({
   const [name, setName] = useState(user.Name || '')
   const [savedName, setSavedName] = useState(user.Name)
   const [policy, setPolicy] = useState<Partial<UserPolicy>>(user.Policy || {})
+  const streamLimit = policy.SimultaneousStreamLimit
+  const limitValid = validStreamLimit(streamLimit)
   const [configuration, setConfiguration] = useState<Partial<UserConfiguration>>(user.Configuration || {})
   const savedPolicy = useRef(policy)
   const savedConfiguration = useRef(configuration)
@@ -208,16 +212,12 @@ function EditUserModal({
   function updateLibraryAccess(libraryId: string, allowed: boolean) {
     setPolicy(current => {
       if (current.EnableAllFolders !== false) return current
-      const next = new Set(current.EnabledFolders || [])
+      const next = enabledLibraryIds(current.EnabledFolders)
+      if (!next) return current
       if (allowed) next.add(libraryId)
       else next.delete(libraryId)
       return { ...current, EnabledFolders: Array.from(next) }
     })
-  }
-
-  function canAccessLibrary(libraryId: string) {
-    if (policy.EnableAllFolders !== false) return true
-    return (policy.EnabledFolders || []).includes(libraryId)
   }
 
   function deviceIdentifier(device: Device) {
@@ -356,6 +356,7 @@ function EditUserModal({
   const assignableLibraries = libraries.filter(
     library => library.CollectionType?.toLowerCase() !== 'boxsets',
   )
+  const enabledLibraries = enabledLibraryIds(policy.EnabledFolders)
   const enabledDeviceIds = policy.EnabledDevices || []
   const enabledDeviceSet = new Set(enabledDeviceIds)
   const normalizedUserId = normalizeEntityId(user.Id)
@@ -444,10 +445,12 @@ function EditUserModal({
                 <div className="rounded-xl border border-line bg-canvas/40 p-4 space-y-3">
                   <SwitchRow
                     label="访问全部媒体库"
+                    disabled={!enabledLibraries}
                     checked={policy.EnableAllFolders !== false}
                     onCheckedChange={v => updatePolicy('EnableAllFolders', v)}
                   />
-                  {policy.EnableAllFolders === false && (
+                  {!enabledLibraries && <AlertBanner tone="error">媒体库权限列表无效，无法编辑。</AlertBanner>}
+                  {enabledLibraries && policy.EnableAllFolders === false && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                       {assignableLibraries.map(library => (
                         <label key={library.Id} className="flex items-center gap-2 text-[13px] text-ink cursor-pointer">
@@ -455,7 +458,7 @@ function EditUserModal({
                             type="checkbox"
                             className="h-4 w-4 accent-sky-500"
                             disabled={!librariesReady}
-                            checked={canAccessLibrary(library.Guid || library.Id)}
+                            checked={enabledLibraries.has(library.Guid || library.Id)}
                             onChange={e => updateLibraryAccess(library.Guid || library.Id, e.target.checked)}
                           />
                           <span className="truncate">{library.Name}</span>
@@ -491,6 +494,23 @@ function EditUserModal({
                   onCheckedChange={v => updatePolicy('EnableVideoPlaybackTranscoding', v)}
                 />
               </div>
+
+              <Field
+                label="同时播放上限"
+                hint={limitValid ? '按此用户计算，0 表示不限。' : `请输入 0 到 ${maxStreamLimit} 的整数。`}
+              >
+                <Input
+                  type="number"
+                  aria-label="同时播放上限"
+                  aria-invalid={!limitValid}
+                  min={0}
+                  max={maxStreamLimit}
+                  step={1}
+                  required
+                  value={Number.isFinite(streamLimit) ? streamLimit : ''}
+                  onChange={e => updatePolicy('SimultaneousStreamLimit', e.target.valueAsNumber)}
+                />
+              </Field>
 
               <Field label="家长控制最高分级">
                 <Select
@@ -547,7 +567,7 @@ function EditUserModal({
 
               <DialogFooter>
                 <Button type="button" variant="ghost" disabled={saving} onClick={onClose}>关闭</Button>
-                <Button variant="primary" disabled={saving} onClick={() => void savePolicyOnly('限制已保存')}>
+                <Button variant="primary" disabled={saving || !limitValid} onClick={() => void savePolicyOnly('限制已保存')}>
                   {saving ? '保存中...' : '保存'}
                 </Button>
               </DialogFooter>
@@ -770,22 +790,56 @@ function EditUserModal({
   )
 }
 
-function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+const copyGroups = [
+  ['Libraries', '媒体库'],
+  ['ParentalControl', '分级与标签'],
+  ['Playback', '播放权限'],
+] as const
+
+function NewUserModal({ users, total, onClose, onCreated }: {
+  users: User[]
+  total: number
+  onClose: () => void
+  onCreated: () => void
+}) {
   const { toast } = useFeedback()
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPw, setConfirmPw] = useState('')
   const [creating, setCreating] = useState(false)
   const [err, setErr] = useState('')
+  const [allUsers, setAllUsers] = useState<User[]>()
+  const [loadingUsers, setLoadingUsers] = useState(false)
+  const [copy, setCopy] = useState<UserPermissionCopy>()
+  const sources = (allUsers ?? users).filter(user => user.Policy?.IsAdministrator === false)
+  const policy = sources.find(user => user.Id === copy?.userId)?.Policy
+  const libraries = useLibraries({ enabled: policy?.EnableAllFolders === false && !!policy.EnabledFolders?.length })
+  const ratings = useCachedList('localization:ratings', { fetchList: api.getParentalRatings }, {
+    enabled: (policy?.MaxParentalRating ?? 0) > 0,
+  })
+  const preview = policy && userPermissionPreview(policy, libraries.items, ratings.items)
+  const canCreate = !creating && !loadingUsers && !!name.trim() && (!copy || (!!preview && copy.options.length > 0))
+
+  async function loadAllUsers() {
+    setLoadingUsers(true)
+    setErr('')
+    try {
+      setAllUsers(await collectAllPages(api.getUsers, 200))
+    } catch (ex) {
+      setErr(ex instanceof Error ? ex.message : '用户加载失败')
+    } finally {
+      setLoadingUsers(false)
+    }
+  }
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault()
-    if (creating) return
+    if (!canCreate) return
     setErr('')
     if (password !== confirmPw) { setErr('两次密码不一致'); return }
     setCreating(true)
     try {
-      await api.createUser(name.trim(), password)
+      await api.createUser(name.trim(), password, copy)
       toast.success('用户已创建')
       onCreated()
       onClose()
@@ -798,11 +852,11 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !creating) onClose() }}>
-      <DialogContent className="w-[min(420px,calc(100vw-32px))]">
+      <DialogContent className="w-[min(480px,calc(100vw-32px))]">
         <DialogHeader>
           <DialogTitle>新建用户</DialogTitle>
         </DialogHeader>
-        <form onSubmit={handleCreate} className="space-y-4">
+        <form onSubmit={handleCreate} className="space-y-4" inert={creating}>
           {err && <AlertBanner tone="error">{err}</AlertBanner>}
           <Field label="用户名">
             <Input value={name} onChange={e => setName(e.target.value)} required autoFocus />
@@ -813,9 +867,48 @@ function NewUserModal({ onClose, onCreated }: { onClose: () => void; onCreated: 
           <Field label="确认密码">
             <Input type="password" value={confirmPw} onChange={e => setConfirmPw(e.target.value)} autoComplete="new-password" />
           </Field>
+          <Field label="沿用普通用户权限">
+            <Select
+              aria-label="沿用普通用户权限"
+              value={copy?.userId ?? ''}
+              onValueChange={userId => setCopy(userId ? { userId, options: copyGroups.map(([key]) => key) } : undefined)}
+              disabled={loadingUsers || (!sources.length && !copy)}
+              options={[
+                { value: '', label: '使用默认权限' },
+                ...sources.map(user => ({ value: user.Id, label: user.Name + (user.Policy?.IsDisabled ? '（已禁用）' : '') })),
+              ]}
+            />
+            {!allUsers && users.length < total && (
+              <Button type="button" variant="link" size="sm" disabled={loadingUsers} onClick={() => void loadAllUsers()}>
+                {loadingUsers ? '加载中…' : '从所有页面选择用户'}
+              </Button>
+            )}
+          </Field>
+          {copy && (preview ? (
+            <div className="space-y-2">
+              <p className="text-xs text-ink-muted">至少选择一组权限。未选的组使用默认权限，新用户默认可访问全部媒体库。</p>
+              {(libraries.error || ratings.error) && (
+                <AlertBanner tone="error">部分名称加载失败，已显示对应编号。</AlertBanner>
+              )}
+              <div className="rounded-xl border border-line bg-canvas/40 px-4 py-3 [overflow-wrap:anywhere]">
+                {copyGroups.map(([key, label]) => (
+                  <SwitchRow
+                    key={key}
+                    label={label}
+                    hint={preview[key]}
+                    checked={copy.options.includes(key)}
+                    onCheckedChange={enabled => setCopy({
+                      ...copy,
+                      options: enabled ? [...copy.options, key] : copy.options.filter(option => option !== key),
+                    })}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : <AlertBanner tone="error">来源用户已不可用，请重新选择。</AlertBanner>)}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={creating} onClick={onClose}>取消</Button>
-            <Button type="submit" variant="primary" disabled={creating || !name.trim()}>
+            <Button type="submit" variant="primary" disabled={!canCreate}>
               {creating ? '创建中...' : '创建'}
             </Button>
           </DialogFooter>
@@ -933,7 +1026,7 @@ export default function UsersPage() {
       {editor && (editor.user ? (
         <EditUserModal key={editor.generation} user={editor.user} onClose={closeEditor} onSaved={() => load(page)} />
       ) : (
-        <NewUserModal key={editor.generation} onClose={closeEditor} onCreated={() => load(page)} />
+        <NewUserModal key={editor.generation} users={users} total={total} onClose={closeEditor} onCreated={() => load(page)} />
       ))}
     </div>
   )

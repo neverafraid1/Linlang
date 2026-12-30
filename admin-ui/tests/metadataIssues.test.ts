@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { scrapeBadge } from '../src/pages/metadataIssues.js'
+import { issueFilters, scrapeBadge } from '../src/pages/metadataIssues.js'
 
 const item = { ScrapeStatus: null, ScrapeError: null, HasProviderId: false, HasOverview: false }
+
+test('ambiguous matches use a distinct filter and status, independently of the error wording', () => {
+  assert.equal(issueFilters.find(filter => filter.value === 'needs_confirmation')?.label, '待确认')
+  const detail = 'TMDB 10、TMDB 20'
+  assert.deepEqual(scrapeBadge({ ...item, ScrapeStatus: 'needs_confirmation', ScrapeError: detail }), {
+    tone: 'warning', label: '待确认', detail,
+  })
+  assert.equal(scrapeBadge({ ...item, ScrapeStatus: 'failed', ScrapeError: '待确认' })?.label, '刮削失败')
+})
 
 test('failed and no-match attempts take precedence over missing fields', () => {
   const error = 'provider failed (api_key=[REDACTED])'

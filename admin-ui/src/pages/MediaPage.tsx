@@ -21,12 +21,10 @@ import {
 import { useCurrentUser } from '../lib/useCurrentUser'
 import { itemImageUrl } from '../lib/format'
 import { useFeedback } from '../components/Feedback'
-import ItemDetailModal, {
-  ITEM_FIELDS,
-  matchesMetadataRefreshEvent,
-  type DetailTab,
-} from '../components/ItemDetailModal'
+import ItemDetailModal, { ITEM_FIELDS, type DetailTab } from '../components/ItemDetailModal'
+import { metadataRefreshResult } from '../lib/identification'
 import SafeImage from '../components/SafeImage'
+import { episodeTabs } from '../components/VirtualEpisodes'
 import { mapSettledWithConcurrency } from '../concurrency'
 import { Button, RefreshButton } from '../components/ui/button'
 import { Input } from '../components/ui/input'
@@ -226,6 +224,8 @@ export default function MediaPage() {
   const requestedTabParam = searchParams.get('tab')
   const requestedDetailTab: DetailTab = requestedTabParam === 'media'
     || requestedTabParam === 'people'
+    || requestedTabParam === 'missing'
+    || requestedTabParam === 'upcoming'
     || requestedTabParam === 'subtitles'
     || requestedTabParam === 'scrape'
     ? requestedTabParam
@@ -654,21 +654,9 @@ export default function MediaPage() {
 
   useEffect(() => {
     return subscribeAdminEvents(event => {
-      if (event.MessageType !== 'MetadataRefreshCompleted') return
-      const pending = pendingContextRefreshes.current
-      if (pending.size === 0) return
-      let matchedId: string | null = null
-      for (const id of pending) {
-        if (matchesMetadataRefreshEvent(event.Data, id)) {
-          matchedId = id
-          break
-        }
-      }
-      if (!matchedId) return
-      pending.delete(matchedId)
-      const status = typeof event.Data?.Status === 'string' ? event.Data.Status : 'Completed'
-      const error = typeof event.Data?.Error === 'string' ? event.Data.Error : ''
-      if (status === 'Failed') toast.error(error || '元数据刷新失败')
+      const result = metadataRefreshResult(event)
+      if (!result || !pendingContextRefreshes.current.delete(result.id)) return
+      if (result.status === 'Failed') toast.error(result.error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
       invalidateUserMediaStateCaches()
       if (showLibrarySections) {
@@ -908,6 +896,15 @@ export default function MediaPage() {
               <p className="mt-2.5 max-w-3xl whitespace-pre-wrap text-[13px] leading-relaxed text-ink-muted">
                 {parentDetail.Overview}
               </p>
+            )}
+            {parentDetail.Type === 'Series' && !hierarchyRoutePending && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {episodeTabs.map(tab => (
+                  <Button key={tab.value} size="sm" onClick={() => openItemDetail(parentDetail, tab.value)}>
+                    {tab.label}
+                  </Button>
+                ))}
+              </div>
             )}
           </div>
         </section>

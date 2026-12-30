@@ -1,4 +1,5 @@
 import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react'
+import { useSearchParams } from 'react-router'
 import {
   Check,
   Copy,
@@ -191,7 +192,11 @@ function CredentialField({
 export default function ServerSettingsPage() {
   const { toast, confirm } = useFeedback()
   const cached = getCachedView<SettingsSnapshot>(SETTINGS_CACHE_KEY)
-  const [section, setSection] = useState<SettingsSection>('general')
+  const [params, setParams] = useSearchParams()
+  const section = SECTIONS.find(entry => entry.id === params.get('section'))?.id ?? 'general'
+  function setSection(section: SettingsSection) {
+    setParams({ section }, { replace: true })
+  }
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(() => cached?.sysInfo || null)
   const [serverCfg, setServerCfg] = useState<ServerConfiguration | null>(() => cached?.cfg || null)
   const [draft, setDraft] = useState<SettingsDraft>({})

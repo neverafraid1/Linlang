@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router'
 import { usePendingIds } from '../lib/usePendingIds'
 import { Clock3, LoaderCircle, Play, Plus, Settings2, Square } from 'lucide-react'
 import { api, type ScheduledTask } from '../api'
@@ -40,11 +41,19 @@ function statusMeta(status?: string): { label: string; tone: 'neutral' | 'succes
 }
 
 export default function ScheduledTasksPage() {
+  const [params] = useSearchParams()
+  const taskId = params.get('task') || ''
+  return <TaskList key={taskId} taskId={taskId} />
+}
+
+function TaskList({ taskId }: { taskId: string }) {
   const { toast } = useFeedback()
   const tzOffsetMinutes = useMemo(() => -new Date().getTimezoneOffset(), [])
-  const { items: tasks, loading, hasLoaded, error, load } = useCachedList(TASKS_CACHE_KEY, {
-    fetchList: api.getScheduledTasks,
-  })
+  const cacheKey = taskId ? `${TASKS_CACHE_KEY}:${taskId}` : TASKS_CACHE_KEY
+  const fetchList = useCallback(async () => taskId
+    ? [await api.getScheduledTask(taskId)]
+    : api.getScheduledTasks(), [taskId])
+  const { items: tasks, loading, hasLoaded, error, load } = useCachedList(cacheKey, { fetchList })
   const { pendingIds, begin, finish } = usePendingIds()
   const [scheduleTask, setScheduleTask] = useState<ScheduledTask | null>(null)
   const [scheduleTriggers, setScheduleTriggers] = useState<DraftScheduleTrigger[]>([])
@@ -135,7 +144,10 @@ export default function ScheduledTasksPage() {
       <PageHeader
         title="计划任务"
         actions={
-          <RefreshButton onClick={() => void load()} spinning={loading} disabled={loading} />
+          <>
+            {taskId && <Link to="/tasks" className="text-sm text-accent hover:underline">查看全部任务</Link>}
+            <RefreshButton onClick={() => void load()} spinning={loading} disabled={loading} />
+          </>
         }
       />
 

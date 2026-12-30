@@ -9,6 +9,7 @@ import { formatDuration, formatRelativeTime } from '../lib/format'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
 import { cn } from '../lib/utils'
+import SystemHealthDialog from './SystemHealthDialog'
 
 const DASHBOARD_CACHE_KEY = 'page:dashboard'
 
@@ -103,9 +104,31 @@ export default function DashboardPage() {
     }
   }
 
-  if (!info && refreshing) return <LoadingState />
+  const header = (
+    <PageHeader
+      title="控制台"
+      actions={
+        <>
+          <SystemHealthDialog />
+          {info && (
+            <Button variant="secondary" size="sm" onClick={() => void handleScan()} disabled={scanning}>
+              <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />
+              扫描媒体库
+            </Button>
+          )}
+          <RefreshButton variant="ghost" onClick={load} spinning={refreshing} disabled={refreshing} />
+        </>
+      }
+    />
+  )
+
   if (!info) {
-    return <AlertBanner action={<Button onClick={load}>重试</Button>}>{error || '服务器信息不可用'}</AlertBanner>
+    return (
+      <div>
+        {header}
+        {refreshing ? <LoadingState /> : <AlertBanner>{error || '服务器信息不可用'}</AlertBanner>}
+      </div>
+    )
   }
 
   const playing = sessions.filter(s => s.NowPlayingItem)
@@ -120,18 +143,7 @@ export default function DashboardPage() {
 
   return (
     <div>
-      <PageHeader
-        title="控制台"
-        actions={
-          <>
-            <Button variant="secondary" size="sm" onClick={() => void handleScan()} disabled={scanning}>
-              <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} />
-              扫描媒体库
-            </Button>
-            <RefreshButton variant="ghost" onClick={load} spinning={refreshing} disabled={refreshing} />
-          </>
-        }
-      />
+      {header}
 
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 

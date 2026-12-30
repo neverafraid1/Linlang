@@ -10,12 +10,16 @@ use std::time::Duration;
 
 use super::TaskContext;
 use crate::error::{AppError, AppResult};
-use chrono::{DateTime, Utc};
+#[cfg(test)]
+use chrono::DateTime;
+use chrono::Utc;
 use dashmap::DashMap;
 use emby_core::jobs::{
     ActiveJobGuard, ActiveJobTracker, CancelReason, JobCancelGuard, JobCancelHandle,
 };
-use emby_db::repo::tasks::{self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult};
+use emby_db::repo::tasks::{
+    self, CancelTaskRunResult, ClaimedTaskRun, StartTaskRunResult, TaskFinish,
+};
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
@@ -147,11 +151,16 @@ impl Drop for TaskServiceInner {
 }
 
 pub(crate) struct ClaimedTask {
-    pub(crate) started_at: DateTime<Utc>,
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
     _registration: JobCancelGuard,
     run_cancel: RunCancellationGuard,
     _active: ActiveJobGuard,
+}
+
+impl ClaimedTask {
+    pub(super) fn run(&self) -> &ClaimedTaskRun {
+        &self.run_cancel.run
+    }
 }
 
 enum RunCancellationState {
@@ -218,53 +227,39 @@ pub(super) enum SettlementKind {
     },
 }
 
-#[derive(Clone, Copy)]
-enum TerminalWrite<'a> {
-    WorkerExit(Option<&'a str>),
-    CancelPreservingUserStop(Option<&'a str>),
-    ServerShutdown,
-}
-
-impl<'a> TerminalWrite<'a> {
-    fn cancelled(reason: CancelReason, preserve_user_stop: bool) -> Self {
-        match reason {
-            CancelReason::UserRequested => Self::CancelPreservingUserStop(None),
-            CancelReason::ServerShutdown if preserve_user_stop => {
-                Self::CancelPreservingUserStop(Some(SERVER_SHUTDOWN_SETTLEMENT))
-            }
-            CancelReason::ServerShutdown => Self::ServerShutdown,
+fn cancelled_write(reason: CancelReason, preserve_user_stop: bool) -> TaskFinish<'static> {
+    match reason {
+        CancelReason::UserRequested => TaskFinish::CancelPreservingUserStop(None),
+        CancelReason::ServerShutdown if preserve_user_stop => {
+            TaskFinish::CancelPreservingUserStop(Some(SERVER_SHUTDOWN_SETTLEMENT))
         }
-    }
-
-    fn supervised(
-        outcome: &'a Result<(), String>,
-        reason: Option<CancelReason>,
-        preserve_user_stop: bool,
-    ) -> Self {
-        match reason {
-            Some(reason) => Self::cancelled(reason, preserve_user_stop),
-            None => Self::WorkerExit(outcome.as_ref().err().map(String::as_str)),
-        }
-    }
-
-    fn should_emit_webhook(self, completion: &tasks::TaskCompletion) -> bool {
-        match self {
-            Self::WorkerExit(_) | Self::CancelPreservingUserStop(None) => true,
-            // The locked row decides whether a user stop beat the fallback error.
-            Self::CancelPreservingUserStop(Some(_)) => completion.error_message.is_none(),
-            Self::ServerShutdown => false,
+        CancelReason::ServerShutdown => {
+            TaskFinish::CancelOverridingUserStop(Some(SERVER_SHUTDOWN_SETTLEMENT))
         }
     }
 }
 
-pub(super) fn should_emit_supervised_webhook(
+pub(super) fn supervised_write(
+    outcome: &Result<(), String>,
     reason: Option<CancelReason>,
     preserve_user_stop: bool,
+) -> TaskFinish<'_> {
+    match reason {
+        Some(reason) => cancelled_write(reason, preserve_user_stop),
+        None => TaskFinish::WorkerExit(outcome.as_ref().err().map(String::as_str)),
+    }
+}
+
+pub(super) fn should_emit_webhook(
+    write: TaskFinish<'_>,
     completion: &tasks::TaskCompletion,
 ) -> bool {
-    reason.is_none_or(|reason| {
-        TerminalWrite::cancelled(reason, preserve_user_stop).should_emit_webhook(completion)
-    })
+    match write {
+        TaskFinish::WorkerExit(_) | TaskFinish::CancelPreservingUserStop(None) => true,
+        // The locked row decides whether a user stop beat the fallback error.
+        TaskFinish::CancelPreservingUserStop(Some(_)) => completion.error_message.is_none(),
+        TaskFinish::CancelOverridingUserStop(_) => false,
+    }
 }
 
 // Publish the entry before waking the worker, including on a dropped write.
@@ -601,7 +596,6 @@ impl TaskService {
             .register_job_cancellation_with_reason(key, initial);
         *slot = RunCancellationState::Registered(registration.handle());
         ClaimedTask {
-            started_at: run.started_at,
             cancel_rx,
             _registration: registration,
             run_cancel,
@@ -648,52 +642,18 @@ impl TaskService {
     }
 
     // Initial attempts and deferred retries must use identical run checks and acknowledgements.
-    async fn try_persist_terminal_write(
+    pub(super) async fn try_persist_terminal_write(
         &self,
-        key: &str,
-        started_at: DateTime<Utc>,
-        write: TerminalWrite<'_>,
+        run: &ClaimedTaskRun,
+        write: TaskFinish<'_>,
         lock_mode: tasks::RowLockMode,
     ) -> AppResult<Option<tasks::TaskCompletion>> {
         #[cfg(test)]
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
         }
-        let completion = match write {
-            TerminalWrite::WorkerExit(error) => {
-                tasks::finish_by_key_for_run_with_lock(
-                    self.db(),
-                    key,
-                    started_at,
-                    error,
-                    lock_mode,
-                    super::next_run_after,
-                )
-                .await?
-            }
-            TerminalWrite::CancelPreservingUserStop(error) => {
-                tasks::finish_cancelled_preserving_user_stop_for_run_with_lock(
-                    self.db(),
-                    key,
-                    started_at,
-                    error,
-                    lock_mode,
-                    super::next_run_after,
-                )
-                .await?
-            }
-            TerminalWrite::ServerShutdown => {
-                tasks::finish_cancelled_by_key_for_run_with_lock(
-                    self.db(),
-                    key,
-                    started_at,
-                    Some(SERVER_SHUTDOWN_SETTLEMENT),
-                    lock_mode,
-                    super::next_run_after,
-                )
-                .await?
-            }
-        };
+        let completion =
+            tasks::finish_run(self.db(), run, write, lock_mode, super::next_run_after).await?;
         #[cfg(test)]
         if completion.is_some()
             && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
@@ -705,22 +665,8 @@ impl TaskService {
         Ok(completion)
     }
 
-    pub(super) async fn try_persist_supervised_completion(
-        &self,
-        key: &str,
-        started_at: DateTime<Utc>,
-        outcome: &Result<(), String>,
-        reason: Option<CancelReason>,
-        preserve_user_stop: bool,
-        lock_mode: tasks::RowLockMode,
-    ) -> AppResult<Option<tasks::TaskCompletion>> {
-        let write = TerminalWrite::supervised(outcome, reason, preserve_user_stop);
-        self.try_persist_terminal_write(key, started_at, write, lock_mode)
-            .await
-    }
-
     fn defer_settlement(&self, pending: PendingSettlement) {
-        let run = pending.claim.run_cancel.run.clone();
+        let run = pending.claim.run().clone();
         self.inner.pending_settlement.insert(run, pending);
         self.ensure_settlement_retry_worker();
     }
@@ -770,23 +716,18 @@ impl TaskService {
                 let effective_reason = cancel_reason
                     .or_else(|| snapshot.stopping.then_some(CancelReason::ServerShutdown));
                 match effective_reason {
-                    Some(reason) => TerminalWrite::cancelled(reason, snapshot.preserve_user_stop),
-                    None => TerminalWrite::CancelPreservingUserStop(*default_error),
+                    Some(reason) => cancelled_write(reason, snapshot.preserve_user_stop),
+                    None => TaskFinish::CancelPreservingUserStop(*default_error),
                 }
             }
             SettlementKind::Supervised {
                 outcome,
                 reason,
                 preserve_user_stop,
-            } => TerminalWrite::supervised(outcome, *reason, *preserve_user_stop),
+            } => supervised_write(outcome, *reason, *preserve_user_stop),
         };
         let completion = match self
-            .try_persist_terminal_write(
-                &guard.run.key,
-                guard.run.started_at,
-                write,
-                tasks::RowLockMode::Nowait,
-            )
+            .try_persist_terminal_write(&guard.run, write, tasks::RowLockMode::Nowait)
             .await
         {
             Ok(completion) => completion,
@@ -797,7 +738,7 @@ impl TaskService {
         };
         let updated = completion.is_some();
         if let Some(completion) = completion
-            && write.should_emit_webhook(&completion)
+            && should_emit_webhook(write, &completion)
         {
             super::supervisor::emit_task_completion_webhook(self.context(), completion);
         }
@@ -842,7 +783,7 @@ impl TaskService {
         claim: ClaimedTask,
         default_error: &'static str,
     ) -> PendingSettlementGuard<'_> {
-        let run = claim.run_cancel.run.clone();
+        let run = claim.run().clone();
         let pending = PendingSettlement {
             claim,
             kind: SettlementKind::Undelivered {
@@ -914,7 +855,7 @@ impl TaskService {
                 .filter_map(|run| {
                     self.inner
                         .claimed
-                        .remove_if(&run.key, |_, claim| claim.started_at == run.started_at)
+                        .remove_if(&run.key, |_, claim| claim.run() == &run)
                 })
                 .map(|(_, claim)| self.guard_pending_claim(claim, WORKER_UNAVAILABLE_SETTLEMENT))
                 .collect();
@@ -1077,12 +1018,15 @@ impl TaskService {
     }
 
     pub async fn update_triggers(&self, id: &str, body: Value) -> AppResult<bool> {
-        let next_run_at = match super::next_run_after(&body, Utc::now()) {
-            Ok(next) => next,
-            // Keep Emby's missing-task response even for a malformed schedule.
-            Err(_) if tasks::get_by_id(self.db(), id).await?.is_none() => return Ok(false),
-            Err(message) => return Err(AppError::ValidationError(message)),
+        let Some(current) = tasks::stored_triggers(self.db(), id).await? else {
+            return Ok(false);
         };
+        let next_run_at =
+            super::next_run_after(&body, Utc::now()).map_err(AppError::ValidationError)?;
+        // Replaying a saved interval must not postpone an already scheduled run.
+        if current == body {
+            return Ok(true);
+        }
         let updated = tasks::set_schedule(self.db(), id, body, next_run_at).await?;
         if updated {
             self.notify();

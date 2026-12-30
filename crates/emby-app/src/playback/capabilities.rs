@@ -72,7 +72,7 @@ pub struct PlayerUpdate<'a> {
     report: &'a PlaybackProgressInfo,
     pub queue: Option<PlayQueueUpdate>,
     playlist_item_id: Option<&'a str>,
-    stop: bool,
+    kind: PlaybackReportKind,
 }
 
 impl<'a> PlayerUpdate<'a> {
@@ -82,7 +82,7 @@ impl<'a> PlayerUpdate<'a> {
                 report,
                 queue: None,
                 playlist_item_id: None,
-                stop: true,
+                kind,
             });
         }
         // Queue IDs are kept as received (clients already send public IDs and
@@ -93,24 +93,49 @@ impl<'a> PlayerUpdate<'a> {
             .playlist_item_id
             .as_deref()
             .filter(|value| !value.is_empty());
-        if queue.is_none() && playlist_item_id.is_none() && !has_player_state_update(report) {
+        if kind != PlaybackReportKind::Start
+            && queue.is_none()
+            && playlist_item_id.is_none()
+            && !has_player_state_update(report)
+        {
             return None;
         }
         Some(Self {
             report,
             queue,
             playlist_item_id,
-            stop: false,
+            kind,
         })
     }
 
     pub fn apply(self, caps: &mut Value) -> AppResult<()> {
         let session_state = session_state_object_mut(caps)?;
-        if self.stop {
+        if self.kind == PlaybackReportKind::Stop {
             session_state.remove(PLAY_QUEUE_STATE_KEY);
             session_state.remove(PLAYER_STATE_KEY);
             session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
             return Ok(());
+        }
+        if self.kind == PlaybackReportKind::Start {
+            session_state.remove(CURRENT_PLAYLIST_ITEM_ID_KEY);
+            if let Some(player) = session_state
+                .get_mut(PLAYER_STATE_KEY)
+                .and_then(Value::as_object_mut)
+            {
+                player.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "IsMuted" | "VolumeLevel" | "RepeatMode" | "Shuffle" | "SleepTimerMode"
+                    )
+                });
+            }
+            // A cursor alone does not establish that the new item belongs
+            // to the old playlist. Progress updates still merge in place.
+            if let Some(stored) = session_state.get(PLAY_QUEUE_STATE_KEY)
+                && !self.continues_queue(stored)
+            {
+                session_state.remove(PLAY_QUEUE_STATE_KEY);
+            }
         }
         if let Some(queue) = self.queue {
             write_play_queue_runtime(session_state, queue)?;
@@ -119,6 +144,36 @@ impl<'a> PlayerUpdate<'a> {
             session_state.insert(CURRENT_PLAYLIST_ITEM_ID_KEY.into(), json!(id));
         }
         write_player_state_runtime(session_state, self.report)
+    }
+
+    fn continues_queue(&self, stored: &Value) -> bool {
+        let Some(update) = self.queue.as_ref().filter(|q| q.item_ids.is_empty()) else {
+            return false;
+        };
+        let Some(items) = stored["ItemIds"].as_array() else {
+            return false;
+        };
+        if update
+            .playlist_length
+            .is_some_and(|len| (len.max(0) as usize) < items.len())
+        {
+            return false;
+        }
+        let index = update
+            .playlist_index
+            .map(i64::from)
+            .or_else(|| stored["PlaylistIndex"].as_i64())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let Some(current) = self.report.item_id.as_deref().and_then(parse_media_id) else {
+            return false;
+        };
+        items
+            .get(index)
+            .and_then(queue_item_id_to_string)
+            .as_deref()
+            .and_then(parse_media_id)
+            == Some(current)
     }
 }
 pub(super) fn queue_item_id_to_string(value: &Value) -> Option<String> {

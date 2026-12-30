@@ -2,7 +2,11 @@
 
 use chrono::Utc;
 use emby_core::webhook::DeletedItemSummary;
-use emby_dto::{base_item::BaseItemDto, enums::MediaProtocol, media_source::MediaSourceInfo};
+use emby_dto::{
+    base_item::BaseItemDto,
+    enums::MediaProtocol,
+    media_source::{MediaSourceInfo, MediaStream},
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -123,13 +127,19 @@ pub fn is_remote_url_path(path: &str) -> bool {
     trimmed.contains("://")
 }
 
+fn sanitize_streams(streams: &mut [MediaStream]) {
+    for stream in streams {
+        if stream.path.as_deref().is_some_and(is_remote_url_path) {
+            stream.path = None;
+        }
+        stream.delivery_url = None;
+    }
+}
+
 /// Sanitize a `MediaSourceInfo` before outbound webhook delivery so STRM
 /// resolved direct cloud links, signed URLs, and sensitive HTTP headers never
 /// leak to third-party endpoints.
-pub fn sanitize_media_source_for_webhook(
-    source: &mut MediaSourceInfo,
-    local_item_path: Option<&str>,
-) {
+fn sanitize_media_source_for_webhook(source: &mut MediaSourceInfo, local_item_path: Option<&str>) {
     let safe_local_path = local_item_path
         .map(str::trim)
         .filter(|path| !path.is_empty() && !is_remote_url_path(path))
@@ -152,6 +162,7 @@ pub fn sanitize_media_source_for_webhook(
     if source.probe_path.as_deref().is_some_and(is_remote_url_path) {
         source.probe_path = None;
     }
+    sanitize_streams(&mut source.media_streams);
     source.required_http_headers.clear();
     source.direct_stream_url = None;
     source.transcoding_url = None;
@@ -175,12 +186,7 @@ pub fn sanitize_item_for_webhook(dto: &mut BaseItemDto, raw_item_path: Option<&s
     for source in &mut dto.media_sources {
         sanitize_media_source_for_webhook(source, local_path);
     }
-    for stream in &mut dto.media_streams {
-        if stream.path.as_deref().is_some_and(is_remote_url_path) {
-            stream.path = None;
-        }
-        stream.delivery_url = None;
-    }
+    sanitize_streams(&mut dto.media_streams);
 }
 
 /// Convert a sanitized `BaseItemDto` into a JSON object with explicit `null`
@@ -367,13 +373,26 @@ mod tests {
     fn sanitize_item_strips_remote_strm_links_and_headers_but_keeps_local_path() {
         let mut headers = HashMap::new();
         headers.insert("Authorization".into(), "Bearer secret".into());
+        let streams = vec![
+            MediaStream {
+                path: Some("https://cdn.example.com/sub?token=secret".into()),
+                delivery_url: Some("/Videos/42/Subtitles/1?api_key=secret".into()),
+                ..Default::default()
+            },
+            MediaStream {
+                path: Some("/media/movies/Demo.zh.srt".into()),
+                ..Default::default()
+            },
+        ];
         let mut dto = BaseItemDto {
             path: Some("/media/movies/Demo.strm".into()),
+            media_streams: streams.clone(),
             media_sources: vec![MediaSourceInfo {
                 id: Some("mediasource_42".into()),
                 path: Some("https://cdn.example.com/signed?token=secret".into()),
                 encoder_path: Some("https://cdn.example.com/enc?token=secret".into()),
                 probe_path: Some("https://cdn.example.com/probe?token=secret".into()),
+                media_streams: streams,
                 required_http_headers: headers,
                 direct_stream_url: Some("/Videos/42/stream?api_key=secret".into()),
                 transcoding_url: Some("/Videos/42/master.m3u8?api_key=secret".into()),
@@ -397,6 +416,19 @@ mod tests {
         assert!(source.transcoding_url.is_none());
         assert!(source.open_token.is_none());
         assert!(source.live_stream_id.is_none());
+        for streams in [&dto.media_streams, &source.media_streams] {
+            assert!(streams[0].path.is_none());
+            assert!(streams[0].delivery_url.is_none());
+            assert_eq!(
+                streams[1].path.as_deref(),
+                Some("/media/movies/Demo.zh.srt")
+            );
+        }
+        assert!(
+            !item_dto_to_webhook_value(&dto)
+                .to_string()
+                .contains("secret")
+        );
     }
 
     #[test]

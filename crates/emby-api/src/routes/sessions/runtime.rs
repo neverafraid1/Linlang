@@ -1,25 +1,5 @@
 use super::*;
 
-pub(super) fn normalize_control_command_ids(command: &mut Value) {
-    let Some(root) = command.as_object_mut() else {
-        return;
-    };
-    if let Some(Value::Array(values)) = root.remove("ItemIds") {
-        let normalized = values
-            .into_iter()
-            .map(|value| match value {
-                Value::String(text) => text
-                    .parse::<i64>()
-                    .map(serde_json::Number::from)
-                    .map(Value::Number)
-                    .unwrap_or(Value::String(text)),
-                other => other,
-            })
-            .collect();
-        root.insert("ItemIds".to_string(), Value::Array(normalized));
-    }
-}
-
 pub(super) fn comma_list(value: Option<&str>) -> Option<Vec<String>> {
     value.map(|raw| {
         raw.split(',')
@@ -129,29 +109,27 @@ pub(super) fn send_playstate_command(
     session_id: &str,
     controlling_user_id: Uuid,
     command: &str,
-    mut data: Value,
+    mut root: Map<String, Value>,
 ) {
-    let root = ensure_json_object(&mut data);
     root.insert("Id".into(), json!(session_id));
     root.insert("Command".into(), json!(command));
     root.insert(
         "ControllingUserId".into(),
         json!(controlling_user_id.simple().to_string()),
     );
-    send_session_ws_message(state, session_id, "Playstate", data);
+    send_session_ws_message(state, session_id, "Playstate", Value::Object(root));
 }
 
 pub(super) fn send_play_command(
     state: &SessionRoutes,
     session_id: &str,
     controlling_user_id: Uuid,
-    mut data: Value,
+    mut root: Map<String, Value>,
 ) {
-    let root = ensure_json_object(&mut data);
     root.insert("Id".into(), json!(session_id));
     root.insert(
         "ControllingUserId".into(),
         json!(controlling_user_id.simple().to_string()),
     );
-    send_session_ws_message(state, session_id, "Play", data);
+    send_session_ws_message(state, session_id, "Play", Value::Object(root));
 }

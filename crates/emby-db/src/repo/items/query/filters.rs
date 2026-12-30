@@ -706,7 +706,7 @@ fn stream_codec(kind: &'static str, codecs: &[String]) -> Expr {
             CASE WHEN jsonb_typeof(version.media_streams) = 'array' THEN version.media_streams ELSE '[]'::jsonb END
          ) AS stream(value)
          WHERE LOWER(COALESCE(stream.value->>'Type', stream.value->>'StreamType', '')) = '{kind}'
-           AND LOWER(COALESCE(stream.value->>'Codec', '')) = ANY($1))"
+           AND LOWER(BTRIM(stream.value->>'Codec')) = ANY($1))"
     ), [codecs.to_vec()])
 }
 
@@ -716,20 +716,19 @@ fn stream_condition(q: &ItemQuery) -> Condition {
         .add_option(q.is_locked.map(|v| item(EntityCol::IsLocked).eq(v)))
         .add_option(q.is_hd.map(|v| Expr::cust("(version.width >= 1280)").eq(v)))
         .add_option(q.is_4k.map(|v| Expr::cust("(version.width >= 3800)").eq(v)));
-    if let Some(codecs) = q.video_codecs.as_ref().filter(|v| !v.is_empty()) {
-        cond = cond.add(
-            Expr::cust("LOWER(COALESCE(version.video_codec, ''))").eq(PgFunc::any(lower(codecs))),
-        );
-    }
-    if let Some(codecs) = q.audio_codecs.as_ref().filter(|v| !v.is_empty()) {
-        let codecs = lower(codecs);
+    // Dictionary entries can come from the primary codec or an individual stream.
+    for (kind, column, requested) in [
+        ("video", "version.video_codec", q.video_codecs.as_deref()),
+        ("audio", "version.audio_codec", q.audio_codecs.as_deref()),
+    ] {
+        let codecs = normalize_lower_values(requested);
+        if codecs.is_empty() {
+            continue;
+        }
         cond = cond.add(
             Condition::any()
-                .add(
-                    Expr::cust("LOWER(COALESCE(version.audio_codec, ''))")
-                        .eq(PgFunc::any(codecs.clone())),
-                )
-                .add(stream_codec("audio", &codecs)),
+                .add(Expr::cust(format!("LOWER(BTRIM({column}))")).eq(PgFunc::any(codecs.clone())))
+                .add(stream_codec(kind, &codecs)),
         );
     }
     if let Some(codecs) = q.subtitle_codecs.as_ref().filter(|v| !v.is_empty()) {
@@ -739,7 +738,7 @@ fn stream_condition(q: &ItemQuery) -> Condition {
         let expanded = expand_container_aliases(containers);
         if !expanded.is_empty() {
             cond = cond.add(Expr::cust_with_values(
-                "string_to_array(LOWER(COALESCE(version.container, '')), ',') && $1",
+                "regexp_split_to_array(LOWER(BTRIM(version.container)), ' *[,;|] *') && $1",
                 [expanded],
             ));
         }

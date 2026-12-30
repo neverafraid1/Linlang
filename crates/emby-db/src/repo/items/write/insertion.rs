@@ -514,7 +514,9 @@ pub(super) async fn insert_new_entity(
     let bindings = provider_bindings::provider_pairs(provider_ids)?;
     provider_bindings::insert_bindings(tx, entity_id, row.library_id, &row.item_type, bindings)
         .await?;
-    crate::repo::people::replace_credits(tx, entity_id, &row.people).await?;
+    if !row.people.as_array().is_some_and(Vec::is_empty) {
+        crate::repo::people::replace_credits(tx, entity_id, &row.people).await?;
+    }
     let version_id = insert_singleton(tx, row, extracted, mode, entity_id).await?;
     Ok((version_id, entity_id))
 }

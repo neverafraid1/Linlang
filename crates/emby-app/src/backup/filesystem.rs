@@ -1,5 +1,50 @@
 use super::*;
 
+/// Staging and the rollback point live below backups/. Copying an ancestor
+/// would recurse into the snapshot itself. Overlapping live trees also make
+/// replacing one directory destructive to another.
+pub(super) async fn check_backup_roots(config: &AppConfig, backups: &Path) -> AppResult<()> {
+    let mut roots = vec![tokio::fs::canonicalize(backups).await?];
+    for spec in &BACKUP_DIRECTORIES {
+        let root = (spec.live_path)(config);
+        let resolved = resolve_directory(&root).await?;
+        if let Some(other) = roots
+            .iter()
+            .find(|other| resolved.starts_with(other) || other.starts_with(&resolved))
+        {
+            return Err(AppError::ValidationError(format!(
+                "Backup directories overlap: {} and {}",
+                resolved.display(),
+                other.display()
+            )));
+        }
+        roots.push(resolved);
+    }
+    Ok(())
+}
+
+// An unused config, artwork or subtitle tree need not exist yet. Resolve
+// its nearest existing parent so that aliases do not hide nested paths.
+async fn resolve_directory(path: &Path) -> AppResult<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        tokio::fs::canonicalize(".").await?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut pending = Vec::new();
+    while !directory_exists(existing).await? {
+        let Some((parent, name)) = existing.parent().zip(existing.file_name()) else {
+            return Err(AppError::ValidationError("Invalid backup directory".into()));
+        };
+        pending.push(name);
+        existing = parent;
+    }
+    let mut resolved = tokio::fs::canonicalize(existing).await?;
+    resolved.extend(pending.into_iter().rev());
+    Ok(resolved)
+}
+
 pub(super) async fn ensure_no_symlinks(root: &Path) -> AppResult<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(directory) = pending.pop() {

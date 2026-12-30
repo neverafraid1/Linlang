@@ -5,7 +5,8 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use super::Analysis;
 use anyhow::{Result, anyhow, bail};
@@ -33,10 +34,18 @@ enum PreviewMode {
     ChapterMarkers,
 }
 
+impl PreviewMode {
+    fn fields(self) -> items::MediaItemFields {
+        items::MediaItemFields {
+            images: false,
+            chapters: self == Self::ChapterMarkers,
+            ..items::MediaItemFields::BASIC
+        }
+    }
+}
+
 struct ChapterFlushState {
-    updated_ids: Vec<String>,
-    overflowed: bool,
-    dirty: bool,
+    updated_ids: Vec<i64>,
     last_flush: Instant,
 }
 
@@ -51,27 +60,17 @@ impl ChapterFlushAccumulator {
             library_id,
             inner: Mutex::new(ChapterFlushState {
                 updated_ids: Vec::new(),
-                overflowed: false,
-                dirty: false,
                 last_flush: Instant::now(),
             }),
         }
     }
 
-    fn record_and_take_if_due(&self, item_id: i64) -> Option<Vec<String>> {
+    fn record_and_take_if_due(&self, item_id: i64) -> Option<Vec<i64>> {
         let mut guard = lock_unpoisoned(&self.inner);
-        guard.dirty = true;
-        if !guard.overflowed {
-            if guard.updated_ids.len() < MAX_LIBRARY_CHANGED_ITEM_IDS {
-                guard.updated_ids.push(item_id.to_string());
-            } else {
-                guard.updated_ids.clear();
-                guard.overflowed = true;
-            }
-        }
-        if guard.last_flush.elapsed() >= CHAPTER_CACHE_FLUSH_INTERVAL {
-            guard.dirty = false;
-            guard.overflowed = false;
+        guard.updated_ids.push(item_id);
+        if guard.updated_ids.len() >= MAX_LIBRARY_CHANGED_ITEM_IDS
+            || guard.last_flush.elapsed() >= CHAPTER_CACHE_FLUSH_INTERVAL
+        {
             guard.last_flush = Instant::now();
             Some(std::mem::take(&mut guard.updated_ids))
         } else {
@@ -80,30 +79,13 @@ impl ChapterFlushAccumulator {
     }
 
     async fn flush_remaining(&self, analysis: &Analysis) {
-        let pending = {
-            let mut guard = lock_unpoisoned(&self.inner);
-            if !guard.dirty {
-                None
-            } else {
-                guard.dirty = false;
-                guard.overflowed = false;
-                guard.last_flush = Instant::now();
-                Some(std::mem::take(&mut guard.updated_ids))
-            }
-        };
-        if let Some(updated_ids) = pending {
-            flush_chapter_cache_and_broadcast(analysis, self.library_id, &updated_ids).await;
+        let pending = std::mem::take(&mut lock_unpoisoned(&self.inner).updated_ids);
+        if !pending.is_empty() {
+            analysis
+                .publish_chapter_changes(&pending, &[self.library_id.to_string()])
+                .await;
         }
     }
-}
-
-async fn flush_chapter_cache_and_broadcast(
-    analysis: &Analysis,
-    library_id: i64,
-    updated_ids: &[String],
-) {
-    analysis.media_cache.invalidate_media_read_cache().await;
-    analysis.broadcast(updated_ids, &[library_id.to_string()]);
 }
 
 /// Run the built-in `RefreshChapterImages` task for libraries that explicitly
@@ -175,6 +157,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                 &VIDEO_ITEM_TYPES,
                 cursor,
                 PREVIEW_QUERY_PAGE_SIZE,
+                mode.fields(),
             )
             .await
             {
@@ -211,7 +194,7 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                                     && let Some(due_ids) =
                                         chapter_flush_ref.record_and_take_if_due(row.id)
                                 {
-                                    flush_chapter_cache_and_broadcast(analysis, library_id, &due_ids)
+                                    analysis.publish_chapter_changes(&due_ids, &[library_id.to_string()])
                                         .await;
                                 }
                             }
@@ -221,9 +204,13 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                             }
                         }
                         let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                        super::report_progress(
-                            &analysis.db, task_key, done, total, Some(progress_throttle),
-                        ).await;
+                        // The count can change between pages. Publish 100% only
+                        // after the final page and its chapter flush succeed.
+                        if done < total {
+                            super::report_progress(
+                                &analysis.db, task_key, done, total, progress_throttle,
+                            ).await;
+                        }
                     }
                 })
                 .await;
@@ -290,22 +277,23 @@ pub async fn extract_new_video_previews(
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
         }
-        let rows: Vec<MediaItemRow> = match items::get_by_ids(&analysis.db, ids).await {
-            Ok(fetched) => fetched
-                .into_iter()
-                .filter(|row| {
-                    row.library_id == library_id
-                        && !row.is_folder
-                        && VIDEO_ITEM_TYPES
-                            .iter()
-                            .any(|item_type| row.r#type.eq_ignore_ascii_case(item_type))
-                })
-                .collect(),
-            Err(error) => {
-                chunk_error = Some(error.into());
-                break;
-            }
-        };
+        let rows: Vec<MediaItemRow> =
+            match items::get_by_ids_projected(&analysis.db, ids, mode.fields()).await {
+                Ok(fetched) => fetched
+                    .into_iter()
+                    .filter(|row| {
+                        row.library_id == library_id
+                            && !row.is_folder
+                            && VIDEO_ITEM_TYPES
+                                .iter()
+                                .any(|item_type| row.r#type.eq_ignore_ascii_case(item_type))
+                    })
+                    .collect(),
+                Err(error) => {
+                    chunk_error = Some(error.into());
+                    break;
+                }
+            };
         let chapter_flush_ref = &chapter_flush;
         stream::iter(rows)
             .for_each_concurrent(concurrency, |row| {
@@ -318,7 +306,7 @@ pub async fn extract_new_video_previews(
                         Ok(true) => {
                             if let Some(due_ids) = chapter_flush_ref.record_and_take_if_due(row.id)
                             {
-                                flush_chapter_cache_and_broadcast(analysis, library_id, &due_ids)
+                                analysis.publish_chapter_changes(&due_ids, &[library_id.to_string()])
                                     .await;
                             }
                         }
@@ -367,9 +355,14 @@ async fn extract_item_preview(
         return Ok(false);
     }
     if mode == PreviewMode::Bif
-        && emby_media::bif::cached_bif_asset_for_item(&analysis.config.cache_dir, row.id, None)
-            .await
-            .is_some()
+        && emby_media::bif::cached_bif_asset_for_item(
+            &analysis.config.cache_dir,
+            row.id,
+            row.content_revision,
+            None,
+        )
+        .await
+        .is_some()
     {
         return Ok(false);
     }
@@ -394,6 +387,7 @@ async fn extract_item_preview(
                 ffmpeg_path: &analysis.config.ffmpeg_path,
                 ffprobe_path: &analysis.config.ffprobe_path,
                 item_id: row.id,
+                content_revision: row.content_revision,
                 media_input: &input,
                 run_time_ticks: row.run_time_ticks,
                 width_px: row.width,
@@ -533,8 +527,34 @@ fn preview_mode(options: &Value) -> Option<PreviewMode> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PreviewMode, preview_mode};
+    use super::{ChapterFlushAccumulator, MAX_LIBRARY_CHANGED_ITEM_IDS, PreviewMode, preview_mode};
     use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn chapter_batch_publishes_exact_ids_before_it_can_overflow() {
+        let pending = ChapterFlushAccumulator::new(7);
+        let ids: Vec<_> = (1..=MAX_LIBRARY_CHANGED_ITEM_IDS as i64).collect();
+        let flushed: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| pending.record_and_take_if_due(id))
+            .flatten()
+            .collect();
+        assert_eq!(flushed, ids);
+        assert!(pending.record_and_take_if_due(42).is_none());
+        tokio::time::advance(super::CHAPTER_CACHE_FLUSH_INTERVAL).await;
+        assert_eq!(pending.record_and_take_if_due(43), Some(vec![42, 43]));
+    }
+
+    #[test]
+    fn preview_reads_only_load_chapters_for_chapter_extraction() {
+        for mode in [PreviewMode::Bif, PreviewMode::ChapterMarkers] {
+            let fields = mode.fields();
+            assert_eq!(fields.chapters, mode == PreviewMode::ChapterMarkers);
+            assert!(
+                !fields.images && !fields.people && !fields.media_streams && !fields.media_sources
+            );
+        }
+    }
 
     #[test]
     fn preview_mode_matches_emby_library_options() {

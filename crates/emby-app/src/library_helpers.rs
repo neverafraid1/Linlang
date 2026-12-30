@@ -54,10 +54,13 @@ fn added_path_not_found_error(path: &str) -> AppError {
 }
 
 pub(crate) fn library_paths(library: &emby_db::models::LibraryRow) -> AppResult<Vec<String>> {
+    decode_library_paths(library.id, &library.paths)
+}
+
+pub(crate) fn decode_library_paths(id: i64, raw: &Value) -> AppResult<Vec<String>> {
     use serde::Deserialize;
-    let invalid =
-        || AppError::InternalError(format!("Invalid stored paths for library {}", library.id));
-    let paths = Vec::<String>::deserialize(&library.paths).map_err(|_| invalid())?;
+    let invalid = || AppError::InternalError(format!("Invalid stored paths for library {id}"));
+    let paths = Vec::<String>::deserialize(raw).map_err(|_| invalid())?;
     // Preserve distinct stored spellings so an older alias can be removed by its exact key.
     let mut seen = HashSet::new();
     if paths
@@ -67,6 +70,36 @@ pub(crate) fn library_paths(library: &emby_db::models::LibraryRow) -> AppResult<
         return Err(invalid());
     }
     Ok(paths)
+}
+
+pub(crate) async fn physical_library_paths(
+    db: &emby_db::PgPool,
+    visible: Option<&[i64]>,
+) -> AppResult<Vec<(i64, Vec<String>)>> {
+    emby_db::repo::libraries::physical_paths(db, visible)
+        .await?
+        .into_iter()
+        .map(|(id, raw)| Ok((id, decode_library_paths(id, &raw)?)))
+        .collect()
+}
+
+pub(crate) fn libraries_for_media_path(
+    libraries: &[(i64, Vec<String>)],
+    media_path: &Path,
+) -> Vec<i64> {
+    if media_path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Vec::new();
+    }
+    let mut matches = libraries
+        .iter()
+        .filter(|(_, paths)| paths.iter().any(|root| media_path.starts_with(root)))
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    matches.sort_unstable();
+    matches
 }
 
 /// One snapshot of the roots that authorize and limit directory pruning.
@@ -79,15 +112,15 @@ pub struct LibraryRoots {
 impl LibraryRoots {
     pub async fn load(pool: &emby_db::PgPool, library_id: i64) -> AppResult<Self> {
         let mut roots = Self::default();
-        for library in emby_db::repo::libraries::get_all(pool).await? {
-            for path in library_paths(&library)? {
+        for (id, paths) in physical_library_paths(pool, None).await? {
+            for path in paths {
                 let root = match tokio::fs::canonicalize(path).await {
                     Ok(root) => root,
                     // An absent root cannot be the existing directory being pruned.
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(AppError::IoError(error)),
                 };
-                if library.id == library_id {
+                if id == library_id {
                     roots.owner.push(root.clone());
                 }
                 roots.configured.insert(root);

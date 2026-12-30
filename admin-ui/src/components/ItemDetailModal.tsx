@@ -302,12 +302,11 @@ export default function ItemDetailModal({
   const canProbeMedia = isAdmin && !!item && (item.Type === 'Movie' || item.Type === 'Episode') && Boolean(item.Path)
   const canRefreshChildren = !!item && (item.Type === 'Series' || item.Type === 'Season')
 
-  async function runAndWaitForRefresh(trigger: () => Promise<void>, watchMediaStreams = false) {
+  async function runAndWaitForRefresh(trigger: () => Promise<void>) {
     if (!item) return
-    const successText = watchMediaStreams ? '媒体探测完成' : '刮削完成'
+    const successText = '刮削完成'
     const startOverview = item.Overview
     const startRating = item.CommunityRating
-    const startStreamCount = item.MediaStreams?.length || 0
     const startDateModified = item.DateModified
 
     let resolveEvent: ((result: { status: string; error: string }) => void) | null = null
@@ -328,7 +327,7 @@ export default function ItemDetailModal({
       try {
         const updated = await api.getItem(
           item.Id,
-          'Overview,CommunityRating,ProviderIds,ImageTags,MediaStreams,MediaSources,Path,Container,Size,Width,Height,RunTimeTicks,DateModified',
+          'Overview,CommunityRating,ProviderIds,DateModified',
         )
         if (!mounted.current) return true
         const providerChanged = Boolean(
@@ -337,10 +336,7 @@ export default function ItemDetailModal({
           && JSON.stringify(updated.ProviderIds) !== JSON.stringify(item.ProviderIds || {}),
         )
         const modified = Boolean(updated.DateModified && updated.DateModified !== startDateModified)
-        const metadataChanged = modified || updated.Overview !== startOverview || updated.CommunityRating !== startRating || providerChanged
-        const streamCount = updated.MediaStreams?.length || 0
-        const mediaChanged = modified || streamCount !== startStreamCount
-        return watchMediaStreams ? mediaChanged : metadataChanged
+        return modified || updated.Overview !== startOverview || updated.CommunityRating !== startRating || providerChanged
       } catch (reason) {
         lastCheckError = reason instanceof Error ? reason.message : String(reason)
         return false
@@ -414,9 +410,7 @@ export default function ItemDetailModal({
         setScrapeMsg('')
         setScrapeError(`无法确认刷新状态：${lastCheckError}`)
       } else {
-        setScrapeMsg(watchMediaStreams
-          ? '扫描请求已提交，但暂未检测到媒体流变化；请检查文件路径/权限或服务器日志'
-          : '刷新请求已提交，暂未检测到元数据变化')
+        setScrapeMsg('刷新请求已提交，暂未检测到元数据变化')
       }
       notifyRefresh()
     } finally {
@@ -424,12 +418,19 @@ export default function ItemDetailModal({
     }
   }
 
-  async function runScrape(trigger: () => Promise<void>, watchMediaStreams?: boolean) {
+  async function runScrape(trigger: () => Promise<void>, probeOnly = false) {
     setScraping(true)
-    setScrapeMsg(watchMediaStreams ? '扫描中，请稍候...' : '刮削中，请稍候...')
+    setScrapeMsg(probeOnly ? '探测中，请稍候...' : '刮削中，请稍候...')
     setScrapeError('')
     try {
-      await runAndWaitForRefresh(trigger, watchMediaStreams)
+      if (probeOnly) {
+        await trigger()
+        if (!mounted.current) return
+        setScrapeMsg('媒体探测完成')
+        notifyRefresh()
+      } else {
+        await runAndWaitForRefresh(trigger)
+      }
     } catch (e: unknown) {
       setScrapeMsg('')
       setScrapeError(e instanceof Error ? e.message : String(e))
@@ -492,7 +493,7 @@ export default function ItemDetailModal({
 
   async function handleMediaProbe() {
     if (!item || !canProbeMedia) return
-    await runScrape(() => api.refreshItemMetadata(item.Id, false), true)
+    await runScrape(() => api.probeItemMediaInfo(item.Id), true)
   }
 
   async function handleApplyIds() {

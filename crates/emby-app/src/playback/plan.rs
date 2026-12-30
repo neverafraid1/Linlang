@@ -38,9 +38,8 @@ impl PlaybackService {
             PlaybackReportKind::Stop => Ok(stop(runtime, report, input.occurred_at)),
             PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
                 let session = if runtime.clock.needs_now_playing(report.position_ticks) {
-                    emby_db::repo::sessions::get_by_id(&self.db, &auth.session_id)
+                    emby_db::repo::sessions::now_playing_position(&self.db, &auth.session_id)
                         .await?
-                        .map(|row| (row.now_playing_item_id, row.now_playing_position_ticks))
                 } else {
                     None
                 };
@@ -99,7 +98,7 @@ fn is_repeated_start(runtime: &PlaybackRuntimeSnapshot, report: &PlaybackProgres
 }
 
 fn progress(
-    positions: HeartbeatPositions,
+    mut positions: HeartbeatPositions,
     runtime: &PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
     starting: bool,
@@ -116,9 +115,23 @@ fn progress(
             runtime.run_time_ticks,
             report.played_to_completion,
         );
+    // A stationary paused player only confirms liveness. Keep the original
+    // observation time and any pending resume write, including on legacy clients.
+    let stationary = !completed
+        && runtime.clock.paused()
+        && effective_is_paused(report) != Some(false)
+        && positions.reported.is_some()
+        && positions.reported
+            == runtime
+                .clock
+                .positions(None, runtime.item_id, None)
+                .effective;
+    if stationary {
+        positions.reported = None;
+    }
     // The batch writer requires sessions.user_id to match the playback user.
     // Delegated reports must persist directly, just like legacy reports.
-    let direct = legacy || (pos > 0 && runtime.user_id != caller);
+    let direct = !stationary && (legacy || (pos > 0 && runtime.user_id != caller));
     // Publish the paused position with the same UPDATE that changes IsPaused.
     // Repeated heartbeats in an unchanged player state remain deferred.
     let pause_changed = positions.effective.is_some()
@@ -278,7 +291,20 @@ mod tests {
             runtime.clock.progress(positions, Some(true), now),
             Some(PauseTransition::Paused)
         );
-        assert!(!progress(positions, &runtime, &paused, false, false, runtime.user_id).writes());
+        for legacy in [false, true] {
+            let repeat = progress(positions, &runtime, &paused, false, legacy, runtime.user_id);
+            assert!(!repeat.writes() && !repeat.replaces_progress());
+            assert!(matches!(
+                repeat,
+                Action::Progress {
+                    positions: HeartbeatPositions {
+                        reported: None,
+                        effective: Some(200)
+                    },
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 use crate::access::{emby_guid_format_error, emby_object_ref_error};
@@ -18,8 +18,9 @@ use crate::middleware::auth::AuthenticatedUser;
 use emby_app::browse::lists::ListState;
 use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 use emby_catalog::playlists::PlaylistEdit;
-use emby_catalog::projection::{ItemProjection, project_item_dto_with_image_options};
+use emby_catalog::projection::{ItemProjection, item_projector};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
+use emby_dto::query::QueryResult;
 
 pub fn router() -> Router<ListState> {
     Router::new()
@@ -148,37 +149,36 @@ async fn get_playlist_items(
             include_user_data: q.enable_user_data != Some(false),
         })
         .await?;
-    let total = page.total;
-    let dtos: Vec<Value> = page
+    let mut project = item_projector(
+        ItemProjection::Browse,
+        q.fields.as_deref(),
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
+    );
+    let items = page
         .entries
         .into_iter()
-        .map(|(entry_id, dto)| {
-            let run_time_ticks = dto.run_time_ticks;
-            let container = dto.container.clone();
-            let mut projected = project_item_dto_with_image_options(
-                dto,
-                ItemProjection::Browse,
-                q.fields.as_deref(),
-                q.enable_images,
-                q.enable_image_types.as_deref(),
-                q.image_type_limit,
-            );
-            if let Some(item) = projected.as_object_mut() {
-                item.insert("PlaylistItemId".into(), json!(entry_id));
-                if let Some(run_time_ticks) = run_time_ticks {
-                    item.insert("RunTimeTicks".into(), json!(run_time_ticks));
-                }
-                if let Some(container) = container {
-                    item.insert("Container".into(), json!(container));
-                }
+        .map(|(entry_id, mut dto)| {
+            // Playlist playback fields survive Browse projection even for episodes.
+            let ticks = dto.run_time_ticks.take();
+            let container = dto.container.take();
+            let mut item = project(dto);
+            item["PlaylistItemId"] = entry_id.into();
+            if let Some(ticks) = ticks {
+                item["RunTimeTicks"] = ticks.into();
             }
-            projected
+            if let Some(container) = container {
+                item["Container"] = container.into();
+            }
+            item
         })
         .collect();
-    Ok(Json(json!({
-        "Items": dtos,
-        "TotalRecordCount": total
-    })))
+    Ok(Json(QueryResult {
+        items,
+        total_record_count: page.total,
+        ..Default::default()
+    }))
 }
 
 #[derive(Deserialize, Default)]

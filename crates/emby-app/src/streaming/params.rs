@@ -142,7 +142,6 @@ pub async fn build_transcode_params_without_item(
         hls_timestamp_map,
         video_stream_index: q.video_stream_index,
         audio_stream_index: q.audio_stream_index,
-        subtitle_stream_index: q.subtitle_stream_index,
         hls_segment_duration,
         play_session_id,
         source_video_codec: None,

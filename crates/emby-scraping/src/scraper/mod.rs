@@ -427,7 +427,7 @@ async fn persist_scrape(
     // identity mapping, image records, and cache filename prefix.
     let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
     let binding = MediaItemUpdate {
-        provider_ids: Some(provider_ids_json.clone()),
+        provider_ids: Some(provider_ids_json),
         replace_provider_ids,
         ..Default::default()
     }
@@ -461,13 +461,7 @@ async fn persist_scrape(
     let artwork =
         refresh_artwork(session, &existing_row, image_providers, image_lang, merged).await?;
     let dispatch = artwork.dispatch;
-    let update = metadata_update(
-        session,
-        &existing_row,
-        merged,
-        provider_ids_json,
-        replace_provider_ids,
-    );
+    let update = metadata_update(session, &existing_row, merged);
     // The artwork fetch may have overlapped a user's full or per-field lock.
     let write = update.apply_scraped(pool, &existing_row).await?;
     let metadata_item_id = write.version_id;
@@ -535,8 +529,6 @@ fn metadata_update(
     session: &ScrapeSession<'_>,
     existing_row: &MediaItemRow,
     merged: &MetadataResult,
-    provider_ids_json: serde_json::Value,
-    replace_provider_ids: bool,
 ) -> MediaItemUpdate {
     let media_type = session.media_type;
     let item_type = session.item_type;
@@ -675,8 +667,6 @@ fn metadata_update(
                 && !is_locked("ParentIndexNumber")
                 && can_update(existing_row.parent_index_number.is_none())
         }),
-        provider_ids: Some(provider_ids_json),
-        replace_provider_ids,
         people: resolved_people,
         genres: resolved_genres,
         studios: resolved_studios,

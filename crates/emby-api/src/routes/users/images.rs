@@ -59,11 +59,11 @@ pub(super) async fn serve_user_image(
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid user ID").into_response(),
     };
     let (user_name, row) = match users::avatar(state, uid, image_type, index).await {
-        Ok(data) => data,
+        Ok(Some(data)) => data,
+        Ok(None) => return user_image_not_found_response(user_id_str, image_type),
         Err(error) => return ApiError::from(error).into_response(),
     };
-    let missing =
-        || user_image_not_found_response(user_name.as_deref().unwrap_or(user_id_str), image_type);
+    let missing = || user_image_not_found_response(&user_name, image_type);
     let Some(img) = row else { return missing() };
     // GET and HEAD must resolve the same file, including after it disappears.
     let open = async {

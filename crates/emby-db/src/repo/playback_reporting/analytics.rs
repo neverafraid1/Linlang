@@ -308,6 +308,10 @@ async fn query_top_media_ranking(
     group_id: Column,
     label: Expr,
 ) -> DbResult<Vec<MediaRankingRow>> {
+    // The ranking's type and the caller's item filter are intersected in SQL.
+    if !filter.item_types.is_empty() && filter.item_types.iter().all(|kind| kind != item_type) {
+        return Ok(Vec::new());
+    }
     let group_key = Expr::cust_with_exprs(
         "COALESCE('id:' || $1::text, 'name:' || $2)",
         [group_id.into_expr(), label.clone()],

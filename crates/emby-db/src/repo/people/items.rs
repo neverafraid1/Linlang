@@ -186,6 +186,28 @@ struct PageRow {
     page_total: i64,
 }
 
+/// Check only the requested IDs before paging together with other resource kinds.
+pub async fn requested_person_ids(
+    pool: &PgPool,
+    query: &ItemQuery,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<i64>> {
+    let libraries = query.library_ids.as_deref().unwrap_or_default();
+    if query.ids.as_ref().is_none_or(Vec::is_empty)
+        || libraries.is_empty()
+        || query.force_empty
+        || query
+            .any_provider_id_equals
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+    {
+        return Ok(Vec::new());
+    }
+    let mut ids = person_item_scope(libraries, policy, query);
+    ids.expr(person_col(Col::Id));
+    crate::orm::fetch_values(&orm_db(pool), &ids).await
+}
+
 /// Return just the requested profiles. Sort keys remain in PostgreSQL.
 pub async fn filtered_people_page(
     pool: &PgPool,

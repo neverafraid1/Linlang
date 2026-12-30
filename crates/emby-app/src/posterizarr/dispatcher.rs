@@ -10,7 +10,10 @@ use emby_core::posterizarr::PosterizarrDispatchEvent;
 use emby_db::PgPool;
 use emby_db::{
     models::MediaItemRow,
-    repo::{items, libraries},
+    repo::{
+        items, libraries,
+        posterizarr::{DispatchEpisode, dispatch_episodes},
+    },
 };
 use emby_scraping::scraper::ScrapeOptions;
 use serde_json::{Value, json};
@@ -88,98 +91,112 @@ fn tv_check_key(
     }
 }
 
-fn pop_ready_event(
-    pending: &mut VecDeque<PosterizarrDispatchEvent>,
-    rx: &mut mpsc::Receiver<PosterizarrDispatchEvent>,
-) -> Option<PosterizarrDispatchEvent> {
-    pending.pop_front().or_else(|| rx.try_recv().ok())
+struct QueuedEvent {
+    event: PosterizarrDispatchEvent,
+    // A hint can only exclude an event from an opportunistic merge. Always
+    // recheck the current identity and lock before actually dispatching.
+    target: Option<EpisodeBatchTarget>,
 }
 
-fn append_episode_from_plan(target_body: &mut Value, extra_body: Value) {
-    if let Some(target_episodes) = target_body
-        .get_mut("episodes")
-        .and_then(Value::as_array_mut)
-        && let Some(extra_episode) = extra_body
-            .get("episodes")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .cloned()
-    {
-        target_episodes.push(extra_episode);
+impl QueuedEvent {
+    fn candidate_for(&self, target: EpisodeBatchTarget) -> bool {
+        self.event.item_type == "Episode"
+            && self.event.library_id == target.library_id
+            && self.target.is_none_or(|known| known == target)
     }
 }
 
-/// Opportunistically drain already-queued episode events for the same
-/// `(series_entity_id, season)` into one Sonarr-style `episodes` array without
-/// blocking, preserving unrelated events in FIFO order.
+fn episode_body(id: i64, name: &str, season: i32, number: i32) -> Value {
+    json!({"id":id, "title":name, "seasonNumber":season, "episodeNumber":number})
+}
+
+/// Drain a bounded window once. Keep unrelated events in FIFO order, with
+/// enough information to avoid resolving them again for every other show.
 async fn collect_episode_batch<F, Fut>(
     plan: &mut DispatchPlan,
-    pending: &mut VecDeque<PosterizarrDispatchEvent>,
+    pending: &mut VecDeque<QueuedEvent>,
     rx: &mut mpsc::Receiver<PosterizarrDispatchEvent>,
     seen: &HashMap<DispatchKey, Instant>,
     start: Instant,
-    mut resolve: F,
+    resolve: F,
 ) -> Vec<i64>
 where
-    F: FnMut(PosterizarrDispatchEvent) -> Fut,
-    Fut: std::future::Future<Output = AppResult<DispatchPlan>>,
+    F: FnOnce(i64, Vec<i64>) -> Fut,
+    Fut: std::future::Future<Output = AppResult<Vec<DispatchEpisode>>>,
 {
     let Some((target, first_episode)) = plan.episode_batch else {
         return Vec::new();
     };
-    let mut included = HashSet::from([first_episode]);
-    let mut deferred = VecDeque::new();
-    let mut unavailable_ids = Vec::new();
-    let mut scanned = 0usize;
-
-    while included.len() < MAX_EPISODE_BATCH && scanned < MAX_BATCH_SCAN {
-        let Some(candidate) = pop_ready_event(pending, rx) else {
-            break;
-        };
-        scanned += 1;
-        if candidate.item_type != "Episode" || candidate.library_id != target.library_id {
-            deferred.push_back(candidate);
-            continue;
-        }
-        let candidate_plan = match resolve(candidate.clone()).await {
-            Ok(plan) => plan,
-            Err(_) => {
-                unavailable_ids.push(candidate.item_id);
-                continue;
-            }
-        };
-        let Some((candidate_target, episode_number)) = candidate_plan.episode_batch else {
-            deferred.push_back(candidate);
-            continue;
-        };
-        if candidate_target != target {
-            deferred.push_back(candidate);
-            continue;
-        }
-        if included.contains(&episode_number) {
-            continue;
-        }
-        if !may_dispatch(seen, candidate_plan.check_key, candidate.force, start) {
-            continue;
-        }
-        for key in candidate_plan.record_keys {
-            if !plan.record_keys.contains(&key) {
-                plan.record_keys.push(key);
-            }
-        }
-        included.insert(episode_number);
-        append_episode_from_plan(&mut plan.body, candidate_plan.body);
+    while pending.len() < MAX_BATCH_SCAN {
+        let Ok(event) = rx.try_recv() else { break };
+        pending.push_back(QueuedEvent {
+            event,
+            target: None,
+        });
     }
-
-    deferred.append(pending);
-    *pending = deferred;
-    unavailable_ids
+    let ids: HashSet<_> = pending
+        .iter()
+        .filter(|queued| queued.candidate_for(target))
+        .map(|queued| queued.event.item_id)
+        .collect();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let rows = match resolve(target.library_id, ids.into_iter().collect()).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "Unable to group Posterizarr episodes, leaving queued events intact");
+            return Vec::new();
+        }
+    };
+    let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.version_id, row)).collect();
+    let mut included = HashSet::from([first_episode]);
+    let mut unavailable = Vec::new();
+    pending.retain_mut(|queued| {
+        if !queued.candidate_for(target) {
+            return true;
+        }
+        let event = &queued.event;
+        let Some(row) = rows
+            .get(&event.item_id)
+            .filter(|row| row.entity_id == event.entity_id)
+        else {
+            unavailable.push(event.item_id);
+            return false;
+        };
+        queued.target = Some(EpisodeBatchTarget {
+            library_id: event.library_id,
+            series_entity_id: row.series_entity_id,
+            season: row.season,
+        });
+        if queued.target != Some(target) || included.len() >= MAX_EPISODE_BATCH {
+            return true;
+        }
+        let key = DispatchKey::Episode {
+            series_entity_id: row.series_entity_id,
+            season: row.season,
+            episode: row.number,
+        };
+        if may_dispatch(seen, key, event.force, start) && included.insert(row.number) {
+            plan.record_keys.push(key);
+            if let Some(episodes) = plan.body["episodes"].as_array_mut() {
+                episodes.push(episode_body(
+                    row.version_id,
+                    &row.name,
+                    row.season,
+                    row.number,
+                ));
+            }
+        }
+        false
+    });
+    unavailable
 }
 
 struct DispatchLoop {
     seen: HashMap<DispatchKey, Instant>,
     config: Weak<PosterizarrConfig>,
-    pending: VecDeque<PosterizarrDispatchEvent>,
+    pending: VecDeque<QueuedEvent>,
     rx: mpsc::Receiver<PosterizarrDispatchEvent>,
     prune: tokio::time::Interval,
 }
@@ -212,7 +229,7 @@ impl DispatchLoop {
                 return None;
             }
             if let Some(queued) = self.pending.pop_front() {
-                return Some(queued);
+                return Some(queued.event);
             }
             tokio::select! {
                 biased;
@@ -266,7 +283,7 @@ impl DispatchLoop {
                     &mut self.rx,
                     &self.seen,
                     start,
-                    |candidate| async move { payload(pool, &candidate, true).await },
+                    |library, ids| async move { Ok(dispatch_episodes(pool, library, ids).await?) },
                 ) => ids,
             };
             for item_id in unavailable {
@@ -322,10 +339,18 @@ fn unavailable() -> AppError {
 }
 
 async fn item(pool: &PgPool, id: Option<i64>, library: i64) -> AppResult<MediaItemRow> {
-    items::get_by_id(pool, id.ok_or_else(unavailable)?)
-        .await?
-        .filter(|row| row.library_id == library)
-        .ok_or_else(unavailable)
+    items::get_by_id_projected(
+        pool,
+        id.ok_or_else(unavailable)?,
+        items::MediaItemFields {
+            images: false,
+            provider_ids: true,
+            ..items::MediaItemFields::BASIC
+        },
+    )
+    .await?
+    .filter(|row| row.library_id == library)
+    .ok_or_else(unavailable)
 }
 
 async fn payload(
@@ -392,7 +417,7 @@ async fn payload(
     Ok(DispatchPlan {
         body: json!({
             "eventType": "Download", "isUpgrade": false, "series": identity(&series)?,
-            "episodes": [{"id":episode.id, "title":episode.name, "seasonNumber":season, "episodeNumber":number}],
+            "episodes": [episode_body(episode.id, &episode.name, season, number)],
             "episodeFile": file(&episode),
         }),
         check_key,
@@ -405,14 +430,14 @@ async fn series_and_episode(
     pool: &PgPool,
     row: MediaItemRow,
 ) -> AppResult<(MediaItemRow, MediaItemRow)> {
-    let grouped = match row.r#type.as_str() {
+    let episode = match row.r#type.as_str() {
         "Episode" => return Ok((item(pool, row.series_id, row.library_id).await?, row)),
-        "Season" => items::get_episode_ids_by_seasons(pool, &[row.id]).await?,
-        "Series" => items::get_episode_ids_by_series(pool, &[row.id]).await?,
+        "Season" | "Series" => items::first_episode(pool, row.id, &row.r#type)
+            .await?
+            .filter(|episode| episode.library_id == row.library_id)
+            .ok_or_else(unavailable)?,
         _ => return Err(unavailable()),
     };
-    let first = grouped.get(&row.id).and_then(|v| v.first()).copied();
-    let episode = item(pool, first, row.library_id).await?;
     let series = if row.r#type == "Series" {
         row
     } else {
@@ -603,6 +628,86 @@ mod tests {
         }
     }
 
+    fn candidate(
+        version_id: i64,
+        series_entity_id: i64,
+        season: i32,
+        number: i32,
+    ) -> DispatchEpisode {
+        DispatchEpisode {
+            version_id,
+            entity_id: version_id,
+            series_entity_id,
+            season,
+            number,
+            name: format!("Ep {number}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_episode_queue_reads_each_other_show_once_and_rechecks_matches() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut pending = VecDeque::new();
+        for id in 2..=20 {
+            tx.send(episode_event(id, 1)).await.unwrap();
+        }
+        let mut lookups = Vec::new();
+        for id in 1..=20 {
+            let mut plan = episode_plan(id, 1, id, 1, 1);
+            let unavailable = collect_episode_batch(
+                &mut plan,
+                &mut pending,
+                &mut rx,
+                &HashMap::new(),
+                Instant::now(),
+                |library, mut ids| {
+                    assert_eq!(library, 1);
+                    ids.sort_unstable();
+                    lookups.push(ids.clone());
+                    async move { Ok(ids.into_iter().map(|id| candidate(id, id, 1, 1)).collect()) }
+                },
+            )
+            .await;
+            assert!(unavailable.is_empty());
+            assert_eq!(plan.body["episodes"].as_array().unwrap().len(), 1);
+            if id < 20 {
+                assert_eq!(pending.pop_front().unwrap().event.item_id, id + 1);
+            }
+        }
+        assert_eq!(lookups, vec![(2..=20).collect::<Vec<_>>()]);
+
+        // Deferred matches have to be read again. Removed, locked or rebound
+        // versions must never use payload data saved from a previous batch.
+        for id in 21..=22 {
+            pending.push_back(QueuedEvent {
+                event: episode_event(id, 1),
+                target: Some(EpisodeBatchTarget {
+                    library_id: 1,
+                    series_entity_id: 20,
+                    season: 1,
+                }),
+            });
+        }
+        let mut plan = episode_plan(20, 1, 20, 1, 1);
+        let unavailable = collect_episode_batch(
+            &mut plan,
+            &mut pending,
+            &mut rx,
+            &HashMap::new(),
+            Instant::now(),
+            |_, ids| async move {
+                assert_eq!(ids.len(), 2);
+                let mut rebound = candidate(21, 20, 1, 2);
+                rebound.entity_id = 999;
+                Ok(vec![rebound])
+            },
+        )
+        .await;
+        assert_eq!(unavailable, vec![21, 22]);
+        assert!(pending.is_empty());
+        assert_eq!(plan.body["episodes"].as_array().unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn episode_batch_merges_same_season_up_to_cap_and_preserves_other_events() {
         let mut seen = HashMap::new();
@@ -634,12 +739,17 @@ mod tests {
             tx.send(episode_event(ep, 1)).await.unwrap();
         }
 
-        let resolve = |ev: PosterizarrDispatchEvent| async move {
-            match ev.item_id {
-                8001 => Ok(episode_plan(8001, 1, 100, 2, 1)),
-                7001 => Ok(episode_plan(7001, 1, 200, 1, 1)),
-                id => Ok(episode_plan(id, 1, 100, 1, id as i32)),
-            }
+        let resolve = |library, ids: Vec<i64>| async move {
+            assert_eq!(library, 1);
+            assert_eq!(ids.len(), ids.iter().collect::<HashSet<_>>().len());
+            Ok(ids
+                .into_iter()
+                .map(|id| match id {
+                    8001 => candidate(8001, 100, 2, 1),
+                    7001 => candidate(7001, 200, 1, 1),
+                    id => candidate(id, 100, 1, id as i32),
+                })
+                .collect())
         };
 
         let unavailable = collect_episode_batch(
@@ -663,13 +773,12 @@ mod tests {
         assert_eq!(batch1, (1..=50).collect::<Vec<_>>());
 
         // Non-matching events remain preserved in FIFO order in `pending`.
-        let deferred_ids: Vec<i64> = pending.iter().map(|ev| ev.item_id).collect();
+        let deferred_ids: Vec<_> = pending.drain(..3).map(|ev| ev.event.item_id).collect();
         assert_eq!(deferred_ids, vec![9001, 8001, 7001]);
 
-        // Remaining 15 episodes (51..=65) stay queued in `rx` and coalesce cleanly into batch 2.
-        pending.clear();
-        let next = rx.try_recv().unwrap();
-        assert_eq!(next.item_id, 51);
+        // The bounded window retains the remaining 15 episodes for batch 2.
+        let next = pending.pop_front().unwrap();
+        assert_eq!(next.event.item_id, 51);
         let mut second_plan = episode_plan(51, 1, 100, 1, 51);
         remember_dispatch(&mut seen, &first_plan.record_keys, start, &Ok(()));
         assert!(may_dispatch(&seen, second_plan.check_key, false, start));
@@ -722,7 +831,10 @@ mod tests {
             &mut rx,
             &seen,
             start,
-            |ev| async move { Ok(episode_plan(ev.item_id, 1, 100, 1, ev.item_id as i32)) },
+            |_, ids| async move {
+                assert_eq!(ids, vec![2]);
+                Ok(vec![candidate(2, 100, 1, 2)])
+            },
         )
         .await;
 

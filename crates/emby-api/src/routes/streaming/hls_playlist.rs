@@ -88,7 +88,8 @@ pub(super) fn hls_session_id(
 
     // Session reuse is local to this manager. Hash decoded, effective values
     // so query ordering, codec aliases and the authentication token don't
-    // change the identity of a playlist refresh.
+    // change the identity of a playlist refresh. Independent subtitle
+    // delivery does not change the audio/video output.
     let mut key = DefaultHasher::new();
     (
         auth.user_id,
@@ -106,7 +107,6 @@ pub(super) fn hls_session_id(
         audio_codec,
         q.video_stream_index,
         q.audio_stream_index,
-        q.subtitle_stream_index,
         q.max_width,
         q.max_height,
         bitrate_kbps(q.video_bit_rate),

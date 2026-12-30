@@ -570,10 +570,11 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         item_type: item_type.to_owned(),
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
-        people: normalized_people(source_item, source_server_id, people_cache),
+        people: normalized_people(source_item, source_server_id, people_cache)?
+            .unwrap_or_else(|| json!([])),
         ..build_migrated_metadata(source_item, source_server_id, name)
     };
-    fill_file_fields(&mut row, source_item, target_path, mappings).await;
+    fill_file_fields(&mut row, source_item, target_path, mappings).await?;
     let hierarchy = if item_type == "Episode" {
         let hierarchy = ensure_direct_episode_hierarchy(
             state,

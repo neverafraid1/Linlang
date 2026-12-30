@@ -38,6 +38,23 @@ pub(super) async fn check_publication(app: &TestApp, token: &str) -> Result<()> 
     tokio::fs::create_dir_all(app.state.config.data_dir.join("fonts")).await?;
     tokio::fs::write(&font, b"original font").await?;
     let config = "/Linlang/CoverGenerator/Config";
+    // Saving the displayed defaults must preserve a missing or sparse row.
+    for stored in [None, Some(r#"{"RespectManualCovers":true}"#)] {
+        if let Some(raw) = stored {
+            settings::set(pool, COVER_GENERATOR_SETTING_KEY, raw).await?;
+        }
+        app.post_auth(config, token)
+            .json(&json!({"DefaultFont": DEFAULT_COVER_FONT, "RespectManualCovers": true}))
+            .send()
+            .await?
+            .error_for_status()?;
+        assert_eq!(
+            settings::get(pool, COVER_GENERATOR_SETTING_KEY)
+                .await?
+                .as_deref(),
+            stored
+        );
+    }
     app.post_auth(config, token)
         .json(&json!({"DefaultFont": "custom:test.ttf"}))
         .send()

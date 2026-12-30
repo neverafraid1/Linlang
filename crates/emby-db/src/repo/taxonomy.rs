@@ -193,16 +193,17 @@ pub async fn visible_facet_spellings(
     kind: TaxonomyKind,
     types: &[&str],
     libraries: &[i64],
+    parent: Option<(i64, bool)>,
     policy: VisibilityPolicy<'_>,
 ) -> DbResult<Vec<String>> {
-    if libraries.is_empty() {
+    if libraries.is_empty() || types.is_empty() {
         return Ok(Vec::new());
     }
     let (scope, values) = FacetScope {
         visible_library_ids: libraries,
         include_item_types: None,
-        parent_id: None,
-        recursive: true,
+        parent_id: parent.map(|(id, _)| id),
+        recursive: parent.is_some_and(|(_, recursive)| recursive),
         parental_rating_limit: policy.parental_rating_limit,
         policy_tags: policy.blocked_tags,
         policy_inclusive: policy.tag_blocking_mode_inclusive,

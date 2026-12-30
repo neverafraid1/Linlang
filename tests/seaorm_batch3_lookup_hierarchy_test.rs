@@ -195,8 +195,19 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
     let second = items::insert(&pool, &movie).await?;
     let mut after_id = None;
     for expected in [first, second] {
-        let page =
-            items::list_library_video_items_after(&pool, library, &["Movie"], after_id, 1).await?;
+        let page = items::list_library_video_items_after(
+            &pool,
+            library,
+            &["Movie"],
+            after_id,
+            1,
+            items::MediaItemFields {
+                images: false,
+                chapters: true,
+                ..items::MediaItemFields::BASIC
+            },
+        )
+        .await?;
         let physical =
             items::list_library_physical_paths_after(&pool, library, after_id, 1).await?;
         assert_eq!(page.len(), 1);
@@ -414,6 +425,25 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         items::get_episode_ids_by_seasons(&pool, &[season]).await?[&season],
         episodes
     );
+    for (folder, kind) in [(series, "Series"), (season, "Season")] {
+        let episode = items::first_episode(&pool, folder, kind).await?.unwrap();
+        assert_eq!(episode.id, targets[&folder].item_ids[0]);
+        assert_eq!(episode.path, Some(format!("{path}/S01E01.mkv")));
+    }
+    assert!(
+        items::first_episode(&pool, series, "Season")
+            .await?
+            .is_none()
+    );
+    let first_sql: String = sqlx::query_scalar(
+        "SELECT statement FROM pg_prepared_statements
+         WHERE statement LIKE '%SELECT primary_version_id FROM logical_episodes%'
+           AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(first_sql.contains("LIMIT 1)"), "{first_sql}");
+    assert!(!first_sql.contains("ARRAY_AGG"), "{first_sql}");
     let tree = items::get_item_tree_ids(&pool, series, VisibilityPolicy::default()).await?;
     let mut versions = vec![series, season];
     versions.extend_from_slice(&episodes);
@@ -432,9 +462,22 @@ async fn lookup_projections_cyclic_ancestors_scanner_keyset_and_similar_items_ge
         series
     );
     assert_eq!(
-        items::list_marker_series(&pool, &[library]).await?[0].id,
+        items::list_marker_series(&pool, &[library], None).await?[0].id,
         series
     );
+    for scope in [vec![], vec![episodes[0]], vec![series, episodes[0]]] {
+        let expected = if scope.contains(&series) {
+            vec![series]
+        } else {
+            vec![]
+        };
+        let scope = scope.into_iter().collect();
+        let scoped = items::list_marker_series(&pool, &[library], Some(&scope)).await?;
+        assert_eq!(
+            scoped.into_iter().map(|s| s.id).collect::<Vec<_>>(),
+            expected
+        );
+    }
     assert_eq!(
         items::list_marker_episodes(&pool, series).await?[1].id,
         episodes[1]
@@ -727,6 +770,35 @@ async fn hierarchy_tv_folder_counts_policy_isolation_and_next_up_lite_projection
             .await?[&library],
         (0, 2, 2)
     );
+
+    // The same one-connection pool captures both SQL paths. A zero-size page
+    // needs the count statement only, without preparing a payload query.
+    let single = items::get_next_up_for_series(
+        &pool,
+        user,
+        a.series,
+        &[library],
+        Some(&tags),
+        false,
+        None,
+        0,
+        0,
+        true,
+    )
+    .await?;
+    let global =
+        items::get_next_up_global(&pool, user, &[library], Some(&tags), false, None, 0, 0).await?;
+    for (page, total) in [single, global] {
+        assert!(page.is_empty());
+        assert_eq!(total, 1);
+    }
+    let payloads: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE '%latest_watched%'
+         AND statement LIKE '%__total_count%' AND statement NOT LIKE '%pg_prepared_statements%'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(payloads, 0);
 
     for lite in [true, false] {
         for (include_total, start) in [(true, 0), (false, 0), (true, 10)] {

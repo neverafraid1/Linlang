@@ -101,8 +101,17 @@ mod tests {
 
         // A concurrent probe fails after the opening health check and discovery.
         record_mount_failure(&protection, &root);
-        scan.finish_catalog(&ingestion.scanned_paths, &mut ingestion.changes, false)
+        let complete = scan
+            .finish_catalog(&ingestion.scanned_paths, &mut ingestion.changes, false)
             .await?;
+        assert!(!complete);
+        assert!(
+            libraries::get_by_id(&state.db, library_id)
+                .await?
+                .unwrap()
+                .last_scan_at
+                .is_none()
+        );
         let remaining = count_library_physical_versions(&state.db, library_id).await?;
         libraries::delete(&state.db, library_id).await?;
         assert_eq!(remaining, 60);
@@ -126,6 +135,44 @@ mod tests {
         let options = serde_json::json!({"LinlangRefreshMetadataDuringLibraryScan": false});
         let id = seed_mount_test_library_and_movies(&state.db, root, &options, &paths).await?;
         let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let epoch = state.media_cache.media_read_cache_epoch();
+        run_library_scan(
+            &state.indexer(),
+            Some(id),
+            None,
+            true,
+            false,
+            None,
+            Some(&protection),
+        )
+        .await?;
+        assert!(
+            libraries::get_by_id(&state.db, id)
+                .await?
+                .unwrap()
+                .last_scan_at
+                .is_some()
+        );
+        assert_eq!(state.media_cache.media_read_cache_epoch(), epoch);
+        let stamp = || {
+            sqlx::query_scalar::<_, i64>("SELECT xmin::text::bigint FROM libraries WHERE id=$1")
+                .bind(id)
+                .fetch_one(&state.db)
+        };
+        let full_scan_stamp = stamp().await?;
+        let unchanged = HashSet::from([target.clone()]);
+        run_library_scan(
+            &state.indexer(),
+            Some(id),
+            Some(&unchanged),
+            true,
+            false,
+            None,
+            Some(&protection),
+        )
+        .await?;
+        assert_eq!(stamp().await?, full_scan_stamp);
+        assert_eq!(state.media_cache.media_read_cache_epoch(), epoch);
         let _rename = PendingRename::register(&protection, id, &paths[2], &target.join("Next.mkv"));
         for index in [0, 2, 3, 4] {
             tokio::fs::remove_file(&paths[index]).await?;
@@ -146,6 +193,8 @@ mod tests {
                 count_library_physical_versions(&state.db, id).await?,
                 paths.len()
             );
+            assert_eq!(stamp().await?, full_scan_stamp);
+            assert_eq!(state.media_cache.media_read_cache_epoch(), epoch);
         }
         let new = target.join("Final (2024).mkv");
         tokio::fs::write(&new, b"fake-video").await?;
@@ -164,6 +213,8 @@ mod tests {
             let row = items::get_by_path_in_library(&state.db, id, &path.to_string_lossy()).await?;
             assert_eq!(row.is_some(), path != &paths[0], "{}", path.display());
         }
+        assert_eq!(stamp().await?, full_scan_stamp);
+        assert_ne!(state.media_cache.media_read_cache_epoch(), epoch);
         libraries::delete(&state.db, id).await?;
         Ok(())
     }

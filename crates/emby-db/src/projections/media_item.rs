@@ -364,6 +364,14 @@ pub(crate) fn decode_media_item_row(
             *value = row.try_get("", name).map_err(orm_err)?;
         }
     }
+    // Normalize old persisted offsets before ChapterInfo deserialization.
+    // A bad tick must fail the read, not drop the complete chapter array.
+    if fields.chapters
+        && let Some(entries) = item.chapters.as_array_mut()
+    {
+        emby_core::media_info::normalize_chapter_ticks(entries)
+            .map_err(|error| crate::DbError::InternalError(format!("Item {}: {error}", item.id)))?;
+    }
     Ok(item)
 }
 

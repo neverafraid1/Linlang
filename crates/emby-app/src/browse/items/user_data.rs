@@ -14,7 +14,9 @@ use crate::browse::access::require_item_access;
 use crate::resource_ids::{
     is_well_formed_media_id, parse_media_id, resolve_media_resource_kind_cached,
 };
-use emby_catalog::user_data::{default_user_data_with_favorite, user_data_json};
+use emby_catalog::user_data::{
+    default_user_data_json, default_user_data_with_favorite, user_data_json,
+};
 use emby_core::state::MediaResourceKind;
 
 fn target_user(auth: &AuthenticatedUser, id: &str) -> AppResult<Uuid> {
@@ -40,21 +42,25 @@ pub async fn set_favorite(
     let jobs = state.jobs.clone();
     jobs.run_owned(async move {
         let pool = &state.db;
-        let response = match kind {
+        let (response, changed) = match kind {
             Some(MediaResourceKind::Person) => {
                 let access =
                     emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id)
                         .await?;
-                emby_db::repo::people::get_by_id_in_libraries(
+                if !emby_db::repo::people::has_visible_credit(
                     &state.db,
                     item_id,
                     &access.visible_library_ids,
                     access.visibility_policy(),
                 )
                 .await?
-                .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
-                emby_db::repo::people::set_favorite(pool, user_id, item_id, is_favorite).await?;
-                default_user_data_with_favorite(is_favorite)
+                {
+                    return Err(AppError::NotFound(format!("Item {id_str} not found")));
+                }
+                let changed =
+                    emby_db::repo::people::set_favorite(pool, user_id, item_id, is_favorite)
+                        .await?;
+                (default_user_data_with_favorite(is_favorite), changed)
             }
             Some(MediaResourceKind::Collection) => {
                 if visible_collection_count(&state, user_id, auth.is_admin, None, &[item_id])
@@ -63,15 +69,22 @@ pub async fn set_favorite(
                 {
                     return Err(AppError::NotFound(format!("Item {id_str} not found")));
                 }
-                emby_db::repo::collections::set_favorite(pool, user_id, item_id, is_favorite)
-                    .await?;
-                default_user_data_with_favorite(is_favorite)
+                let changed =
+                    emby_db::repo::collections::set_favorite(pool, user_id, item_id, is_favorite)
+                        .await?;
+                (default_user_data_with_favorite(is_favorite), changed)
             }
             Some(MediaResourceKind::MediaVersion) => {
                 let item = require_item_access(state.catalog_access(), user_id, item_id).await?;
-                let data =
+                let (data, changed) =
                     emby_db::repo::playstate::set_favorite(pool, user_id, item_id, is_favorite)
                         .await?;
+                let Some(data) = data else {
+                    return Ok(default_user_data_json());
+                };
+                if !changed {
+                    return Ok(user_data_json(&data, item.run_time_ticks));
+                }
                 state
                     .events
                     .emit_webhook(emby_core::webhook::WebhookEvent::ItemUserData {
@@ -90,14 +103,16 @@ pub async fn set_favorite(
                         library_id: None,
                         is_favorite,
                     });
-                user_data_json(&data, item.run_time_ticks)
+                (user_data_json(&data, item.run_time_ticks), true)
             }
             _ => return Err(AppError::NotFound(format!("Item {id_str} not found"))),
         };
-        state
-            .media_cache
-            .invalidate_user_media_read_cache(user_id)
-            .await;
+        if changed {
+            state
+                .media_cache
+                .invalidate_user_media_read_cache(user_id)
+                .await;
+        }
         Ok(response)
     })
     .await
@@ -152,14 +167,18 @@ pub async fn hide_from_resume(
         .jobs
         .clone()
         .run_owned(async move {
-            let data =
+            let (data, changed) =
                 emby_db::repo::playstate::set_hide_from_resume(&state.db, user_id, item_id, hide)
                     .await?;
-            state
-                .media_cache
-                .invalidate_user_media_read_cache(user_id)
-                .await;
-            Ok(user_data_json(&data, runtime))
+            if changed {
+                state
+                    .media_cache
+                    .invalidate_user_media_read_cache(user_id)
+                    .await;
+            }
+            Ok(data
+                .map(|row| user_data_json(&row, runtime))
+                .unwrap_or_else(default_user_data_json))
         })
         .await
 }
@@ -177,5 +196,5 @@ pub async fn item_rating(
     let data = emby_db::repo::playstate::get(&state.db, user_id, item_id).await?;
     Ok(data
         .map(|row| user_data_json(&row, item.run_time_ticks))
-        .unwrap_or_else(emby_catalog::user_data::default_user_data_json))
+        .unwrap_or_else(default_user_data_json))
 }

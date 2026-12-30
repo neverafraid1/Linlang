@@ -49,6 +49,56 @@ async fn person_credits_preserve_roles_and_reject_invalid_replacements_atomicall
         items::get_by_id(&pool, version).await?.unwrap().people,
         cast
     );
+    let mut patch = items::MediaItemUpdate {
+        people: Some(cast.clone()),
+        provider_ids: Some(json!({"Tmdb": crate::common::unique_tmdb_id().to_string()})),
+        replace_provider_ids: true,
+        ..Default::default()
+    };
+    let stamps = || {
+        sqlx::query_as::<_, (i64, i64, Vec<i64>)>(
+            "SELECT e.xmin::text::bigint, b.xmin::text::bigint, ARRAY(
+           SELECT xmin::text::bigint FROM person_credits WHERE entity_id=e.id ORDER BY ordinal)
+         FROM media_entities e JOIN media_entity_provider_ids b ON b.entity_id=e.id WHERE e.id=$1",
+        )
+        .bind(entity)
+        .fetch_one(&pool)
+    };
+    items::update_metadata(&pool, version, &patch).await?;
+    let before = stamps().await?;
+    items::update_metadata(&pool, version, &patch).await?;
+    assert_eq!(
+        stamps().await?,
+        before,
+        "an identical full replacement must not rewrite rows"
+    );
+    let mut edited = cast.clone();
+    edited[1]["Role"] = json!("Updated");
+    patch.people = Some(edited);
+    items::update_metadata(&pool, version, &patch).await?;
+    let after = stamps().await?;
+    assert_ne!(after.0, before.0);
+    assert_eq!(after.1, before.1);
+    assert_ne!(after.2[1], before.2[1]);
+    assert_eq!(after.2[0], before.2[0]);
+    assert_eq!(after.2[2..], before.2[2..]);
+    let observed = items::get_by_id(&pool, version).await?.unwrap();
+    patch.provider_ids = Some(json!({"Tmdb":crate::common::unique_tmdb_id().to_string()}));
+    items::update_metadata(&pool, version, &patch).await?;
+    let delayed = items::MediaItemUpdate {
+        name: Some("Stale title".into()),
+        ..Default::default()
+    };
+    assert!(
+        delayed
+            .apply_scraped(&pool, &observed)
+            .await?
+            .preserved_locked_target
+    );
+    assert_eq!(
+        items::get_by_id(&pool, version).await?.unwrap().name,
+        "Renamed film"
+    );
     libraries::delete(&pool, library).await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM person_credits WHERE entity_id=$1")
@@ -113,7 +163,7 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
     hidden.path = Some(format!("/media/{other_library}/hidden.mkv"));
     hidden.tags = json!(["Hidden"]);
     hidden.people = movie.people.clone();
-    items::insert(&pool, &hidden).await?;
+    let hidden_id = items::insert(&pool, &hidden).await?;
     for (name, year) in [
         ("Alice", 1999),
         ("Bravo", 2000),
@@ -467,6 +517,46 @@ async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> a
         assert_eq!(page["Items"][0]["Id"], bravo.to_string(), "{scope}");
         assert_eq!(page["Items"][1]["Id"], alice.to_string(), "{scope}");
     }
+    // Page membership is settled before loading fields, independently of kind.
+    let collection = emby_db::repo::collections::insert_with_items(
+        &pool,
+        "Selected films",
+        Some(user),
+        &[movie_id],
+        false,
+    )
+    .await?;
+    let ids = format!("{second_id},{hidden_id},{alice},{collection},{alice},1,{movie_id}");
+    let mixed = format!("/Items?Recursive=true&Ids={ids}&Fields=Overview,People");
+    for (index, expected) in [second_id, alice, collection, 1, movie_id]
+        .iter()
+        .enumerate()
+    {
+        let page = fetch(&format!("{mixed}&StartIndex={index}&Limit=1")).await;
+        assert_eq!(page["TotalRecordCount"], 5, "{page}");
+        assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["Items"][0]["Id"], expected.to_string(), "{page}");
+    }
+    let count = fetch(&format!("{mixed}&Limit=0")).await;
+    assert_eq!(count["TotalRecordCount"], 5);
+    assert_eq!(count["Items"], json!([]));
+    let mut movies = vec![movie_id, second_id];
+    for n in 2..100 {
+        let row = empty_media_insert(format!("Page test {n}"), "Movie", library);
+        movies.push(items::insert(&pool, &row).await?);
+    }
+    let ids = movies
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let page = fetch(&format!(
+        "/Items?Recursive=true&Ids={ids}&StartIndex=87&Limit=1&Fields=People"
+    ))
+    .await;
+    assert_eq!(page["TotalRecordCount"], 100, "{page}");
+    assert_eq!(page["Items"][0]["Id"], movies[87].to_string());
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
     users::delete(&pool, user).await?;
     libraries::delete(&pool, other_library).await?;
     libraries::delete(&pool, library).await?;
@@ -1087,6 +1177,16 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .unwrap();
         let visible = vec![movies];
 
+        let credit_statements = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT statement FROM pg_prepared_statements
+                 WHERE statement LIKE '%person_credits%'
+                   AND statement NOT LIKE '%pg_prepared_statements%'",
+            )
+            .fetch_all(&capture)
+            .await
+            .unwrap()
+        };
         for (label, descending, skip_total_count, skip_images) in [
             ("Persons ASC", false, false, false),
             ("Persons DESC", true, false, false),
@@ -1125,14 +1225,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             assert_eq!(page.total_count, if skip_total_count { 0 } else { 2000 });
             assert_eq!(page.items.len(), 50, "{label} must return 50 names");
 
-            let statements: Vec<String> = sqlx::query_scalar(
-                "SELECT statement FROM pg_prepared_statements
-                 WHERE statement LIKE '%person_credits%'
-                   AND statement NOT LIKE '%pg_prepared_statements%'",
-            )
-            .fetch_all(&capture)
-            .await
-            .unwrap();
+            let statements = credit_statements().await;
             assert_eq!(statements.len(), 1, "{label} SQL: {statements:#?}");
 
             let sql = statements[0].replace('"', "");
@@ -1208,6 +1301,43 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 "{plan:#}"
             );
         }
+        // A parent scope changes the query shape. A client declining the total
+        // must not pay for a window or a second count query on later pages.
+        capture
+            .acquire()
+            .await
+            .unwrap()
+            .clear_cached_statements()
+            .await
+            .unwrap();
+        let scoped = taxonomy::list_person_page_scoped(
+            &capture,
+            &["Movie"],
+            &[movies, archive],
+            None,
+            Some(movies),
+            true,
+            None,
+            None,
+            false,
+            None,
+            None,
+            false,
+            false,
+            1999,
+            2,
+            emby_db::repo::people::PersonListFields {
+                skip_total_count: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((scoped.items.len(), scoped.total_count), (1, 0));
+        let statements = credit_statements().await;
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert!(!statements[0].to_ascii_uppercase().contains("COUNT("));
+
         assert_eq!(
             taxonomy::count_person_taxonomy_fast(&capture, &visible)
                 .await

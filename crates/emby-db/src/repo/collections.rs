@@ -10,7 +10,8 @@ use sea_orm::{
     ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QueryOrder, QueryResult, QuerySelect,
     Select, SelectExt, Statement, TransactionTrait,
     sea_query::{
-        Asterisk, CommonTableExpression, Expr, OnConflict, Query, SelectStatement, WithClause,
+        Asterisk, CommonTableExpression, Expr, NullOrdering, OnConflict, Query, SelectStatement,
+        WithClause, extension::postgres::PgFunc,
     },
 };
 use serde_json::Value;
@@ -22,12 +23,13 @@ use crate::{
     entities::{
         collection_items::{Column as ItemCol, Entity as CollectionItems},
         collections::{self, Column as Col, Entity as Collections},
+        images::{Column as ImageCol, Entity as Images},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_collection_data::{self, Column as UserCol, Entity as UserCollectionData},
     },
     models::CollectionRow,
-    orm::{col_eq_any, col_in_scope, fetch_rows, orm_db, orm_err},
+    orm::{col_eq_any, col_in_scope, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
         can_use_bigram_index, chinese_search_terms, escape_like_substring,
         images::delete_owner_image_paths_on,
@@ -241,21 +243,89 @@ pub async fn set_favorite(
     user_id: Uuid,
     collection_id: i64,
     is_favorite: bool,
-) -> DbResult<()> {
-    UserCollectionData::insert(user_collection_data::ActiveModel {
+) -> DbResult<bool> {
+    if is_favorite {
+        return add_favorites(&orm_db(pool), user_id, &[collection_id]).await;
+    }
+    let removed = UserCollectionData::delete_many()
+        .filter(UserCol::UserId.eq(user_id))
+        .filter(UserCol::CollectionId.eq(collection_id))
+        .filter(UserCol::IsFavorite.eq(true))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(removed.rows_affected > 0)
+}
+
+fn collection_user_join(user_id: Uuid) -> Condition {
+    Condition::all()
+        .add(Expr::col((UserCollectionData, UserCol::CollectionId)).equals((Collections, Col::Id)))
+        .add(UserCol::UserId.eq(user_id))
+}
+
+/// Count matched source occurrences, but write each missing favorite only once.
+/// The unique source key and the user/collection key make this join one-to-one.
+pub async fn import_favorites(
+    pool: &PgPool,
+    user_id: Uuid,
+    source_server_id: &str,
+    source_ids: &[String],
+) -> DbResult<usize> {
+    if source_ids.is_empty() {
+        return Ok(0);
+    }
+    let query = Query::select()
+        .columns([Col::Id, Col::SourceItemId].map(|col| (Collections, col)))
+        .column((UserCollectionData, UserCol::IsFavorite))
+        .from(Collections)
+        .left_join(UserCollectionData, collection_user_join(user_id))
+        .and_where(Col::SourceServerId.eq(source_server_id))
+        .and_where(col_in_scope(Col::SourceItemId, source_ids.iter().cloned()))
+        .order_by((Collections, Col::Id), Order::Asc)
+        .to_owned();
+    let rows: Vec<(i64, String, Option<bool>)> = fetch_values(&orm_db(pool), &query).await?;
+    let mut matched = HashSet::with_capacity(rows.len());
+    let mut changes = Vec::new();
+    for (id, source, favorite) in rows {
+        matched.insert(source);
+        if favorite != Some(true) {
+            changes.push(id);
+        }
+    }
+    if !changes.is_empty() {
+        // A batch can update an old false row before inserting a new one.
+        // Take the user FK lock first, in the same order as a cascading delete.
+        let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+        if super::locks::pin_users_ordered(&tx, &[user_id])
+            .await?
+            .is_empty()
+        {
+            tx.rollback().await.map_err(orm_err)?;
+            return Ok(0);
+        }
+        add_favorites(&tx, user_id, &changes).await?;
+        tx.commit().await.map_err(orm_err)?;
+    }
+    Ok(source_ids.iter().filter(|id| matched.contains(*id)).count())
+}
+
+async fn add_favorites(db: &impl ConnectionTrait, user_id: Uuid, ids: &[i64]) -> DbResult<bool> {
+    let rows = ids.iter().map(|&id| user_collection_data::ActiveModel {
         user_id: Set(user_id),
-        collection_id: Set(collection_id),
-        is_favorite: Set(is_favorite),
-    })
-    .on_conflict(
-        OnConflict::columns([UserCol::UserId, UserCol::CollectionId])
-            .update_column(UserCol::IsFavorite)
-            .to_owned(),
-    )
-    .exec_without_returning(&orm_db(pool))
-    .await
-    .map_err(orm_err)?;
-    Ok(())
+        collection_id: Set(id),
+        is_favorite: Set(true),
+    });
+    let affected = UserCollectionData::insert_many(rows)
+        .on_conflict(
+            OnConflict::columns([UserCol::UserId, UserCol::CollectionId])
+                .update_column(UserCol::IsFavorite)
+                .action_and_where(Expr::col((UserCollectionData, UserCol::IsFavorite)).eq(false))
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await
+        .map_err(orm_err)?;
+    Ok(affected != 0)
 }
 
 /// Fetch only the requested collections.  Callers that merge BoxSets with an
@@ -352,6 +422,7 @@ impl ManagedCollection {
         let lock = matches!(self, Self::Smart).then_some(true);
         metadata_update(id, Some(name), overview, update_overview, None, lock)
             .col_expr(Col::Management, Expr::val(self.mode()))
+            .col_expr(Col::DateModified, Expr::cust(NEXT_MODIFIED))
             .exec(tx)
             .await
             .map_err(orm_err)?;
@@ -472,6 +543,18 @@ pub async fn upsert_imported_with_refs(
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
+    let mut content_ids = Vec::with_capacity(resolved_keys.len());
+    let mut seen = HashSet::with_capacity(resolved_keys.len());
+    let mut deferred_count = 0usize;
+    for resolved in resolved_keys.into_iter().flatten() {
+        if seen.insert(resolved.content_id) {
+            if resolved.is_deferred {
+                deferred_count += 1;
+            }
+            content_ids.push(resolved.content_id);
+        }
+    }
+
     // A lookup cannot lock an absent source. Let the unique key decide who
     // creates it, then apply the existing-row policy under the winner's lock.
     let inserted = Collections::insert(collections::ActiveModel {
@@ -505,39 +588,29 @@ pub async fn upsert_imported_with_refs(
                 tx.commit().await.map_err(orm_err)?;
                 return Ok(CollectionUpsertOutcome::PreservedManaged { id });
             }
-            update_manual_metadata_orm(
-                &tx,
+            let preserve = !replace_existing_members || any_missing_post_lock;
+            let members_changed = !preserve && sync_collection_items(&tx, id, &content_ids).await?;
+            let update = metadata_update(
                 id,
                 Some(name),
                 overview,
                 true,
                 Some(provider_ids),
                 Some(is_locked),
-            )
-            .await?;
-            if !replace_existing_members || any_missing_post_lock {
+            );
+            save_metadata(&tx, update, members_changed).await?;
+            if preserve {
                 tx.commit().await.map_err(orm_err)?;
                 return Ok(CollectionUpsertOutcome::PreservedIncomplete { id });
             }
-            clear_locked_items(&tx, id).await?;
             (id, true)
         }
         Err(err) => return Err(orm_err(err)),
     };
 
-    let mut content_ids = Vec::with_capacity(resolved_keys.len());
-    let mut seen = HashSet::with_capacity(resolved_keys.len());
-    let mut deferred_count = 0usize;
-    for resolved in resolved_keys.into_iter().flatten() {
-        if seen.insert(resolved.content_id) {
-            if resolved.is_deferred {
-                deferred_count += 1;
-            }
-            content_ids.push(resolved.content_id);
-        }
+    if !existed && !content_ids.is_empty() {
+        sync_collection_items(&tx, id, &content_ids).await?;
     }
-
-    append_locked_items(&tx, id, &content_ids).await?;
     tx.commit().await.map_err(orm_err)?;
     if existed {
         Ok(CollectionUpsertOutcome::Replaced {
@@ -566,6 +639,7 @@ pub async fn refresh_tmdb_metadata(
     let name = name.map(str::trim).filter(|v| !v.is_empty());
     let overview = overview.map(str::trim).filter(|v| !v.is_empty());
     let result = metadata_update(id, name, overview, overview.is_some(), None, None)
+        .col_expr(Col::DateModified, Expr::cust(NEXT_MODIFIED))
         .filter(Col::IsLocked.eq(false))
         .filter(Expr::cust_with_values(
             "trim(provider_ids->>'Tmdb') = $1",
@@ -692,31 +766,54 @@ fn metadata_update(
     if let Some(locked) = is_locked {
         patch.is_locked = Set(locked);
     }
-    Collections::update_many()
-        .filter(Col::Id.eq(id))
-        .set(patch)
-        .col_expr(Col::DateModified, Expr::cust(NEXT_MODIFIED))
+    Collections::update_many().filter(Col::Id.eq(id)).set(patch)
 }
 
-pub(crate) async fn update_manual_metadata_orm(
-    tx: &DatabaseTransaction,
-    id: i64,
-    name: Option<&str>,
-    overview: Option<&str>,
-    update_overview: bool,
-    provider_ids: Option<&Value>,
-    is_locked: Option<bool>,
-) -> DbResult<()> {
-    metadata_update(id, name, overview, update_overview, provider_ids, is_locked)
-        .exec(tx)
+// A changed membership already requires a new timestamp. In that case save
+// metadata in the same UPDATE, even when the parent fields compare equal.
+async fn save_metadata(
+    conn: &impl ConnectionTrait,
+    mut update: sea_orm::UpdateMany<Collections>,
+    members_changed: bool,
+) -> DbResult<bool> {
+    if !members_changed {
+        let query = sea_orm::QueryTrait::query(&mut update);
+        if query.get_values().is_empty() {
+            return Ok(false);
+        }
+        crate::orm::require_changed_fields(query);
+    }
+    let result = update
+        .col_expr(Col::DateModified, Expr::cust(NEXT_MODIFIED))
+        .exec(conn)
         .await
         .map_err(orm_err)?;
-    Ok(())
+    Ok(result.rows_affected != 0)
+}
+
+/// The caller holds the parent lock. A metadata edit and a membership
+/// replacement publish one BoxSet revision, including when both change.
+pub(super) async fn update_locked_managed_collection(
+    tx: &DatabaseTransaction,
+    id: i64,
+    name: &str,
+    overview: Option<&str>,
+    update_overview: bool,
+    is_locked: Option<bool>,
+    content_ids: Option<&[i64]>,
+) -> DbResult<bool> {
+    let members_changed = match content_ids {
+        Some(ids) => sync_collection_items(tx, id, ids).await?,
+        None => false,
+    };
+    let update = metadata_update(id, Some(name), overview, update_overview, None, is_locked);
+    save_metadata(tx, update, members_changed).await
 }
 
 /// Manual search results are allowed to rebind only an unlocked collection.
 pub async fn identify_unlocked(pool: &PgPool, id: i64, provider_ids: &Value) -> DbResult<bool> {
     let result = metadata_update(id, None, None, false, Some(provider_ids), None)
+        .col_expr(Col::DateModified, Expr::cust(NEXT_MODIFIED))
         .filter(Col::IsLocked.eq(false))
         .exec(&orm_db(pool))
         .await
@@ -732,12 +829,9 @@ pub async fn update_manual_metadata(
     update_overview: bool,
     provider_ids: Option<&serde_json::Value>,
     is_locked: Option<bool>,
-) -> DbResult<()> {
-    metadata_update(id, name, overview, update_overview, provider_ids, is_locked)
-        .exec(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+) -> DbResult<bool> {
+    let update = metadata_update(id, name, overview, update_overview, provider_ids, is_locked);
+    save_metadata(&orm_db(pool), update, false).await
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -822,24 +916,99 @@ struct MemberVersion {
     primary_version_id: i64,
 }
 
-/// Resolve each key to the first eligible version, preserving the collection's member order.
-async fn member_versions(
-    pool: &PgPool,
-    mut query: SelectStatement,
-    mut entity: SelectStatement,
-) -> DbResult<Vec<MemberVersion>> {
+fn join_first_member_entity(query: &mut SelectStatement, mut entity: SelectStatement) {
     entity
         .order_by(EntCol::DateCreated, Order::Asc)
         .order_by(EntCol::Id, Order::Asc)
         .limit(1);
+    query.join_lateral(JoinType::InnerJoin, entity, "resolved", Expr::cust("TRUE"));
+}
+
+fn order_by_membership(query: &mut SelectStatement) {
     query
-        .column(ItemCol::CollectionId)
-        .column(("resolved", EntCol::PrimaryVersionId))
-        .join_lateral(JoinType::InnerJoin, entity, "resolved", Expr::cust("TRUE"))
         .order_by(ItemCol::SortOrder, Order::Asc)
         .order_by(ItemCol::AddedAt, Order::Asc)
         .order_by(ItemCol::ContentId, Order::Asc);
+}
+
+/// Resolve each key to the first eligible version, preserving the collection's member order.
+async fn member_versions(
+    pool: &PgPool,
+    mut query: SelectStatement,
+    entity: SelectStatement,
+) -> DbResult<Vec<MemberVersion>> {
+    query
+        .column(ItemCol::CollectionId)
+        .column(("resolved", EntCol::PrimaryVersionId));
+    join_first_member_entity(&mut query, entity);
+    order_by_membership(&mut query);
     fetch_rows(&orm_db(pool), &query).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CoverOrder {
+    Rating,
+    DateCreated,
+    Membership,
+}
+
+/// Ranked covers need only members with a usable slot. Membership order
+/// returns the whole pool with empty positions for the seeded shuffle.
+pub async fn cover_entity_ids(
+    pool: &PgPool,
+    collection_id: i64,
+    excluded_versions: &[i64],
+    order: CoverOrder,
+    offset: usize,
+    limit: usize,
+) -> DbResult<Vec<Option<i64>>> {
+    let mut entity = member_entity();
+    entity.column(EntCol::Id);
+    let mut query = Query::select();
+    query
+        .from(CollectionItems)
+        .and_where(ItemCol::CollectionId.eq(collection_id))
+        .order_by(("art", "preferred"), Order::Desc);
+    let key = match order {
+        CoverOrder::Rating => Some(EntCol::CommunityRating),
+        CoverOrder::DateCreated => Some(EntCol::DateCreated),
+        CoverOrder::Membership => None,
+    };
+    if let Some(key) = key {
+        entity.column(key);
+        query.column(("resolved", EntCol::Id));
+        query.order_by_with_nulls(("resolved", key), Order::Desc, NullOrdering::Last);
+        query.and_where(Expr::col(("art", "has_slot")));
+        query.offset(offset as u64).limit(limit as u64);
+    } else {
+        query.expr(Expr::cust("CASE WHEN art.has_slot THEN resolved.id END"));
+    }
+    join_first_member_entity(&mut query, entity);
+    if !excluded_versions.is_empty() {
+        query.and_where(
+            Expr::col(("resolved", EntCol::PrimaryVersionId))
+                .ne(PgFunc::all(excluded_versions.to_vec())),
+        );
+    }
+    // An untagged primary still has a readable path. A nonzero backdrop
+    // contributes to the priority flag but cannot supply the image itself.
+    let artwork = Query::select()
+        .expr_as(
+            Expr::cust("COALESCE(bool_or(image_type = 'Backdrop' OR tag <> ''), false)"),
+            "preferred",
+        )
+        .expr_as(Expr::cust("bool_or(image_index = 0)"), "has_slot")
+        .from(Images)
+        .and_where(Expr::col(ImageCol::EntityId).equals(("resolved", EntCol::Id)))
+        .and_where(
+            ImageCol::ImageType.eq("Backdrop").or(ImageCol::ImageType
+                .eq("Primary")
+                .and(ImageCol::ImageIndex.eq(0))),
+        )
+        .to_owned();
+    query.join_lateral(JoinType::InnerJoin, artwork, "art", Expr::cust("TRUE"));
+    order_by_membership(&mut query);
+    fetch_values(&orm_db(pool), &query).await
 }
 
 /// Fetch ordered member `primary_version_id` lists for up to `max_collections`
@@ -1051,46 +1220,47 @@ async fn touch_locked_collection(tx: &DatabaseTransaction, id: i64) -> DbResult<
     Ok(())
 }
 
-async fn clear_locked_items(tx: &DatabaseTransaction, collection_id: i64) -> DbResult<()> {
-    CollectionItems::delete_many()
-        .filter(ItemCol::CollectionId.eq(collection_id))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
-    Ok(())
+/// The caller holds the collection lock and owns the parent timestamp.
+/// Keep added_at for surviving members, including items that change position.
+pub(super) async fn sync_collection_items(
+    tx: &DatabaseTransaction,
+    collection_id: i64,
+    content_ids: &[i64],
+) -> DbResult<bool> {
+    // arch-guard: allow-raw-sql(Scoped membership diff and PostgreSQL MERGE update only removed, new or repositioned entries)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH current_items AS (
+             SELECT content_id, sort_order, added_at FROM collection_items WHERE collection_id = $1
+           ), requested AS (
+             SELECT content_id, ord - 1 AS pos
+             FROM unnest($2::bigint[]) WITH ORDINALITY AS src(content_id, ord)
+           )
+           MERGE INTO collection_items c
+           USING (SELECT content_id, pos FROM current_items
+                  FULL JOIN requested USING (content_id)
+                  WHERE (SELECT array_agg(content_id ORDER BY sort_order, added_at, content_id)
+                         FROM current_items) IS DISTINCT FROM $2::bigint[]) AS diff
+           ON c.collection_id = $1 AND c.content_id = diff.content_id
+           WHEN MATCHED AND diff.pos IS NULL THEN DELETE
+           WHEN MATCHED AND c.sort_order <> diff.pos THEN UPDATE SET sort_order = diff.pos
+           WHEN NOT MATCHED THEN INSERT (collection_id, content_id, sort_order)
+                VALUES ($1, diff.content_id, diff.pos)"#,
+        [collection_id.into(), content_ids.to_vec().into()],
+    );
+    Ok(tx.execute_raw(stmt).await.map_err(orm_err)?.rows_affected() != 0)
 }
 
-/// The owner lock makes the comparison and replacement one operation.
-/// Repeat syncs should preserve added_at, the BoxSet ETag and cached pages.
 pub(crate) async fn replace_locked_collection_items_orm(
     tx: &DatabaseTransaction,
     collection_id: i64,
     content_ids: &[i64],
 ) -> DbResult<bool> {
-    let existing = CollectionItems::find()
-        .select_only()
-        .column(ItemCol::ContentId)
-        .filter(ItemCol::CollectionId.eq(collection_id))
-        .order_by_asc(ItemCol::SortOrder)
-        .order_by_asc(ItemCol::AddedAt)
-        .order_by_asc(ItemCol::ContentId)
-        .limit(content_ids.len() as u64 + 1)
-        .into_tuple::<i64>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
-    if existing == content_ids {
-        return Ok(false);
-    }
-    if !existing.is_empty() {
-        clear_locked_items(tx, collection_id).await?;
-    }
-    if content_ids.is_empty() {
+    let changed = sync_collection_items(tx, collection_id, content_ids).await?;
+    if changed {
         touch_locked_collection(tx, collection_id).await?;
-    } else {
-        append_locked_items(tx, collection_id, content_ids).await?;
     }
-    Ok(true)
+    Ok(changed)
 }
 
 pub struct CollectionBrowseQuery<'a> {
@@ -1119,7 +1289,7 @@ pub struct CollectionBrowseRow {
     pub collection: CollectionRow,
     pub management: String,
     pub is_favorite: bool,
-    pub visible_child_count: i64,
+    pub visible_child_count: Option<i64>,
 }
 
 struct BrowseResult {
@@ -1147,11 +1317,10 @@ impl FromQueryResult for BrowseResult {
     }
 }
 
-fn browse_order(query: &mut SelectStatement, q: &CollectionBrowseQuery<'_>) {
-    if q.sort_by.is_some() || q.sort_order.is_some() || q.enable_pinyin_sort {
-        let spec = SortSpec::parse(q.sort_by, q.sort_order);
+fn browse_order(query: &mut SelectStatement, sort: Option<&SortSpec>) {
+    if let Some(spec) = sort {
         let mut has_sort_key = false;
-        for clause in spec.clauses {
+        for clause in &spec.clauses {
             let column = match clause.key {
                 SortKey::DateCreated | SortKey::DateLastContentAdded => "created_at",
                 SortKey::DateModified => "date_modified",
@@ -1238,6 +1407,7 @@ fn has_requested_member(requested_ids: &[i64]) -> Expr {
 fn browse_matches(
     q: &CollectionBrowseQuery<'_>,
     require_visible_member: bool,
+    sort: Option<&SortSpec>,
 ) -> CommonTableExpression {
     let sort_key = if q.enable_pinyin_sort {
         r#"COALESCE(NULLIF(collections.pinyin_sort_name, ''), lower(collections.name)) COLLATE "C""#
@@ -1251,9 +1421,7 @@ fn browse_matches(
         )
         .expr_as(Expr::cust(sort_key), "sort_key")
         .from(Collections);
-    let user_data = Condition::all()
-        .add(Expr::col((UserCollectionData, UserCol::CollectionId)).equals((Collections, Col::Id)))
-        .add(UserCol::UserId.eq(q.viewer_user_id));
+    let user_data = collection_user_join(q.viewer_user_id);
     let favorite = if q.is_favorite == Some(true) {
         // Match user_collection_data_favorite_idx even on generic plans.
         candidates.inner_join(
@@ -1261,7 +1429,14 @@ fn browse_matches(
             user_data.add(Expr::cust("user_collection_data.is_favorite = TRUE")),
         );
         Expr::cust("TRUE")
-    } else if q.include_user_data || q.is_favorite == Some(false) {
+    } else if q.include_user_data
+        || q.is_favorite == Some(false)
+        || sort.is_some_and(|spec| {
+            spec.clauses
+                .iter()
+                .any(|clause| clause.key == SortKey::IsFavoriteOrLiked)
+        })
+    {
         candidates.left_join(UserCollectionData, user_data);
         let favorite = Expr::cust("COALESCE(user_collection_data.is_favorite, FALSE)");
         if q.is_favorite == Some(false) {
@@ -1314,13 +1489,33 @@ fn browse_matches(
         .to_owned()
 }
 
+/// Explicit IDs in a mixed /Items page use the ordinary collection predicates,
+/// without child counts, images or the collection payload.
+pub async fn requested_collection_ids(
+    pool: &PgPool,
+    q: &CollectionBrowseQuery<'_>,
+) -> DbResult<Vec<i64>> {
+    if q.collection_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let require_member = !q.is_admin || !q.requested_item_ids.is_empty();
+    let mut ctes = WithClause::new();
+    if require_member {
+        ctes.cte(visible_members(q, q.visible_library_ids, None));
+    }
+    ctes.cte(browse_matches(q, require_member, None));
+    let mut ids = Query::select();
+    ids.with_cte(ctes).column(Col::Id).from("matches");
+    crate::orm::fetch_values(&orm_db(pool), &ids).await
+}
+
 /// Keep count, visibility, sort and page in one snapshot. Fetch the collection
-/// metadata and count visible children only after the page has been selected.
+/// metadata only after the page has been selected. Omit member counts.
 pub async fn browse_page(
     pool: &PgPool,
     q: &CollectionBrowseQuery<'_>,
 ) -> DbResult<PagedResult<CollectionBrowseRow>> {
-    browse_page_in_scope(pool, q, None, None).await
+    browse_page_in_scope(pool, q, None, None, false).await
 }
 
 /// Like [`browse_page`], optionally scoping collections to those that contain at
@@ -1333,6 +1528,7 @@ pub async fn browse_page_in_scope(
     q: &CollectionBrowseQuery<'_>,
     scope_library_ids: Option<&[i64]>,
     scoped_entity_ids: Option<&[i64]>,
+    include_child_count: bool,
 ) -> DbResult<PagedResult<CollectionBrowseRow>> {
     if scoped_entity_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(PagedResult {
@@ -1366,15 +1562,25 @@ pub async fn browse_page_in_scope(
     if let Some(limit) = q.limit {
         page.limit(u64::try_from(limit).unwrap_or_default());
     }
-    browse_order(&mut page, q);
-    let ctes = WithClause::new()
-        .cte(visible_members(
+    // The same sort keys determine membership of each page and its final order,
+    // even when the client omits UserData from the response.
+    let sort = (q.sort_by.is_some() || q.sort_order.is_some() || q.enable_pinyin_sort)
+        .then(|| SortSpec::parse(q.sort_by, q.sort_order));
+    browse_order(&mut page, sort.as_ref());
+    let mut ctes = WithClause::new();
+    if require_visible_member || include_child_count {
+        ctes.cte(visible_members(
             q,
             &effective_library_ids,
             scoped_entity_ids,
-        ))
-        .cte(browse_matches(q, require_visible_member))
-        .to_owned();
+        ));
+    }
+    ctes.cte(browse_matches(q, require_visible_member, sort.as_ref()));
+    let child_count = if include_child_count {
+        Expr::cust("(SELECT COUNT(*) FROM visible_members vm WHERE vm.collection_id = p.id)")
+    } else {
+        Expr::cust("NULL::bigint")
+    };
     let totals = Query::select()
         .expr_as(Expr::cust("COUNT(*)"), "total_count")
         .from("matches")
@@ -1386,17 +1592,14 @@ pub async fn browse_page_in_scope(
         .columns(COLLECTION_COLUMNS.map(|col| (Collections, col)))
         .column((Collections, Col::Management))
         .column(("p", UserCol::IsFavorite))
-        .expr_as(
-            Expr::cust("(SELECT COUNT(*) FROM visible_members vm WHERE vm.collection_id = p.id)"),
-            "visible_child_count",
-        )
+        .expr_as(child_count, "visible_child_count")
         .from_subquery(totals, "totals")
         .join_subquery(JoinType::LeftJoin, page, "p", Expr::cust("TRUE"))
         .left_join(
             Collections,
             Expr::col((Collections, Col::Id)).equals(("p", Col::Id)),
         );
-    browse_order(&mut query, q);
+    browse_order(&mut query, sort.as_ref());
     let rows = fetch_rows::<BrowseResult>(&orm_db(pool), &query).await?;
     let total_count = rows.first().map_or(0, |row| row.total_count);
     let items = rows.into_iter().filter_map(|row| row.item).collect();

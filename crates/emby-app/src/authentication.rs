@@ -39,6 +39,32 @@ pub fn require_admin(auth: &AuthenticatedUser) -> crate::AppResult<()> {
     Ok(())
 }
 
+/// Emby's device and key directories both report zero past the end.
+/// A short page gives the total directly. Limit=0 asks only for the count.
+async fn admin_page<T>(
+    db: &emby_db::PgPool,
+    (start, limit, reports_total): (usize, usize, bool),
+    list: impl AsyncFnOnce(&emby_db::PgPool, i64, i64) -> emby_db::DbResult<Vec<T>>,
+    count: impl AsyncFnOnce(&emby_db::PgPool) -> emby_db::DbResult<i64>,
+    render: impl Fn(&T) -> Value,
+) -> crate::AppResult<Value> {
+    let rows = match limit {
+        0 => Vec::new(),
+        _ => list(db, start as i64, limit as i64).await?,
+    };
+    let total = match (reports_total, rows.len()) {
+        (false, _) => 0,
+        (true, n) if n == limit => {
+            let total = count(db).await?;
+            if total > start as i64 { total } else { 0 }
+        }
+        (true, 0) => 0,
+        (true, n) => (start + n) as i64,
+    };
+    let items: Vec<_> = rows.iter().map(render).collect();
+    Ok(serde_json::json!({"Items":items,"TotalRecordCount":total}))
+}
+
 pub mod devices;
 pub mod keys;
 pub mod limits;

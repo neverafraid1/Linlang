@@ -8,6 +8,9 @@ pub(super) async fn refresh_item_metadata(
 ) -> ApiResult<impl IntoResponse> {
     require_admin(&auth)?;
     let Some(item_id) = parse_metadata_read_resource_id(&id)? else {
+        if q.probe_only {
+            return Err(metadata_requested_item_not_found_error());
+        }
         return Ok(StatusCode::NO_CONTENT);
     };
 

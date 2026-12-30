@@ -51,7 +51,16 @@ impl SessionDetails {
         rows: &[emby_db::models::SessionRow],
         viewer: Option<(&emby_catalog::AuthorizationCache, Uuid)>,
     ) -> DbResult<Self> {
-        let user_ids: Vec<Uuid> = rows.iter().filter_map(|row| row.user_id).collect();
+        let user_ids = rows
+            .iter()
+            .flat_map(|row| {
+                row.user_id
+                    .into_iter()
+                    .chain(additional_user_ids(&row.capabilities))
+            })
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
         let user_names = emby_db::repo::users::get_names_by_ids(pool, &user_ids)
             .await?
             .into_iter()
@@ -96,12 +105,17 @@ pub fn session_state_object(capabilities: &Value) -> Option<&Map<String, Value>>
         .and_then(Value::as_object)
 }
 
-pub fn additional_users_from_capabilities(capabilities: &Value) -> &[Value] {
+fn additional_user_id(user: &Value) -> Option<Uuid> {
+    Uuid::parse_str(user.get("UserId")?.as_str()?).ok()
+}
+
+pub(crate) fn additional_user_ids(capabilities: &Value) -> impl Iterator<Item = Uuid> + '_ {
     session_state_object(capabilities)
         .and_then(|state| state.get(ADDITIONAL_USERS_STATE_KEY))
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter_map(additional_user_id)
 }
 
 /// One publisher per server, independent of unrelated administrator events.

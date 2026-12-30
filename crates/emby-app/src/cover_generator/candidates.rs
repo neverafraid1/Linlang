@@ -15,33 +15,49 @@ pub async fn collect_target_posters(
         return Ok(Vec::new());
     }
 
-    use emby_catalog::covers::{CoverSource, candidate_entities};
+    use emby_catalog::covers::{
+        CoverSource, candidate_batch_size, candidate_entities, resolve_pinned_entities,
+    };
     let source = match &target.source {
         TargetSource::PhysicalLibrary(library) => CoverSource::Physical(library),
         TargetSource::VirtualLibrary { library, config } => CoverSource::Virtual(library, config),
         TargetSource::Collection(collection) => CoverSource::Collection(collection.id),
     };
-    let (pinned_entities, mut source_candidates) =
-        candidate_entities(&state.db, source, mode, pinned, excluded, limit).await?;
-
-    if mode == CoverSelectionMode::Random && source_candidates.len() > 1 {
-        let mix_seed = seed ^ (target.target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        deterministic_shuffle(&mut source_candidates, mix_seed);
-    }
-
-    let mut ordered_entity_ids =
-        Vec::with_capacity(pinned_entities.len() + source_candidates.len());
-    let mut seen_entities = HashSet::new();
-    for entity_id in pinned_entities {
-        if seen_entities.insert(entity_id) {
-            ordered_entity_ids.push(entity_id);
+    let batch_size = candidate_batch_size(limit);
+    let mut seen = HashSet::new();
+    let mut posters = Vec::with_capacity(limit);
+    let mut ids = resolve_pinned_entities(&state.db, pinned).await?;
+    let mut offset = 0;
+    let mut more = true;
+    while more {
+        if ids.len() < limit {
+            // Grow the ID page if files are missing, so a stale directory
+            // doesn't trigger a full re-ranking for every few dozen paths.
+            let (mut candidates, has_next) = candidate_entities(
+                &state.db,
+                source,
+                mode,
+                excluded,
+                offset,
+                batch_size + offset,
+            )
+            .await?;
+            more = has_next;
+            offset += candidates.len();
+            if mode == CoverSelectionMode::Random {
+                let mix_seed = seed ^ (target.target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                deterministic_shuffle(&mut candidates, mix_seed);
+            }
+            ids.extend(candidates.into_iter().flatten());
         }
-    }
-    for entity_id in source_candidates {
-        if seen_entities.insert(entity_id) {
-            ordered_entity_ids.push(entity_id);
+        ids.retain(|id| seen.insert(*id));
+        for batch in ids.chunks(batch_size) {
+            append_local_entity_posters(state, batch, prefer_backdrop, limit, &mut posters).await?;
+            if posters.len() == limit {
+                return Ok(posters);
+            }
         }
+        ids.clear();
     }
-
-    read_local_entity_posters(state, &ordered_entity_ids, prefer_backdrop, limit).await
+    Ok(posters)
 }

@@ -738,27 +738,21 @@ pub async fn delete_custom_font(state: &ImageStore, raw_filename_or_id: &str) ->
 
 async fn cleanup_deleted_font_references(state: &ImageStore, font_id: &str) -> AppResult<()> {
     save_config(state, |cfg| {
-        let mut changed = false;
-
         if cfg.default_font == font_id {
             cfg.default_font = DEFAULT_COVER_FONT.to_string();
-            changed = true;
         }
         if cfg.default_english_font == font_id {
             cfg.default_english_font = DEFAULT_COVER_ENGLISH_FONT.to_string();
-            changed = true;
         }
         for target in cfg.targets.values_mut() {
             if target.font.as_deref() == Some(font_id) {
                 target.font = None;
-                changed = true;
             }
             if target.english_font.as_deref() == Some(font_id) {
                 target.english_font = None;
-                changed = true;
             }
         }
-        Ok(changed)
+        Ok(())
     })
     .await?;
     Ok(())

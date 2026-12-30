@@ -7,6 +7,7 @@ use crate::{
 };
 use emby_catalog::{
     access::{CatalogAccess, require_item_with_permissions},
+    detail::MediaProbeQueue,
     item_dto::playback_media_sources_for_row,
 };
 use emby_db::{models::MediaItemRow, repo::items};
@@ -56,12 +57,29 @@ impl crate::runtime::ServiceFactory {
     }
 }
 
+fn selected_source(row: &MediaItemRow, id: &str) -> Vec<(i64, MediaSourceInfo)> {
+    playback_media_sources_for_row(row)
+        .into_iter()
+        .find(|source| source.id.as_deref() == Some(id))
+        .map(|source| (row.id, source))
+        .into_iter()
+        .collect()
+}
+
 impl PlaybackInfo {
     async fn sources(
         &self,
         row: MediaItemRow,
         q: &PlaybackInfoQuery,
     ) -> AppResult<Vec<(i64, MediaSourceInfo)>> {
+        // A canonical ID identifies the authorized file directly. Only a
+        // probe write needs the sibling IDs to invalidate their details.
+        if let Some(id) = q.media_source_id.as_deref()
+            && id == format!("mediasource_{}", row.id)
+            && !self.probes.needs_probe(&row)
+        {
+            return Ok(selected_source(&row, id));
+        }
         let (versions, _) = items::playback_versions(&self.db, row).await?;
         // A detail response combines every version, but an explicit playback
         // selection must only perform disk I/O and writes for that version.
@@ -97,13 +115,7 @@ impl PlaybackInfo {
             .hydrate(versions, selected.map(|(index, _)| index))
             .await?;
         if let Some((index, id)) = selected {
-            let version = &versions[index];
-            return Ok(playback_media_sources_for_row(version)
-                .into_iter()
-                .find(|source| source.id.as_deref() == Some(id))
-                .map(|source| (version.id, source))
-                .into_iter()
-                .collect());
+            return Ok(selected_source(&versions[index], id));
         }
         Ok(versions
             .iter()

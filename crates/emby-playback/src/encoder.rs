@@ -37,7 +37,7 @@ pub const X265_PRESETS: &[&str] = &[
     "placebo",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct SoftwareEncoderSettings {
     pub preset: String,
@@ -108,11 +108,13 @@ impl CodecParameterDefinition {
                 Some(raw) => self.decode_saved(raw)?,
                 None => self.defaults.clone(),
             };
-            let updated = self.patch(base, fields)?;
+            let updated = self.patch(base.clone(), fields)?;
+            if updated == base {
+                return Ok((None, ()));
+            }
             let encoded = serde_json::to_string(&updated)
                 .map_err(|e| PlaybackError::InternalError(e.to_string()))?;
-            let changed = current != Some(encoded.as_str());
-            Ok((changed.then_some(encoded), ()))
+            Ok((Some(encoded), ()))
         })
         .await
     }

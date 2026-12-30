@@ -60,12 +60,14 @@ impl EncoderService {
         emby_db::repo::settings::update_locked(&self.pool, key, |stored| {
             let mut sparse = json!({});
             load_encoding_fields(&mut sparse, defaults, stored, key)?;
-            merge_saved_encoding_options(&mut sparse, defaults, fields)
+            let changed = merge_saved_encoding_options(&mut sparse, defaults, fields)
                 .map_err(AppError::ValidationError)?;
+            if !changed {
+                return Ok((None, ()));
+            }
             let encoded = serde_json::to_string(&sparse)
                 .map_err(|error| AppError::InternalError(error.to_string()))?;
-            let changed = stored != Some(encoded.as_str());
-            Ok((changed.then_some(encoded), ()))
+            Ok((Some(encoded), ()))
         })
         .await
     }
@@ -166,17 +168,20 @@ fn load_encoding_fields(
     };
     let invalid = || AppError::InternalError(format!("Invalid encoding options in {key}"));
     let stored = serde_json::from_str(raw).map_err(|_| invalid())?;
-    merge_saved_encoding_options(target, defaults, &stored).map_err(|_| invalid())
+    merge_saved_encoding_options(target, defaults, &stored).map_err(|_| invalid())?;
+    Ok(())
 }
 
 /// Reads hydrate defaults; edits start from the sparse stored object. In
 /// both cases only keys and types present in the current schema are allowed.
+/// Report changes to effective values, including inherited nested defaults.
 pub fn merge_saved_encoding_options(
     target: &mut Value,
     defaults: &Value,
     saved: &Value,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let target = target.as_object_mut().ok_or("Invalid encoding options")?;
+    let mut changed = false;
     for (key, field) in saved
         .as_object()
         .ok_or("Expected an encoding options object")?
@@ -186,14 +191,15 @@ pub fn merge_saved_encoding_options(
             .ok_or_else(|| format!("Unknown encoding option {key}"))?;
         if expected.is_object() {
             let nested = target.entry(key.clone()).or_insert_with(|| json!({}));
-            merge_saved_encoding_options(nested, expected, field)?;
+            changed |= merge_saved_encoding_options(nested, expected, field)?;
         } else if std::mem::discriminant(expected) == std::mem::discriminant(field) {
+            changed |= target.get(key).unwrap_or(expected) != field;
             target.insert(key.clone(), field.clone());
         } else {
             return Err(format!("Invalid type for encoding option {key}"));
         }
     }
-    Ok(())
+    Ok(changed)
 }
 pub fn editor_object(settings: &SoftwareEncoderSettings) -> Value {
     let mut object = json!(settings);

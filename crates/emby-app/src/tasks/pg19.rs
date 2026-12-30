@@ -445,6 +445,19 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
             .find(|task| task.key == *key)
             .with_context(|| format!("missing built-in task {key}"))?;
         assert!(tasks::set_schedule(service.db(), &task.id, triggers.clone(), *next).await?);
+        let wake = service.notifier().notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        assert!(service.update_triggers(&task.id, triggers.clone()).await?);
+        assert!(wake.now_or_never().is_none());
+        assert_eq!(
+            service
+                .get(&task.id)
+                .await?
+                .context("missing replayed task")?
+                .next_run_at,
+            *next
+        );
     }
 
     super::ensure_builtin_tasks(service.db()).await?;
@@ -1083,8 +1096,7 @@ async fn stale_settlement_retry_does_not_cancel_newer_run() -> anyhow::Result<()
     tasks::finish_task(
         stale_service.db(),
         key,
-        Some("committed before ack lost"),
-        true,
+        tasks::TaskFinish::CancelOverridingUserStop(Some("committed before ack lost")),
         super::next_run_after,
     )
     .await?
@@ -1431,6 +1443,38 @@ fn assert_shutdown_result(result: &Value) {
         result["ErrorMessage"],
         "SERVER_SHUTDOWN: Server shut down before this task completed."
     );
+}
+
+#[tokio::test]
+#[ignore = "Requires a disposable PostgreSQL linlang_ci_app_test database"]
+async fn smart_collection_failure_reaches_scheduled_task_result() -> anyhow::Result<()> {
+    use emby_db::repo::{collections, smart_collections};
+    let (state, service, commands, _events) = supervisor_test_state().await?;
+    let pool = service.db();
+    let task = tasks::get_by_key(pool, super::REFRESH_EXTERNAL_LISTS_TASK_KEY)
+        .await?
+        .context("missing refresh task")?;
+    let id = collections::insert(pool, "Unparseable scheduled rule", None, true).await?;
+    let damaged = json!({"Mode":"rules","SourceLibraryIds":"bad"});
+    smart_collections::upsert(pool, id, "movies", &damaged, 0, None).await?;
+    let (stop, shutdown) = watch::channel(false);
+    let supervisor = Arc::new(FakeServer::default()).spawn(&service, commands, shutdown);
+    dispatch_started(&service, &task.id).await?;
+    let result = terminal_result(&state, &service, &task.id).await?;
+    stop.send_replace(true);
+    supervisor.await?;
+    let rule = smart_collections::get_by_collection_id(pool, id)
+        .await?
+        .context("missing smart rule")?;
+    smart_collections::delete(pool, &rule).await?;
+    assert_eq!(rule.last_synced_at, None);
+    assert_eq!(result["Status"], "Failed");
+    assert!(
+        result["ErrorMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains("smart collections"))
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1890,7 +1934,7 @@ async fn delayed_rollback_ack_preserves_newer_worker_cancellation() -> anyhow::R
     // Start the cooperative worker only after A's settlement guard has dropped.
     assert_eq!(commands.try_recv()?.task_key, key);
     let claim_b = service.take_claimed(key).context("missing newer claim")?;
-    assert_eq!(claim_b.started_at, started_b);
+    assert_eq!(claim_b.run().started_at, started_b);
     let (mut worker, worker_guard) = state.jobs.register_task_cancellation(key);
     assert!(!tasks::is_cancelling(service.db(), key).await?);
     assert_eq!(worker_guard.reason(), None);
@@ -2039,9 +2083,15 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         let a = timeout(SUPERVISOR_TIMEOUT, claim_a).await??;
         tx_a.commit().await?;
         assert_eq!(a.started_at, stale + chrono::Duration::microseconds(1));
-        tasks::finish_by_key_for_run(pool, key_a, a.started_at, None, super::next_run_after)
-            .await?
-            .context("A did not complete")?;
+        tasks::finish_run(
+            pool,
+            &a,
+            tasks::TaskFinish::WorkerExit(None),
+            tasks::RowLockMode::Wait,
+            super::next_run_after,
+        )
+        .await?
+        .context("A did not complete")?;
         let b = timeout(SUPERVISOR_TIMEOUT, claim_b).await??;
         assert_eq!(
             b.started_at,

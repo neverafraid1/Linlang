@@ -1,10 +1,7 @@
 //! Per-version serialization and intake policy for all scrape entry points.
 use crate::scraper::{ScrapeOutcome, ScrapeRequest, scrape_tracked};
 use emby_core::concurrency::{DynamicGate, KeyedAsyncLocks, until_cancelled};
-use emby_db::{
-    PgPool,
-    repo::{items, scrape_tracking},
-};
+use emby_db::{PgPool, repo::scrape_tracking};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -176,10 +173,7 @@ impl ScrapeService {
                 }
             }
             ScrapeMode::CatchUp => {
-                let Some(id) = items::entity_id_for_version(&self.db, item_id).await? else {
-                    return Ok(None);
-                };
-                if scrape_tracking::is_scrape_in_backoff(&self.db, id).await? {
+                if !scrape_tracking::can_catch_up(&self.db, item_id).await? {
                     return Ok(None);
                 }
                 request

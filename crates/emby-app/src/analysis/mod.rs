@@ -29,8 +29,13 @@ impl ServiceFactory {
     }
 }
 impl Analysis {
-    fn broadcast(&self, ids: &[String], folders: &[String]) {
-        crate::runtime::broadcast_library_changed(&self.ws, &[], &[], ids, folders);
+    async fn publish_chapter_changes(&self, ids: &[i64], folders: &[String]) {
+        // Detail responses for sibling versions also carry these chapters.
+        self.media_cache.invalidate_media_read_cache().await;
+        for chunk in ids.chunks(crate::runtime::MAX_LIBRARY_CHANGED_ITEM_IDS) {
+            let ids: Vec<_> = chunk.iter().map(i64::to_string).collect();
+            crate::runtime::broadcast_library_changed(&self.ws, &[], &[], &ids, folders);
+        }
     }
 }
 
@@ -39,10 +44,10 @@ async fn report_progress(
     key: &str,
     done: i64,
     total: i64,
-    throttle: Option<&emby_core::concurrency::ProgressThrottle>,
+    throttle: &emby_core::concurrency::ProgressThrottle,
 ) {
     let progress = (done as f32 * 100.0 / total.max(1) as f32).min(100.0);
-    if throttle.is_none_or(|limit| limit.should_report(progress, done >= total))
+    if throttle.should_report(progress, done >= total)
         && let Err(error) = emby_db::repo::tasks::set_progress_by_key(pool, key, progress).await
     {
         tracing::warn!(task_key = key, %error, "Failed to update media analysis progress");

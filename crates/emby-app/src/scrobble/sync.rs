@@ -18,8 +18,8 @@ use emby_core::concurrency::InflightGuard;
 use emby_db::DbResult;
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
-    BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, SyncScope, SyncableEpisodeRow,
-    SyncableMovieRow,
+    BindingWriteError, RemoteBatch, RemoteResumeUpdate, RemoteUnwatchedUpdate, SyncScope,
+    SyncableEpisodeRow, SyncableMovieRow,
 };
 pub use emby_dto::admin::{
     ScrobbleExportReport as ExportSyncReport, ScrobbleImportReport as ImportSyncReport,
@@ -72,6 +72,21 @@ fn sync_request<'a>(
         expected_binding_version: account.binding_version,
         rate_wait_budget: SYNC_RATE_WAIT_BUDGET,
     }
+}
+
+// Manual and post-scrape imports must write under the binding that fetched the snapshot.
+async fn apply_batch(
+    ctx: ScrobbleRequestContext<'_>,
+    batch: RemoteBatch<'_>,
+) -> Result<usize, BindingWriteError> {
+    emby_db::repo::scrobble::apply_remote_batch(
+        &ctx.state.db,
+        ctx.user_id,
+        ctx.provider.as_str(),
+        ctx.expected_binding_version,
+        batch,
+    )
+    .await
 }
 
 async fn sync_access(
@@ -414,14 +429,7 @@ impl ImportRun<'_> {
                 "已看记录不完整或存在重复条目，已跳过取消已看".into(),
             ));
         }
-        self.report.unmarked = emby_db::repo::scrobble::apply_remote_unwatched_batch(
-            &ctx.state.db,
-            ctx.user_id,
-            ctx.provider.as_str(),
-            ctx.expected_binding_version,
-            &pending.unwatched,
-        )
-        .await?;
+        self.report.unmarked = apply_batch(ctx, RemoteBatch::Unwatched(&pending.unwatched)).await?;
         for cursor in pending.cursors {
             self.publish_watched_cursor(cursor);
         }
@@ -446,14 +454,7 @@ impl ImportRun<'_> {
         self.report.skipped_unchanged = false;
         let reverse = !self.skip_unwatched_import;
         let changes = match_items(&items.records, reverse && items.complete);
-        let count = emby_db::repo::scrobble::apply_remote_watched_batch(
-            &self.ctx.state.db,
-            self.ctx.user_id,
-            self.ctx.provider.as_str(),
-            self.ctx.expected_binding_version,
-            &changes.watched,
-        )
-        .await?;
+        let count = apply_batch(self.ctx, RemoteBatch::Watched(&changes.watched)).await?;
         for update in changes.watched {
             if let Some(ts) = update.watched_at {
                 self.watched_at_by_content_id
@@ -508,14 +509,7 @@ impl ImportRun<'_> {
         if let ConditionalFetch::Data { items, etags } = fetched {
             self.report.skipped_unchanged = false;
             let updates = match_items(&items, &self.watched_at_by_content_id);
-            self.report.progress_updated += emby_db::repo::scrobble::apply_remote_resume_batch(
-                &ctx.state.db,
-                ctx.user_id,
-                ctx.provider.as_str(),
-                ctx.expected_binding_version,
-                &updates,
-            )
-            .await?;
+            self.report.progress_updated += apply_batch(ctx, RemoteBatch::Resume(&updates)).await?;
             let prefix = format!("/sync/playback/{category}?");
             replace_etags_for_prefix(&mut self.next_etags, &prefix, etags);
         }
@@ -657,14 +651,7 @@ pub async fn export_user(
                 .client
                 .sync_collection_add(ctx, &json!({ "shows": chunk }), cancel_rx.as_deref_mut())
                 .await?;
-            let added = if counts.added_shows > 0 {
-                counts.added_shows
-            } else if counts.added_episodes > 0 {
-                counts.added_episodes
-            } else {
-                chunk.len().saturating_sub(counts.not_found_shows as usize) as u64
-            };
-            report.collection_exported += added as usize;
+            report.collection_exported += counts.added_series_or_episodes() as usize;
         }
     }
 
@@ -985,8 +972,7 @@ async fn import_newly_identified_for_account(
         {
             let changes = match_watched_movies(&local_movies, &items.records, false);
             movies_marked = apply_library_watched(
-                db,
-                binding,
+                ctx,
                 changes,
                 &mut movies,
                 account.import_playback_progress,
@@ -1006,8 +992,7 @@ async fn import_newly_identified_for_account(
         {
             let changes = match_watched_episodes(&local_episodes, &items.records, false);
             episodes_marked = apply_library_watched(
-                db,
-                binding,
+                ctx,
                 changes,
                 &mut episodes,
                 account.import_playback_progress,
@@ -1026,7 +1011,7 @@ async fn import_newly_identified_for_account(
                 .await?
         {
             let updates = match_resume_movies(&local_movies, &items, &watched_at);
-            progress_updated += apply_library_resume(db, binding, &updates, &mut movies).await?;
+            progress_updated += apply_library_resume(ctx, &updates, &mut movies).await?;
         } else {
             movies.clear();
         }
@@ -1038,7 +1023,7 @@ async fn import_newly_identified_for_account(
                 .await?
         {
             let updates = match_resume_episodes(&local_episodes, &items, &watched_at);
-            progress_updated += apply_library_resume(db, binding, &updates, &mut episodes).await?;
+            progress_updated += apply_library_resume(ctx, &updates, &mut episodes).await?;
         }
         Ok(())
     }
@@ -1088,20 +1073,13 @@ async fn finish_library_items(
 }
 
 async fn apply_library_watched(
-    db: &emby_db::PgPool,
-    binding: LibraryAccount,
+    ctx: ScrobbleRequestContext<'_>,
     changes: WatchedChanges,
     pending: &mut Vec<i64>,
     needs_progress: bool,
     watched_at: &mut HashMap<i64, DateTime<Utc>>,
 ) -> Result<usize, ScrobbleClientError> {
-    let write = emby_db::repo::scrobble::apply_remote_watched_batch(
-        db,
-        binding.user_id,
-        binding.provider.as_str(),
-        binding.binding_version,
-        &changes.watched,
-    );
+    let write = apply_batch(ctx, RemoteBatch::Watched(&changes.watched));
     if !needs_progress {
         let matched = changes.watched.iter().map(|update| update.version_id);
         return finish_library_items(pending, matched, write).await;
@@ -1116,18 +1094,11 @@ async fn apply_library_watched(
 }
 
 async fn apply_library_resume(
-    db: &emby_db::PgPool,
-    binding: LibraryAccount,
+    ctx: ScrobbleRequestContext<'_>,
     updates: &[RemoteResumeUpdate],
     pending: &mut Vec<i64>,
 ) -> Result<usize, ScrobbleClientError> {
-    let write = emby_db::repo::scrobble::apply_remote_resume_batch(
-        db,
-        binding.user_id,
-        binding.provider.as_str(),
-        binding.binding_version,
-        updates,
-    );
+    let write = apply_batch(ctx, RemoteBatch::Resume(updates));
     finish_library_items(
         pending,
         updates.iter().map(|update| update.version_id),

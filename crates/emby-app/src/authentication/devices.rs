@@ -107,24 +107,15 @@ async fn session_device_info(state: &Devices, device_id: &str) -> AppResult<Opti
     Ok(Some(item))
 }
 
-pub async fn list(
-    state: &Devices,
-    (start, page_limit, reports_total): (usize, usize, bool),
-) -> AppResult<Value> {
-    let total_count = if reports_total {
-        devices::count_all(&state.db).await?.max(0) as usize
-    } else {
-        0
-    };
-    let rows = devices::list_page(&state.db, start as i64, page_limit as i64).await?;
-
-    let items: Vec<Value> = rows.iter().map(device_row_json).collect();
-    let total_record_count = if reports_total && start < total_count {
-        total_count
-    } else {
-        0
-    };
-    Ok(json!({ "Items": items, "TotalRecordCount": total_record_count }))
+pub async fn list(state: &Devices, page: (usize, usize, bool)) -> AppResult<Value> {
+    super::admin_page(
+        &state.db,
+        page,
+        devices::list_page,
+        devices::count_all,
+        device_row_json,
+    )
+    .await
 }
 
 pub enum DeviceChange {
@@ -142,6 +133,9 @@ pub async fn change(state: Devices, id: String, action: DeviceChange) -> AppResu
             };
             match action {
                 DeviceChange::Rename(name) => {
+                    if device.custom_name == name {
+                        return Ok(true);
+                    }
                     let changed = devices::rename(&state.db, device.internal_id, name).await?;
                     if changed {
                         state.updates.invalidate();

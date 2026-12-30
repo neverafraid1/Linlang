@@ -116,10 +116,10 @@ async fn sync_external_list_inner(
     }
     let client = http_client(state).await.map_err(SyncStepError::Failed)?;
 
-    let mut fetched_items = match list.provider.as_str() {
+    let fetched = match list.provider.as_str() {
         "mdblist" => fetch_mdblist_items(&client, list, snap.has_proxy)
             .await
-            .map_err(SyncStepError::Failed)?,
+            .map_err(SyncStepError::Failed),
         "tmdb_list" => {
             fetch_tmdb_list_items(
                 state,
@@ -131,14 +131,14 @@ async fn sync_external_list_inner(
                 &snap.preferred_language,
                 cancel_rx,
             )
-            .await?
+            .await
         }
         "trakt_list" => {
             let creds = resolve_trakt_credentials(state)
                 .await
                 .map_err(SyncStepError::Failed)?;
             snap.trakt_client_id = Some(creds.client_id.clone());
-            fetch_trakt_list_items(&creds, &client, list, snap.has_proxy, cancel_rx).await?
+            fetch_trakt_list_items(&creds, &client, list, snap.has_proxy, cancel_rx).await
         }
         other => {
             return Err(SyncStepError::Failed(AppError::ValidationError(format!(
@@ -147,9 +147,12 @@ async fn sync_external_list_inner(
         }
     };
 
+    // A stop while the upstream request was in flight discards its response,
+    // including a transport/parse error. No database operation is abandoned.
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
     }
+    let mut fetched_items = fetched?;
 
     let effective_library_ids =
         physical_library_ids(pool, list.source_library_ids.as_deref(), None, None).await?;
@@ -189,7 +192,7 @@ async fn sync_external_list_inner(
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
     }
-    let (list, synced_collection_items) = external_lists::publish_sync(
+    let published = external_lists::publish_sync(
         pool,
         list,
         SyncChange::Fetched {
@@ -199,9 +202,11 @@ async fn sync_external_list_inner(
             at: Utc::now(),
         },
     )
-    .await?;
-
+    .await;
+    // Invalidate only at the publication boundary, including a lost commit
+    // acknowledgement. Fetch failures cannot have changed the media snapshot.
     state.media_cache.invalidate_media_read_cache().await;
+    let (list, synced_collection_items) = published?;
 
     Ok(ListOutcome {
         list,
@@ -235,8 +240,6 @@ pub(super) async fn run_locked(
         Ok(outcome) => Ok(Some(outcome)),
         Err(SyncStepError::Cancelled) => Ok(None),
         Err(SyncStepError::Failed(err)) => {
-            // A lost commit acknowledgement can still mean publication succeeded.
-            state.media_cache.invalidate_media_read_cache().await;
             let mut secrets: Vec<&str> = Vec::new();
             if let Some(key) = snap.tmdb_api_key.as_deref() {
                 secrets.push(key);
@@ -267,11 +270,12 @@ pub async fn sync_due_external_lists_cancelable(
     state: &LibraryAdmin,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<(usize, usize)> {
-    let due_lists = external_lists::list_due_for_refresh(&state.db, Utc::now()).await?;
+    let at = Utc::now();
+    let due_ids = external_lists::due_ids(&state.db, at).await?;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
 
-    for list in due_lists {
+    for id in due_ids {
         if is_cancelled(cancel_rx) {
             info!(
                 succeeded,
@@ -281,8 +285,9 @@ pub async fn sync_due_external_lists_cancelable(
         }
         match execute(
             state,
-            ListAction::Sync {
-                id: list.id,
+            ListAction::SyncDue {
+                id,
+                at,
                 cancel: cancel_rx,
             },
         )
@@ -291,26 +296,22 @@ pub async fn sync_due_external_lists_cancelable(
             Ok(Some(outcome)) => {
                 succeeded += 1;
                 info!(
-                    list_id = list.id,
-                    name = %list.name,
+                    list_id = id,
+                    name = %outcome.list.name,
                     total = outcome.total_entries,
                     matched = outcome.matched_entries,
                     "Synced due external list"
                 );
             }
-            Ok(None) => {
-                info!(
-                    list_id = list.id,
-                    name = %list.name,
-                    "Cancelled scheduled external list sync"
-                );
+            Ok(None) if is_cancelled(cancel_rx) => {
+                info!(list_id = id, "Cancelled scheduled external list sync");
                 break;
             }
+            Ok(None) => continue,
             Err(error) => {
                 failed += 1;
                 warn!(
-                    list_id = list.id,
-                    name = %list.name,
+                    list_id = id,
                     %error,
                     "Failed to sync due external list"
                 );

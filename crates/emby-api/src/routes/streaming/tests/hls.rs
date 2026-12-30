@@ -74,15 +74,30 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     let routes = router().with_state(routes_state).layer(Extension(auth));
 
     // 1) Repeated `main.m3u8` refresh reuses the session with 0 DB queries.
-    let req = axum::http::Request::get(
-        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&MediaSourceId=mediasource_99&VideoCodec=h264&AudioCodec=aac",
-    )
-    .body(Body::empty())
-    .unwrap();
-    let resp = routes.clone().oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec()).unwrap();
-    assert!(body.contains(&format!("hls1/main/{seg_name}")));
+    let playlist = "/Videos/42/main.m3u8?PlaySessionId=ps-hot&MediaSourceId=mediasource_99&VideoCodec=h264&AudioCodec=aac";
+    for suffix in [
+        "",
+        "&SubtitleStreamIndex=3",
+        "&SubtitleStreamIndex=4",
+        "&SubtitleStreamIndex=-1",
+    ] {
+        let req = axum::http::Request::get(format!("{playlist}{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = routes.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body =
+            String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        assert!(body.contains(&format!("hls1/main/{seg_name}")));
+    }
+    // An audio change must miss reuse and try the closed database.
+    let audio = axum::http::Request::get(format!("{playlist}&AudioStreamIndex=2"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        routes.clone().oneshot(audio).await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 
     // A fast-path miss for a different URL binding must stop before the closed
     // pool is queried. The real session must still serve its next segment.

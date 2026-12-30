@@ -93,6 +93,9 @@ fn is_missing(error: &std::io::Error) -> bool {
 }
 
 fn path_error(path: &str, error: std::io::Error) -> ApiError {
+    if error.kind() == std::io::ErrorKind::InvalidInput {
+        return ApiError::ValidationError("Invalid filesystem path".into());
+    }
     if error.kind() == std::io::ErrorKind::PermissionDenied {
         return ApiError::PlainText {
             status: StatusCode::FORBIDDEN,
@@ -275,14 +278,10 @@ async fn get_parent_path(Query(q): Query<ParentPathQuery>) -> ApiResult<Response
     let Some(path) = q.path.as_deref() else {
         return Ok(object_reference_not_set_response());
     };
-    if path == "/" {
+    let Some(parent) = std::path::Path::new(path).parent() else {
         return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    let parent = std::path::Path::new(path)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/".to_string());
-    Ok(axum::Json(parent).into_response())
+    };
+    Ok(Json(parent).into_response())
 }
 
 async fn list_network_devices() -> Response {
@@ -448,6 +447,35 @@ mod tests {
         assert_eq!(files, all[1..]);
     }
 
+    #[tokio::test]
+    async fn malformed_filesystem_paths_are_client_errors() {
+        for request in [
+            Request::get("/Environment/DirectoryContents?Path=%00")
+                .body(Body::empty())
+                .unwrap(),
+            post("/Environment/DirectoryContents", json!({"Path":"\0"})),
+            post("/Environment/ValidatePath", json!({"Path":"\0"})),
+        ] {
+            assert_eq!(
+                routes(true).oneshot(request).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn parent_path_stops_at_the_filesystem_root() {
+        for path in ["/", "///", "/./"] {
+            let request = Request::get(format!("/Environment/ParentPath?Path={path}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                routes(true).oneshot(request).await.unwrap().status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn directory_listing_follows_mount_links_without_lossy_filename_aliases() {
@@ -478,6 +506,27 @@ mod tests {
             json!({"Name":"library","Path":mount,"Type":"Directory"})
         );
         assert_eq!(entries[1]["Name"], "file-\u{fffd}");
+
+        let link = path.join("video");
+        tokio::fs::symlink("file-\u{fffd}", &link).await.unwrap();
+        for (target, is_file, status) in [
+            (mount, false, StatusCode::NO_CONTENT),
+            (link, true, StatusCode::NO_CONTENT),
+            (path.join("dangling"), true, StatusCode::NOT_FOUND),
+        ] {
+            let request = post(
+                "/Environment/ValidatePath",
+                json!({"Path":target,"IsFile":is_file,"ValidateWritable":true}),
+            );
+            assert_eq!(
+                routes(true).oneshot(request).await.unwrap().status(),
+                status
+            );
+        }
+        assert_eq!(
+            tokio::fs::read(path.join("file-\u{fffd}")).await.unwrap(),
+            b"b"
+        );
     }
 
     #[tokio::test]

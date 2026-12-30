@@ -102,6 +102,19 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
     );
     let date: DateTime<Utc> = EMBY_TIME.parse().unwrap();
 
+    for (row, changed) in [
+        playstate::set_favorite(&pool, user, movie, false)
+            .await
+            .unwrap(),
+        playstate::set_hide_from_resume(&pool, user, movie, false)
+            .await
+            .unwrap(),
+    ] {
+        assert!(row.is_none());
+        assert!(!changed);
+    }
+    assert!(playstate::get(&pool, user, movie).await.unwrap().is_none());
+
     // Seed both watch timestamps through the same binary binding as legacy imports.
     playstate::record_playback_progress(&pool, user, movie, 400, None, None, date)
         .await
@@ -111,6 +124,41 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         .unwrap();
     let before = playstate::get(&pool, user, movie).await.unwrap().unwrap();
     assert!(before.hide_from_resume);
+    let stamp = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT xmin::text::bigint FROM user_item_data WHERE user_id=$1 AND content_id=$2",
+        )
+        .bind(user)
+        .bind(before.content_id)
+        .fetch_one(&pool)
+    };
+    let initial = stamp().await.unwrap();
+    let (unchanged, changed) = playstate::set_hide_from_resume(&pool, user, movie, true)
+        .await
+        .unwrap();
+    let unchanged = unchanged.unwrap();
+    assert!(!changed && unchanged.hide_from_resume);
+    assert_eq!(
+        unchanged.playback_position_ticks,
+        before.playback_position_ticks
+    );
+    assert_eq!(stamp().await.unwrap(), initial);
+    for value in [true, false] {
+        assert!(
+            playstate::set_favorite(&pool, user, movie, value)
+                .await
+                .unwrap()
+                .1
+        );
+        let updated = stamp().await.unwrap();
+        let (same, changed) = playstate::set_favorite(&pool, user, movie, value)
+            .await
+            .unwrap();
+        let same = same.unwrap();
+        assert!(!changed && same.hide_from_resume);
+        assert_eq!(same.is_favorite, value);
+        assert_eq!(stamp().await.unwrap(), updated);
+    }
     let (progress, runtime) = playstate::get_with_runtime(&pool, user, movie)
         .await
         .unwrap()
@@ -130,16 +178,42 @@ async fn reimport_seven_digit_emby_timestamp_preserves_local_hide() {
         hide_from_resume: Some(false),
     };
     let batch = [imported];
+    let before_import = stamp().await.unwrap();
     let stats = playstate::merge_imported_user_data_batch(&pool, user, &batch)
         .await
         .unwrap();
     assert_eq!(stats.merged, 1);
+    assert_eq!(stamp().await.unwrap(), before_import);
     let after = playstate::get(&pool, user, movie).await.unwrap().unwrap();
     assert!(
         after.hide_from_resume,
         "same snapshot changed local visibility: {after:?}"
     );
     assert_eq!(after.last_played_date, before.last_played_date);
+
+    // An older snapshot may still add a favorite or fill a missing rating.
+    let mut metadata = batch[0].clone();
+    metadata.last_played_date = Some(date - Duration::seconds(1));
+    metadata.playback_position_ticks = 100;
+    metadata.is_favorite = true;
+    playstate::merge_imported_user_data_batch(&pool, user, std::slice::from_ref(&metadata))
+        .await
+        .unwrap();
+    assert!(
+        playstate::get(&pool, user, movie)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_favorite
+    );
+    metadata.rating = Some(7.5);
+    playstate::merge_imported_user_data_batch(&pool, user, &[metadata])
+        .await
+        .unwrap();
+    let enriched = playstate::get(&pool, user, movie).await.unwrap().unwrap();
+    assert_eq!(enriched.rating, Some(7.5));
+    assert!(enriched.hide_from_resume);
+    assert_eq!(enriched.playback_position_ticks, 400);
 
     users::delete(&pool, user).await.unwrap();
     let skipped = playstate::merge_imported_user_data_batch(&pool, user, &batch)

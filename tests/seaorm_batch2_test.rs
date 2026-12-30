@@ -458,10 +458,9 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
     let pool = test_pool().await;
     let name = format!("artwork-{}", Uuid::new_v4());
     let library = insert_test_library(&pool, &name, "movies").await;
-    let (_, entity, _) =
-        items::insert_with_status(&pool, &empty_media_insert(name.clone(), "Movie", library))
-            .await
-            .unwrap();
+    let mut movie = empty_media_insert(name.clone(), "Movie", library);
+    movie.provider_ids = json!({"Tmdb": crate::common::unique_tmdb_id().to_string()});
+    let (version, entity, _) = items::insert_with_status(&pool, &movie).await.unwrap();
     let path = |tag: &str| format!("/tmp/{name}-{tag}.jpg");
     for (kind, index, tag) in [
         ("Backdrop", 0, "a"),
@@ -607,7 +606,142 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         );
     }
     assert_movie_artwork(&pool, entity, &["a"]).await;
-    let err = images::replace_entity_images(&pool, -1, &[])
+    // A download started for the old provider. Reidentifying the same entity
+    // must invalidate both incremental and replace-all publication.
+    let mut snapshot = items::get_by_id(&pool, version).await.unwrap().unwrap();
+    let patch = items::MediaItemUpdate {
+        provider_ids: Some(json!({"Tmdb": crate::common::unique_tmdb_id().to_string()})),
+        replace_provider_ids: true,
+        ..Default::default()
+    };
+    items::update_metadata(&pool, version, &patch)
+        .await
+        .unwrap();
+    let current = items::get_by_id(&pool, version).await.unwrap().unwrap();
+    assert_eq!(current.entity_id, entity);
+    assert_ne!(current.provider_ids, snapshot.provider_ids);
+    let staged = images::StagedImage {
+        reused_blob: true,
+        image_type: "Primary".into(),
+        image_index: 0,
+        tag: "new".into(),
+        path: path("provider-poster"),
+        width: None,
+        height: None,
+        size: Some(42),
+        format: "jpg".into(),
+    };
+    // The user filled this slot while the scraper was waiting on its provider.
+    assert!(
+        !images::publish_scraped_image(
+            &pool,
+            "Entity",
+            entity,
+            Some(0),
+            &staged,
+            &current.provider_ids,
+            false,
+        )
+        .await
+        .unwrap()
+    );
+    let manual = images::get_owner_image(&pool, "Entity", entity, "Primary", 0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manual.tag, "poster");
+    for (row, allowed) in [(&snapshot, false), (&current, true)] {
+        assert_eq!(
+            images::publish_scraped_image(
+                &pool,
+                "Entity",
+                entity,
+                Some(0),
+                &staged,
+                &row.provider_ids,
+                true,
+            )
+            .await
+            .unwrap(),
+            allowed
+        );
+        assert_eq!(
+            images::replace_entity_images(&pool, row, std::slice::from_ref(&staged))
+                .await
+                .unwrap()
+                .is_some(),
+            allowed
+        );
+        let poster = images::get_owner_image(&pool, "Entity", entity, "Primary", 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(poster.tag, if allowed { "new" } else { "poster" });
+    }
+    let poster = || images::get_owner_image(&pool, "Entity", entity, "Primary", 0);
+    let stable = poster().await.unwrap().unwrap();
+    let (changed, paths) =
+        images::replace_entity_images(&pool, &current, std::slice::from_ref(&staged))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!changed);
+    assert!(paths.is_empty());
+    assert_eq!(poster().await.unwrap().unwrap().id, stable.id);
+    // If the same bytes repaired a missing blob, a stale deletion must fail.
+    let mut repaired = staged;
+    repaired.reused_blob = false;
+    assert!(
+        images::replace_entity_images(&pool, &current, std::slice::from_ref(&repaired))
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    );
+    assert_ne!(poster().await.unwrap().unwrap().id, stable.id);
+    assert_eq!(
+        images::delete_missing_file_records(&pool, "Entity", entity, [(stable.id, stable.path)])
+            .await
+            .unwrap(),
+        0
+    );
+    let collection = collections::insert(&pool, &name, None, false)
+        .await
+        .unwrap();
+    let provider = json!({"Tmdb":crate::common::unique_tmdb_id().to_string()});
+    assert!(
+        collections::identify_unlocked(&pool, collection, &provider)
+            .await
+            .unwrap()
+    );
+    let stale = json!({"Tmdb":crate::common::unique_tmdb_id().to_string()});
+    for (source, replace, allowed) in [
+        (&stale, true, false),
+        (&provider, false, true),
+        (&provider, false, false),
+    ] {
+        assert_eq!(
+            images::publish_scraped_image(
+                &pool,
+                "Collection",
+                collection,
+                Some(0),
+                &repaired,
+                source,
+                replace,
+            )
+            .await
+            .unwrap(),
+            allowed
+        );
+    }
+    sqlx::query("DELETE FROM collections WHERE id=$1")
+        .bind(collection)
+        .execute(&pool)
+        .await
+        .unwrap();
+    snapshot.entity_id = -1;
+    let err = images::replace_entity_images(&pool, &snapshot, &[])
         .await
         .unwrap_err();
     assert!(err.is_db_not_found(), "{err:?}");

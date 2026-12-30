@@ -570,7 +570,7 @@ pub async fn set_favorite(
     user_id: Uuid,
     item_id: i64,
     favorite: bool,
-) -> DbResult<UserItemDataRow> {
+) -> DbResult<(Option<UserItemDataRow>, bool)> {
     set_flag(pool, user_id, item_id, Column::IsFavorite, favorite).await
 }
 
@@ -580,7 +580,7 @@ pub async fn set_hide_from_resume(
     user_id: Uuid,
     item_id: i64,
     hide: bool,
-) -> DbResult<UserItemDataRow> {
+) -> DbResult<(Option<UserItemDataRow>, bool)> {
     set_flag(pool, user_id, item_id, Column::HideFromResume, hide).await
 }
 
@@ -590,21 +590,48 @@ async fn set_flag(
     item_id: i64,
     flag: Column,
     value: bool,
-) -> DbResult<UserItemDataRow> {
-    use sea_orm::ActiveModelTrait;
+) -> DbResult<(Option<UserItemDataRow>, bool)> {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, ExprTrait, QueryFilter};
     with_locked_version_key(pool, item_id, async move |tx, content_id| {
-        let mut data = user_item_data::ActiveModel {
-            user_id: Set(user_id),
-            content_id: Set(content_id),
-            ..Default::default()
-        };
-        data.set(flag, value.into());
-        let row = UserItemData::insert(data)
-            .on_conflict(user_item_conflict().update_column(flag).to_owned())
-            .exec_with_returning(tx)
+        let written = if value {
+            let mut data = user_item_data::ActiveModel {
+                user_id: Set(user_id),
+                content_id: Set(content_id),
+                ..Default::default()
+            };
+            data.set(flag, true.into());
+            UserItemData::insert(data)
+                .on_conflict(
+                    user_item_conflict()
+                        .update_column(flag)
+                        .action_and_where(Expr::col((UserItemData, flag)).eq(false))
+                        .to_owned(),
+                )
+                .exec_with_returning_many(tx)
+                .await
+        } else {
+            // Clearing an absent flag must not create history or emit a change.
+            UserItemData::update_many()
+                .col_expr(flag, Expr::val(false))
+                .filter(Column::UserId.eq(user_id))
+                .filter(Column::ContentId.eq(content_id))
+                .filter(flag.eq(true))
+                .exec_with_returning(tx)
+                .await
+        }
+        .map_err(orm_err)?;
+        if let Some(row) = written.into_iter().next() {
+            return Ok((Some(row.into()), true));
+        }
+        // A no-op still returns the other flags and latest playback position.
+        let current = UserItemData::find_by_id((user_id, content_id))
+            .one(tx)
             .await
             .map_err(orm_err)?;
-        Ok(row.into())
+        if value && current.is_none() {
+            return Err(DbError::NotFound("User item data".into()));
+        }
+        Ok((current.map(Into::into), false))
     })
     .await
 }

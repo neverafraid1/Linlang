@@ -36,10 +36,14 @@ impl ProgressWrite {
     }
 }
 
-/// Only the newest position for a session needs persistence.
+/// The queue owns the observation. A switch can still claim it under the
+/// session lock if the background writer has not settled it yet.
+pub type PlaybackProgressUpdate = Arc<PlaybackProgress>;
+
 #[derive(Debug, Clone)]
-pub struct PlaybackProgressUpdate {
+pub struct PlaybackProgress {
     pub write: ProgressWrite,
+    pub session_written: bool,
     pub session_id: String,
     pub user_id: Uuid,
     pub item_id: i64,
@@ -86,14 +90,15 @@ impl Buffer {
             update.session_id.clone(),
             Pending {
                 slot,
-                session: true,
+                session: !update.session_written,
                 resume: !update.user_id.is_nil(),
                 update,
             },
         );
     }
 
-    fn accept(&mut self, update: PlaybackProgressUpdate) {
+    fn accept(&mut self, update: impl Into<PlaybackProgressUpdate>) {
+        let update = update.into();
         if self.0.len() >= CAPACITY && !self.0.contains_key(&update.session_id) {
             debug!(session_id = %update.session_id, "Playback progress buffer full, dropping new session heartbeat");
             return;
@@ -142,6 +147,11 @@ impl Buffer {
         self.0.retain(|_, entry| {
             if slot.is_none_or(|s| entry.slot == s) {
                 entry.session &= retry_session;
+                if entry.session && entry.resume && !retry_resume {
+                    // Only the display update remains. Retrying it must not
+                    // keep the session's weak resume observation alive.
+                    entry.update = Arc::new((*entry.update).clone());
+                }
                 entry.resume &= retry_resume;
             }
             entry.session || entry.resume
@@ -196,8 +206,8 @@ impl Buffer {
         // Both repository functions short-circuit empty input without querying.
         let sessions = sessions::update_now_playing_positions_batch(pool, &batch.sessions).await;
         let resumes = playstate::record_playback_progress_batch(pool, &batch.resumes).await;
-        drop(guards);
         self.settle(slot, sessions.as_ref().err(), resumes.as_ref().err());
+        drop(guards);
         if let Ok(users) = resumes
             && !users.is_empty()
         {
@@ -253,9 +263,10 @@ pub async fn run<F: Future<Output = ()> + Send>(
 mod tests {
     use super::*;
 
-    fn update(id: &str, ticks: i64) -> PlaybackProgressUpdate {
-        PlaybackProgressUpdate {
+    fn update(id: &str, ticks: i64) -> PlaybackProgress {
+        PlaybackProgress {
             write: crate::PlaybackRuntime::default().progress_write(id),
+            session_written: false,
             session_id: id.into(),
             user_id: Uuid::from_u128(1),
             item_id: 10,
@@ -280,7 +291,7 @@ mod tests {
         for stop in [true, false] {
             runtime.activate("s", snapshot.clone());
             let mut pending = Buffer::default();
-            pending.accept(PlaybackProgressUpdate {
+            pending.accept(PlaybackProgress {
                 write: runtime.progress_write("s"),
                 ..update("s", 600)
             });
@@ -309,7 +320,7 @@ mod tests {
         let runtime = crate::PlaybackRuntime::default();
         let mut pending = Buffer::default();
         for id in ["busy", "free"] {
-            pending.accept(PlaybackProgressUpdate {
+            pending.accept(PlaybackProgress {
                 write: runtime.progress_write(id),
                 ..update(id, 100)
             });
@@ -331,6 +342,21 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_pause_keeps_only_the_resume_write_in_the_batch() {
+        let mut pending = Buffer::default();
+        pending.accept(PlaybackProgress {
+            session_written: true,
+            ..update("s", 600_000_000)
+        });
+        let batch = pending.batch(None);
+        assert!(batch.sessions.is_empty());
+        assert_eq!(batch.resumes.len(), 1);
+        assert_eq!(batch.resumes[0].3, 600_000_000);
+        pending.accept(update("s", 700_000_000));
+        assert_eq!(pending.batch(None).sessions[0].2, 700_000_000);
+    }
+
+    #[test]
     fn a_slot_only_retries_its_unfinished_transient_writes() {
         let mut pending = Buffer::default();
         let slot = Some(slot_for("a"));
@@ -344,7 +370,9 @@ mod tests {
         assert_eq!(pending.batch(slot).resumes[0].2, (10, 11));
         let transient = DbError::test_sqlstate("40001");
         let permanent = DbError::test_sqlstate("57014");
+        let resume = Arc::downgrade(&pending.0["a"].update);
         pending.settle(slot, Some(&transient), None);
+        assert!(resume.upgrade().is_none());
         assert_eq!(pending.batch(slot).sessions.len(), 1);
         assert!(pending.batch(slot).resumes.is_empty());
         pending.settle(slot, None, Some(&transient));
@@ -370,7 +398,7 @@ mod tests {
             pending.accept(update(&n.to_string(), 1));
         }
         pending.accept(update("overflow", 1));
-        pending.accept(PlaybackProgressUpdate {
+        pending.accept(PlaybackProgress {
             user_id: Uuid::nil(),
             ..update("0", 5)
         });
@@ -382,13 +410,13 @@ mod tests {
     #[tokio::test]
     async fn drain_closes_intake_and_waits_for_previously_reserved_sends() {
         let (tx, mut rx) = channel();
-        tx.send(update("a", 1)).await.unwrap();
+        tx.send(update("a", 1).into()).await.unwrap();
         let permit = tx.reserve().await.unwrap();
         let mut pending = Buffer::default();
         let mut drain = Box::pin(pending.drain(&mut rx));
         assert!(futures_util::poll!(&mut drain).is_pending());
         assert!(tx.is_closed());
-        permit.send(update("a", 2));
+        permit.send(update("a", 2).into());
         drain.await;
         assert_eq!(pending.batch(None).sessions, [("a".to_string(), 10, 2)]);
     }

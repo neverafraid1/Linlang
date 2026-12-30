@@ -69,20 +69,15 @@ fn parse_mdblist_entry(entry: &Value, collection_type: &str) -> Option<UpsertExt
     let raw_type = obj
         .get("mediatype")
         .or_else(|| obj.get("media_type"))
-        .or_else(|| obj.get("type"))
-        .and_then(Value::as_str);
+        .or_else(|| obj.get("type"));
     let media_type = match raw_type {
-        Some(raw) => normalize_media_type(raw)?,
+        Some(raw) => normalize_media_type(raw.as_str()?)?,
         None => match collection_type.trim().to_ascii_lowercase().as_str() {
             "movies" => "Movie",
             "tvshows" => "Series",
             _ => return None,
         },
     };
-    if !matches_collection_type(media_type, collection_type) {
-        return None;
-    }
-
     let title = non_empty_str(obj.get("title")).or_else(|| non_empty_str(obj.get("name")))?;
     let original_title = non_empty_str(obj.get("original_title"))
         .or_else(|| non_empty_str(obj.get("original_name")));
@@ -130,12 +125,15 @@ pub fn parse_mdblist_json(
     let raw_items: &[Value] = match &root {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(map) => {
+            if let Some(error) = map.get("error")
+                && !matches!(error, Value::Null | Value::Bool(false))
+            {
+                return Err(format!("MDBList 返回错误: {error}"));
+            }
             if let Some(arr) = map.get("items").and_then(Value::as_array) {
                 arr.as_slice()
             } else if let Some(arr) = map.get("results").and_then(Value::as_array) {
                 arr.as_slice()
-            } else if let Some(err) = map.get("error").and_then(Value::as_str) {
-                return Err(format!("MDBList 返回错误: {err}"));
             } else {
                 return Err("MDBList JSON 缺少榜单条目数组".into());
             }
@@ -143,11 +141,17 @@ pub fn parse_mdblist_json(
         _ => return Err("MDBList JSON 顶层结构不是数组或对象".into()),
     };
 
-    let parsed: Vec<UpsertExternalListItem> = raw_items
-        .iter()
-        .filter_map(|entry| parse_mdblist_entry(entry, collection_type))
-        .collect();
-    Ok(deduplicate_and_cap_items(parsed, max_items))
+    // Publication replaces the complete snapshot. Validate each upstream row
+    // before applying the user's type filter, even beyond the display limit.
+    let mut collector = DedupItemCollector::new(max_items);
+    for (index, entry) in raw_items.iter().enumerate() {
+        let item = parse_mdblist_entry(entry, collection_type)
+            .ok_or_else(|| format!("MDBList 第 {} 条记录无效", index + 1))?;
+        if matches_collection_type(&item.media_type, collection_type) {
+            collector.push_all([item]);
+        }
+    }
+    Ok(collector.finish())
 }
 
 pub(super) async fn fetch_mdblist_items(

@@ -429,6 +429,20 @@ async fn assert_api_key_revocation_from_two_devices(app: &TestApp) {
             .unwrap();
         let rows = page["Items"].as_array().unwrap();
         assert_eq!(page["TotalRecordCount"], rows.len());
+        for (query, has_total) in [("Limit=0", true), ("StartIndex=2147483647&Limit=1", false)] {
+            let result: Value = app
+                .get_auth(&format!("/Auth/Keys?{query}"), &admin)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(result["Items"], json!([]));
+            assert_eq!(result["TotalRecordCount"].as_u64().unwrap() > 0, has_total);
+        }
         let row = rows.iter().find(|entry| entry["AppName"] == name).unwrap();
         assert_eq!(row["UserId"], 0);
         let key = row["AccessToken"].as_str().unwrap();
@@ -815,6 +829,7 @@ async fn test_omitted_itemid_stop_persists_playstate_and_userdata_clamps_negativ
             .unwrap();
         assert_eq!(sessions[0]["Id"], sid);
         assert_eq!(sessions[0].get("NowPlayingItem").is_some(), visible);
+        assert_eq!(sessions[0]["PlaylistLength"], i32::from(visible));
         assert_eq!(
             sessions[0]["PlayState"].get("PositionTicks").is_some(),
             visible
@@ -1243,6 +1258,19 @@ async fn check_report_rollback(f: &PlaybackFixture) -> anyhow::Result<()> {
     .bind(f.a)
     .execute(&f.pool)
     .await?;
+    sqlx::query("UPDATE sessions SET device_name = 'Current screen' WHERE id = $1")
+        .bind(&f.session_id)
+        .execute(&f.pool)
+        .await?;
+    let viewer = emby_db::repo::activity::playback_names(&f.pool, f.user_id, "unknown-session")
+        .await?
+        .unwrap();
+    assert_eq!(viewer.1, None);
+    assert!(
+        emby_db::repo::activity::playback_names(&f.pool, Uuid::new_v4(), &f.session_id)
+            .await?
+            .is_none()
+    );
     f.report(STOP, json!({"PositionTicks": 600_000_000})).await;
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM activity_log WHERE user_id = $1 AND item_id = $2 \
@@ -1255,6 +1283,8 @@ async fn check_report_rollback(f: &PlaybackFixture) -> anyhow::Result<()> {
     assert_eq!(names.len(), 2);
     assert!(names[0].contains("S1, Ep1 - First"));
     assert!(names[1].contains("S1, Ep1 - Renamed episode"));
+    assert!(names[1].contains("Current screen") && names[1].contains(&viewer.0));
+    assert!(!names[0].contains("Current screen"));
     let initial = f.session().await;
     assert_eq!(initial.now_playing_item_id, None);
     let start = json!({
@@ -1340,12 +1370,23 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
         now_playing: NowPlaying::Stop {
             capabilities: Some(&cleared),
         },
+        previous: None,
         history: None,
         activity: None,
         tracks: None,
     };
     assert!(!commit_report(&f.pool, stale).await?);
     let after = f.session().await;
+    assert_eq!(
+        emby_db::repo::sessions::now_playing_position(&f.pool, &f.session_id).await?,
+        Some((after.now_playing_item_id, after.now_playing_position_ticks))
+    );
+    assert_eq!(
+        emby_db::repo::sessions::capabilities(&f.pool, &f.session_id)
+            .await?
+            .as_ref(),
+        Some(&after.capabilities)
+    );
     assert_eq!(after.now_playing_item_id, Some(f.b));
     assert_eq!(after.now_playing_position_ticks, Some(120_000_000));
     assert_eq!(after.capabilities, before.capabilities);
@@ -1359,6 +1400,7 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
             position: Some(0),
             capabilities: None,
         },
+        previous: None,
         history: Some(HistoryWrite::Start {
             user_id: f.user_id,
             at: chrono::Utc::now(),
@@ -1378,13 +1420,48 @@ async fn check_report_session_scope(f: &PlaybackFixture) -> anyhow::Result<()> {
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
-    let f = PlaybackFixture::new().await;
-    for (item_id, ps) in [(f.a, "ps-A"), (f.b, "ps-B")] {
-        f.report(
-            "/Sessions/Playing",
-            json!({"ItemId": item_id, "PlaySessionId": ps}),
-        )
-        .await;
+    let f = PlaybackFixture::from_app(TestApp::spawn_with_background_workers().await).await;
+    f.report("/Sessions/Playing", json!({
+        "ItemId": f.a, "PlaySessionId": "ps-A", "MediaSourceId": format!("mediasource_{}", f.a),
+        "AudioStreamIndex": 2, "SubtitleStreamIndex": 3, "VolumeLevel": 74, "PlaylistItemId": "old"
+    })).await;
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({
+            "PlaySessionId": "ps-A", "PositionTicks": 600_000_000, "IsPaused": true
+        }),
+    )
+    .await;
+    // A retry is a heartbeat. Its omitted fields cannot reset the active file.
+    f.report(
+        "/Sessions/Playing",
+        json!({"ItemId": f.a, "PlaySessionId": "ps-A"}),
+    )
+    .await;
+    assert_eq!(
+        f.session().await.capabilities["LinlangSessionState"]["PlayerState"]["AudioStreamIndex"],
+        2
+    );
+    assert_eq!(f.position_observation(f.user_id, f.a).await.0, 0);
+    // No worker can write before the explicit flush below.
+    f.report(
+        "/Sessions/Playing",
+        json!({"ItemId": f.b, "PlaySessionId": "ps-B"}),
+    )
+    .await;
+    let settled = f.position_observation(f.user_id, f.a).await;
+    assert_eq!(settled.0, 600_000_000);
+    let switched = f.session().await;
+    let state = &switched.capabilities["LinlangSessionState"];
+    assert!(state["CurrentPlaylistItemId"].is_null());
+    assert_eq!(state["PlayerState"]["VolumeLevel"], 74);
+    for field in [
+        "MediaSourceId",
+        "AudioStreamIndex",
+        "SubtitleStreamIndex",
+        "IsPaused",
+    ] {
+        assert!(state["PlayerState"][field].is_null(), "{field}: {state}");
     }
     f.report(
         "/Sessions/Playing/Progress",
@@ -1408,8 +1485,11 @@ async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
         json!({"ItemId": f.a, "PlaySessionId": "ps-A", "PositionTicks": 800_000_000}),
     )
     .await;
+    f.app.flush_background_workers().await.unwrap();
+    assert_eq!(f.position_observation(f.user_id, f.a).await, settled);
     let session = f.session().await;
     assert_eq!(session.now_playing_item_id, Some(f.b));
+    assert_eq!(session.now_playing_position_ticks, Some(500_000_000));
     let player = &session.capabilities["LinlangSessionState"]["PlayerState"];
     assert_ne!(player["IsPaused"], true);
     let second = emby_db::repo::playstate::get(&f.pool, f.user_id, f.b)
@@ -1417,6 +1497,7 @@ async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
         .unwrap()
         .unwrap();
     assert!(!second.played);
+    assert_eq!(second.play_count, 1);
 
     f.report(
         "/Sessions/Playing/Progress",
@@ -1430,6 +1511,35 @@ async fn delayed_completion_and_stop_cannot_change_the_next_episode() {
         .unwrap();
     assert!(second.played);
     assert_eq!(f.session().await.now_playing_item_id, None);
+
+    // A manual reset supersedes a deferred seek before the switch.
+    f.report(
+        "/Sessions/Playing",
+        json!({"ItemId": f.a, "PlaySessionId": "again"}),
+    )
+    .await;
+    f.report(
+        "/Sessions/Playing/Progress",
+        json!({"PositionTicks": 900_000_000}),
+    )
+    .await;
+    let reset = f
+        .app
+        .delete_auth(
+            &format!("/Users/{}/PlayedItems/{}", f.user_id, f.a),
+            &f.token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), 200);
+    f.report(
+        "/Sessions/Playing",
+        json!({"ItemId": f.b, "PlaySessionId": "next"}),
+    )
+    .await;
+    f.app.flush_background_workers().await.unwrap();
+    assert_eq!(f.position_observation(f.user_id, f.a).await.0, 0);
 }
 
 #[tokio::test]
@@ -1696,6 +1806,7 @@ async fn partial_queue_and_malformed_stop_preserve_items_and_entry_ids() {
     )
     .await;
     assert_session_and_queue_scope(&f).await;
+    assert_remote_playback_commands(&f).await;
     for update in [json!({"PlaylistIndex": 1}), json!({"PlaylistLength": 5})] {
         f.report("/Sessions/Playing/Progress", update).await;
     }
@@ -1739,7 +1850,76 @@ async fn partial_queue_and_malformed_stop_preserve_items_and_entry_ids() {
     let session = f.session().await;
     assert_eq!(session.now_playing_item_id, None);
     assert!(session.capabilities["LinlangSessionState"]["PlayQueue"].is_null());
+
+    // Without an intervening Stop, a standalone start can include a cursor
+    // but omit the queue. It must not display the last playlist's entries.
+    f.report(
+        "/Sessions/Playing",
+        json!({
+            "ItemId": f.a, "PlaySessionId": "first",
+            "NowPlayingQueue": [{"Id": f.a, "PlaylistItemId": "old"}]
+        }),
+    )
+    .await;
+    f.report(
+        "/Sessions/Playing",
+        json!({
+            "ItemId": f.b, "PlaySessionId": "next",
+            "PlaylistIndex": 0, "PlaylistLength": 1
+        }),
+    )
+    .await;
+    let queue: Value = f
+        .app
+        .get_auth("/Sessions/PlayQueue", &f.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(queue["TotalRecordCount"], 1);
+    assert_eq!(queue["Items"][0]["Id"], f.b.to_string());
+    assert!(queue["Items"][0]["PlaylistItemId"].is_null());
     assert_logged_out_session_is_read_only(&f).await;
+}
+
+async fn assert_remote_playback_commands(f: &PlaybackFixture) {
+    let mut socket = f.app.open_ws(&format!("/socket?api_key={}", f.token)).await;
+    let play = format!("/Sessions/{}/Playing", f.session_id);
+    for (path, body) in [
+        (format!("{play}/Stop"), json!([])),
+        (format!("{play}/Pause"), Value::Null),
+        (play.clone(), json!({"ItemIds": "invalid"})),
+        (play.clone(), json!({"ItemIds": [f.a, 1.5]})),
+    ] {
+        let response = f
+            .app
+            .post_auth(&path, &f.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path} {body}");
+    }
+    // The first frame must be the valid command. A rejected Stop must never reach the player.
+    f.report(
+        &format!("{play}/Seek"),
+        json!({"Command":"Stop","ControllingUserId":"spoof","SeekPositionTicks":500}),
+    )
+    .await;
+    let seek = socket.next_data("Playstate").await;
+    assert_eq!(seek["Command"], "Seek");
+    assert_eq!(seek["SeekPositionTicks"], 500);
+    assert_eq!(seek["ControllingUserId"], f.user_id.simple().to_string());
+    assert_eq!(seek["Id"], f.session_id);
+    f.report(&play, json!({"ItemIds":[f.a.to_string(),f.b]}))
+        .await;
+    let request = socket.next_data("Play").await;
+    assert_eq!(request["ItemIds"], json!([f.a, f.b]));
+    assert_eq!(request["Id"], f.session_id);
 }
 
 async fn assert_session_and_queue_scope(f: &PlaybackFixture) {
@@ -1983,4 +2163,70 @@ async fn user_data_edits_affect_only_the_requested_fields() {
     let resume = read(&format!("/Users/{uid}/Items/Resume")).await;
     assert_eq!(resume["TotalRecordCount"], 1);
     assert_eq!(resume["Items"][0]["UserData"]["PlayedPercentage"], 47.5);
+}
+
+#[tokio::test]
+#[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
+async fn session_additional_users_follow_rename_and_deletion() {
+    let app = TestApp::spawn().await;
+    let pool = &app.state.db;
+    let name = format!("owner-{}", Uuid::new_v4().simple());
+    let (_, token, sid) = app.create_and_login_user(pool, &name, true).await;
+    let guest =
+        emby_db::repo::users::insert(pool, &format!("guest-{name}"), "", &json!({}), &json!({}))
+            .await
+            .unwrap();
+    let renamed = format!("renamed-{name}");
+    let sessions = format!("/Sessions?Id={sid}");
+    let controlled = format!("{sessions}&ControllableByUserId={guest}");
+    let list = async |path: &str| {
+        app.get_auth(path, &token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<Value>>()
+            .await
+            .unwrap()
+    };
+    app.post_auth(&format!("/Sessions/{sid}/Users/{guest}"), &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        list(&controlled).await[0]["AdditionalUsers"][0]["UserName"],
+        format!("guest-{name}")
+    );
+    app.post_auth(&format!("/Users/{guest}"), &token)
+        .json(&json!({"Name": renamed, "Configuration": {}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let updated = list(&controlled).await;
+    let member = &updated[0]["AdditionalUsers"][0];
+    assert_eq!(member["UserName"], renamed);
+    assert_eq!(member["UserId"], guest.simple().to_string());
+    assert!(member["UserInternalId"].is_number());
+    let mut socket = app.open_ws(&format!("/socket?api_key={token}")).await;
+    let snapshot = socket.sessions_snapshot().await;
+    let current = snapshot
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["Id"] == sid)
+        .unwrap();
+    assert_eq!(&current["AdditionalUsers"][0], member);
+    app.delete_auth(&format!("/Users/{guest}"), &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(list(&controlled).await.is_empty());
+    assert_eq!(list(&sessions).await[0]["AdditionalUsers"], json!([]));
 }

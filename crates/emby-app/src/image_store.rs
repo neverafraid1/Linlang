@@ -83,6 +83,7 @@ pub struct ImageStore {
     pub(crate) db: emby_db::PgPool,
     pub(crate) jobs: crate::runtime::JobRuntime,
     pub(crate) media_cache: emby_catalog::MediaReadCache,
+    background_cpu_budget: Arc<tokio::sync::Semaphore>,
     cache_dir: Arc<std::path::Path>,
     data_dir: Arc<std::path::Path>,
     ws: Arc<tokio::sync::broadcast::Sender<String>>,
@@ -93,6 +94,7 @@ impl crate::runtime::ServiceFactory {
             db: self.db.clone(),
             jobs: self.jobs.clone(),
             media_cache: self.media_cache.clone(),
+            background_cpu_budget: self.budget.background_cpu_budget.clone(),
             cache_dir: self.config.cache_dir.as_path().into(),
             data_dir: self.config.data_dir.as_path().into(),
             ws: self.ws_broadcast_tx.clone(),
@@ -110,7 +112,7 @@ impl ImageStore {
         content_type: &str,
     ) -> AppResult<emby_db::repo::images::StagedImage> {
         validate_image_payload(body)?;
-        let (width, height) = measure_imported_image_header(body)?;
+        let (width, height) = measure_generated_image_header(body)?;
         let stored = emby_metadata::images::store_image_blob(
             &self.cache_dir,
             body,
@@ -119,6 +121,7 @@ impl ImageStore {
         )
         .await?;
         Ok(emby_db::repo::images::StagedImage {
+            reused_blob: stored.already_existed,
             image_type: "Primary".into(),
             image_index: 0,
             path: stored.path.to_string_lossy().into_owned(),
@@ -160,7 +163,15 @@ impl ImageStoreContext for ImageStore {
     }
 
     async fn validate_image(&self, body: Bytes) -> AppResult<ImageDimensions> {
-        validate_and_measure_image(body, ()).await
+        let permit = self
+            .background_cpu_budget
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                AppError::ServiceUnavailable("Background image decoding unavailable".into())
+            })?;
+        validate_and_measure_image(body, permit).await
     }
 }
 
@@ -216,7 +227,7 @@ pub async fn validate_and_measure_image(
     Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
 }
 
-fn measure_imported_image_header(body: &[u8]) -> AppResult<ImageDimensions> {
+fn measure_generated_image_header(body: &[u8]) -> AppResult<ImageDimensions> {
     let (width, height) = read_image_dimensions_with_limits(body)
         .map_err(|_| AppError::ValidationError("Invalid or corrupt image data".into()))?;
     Ok((i32::try_from(width).ok(), i32::try_from(height).ok()))
@@ -234,17 +245,21 @@ fn validate_image_payload(body: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) enum ImageInput<'a> {
-    Scraped(Bytes),
-    Imported(&'a [u8]),
+pub(crate) enum ImageInput {
+    /// Automatic downloads must verify their source under the owner lock.
+    Scraped {
+        bytes: Bytes,
+        provider_ids: serde_json::Value,
+        replace: bool,
+    },
+    Imported(Bytes),
     Upload(Bytes),
 }
 
-impl ImageInput<'_> {
-    fn bytes(&self) -> &[u8] {
+impl ImageInput {
+    fn bytes(&self) -> &Bytes {
         match self {
-            Self::Imported(bytes) => bytes,
-            Self::Upload(bytes) | Self::Scraped(bytes) => bytes,
+            Self::Imported(bytes) | Self::Upload(bytes) | Self::Scraped { bytes, .. } => bytes,
         }
     }
 }
@@ -258,10 +273,9 @@ async fn store_changed_image(
     context: &impl ImageStoreContext,
     cache_dir: &std::path::Path,
     existing: Option<&(String, String)>,
-    input: ImageInput<'_>,
+    body: &Bytes,
     content_type: Option<&str>,
 ) -> AppResult<StoredImage> {
-    let body = input.bytes();
     let image = emby_metadata::images::TaggedImage::new(body);
     if let Some((path, tag)) = existing
         && tag == image.tag()
@@ -273,12 +287,7 @@ async fn store_changed_image(
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
-    let dimensions = match &input {
-        ImageInput::Imported(bytes) => measure_imported_image_header(bytes)?,
-        ImageInput::Upload(bytes) | ImageInput::Scraped(bytes) => {
-            context.validate_image(bytes.clone()).await?
-        }
-    };
+    let dimensions = context.validate_image(body.clone()).await?;
     let format = content_type
         .and_then(format_from_content_type)
         .unwrap_or_else(|| infer_image_format(body));
@@ -329,16 +338,15 @@ pub async fn save_uploaded_image_bytes(
     .map(|_| ())
 }
 
-/// Fast path for bulk Emby migration artwork: validates image headers and
-/// reads dimensions without decompressing full RGB pixels or contending with
-/// the interactive `image_render_concurrency` lane limit.
+/// Bulk imports use the background decode budget and invalidate media reads
+/// at the end of the import. Unchanged blobs skip decoding and publication.
 pub async fn save_imported_image_bytes(
     state: &ImageStore,
     owner_type: &'static str,
     owner_id: i64,
     image_type: &str,
     index: impl Into<Option<i32>>,
-    body: &[u8],
+    body: Vec<u8>,
     content_type: Option<&str>,
 ) -> AppResult<()> {
     save_image_bytes_inner(
@@ -347,7 +355,7 @@ pub async fn save_imported_image_bytes(
         owner_id,
         image_type,
         index.into(),
-        ImageInput::Imported(body),
+        ImageInput::Imported(body.into()),
         content_type,
     )
     .await
@@ -361,12 +369,11 @@ pub(crate) async fn save_image_bytes_inner(
     owner_id: i64,
     image_type: &str,
     index: Option<i32>,
-    input: ImageInput<'_>,
+    input: ImageInput,
     content_type: Option<&str>,
 ) -> AppResult<bool> {
     validate_image_payload(input.bytes())?;
-    let scraped = matches!(input, ImageInput::Scraped(_));
-    let header_only = matches!(input, ImageInput::Imported(_));
+    let imported = matches!(input, ImageInput::Imported(_));
     let state = &context.store();
     let image_type = canonical_image_type(image_type);
     let image_type = image_type.as_str();
@@ -390,7 +397,7 @@ pub(crate) async fn save_image_bytes_inner(
         context,
         &state.cache_dir,
         existing.as_ref(),
-        input,
+        input.bytes(),
         content_type,
     )
     .await?
@@ -399,8 +406,14 @@ pub(crate) async fn save_image_bytes_inner(
         StoredImage::Updated(blob, dimensions) => (blob, dimensions),
     };
     let image_path_string = stored.path.to_string_lossy().into_owned();
-    let old_path = if scraped {
+    let old_path = if let ImageInput::Scraped {
+        provider_ids,
+        replace,
+        ..
+    } = input
+    {
         let image = emby_db::repo::images::StagedImage {
+            reused_blob: stored.already_existed,
             image_type: image_type.to_owned(),
             image_index: index.unwrap_or(0),
             path: image_path_string.clone(),
@@ -411,7 +424,13 @@ pub(crate) async fn save_image_bytes_inner(
             format: stored.format.clone(),
         };
         if !emby_db::repo::images::publish_scraped_image(
-            &state.db, owner_type, owner_id, index, &image,
+            &state.db,
+            owner_type,
+            owner_id,
+            index,
+            &image,
+            &provider_ids,
+            replace,
         )
         .await?
         {
@@ -447,7 +466,7 @@ pub(crate) async fn save_image_bytes_inner(
     if let Some(old_path) = old_path.filter(|path| path != &image_path_string) {
         remove_unreferenced_image_paths(state, &[old_path]).await;
     }
-    if !header_only {
+    if !imported {
         state.media_cache.invalidate_media_read_cache().await;
     }
     Ok(true)
@@ -473,7 +492,7 @@ pub async fn save_user_image_bytes(
         context,
         &state.cache_dir,
         existing.as_ref(),
-        ImageInput::Upload(Bytes::copy_from_slice(body)),
+        &Bytes::copy_from_slice(body),
         content_type,
     )
     .await?

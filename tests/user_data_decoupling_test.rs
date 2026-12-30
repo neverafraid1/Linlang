@@ -2301,9 +2301,8 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
         user_b_only,
         None,
         &[lib_b],
+        emby_db::repo::VisibilityPolicy::default(),
         None,
-        None,
-        false,
         10,
     )
     .await
@@ -2313,6 +2312,20 @@ async fn dual_library_dedup_visibility_season_expansion_and_offline_playlist_mov
         vec![m_b_id],
         "Restricted user must receive their accessible library's version, not get dropped by earlier hidden library"
     );
+
+    // A virtual library can include just the later copy of a visible movie.
+    let scoped = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
+        &pool,
+        user_b_only,
+        Some("Movie"),
+        &[lib_a, lib_b],
+        emby_db::repo::VisibilityPolicy::default(),
+        Some(&[m_b_id]),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped, [m_b_id]);
 
     // 3. Global NextUp deduplication across libraries (#12) + Episode expansion dedup (#13)
     let mut series_ids = Vec::new();

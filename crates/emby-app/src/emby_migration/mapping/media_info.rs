@@ -1,21 +1,26 @@
 use super::*;
 
-pub(super) fn extract_sanitized_chapters(source_item: &Value) -> Option<Value> {
-    let mut chapters = source_item
+pub(super) fn extract_sanitized_chapters(source_item: &Value) -> AppResult<Option<Value>> {
+    let Some(mut chapters) = source_item
         .get("Chapters")
-        .filter(|value| value.is_array())?
-        .clone();
+        .filter(|value| value.is_array())
+        .cloned()
+    else {
+        return Ok(None);
+    };
     // An Emby ImagePath points into the source server's private cache.
     // Chapter artwork is copied through the image API below, so never
     // persist that inaccessible filesystem path in Linlang.
     if let Some(chapters) = chapters.as_array_mut() {
+        emby_core::media_info::normalize_chapter_ticks(chapters)
+            .map_err(|error| AppError::ValidationError(error.into()))?;
         for chapter in chapters {
             if let Some(chapter) = chapter.as_object_mut() {
                 chapter.remove("ImagePath");
             }
         }
     }
-    Some(chapters)
+    Ok(Some(chapters))
 }
 
 pub(super) struct PreparedMediaInfo {
@@ -163,11 +168,11 @@ pub(super) async fn fill_file_fields(
     source: &Value,
     path: &str,
     mappings: &[PathMapping],
-) {
+) -> AppResult<()> {
     let file = Path::new(path);
     let media = media_info_for_insert(source, file, mappings);
     row.strm_target = resolve_strm_target_if_applicable(file).await;
-    row.chapters = extract_sanitized_chapters(source).unwrap_or_else(|| json!([]));
+    row.chapters = extract_sanitized_chapters(source)?.unwrap_or_else(|| json!([]));
     row.path = Some(path.to_owned());
     row.run_time_ticks = media.run_time_ticks;
     row.video_codec = media.video_codec;
@@ -179,6 +184,7 @@ pub(super) async fn fill_file_fields(
     row.size = media.size;
     row.media_sources = media.sources;
     row.media_streams = media.streams;
+    Ok(())
 }
 
 pub(super) fn media_info_for_insert(
@@ -244,36 +250,23 @@ pub(super) async fn resolve_strm_target_if_applicable(target_path: &Path) -> Opt
     })
 }
 
-pub(super) async fn import_media_info(
-    state: &MigrationService,
-    source_item: &Value,
-    target_id: i64,
-    mappings: &[PathMapping],
-) -> AppResult<()> {
-    let Some(info) = prepare_media_info(source_item, Some(target_id), mappings) else {
-        tracing::debug!(
-            item_id = %target_id,
-            item_name = %string_field(source_item, "Name").unwrap_or_default(),
-            "Skipping incomplete Emby media info"
-        );
-        return Ok(());
-    };
-    items::update_media_info(
-        &state.db,
-        target_id,
-        &info.sources,
-        &info.streams,
-        info.video_codec.as_deref(),
-        info.audio_codec.as_deref(),
-        info.width,
-        info.height,
-        info.average_frame_rate,
-        info.container.as_deref(),
-        info.size,
-        info.run_time_ticks,
-    )
-    .await
-    .map_err(Into::into)
+impl From<PreparedMediaInfo> for emby_core::media_info::ProbedMediaFields {
+    fn from(info: PreparedMediaInfo) -> Self {
+        Self {
+            media_sources: info.sources,
+            media_streams: info.streams,
+            video_codec: info.video_codec,
+            audio_codec: info.audio_codec,
+            width: info.width,
+            height: info.height,
+            frame_rate: info.average_frame_rate,
+            container: info.container,
+            size: info.size,
+            run_time_ticks: info.run_time_ticks,
+            bitrate: None,
+            has_av_stream: true,
+        }
+    }
 }
 
 /// Emby can return a structurally non-empty `MediaSources` array before it has
@@ -317,6 +310,32 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chapter_offsets_roundtrip_through_the_existing_dto() {
+        let source = |ticks: Value| {
+            json!({"Chapters":[
+                {"StartPositionTicks":0}, {"StartPositionTicks":ticks}
+            ]})
+        };
+        let chapters = extract_sanitized_chapters(&source(json!("9000000000")))
+            .unwrap()
+            .unwrap();
+        let decoded: Vec<emby_dto::media_source::ChapterInfo> =
+            serde_json::from_value(chapters).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[1].start_position_ticks, 9_000_000_000);
+        for bad in [
+            json!(""),
+            json!("-1"),
+            json!("1.5"),
+            json!("1e3"),
+            json!("9223372036854775808"),
+            json!(null),
+        ] {
+            assert!(extract_sanitized_chapters(&source(bad)).is_err());
+        }
+    }
 
     #[test]
     fn ungrouped_import_keeps_only_the_current_files_streams() {

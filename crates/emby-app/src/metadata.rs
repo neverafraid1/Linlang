@@ -2,7 +2,7 @@ pub mod manual;
 use std::collections::HashMap;
 
 use emby_db::models::{EntityScrapeState, MediaItemRow};
-use emby_db::repo::items::{self, ItemQuery};
+use emby_db::repo::items::{self, ItemQuery, MediaItemFields};
 use emby_db::repo::scrape_tracking::MetadataIssue;
 use emby_dto::admin::{
     MetadataIssueFilter, MetadataIssueItem, MetadataIssuePage, MetadataIssueQuery,
@@ -58,6 +58,12 @@ fn issue_query(q: MetadataIssueQuery) -> AppResult<ItemQuery> {
         name_contains: q.search_term.filter(|term| !term.trim().is_empty()),
         genres: names(q.genres),
         studios: names(q.studios),
+        fields: MediaItemFields {
+            overview: true,
+            provider_ids: true,
+            locked_fields: true,
+            ..MediaItemFields::BASIC
+        },
         collapse_media_versions: true,
         sort_by: Some("SortName".into()),
         start_index: i64::from(q.start_index.unwrap_or_default()),
@@ -156,4 +162,22 @@ pub async fn retry_failed(
     Ok(MetadataRetryResult {
         enqueued_count: service.retry_failed(library_id, status).await?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_filters_do_not_load_taxonomy_credits_or_playback_data() -> AppResult<()> {
+        let query = issue_query(MetadataIssueQuery {
+            genres: Some("Drama".into()),
+            studios: Some("Studio".into()),
+            ..Default::default()
+        })?;
+        let fields = query.fields;
+        assert!(!fields.genres && !fields.studios && !fields.people);
+        assert!(!fields.media_sources && !fields.media_streams && !fields.chapters);
+        Ok(())
+    }
 }

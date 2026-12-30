@@ -42,13 +42,7 @@ impl DirectLinkService {
         DirectLinkConfig::validate_patch(&patch)?;
         let _guard = self.policy_updates.lock().await;
         let next = settings::update_locked(pool, DIRECT_LINK_SETTING_KEY, |stored| {
-            let next = self.merge_stored(stored, patch)?;
-            let serialized = serde_json::to_string(&next).map_err(|error| {
-                PlaybackError::InternalError(format!(
-                    "Failed to serialize direct-link config: {error}"
-                ))
-            })?;
-            Ok::<_, PlaybackError>((Some(serialized), next))
+            self.merge_stored(stored, patch)
         })
         .await
         .map_err(|error| match error {
@@ -61,7 +55,9 @@ impl DirectLinkService {
             }
             other => other,
         })?;
-        self.apply_config(next);
+        if self.load_failure().is_some() || self.config() != next {
+            self.apply_config(next);
+        }
         Ok(self.config_view())
     }
 
@@ -69,18 +65,31 @@ impl DirectLinkService {
         &self,
         stored: Option<&str>,
         patch: UpdateDirectLinkConfigPayload,
-    ) -> PlaybackResult<DirectLinkConfig> {
+    ) -> PlaybackResult<(Option<String>, DirectLinkConfig)> {
         let current = match stored.map(DirectLinkConfig::parse_json_str).transpose() {
-            Ok(config) => config.unwrap_or_default(),
+            Ok(config) => config,
             Err(_) => {
                 self.mark_load_failed(DirectLinkLoadFailure::MalformedJson);
                 if !DirectLinkConfig::is_full_replacement(&patch) {
                     return Err(PlaybackError::DirectLinkUnavailable);
                 }
-                DirectLinkConfig::default()
+                None
             }
         };
-        current.merge_update(patch)
+        let next = match current {
+            Some(config) => {
+                let next = config.merge_update(patch)?;
+                if next == config {
+                    return Ok((None, next));
+                }
+                next
+            }
+            None => DirectLinkConfig::default().merge_update(patch)?,
+        };
+        let serialized = serde_json::to_string(&next).map_err(|error| {
+            PlaybackError::InternalError(format!("Failed to serialize direct-link config: {error}"))
+        })?;
+        Ok((Some(serialized), next))
     }
 }
 
@@ -149,7 +158,17 @@ mod tests {
             }),
             Err(PlaybackError::DirectLinkUnavailable)
         ));
-        assert!(merge(fresh)?.enabled);
+        let (encoded, saved) = merge(fresh)?;
+        assert!(saved.enabled);
+        assert!(encoded.is_some());
+        let (unchanged, _) = service.merge_stored(
+            encoded.as_deref(),
+            UpdateDirectLinkConfigPayload {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )?;
+        assert!(unchanged.is_none());
         assert!(matches!(
             merge(UpdateDirectLinkConfigPayload {
                 enabled: Some(false),

@@ -150,13 +150,12 @@ struct UnwatchedBatchItem {
 pub(in crate::repo) async fn unwatched_tx(
     tx: &DatabaseTransaction,
     user_id: Uuid,
-    mut updates: Vec<&RemoteUnwatchedUpdate>,
+    updates: Vec<&RemoteUnwatchedUpdate>,
 ) -> DbResult<usize> {
     if updates.is_empty() {
         return Ok(0);
     }
 
-    updates.sort_by_key(|u| u.expected_content_id);
     let items: Vec<UnwatchedBatchItem> = updates
         .into_iter()
         .map(|u| UnwatchedBatchItem {

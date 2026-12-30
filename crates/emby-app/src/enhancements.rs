@@ -37,6 +37,7 @@ use emby_core::{
     library_options::library_option_bool,
     settings::{EnhancementConfig, MediaInfoPersistMode},
 };
+use emby_db::repo::libraries::{self, LibraryOptionsRow};
 use emby_dto::admin::{
     BackgroundTriggerResponse, EnhancementGlobalConfig, EnhancementsPayload,
     LibraryEnhancementEntry, LibraryEnhancementPatch, MediaInfoPersistMode as PersistModeDto,
@@ -98,7 +99,7 @@ fn validate_thumbnail_interval(key: &str, seconds: Option<i64>) -> AppResult<()>
     }
 }
 
-fn build_library_entry(lib: &emby_db::models::LibraryRow) -> AppResult<LibraryEnhancementEntry> {
+fn build_library_entry(lib: &LibraryOptionsRow) -> AppResult<LibraryEnhancementEntry> {
     let opts = &lib.options;
     validate_library_enhancements(opts).map_err(|error| {
         AppError::InternalError(format!(
@@ -125,7 +126,7 @@ fn build_library_entry(lib: &emby_db::models::LibraryRow) -> AppResult<LibraryEn
 }
 
 fn patch_library_options(
-    library: &emby_db::models::LibraryRow,
+    library: &LibraryOptionsRow,
     current: &LibraryEnhancementEntry,
     patch: LibraryEnhancementPatch,
 ) -> AppResult<Value> {
@@ -192,10 +193,9 @@ pub async fn load_enhancements_payload(state: &Enhancements) -> AppResult<Enhanc
     let pool = &state.db;
     let raw = emby_db::repo::settings::get(pool, ENHANCEMENTS_SETTING_KEY).await?;
     let global = parse_global(raw.as_deref())?;
-    let libs = emby_db::repo::libraries::get_all(pool).await?;
-    let libraries = libs
+    let libraries = libraries::physical_options(pool)
+        .await?
         .iter()
-        .filter(|lib| !lib.is_virtual())
         .map(build_library_entry)
         .collect::<AppResult<_>>()?;
     Ok(EnhancementsPayload {
@@ -262,7 +262,7 @@ pub async fn apply_enhancements_update(
     state
         .jobs
         .run_owned(async move {
-            use emby_db::repo::{libraries, settings};
+            use emby_db::repo::settings;
             let state = &owner;
             let _config_guard = state.runtime_config.lock_updates().await;
             let tx = emby_db::begin_tx(&state.db).await?;
@@ -282,24 +282,23 @@ pub async fn apply_enhancements_update(
 
             // The response lists all physical libraries. Reuse these exact rows as
             // the precondition for a single batch update and validate before commit.
-            let rows = libraries::get_all_tx(&tx).await?;
+            let rows =
+                libraries::options_for_patch_tx(&tx, patches.keys().copied().collect()).await?;
             let mut entries = Vec::with_capacity(rows.len());
             let mut updates = Vec::with_capacity(patches.len());
             for mut row in rows {
-                if row.is_virtual() {
-                    if patches.contains_key(&row.id) {
-                        return Err(AppError::ValidationError(
-                            "虚拟媒体库不支持媒体增强扫描配置".into(),
-                        ));
-                    }
-                    continue;
+                if row.kind != "physical" {
+                    return Err(AppError::ValidationError(
+                        "虚拟媒体库不支持媒体增强扫描配置".into(),
+                    ));
                 }
                 let mut entry = build_library_entry(&row)?;
                 if let Some(patch) = patches.remove(&row.id) {
                     let options = patch_library_options(&row, &entry, patch)?;
-                    if options != row.options {
-                        let original = std::mem::replace(&mut row.options, options);
-                        entry = build_library_entry(&row)?;
+                    let original = std::mem::replace(&mut row.options, options);
+                    let updated = build_library_entry(&row)?;
+                    if updated != entry {
+                        entry = updated;
                         updates.push((row.id, original, row.options));
                     }
                 }

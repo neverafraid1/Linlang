@@ -344,6 +344,12 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
         .unwrap();
     assert_eq!(enh_patch_resp.status(), 400);
 
+    crate::common::set_artwork(
+        &pool,
+        seed_movie_id,
+        &[("Primary", "preview-tag"), ("Logo", "unused-logo")],
+    )
+    .await;
     // 8. Preview matches seeded movie
     let preview_resp = app
         .post_auth("/Linlang/VirtualLibraries/Preview", &admin_token)
@@ -368,6 +374,7 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
     );
     assert_eq!(preview_body["Items"][0]["Type"], "Movie");
     assert_eq!(preview_body["Items"][0]["RunTimeMinutes"], 100);
+    assert_eq!(preview_body["Items"][0]["PrimaryImageTag"], "preview-tag");
 
     // A count-only preview keeps its total. An unknown source must never
     // broaden the preview to all libraries.
@@ -395,28 +402,42 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
 
     // 9. Update virtual library
     let updated_name = format!("SmartCrudUpdated_{suffix}");
-    let update_resp = put_auth(
-        &app,
-        &format!("/Linlang/VirtualLibraries/{vlib_id}"),
-        &admin_token,
-    )
-    .json(&json!({
-        "Name": updated_name,
-        "CollectionType": "mixed",
-        "Config": {
-            "SourceLibraryIds": [phys_id_str],
-            "MinCommunityRating": 8.5,
-            "MaxItems": 12
-        }
-    }))
-    .send()
-    .await
-    .unwrap();
+    let update = async || {
+        put_auth(
+            &app,
+            &format!("/Linlang/VirtualLibraries/{vlib_id}"),
+            &admin_token,
+        )
+        .json(&json!({
+            "Name": updated_name,
+            "CollectionType": "mixed",
+            "Config": {
+                "SourceLibraryIds": [phys_id_str],
+                "MinCommunityRating": 8.5,
+                "MaxItems": 12
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+    };
+    let update_resp = update().await;
     assert_eq!(update_resp.status(), 200);
     let updated_body: Value = update_resp.json().await.unwrap();
     assert_eq!(updated_body["Name"], updated_name);
     assert_eq!(updated_body["CollectionType"], "mixed");
     assert_eq!(updated_body["Config"]["MaxItems"], 12);
+
+    let version = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM libraries WHERE id=$1")
+            .bind(vlib_id)
+            .fetch_one(&pool)
+    };
+    let saved = version().await.unwrap();
+    let epoch = app.state.media_cache.media_read_cache_epoch();
+    assert_eq!(update().await.status(), 200);
+    assert_eq!(version().await.unwrap(), saved);
+    assert_eq!(app.state.media_cache.media_read_cache_epoch(), epoch);
 
     // 10. Delete virtual library
     let del_resp = app
@@ -429,14 +450,13 @@ async fn virtual_library_admin_crud_templates_preview_and_guards() {
         .unwrap();
     assert_eq!(del_resp.status(), 204);
 
-    let list_after: Value = app
+    let list_after = app
         .get_auth("/Linlang/VirtualLibraries", &admin_token)
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(list_after.status(), 200);
+    let list_after: Value = list_after.json().await.unwrap();
     assert!(
         !list_after["Items"]
             .as_array()
@@ -1504,8 +1524,12 @@ async fn virtual_library_people_filter_scoped_discovery_and_next_up() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
-    let app = TestApp::spawn().await;
-    let pool = test_pool().await;
+    // This case deliberately corrupts a rule. The global list must fail closed
+    // here, without affecting another test's concurrent list request.
+    crate::common::with_isolated_app(check_smart_rule_crud).await;
+}
+
+async fn check_smart_rule_crud(app: TestApp, pool: sqlx::PgPool) {
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
 
     let (admin_id, admin_token, _) = app
@@ -1606,6 +1630,7 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
         .unwrap();
     assert_eq!(parent.overview.as_deref(), Some("智能合集简介"));
     assert!(parent.is_locked);
+    assert_eq!(parent.date_modified, parent.created_at);
     assert!(
         created["LastSyncedAt"]
             .as_str()
@@ -1689,6 +1714,12 @@ async fn smart_rule_collection_crud_sync_boxset_visibility_and_mode_switch() {
     )
     .await
     .unwrap();
+    let damaged_list = app
+        .get_auth("/Linlang/VirtualLibraries", &admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(damaged_list.status(), 500);
     let rejected = app
         .post_auth(
             &format!("/Linlang/VirtualLibraries/{col_id}/Sync"),
@@ -2102,6 +2133,21 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     .unwrap();
 
     // 1. Adopt static_col_id in-place with ExternalIds rule (preserving existing Overview when omitted)
+    // With a future baseline, each parent rewrite advances NEXT_MODIFIED by exactly 1µs.
+    let baseline: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE collections SET date_modified = '2100-01-01 00:00:00+00' WHERE id = $1 RETURNING date_modified",
+    )
+    .bind(static_col_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let modified = || {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT date_modified FROM collections WHERE id = $1",
+        )
+        .bind(static_col_id)
+        .fetch_one(&pool)
+    };
     let adopted_name = format!("迪士尼智能接管_{suffix}");
     let adopt_resp = app
         .post_auth("/Linlang/VirtualLibraries", &admin_token)
@@ -2126,6 +2172,10 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     assert_eq!(adopted_dto["Id"], static_col_id.to_string());
     assert_eq!(adopted_dto["Overview"], "原始导入合集简介");
     assert_eq!(adopted_dto["MatchedCount"], 2);
+    assert_eq!(
+        modified().await.unwrap(),
+        baseline + chrono::Duration::microseconds(1)
+    );
     let managed: Value = app
         .get_auth(
             &format!("/Users/{admin_id}/Items/{static_col_id}"),
@@ -2199,6 +2249,69 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
         .expect("top-level boxsets view must appear in /Users/{uid}/Views when collections exist");
     let boxsets_view_id = boxsets_view["Id"].as_str().unwrap();
 
+    let path = format!("/Users/{member_id}/Views/DisplayPreferences");
+    let order = json!([movie_lib.to_string(), boxsets_view_id, tv_lib.to_string()]);
+    let prefs = json!({"OrderedViews": order, "DisplayOrder": order});
+    let save = async || {
+        let response = app
+            .post_auth(&path, &member_token)
+            .json(&prefs)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+    };
+    save().await;
+    let preference_row = async || {
+        sqlx::query_as::<_, (Value, String)>(
+            "SELECT configuration, xmin::text FROM users WHERE id = $1",
+        )
+        .bind(member_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let original = preference_row().await;
+    let before = app.state.media_cache.user_media_read_cache_epoch(member_id);
+    save().await;
+    assert_eq!(preference_row().await, original);
+    assert_eq!(
+        app.state.media_cache.user_media_read_cache_epoch(member_id),
+        before
+    );
+    let saved: Value = app
+        .get_auth(&path, &member_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["OrderedViews"], order);
+    assert_eq!(saved["DisplayOrder"], order);
+
+    let set_config = async |config: Value| {
+        sqlx::query("UPDATE users SET configuration = $2 WHERE id = $1")
+            .bind(member_id)
+            .bind(config)
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    let mut damaged = original.0.clone();
+    damaged["OrderedViews"] = json!([movie_lib, "broken"]);
+    set_config(damaged).await;
+    let before = preference_row().await;
+    for request in [
+        app.get_auth(&path, &member_token),
+        app.get_auth(&format!("/Users/{member_id}/Views"), &member_token),
+        app.post_auth(&path, &member_token).json(&prefs),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 500);
+    }
+    assert_eq!(preference_row().await, before);
+    set_config(original.0).await;
+
     let boxsets_children: Value = app
         .get_auth(
             &format!("/Users/{member_id}/Items?ParentId={boxsets_view_id}"),
@@ -2221,6 +2334,27 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
             .all(|item| item.get("ChildCount").is_none()),
         "Default browse without Fields=ChildCount omits ChildCount on BoxSet cards"
     );
+
+    for option in ["EnableImages=false", "ImageTypeLimit=0"] {
+        let page: Value = app
+            .get_auth(
+                &format!("/Users/{member_id}/Items?ParentId={boxsets_view_id}&{option}&Fields=LockData,ChildCount"),
+                &member_token,
+            )
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(item_ids_from_envelope(&page), boxsets_ids);
+        for card in page["Items"].as_array().unwrap() {
+            assert!(card["ChildCount"].is_number());
+            if option == "EnableImages=false" {
+                assert!(card.get("ImageTags").is_none());
+                assert!(card.get("BackdropImageTags").is_none());
+            } else {
+                assert_eq!(card["ImageTags"], json!({}));
+                assert_eq!(card["BackdropImageTags"], json!([]));
+            }
+            assert_ne!(card["LockData"], false);
+        }
+    }
 
     // Real third-party client (CapyPlayer/Infuse) & WebUI MediaPage parameter matrix
     // against `CollectionType == "boxsets"` parent view:
@@ -2361,6 +2495,34 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
         .await
         .unwrap();
     assert_eq!(item_ids_from_envelope(&played_top1), vec![m1_id]);
+
+    // Renaming and replacing members publishes one revision. A repeat changes neither.
+    for _ in 0..2 {
+        let edited: Value = put_auth(
+            &app,
+            &format!("/Linlang/VirtualLibraries/{static_col_id}"),
+            &admin_token,
+        )
+        .json(&json!({
+            "Name": format!("单片合集_{suffix}"),
+            "CollectionType": "movies",
+            "OutputMode": "collection",
+            "Config": {"SourceLibraryIds":[movie_lib.to_string()], "MaxItems":1}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(edited["MatchedCount"], 1);
+        assert_eq!(
+            modified().await.unwrap(),
+            baseline + chrono::Duration::microseconds(2)
+        );
+    }
 
     // Cleanup
     let _ = app

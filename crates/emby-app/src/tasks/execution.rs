@@ -119,28 +119,26 @@ async fn run_refresh_external_lists_task(
     if *cancel_rx.borrow() {
         return Ok(());
     }
-    match crate::smart_collections::refresh_all_smart_collections(
+    let refreshed = crate::smart_collections::refresh_all_smart_collections(
         &state.db,
         &state.library.media_cache,
+        Some(&cancel_rx),
     )
     .await
-    {
-        Ok(refreshed) if refreshed > 0 => {
-            info!(
-                refreshed,
-                "Finished scheduled rule-based smart collection refresh"
-            );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            warn!(%error, "Failed to refresh rule-based smart collections during scheduled task");
-        }
+    .map_err(|error| format!("Failed to refresh smart collections: {error}"))?;
+    if *cancel_rx.borrow() {
+        return Ok(());
     }
-    if succeeded > 0 || failed > 0 {
-        info!(succeeded, failed, "Finished scheduled external list sync");
+    if succeeded > 0 || failed > 0 || refreshed > 0 {
+        info!(
+            succeeded,
+            failed, refreshed, "Finished scheduled list and collection refresh"
+        );
     }
-    if succeeded == 0 && failed > 0 {
-        return Err(format!("Failed to sync all {failed} due external list(s)"));
+    if failed > 0 {
+        return Err(format!(
+            "External list refresh failed for {failed} list(s), {succeeded} succeeded"
+        ));
     }
     Ok(())
 }

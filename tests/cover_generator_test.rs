@@ -270,15 +270,16 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
             "compact",
         ),
     ] {
+        let request = json!({
+            "TargetKey": target_key,
+            "Template": template,
+            "FontScale": font_scale,
+            "OutputFormat": "jpeg",
+            "SaveConfig": true
+        });
         let gen_resp = app
             .post_auth("/Linlang/CoverGenerator/Generate", &admin_token)
-            .json(&json!({
-                "TargetKey": target_key,
-                "Template": template,
-                "FontScale": font_scale,
-                "OutputFormat": "jpeg",
-                "SaveConfig": true
-            }))
+            .json(&request)
             .send()
             .await
             .unwrap();
@@ -289,6 +290,38 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
         assert_eq!(gen_body["Height"], expected_dims.1);
         let image_tag = gen_body["ImageTag"].as_str().unwrap().to_string();
         assert!(!image_tag.is_empty());
+        if item_id == phys_lib {
+            let cover =
+                || emby_db::repo::images::get_owner_image(&pool, "Library", phys_lib, "Primary", 0);
+            let original = cover().await.unwrap().unwrap();
+            for repair in [false, true] {
+                if repair {
+                    tokio::fs::remove_file(&original.path).await.unwrap();
+                }
+                let repeated = app
+                    .post_auth("/Linlang/CoverGenerator/Generate", &admin_token)
+                    .json(&request)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(repeated.status(), 200);
+                let current = cover().await.unwrap().unwrap();
+                assert_eq!(current.tag, image_tag);
+                assert_eq!(current.id != original.id, repair);
+            }
+            // The missing-file observation belongs to the row before the repair.
+            assert_eq!(
+                emby_db::repo::images::delete_missing_file_records(
+                    &pool,
+                    "Library",
+                    phys_lib,
+                    [(original.id, original.path)]
+                )
+                .await
+                .unwrap(),
+                0
+            );
+        }
 
         // Verify standard Emby Primary image endpoint serves our generated cover.
         let served = app
@@ -343,6 +376,129 @@ async fn cover_generator_config_preview_and_generate_for_physical_virtual_and_co
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn collection_cover_pages_preserve_rank_pins_and_seed() -> anyhow::Result<()> {
+    use emby_app::cover_generator::{
+        CoverSelectionMode, collect_target_posters, resolve_target_descriptor,
+    };
+    use emby_db::repo::{collections, images, items};
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let dir = tempfile::tempdir()?;
+    let library = insert_test_library(&pool, &Uuid::new_v4().to_string(), "movies").await;
+    let mut versions = Vec::new();
+    let start = chrono::Utc::now() - chrono::Duration::hours(1);
+    for i in 0..32 {
+        let mut movie = empty_media_insert(format!("Cover {i}"), "Movie", library);
+        movie.date_created = start + chrono::Duration::seconds(i);
+        movie.community_rating = match i {
+            25 | 28..=30 => Some(10.0),
+            27 => None,
+            31 => Some(9.0),
+            _ => Some(8.0),
+        };
+        versions.push(items::insert(&pool, &movie).await?);
+    }
+    let collection =
+        collections::insert_with_items(&pool, &Uuid::new_v4().to_string(), None, &versions, false)
+            .await?;
+    let entities = items::entity_ids_for_versions(&pool, &versions).await?;
+    let entity = |i: usize| entities[&versions[i]];
+    // The reader returns bytes to the renderer. Distinct one-byte files
+    // identify each slot, and missing files 1..=24 force a second page.
+    for i in 0..32 {
+        if i == 30 {
+            continue;
+        }
+        let mut slots = vec![("Primary", 0, i as u8)];
+        if matches!(i, 0 | 26) {
+            slots.push(("Backdrop", 0, 100 + i as u8));
+        } else if i == 29 {
+            slots = vec![("Backdrop", 1, 129)];
+        }
+        for (kind, index, byte) in slots {
+            let path = dir.path().join(byte.to_string());
+            if !(1..=24).contains(&i) {
+                tokio::fs::write(&path, [byte]).await?;
+            }
+            let tag = if i == 28 { "" } else { "poster" };
+            images::upsert_owner_image(
+                &pool,
+                "Entity",
+                entity(i),
+                kind,
+                index,
+                path.to_str().unwrap(),
+                tag,
+                None,
+                None,
+                1,
+                "jpg",
+            )
+            .await?;
+        }
+    }
+    let excluded = [versions[25]];
+    let page = collections::cover_entity_ids(
+        &pool,
+        collection,
+        &excluded,
+        collections::CoverOrder::Rating,
+        0,
+        3,
+    )
+    .await?;
+    assert_eq!(page, [Some(entity(31)), Some(entity(0)), Some(entity(1))]);
+    let pool_ids = collections::cover_entity_ids(
+        &pool,
+        collection,
+        &excluded,
+        collections::CoverOrder::Membership,
+        0,
+        3,
+    )
+    .await?;
+    assert_eq!(pool_ids.len(), 31);
+    assert_eq!(pool_ids.iter().filter(|slot| slot.is_none()).count(), 2);
+    let store = app.state.image_store();
+    let target = resolve_target_descriptor(&store, &format!("collection:{collection}")).await?;
+    // Fix the mixed seed independently of the database's generated ID.
+    let seed = 43 ^ (collection as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let select = async |mode, pins: &[i64], hero| {
+        collect_target_posters(&store, &target, mode, pins, &excluded, hero, seed, 4)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.bytes[0])
+            .collect::<Vec<_>>()
+    };
+    // Pinned backdrop wins once. The later page must prefer 26's primary.
+    assert_eq!(
+        select(CoverSelectionMode::TopRated, &[versions[0]], true).await,
+        [100, 31, 26, 27]
+    );
+    // A full set of pins with unreadable files still needs ranked candidates.
+    assert_eq!(
+        select(CoverSelectionMode::TopRated, &versions[..4], false).await,
+        [0, 31, 26, 27]
+    );
+    assert_eq!(
+        select(CoverSelectionMode::RecentlyAdded, &[], false).await,
+        [31, 27, 26, 0]
+    );
+    // The untagged primary and both members without a usable slot must
+    // retain their original positions in the seeded shuffle input.
+    assert_eq!(
+        select(CoverSelectionMode::Random, &[], false).await,
+        [26, 28, 0, 31]
+    );
+    collections::delete(&pool, collection).await?;
+    emby_db::repo::libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn cover_generator_batch_respects_manual_covers_and_exclusions() {
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
@@ -390,6 +546,49 @@ async fn cover_generator_batch_respects_manual_covers_and_exclusions() {
         .await
         .unwrap();
     assert_eq!(exclude_resp.status(), 200);
+
+    // A targeted batch should neither enumerate the catalog nor load library roots.
+    // Use one fresh connection so only the batch's prepared statements are observed.
+    let mut scoped = app.state.clone();
+    scoped.db = crate::common::test_pool_with_size(1).await;
+    let images = scoped.image_store();
+    let batch = async |keys| {
+        emby_app::cover_generator::generate_batch_covers(&images, Some(keys), false, None, None)
+            .await
+            .unwrap()
+    };
+    assert!(batch(Vec::new()).await.results.is_empty());
+    let missing = format!("collection:{}", i64::MAX);
+    let selected = batch(vec![
+        excluded_key.clone(),
+        manual_key.clone(),
+        format!("library:0{manual_lib}"),
+        missing.clone(),
+    ])
+    .await;
+    assert_eq!(selected.failed, 1);
+    assert_eq!(selected.results.len(), 3);
+    assert_eq!(selected.results[0].target_key, missing);
+    assert_eq!(selected.results[1].target_key, excluded_key);
+    assert_eq!(selected.results[2].target_key, manual_key);
+    let reads: Vec<String> = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements
+           WHERE (statement LIKE 'SELECT % FROM "libraries"%' OR statement LIKE 'SELECT % FROM "collections"%')
+             AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    )
+    .fetch_all(&scoped.db)
+    .await
+    .unwrap();
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    for read in reads {
+        assert!(read.contains("WHERE") && read.contains("ANY("), "{read}");
+        if read.contains(r#"FROM "libraries""#) {
+            assert!(
+                !read.contains("options") && !read.contains("paths"),
+                "{read}"
+            );
+        }
+    }
 
     // Pre-generate regen_lib so it starts with IsGeneratedCover=true.
     let regen_init = app
@@ -737,6 +936,39 @@ async fn cover_generator_requires_admin_and_rejects_bad_font_uploads() {
         assert_eq!(del_again.status(), 404);
     }
 
-    let _ = emby_db::repo::users::delete(&pool, admin_id).await;
-    let _ = emby_db::repo::users::delete(&pool, member_id).await;
+    // The shared boxsets cover only needs policy data for active accounts.
+    use emby_db::repo::users;
+    let policies = crate::common::test_pool_with_size(1).await;
+    let mut policy = users::get_policy(&pool, member_id).await.unwrap().unwrap();
+    policy["BlockedTags"] = json!([suffix]);
+    users::update_policy(&pool, member_id, &policy)
+        .await
+        .unwrap();
+    assert!(
+        users::list_active_policies(&policies)
+            .await
+            .unwrap()
+            .contains(&policy)
+    );
+    policy["IsDisabled"] = json!(true);
+    users::update_policy(&pool, member_id, &policy)
+        .await
+        .unwrap();
+    let active = users::list_active_policies(&policies).await.unwrap();
+    assert!(!active.contains(&policy));
+    let reads: Vec<String> = sqlx::query_scalar(
+        r#"SELECT statement FROM pg_prepared_statements
+           WHERE statement LIKE 'SELECT % FROM "users" WHERE%'
+             AND statement NOT LIKE '%pg_prepared_statements%'"#,
+    )
+    .fetch_all(&policies)
+    .await
+    .unwrap();
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    assert!(reads[0].contains("policy"));
+    for unused in ["password_hash", "configuration", "name", "ORDER BY"] {
+        assert!(!reads[0].contains(unused), "{reads:?}");
+    }
+    let _ = users::delete(&pool, admin_id).await;
+    let _ = users::delete(&pool, member_id).await;
 }

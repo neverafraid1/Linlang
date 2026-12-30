@@ -169,17 +169,43 @@ fn filtered_users(filter: &UserFilter) -> sea_orm::Select<Users> {
     query
 }
 
-pub async fn get_public(pool: &PgPool) -> DbResult<Vec<UserRow>> {
-    let rows = filtered_users(&UserFilter {
+query_result! {
+    /// Public sign-in tiles need the presence of a password, never its hash,
+    /// the account configuration or its policy document.
+    pub struct PublicUser {
+        pub id: Uuid,
+        pub name: String,
+        pub has_password: bool,
+        pub created_at: chrono::DateTime<Utc>,
+        pub last_login_at: Option<chrono::DateTime<Utc>>,
+        pub last_activity_at: Option<chrono::DateTime<Utc>>,
+    }
+
+    #[derive(Debug, FromQueryResult)]
+    struct PublicUserPartial;
+}
+
+pub async fn get_public(pool: &PgPool) -> DbResult<Vec<PublicUser>> {
+    filtered_users(&UserFilter {
         is_disabled: Some(false),
         is_hidden: Some(false),
         ..Default::default()
     })
+    .select_only()
+    .columns([
+        Column::Id,
+        Column::Name,
+        Column::CreatedAt,
+        Column::LastLoginAt,
+        Column::LastActivityAt,
+    ])
+    .column_as(Column::PasswordHash.ne(""), "has_password")
     .order_by_asc(Column::Name)
+    .into_model::<PublicUserPartial>()
     .all(&orm_db(pool))
     .await
-    .map_err(orm_err)?;
-    Ok(rows.into_iter().map(model_to_row).collect())
+    .map(|rows| rows.into_iter().map(Into::into).collect())
+    .map_err(orm_err)
 }
 
 pub async fn query(pool: &PgPool, filter: &UserFilter) -> DbResult<super::PagedResult<UserRow>> {
@@ -383,22 +409,35 @@ pub async fn create_with_optional_playstate_copy(
     configuration: &JsonValue,
     copy_playstate_from: Option<Uuid>,
 ) -> DbResult<UserRow> {
-    let db = orm_db(pool);
-    let insert = Users::insert(new_user(name, password_hash, policy, configuration));
-    let Some(source_user_id) = copy_playstate_from else {
-        return insert
-            .exec_with_returning(&db)
-            .await
-            .map(model_to_row)
-            .map_err(|err| user_write_error(err, Some(name)));
-    };
-    let tx = db.begin().await.map_err(orm_err)?;
-    let row = insert
-        .exec_with_returning(&tx)
+    let tx = crate::begin_tx(pool).await?;
+    let row = create_tx(
+        &tx,
+        name,
+        password_hash,
+        policy,
+        configuration,
+        copy_playstate_from,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn create_tx(
+    tx: &crate::DbTransaction,
+    name: &str,
+    password_hash: &str,
+    policy: &JsonValue,
+    configuration: &JsonValue,
+    copy_playstate_from: Option<Uuid>,
+) -> DbResult<UserRow> {
+    let row = Users::insert(new_user(name, password_hash, policy, configuration))
+        .exec_with_returning(tx.conn())
         .await
         .map_err(|err| user_write_error(err, Some(name)))?;
-    super::playstate::copy::copy_tx(&tx, source_user_id, row.id).await?;
-    tx.commit().await.map_err(orm_err)?;
+    if let Some(source_user_id) = copy_playstate_from {
+        super::playstate::copy::copy_tx(tx.conn(), source_user_id, row.id).await?;
+    }
     Ok(model_to_row(row))
 }
 
@@ -408,35 +447,35 @@ pub struct PasswordChange {
 }
 
 pub async fn update_password(pool: &PgPool, id: Uuid, password_hash: &str) -> DbResult<()> {
-    change_password(pool, id, None, password_hash, None).await?;
-    Ok(())
+    let tx = crate::begin_tx(pool).await?;
+    change_password_tx(&tx, id, None, password_hash, None).await?;
+    tx.commit().await
 }
 
 /// Verify the password snapshot in the write itself, then revoke every
 /// affected session before committing the credential change.
-pub async fn change_password(
-    pool: &PgPool,
+pub async fn change_password_tx(
+    tx: &crate::DbTransaction,
     id: Uuid,
     expected_hash: Option<&str>,
     password_hash: &str,
     keep_session_id: Option<&str>,
 ) -> DbResult<PasswordChange> {
-    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let reset_removed = remove_account_reset(&tx, id).await?;
+    let tx = tx.conn();
+    let reset_removed = remove_account_reset(tx, id).await?;
     let mut update = Users::update_many()
         .col_expr(Column::PasswordHash, Expr::val(password_hash.to_owned()))
         .filter(Column::Id.eq(id));
     if let Some(expected) = expected_hash {
         update = update.filter(Column::PasswordHash.eq(expected));
     }
-    let changed = update.exec(&tx).await.map_err(orm_err)?;
+    let changed = update.exec(tx).await.map_err(orm_err)?;
     if changed.rows_affected != 1 {
         return Err(crate::DbError::Conflict(
             "User or credentials changed during password update".into(),
         ));
     }
-    let revoked = super::sessions::revoke_user_tx(&tx, id, keep_session_id, None).await?;
-    tx.commit().await.map_err(orm_err)?;
+    let revoked = super::sessions::revoke_user_tx(tx, id, keep_session_id, None).await?;
     Ok(PasswordChange {
         revoked,
         reset_removed,
@@ -444,7 +483,8 @@ pub async fn change_password(
 }
 
 pub enum UpdateUserPolicyResult {
-    Updated(UserRow),
+    Updated { name: String },
+    Unchanged,
     NotFound,
     LastActiveAdmin,
 }
@@ -467,12 +507,15 @@ async fn begin_admin_transaction(pool: &PgPool) -> DbResult<DatabaseTransaction>
     Ok(tx)
 }
 
-async fn locked_user_policy(tx: &DatabaseTransaction, id: Uuid) -> DbResult<Option<JsonValue>> {
+// Policy changes and deletion must identify the same owner in their
+// administrator check, activity log and webhook even after a rename.
+async fn locked_user_profile(
+    tx: &DatabaseTransaction,
+    id: Uuid,
+) -> DbResult<Option<UserAccessProfileQueryRow>> {
     Users::find_by_id(id)
-        .select_only()
-        .column(Column::Policy)
         .lock_exclusive()
-        .into_tuple::<JsonValue>()
+        .into_partial_model::<UserAccessProfileQueryRow>()
         .one(tx)
         .await
         .map_err(orm_err)
@@ -487,50 +530,56 @@ async fn has_other_active_admin(
     tx: &DatabaseTransaction,
     excluded_user_id: Uuid,
 ) -> DbResult<bool> {
-    let count = Users::find()
+    Users::find()
         .filter(Column::Id.ne(excluded_user_id))
         .filter(active_user())
         .filter(Expr::cust("policy->'IsAdministrator' = 'true'::jsonb"))
-        .count(tx)
+        .exists(tx)
         .await
-        .map_err(orm_err)?;
-    Ok(count > 0)
+        .map_err(orm_err)
 }
 
-/// The returned policy is also the sole input to session revocation. A
-/// caller cannot disable an account without revoking all of its sessions.
+/// The same policy drives both persistence and session revocation.
 pub async fn update_policy(
     pool: &PgPool,
     id: Uuid,
     policy: &JsonValue,
 ) -> DbResult<UpdateUserPolicyResult> {
-    let tx = begin_admin_transaction(pool).await?;
-    let Some(current) = locked_user_policy(&tx, id).await? else {
-        tx.rollback().await.map_err(orm_err)?;
+    let tx = crate::begin_tx(pool).await?;
+    let result = update_policy_tx(&tx, id, policy).await?;
+    tx.commit().await?;
+    Ok(result)
+}
+
+pub async fn update_policy_tx(
+    tx: &crate::DbTransaction,
+    id: Uuid,
+    policy: &JsonValue,
+) -> DbResult<UpdateUserPolicyResult> {
+    let tx = tx.conn();
+    super::lock_int_advisory_orm(tx, INITIAL_ADMIN_LOCK_ID).await?;
+    let Some(current) = locked_user_profile(tx, id).await? else {
         return Ok(UpdateUserPolicyResult::NotFound);
     };
-    if user_is_active_admin(&current)
+    if &current.policy == policy {
+        return Ok(UpdateUserPolicyResult::Unchanged);
+    }
+    if user_is_active_admin(&current.policy)
         && !user_is_active_admin(policy)
-        && !has_other_active_admin(&tx, id).await?
+        && !has_other_active_admin(tx, id).await?
     {
-        tx.rollback().await.map_err(orm_err)?;
         return Ok(UpdateUserPolicyResult::LastActiveAdmin);
     }
-    let row = Users::update_many()
+    Users::update_many()
         .filter(Column::Id.eq(id))
         .col_expr(Column::Policy, Expr::val(policy.clone()))
-        .exec_with_returning(&tx)
+        .exec(tx)
         .await
-        .map_err(|err| user_write_error(err, None))?
-        .into_iter()
-        .next()
-        .map(model_to_row)
-        .ok_or_else(|| crate::DbError::NotFound(format!("User {id}")))?;
-    if row.is_disabled {
-        super::sessions::revoke_user_tx(&tx, id, None, None).await?;
-    } else if row.policy.get("EnableAllDevices") == Some(&JsonValue::Bool(false)) {
-        let allowed: Vec<String> = row
-            .policy
+        .map_err(|err| user_write_error(err, None))?;
+    if policy_is_disabled_flag(policy) {
+        super::sessions::revoke_user_tx(tx, id, None, None).await?;
+    } else if policy.get("EnableAllDevices") == Some(&JsonValue::Bool(false)) {
+        let allowed: Vec<String> = policy
             .get("EnabledDevices")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
@@ -538,10 +587,9 @@ pub async fn update_policy(
                 crate::DbError::ValidationError(format!("Invalid EnabledDevices: {error}"))
             })?
             .unwrap_or_default();
-        super::sessions::revoke_user_tx(&tx, id, None, Some(&allowed)).await?;
+        super::sessions::revoke_user_tx(tx, id, None, Some(&allowed)).await?;
     }
-    tx.commit().await.map_err(orm_err)?;
-    Ok(UpdateUserPolicyResult::Updated(row))
+    Ok(UpdateUserPolicyResult::Updated { name: current.name })
 }
 
 /// Read only the configuration document, never credentials or policy.
@@ -556,6 +604,30 @@ pub async fn configuration(pool: &PgPool, id: Uuid) -> DbResult<JsonValue> {
         .ok_or_else(|| crate::DbError::NotFound(format!("User {id} not found")))
 }
 
+/// Fetch a single client record. SQL NULL means the key is absent, while
+/// JSON null is an explicit value. A missing account is a separate error.
+pub async fn configuration_entry(
+    pool: &PgPool,
+    id: Uuid,
+    section: &str,
+    key: &str,
+) -> DbResult<Option<JsonValue>> {
+    Users::find_by_id(id)
+        .select_only()
+        .column_as(
+            Expr::cust_with_values(
+                "configuration -> $1::text -> $2::text",
+                [section.to_owned(), key.to_owned()],
+            ),
+            "entry",
+        )
+        .into_tuple::<Option<JsonValue>>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| crate::DbError::NotFound(format!("User {id} not found")))
+}
+
 pub enum SettingChange {
     Link(JsonValue),
     Unlink,
@@ -563,28 +635,44 @@ pub enum SettingChange {
 }
 
 /// These independent field edits can be applied to the current document
-/// directly. No application read, row lock or explicit transaction is needed.
+/// directly. Only a skipped write needs to disambiguate a missing account.
 pub async fn change_setting(pool: &PgPool, id: Uuid, change: SettingChange) -> DbResult<()> {
-    let update = match change {
-        SettingChange::Link(link) => Expr::cust_with_values(
-            "configuration || $1::jsonb",
-            [serde_json::json!({"ConnectLink":link})],
+    let (update, changed) = match change {
+        SettingChange::Link(link) => (
+            Expr::cust_with_values(
+                "configuration || $1::jsonb",
+                [serde_json::json!({"ConnectLink":link})],
+            ),
+            Expr::cust_with_values(
+                "(configuration->'ConnectLink') IS DISTINCT FROM $1::jsonb",
+                [link],
+            ),
         ),
-        SettingChange::Unlink => {
-            Expr::cust("configuration - ARRAY['ConnectLink','ConnectUserId','ConnectUserName']")
-        }
-        SettingChange::SetTyped(key, value) => Expr::cust_with_values(
-            "jsonb_set(configuration, '{TypedSettings}', COALESCE(configuration->'TypedSettings', '{}'::jsonb) || $1::jsonb)",
-            [serde_json::json!({(key):value})],
+        SettingChange::Unlink => (
+            Expr::cust("configuration - ARRAY['ConnectLink','ConnectUserId','ConnectUserName']"),
+            Expr::cust(
+                "jsonb_exists_any(configuration, ARRAY['ConnectLink','ConnectUserId','ConnectUserName'])",
+            ),
+        ),
+        SettingChange::SetTyped(key, value) => (
+            Expr::cust_with_values(
+                "jsonb_set(configuration, '{TypedSettings}', COALESCE(configuration->'TypedSettings', '{}'::jsonb) || $1::jsonb)",
+                [serde_json::json!({(key.clone()):value})],
+            ),
+            Expr::cust_with_values(
+                "(configuration->'TypedSettings'->$1::text) IS DISTINCT FROM $2::jsonb",
+                [key.into(), sea_orm::Value::from(value)],
+            ),
         ),
     };
     let result = Users::update_many()
         .filter(Column::Id.eq(id))
+        .filter(changed)
         .col_expr(Column::Configuration, update)
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    if result.rows_affected == 0 {
+    if result.rows_affected == 0 && !exists(pool, id).await? {
         return Err(crate::DbError::NotFound(format!("User {id} not found")));
     }
     Ok(())
@@ -596,46 +684,62 @@ pub async fn update_configuration_with<F>(pool: &PgPool, id: Uuid, mutate: F) ->
 where
     F: FnOnce(&mut JsonValue) -> DbResult<()>,
 {
-    update_name_and_configuration_with(pool, id, None, mutate).await
+    Ok(matches!(
+        update_name_and_configuration_with(pool, id, None, mutate).await?,
+        ConfigurationWrite::Changed | ConfigurationWrite::Unchanged
+    ))
 }
 
-/// Atomically update a user's optional display name and configuration under a
-/// `FOR UPDATE` row lock. Returns `Ok(false)` if the user does not exist.
+pub enum ConfigurationWrite {
+    Missing,
+    Unchanged,
+    Changed,
+}
+
+/// Compare against the same locked snapshot used to apply the patch. An
+/// unchanged configuration is still a successful edit of an existing user.
 pub async fn update_name_and_configuration_with<F>(
     pool: &PgPool,
     id: Uuid,
     name: Option<&str>,
     mutate: F,
-) -> DbResult<bool>
+) -> DbResult<ConfigurationWrite>
 where
     F: FnOnce(&mut JsonValue) -> DbResult<()>,
 {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let Some(mut configuration) = Users::find_by_id(id)
+    let Some((current_name, current)) = Users::find_by_id(id)
         .select_only()
-        .column(Column::Configuration)
+        .columns([Column::Name, Column::Configuration])
         .lock_exclusive()
-        .into_tuple::<JsonValue>()
+        .into_tuple::<(String, JsonValue)>()
         .one(&tx)
         .await
         .map_err(orm_err)?
     else {
         tx.rollback().await.map_err(orm_err)?;
-        return Ok(false);
+        return Ok(ConfigurationWrite::Missing);
     };
+    let mut configuration = current.clone();
     mutate(&mut configuration)?;
-    let mut update = Users::update_many()
-        .filter(Column::Id.eq(id))
-        .col_expr(Column::Configuration, Expr::val(configuration));
+    let name = name.filter(|n| *n != current_name);
+    if name.is_none() && configuration == current {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(ConfigurationWrite::Unchanged);
+    }
+    let mut update = Users::update_many().filter(Column::Id.eq(id));
+    if configuration != current {
+        update = update.col_expr(Column::Configuration, Expr::val(configuration));
+    }
     if let Some(name) = name {
         update = update.col_expr(Column::Name, Expr::val(name.to_owned()));
     }
-    let updated = update
+    update
         .exec(&tx)
         .await
         .map_err(|err| user_write_error(err, name))?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(updated.rows_affected == 1)
+    Ok(ConfigurationWrite::Changed)
 }
 
 /// Reload the verified account under the first lock in the login transaction.
@@ -722,27 +826,17 @@ pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<Vec<String>> {
 
 /// Atomically delete a user and its polymorphic `images` rows while refusing to
 /// remove the server's last remaining active administrator.
-pub async fn delete_guarded(pool: &PgPool, id: Uuid) -> DbResult<DeleteUserResult> {
-    let tx = begin_admin_transaction(pool).await?;
-    let reset_removed = remove_account_reset(&tx, id).await?;
-    // Read the name under the existing account lock. Activity and webhook
-    // consumers must identify the row deleted, even after a concurrent rename.
-    let Some(user) = Users::find_by_id(id)
-        .lock_exclusive()
-        .into_partial_model::<UserAccessProfileQueryRow>()
-        .one(&tx)
-        .await
-        .map_err(orm_err)?
-    else {
-        tx.rollback().await.map_err(orm_err)?;
+pub async fn delete_guarded_tx(tx: &crate::DbTransaction, id: Uuid) -> DbResult<DeleteUserResult> {
+    let tx = tx.conn();
+    super::lock_int_advisory_orm(tx, INITIAL_ADMIN_LOCK_ID).await?;
+    let reset_removed = remove_account_reset(tx, id).await?;
+    let Some(user) = locked_user_profile(tx, id).await? else {
         return Ok(DeleteUserResult::NotFound);
     };
-    if user_is_active_admin(&user.policy) && !has_other_active_admin(&tx, id).await? {
-        tx.rollback().await.map_err(orm_err)?;
+    if user_is_active_admin(&user.policy) && !has_other_active_admin(tx, id).await? {
         return Ok(DeleteUserResult::LastActiveAdmin);
     }
-    let removed_images = delete_user_and_images_in_tx(&tx, id, true).await?;
-    tx.commit().await.map_err(orm_err)?;
+    let removed_images = delete_user_and_images_in_tx(tx, id, true).await?;
     Ok(DeleteUserResult::Deleted {
         name: user.name,
         images: removed_images,
@@ -778,6 +872,17 @@ pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> 
         .column(Column::Policy)
         .into_tuple::<JsonValue>()
         .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn list_active_policies(pool: &PgPool) -> DbResult<Vec<JsonValue>> {
+    Users::find()
+        .select_only()
+        .column(Column::Policy)
+        .filter(active_user())
+        .into_tuple::<JsonValue>()
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)
 }

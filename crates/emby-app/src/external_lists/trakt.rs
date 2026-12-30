@@ -306,11 +306,41 @@ async fn send_trakt_list_get(
         })
 }
 
-fn parse_trakt_pagination_page_count(headers: &reqwest::header::HeaderMap) -> Option<u32> {
+fn trakt_page_header(
+    headers: &reqwest::header::HeaderMap,
+    key: &str,
+) -> Result<Option<u32>, SyncStepError> {
     headers
-        .get("x-pagination-page-count")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u32>().ok())
+        .get(key)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| {
+                    SyncStepError::Failed(AppError::BadGateway(format!("Trakt 榜单 {key} 无效")))
+                })
+        })
+        .transpose()
+}
+
+fn trakt_has_next_page(
+    page: u32,
+    total_pages: Option<u32>,
+    raw_count: usize,
+) -> Result<bool, String> {
+    let Some(pages) = total_pages else {
+        return Ok(raw_count >= TRAKT_PAGE_LIMIT);
+    };
+    if (page > 1 && page > pages) || (pages == 0 && raw_count > 0) {
+        return Err("Trakt 榜单响应超出来源声明的页数".into());
+    }
+    if raw_count == 0 && pages > 1 {
+        return Err(format!(
+            "Trakt 榜单第 {page} 页为空，与来源声明的 {pages} 页不符"
+        ));
+    }
+    Ok(page < pages)
 }
 
 fn parse_trakt_year(obj: &Map<String, Value>) -> Option<i32> {
@@ -337,7 +367,6 @@ fn extract_trakt_media_object(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase());
             match item_type.as_deref() {
-                Some("person") => None,
                 Some("movie") => Some(("Movie", obj.get("movie")?.as_object()?)),
                 Some("show" | "season" | "episode") => {
                     Some(("Series", obj.get("show")?.as_object()?))
@@ -372,11 +401,7 @@ fn extract_trakt_media_object(
 fn parse_trakt_media_object(
     media_type: &'static str,
     media_obj: &Map<String, Value>,
-    collection_type: &str,
 ) -> Option<UpsertExternalListItem> {
-    if !matches_collection_type(media_type, collection_type) {
-        return None;
-    }
     let title =
         non_empty_str(media_obj.get("title")).or_else(|| non_empty_str(media_obj.get("name")))?;
     let original_title = non_empty_str(media_obj.get("original_title"))
@@ -415,13 +440,24 @@ pub fn parse_trakt_list_page(
         return Err("Trakt 榜单 JSON 顶层结构不是数组".into());
     };
     let raw_count = arr.len();
-    let parsed: Vec<UpsertExternalListItem> = arr
-        .iter()
-        .filter_map(|elem| {
-            let (media_type, media_obj) = extract_trakt_media_object(elem, kind)?;
-            parse_trakt_media_object(media_type, media_obj, collection_type)
-        })
-        .collect();
+    let mut parsed = Vec::with_capacity(raw_count);
+    for (index, elem) in arr.iter().enumerate() {
+        if kind == TraktEndpointKind::ListItems
+            && elem
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("person"))
+            && elem.get("person").is_some_and(Value::is_object)
+        {
+            continue;
+        }
+        let item = extract_trakt_media_object(elem, kind)
+            .and_then(|(media_type, obj)| parse_trakt_media_object(media_type, obj))
+            .ok_or_else(|| format!("Trakt 榜单第 {} 条记录无效", index + 1))?;
+        if matches_collection_type(&item.media_type, collection_type) {
+            parsed.push(item);
+        }
+    }
     Ok((parsed, raw_count))
 }
 
@@ -433,7 +469,9 @@ pub(super) fn parse_trakt_list_json(
     max_items: Option<i32>,
 ) -> Result<Vec<UpsertExternalListItem>, String> {
     let (parsed, _) = parse_trakt_list_page(body, kind, collection_type)?;
-    Ok(deduplicate_and_cap_items(parsed, max_items))
+    let mut collector = DedupItemCollector::new(max_items);
+    collector.push_all(parsed);
+    Ok(collector.finish())
 }
 
 pub(super) async fn fetch_trakt_list_items(
@@ -454,6 +492,7 @@ pub(super) async fn fetch_trakt_list_items(
         .map_err(SyncStepError::Failed)?;
 
     let mut collector = DedupItemCollector::new(list.max_items);
+    let mut total_pages = None;
     for page in 1..=MAX_TRAKT_PAGES {
         if is_cancelled(cancel_rx) {
             return Err(SyncStepError::Cancelled);
@@ -485,18 +524,31 @@ pub(super) async fn fetch_trakt_list_items(
             };
             return Err(SyncStepError::Failed(err));
         }
-        let total_pages = parse_trakt_pagination_page_count(response.headers());
+        let headers = response.headers();
+        if trakt_page_header(headers, "x-pagination-page")?.is_some_and(|n| n != page) {
+            return Err(SyncStepError::Failed(AppError::BadGateway(format!(
+                "Trakt 榜单响应与请求的第 {page} 页不符"
+            ))));
+        }
+        if let Some(pages) = trakt_page_header(headers, "x-pagination-page-count")? {
+            if total_pages.is_some_and(|n| n != pages) {
+                return Err(SyncStepError::Failed(AppError::BadGateway(
+                    "Trakt 榜单总页数在抓取期间发生变化".into(),
+                )));
+            }
+            total_pages = Some(pages);
+        }
         let body = read_response_text_limited(response, "Trakt 榜单")
             .await
             .map_err(SyncStepError::Failed)?;
         let (page_items, raw_count) = parse_trakt_list_page(&body, kind, &list.collection_type)
             .map_err(AppError::BadGateway)
             .map_err(SyncStepError::Failed)?;
+        let has_next = trakt_has_next_page(page, total_pages, raw_count)
+            .map_err(AppError::BadGateway)
+            .map_err(SyncStepError::Failed)?;
         collector.push_all(page_items);
-        if collector.is_full()
-            || raw_count < TRAKT_PAGE_LIMIT
-            || total_pages.is_some_and(|count| page >= count)
-        {
+        if collector.is_full() || !has_next {
             break;
         }
     }
@@ -508,6 +560,20 @@ pub(super) async fn fetch_trakt_list_items(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn explicit_page_count_overrides_short_trakt_pages_but_rejects_missing_rows() {
+        assert!(trakt_has_next_page(1, Some(2), 1).unwrap());
+        assert!(!trakt_has_next_page(2, Some(2), TRAKT_PAGE_LIMIT).unwrap());
+        assert!(trakt_has_next_page(1, Some(2), 0).is_err());
+        assert!(trakt_has_next_page(2, Some(2), 0).is_err());
+        assert!(trakt_has_next_page(2, Some(1), 0).is_err());
+        assert!(trakt_has_next_page(1, Some(0), 1).is_err());
+        assert!(!trakt_has_next_page(1, Some(0), 0).unwrap());
+        assert!(!trakt_has_next_page(1, Some(1), 0).unwrap());
+        assert!(!trakt_has_next_page(1, None, 1).unwrap());
+        assert!(trakt_has_next_page(1, None, TRAKT_PAGE_LIMIT).unwrap());
+    }
 
     #[test]
     fn normalize_trakt_list_source_supports_urls_slugs_charts_and_rejects_invalid() {

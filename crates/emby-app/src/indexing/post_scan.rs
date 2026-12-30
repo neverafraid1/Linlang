@@ -45,12 +45,13 @@ trait MediaPhaseOps: Send + Sync + 'static {
     fn preload(
         &self,
         batch: &[QueuedMetadataItem],
-    ) -> impl std::future::Future<Output = HashMap<i64, Self::Row>> + Send;
+        phase: MediaPhase,
+    ) -> impl std::future::Future<Output = anyhow::Result<HashMap<i64, Self::Row>>> + Send;
 
     fn run_phase1_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<Self::Row>,
+        preloaded_row: Self::Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static;
 
     fn on_phase1_complete(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
@@ -58,7 +59,7 @@ trait MediaPhaseOps: Send + Sync + 'static {
     fn run_phase2_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<Self::Row>,
+        preloaded_row: Self::Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static;
 }
 
@@ -74,10 +75,39 @@ async fn run_media_phase<O: MediaPhaseOps>(
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     phase: MediaPhase,
 ) -> anyhow::Result<()> {
-    let limit = concurrency.clamp(1, 16);
-    // Batch-load rows in chunks of 256 to eliminate per-item
-    // `get_by_id` round trips while keeping the live task set bounded.
     let mut processing_tasks = JoinSet::new();
+    let mut result = schedule_media_phase(
+        ops,
+        media_items,
+        spool,
+        concurrency,
+        cancel_rx,
+        phase,
+        &mut processing_tasks,
+    )
+    .await;
+    // Even a failed batch or spool read must leave earlier writes owned by
+    // their tasks until completion. Dropping the JoinSet would abort them.
+    while let Some(joined) = processing_tasks.join_next().await {
+        if let Err(error) = joined
+            && result.is_ok()
+        {
+            result = Err(error.into());
+        }
+    }
+    result
+}
+
+async fn schedule_media_phase<O: MediaPhaseOps>(
+    ops: &Arc<O>,
+    media_items: &[QueuedMetadataItem],
+    spool: Option<&mut tokio::fs::File>,
+    concurrency: usize,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+    phase: MediaPhase,
+    processing_tasks: &mut JoinSet<()>,
+) -> anyhow::Result<()> {
+    let limit = concurrency.clamp(1, 16);
     let mut pending_batch: Vec<QueuedMetadataItem> = Vec::with_capacity(POST_SCAN_LOAD_CHUNK);
     let mut spool_lines = spool.map(|file| BufReader::new(file).lines());
     // Filter before cloning and loading rows. A probe-only rescan must
@@ -111,17 +141,26 @@ async fn run_media_phase<O: MediaPhaseOps>(
         if pending_batch.is_empty() || media_phase_cancelled(cancel_rx) {
             break;
         }
-        let mut preloaded = ops.preload(&pending_batch).await;
+        let mut preloaded = ops.preload(&pending_batch, phase).await?;
         for queued in pending_batch.drain(..) {
             if media_phase_cancelled(cancel_rx) {
                 break;
             }
             while processing_tasks.len() >= limit {
-                if let Some(Err(error)) = processing_tasks.join_next().await {
-                    warn!("Background library processing task failed: {error}");
+                if let Some(result) = processing_tasks.join_next().await {
+                    result?;
                 }
             }
-            let row = preloaded.remove(&queued.id);
+            if media_phase_cancelled(cancel_rx) {
+                break;
+            }
+            let Some(row) = preloaded.remove(&queued.id) else {
+                debug!(
+                    item_id = queued.id,
+                    "Skipping missing or merged version after batch load"
+                );
+                continue;
+            };
             match phase {
                 MediaPhase::Metadata => {
                     processing_tasks.spawn(Arc::clone(ops).run_phase1_item(queued, row));
@@ -130,11 +169,6 @@ async fn run_media_phase<O: MediaPhaseOps>(
                     processing_tasks.spawn(Arc::clone(ops).run_phase2_item(queued, row));
                 }
             }
-        }
-    }
-    while let Some(result) = processing_tasks.join_next().await {
-        if let Err(error) = result {
-            warn!("Background library processing task failed: {error}");
         }
     }
     Ok(())
@@ -260,13 +294,11 @@ impl LibraryScan {
         changes: ScanChanges,
         work: Option<MetadataWork>,
     ) -> anyhow::Result<HashSet<PathBuf>> {
-        let had_catalog_changes =
-            changes.inserted > 0 || changes.removed_count > 0 || changes.updated_count > 0;
         let Some(work) = work else {
             if !self.is_incremental_scan || !changes.touched_series_ids.is_empty() {
                 self.detect_markers(&changes.touched_series_ids).await;
             }
-            if had_catalog_changes {
+            if changes.has_catalog_changes() {
                 self.refresh_smart_collections().await;
             }
             return Ok(HashSet::new());
@@ -301,6 +333,7 @@ impl LibraryScan {
         if let Err(error) = crate::smart_collections::refresh_all_smart_collections(
             &self.state.db,
             &self.state.media_cache,
+            self.cancel_rx.as_ref(),
         )
         .await
         {
@@ -330,17 +363,32 @@ impl LibraryScan {
 impl MediaPhaseOps for PostScan {
     type Row = MediaItemRow;
 
-    fn preload(
+    async fn preload(
         &self,
         batch: &[QueuedMetadataItem],
-    ) -> impl std::future::Future<Output = HashMap<i64, Self::Row>> + Send {
-        PostScan::preload(self, batch)
+        phase: MediaPhase,
+    ) -> anyhow::Result<HashMap<i64, Self::Row>> {
+        // Scraping reloads canonical metadata under its own ownership.
+        // The queue needs the current path, plus streams only when probing.
+        let fields = items::MediaItemFields {
+            images: false,
+            media_streams: matches!(phase, MediaPhase::Probe),
+            ..items::MediaItemFields::BASIC
+        };
+        let ids: Vec<i64> = batch.iter().map(|item| item.id).collect();
+        Ok(
+            items::get_by_ids_projected(&self.scan.state.db, &ids, fields)
+                .await?
+                .into_iter()
+                .map(|row| (row.id, row))
+                .collect(),
+        )
     }
 
     fn run_phase1_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<Self::Row>,
+        preloaded_row: Self::Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         PostScan::scrape_and_notify_item(self, queued, preloaded_row)
     }
@@ -352,7 +400,7 @@ impl MediaPhaseOps for PostScan {
     fn run_phase2_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<Self::Row>,
+        preloaded_row: Self::Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         PostScan::probe_and_maybe_notify_item(self, queued, preloaded_row)
     }
@@ -406,8 +454,19 @@ impl PostScan {
             tracking.deferred_edits = local_edits;
             tracking.scrape_guard = Some(guard);
         }
-        self.process_hierarchy(&work.hierarchy_items).await;
-        let media_result = self.process_media(work.media_items, work.spool).await;
+        let media_result = async {
+            if self.scan.refresh_metadata {
+                run_hierarchy_phases(
+                    self,
+                    &work.hierarchy_items,
+                    self.scan.enhancements.metadata_scrape_concurrency,
+                    cancel_rx.as_ref(),
+                )
+                .await?;
+            }
+            self.process_media(work.media_items, work.spool).await
+        }
+        .await;
         self.release_scrape_guard();
         media_result?;
         if self.metadata_updated.swap(false, Ordering::AcqRel) {
@@ -427,34 +486,6 @@ impl PostScan {
             warn!("Post-scan video preview extraction failed: {error:#}");
         }
         Ok(())
-    }
-
-    async fn preload(&self, batch: &[QueuedMetadataItem]) -> HashMap<i64, MediaItemRow> {
-        let ids: Vec<i64> = batch.iter().map(|item| item.id).collect();
-        items::get_by_ids(&self.scan.state.db, &ids)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| (row.id, row))
-            .collect()
-    }
-
-    async fn process_hierarchy(self: &Arc<Self>, hierarchy_items: &[QueuedMetadataItem]) {
-        if !self.scan.refresh_metadata || hierarchy_items.is_empty() {
-            return;
-        }
-        // Resolve Series provider IDs concurrently first, await the phase barrier,
-        // and then resolve Season items concurrently.
-        if let Err(error) = run_hierarchy_phases(
-            self,
-            hierarchy_items,
-            self.scan.enhancements.metadata_scrape_concurrency,
-            self.scan.cancel_rx.as_ref(),
-        )
-        .await
-        {
-            warn!("Hierarchy metadata processing failed: {error}");
-        }
     }
 
     async fn process_media(
@@ -477,39 +508,15 @@ impl PostScan {
         .await
     }
 
-    async fn load_item_row(
-        &self,
-        item_id: i64,
-        preloaded_row: Option<MediaItemRow>,
-    ) -> Option<MediaItemRow> {
-        match preloaded_row {
-            Some(row) => Some(row),
-            None => match items::get_by_id(&self.scan.state.db, item_id).await {
-                Ok(Some(row)) => Some(row),
-                Ok(None) => {
-                    warn!("Skipping background processing for missing item {item_id}");
-                    None
-                }
-                Err(error) => {
-                    warn!("Cannot load item {item_id} for background processing: {error}");
-                    None
-                }
-            },
-        }
-    }
-
     async fn scrape_and_notify_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<MediaItemRow>,
+        stored_row: MediaItemRow,
     ) {
         let cancel_rx = &self.scan.cancel_rx;
         if scan_is_cancelled(cancel_rx) {
             return;
         }
-        let Some(stored_row) = self.load_item_row(queued.id, preloaded_row).await else {
-            return;
-        };
         self.scrape_item(&queued, &stored_row).await;
         if !scan_is_cancelled(cancel_rx) && queued.is_new {
             self.notify_new_item(queued.id, &queued.item_type).await;
@@ -519,15 +526,12 @@ impl PostScan {
     async fn probe_and_maybe_notify_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Option<MediaItemRow>,
+        stored_row: MediaItemRow,
     ) {
         let cancel_rx = &self.scan.cancel_rx;
         if scan_is_cancelled(cancel_rx) {
             return;
         }
-        let Some(stored_row) = self.load_item_row(queued.id, preloaded_row).await else {
-            return;
-        };
         self.probe_item(&queued, &stored_row).await;
         if !self.scan.refresh_metadata && !scan_is_cancelled(cancel_rx) && queued.is_new {
             self.notify_new_item(queued.id, &queued.item_type).await;
@@ -874,7 +878,7 @@ mod tests {
         max_probe_concurrency: AtomicUsize,
         scrape_barrier: Option<Arc<Barrier>>,
         probe_gate: Arc<DynamicGate>,
-        probe_delay: Duration,
+        fail_preload: Option<usize>,
         cancel_on_first_scrape: Option<watch::Sender<bool>>,
     }
 
@@ -908,7 +912,7 @@ mod tests {
                 max_probe_concurrency: AtomicUsize::new(0),
                 scrape_barrier: None,
                 probe_gate: Arc::new(DynamicGate::new(1)),
-                probe_delay: Duration::ZERO,
+                fail_preload: None,
                 cancel_on_first_scrape: None,
             }
         }
@@ -937,11 +941,15 @@ mod tests {
     impl MediaPhaseOps for MockPostScan {
         type Row = MockRow;
 
-        fn preload(
+        async fn preload(
             &self,
             batch: &[QueuedMetadataItem],
-        ) -> impl std::future::Future<Output = HashMap<i64, Self::Row>> + Send {
-            self.preload_calls.fetch_add(1, Ordering::Relaxed);
+            _phase: MediaPhase,
+        ) -> anyhow::Result<HashMap<i64, Self::Row>> {
+            let batch_no = self.preload_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.fail_preload == Some(batch_no) {
+                anyhow::bail!("preload failed");
+            }
             let rows = self.rows.lock().unwrap();
             let snapshot = batch
                 .iter()
@@ -957,13 +965,13 @@ mod tests {
                     })
                 })
                 .collect();
-            async move { snapshot }
+            Ok(snapshot)
         }
 
         async fn run_phase1_item(
             self: Arc<Self>,
             queued: QueuedMetadataItem,
-            _preloaded_row: Option<Self::Row>,
+            _preloaded_row: Self::Row,
         ) {
             let active = self.active_scrapes.fetch_add(1, Ordering::AcqRel) + 1;
             self.max_scrape_concurrency
@@ -995,18 +1003,16 @@ mod tests {
         async fn run_phase2_item(
             self: Arc<Self>,
             queued: QueuedMetadataItem,
-            preloaded_row: Option<Self::Row>,
+            preloaded_row: Self::Row,
         ) {
             let _permit = self.probe_gate.acquire().await;
             let active = self.active_probes.fetch_add(1, Ordering::AcqRel) + 1;
             self.max_probe_concurrency
                 .fetch_max(active, Ordering::AcqRel);
-            if !self.probe_delay.is_zero() {
-                tokio::time::sleep(self.probe_delay).await;
-            }
-            if let Some(row) = preloaded_row {
-                self.probed_saw_scraped.lock().unwrap().push(row.scraped);
-            }
+            self.probed_saw_scraped
+                .lock()
+                .unwrap()
+                .push(preloaded_row.scraped);
             self.probed_ids.lock().unwrap().push(queued.id);
             self.timeline.lock().unwrap().push("probe");
             if !self.refresh_metadata {
@@ -1024,6 +1030,34 @@ mod tests {
             is_new,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn batch_load_skips_removed_rows_and_drains_started_work_on_error() {
+        let mut mock = MockPostScan::new(true, &[(1, 100)], &[]);
+        mock.fail_preload = Some(2);
+        let ops = Arc::new(mock);
+        // Only the first ID still exists. The second batch fails before
+        // the first worker can run on this current-thread runtime.
+        let items: Vec<_> = (1..=POST_SCAN_LOAD_CHUNK as i64 + 1)
+            .map(|id| queued_episode(id, false))
+            .collect();
+        let result = run_two_phase_media(
+            &ops,
+            &items,
+            None,
+            MediaPipelineConfig {
+                refresh_metadata: true,
+                metadata_scrape_concurrency: 2,
+                media_info_concurrency: 1,
+            },
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(ops.preload_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(*ops.scraped_ids.lock().unwrap(), [1]);
+        assert!(ops.probed_ids.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1061,7 +1095,6 @@ mod tests {
         let entities: Vec<_> = (1..=6).map(|id| (id, id * 10)).collect();
         let mut mock = MockPostScan::new(true, &entities, &[10, 20, 30, 40, 50, 60]);
         mock.scrape_barrier = Some(Arc::new(Barrier::new(3)));
-        mock.probe_delay = Duration::from_millis(5);
         let ops = Arc::new(mock);
 
         tokio::time::timeout(
@@ -1208,7 +1241,7 @@ mod tests {
         )
         .await?;
 
-        assert!(!ops.scraped_ids.lock().unwrap().is_empty());
+        assert_eq!(*ops.scraped_ids.lock().unwrap(), [1]);
         assert!(ops.probed_ids.lock().unwrap().is_empty());
         Ok(())
     }

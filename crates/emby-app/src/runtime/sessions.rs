@@ -9,6 +9,7 @@ pub(super) struct TimedSession {
 pub struct SessionRegistry {
     pub(super) sessions: Arc<DashMap<String, TimedSession>>,
     pub(super) api_key_sessions: Arc<DashMap<(String, String), TimedSession>>,
+    pub(super) token_loads: Arc<emby_core::concurrency::KeyedAsyncLocks<([u8; 32], String)>>,
 
     /// Monotonic epoch bumped at the start of any authorization or device-ban
     /// invalidation so racing cache fills never publish stale policy/device state.
@@ -46,6 +47,19 @@ pub struct SessionCache {
 pub type CachedSession = SessionCache;
 
 impl SessionRegistry {
+    pub(crate) async fn lock_token_load(
+        &self,
+        token: &str,
+        device_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.token_loads
+            .lock_owned((
+                Sha256::digest(token.as_bytes()).into(),
+                device_id.to_owned(),
+            ))
+            .await
+    }
+
     /// The database revocation may omit stale local tokens. Retain only the
     /// current user's explicitly exempted session and its socket channels.
     pub async fn evict_user_sessions_except(&self, user_id: Uuid, keep_session_id: Option<&str>) {

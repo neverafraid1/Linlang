@@ -51,11 +51,11 @@ fn imported_options_ignore_unknown_source_settings() {
 #[test]
 fn person_identity_prefers_global_provider_ids() {
     assert_eq!(
-        person_identity(&json!({ "Tmdb": "1892" }), "server", "42", "Actor"),
+        person_identity(&json!({ "Tmdb": "1892" }), "server", "42").unwrap(),
         "tmdb-person-1892"
     );
     assert_eq!(
-        person_identity(&json!({ "Tvdb": "99" }), "server", "42", "Actor"),
+        person_identity(&json!({ "Tvdb": "99" }), "server", "42").unwrap(),
         "tvdb-person-99"
     );
 }
@@ -639,6 +639,29 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
         ]
     })];
     assert_eq!(uncached_people(&items, &cache).len(), 2);
+    assert!(
+        normalized_people(&items[0], "srv-1", &cache)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        normalized_people(&json!({}), "srv-1", &cache)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        normalized_people(&json!({"People":[]}), "srv-1", &cache).unwrap(),
+        Some(json!([]))
+    );
+    let identified = json!({"People":[{"Name":"Actor","ProviderIds":{"Tmdb":"1234"}}]});
+    let actor = normalized_people(&identified, "srv-1", &cache)
+        .unwrap()
+        .unwrap();
+    assert_eq!(actor[0]["Id"], "tmdb-person-1234");
+    assert!(normalized_people(&json!({"People":[{"Name":"Actor"}]}), "srv-1", &cache).is_err());
+    for invalid in [json!(null), json!({}), json!([null]), json!([{"Id":"a"}])] {
+        assert!(normalized_people(&json!({"People":invalid}), "srv-1", &cache).is_err());
+    }
     cache.insert(
         "p1".into(),
         CachedPerson {
@@ -649,6 +672,11 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
         },
     );
     assert_eq!(uncached_people(&items, &cache).len(), 1);
+    assert!(
+        normalized_people(&items[0], "srv-1", &cache)
+            .unwrap()
+            .is_none()
+    );
     cache.insert(
         "p2".into(),
         CachedPerson {
@@ -663,7 +691,9 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
     assert!(uncached_people(&items, &cache).is_empty());
     assert!(uncached_people(&[json!({"Name": "NoPeople"})], &cache).is_empty());
 
-    let people = normalized_people(&items[0], "srv-1", &cache);
+    let people = normalized_people(&items[0], "srv-1", &cache)
+        .unwrap()
+        .unwrap();
     let arr = people.as_array().unwrap();
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["Id"], "tmdb-person-608");

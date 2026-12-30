@@ -191,6 +191,72 @@ fn parse_mdblist_json_accepts_wrapped_objects_and_reports_errors() {
 }
 
 #[test]
+fn mdblist_validates_the_snapshot_before_filtering_and_capping() {
+    for body in [
+        json!({"error":"not found","items":[]}),
+        json!({"error":{"code":401},"results":[]}),
+        json!([null]),
+        json!([{"title":"valid","id":1},{"mediatype":"movie"}]),
+        json!([{"title":"wrong type","mediatype":123}]),
+    ] {
+        assert!(
+            parse_mdblist_json(&body.to_string(), "movies", Some(1)).is_err(),
+            "{body}"
+        );
+    }
+    for body in [
+        json!([]),
+        json!({"error":false,"items":[]}),
+        json!([{"title":"Series","mediatype":"tv"}]),
+    ] {
+        assert!(
+            parse_mdblist_json(&body.to_string(), "movies", None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn tmdb_and_trakt_validate_rows_before_replacing_a_snapshot() {
+    for page in [
+        json!({"success": false, "items":[]}),
+        json!({"item_count": 1, "items":[]}),
+        json!({"item_count": 2, "items":[{"id":1,"name":"TV","media_type":"tv"}]}),
+        json!({"item_count": 1, "total_pages": 1, "items":[]}),
+        json!({"total_results": 1, "results":[]}),
+        json!({"total_pages": 2, "items":[]}),
+        json!({"items":[null]}),
+        json!({"items":[{"title":"valid"}, {"media_type":"tv"}]}),
+    ] {
+        assert!(
+            parse_tmdb_list_page(&page.to_string(), "movies", 1).is_err(),
+            "{page}"
+        );
+    }
+    assert!(parse_tmdb_list_page(r#"{"page":1,"items":[]}"#, "movies", 2).is_err());
+    let empty = parse_tmdb_list_page(r#"{"item_count":0,"items":[]}"#, "movies", 1).unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.total_pages, 1);
+    assert!(
+        parse_tmdb_list_page(r#"{"items":[]}"#, "movies", 1)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let trakt = |page| parse_trakt_list_page(page, TraktEndpointKind::ListItems, "movies");
+    assert!(trakt(r#"[{"movie":{"title":"valid"}},null]"#).is_err());
+    assert!(trakt(r#"[{"type":"show","show":{}}]"#).is_err());
+    assert!(
+        trakt(r#"[{"type":"show","show":{"title":"Series"}}]"#)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(trakt("[]").unwrap().0.is_empty());
+}
+
+#[test]
 fn parse_tmdb_list_page_parses_movies_tv_images_and_pagination() {
     let payload = json!({
         "id": "8268023",
@@ -222,7 +288,9 @@ fn parse_tmdb_list_page_parses_movies_tv_images_and_pagination() {
     })
     .to_string();
 
-    let (items, total_pages) = parse_tmdb_list_page(&payload, "mixed").unwrap();
+    let TmdbListPage {
+        items, total_pages, ..
+    } = parse_tmdb_list_page(&payload, "mixed", 1).unwrap();
     assert_eq!(total_pages, 3);
     assert_eq!(items.len(), 2);
 
@@ -258,15 +326,22 @@ fn parse_tmdb_list_page_parses_movies_tv_images_and_pagination() {
         ]
     })
     .to_string();
-    let (single_items, pages) = parse_tmdb_list_page(&single_page, "movies").unwrap();
+    let TmdbListPage {
+        items: single_items,
+        total_pages: pages,
+        ..
+    } = parse_tmdb_list_page(&single_page, "movies", 1).unwrap();
     assert_eq!(pages, 1);
     assert_eq!(single_items.len(), 1);
 
     // A large count cannot wrap while inferring the legacy page count.
     for (count, expected) in [(20, 1), (21, 2), (i64::MAX, i32::MAX)] {
-        let body =
-            json!({"item_count": count, "items": [{"media_type":"tv","name":"Series","id":42}]});
-        let (movies, pages) = parse_tmdb_list_page(&body.to_string(), "movies").unwrap();
+        let body = json!({"item_count": count, "items": vec![json!({"media_type":"tv","name":"Series","id":42}); 20]});
+        let TmdbListPage {
+            items: movies,
+            total_pages: pages,
+            ..
+        } = parse_tmdb_list_page(&body.to_string(), "movies", 1).unwrap();
         assert!(movies.is_empty());
         assert_eq!(pages, expected);
     }

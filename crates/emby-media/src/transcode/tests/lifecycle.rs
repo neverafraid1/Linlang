@@ -1,19 +1,9 @@
 use super::*;
 
-// Remain alive until the manager signals cancellation, regardless of host load.
-async fn blocking_ffmpeg(root: &std::path::Path) -> PathBuf {
-    use tokio::io::AsyncWriteExt;
-    let script = root.join("blocking-ffmpeg.sh");
-    let mut file = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o700)
-        .open(&script)
-        .await
-        .unwrap();
-    file.write_all(b"#!/bin/sh\nkill -STOP $$\n").await.unwrap();
-    file.flush().await.unwrap();
-    script
+// The fixture must be closed for writing before exec. A parallel fork can
+// inherit even a temporary writer and cause ETXTBSY on a generated script.
+fn blocking_ffmpeg() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/transcode/tests/blocking-ffmpeg.sh")
 }
 
 #[tokio::test]
@@ -23,7 +13,7 @@ async fn direct_stream_retires_completed_hls_before_device_stop() {
     let session = "shared-session";
     let device = "test-device";
     let (storage_id, completed) = completed_hls_output(&manager, session, device).await;
-    manager.ffmpeg_path = blocking_ffmpeg(&root).await;
+    manager.ffmpeg_path = blocking_ffmpeg();
     let _body = manager
         .start_stream(
             TranscodeParams::default(),
@@ -452,7 +442,7 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
     assert!(!reused.hardware);
 
     // A cancelled child must NOT set `exit_failed` (only unexpected non-zero exits do).
-    let cancel_manager = TranscodeManager::new(blocking_ffmpeg(&root).await, &root);
+    let cancel_manager = TranscodeManager::new(blocking_ffmpeg(), &root);
     let mut stream = cancel_manager
         .start_stream(
             TranscodeParams::default(),
@@ -478,7 +468,7 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
 async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
     let root = std::env::temp_dir().join(format!("linlang-ps-owner-{}", Uuid::new_v4()));
     tokio::fs::create_dir_all(&root).await.unwrap();
-    let manager = TranscodeManager::new(blocking_ffmpeg(&root).await, &root);
+    let manager = TranscodeManager::new(blocking_ffmpeg(), &root);
     let user_a = Uuid::new_v4();
     let user_b = Uuid::new_v4();
 

@@ -36,41 +36,15 @@ pub fn project_items_with_image_options(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> Vec<Value> {
-    project_values(
-        items
-            .into_iter()
-            .map(|item| (serde_json::to_value(item).unwrap_or_default(), projection)),
-        fields,
-        enable_images,
-        enable_image_types,
-        image_type_limit,
-    )
-}
-
-type AllowedKeys = HashMap<(ItemProjection, String, bool), HashSet<&'static str>>;
-
-pub fn project_values(
-    items: impl Iterator<Item = (Value, ItemProjection)>,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
-) -> Vec<Value> {
-    let fields = requested_fields(fields);
-    let requested = parse_requested_image_types(enable_image_types);
-    let mut cache = AllowedKeys::new();
     items
-        .map(|(item, projection)| {
-            project_value_with_cache(
-                item,
-                projection,
-                &fields,
-                enable_images,
-                requested.as_ref(),
-                image_type_limit,
-                &mut cache,
-            )
-        })
+        .into_iter()
+        .map(item_projector(
+            projection,
+            fields,
+            enable_images,
+            enable_image_types,
+            image_type_limit,
+        ))
         .collect()
 }
 
@@ -91,55 +65,62 @@ pub fn project_item_dto_with_image_options(
     enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
 ) -> Value {
-    let mut allowed_cache: AllowedKeys = HashMap::new();
-    project_value_with_cache(
-        serde_json::to_value(item).unwrap_or_default(),
+    let mut project = item_projector(
         projection,
-        &requested_fields(fields),
+        fields,
         enable_images,
-        parse_requested_image_types(enable_image_types).as_ref(),
+        enable_image_types,
         image_type_limit,
-        &mut allowed_cache,
-    )
+    );
+    project(item)
 }
 
-fn project_value_with_cache(
-    item: Value,
+/// Prepare the field set and image options once for the whole page.
+pub fn item_projector(
     projection: ItemProjection,
-    fields: &HashSet<String>,
+    fields: Option<&str>,
     enable_images: Option<bool>,
-    requested_image_types: Option<&HashSet<String>>,
+    enable_image_types: Option<&str>,
     image_type_limit: Option<i32>,
-    allowed_cache: &mut AllowedKeys,
-) -> Value {
-    let mut object = match item {
-        Value::Object(object) => object,
-        _ => Map::new(),
-    };
-    let item_type = object
-        .get("Type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    // List UserData is supplied by user-scoped enrichment. Fields must not
-    // manufacture an unplayed state when that step was disabled.
-    let include_user_data = object.get("UserData").is_some_and(|value| !value.is_null());
+) -> impl FnMut(BaseItemDto) -> Value + use<> {
+    let fields = requested_fields(fields);
+    let requested_image_types = parse_requested_image_types(enable_image_types);
     let include_images = projection.includes_images(enable_images);
-    let cache_key = (projection, item_type.clone(), include_user_data);
-    let allowed = allowed_cache.entry(cache_key).or_insert_with(|| {
-        let mut keys = keys_for_item(projection, fields, &item_type, include_user_data);
-        if !include_images {
-            remove_image_keys(&mut keys);
+    let mut allowed_cache = HashMap::new();
+    move |dto| {
+        let item = serde_json::to_value(dto).unwrap_or_default();
+        let mut object = match item {
+            Value::Object(object) => object,
+            _ => Map::new(),
+        };
+        let item_type = object
+            .get("Type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // List UserData is supplied by user-scoped enrichment. Fields must not
+        // manufacture an unplayed state when that step was disabled.
+        let include_user_data = object.get("UserData").is_some_and(|value| !value.is_null());
+        let cache_key = (item_type.clone(), include_user_data);
+        let allowed = allowed_cache.entry(cache_key).or_insert_with(|| {
+            let mut keys = keys_for_item(projection, &fields, &item_type, include_user_data);
+            if !include_images {
+                remove_image_keys(&mut keys);
+            }
+            keys
+        });
+        object.retain(|key, _| allowed.contains(key.as_str()));
+        ensure_projected_defaults(&mut object, allowed, &item_type);
+        apply_projection_overrides(&mut object, projection, &item_type);
+        if include_images && projection != ItemProjection::Detail {
+            apply_image_type_options_parsed(
+                &mut object,
+                requested_image_types.as_ref(),
+                image_type_limit,
+            );
         }
-        keys
-    });
-    object.retain(|key, _| allowed.contains(key.as_str()));
-    ensure_projected_defaults(&mut object, allowed, &item_type);
-    apply_projection_overrides(&mut object, projection, &item_type);
-    if include_images && projection != ItemProjection::Detail {
-        apply_image_type_options_parsed(&mut object, requested_image_types, image_type_limit);
+        Value::Object(object)
     }
-    Value::Object(object)
 }
 
 pub fn apply_image_options_to_values(

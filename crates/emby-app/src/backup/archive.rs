@@ -79,6 +79,9 @@ fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<
     let mut archive = tar::Archive::new(decoder);
     let mut contents = ArchiveContents::default();
     let mut parsed_manifest = None;
+    // Inspection has no staging filesystem to reject duplicate files or a
+    // file in place of an ancestor directory. Keep only normalized paths.
+    let mut inspected = Vec::new();
     let entries = archive.entries().map_err(|error| {
         AppError::ValidationError(format!("Backup is not a readable tar.gz archive: {error}"))
     })?;
@@ -113,6 +116,7 @@ fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<
         }
 
         let Some(target) = extract_to else {
+            inspected.push((path.into_owned(), entry_type.is_file()));
             continue;
         };
         let dest = target.join(path_str);
@@ -138,6 +142,17 @@ fn process_archive(file: std::fs::File, extract_to: Option<&Path>) -> AppResult<
         }
     }
     contents.finish()?;
+    // Path ordering puts each subtree immediately after its parent.
+    inspected.sort_unstable();
+    for pair in inspected.windows(2) {
+        let (first, file) = &pair[0];
+        let (next, next_file) = &pair[1];
+        if (*file && next.starts_with(first)) || (*next_file && next == first) {
+            return Err(AppError::ValidationError(
+                "Backup archive contains conflicting paths".into(),
+            ));
+        }
+    }
     ensure_no_trailing_archive_data(archive.into_inner())?;
     parsed_manifest.ok_or_else(|| AppError::ValidationError("Missing backup manifest".into()))
 }

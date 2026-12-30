@@ -12,19 +12,29 @@ const SESSION_LIMIT: usize = 256;
 struct Sample {
     ticks: i64,
     at: DateTime<Utc>,
+    sent_at: DateTime<Utc>,
+    rate: f64,
     paused: bool,
 }
 
 impl Sample {
-    fn due(&self, ticks: i64, at: DateTime<Utc>) -> bool {
-        let elapsed = at - self.at;
+    fn due(&mut self, ticks: Option<i64>, at: DateTime<Utc>, rate: f64) -> bool {
         let expected = if self.paused {
             self.ticks
         } else {
+            let elapsed = (at - self.at).num_milliseconds().max(0);
             self.ticks
-                .saturating_add(elapsed.num_milliseconds().max(0).saturating_mul(10_000))
+                .saturating_add((elapsed as f64 * self.rate * 10_000.0).round() as i64)
         };
-        ticks.max(0).abs_diff(expected) > SEEK_THRESHOLD_TICKS || elapsed >= KEEPALIVE
+        // A speed change starts a new projection, not a new keepalive interval.
+        if self.rate != rate {
+            self.at = at;
+            self.ticks = ticks.unwrap_or(expected).max(0);
+            self.rate = rate;
+        }
+        ticks.is_some_and(|ticks| {
+            ticks.max(0).abs_diff(expected) > SEEK_THRESHOLD_TICKS || at - self.sent_at >= KEEPALIVE
+        })
     }
 }
 
@@ -34,10 +44,19 @@ pub(crate) struct PlaybackObserver {
 }
 
 impl PlaybackObserver {
-    fn remember(&mut self, id: &str, ticks: Option<i64>, at: DateTime<Utc>, paused: bool) {
+    fn remember(
+        &mut self,
+        id: &str,
+        ticks: Option<i64>,
+        at: DateTime<Utc>,
+        paused: bool,
+        rate: f64,
+    ) {
         let sample = Sample {
             ticks: ticks.unwrap_or(0).max(0),
             at,
+            sent_at: at,
+            rate,
             paused,
         };
         if let Some(previous) = self.sessions.get_mut(id) {
@@ -59,9 +78,12 @@ impl PlaybackObserver {
     pub(crate) fn observe(&mut self, event: PlaybackEvent<'_>) -> Option<ScrobbleEvent> {
         let id = event.session_id;
         let at = event.occurred_at;
+        let reported_rate = event
+            .playback_rate
+            .filter(|rate| rate.is_finite() && *rate > 0.0);
         let (kind, position_ticks, played_to_completion) = match event.change {
             PlaybackChange::Started { position, paused } => {
-                self.remember(id, position, at, paused);
+                self.remember(id, position, at, paused, reported_rate.unwrap_or(1.0));
                 (Kind::Start, position, false)
             }
             PlaybackChange::Heartbeat {
@@ -73,21 +95,26 @@ impl PlaybackObserver {
                 if starting {
                     self.sessions.remove(id);
                 }
+                let rate =
+                    reported_rate.unwrap_or_else(|| self.sessions.get(id).map_or(1.0, |s| s.rate));
                 if let Some(transition) = transition {
                     let kind = match transition {
                         PauseTransition::Paused => Kind::Pause,
                         PauseTransition::Unpaused => Kind::Unpause,
                     };
-                    self.remember(id, positions.effective, at, paused);
+                    self.remember(id, positions.effective, at, paused, rate);
                     (kind, positions.effective, false)
                 } else {
+                    let due = self
+                        .sessions
+                        .get_mut(id)
+                        .map_or(starting, |s| s.due(positions.reported, at, rate));
                     if paused {
                         return None;
                     }
                     let ticks = positions.reported?;
-                    let due = self.sessions.get(id).map_or(starting, |s| s.due(ticks, at));
                     if due || !self.sessions.contains_key(id) {
-                        self.remember(id, Some(ticks), at, false);
+                        self.remember(id, Some(ticks), at, false, rate);
                     }
                     if !due {
                         return None;
@@ -131,6 +158,7 @@ mod tests {
             library_id: None,
             run_time_ticks: None,
             occurred_at: DateTime::UNIX_EPOCH + chrono::Duration::seconds(at),
+            playback_rate: None,
             change,
         }
     }
@@ -192,6 +220,46 @@ mod tests {
             }
         }
         clock
+    }
+
+    #[test]
+    fn variable_rates_preserve_real_seeks_and_the_keepalive_deadline() {
+        let mut observer = PlaybackObserver::default();
+        let mut start = event(
+            0,
+            PlaybackChange::Started {
+                position: Some(0),
+                paused: false,
+            },
+        );
+        start.playback_rate = Some(2.0);
+        assert!(observer.observe(start).is_some());
+        let mut beat = |at, second: Option<i64>, rate| {
+            let ticks = second.map(|second| second * 10_000_000);
+            let mut heartbeat = event(
+                at,
+                PlaybackChange::Heartbeat {
+                    positions: emby_playback::HeartbeatPositions {
+                        reported: ticks,
+                        effective: ticks,
+                    },
+                    transition: None,
+                    paused: false,
+                    starting: false,
+                },
+            );
+            heartbeat.playback_rate = rate;
+            observer.observe(heartbeat).is_some()
+        };
+        for at in (10..=600).step_by(10) {
+            assert!(!beat(at, Some(2 * at), None));
+        }
+        assert!(!beat(610, None, Some(0.5)));
+        assert!(!beat(710, Some(1270), None));
+        assert!(!beat(810, Some(1320), Some(1.0)));
+        assert!(beat(900, Some(1410), None));
+        assert!(beat(901, Some(500), None));
+        assert!(!beat(911, Some(510), None));
     }
 
     #[test]

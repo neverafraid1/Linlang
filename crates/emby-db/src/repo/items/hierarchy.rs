@@ -616,16 +616,19 @@ impl NextUpPage {
         rows_sql: String,
         count_sql: impl FnOnce() -> String,
     ) -> DbResult<(Vec<MediaItemRow>, i32)> {
-        let params = self
-            .params
-            .iter()
-            .cloned()
-            .chain([self.limit.into(), self.start.into()]);
-        // arch-guard: allow-raw-sql(Next Up windowed pages over latest-watched and DISTINCT ON candidate CTEs)
-        let stmt = Statement::from_sql_and_values(DbBackend::Postgres, rows_sql, params);
-        let (items, count) =
-            fetch_counted_media_items_from_statement(db, stmt, "__total_count", self.fields)
-                .await?;
+        let (items, count) = if self.limit == 0 {
+            // A count-only request has no page from which to read a window total.
+            (Vec::new(), None)
+        } else {
+            let params = self
+                .params
+                .iter()
+                .cloned()
+                .chain([self.limit.into(), self.start.into()]);
+            // arch-guard: allow-raw-sql(Next Up windowed pages over latest-watched and DISTINCT ON candidate CTEs)
+            let stmt = Statement::from_sql_and_values(DbBackend::Postgres, rows_sql, params);
+            fetch_counted_media_items_from_statement(db, stmt, "__total_count", self.fields).await?
+        };
         let total = if !self.include_total_count {
             0
         } else if let Some(count) = count {

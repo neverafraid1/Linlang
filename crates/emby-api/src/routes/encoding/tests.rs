@@ -62,7 +62,17 @@ fn saved_encoding_options_preserve_new_nested_defaults() -> Result<(), String> {
         "HardwareToneMapOptions": {},
         "SoftwareToneMapOptions": {"ToneMapSizeLimit": "720p"}
     });
-    merge_saved_encoding_options(&mut effective, &defaults, &legacy_saved)?;
+    assert!(merge_saved_encoding_options(
+        &mut effective,
+        &defaults,
+        &legacy_saved
+    )?);
+    let mut sparse = legacy_saved.clone();
+    assert!(!merge_saved_encoding_options(
+        &mut sparse,
+        &defaults,
+        &effective
+    )?);
 
     assert_eq!(effective["EnableSoftwareToneMapping"], true);
     assert_eq!(

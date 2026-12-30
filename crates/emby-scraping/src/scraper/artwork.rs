@@ -183,7 +183,7 @@ pub(super) async fn refresh_artwork(
         downloaded: HashSet::new(),
         staged: Vec::new(),
         client: build_http_client(session.proxy_url)?,
-        entity_id: existing_row.entity_id,
+        observed: existing_row,
     };
     for src in image_providers {
         if image_requirements_satisfied(&artwork.tags, &artwork.backdrops, options) {
@@ -224,14 +224,14 @@ pub(super) async fn refresh_artwork(
     Ok(result)
 }
 
-pub(super) struct ArtworkRefresh {
+pub(super) struct ArtworkRefresh<'a> {
     pub(super) changed: bool,
     pub(super) tags: HashMap<String, String>,
     pub(super) backdrops: Vec<String>,
     pub(super) downloaded: HashSet<String>,
     pub(super) staged: Vec<StagedImage>,
     pub(super) client: reqwest::Client,
-    pub(super) entity_id: i64,
+    pub(super) observed: &'a MediaItemRow,
 }
 
 pub(super) struct ArtworkDownload<'a> {
@@ -275,7 +275,7 @@ impl<'a> ArtworkDownload<'a> {
     }
 }
 
-impl ArtworkRefresh {
+impl ArtworkRefresh<'_> {
     async fn fill_posterizarr(
         &mut self,
         session: &ScrapeSession<'_>,
@@ -314,24 +314,24 @@ impl ArtworkRefresh {
                     bytes,
                     content_type,
                 } => {
-                    self.store_asset(session, kind, &bytes, content_type)
-                        .await?;
+                    self.store_asset(session, kind, bytes, content_type).await?;
                 }
             }
         }
         Ok(dispatch)
     }
 
-    async fn store_asset(
+    pub(super) async fn store_asset(
         &mut self,
         session: &ScrapeSession<'_>,
         kind: &str,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         content_type: &str,
     ) -> anyhow::Result<()> {
-        let Ok((width, height)) = emby_metadata::images::read_image_dimensions_with_limits(bytes)
+        let Ok((bytes, (width, height))) =
+            emby_metadata::images::validate_remote_image(bytes).await
         else {
-            warn!(kind, "Posterizarr returned invalid image dimensions");
+            warn!(kind, "Posterizarr returned a corrupt image");
             return Ok(());
         };
         if width < session.options.image_min_width(kind) {
@@ -339,7 +339,7 @@ impl ArtworkRefresh {
         }
         let Ok(mut stored) = emby_metadata::images::store_image_blob(
             session.cache_dir,
-            bytes,
+            &bytes,
             Some(content_type),
             None,
         )
@@ -357,27 +357,27 @@ impl ArtworkRefresh {
         if self.staged.is_empty() {
             return Ok(self.changed);
         }
-        let Some(removed_paths) = emby_db::repo::images::replace_entity_images(
-            session.pool,
-            self.entity_id,
-            &self.staged,
-        )
-        .await?
+        let Some((changed, removed_paths)) =
+            emby_db::repo::images::replace_entity_images(session.pool, self.observed, &self.staged)
+                .await?
         else {
             return Ok(false);
         };
-        session.catalog_written.store(true, Ordering::Relaxed);
+        if changed {
+            session.catalog_written.store(true, Ordering::Relaxed);
+        }
         for image in &self.staged {
             save_published_copy(session, image).await;
         }
-        if let Err(error) = session
-            .artwork
-            .remove_unreferenced(session.pool, session.cache_dir, &removed_paths)
-            .await
+        if !removed_paths.is_empty()
+            && let Err(error) = session
+                .artwork
+                .remove_unreferenced(session.pool, session.cache_dir, &removed_paths)
+                .await
         {
             warn!(%error, "Cannot remove replaced item artwork after commit");
         }
-        Ok(self.changed)
+        Ok(changed)
     }
 
     // TMDB episode artwork consists of stills. Try the season payload first
@@ -496,7 +496,17 @@ impl ArtworkRefresh {
             let slot = (!backdrop).then_some(index);
             // A user lock skips this image. Persistence errors must reach
             // scrape_tracked so they cannot acknowledge unfinished work.
-            if !publish_scraped_image(session.pool, "Entity", self.entity_id, slot, &image).await? {
+            if !publish_scraped_image(
+                session.pool,
+                "Entity",
+                self.observed.entity_id,
+                slot,
+                &image,
+                &self.observed.provider_ids,
+                false,
+            )
+            .await?
+            {
                 return Ok(());
             }
             session.catalog_written.store(true, Ordering::Relaxed);
@@ -697,6 +707,7 @@ pub(super) fn stage_image(
         .height
         .or_else(|| remote.and_then(|image| image.height));
     StagedImage {
+        reused_blob: stored.already_existed,
         image_type: image_type.to_owned(),
         image_index,
         path: stored.path.to_string_lossy().into_owned(),

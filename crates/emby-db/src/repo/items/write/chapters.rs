@@ -54,17 +54,26 @@ pub async fn update_chapters(pool: &PgPool, id: i64, chapters: &JsonValue) -> Db
 fn chapter_update(
     id: i64,
     chapters: JsonValue,
-    (intro_start, intro_end, credits_start): (Option<i64>, Option<i64>, Option<i64>),
+    markers: (Option<i64>, Option<i64>, Option<i64>),
 ) -> UpdateStatement {
-    Query::update()
-        .table(MediaVersions)
+    let mut update = Query::update();
+    update.table(MediaVersions).and_where(VerCol::Id.eq(id));
+    set_chapters(&mut update, chapters, markers);
+    super::require_changed_fields(&mut update);
+    update.value(VerCol::DateModified, Expr::current_timestamp());
+    update
+}
+
+pub(super) fn set_chapters(
+    update: &mut UpdateStatement,
+    chapters: JsonValue,
+    (intro_start, intro_end, credits_start): (Option<i64>, Option<i64>, Option<i64>),
+) {
+    update
         .value(VerCol::Chapters, chapters)
         .value(VerCol::IntroStartTicks, intro_start)
         .value(VerCol::IntroEndTicks, intro_end)
-        .value(VerCol::CreditsStartTicks, credits_start)
-        .value(VerCol::DateModified, Expr::current_timestamp())
-        .and_where(VerCol::Id.eq(id))
-        .take()
+        .value(VerCol::CreditsStartTicks, credits_start);
 }
 
 // Serialize read-modify-write merges while allowing concurrent FK checks.
@@ -111,7 +120,9 @@ pub(super) fn is_skip_marker_entry(entry: &JsonValue) -> bool {
         })
 }
 
-fn normalize_chapter_entries(entries: &mut [JsonValue]) {
+fn normalize_chapter_entries(entries: &mut [JsonValue]) -> DbResult<()> {
+    emby_core::media_info::normalize_chapter_ticks(entries)
+        .map_err(|error| crate::DbError::InternalError(error.into()))?;
     entries.sort_by_key(|entry| {
         entry
             .get("StartPositionTicks")
@@ -123,6 +134,7 @@ fn normalize_chapter_entries(entries: &mut [JsonValue]) {
             obj.insert("ChapterIndex".into(), serde_json::json!(index as i32));
         }
     }
+    Ok(())
 }
 
 /// Atomically replace ordinary `Chapter` entries (including `ImagePath`) on a
@@ -144,7 +156,7 @@ pub async fn merge_chapter_images(
 
     merged.retain(is_skip_marker_entry);
     merged.extend(chapter_entries.iter().cloned());
-    normalize_chapter_entries(&mut merged);
+    normalize_chapter_entries(&mut merged)?;
 
     let mut update = Query::update();
     update
@@ -154,11 +166,27 @@ pub async fn merge_chapter_images(
             VerCol::ExtraData,
             version_extra_data().sub(Expr::val("ChaptersProbedEmpty").cast_as("text")),
         )
-        .value(VerCol::DateModified, Expr::current_timestamp())
         .and_where(VerCol::Id.eq(id));
-    tx.execute(&update).await.map_err(orm_err)?;
+    super::require_changed_fields(&mut update);
+    update.value(VerCol::DateModified, Expr::current_timestamp());
+    let changed = tx.execute(&update).await.map_err(orm_err)?.rows_affected() != 0;
     tx.commit().await.map_err(orm_err)?;
-    Ok(true)
+    Ok(changed)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_chapter_text_offsets_sort_with_numeric_markers() {
+    let mut entries = [
+        serde_json::json!({"StartPositionTicks":"100","MarkerType":"CreditsStart"}),
+        serde_json::json!({"StartPositionTicks":12,"MarkerType":"Chapter"}),
+    ];
+    normalize_chapter_entries(&mut entries).unwrap();
+    assert_eq!(entries[0]["StartPositionTicks"], 12);
+    assert_eq!(entries[1]["StartPositionTicks"], 100);
+    assert_eq!(entries[1]["ChapterIndex"], 1);
+    entries[0]["StartPositionTicks"] = serde_json::json!("invalid");
+    assert!(normalize_chapter_entries(&mut entries).is_err());
 }
 
 /// Record that chapter extraction already ran for this physical version and
@@ -176,9 +204,10 @@ pub async fn mark_chapters_probed_empty(
             VerCol::ExtraData,
             version_extra_data().concatenate(serde_json::json!({"ChaptersProbedEmpty": true})),
         )
-        .value(VerCol::DateModified, Expr::current_timestamp())
         .and_where(VerCol::Id.eq(id))
         .and_where(VerCol::ContentRevision.eq(content_revision));
+    super::require_changed_fields(&mut update);
+    update.value(VerCol::DateModified, Expr::current_timestamp());
     orm_db(pool).execute(&update).await.map_err(orm_err)?;
     Ok(())
 }
@@ -203,24 +232,31 @@ pub async fn merge_intro_markers(
         return Ok(false);
     };
 
-    chapters.retain(|entry| !is_skip_marker_entry(entry));
-
-    let (intro_start, intro_end) = match valid_intro {
-        Some((start, end)) => {
-            chapters.push(serde_json::json!({
-                "StartPositionTicks": start,
-                "Name": "IntroStart",
-                "MarkerType": "IntroStart",
-            }));
-            chapters.push(serde_json::json!({
-                "StartPositionTicks": end,
-                "Name": "IntroEnd",
-                "MarkerType": "IntroEnd",
-            }));
-            (Some(start), Some(end))
+    // Each detector is independent. A missing result is not an instruction
+    // to erase a previously detected or imported marker of the other kind.
+    chapters.retain(|entry| {
+        let Some(kind) = entry.get("MarkerType").and_then(JsonValue::as_str) else {
+            return true;
+        };
+        if kind.eq_ignore_ascii_case("CreditsStart") {
+            return credits_start.is_none();
         }
-        None => (None, None),
-    };
+        valid_intro.is_none()
+            || !(kind.eq_ignore_ascii_case("IntroStart") || kind.eq_ignore_ascii_case("IntroEnd"))
+    });
+
+    if let Some((start, end)) = valid_intro {
+        chapters.push(serde_json::json!({
+            "StartPositionTicks": start,
+            "Name": "IntroStart",
+            "MarkerType": "IntroStart",
+        }));
+        chapters.push(serde_json::json!({
+            "StartPositionTicks": end,
+            "Name": "IntroEnd",
+            "MarkerType": "IntroEnd",
+        }));
+    }
     if let Some(start) = credits_start {
         chapters.push(serde_json::json!({
             "StartPositionTicks": start,
@@ -228,14 +264,12 @@ pub async fn merge_intro_markers(
             "MarkerType": "CreditsStart",
         }));
     }
-    normalize_chapter_entries(&mut chapters);
+    normalize_chapter_entries(&mut chapters)?;
 
-    let update = chapter_update(
-        id,
-        JsonValue::Array(chapters),
-        (intro_start, intro_end, credits_start),
-    );
-    tx.execute(&update).await.map_err(orm_err)?;
+    let chapters = JsonValue::Array(chapters);
+    let markers = extract_skip_marker_ticks(&chapters);
+    let update = chapter_update(id, chapters, markers);
+    let changed = tx.execute(&update).await.map_err(orm_err)?.rows_affected() != 0;
     tx.commit().await.map_err(orm_err)?;
-    Ok(true)
+    Ok(changed)
 }

@@ -76,7 +76,12 @@ pub async fn finish_by_key(
     key: &str,
     error: Option<&str>,
 ) -> crate::error::AppResult<Option<TaskCompletion>> {
-    emby_db::repo::tasks::finish_task(pool, key, error, false, triggers::next_run_after)
-        .await
-        .map_err(Into::into)
+    emby_db::repo::tasks::finish_task(
+        pool,
+        key,
+        emby_db::repo::tasks::TaskFinish::WorkerExit(error),
+        triggers::next_run_after,
+    )
+    .await
+    .map_err(Into::into)
 }

@@ -322,15 +322,8 @@ pub struct ImageRow {
 
 #[derive(Debug, Clone)]
 pub struct UserImageRow {
-    pub id: i64,
-    pub user_id: Uuid,
-    pub image_type: String,
-    pub image_index: i32,
     pub path: String,
     pub tag: String,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub size: Option<i64>,
     pub format: Option<String>,
 }
 

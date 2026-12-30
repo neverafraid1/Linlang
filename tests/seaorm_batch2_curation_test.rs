@@ -72,9 +72,16 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         .await
         .unwrap();
     let cover = add_cover(&pool, id).await;
-    collections::set_favorite(&pool, user, id, true)
-        .await
-        .unwrap();
+    assert!(
+        collections::set_favorite(&pool, user, id, true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !collections::set_favorite(&pool, user, id, true)
+            .await
+            .unwrap()
+    );
     assert!(
         collections::favorite_ids(&pool, user, &[id])
             .await
@@ -136,18 +143,38 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             start_index: 0,
             limit: Some(1),
         };
-        let page = collections::browse_page_in_scope(&pool, &query, Some(&[library]), None)
+        let page = collections::browse_page_in_scope(&pool, &query, Some(&[library]), None, true)
             .await
             .unwrap();
         assert_eq!(page.total_count, total);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].collection.id, expected);
         assert_eq!(page.items[0].is_favorite, expected == id);
-        assert_eq!(page.items[0].visible_child_count, 2);
+        assert_eq!(page.items[0].visible_child_count, Some(2));
+        let cards = collections::browse_page_in_scope(&pool, &query, Some(&[library]), None, false)
+            .await
+            .unwrap();
+        assert_eq!(cards.total_count, total);
+        assert_eq!(cards.items[0].collection.id, expected);
+        assert_eq!(cards.items[0].visible_child_count, None);
         if favorite == Some(false) {
-            collections::set_favorite(&pool, user, other, false)
-                .await
-                .unwrap();
+            let set_favorite = async |value| {
+                collections::set_favorite(&pool, user, other, value)
+                    .await
+                    .unwrap()
+            };
+            let has_row = async || {
+                sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM user_collection_data WHERE user_id = $1 AND collection_id = $2)")
+                    .bind(user).bind(other).fetch_one(&pool).await.unwrap()
+            };
+            assert!(!set_favorite(false).await);
+            assert!(!has_row().await);
+            assert!(set_favorite(true).await);
+            assert!(set_favorite(false).await);
+            assert!(!has_row().await);
+            // Legacy explicit false rows must still match the same filter.
+            sqlx::query("INSERT INTO user_collection_data (user_id, collection_id, is_favorite) VALUES ($1,$2,false)")
+                .bind(user).bind(other).execute(&pool).await.unwrap();
             let explicit = collections::browse_page(&pool, &query).await.unwrap();
             assert_eq!(explicit.total_count, 1);
             assert_eq!(explicit.items[0].collection.id, other);
@@ -210,11 +237,10 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         .unwrap();
     assert_eq!(list.target_collection_id, Some(target));
     assert!(
-        lists::list_due_for_refresh(&pool, chrono::Utc::now())
+        lists::due_ids(&pool, chrono::Utc::now())
             .await
             .unwrap()
-            .iter()
-            .any(|due| due.id == list.id)
+            .contains(&list.id)
     );
     let target_cover = add_cover(&pool, target).await;
     let target_tmdb = unique_tmdb_id().to_string();
@@ -229,6 +255,28 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     )
     .await
     .unwrap();
+    let version = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM collections WHERE id = $1")
+            .bind(target)
+            .fetch_one(&pool)
+    };
+    let before = version().await.unwrap();
+    for provider_ids in [None, Some(json!({"Tmdb":target_tmdb}))] {
+        assert!(
+            !collections::update_manual_metadata(
+                &pool,
+                target,
+                None,
+                None,
+                false,
+                provider_ids.as_ref(),
+                None,
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(version().await.unwrap(), before);
+    }
     assert_eq!(
         collections::upsert_tmdb_collection(&pool, &target_tmdb, "Ignored", None, &[v2])
             .await

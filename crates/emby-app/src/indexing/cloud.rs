@@ -12,15 +12,14 @@ struct CloudEvents {
     indexing: IndexingState,
     shutdown: watch::Receiver<bool>,
 }
+use crate::library_helpers::{decode_library_paths, libraries_for_media_path};
 use emby_clouddrive::{CloudDriveService, CloudFsChange, CloudFsChangeKind};
 use emby_core::state::{FsEvent, FsEventKind};
-use emby_db::models::LibraryRow;
 use emby_scanner::formats::is_media_file;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use emby_core::concurrency::wait_for_shutdown;
-use emby_library::mount::configured_library_root_paths;
 
 pub const DIRECTORY_DELETE_DIRECT_LIMIT: usize = 200;
 const PREFETCH_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
@@ -41,32 +40,6 @@ pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
         || emby_scanner::formats::is_image_file(path)
 }
 
-pub(crate) fn matching_libraries<'a>(
-    libraries: &'a [LibraryRow],
-    server_path: &Path,
-) -> Vec<&'a LibraryRow> {
-    let mut matched: Vec<&LibraryRow> = libraries
-        .iter()
-        .filter(|library| !library.is_virtual())
-        .filter(|library| {
-            configured_library_root_paths(&library.paths)
-                .iter()
-                .any(|root| server_path.starts_with(root))
-        })
-        .collect();
-    matched.sort_by_key(|lib| lib.id);
-    matched.dedup_by_key(|lib| lib.id);
-    matched
-}
-
-#[cfg(test)]
-pub(crate) fn matching_library_ids(libraries: &[LibraryRow], server_path: &Path) -> Vec<i64> {
-    matching_libraries(libraries, server_path)
-        .into_iter()
-        .map(|lib| lib.id)
-        .collect()
-}
-
 // Preserve the original event path through debounce. Only the scanner
 // knows whether parent-directory discovery authorizes reconciliation.
 fn delete_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
@@ -78,7 +51,7 @@ fn delete_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEv
 }
 
 fn create_event(
-    library: &LibraryRow,
+    library_id: i64,
     path: &Path,
     is_directory: bool,
     is_rename_destination: bool,
@@ -91,7 +64,7 @@ fn create_event(
         should_ingest_created_file(path)
     };
     scan.then(|| FsEvent {
-        library_id: Some(library.id),
+        library_id: Some(library_id),
         path: path.to_path_buf(),
         kind: FsEventKind::Created,
     })
@@ -101,35 +74,31 @@ fn create_event(
 /// Same-library renames preserve atomic `FsEventKind::Renamed { from }` semantics
 /// so version IDs, watch progress, favorites, playlists, and collections are
 /// retained in-place; cross-library or outside-to-inside moves split cleanly.
-pub(crate) fn plan_rename_events(
-    libraries: &[LibraryRow],
+fn plan_rename_events(
+    old_libs: &[i64],
+    new_libs: &[i64],
     old_path: &Path,
     new_path: &Path,
     is_directory: bool,
 ) -> Vec<FsEvent> {
-    let old_libs = matching_libraries(libraries, old_path);
-    let new_libs = matching_libraries(libraries, new_path);
-    let old_ids: HashSet<i64> = old_libs.iter().map(|lib| lib.id).collect();
-    let new_ids: HashSet<i64> = new_libs.iter().map(|lib| lib.id).collect();
-
     let mut events = Vec::new();
 
     // Split media <-> non-media moves even within one library so the old
     // media row is removed or the new media file is discovered.
     let split = !is_directory && is_media_file(old_path) != is_media_file(new_path);
-    for lib in &new_libs {
-        if !old_ids.contains(&lib.id) {
+    for &lib in new_libs {
+        if old_libs.binary_search(&lib).is_err() {
             continue;
         }
         if split {
-            events.extend(delete_event(lib.id, old_path, false));
+            events.extend(delete_event(lib, old_path, false));
             events.extend(create_event(lib, new_path, false, true));
         } else if is_directory
             || should_ingest_created_file(old_path)
             || should_ingest_created_file(new_path)
         {
             events.push(FsEvent {
-                library_id: Some(lib.id),
+                library_id: Some(lib),
                 path: new_path.to_path_buf(),
                 kind: FsEventKind::Renamed {
                     from: old_path.to_path_buf(),
@@ -139,13 +108,13 @@ pub(crate) fn plan_rename_events(
     }
 
     // Process departures before arrivals for moves across library boundaries.
-    for lib in &old_libs {
-        if !new_ids.contains(&lib.id) {
-            events.extend(delete_event(lib.id, old_path, is_directory));
+    for &lib in old_libs {
+        if new_libs.binary_search(&lib).is_err() {
+            events.extend(delete_event(lib, old_path, is_directory));
         }
     }
-    for lib in &new_libs {
-        if !old_ids.contains(&lib.id) {
+    for &lib in new_libs {
+        if old_libs.binary_search(&lib).is_err() {
             events.extend(create_event(lib, new_path, is_directory, true));
         }
     }
@@ -174,25 +143,26 @@ pub fn start_clouddrive_bridge(
 
         let mut retries: VecDeque<RetryChange> = VecDeque::new();
 
+        // Consume only changes already queued. No timer or long-lived root cache
+        // is needed to share one physical path lookup across a burst.
+        let mut changes = Vec::new();
         loop {
             tokio::select! {
-                            _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                            _ = retry_interval.tick(), if !retries.is_empty() => {
-                                drain_due_retries(&bridge, &mut retries).await;
-                            }
-                            maybe_change = change_rx.recv() => {
-                                match maybe_change {
-                                    Some(change) => {
-                                        if let Err(error) = dispatch_cloud_change(&bridge, &change).await {
-                                            if !error.is_retryable_db_error(){warn!(%error,"Cannot dispatch CloudDrive change");continue;}
-            warn!(%error, "Failed dispatching CloudDrive2 change; queuing bounded retry");
-                                            enqueue_retry(&mut retries, change, 1);
-                                        }
-                                    }
-                                    None => break,
-                                }
-                            }
-                        }
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = retry_interval.tick(), if !retries.is_empty() => {
+                    let now = Instant::now();
+                    let (due, deferred): (VecDeque<_>, _) = retries.drain(..)
+                        .partition(|item| item.retry_at <= now);
+                    retries = deferred;
+                    dispatch_batch(&bridge, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
+                }
+                count = change_rx.recv_many(&mut changes, MAX_BRIDGE_RETRY_EVENTS) => {
+                    if count == 0 {
+                        break;
+                    }
+                    dispatch_batch(&bridge, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
+                }
+            }
         }
         drop(change_rx);
         if let Err(error) = monitor_handle.await {
@@ -239,44 +209,65 @@ fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, att
     });
 }
 
-async fn drain_due_retries(bridge: &CloudEvents, retries: &mut VecDeque<RetryChange>) {
-    let now = Instant::now();
-    let mut deferred = VecDeque::new();
-    while let Some(item) = retries.pop_front() {
-        if item.retry_at > now {
-            deferred.push_back(item);
-            continue;
+// A bad library must not disable the monitor for every other library.
+// Its roots are unknown, so an unmatched rename destination cannot prove
+// that the file left the catalog.
+struct CloudRoots {
+    valid: Vec<(i64, Vec<String>)>,
+    incomplete: bool,
+}
+
+impl CloudRoots {
+    fn decode(rows: Vec<(i64, serde_json::Value)>) -> Self {
+        let mut valid = Vec::with_capacity(rows.len());
+        let mut incomplete = false;
+        for (id, raw) in rows {
+            match decode_library_paths(id, &raw) {
+                Ok(paths) => valid.push((id, paths)),
+                Err(error) => {
+                    incomplete = true;
+                    warn!(library_id = id, %error, "Skipping invalid CloudDrive library roots");
+                }
+            }
         }
-        if let Err(error) = dispatch_cloud_change(bridge, &item.change).await {
-            warn!(
-                attempt = item.attempts,
-                %error,
-                "Retrying CloudDrive2 change dispatch failed"
-            );
+        Self { valid, incomplete }
+    }
+}
+
+async fn dispatch_batch(
+    bridge: &CloudEvents,
+    changes: impl ExactSizeIterator<Item = (CloudFsChange, u8)>,
+    retries: &mut VecDeque<RetryChange>,
+) {
+    if changes.len() == 0 {
+        return;
+    }
+    match emby_db::repo::libraries::physical_paths(&bridge.db, None).await {
+        Ok(rows) => {
+            let roots = CloudRoots::decode(rows);
+            for (change, _) in changes {
+                dispatch_cloud_change(bridge, &roots, &change).await;
+            }
+        }
+        Err(error) => {
+            warn!(%error, count = changes.len(), "Cannot load library roots for CloudDrive changes");
             if error.is_retryable_db_error() {
-                enqueue_retry(&mut deferred, item.change, item.attempts.saturating_add(1));
+                for (change, attempts) in changes {
+                    enqueue_retry(retries, change, attempts.saturating_add(1));
+                }
             }
         }
     }
-    *retries = deferred;
 }
 
-async fn dispatch_cloud_change(
-    bridge: &CloudEvents,
-    change: &CloudFsChange,
-) -> Result<(), emby_db::DbError> {
-    let libraries: Vec<LibraryRow> = emby_db::repo::libraries::get_all(&bridge.db)
-        .await?
-        .into_iter()
-        .filter(|library| !library.is_virtual())
-        .collect();
-
+async fn dispatch_cloud_change(bridge: &CloudEvents, roots: &CloudRoots, change: &CloudFsChange) {
+    let libraries = &roots.valid;
     match change.kind {
         CloudFsChangeKind::Create => {
             for raw_path in &change.server_paths {
                 handle_create(
                     bridge,
-                    &libraries,
+                    libraries,
                     Path::new(raw_path),
                     change.is_directory,
                     false,
@@ -286,7 +277,7 @@ async fn dispatch_cloud_change(
         }
         CloudFsChangeKind::Delete => {
             for raw_path in &change.server_paths {
-                handle_delete(bridge, &libraries, Path::new(raw_path), change.is_directory).await;
+                handle_delete(bridge, libraries, Path::new(raw_path), change.is_directory).await;
             }
         }
         CloudFsChangeKind::Rename => {
@@ -301,13 +292,24 @@ async fn dispatch_cloud_change(
                 paired_new.insert(raw_new.as_str());
                 let old_path = Path::new(raw_old);
                 let new_path = Path::new(raw_new);
-                for lib in matching_libraries(&libraries, new_path) {
-                    bridge
-                        .indexing
-                        .unmark_recently_deleted_path(lib.id, new_path);
+                let destinations = libraries_for_media_path(libraries, new_path);
+                if roots.incomplete && destinations.is_empty() {
+                    warn!(
+                        "Skipping CloudDrive rename with unresolved destination and invalid roots"
+                    );
+                    continue;
                 }
-                let events =
-                    plan_rename_events(&libraries, old_path, new_path, change.is_directory);
+                for &lib in &destinations {
+                    bridge.indexing.unmark_recently_deleted_path(lib, new_path);
+                }
+                let sources = libraries_for_media_path(libraries, old_path);
+                let events = plan_rename_events(
+                    &sources,
+                    &destinations,
+                    old_path,
+                    new_path,
+                    change.is_directory,
+                );
                 for event in events {
                     if matches!(event.kind, FsEventKind::Deleted)
                         && let Some(library_id) = event.library_id
@@ -322,8 +324,8 @@ async fn dispatch_cloud_change(
                 }
             }
             for raw_path in &change.server_paths {
-                if !paired_old.contains(raw_path.as_str()) {
-                    handle_delete(bridge, &libraries, Path::new(raw_path), change.is_directory)
+                if !paired_old.contains(raw_path.as_str()) && !roots.incomplete {
+                    handle_delete(bridge, libraries, Path::new(raw_path), change.is_directory)
                         .await;
                 }
             }
@@ -331,7 +333,7 @@ async fn dispatch_cloud_change(
                 if !paired_new.contains(raw_path.as_str()) {
                     handle_create(
                         bridge,
-                        &libraries,
+                        libraries,
                         Path::new(raw_path),
                         change.is_directory,
                         true,
@@ -341,19 +343,18 @@ async fn dispatch_cloud_change(
             }
         }
     }
-    Ok(())
 }
 
 async fn handle_create(
     bridge: &CloudEvents,
-    libraries: &[LibraryRow],
+    libraries: &[(i64, Vec<String>)],
     path: &Path,
     is_directory: bool,
     is_rename_destination: bool,
 ) {
-    for lib in matching_libraries(libraries, path) {
+    for lib in libraries_for_media_path(libraries, path) {
         // Recreating a path clears any prior app-delete echo suppression for this library.
-        bridge.indexing.unmark_recently_deleted_path(lib.id, path);
+        bridge.indexing.unmark_recently_deleted_path(lib, path);
         if let Some(event) = create_event(lib, path, is_directory, is_rename_destination) {
             send_fs_event(bridge, event).await;
         }
@@ -362,13 +363,13 @@ async fn handle_create(
 
 async fn handle_delete(
     bridge: &CloudEvents,
-    libraries: &[LibraryRow],
+    libraries: &[(i64, Vec<String>)],
     path: &Path,
     is_directory: bool,
 ) {
-    for lib in matching_libraries(libraries, path) {
-        if let Some(event) = delete_event(lib.id, path, is_directory)
-            && (is_directory || !bridge.indexing.was_recently_deleted_by_app(lib.id, path))
+    for lib in libraries_for_media_path(libraries, path) {
+        if let Some(event) = delete_event(lib, path, is_directory)
+            && (is_directory || !bridge.indexing.was_recently_deleted_by_app(lib, path))
         {
             send_fs_event(bridge, event).await;
         }
@@ -385,8 +386,6 @@ async fn send_fs_event(bridge: &CloudEvents, event: FsEvent) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
-    use serde_json::json;
     use std::path::PathBuf;
 
     use super::*;
@@ -405,7 +404,7 @@ mod tests {
         });
         entered.notified().await;
         let mut state = crate::runtime::tests::test_state();
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(3);
         state.indexing.fs_event_tx = tx;
         let (_events_stop, events_shutdown) = watch::channel(false);
         let bridge = CloudEvents {
@@ -413,36 +412,81 @@ mod tests {
             indexing: state.indexing,
             shutdown: events_shutdown,
         };
-        let library = test_library(1, json!(["/movies"]), false);
-        for path in ["/movies/m.nfo", "/movies/m-poster.jpg", "/movies/m.mkv"] {
-            handle_create(
-                &bridge,
-                std::slice::from_ref(&library),
-                Path::new(path),
-                false,
-                false,
-            )
-            .await;
+        let paths = ["/movies/m.nfo", "/movies/m-poster.jpg", "/movies/m.mkv"];
+        let change = CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: paths.map(str::to_owned).to_vec(),
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+        let roots = CloudRoots::decode(vec![(1, serde_json::json!(["/movies"]))]);
+        dispatch_cloud_change(&bridge, &roots, &change).await;
+        for path in paths {
             let event = rx.try_recv().expect("forwarded while sweep is blocked");
             assert_eq!(event.path, Path::new(path));
             assert_eq!(event.library_id, Some(1));
         }
+        // A later dispatch uses the next snapshot, not a process-wide mapping.
+        let other = CloudRoots::decode(vec![(2, serde_json::json!(["/other"]))]);
+        dispatch_cloud_change(&bridge, &other, &change).await;
+        assert!(rx.try_recv().is_err());
         stop.send_replace(true);
         worker.await.expect("sweep stopped");
     }
 
-    fn test_library(id: i64, paths: serde_json::Value, realtime: bool) -> LibraryRow {
-        LibraryRow {
-            kind: "physical".into(),
-            external_list_id: None,
-            id,
-            name: "cloud".into(),
-            r#type: "movies".into(),
-            paths,
-            options: json!({ "EnableRealtimeMonitor": realtime }),
-            created_at: Utc::now(),
-            last_scan_at: None,
-        }
+    #[tokio::test]
+    async fn invalid_roots_isolate_changes_without_turning_renames_into_deletions() {
+        let mut state = crate::runtime::tests::test_state();
+        let (tx, mut rx) = mpsc::channel(16);
+        state.indexing.fs_event_tx = tx;
+        let (_stop, shutdown) = watch::channel(false);
+        let bridge = CloudEvents {
+            db: state.db,
+            indexing: state.indexing,
+            shutdown,
+        };
+        let roots = CloudRoots::decode(vec![
+            (1, serde_json::json!(["/bad", null])),
+            (2, serde_json::json!(["/movies"])),
+            (3, serde_json::json!(["/archive"])),
+        ]);
+        let mut change = CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: vec!["/movies/a.mkv".into(), "/bad/b.mkv".into()],
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+        dispatch_cloud_change(&bridge, &roots, &change).await;
+        let created = rx.try_recv().unwrap();
+        assert_eq!(created.library_id, Some(2));
+        assert!(matches!(created.kind, FsEventKind::Created));
+        assert!(rx.try_recv().is_err());
+
+        change.kind = CloudFsChangeKind::Rename;
+        change.server_paths = vec!["/movies/a.mkv".into(), "/movies/unpaired.mkv".into()];
+        change.new_server_paths = vec!["/bad/a.mkv".into()];
+        change.rename_pairs = vec![("/movies/a.mkv".into(), "/bad/a.mkv".into())];
+        dispatch_cloud_change(&bridge, &roots, &change).await;
+        assert!(rx.try_recv().is_err());
+
+        let destination = Path::new("/archive/a.mkv");
+        bridge.indexing.mark_recently_deleted_path(3, destination);
+        bridge.indexing.mark_recently_deleted_path(2, destination);
+        change.new_server_paths = vec!["/archive/a.mkv".into()];
+        change.rename_pairs = vec![("/movies/a.mkv".into(), "/archive/a.mkv".into())];
+        dispatch_cloud_change(&bridge, &roots, &change).await;
+        let deleted = rx.try_recv().unwrap();
+        assert_eq!(deleted.library_id, Some(2));
+        assert!(matches!(deleted.kind, FsEventKind::Deleted));
+        let arrived = rx.try_recv().unwrap();
+        assert_eq!(arrived.library_id, Some(3));
+        assert!(matches!(arrived.kind, FsEventKind::Created));
+        assert_eq!(arrived.path, destination);
+        assert!(!bridge.indexing.was_recently_deleted_by_app(3, destination));
+        assert!(bridge.indexing.was_recently_deleted_by_app(2, destination));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -450,18 +494,18 @@ mod tests {
         let movies = 10;
         let tv = 11;
         let libs = vec![
-            test_library(movies, json!(["/media/115/Movies"]), false),
-            test_library(tv, json!(["/media/115/TV"]), false),
+            (movies, vec!["/media/115/Movies".to_string()]),
+            (tv, vec!["/media/115/TV".to_string()]),
         ];
 
         assert_eq!(
-            matching_library_ids(
+            libraries_for_media_path(
                 &libs,
                 Path::new("/media/115/Movies/Inception/Inception.mkv")
             ),
             vec![movies]
         );
-        assert!(matching_library_ids(&libs, Path::new("/media/115/Movies2/a.mkv")).is_empty());
+        assert!(libraries_for_media_path(&libs, Path::new("/media/115/Movies2/a.mkv")).is_empty());
     }
 
     #[test]
@@ -483,34 +527,31 @@ mod tests {
 
     #[test]
     fn create_events_preserve_file_paths_and_only_scan_moved_directories() {
-        let library = test_library(1, json!(["/media/Movies", "/media/TV"]), false);
+        let library = 1;
         for path in [
             Path::new("/media/TV/Show/Season 01/S01E01.mkv"),
             Path::new("/media/Movies/LooseMovie.mkv"),
         ] {
             assert_eq!(
-                create_event(&library, path, false, false).unwrap().path,
+                create_event(library, path, false, false).unwrap().path,
                 path
             );
         }
-        assert!(create_event(&library, Path::new("/media/TV/a.tmp"), false, false).is_none());
+        assert!(create_event(library, Path::new("/media/TV/a.tmp"), false, false).is_none());
         let dir = Path::new("/media/Movies/Inception (2010)");
-        assert!(create_event(&library, dir, true, false).is_none());
-        assert_eq!(create_event(&library, dir, true, true).unwrap().path, dir);
+        assert!(create_event(library, dir, true, false).is_none());
+        assert_eq!(create_event(library, dir, true, true).unwrap().path, dir);
     }
 
     #[test]
     fn plan_rename_events_preserves_atomic_same_library_rename_and_splits_cross_library() {
         let movies = 10;
         let archive = 11;
-        let libs = vec![
-            test_library(movies, json!(["/media/Movies"]), false),
-            test_library(archive, json!(["/media/Archive"]), false),
-        ];
 
         // Same-library file rename -> atomic FsEventKind::Renamed { from }
         let same_file = plan_rename_events(
-            &libs,
+            &[movies],
+            &[movies],
             Path::new("/media/Movies/Inception/Old.mkv"),
             Path::new("/media/Movies/Inception/New.mkv"),
             false,
@@ -528,7 +569,8 @@ mod tests {
 
         // Same-library directory rename -> atomic FsEventKind::Renamed { from }
         let same_dir = plan_rename_events(
-            &libs,
+            &[movies],
+            &[movies],
             Path::new("/media/Movies/OldDir"),
             Path::new("/media/Movies/NewDir"),
             true,
@@ -542,7 +584,8 @@ mod tests {
 
         // Cross-library move -> Delete in old library + Create in new library
         let cross = plan_rename_events(
-            &libs,
+            &[movies],
+            &[archive],
             Path::new("/media/Movies/ShowA"),
             Path::new("/media/Archive/ShowA"),
             true,
@@ -561,7 +604,8 @@ mod tests {
 
         // Staging outside library -> library archive -> Create only
         let staging_in = plan_rename_events(
-            &libs,
+            &[],
+            &[movies],
             Path::new("/media/Downloads/ShowB"),
             Path::new("/media/Movies/ShowB"),
             true,
@@ -573,14 +617,9 @@ mod tests {
 
     #[test]
     fn sidecar_to_media_rename_orders_shared_departed_and_acquired_libraries() {
-        let libs = [
-            test_library(10, json!(["/media/new"]), false),
-            test_library(20, json!(["/media/old"]), false),
-            test_library(30, json!(["/media"]), false),
-        ];
         let old = Path::new("/media/old/movie.nfo");
         let new = Path::new("/media/new/movie.mkv");
-        let events = plan_rename_events(&libs, old, new, false);
+        let events = plan_rename_events(&[20, 30], &[10, 30], old, new, false);
         let [refresh, create, departed, acquired] = events.as_slice() else {
             panic!("unexpected rename events {events:?}");
         };
@@ -601,11 +640,11 @@ mod tests {
     #[test]
     fn plan_rename_events_deletes_old_media_when_renamed_to_non_media_in_same_library() {
         let movies = 10;
-        let libs = vec![test_library(movies, json!(["/media/Movies"]), false)];
 
         // Media -> junk (.mkv.bak): must emit Deleted for old media, NOT Renamed.
         let to_bak = plan_rename_events(
-            &libs,
+            &[movies],
+            &[movies],
             Path::new("/media/Movies/Inception/Inception.mkv"),
             Path::new("/media/Movies/Inception/Inception.mkv.bak"),
             false,
@@ -623,7 +662,8 @@ mod tests {
 
         // Media -> sidecar (.nfo): must emit Deleted for old media + Created for sidecar.
         let to_nfo = plan_rename_events(
-            &libs,
+            &[movies],
+            &[movies],
             Path::new("/media/Movies/Inception/Inception.mkv"),
             Path::new("/media/Movies/Inception/Inception.nfo"),
             false,

@@ -4,7 +4,6 @@ pub(super) fn needs_embedded_subtitle_check(source: &MediaSourceInfo) -> bool {
     source.media_streams.iter().any(|stream| {
         stream.stream_type == Some(MediaStreamType::Subtitle)
             && !stream.is_external
-            && stream.path.as_deref().is_none_or(str::is_empty)
             && !(stream.is_external_url == Some(true) && stream.delivery_url.is_some())
             && stream
                 .codec
@@ -124,9 +123,7 @@ pub(super) fn configure_subtitle_delivery(
     if stream.is_external_url == Some(true) && stream.delivery_url.is_some() {
         return;
     }
-    let has_external_path =
-        stream.is_external || stream.path.as_deref().is_some_and(|path| !path.is_empty());
-    if !has_external_path && !allow_embedded_extraction {
+    if !stream.is_external && !allow_embedded_extraction {
         stream.supports_external_stream = false;
         stream.delivery_url = None;
         stream.is_external_url = Some(false);

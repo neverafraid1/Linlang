@@ -9,7 +9,7 @@ pub(crate) use credits::replace_credits;
 pub use credits::{
     tmdb_keys_for_version, upsert_import_stubs, upsert_person_stubs_keys, upsert_stubs,
 };
-pub use items::filtered_people_page;
+pub use items::{filtered_people_page, requested_person_ids};
 pub(in crate::repo) use items::{person_item_scope, profile_sort_key};
 
 use crate::error::DbResult;
@@ -158,10 +158,11 @@ fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
     scope
 }
 
-fn visible_people(
+fn visible_credits(
     library_ids: Option<&[i64]>,
     policy: VisibilityPolicy<'_>,
     entity_filter: Condition,
+    person_id: Expr,
 ) -> SelectStatement {
     let entity = Alias::new("entity");
     let mut credit = Query::select();
@@ -174,13 +175,22 @@ fn visible_people(
             entity.clone(),
             Expr::col((entity.clone(), EntityCol::Id)).equals((Credits, CreditCol::EntityId)),
         )
-        .and_where(Expr::col((Credits, CreditCol::PersonId)).eq(person_col(Col::Id)))
+        .and_where(Expr::col((Credits, CreditCol::PersonId)).eq(person_id))
         .and_where(Expr::col((entity.clone(), EntityCol::PrimaryVersionId)).is_not_null())
         .cond_where(seaorm_visibility_condition("entity", policy));
     if let Some(ids) = library_ids {
         credit.and_where(alias_col_eq_any(entity, EntityCol::LibraryId, ids.to_vec()));
     }
     credit.cond_where(entity_filter);
+    credit
+}
+
+fn visible_people(
+    library_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    entity_filter: Condition,
+) -> SelectStatement {
+    let credit = visible_credits(library_ids, policy, entity_filter, person_col(Col::Id));
     Query::select()
         .from_as("person_profiles", Alias::new("person"))
         .and_where(Expr::exists(credit))
@@ -408,13 +418,46 @@ pub async fn people_page(
     Ok((rows, total))
 }
 
+/// A favorite edit only needs proof of one visible credit, not the profile.
+pub async fn has_visible_credit(
+    pool: &PgPool,
+    person_id: i64,
+    library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<bool> {
+    if library_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut credit = visible_credits(
+        Some(library_ids),
+        policy,
+        Condition::all(),
+        Expr::val(person_id),
+    );
+    credit.limit(1);
+    Ok(orm_db(pool)
+        .query_one(&credit)
+        .await
+        .map_err(orm_err)?
+        .is_some())
+}
+
 pub async fn set_favorite(
     pool: &PgPool,
     user_id: Uuid,
     person_id: i64,
     is_favorite: bool,
-) -> DbResult<()> {
-    UserData::insert(user_person_data::ActiveModel {
+) -> DbResult<bool> {
+    if !is_favorite {
+        let deleted = UserData::delete_many()
+            .filter(favorite_condition(user_id))
+            .filter(UserCol::PersonId.eq(person_id))
+            .exec(&orm_db(pool))
+            .await
+            .map_err(orm_err)?;
+        return Ok(deleted.rows_affected > 0);
+    }
+    let affected = UserData::insert(user_person_data::ActiveModel {
         user_id: Set(user_id),
         person_id: Set(person_id),
         is_favorite: Set(is_favorite),
@@ -422,12 +465,13 @@ pub async fn set_favorite(
     .on_conflict(
         OnConflict::columns([UserCol::UserId, UserCol::PersonId])
             .update_column(UserCol::IsFavorite)
+            .action_and_where(Expr::col((UserData, UserCol::IsFavorite)).ne(is_favorite))
             .to_owned(),
     )
-    .exec_with_returning(&orm_db(pool))
+    .exec_without_returning(&orm_db(pool))
     .await
     .map_err(orm_err)?;
-    Ok(())
+    Ok(affected != 0)
 }
 
 pub async fn is_favorite(pool: &PgPool, user_id: Uuid, person_id: i64) -> DbResult<bool> {

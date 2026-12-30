@@ -43,24 +43,24 @@ impl PlaybackService {
                 starting,
                 completed,
                 store,
-                ..
+                replace,
             } if !runtime.clock.completed() => {
                 let pos = positions.reported.unwrap_or(0);
                 if !store && pos > 0 {
-                    queue_progress(
-                        self,
-                        PlaybackProgressUpdate {
-                            write: self.playback.progress_write(&auth.session_id),
-                            session_id: auth.session_id.clone(),
-                            user_id: runtime.user_id,
-                            item_id: runtime.item_id,
-                            version_id: runtime.resolved_item_id,
-                            position_ticks: pos,
-                            run_time_ticks: runtime.run_time_ticks,
-                            played_to_completion: input.report.played_to_completion,
-                            reported_at: at,
-                        },
-                    );
+                    let update = Arc::new(emby_playback::progress::PlaybackProgress {
+                        write: self.playback.progress_write(&auth.session_id),
+                        session_written: replace,
+                        session_id: auth.session_id.clone(),
+                        user_id: runtime.user_id,
+                        item_id: runtime.item_id,
+                        version_id: runtime.resolved_item_id,
+                        position_ticks: pos,
+                        run_time_ticks: runtime.run_time_ticks,
+                        played_to_completion: input.report.played_to_completion,
+                        reported_at: at,
+                    });
+                    runtime.pending_position = Arc::downgrade(&update);
+                    queue_progress(self, update);
                 }
                 let transition = runtime.clock.progress(positions, paused, at);
                 if let Some(pause) = transition {
@@ -152,6 +152,7 @@ impl PlaybackService {
                     library_id: runtime.library_id,
                     run_time_ticks: runtime.run_time_ticks,
                     occurred_at: at,
+                    playback_rate: input.report.playback_rate,
                     change,
                 });
             }

@@ -4,10 +4,36 @@ pub async fn list_targets(
     state: &ImageStore,
     cfg: &CoverGeneratorConfig,
 ) -> AppResult<Vec<CoverTargetSummary>> {
-    let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    let collections = emby_db::repo::collections::get_all(&state.db).await?;
+    list_scoped_targets(state, cfg, None).await
+}
 
-    let library_ids: Vec<i64> = libraries.iter().map(|lib| lib.id).collect();
+pub(super) async fn list_scoped_targets(
+    state: &ImageStore,
+    cfg: &CoverGeneratorConfig,
+    requested: Option<&[(CoverTargetKind, i64)]>,
+) -> AppResult<Vec<CoverTargetSummary>> {
+    use emby_db::repo::{collections, libraries};
+    let (libraries, collections) = if let Some(keys) = requested {
+        let mut library_ids = Vec::new();
+        let mut collection_ids = Vec::new();
+        for &(kind, id) in keys {
+            match kind {
+                CoverTargetKind::Library => library_ids.push(id),
+                CoverTargetKind::Collection => collection_ids.push(id),
+            }
+        }
+        (
+            libraries::list_cover_targets(&state.db, Some(&library_ids)).await?,
+            collections::get_by_ids(&state.db, &collection_ids).await?,
+        )
+    } else {
+        (
+            libraries::list_cover_targets(&state.db, None).await?,
+            collections::get_all(&state.db).await?,
+        )
+    };
+
+    let library_ids: Vec<i64> = libraries.iter().map(|lib| lib.0).collect();
     let collection_ids: Vec<i64> = collections.iter().map(|col| col.id).collect();
 
     let library_tags: HashMap<i64, String> =
@@ -26,15 +52,14 @@ pub async fn list_targets(
     .collect();
 
     let mut summaries = Vec::with_capacity(libraries.len() + collections.len());
-    for lib in libraries {
-        let current_tag = library_tags.get(&lib.id).cloned();
-        let is_virtual = lib.is_virtual();
+    for (id, name, collection_type, is_virtual) in libraries {
+        let current_tag = library_tags.get(&id).cloned();
         summaries.push(build_target_summary(
             cfg,
             CoverTargetKind::Library,
-            lib.id,
-            lib.name,
-            Some(lib.r#type),
+            id,
+            name,
+            Some(collection_type),
             is_virtual,
             current_tag,
         ));
@@ -94,6 +119,14 @@ pub async fn resolve_target_descriptor(
     raw_target_key: &str,
 ) -> AppResult<TargetDescriptor> {
     let (kind, id) = parse_target_key_checked(raw_target_key)?;
+    resolve_target_by_id(state, kind, id).await
+}
+
+pub(super) async fn resolve_target_by_id(
+    state: &ImageStore,
+    kind: CoverTargetKind,
+    id: i64,
+) -> AppResult<TargetDescriptor> {
     let target_key = format_cover_target_key(kind, id);
     match kind {
         CoverTargetKind::Library => {

@@ -186,16 +186,41 @@ pub struct ScrobbleActionResult {
     pub progress_too_low: bool,
 }
 
+fn parse_scrobble_action(status: StatusCode, text: &str) -> Result<String, ScrobbleClientError> {
+    let invalid = || ScrobbleClientError::Upstream {
+        status: Some(status.as_u16()),
+        message: "Invalid scrobble action receipt".into(),
+    };
+    let receipt: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    receipt["action"]
+        .as_str()
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(invalid)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SyncWriteCounts {
     pub added_movies: u64,
     pub added_shows: u64,
     pub added_episodes: u64,
     pub deleted_movies: u64,
+    pub deleted_shows: u64,
     pub deleted_episodes: u64,
     pub not_found_movies: u64,
     pub not_found_shows: u64,
     pub not_found_episodes: u64,
+}
+
+impl SyncWriteCounts {
+    pub(super) fn added_series_or_episodes(&self) -> u64 {
+        if self.added_shows > 0 {
+            self.added_shows
+        } else {
+            self.added_episodes
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -791,14 +816,8 @@ impl ScrobbleClient {
             });
         }
         ensure_success(status, &text)?;
-        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        let action = parsed
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or(action_path)
-            .to_string();
         Ok(ScrobbleActionResult {
-            action,
+            action: parse_scrobble_action(status, &text)?,
             duplicate: false,
             progress_too_low: false,
         })
@@ -819,7 +838,7 @@ impl ScrobbleClient {
             return Err(ScrobbleClientError::FavoritesLimitExceeded);
         }
         ensure_success(status, &text)?;
-        Ok(parse_sync_write_counts(&text))
+        parse_sync_write_counts(&text, path, payload)
     }
 
     pub(crate) async fn sync_history(
@@ -1511,6 +1530,22 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn scrobble_receipts_require_an_explicit_action() {
+        let parse = |text| super::parse_scrobble_action(super::StatusCode::CREATED, text);
+        for text in [
+            "not json",
+            "{}",
+            r#"["scrobble"]"#,
+            r#"{"action":false}"#,
+            r#"{"action":" "}"#,
+        ] {
+            assert!(parse(text).is_err());
+        }
+        assert_eq!(parse(r#"{"id":1,"action":"pause"}"#).unwrap(), "pause");
+        assert_eq!(parse(r#"{"action":"scrobble"}"#).unwrap(), "scrobble");
     }
 
     #[test]

@@ -162,18 +162,38 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         &[(1, 1, "Pilot")],
     )
     .await;
-    for (series_id, language) in [(Some(show), "chi"), (None, "eng")] {
-        track_selections::TrackSelectionWrite {
-            user_id: uid,
-            version_id: episodes[0],
-            series_id,
-            audio: None,
-            subtitle: Some(json!({"lang":language})),
-        }
-        .save(&pool)
+    let selection = |series_id, language: &str| track_selections::TrackSelectionWrite {
+        user_id: uid,
+        version_id: episodes[0],
+        series_id,
+        audio: None,
+        subtitle: Some(json!({"lang":language})),
+    };
+    let row_versions = async || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT f.xmin::text, s.xmin::text FROM user_track_selections f
+             JOIN user_series_track_selections s USING (user_id, track_type)
+             WHERE f.user_id = $1 AND f.version_id = $2 AND f.track_type = 'subtitle'",
+        )
+        .bind(uid)
+        .bind(episodes[0])
+        .fetch_one(&pool)
         .await
-        .unwrap();
-    }
+        .unwrap()
+    };
+    selection(Some(show), "chi").save(&pool).await.unwrap();
+    let original = row_versions().await;
+    selection(Some(show), "chi").save(&pool).await.unwrap();
+    assert_eq!(row_versions().await, original);
+    selection(None, "eng").save(&pool).await.unwrap();
+    let changed = row_versions().await;
+    assert_ne!(changed.0, original.0);
+    assert_eq!(changed.1, original.1);
+    // The series catches up with this episode without rewriting the file row.
+    selection(Some(show), "eng").save(&pool).await.unwrap();
+    let synced = row_versions().await;
+    assert_eq!(synced.0, changed.0);
+    assert_ne!(synced.1, changed.1);
     let tracks = track_selections::get_for_playback(&pool, uid, &episodes[..1], Some(show))
         .await
         .unwrap();
@@ -274,6 +294,21 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
     ep_ins.index_number = Some(2);
     ep_ins.path = Some(format!("/tmp/leaflib_{suffix}/ShowA/S01E02.mkv"));
     let (ep_vid, _) = items::insert_migrated_item(&pool, &ep_ins).await.unwrap();
+
+    let dispatch = posterizarr::dispatch_episodes(&pool, lib_id, vec![series_vid, ep_vid, ep_vid])
+        .await
+        .unwrap();
+    assert_eq!(dispatch.len(), 1);
+    assert_eq!(dispatch[0].series_entity_id, series_eid);
+    assert_eq!(dispatch[0].version_id, ep_vid);
+    assert_eq!((dispatch[0].season, dispatch[0].number), (1, 2));
+    assert_eq!(dispatch[0].name, ep_ins.name);
+    assert!(
+        posterizarr::dispatch_episodes(&pool, -1, vec![ep_vid])
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let found_assets = posterizarr::find_assets(
         &pool,
@@ -397,15 +432,20 @@ async fn leaf_repositories_roundtrip_upserts_returning_and_filters() {
         &pool,
         &[lib_id],
         VisibilityPolicy::default(),
-        Some(series_vid),
-        episode_catalog::VirtualEpisodeKind::Missing,
-        0,
-        Some(10),
+        episode_catalog::VirtualEpisodeQuery {
+            series_id: Some(series_vid),
+            kind: episode_catalog::VirtualEpisodeKind::Missing,
+            start_index: 0,
+            limit: Some(10),
+            include_total: true,
+            primary_image: false,
+            thumb_image: false,
+        },
     )
     .await
     .unwrap();
     assert_eq!(missing_page.total_count, 1);
-    assert_eq!(missing_page.items[0].episode.episode_number, 1);
+    assert_eq!(missing_page.items[0].episode_number, 1);
     publish(&external).await.unwrap();
     assert!(
         episode_catalog::get_for_series_ids(&pool, &[series_vid])
@@ -641,6 +681,24 @@ async fn assert_device_identifiers_and_options(
             .send()
     };
     assert_eq!(rename("Den").await.unwrap().status(), 204);
+    let device_xmin = async || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM devices WHERE id = $1")
+            .bind(reported)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let named = device_xmin().await;
+    assert_eq!(
+        app.post_auth(&format!("/Devices/Options?Id={reported}"), &token)
+            .json(&json!({"CustomName": "Den"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    assert_eq!(device_xmin().await, named);
     let view = async |path: &str| {
         app.get_auth(path, &token)
             .send()
@@ -652,6 +710,20 @@ async fn assert_device_identifiers_and_options(
             .await
             .unwrap()
     };
+    let count_only = view("/Devices?Limit=0").await;
+    assert_eq!(count_only["Items"], json!([]));
+    assert!(count_only["TotalRecordCount"].as_u64().unwrap() > 0);
+    let first = view("/Devices?Limit=1").await;
+    assert_eq!(first["Items"].as_array().unwrap().len(), 1);
+    assert!(first["TotalRecordCount"].as_u64().unwrap() > 0);
+    let tail = view("/Devices?StartIndex=1&Limit=2147483647").await;
+    let size = tail["Items"].as_array().unwrap().len();
+    assert!(size > 0);
+    assert_eq!(tail["TotalRecordCount"], size + 1);
+    assert_eq!(
+        view("/Devices?StartIndex=2147483647&Limit=1").await,
+        json!({"Items": [], "TotalRecordCount": 0})
+    );
     assert_eq!(
         view(&format!("/Devices/Info?Id={reported}")).await["Name"],
         "Den"
@@ -1549,11 +1621,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     )
     .await
     .unwrap();
-    assert!(
-        scrape_tracking::is_scrape_in_backoff(&pool, entity_id)
-            .await
-            .unwrap()
-    );
+    assert!(!scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
     assert!(
         !scrape_tracking::scrape_queue_item_due(&pool, item_id)
             .await
@@ -1576,11 +1644,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             .unwrap(),
         1
     );
-    assert!(
-        !scrape_tracking::is_scrape_in_backoff(&pool, entity_id)
-            .await
-            .unwrap()
-    );
+    assert!(scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
     assert!(
         scrape_tracking::scrape_queue_item_due(&pool, item_id)
             .await
@@ -1686,7 +1750,7 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
     use emby_db::repo::{
         items, libraries,
         scrobble::{
-            self, BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate,
+            self, BindingWriteError, RemoteBatch, RemoteResumeUpdate, RemoteUnwatchedUpdate,
             RemoteWatchedUpdate, ScrobbleAccountOptionsUpdate,
         },
         users,
@@ -1820,9 +1884,10 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
             position_ticks: 1_000_000,
             paused_at: base_time - Duration::minutes(1) + Duration::nanoseconds(nanos),
         };
-        let applied = scrobble::apply_remote_resume_batch(&pool, uid, "trakt", bv, &[pause])
-            .await
-            .unwrap();
+        let applied =
+            scrobble::apply_remote_batch(&pool, uid, "trakt", bv, RemoteBatch::Resume(&[pause]))
+                .await
+                .unwrap();
         assert_eq!(applied, expected);
     }
 
@@ -1856,14 +1921,28 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
         let bar_a = Arc::clone(&barrier);
         let task_a = tokio::spawn(async move {
             bar_a.wait().await;
-            scrobble::apply_remote_watched_batch(&pool_a, uid, "trakt", bv, &asc_watched).await
+            scrobble::apply_remote_batch(
+                &pool_a,
+                uid,
+                "trakt",
+                bv,
+                RemoteBatch::Watched(&asc_watched),
+            )
+            .await
         });
 
         let pool_b = pool.clone();
         let bar_b = Arc::clone(&barrier);
         let task_b = tokio::spawn(async move {
             bar_b.wait().await;
-            scrobble::apply_remote_resume_batch(&pool_b, uid, "trakt", bv, &desc_resume).await
+            scrobble::apply_remote_batch(
+                &pool_b,
+                uid,
+                "trakt",
+                bv,
+                RemoteBatch::Resume(&desc_resume),
+            )
+            .await
         });
 
         let (res_a, res_b) = tokio::join!(task_a, task_b);
@@ -1890,17 +1969,17 @@ async fn scrobble_concurrent_overlapping_batches_do_not_deadlock() {
 
     // Verify unwatched reversal on first movie when observed timestamps match.
     let first_synced = &synced_movies[0];
-    let unwatched_applied = scrobble::apply_remote_unwatched_batch(
+    let unwatched_applied = scrobble::apply_remote_batch(
         &pool,
         uid,
         "trakt",
         bv,
-        &[RemoteUnwatchedUpdate {
+        RemoteBatch::Unwatched(&[RemoteUnwatchedUpdate {
             version_id: first_synced.version_id,
             expected_content_id: first_synced.content_id,
             observed_updated_at: first_synced.playback_position_updated_at,
             observed_last_played_at: first_synced.last_played_date,
-        }],
+        }]),
     )
     .await
     .unwrap();

@@ -442,7 +442,7 @@ pub(crate) async fn replace_credits(
     tx: &DatabaseTransaction,
     entity_id: i64,
     value: &Value,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     let credits: Vec<Credit> = serde_json::from_value(value.clone())
         .map_err(|err| DbError::ValidationError(format!("Invalid credits: {err}")))?;
     let stubs = credits
@@ -470,27 +470,56 @@ pub(crate) async fn replace_credits(
             i32::try_from(index).map_err(|_| DbError::ValidationError("Cast too large".into()))?;
         credit.extra.remove("PrimaryImageTag");
         credit.extra.remove("PublicId");
-        models.push(credits::ActiveModel {
-            entity_id: Set(entity_id),
-            ordinal: Set(ordinal),
-            person_id: Set(resolved[&stub.identity_key].1),
-            credited_name: Set(credit.name.trim().to_owned()),
-            person_type: Set(credit.kind.unwrap_or_else(|| "Actor".into())),
-            role: Set(credit.role.unwrap_or_default()),
-            sort_order: Set(credit.sort_order.unwrap_or(ordinal)),
-            extra_data: Set(Value::Object(credit.extra)),
-        });
+        models.push(serde_json::json!({
+            "ordinal": ordinal,
+            "person_id": resolved[&stub.identity_key].1,
+            "credited_name": credit.name.trim(),
+            "person_type": credit.kind.as_deref().unwrap_or("Actor"),
+            "role": credit.role.unwrap_or_default(),
+            "sort_order": credit.sort_order.unwrap_or(ordinal),
+            "extra_data": credit.extra,
+        }));
     }
-    credits::Entity::delete_many()
+    // An ordinal identifies one credit, not a person. A person can have
+    // multiple roles. Only ordinals after the new end can disappear.
+    let removed = credits::Entity::delete_many()
         .filter(credits::Column::EntityId.eq(entity_id))
+        .filter(
+            credits::Column::Ordinal.gte(
+                i32::try_from(models.len())
+                    .map_err(|_| DbError::ValidationError("Cast too large".into()))?,
+            ),
+        )
         .exec(tx)
         .await
-        .map_err(orm_err)?;
-    for chunk in models.chunks(1000) {
-        credits::Entity::insert_many(chunk.iter().cloned())
-            .exec_without_returning(tx)
-            .await
-            .map_err(orm_err)?;
+        .map_err(orm_err)?
+        .rows_affected;
+    if models.is_empty() {
+        return Ok(removed != 0);
     }
-    Ok(())
+    // arch-guard: allow-raw-sql(PostgreSQL MERGE against a typed cast recordset skips unchanged rows without taking conflict locks)
+    let statement = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"MERGE INTO person_credits c
+           USING jsonb_to_recordset($2::jsonb) AS i(ordinal int, person_id bigint, credited_name text,
+                person_type text, role text, sort_order int, extra_data jsonb)
+           ON c.entity_id = $1 AND c.ordinal = i.ordinal
+           WHEN MATCHED AND
+               (c.person_id, c.credited_name, c.person_type, c.role, c.sort_order, c.extra_data)
+               IS DISTINCT FROM
+               (i.person_id, i.credited_name, i.person_type, i.role, i.sort_order, i.extra_data)
+           THEN UPDATE SET person_id=i.person_id, credited_name=i.credited_name,
+                person_type=i.person_type, role=i.role, sort_order=i.sort_order, extra_data=i.extra_data
+           WHEN NOT MATCHED THEN INSERT (entity_id, ordinal, person_id, credited_name,
+                person_type, role, sort_order, extra_data)
+           VALUES ($1, i.ordinal, i.person_id, i.credited_name, i.person_type, i.role,
+                   i.sort_order, i.extra_data)"#,
+        [entity_id.into(), Value::Array(models).into()],
+    );
+    let changed = tx
+        .execute_raw(statement)
+        .await
+        .map_err(orm_err)?
+        .rows_affected();
+    Ok(removed + changed != 0)
 }

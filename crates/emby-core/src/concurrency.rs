@@ -38,10 +38,18 @@ impl ProgressThrottle {
     }
 
     pub fn should_report(&self, pct: f32, finished: bool) -> bool {
+        self.should_report_at(Instant::now(), pct, finished)
+    }
+
+    fn should_report_at(&self, now: Instant, pct: f32, finished: bool) -> bool {
         let mut last = lock_unpoisoned(&self.last_report);
         let (last_at, last_pct) = *last;
-        if finished || pct - last_pct >= 2.0 || last_at.elapsed() >= PROGRESS_UPDATE_MIN_INTERVAL {
-            *last = (Instant::now(), pct);
+        if pct > last_pct
+            && (finished
+                || pct - last_pct >= 2.0
+                || now.duration_since(last_at) >= PROGRESS_UPDATE_MIN_INTERVAL)
+        {
+            *last = (now, pct);
             true
         } else {
             false
@@ -405,6 +413,19 @@ mod tests {
     fn assert_pending(wait: Pin<&mut impl Future>) {
         let mut context = Context::from_waker(Waker::noop());
         assert!(wait.poll(&mut context).is_pending());
+    }
+
+    #[test]
+    fn fast_batches_bound_progress_writes_and_report_completion_once() {
+        let throttle = super::ProgressThrottle::new();
+        let now = Instant::now();
+        let reports: Vec<_> = (1..=1000)
+            .filter(|&done| throttle.should_report_at(now, done as f32 / 10.0, done == 1000))
+            .collect();
+        assert_eq!(reports.last(), Some(&1000));
+        assert!(reports.len() <= 51);
+        assert!(!throttle.should_report_at(now, 100.0, true));
+        assert!(!throttle.should_report_at(now + Duration::from_secs(2), 80.0, false));
     }
 
     #[test]

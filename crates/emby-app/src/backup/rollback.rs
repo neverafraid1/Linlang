@@ -1,5 +1,5 @@
 use super::*;
-use tokio::io::AsyncWriteExt;
+use std::io::Write;
 
 fn restore_marker(config: &AppConfig) -> PathBuf {
     config
@@ -43,19 +43,24 @@ impl RestorePoint {
         let active = state.restore_window.subscribe();
         state.check_shutdown()?;
         let marker = restore_marker(&state.config);
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-            .await?;
-        file.write_all(self.root.as_os_str().as_encoded_bytes())
-            .await?;
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(RestoreWindow {
-            _active: active,
-            marker,
+        // Publish only a complete recovery path. An interrupted write (e.g.
+        // ENOSPC after the rollback dump) must leave startup unblocked.
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || -> AppResult<RestoreWindow> {
+            let mut file = tempfile::NamedTempFile::new_in(&root)?;
+            file.write_all(root.as_os_str().as_encoded_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&marker)
+                .map_err(|error| error.error)?;
+            Ok(RestoreWindow {
+                _active: active,
+                marker,
+            })
         })
+        .await
+        .map_err(|error| {
+            AppError::InternalError(format!("Restore marker publication failed: {error}"))
+        })?
     }
 
     pub(super) async fn create(backups: &Path) -> AppResult<Self> {

@@ -44,80 +44,94 @@ impl From<emby_db::repo::images::UserPrimaryImageRow> for UserPrimaryImage {
     }
 }
 
-pub(super) enum UserFields {
-    Public,
-    Private { subtitle_mode: String },
+// Validate the response configuration before provisioning a user. Keep
+// the same snapshot through response rendering.
+pub(super) async fn subtitle_mode(state: &Users) -> AppResult<String> {
+    Ok(state
+        .accounts
+        .runtime_config
+        .read()
+        .await
+        .playback_track_preferences
+        .as_ref()
+        .map_err(Clone::clone)?
+        .subtitle_mode
+        .clone())
 }
 
-impl UserFields {
-    // Validate the response configuration before provisioning a user or
-    // issuing a session. Keep the same snapshot through response rendering.
-    pub(super) async fn private(state: &Users) -> AppResult<Self> {
-        let subtitle_mode = state
-            .accounts
-            .runtime_config
-            .read()
-            .await
-            .playback_track_preferences
-            .as_ref()
-            .map_err(Clone::clone)?
-            .subtitle_mode
-            .clone();
-        Ok(Self::Private { subtitle_mode })
-    }
-}
-
-pub(super) fn user_row_to_emby_json(
-    row: &emby_db::models::UserRow,
+fn user_summary(
+    id: Uuid,
+    name: &str,
     server_id: &str,
-    fields: &UserFields,
+    has_password: bool,
     primary_image: Option<&UserPrimaryImage>,
-) -> Value {
-    let prefix = user_prefix(&row.name);
+) -> serde_json::Map<String, Value> {
     let mut item = serde_json::Map::new();
-    item.insert("Name".into(), json!(row.name));
+    item.insert("Name".into(), json!(name));
     item.insert("ServerId".into(), json!(server_id));
-    if let Some(prefix) = prefix {
+    item.insert("Id".into(), json!(id.simple().to_string()));
+    if let Some(prefix) = user_prefix(name) {
         item.insert("Prefix".into(), json!(prefix));
     }
-    if matches!(fields, UserFields::Private { .. }) {
-        item.insert("DateCreated".into(), json!(emby_date(row.created_at)));
-    }
-    item.insert("Id".into(), json!(row.id.simple().to_string()));
     if let Some(image) = primary_image {
         item.insert("PrimaryImageTag".into(), json!(image.tag));
         if let Some(aspect_ratio) = image.aspect_ratio {
             item.insert("PrimaryImageAspectRatio".into(), json!(aspect_ratio));
         }
     }
-    item.insert("HasPassword".into(), json!(!row.password_hash.is_empty()));
-    item.insert(
-        "HasConfiguredPassword".into(),
-        json!(!row.password_hash.is_empty()),
+    item.insert("HasPassword".into(), json!(has_password));
+    item.insert("HasConfiguredPassword".into(), json!(has_password));
+    item
+}
+
+pub(super) fn public_user_to_emby_json(
+    row: &user_repo::PublicUser,
+    server_id: &str,
+    primary_image: Option<&UserPrimaryImage>,
+) -> Value {
+    let mut item = user_summary(
+        row.id,
+        &row.name,
+        server_id,
+        row.has_password,
+        primary_image,
     );
-    if matches!(fields, UserFields::Public) {
-        item.insert(
-            "LastLoginDate".into(),
-            json!(emby_date(row.last_login_at.unwrap_or(row.created_at))),
-        );
-        item.insert(
-            "LastActivityDate".into(),
-            json!(emby_date(row.last_activity_at.unwrap_or(row.created_at))),
-        );
+    item.insert(
+        "LastLoginDate".into(),
+        json!(emby_date(row.last_login_at.unwrap_or(row.created_at))),
+    );
+    item.insert(
+        "LastActivityDate".into(),
+        json!(emby_date(row.last_activity_at.unwrap_or(row.created_at))),
+    );
+    Value::Object(item)
+}
+
+pub(super) fn user_row_to_emby_json(
+    row: &emby_db::models::UserRow,
+    server_id: &str,
+    subtitle_mode: &str,
+    primary_image: Option<&UserPrimaryImage>,
+) -> Value {
+    let mut item = user_summary(
+        row.id,
+        &row.name,
+        server_id,
+        !row.password_hash.is_empty(),
+        primary_image,
+    );
+    item.insert("DateCreated".into(), json!(emby_date(row.created_at)));
+    if let Some(last_login) = row.last_login_at {
+        item.insert("LastLoginDate".into(), json!(emby_date(last_login)));
     }
-    if let UserFields::Private { subtitle_mode } = fields {
-        if let Some(last_login) = row.last_login_at {
-            item.insert("LastLoginDate".into(), json!(emby_date(last_login)));
-        }
-        if let Some(last_activity) = row.last_activity_at {
-            item.insert("LastActivityDate".into(), json!(emby_date(last_activity)));
-        }
-        item.insert(
-            "Configuration".into(),
-            effective_user_configuration_with_global(&row.configuration, subtitle_mode),
-        );
-        item.insert("Policy".into(), effective_user_policy(&row.policy));
+    if let Some(last_activity) = row.last_activity_at {
+        item.insert("LastActivityDate".into(), json!(emby_date(last_activity)));
     }
+    item.insert(
+        "Configuration".into(),
+        effective_user_configuration_with_global(&row.configuration, subtitle_mode),
+    );
+    item.insert("Policy".into(), effective_user_policy(&row.policy));
     Value::Object(item)
 }
 
@@ -136,22 +150,17 @@ pub(super) async fn user_primary_images(
 pub(super) async fn user_rows_to_emby_json(
     state: &Users,
     rows: &[emby_db::models::UserRow],
-    include_private_fields: bool,
 ) -> AppResult<Vec<Value>> {
     let user_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let primary_images = user_primary_images(state, &user_ids).await?;
-    let fields = if include_private_fields {
-        UserFields::private(state).await?
-    } else {
-        UserFields::Public
-    };
+    let mode = subtitle_mode(state).await?;
     Ok(rows
         .iter()
         .map(|row| {
             user_row_to_emby_json(
                 row,
                 &state.accounts.server_id,
-                &fields,
+                &mode,
                 primary_images.get(&row.id),
             )
         })

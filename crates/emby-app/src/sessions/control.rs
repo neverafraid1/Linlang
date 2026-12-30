@@ -21,14 +21,7 @@ pub enum SessionAction {
 }
 
 pub fn additional_users_contains(capabilities: &Value, user_id: Uuid) -> bool {
-    additional_users_from_capabilities(capabilities)
-        .iter()
-        .any(|user| {
-            user.get("UserId")
-                .and_then(Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-                == Some(user_id)
-        })
+    additional_user_ids(capabilities).any(|id| id == user_id)
 }
 
 impl SessionActor<'_> {
@@ -102,15 +95,15 @@ impl SessionUpdates {
             }
             SessionAction::Replace(body) => replace_capabilities(&mut caps, body)?,
             SessionAction::AddUser(id) => {
-                let name = users::get_name_by_id(pool, id)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("User not found".into()))?;
+                if !users::exists(pool, id).await? {
+                    return Err(AppError::NotFound("User not found".into()));
+                }
                 if row.user_id.is_none() || row.user_id == Some(id) {
                     return Ok(());
                 }
-                change_member(&mut caps, id, Some(name))?;
+                change_member(&mut caps, id, true)?;
             }
-            SessionAction::RemoveUser(id) => change_member(&mut caps, id, None)?,
+            SessionAction::RemoveUser(id) => change_member(&mut caps, id, false)?,
         }
         if caps != row.capabilities {
             let updates = self.clone();
@@ -144,24 +137,19 @@ fn replace_capabilities(caps: &mut Value, mut body: Value) -> AppResult<()> {
     Ok(())
 }
 
-fn change_member(caps: &mut Value, id: Uuid, name: Option<String>) -> AppResult<()> {
+fn change_member(caps: &mut Value, id: Uuid, add: bool) -> AppResult<()> {
+    if additional_users_contains(caps, id) == add {
+        return Ok(());
+    }
     let users = session_state_object_mut(caps)?
         .entry(ADDITIONAL_USERS_STATE_KEY)
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or_else(|| AppError::InternalError("Invalid additional users".into()))?;
-    users.retain(|entry| {
-        entry
-            .get("UserId")
-            .and_then(Value::as_str)
-            .and_then(|v| Uuid::parse_str(v).ok())
-            != Some(id)
-    });
-    if let Some(name) = name {
-        let user_id = id.simple().to_string();
-        users.push(
-            json!({"UserId":user_id,"UserName":name,"UserInternalId":stable_numeric_id(&user_id)}),
-        );
+    if add {
+        users.push(json!({"UserId": id.simple().to_string()}));
+    } else {
+        users.retain(|entry| additional_user_id(entry) != Some(id));
     }
     Ok(())
 }
@@ -177,12 +165,16 @@ mod tests {
         replace_capabilities(&mut caps, replacement.clone()).unwrap();
         assert_eq!(caps, json!({"Client":true}));
         let member = Uuid::new_v4();
-        change_member(&mut caps, member, Some("guest".into())).unwrap();
+        change_member(&mut caps, member, true).unwrap();
+        assert_eq!(
+            caps[SESSION_STATE_KEY][ADDITIONAL_USERS_STATE_KEY],
+            json!([{"UserId": member.simple().to_string()}])
+        );
         caps[SESSION_STATE_KEY][PLAYER_STATE_KEY] = json!({"VolumeLevel":9});
         let prior = caps.clone();
         replace_capabilities(&mut caps, replacement).unwrap();
         assert_eq!(caps, prior);
-        change_member(&mut caps, member, None).unwrap();
+        change_member(&mut caps, member, false).unwrap();
         assert!(!additional_users_contains(&caps, member));
         assert_eq!(caps[SESSION_STATE_KEY][PLAYER_STATE_KEY]["VolumeLevel"], 9);
     }

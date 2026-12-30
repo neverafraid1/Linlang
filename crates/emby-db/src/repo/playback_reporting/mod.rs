@@ -325,6 +325,7 @@ pub struct ImportedPlaybackActivity {
 pub struct ImportPlaybackHistoryResult {
     pub inserted: usize,
     pub updated: usize,
+    pub unchanged: usize,
     pub conflict_skipped: usize,
 }
 
@@ -493,6 +494,29 @@ pub async fn replace_ignored_users_tx(
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn excluded_rankings_never_acquire_a_connection() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        pool.close().await;
+        let mut filter = PlaybackStatsFilter {
+            item_types: vec!["Movie".into()],
+            ..Default::default()
+        };
+        assert!(
+            query_top_tv_shows(&pool, &filter, Some(10))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        filter.item_types = vec!["Episode".into(), "Audio".into()];
+        assert!(
+            query_top_movies(&pool, &filter, Some(10))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn activity_batch_orders_ids_and_keeps_latest_observation_then_last_tie() {

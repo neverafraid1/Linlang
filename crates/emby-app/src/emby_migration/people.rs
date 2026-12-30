@@ -60,6 +60,7 @@ pub(super) async fn prepare_people(
     cache: &mut PersonImportCache,
     cancel_rx: &mut ImportCancellation,
 ) -> AppResult<()> {
+    let mut first_error = None;
     let missing: Vec<_> = source_people.into_iter().collect();
     for batch in missing.chunks(PERSON_BATCH_SIZE) {
         let ids: Vec<_> = batch.iter().map(|(id, _)| id.as_str()).collect();
@@ -79,35 +80,39 @@ pub(super) async fn prepare_people(
         let mut staged = Vec::with_capacity(batch.len());
         let mut stubs = Vec::with_capacity(batch.len());
         for (source_id, fallback) in batch {
-            let fetched = details_by_id.remove(source_id);
-            let detail = fetched.as_ref().unwrap_or(fallback);
-            let name = string_field(detail, "Name")
+            // One missing person must not discard resolved biographies needed
+            // by unrelated titles on the same source page.
+            let Some(detail) = details_by_id.remove(source_id) else {
+                first_error.get_or_insert_with(|| {
+                    AppError::BadGateway(format!("源 Emby 人物资料缺失（Id={source_id}）"))
+                });
+                continue;
+            };
+            let name = string_field(&detail, "Name")
                 .or_else(|| string_field(fallback, "Name"))
-                .unwrap_or_else(|| "Unknown".into());
+                .ok_or_else(|| AppError::BadGateway("源 Emby 人物资料缺少姓名".into()))?;
             let provider_ids = detail
                 .get("ProviderIds")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let identity = person_identity(&provider_ids, source_server_id, source_id, &name);
+            let identity = person_identity(&provider_ids, source_server_id, source_id)?;
             stubs.push(PersonStub {
                 identity_key: identity,
                 name,
                 provider_ids,
                 image_url: None,
             });
-            let complete = fetched.is_some();
-            staged.push((
-                source_id.clone(),
-                fetched.unwrap_or_else(|| (*fallback).clone()),
-                complete,
-            ));
+            staged.push((source_id.clone(), detail));
+        }
+        if stubs.is_empty() {
+            continue;
         }
         let rows = people_repo::upsert_import_stubs(&state.db, &mut stubs).await?;
         let rows = rows
             .into_iter()
             .map(|row| (row.identity_key.clone(), row))
             .collect::<HashMap<_, _>>();
-        for ((source_id, _, _), stub) in staged.iter().zip(&stubs) {
+        for ((source_id, _), stub) in staged.iter().zip(&stubs) {
             let row = rows.get(&stub.identity_key);
             cache.insert(
                 source_id.clone(),
@@ -122,7 +127,7 @@ pub(super) async fn prepare_people(
             );
         }
         let completed = futures_util::stream::iter(staged.into_iter().zip(stubs).map(
-            |((source_id, detail, fetched), stub)| {
+            |((source_id, detail), stub)| {
                 let PersonStub {
                     identity_key: identity,
                     name,
@@ -185,7 +190,7 @@ pub(super) async fn prepare_people(
                             return Ok((source_id, None, false));
                         };
                         match image {
-                            Ok(Some(image)) => match save_person_image(&state, &image).await {
+                            Ok(Some(image)) => match save_person_image(&state, image).await {
                                 Ok(saved) => {
                                     image_path = Some(saved.0);
                                     image_tag = Some(saved.1);
@@ -219,20 +224,41 @@ pub(super) async fn prepare_people(
                         .cloned()
                         .or_else(|| row.as_ref().map(|row| row.production_locations.clone()))
                         .unwrap_or_else(|| json!([]));
-                    people_repo::complete_metadata_refresh(
-                        &state.db,
-                        &identity,
-                        &name,
-                        overview.as_deref(),
-                        &provider_ids,
-                        &external_urls,
-                        premiere_date,
-                        &production_locations,
-                        None,
-                        image_path.as_deref(),
-                        image_tag.as_deref(),
-                    )
-                    .await?;
+                    // The batch upsert has already resolved and attached provider IDs.
+                    // A cold rerun must not restart the refresh schedule for each actor.
+                    // An outstanding refresh claim still needs to be superseded.
+                    let current = row.as_ref().is_some_and(|r| {
+                        r.metadata_refreshed_at.is_some()
+                            && r.metadata_refresh_attempted_at <= r.metadata_refreshed_at
+                            && r.name == name.trim()
+                            && r.overview == overview
+                            && r.external_urls == external_urls
+                            && r.premiere_date == premiere_date
+                            && r.production_locations == production_locations
+                            && image_path
+                                .as_ref()
+                                .is_none_or(|p| Some(p) == r.image_path.as_ref())
+                            && image_tag
+                                .as_ref()
+                                .is_none_or(|t| Some(t) == r.primary_image_tag.as_ref())
+                            && !cleared_missing_image
+                    });
+                    if !current {
+                        people_repo::complete_metadata_refresh(
+                            &state.db,
+                            &identity,
+                            &name,
+                            overview.as_deref(),
+                            &provider_ids,
+                            &external_urls,
+                            premiere_date,
+                            &production_locations,
+                            None,
+                            image_path.as_deref(),
+                            image_tag.as_deref(),
+                        )
+                        .await?;
+                    }
                     if let (Some(row), Some(new_path)) = (&row, image_path.as_deref())
                         && row
                             .image_path
@@ -242,8 +268,7 @@ pub(super) async fn prepare_people(
                     {
                         remove_unreferenced_image_paths(&state.images, &[old_path]).await;
                     }
-                    let complete =
-                        fetched && row.is_some() && (!has_primary_image || image_tag.is_some());
+                    let complete = row.is_some() && (!has_primary_image || image_tag.is_some());
                     let final_tag = image_tag.or_else(|| {
                         (!cleared_missing_image)
                             .then(|| row.and_then(|r| r.primary_image_tag))
@@ -256,7 +281,6 @@ pub(super) async fn prepare_people(
         .buffer_unordered(IMPORT_IMAGE_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-        let mut first_error = None;
         for result in completed {
             match result {
                 Ok((source_id, final_tag, complete)) => {
@@ -267,65 +291,70 @@ pub(super) async fn prepare_people(
                 }
                 Err(error) => {
                     tracing::warn!(%error, "Emby import person sync failed");
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+                    first_error.get_or_insert(error);
                 }
             }
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
-pub fn normalized_people(item: &Value, source_server_id: &str, cache: &PersonImportCache) -> Value {
-    let people = item
-        .get("People")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .filter_map(|(index, person)| {
-            let name = string_field(person, "Name")?;
-            let source_id = string_field(person, "Id");
-            // A failed details request may hide the provider ID that makes an
-            // actor globally canonical. Do not persist a synthetic duplicate
-            // in that case; omit the credit for this run and let a retry add
-            // it once the source can resolve the person.
-            let identity = match source_id.as_deref() {
-                Some(id) => cache.get(id)?.identity.clone(),
-                None => person_identity(&json!({}), source_server_id, "", &name),
-            };
-            let mut credit = json!({
-                "Id": identity,
-                "Name": name,
-                "Role": string_field(person, "Role").unwrap_or_default(),
-                "Type": string_field(person, "Type").unwrap_or_default(),
-                "SortOrder": i32_field(person, "SortOrder").unwrap_or(index as i32),
-            });
-            if let Some(person_id) = source_id.as_deref().and_then(|id| cache.get(id)?.id) {
-                credit["PublicId"] = json!(person_id.to_string());
+/// Only an explicit, completely resolved cast may replace the current credits.
+/// A missing cache entry follows a reported failure in prepare_people. A failed
+/// portrait download, by contrast, does not invalidate an established identity.
+pub(super) fn normalized_people(
+    item: &Value,
+    source_server_id: &str,
+    cache: &PersonImportCache,
+) -> AppResult<Option<Value>> {
+    let Some(people) = item.get("People") else {
+        return Ok(None);
+    };
+    let people = people
+        .as_array()
+        .ok_or_else(|| AppError::BadGateway("源 Emby 的 People 必须为数组".into()))?;
+    let mut credits = Vec::with_capacity(people.len());
+    for (index, person) in people.iter().enumerate() {
+        let name = string_field(person, "Name")
+            .ok_or_else(|| AppError::BadGateway("源 Emby 署名缺少姓名".into()))?;
+        let source_id = string_field(person, "Id");
+        let cached = match source_id.as_deref() {
+            Some(id) => {
+                let Some(person) = cache.get(id) else {
+                    return Ok(None);
+                };
+                Some(person)
             }
-            if let Some(tag) = source_id
-                .as_deref()
-                .and_then(|id| cache.get(id)?.tag.as_deref())
-            {
-                credit["PrimaryImageTag"] = json!(tag);
-            }
-            Some(credit)
-        })
-        .collect();
-    Value::Array(people)
+            None if person.get("Id").is_none() => None,
+            None => return Err(AppError::BadGateway("源 Emby 署名 Id 无效".into())),
+        };
+        let identity = match cached {
+            Some(p) => p.identity.clone(),
+            None => person_identity(&person["ProviderIds"], source_server_id, "")?,
+        };
+        let mut credit = json!({
+            "Id": identity,
+            "Name": name,
+            "Role": string_field(person, "Role").unwrap_or_default(),
+            "Type": string_field(person, "Type").unwrap_or_default(),
+            "SortOrder": i32_field(person, "SortOrder").unwrap_or(index as i32),
+        });
+        if let Some(person_id) = cached.and_then(|p| p.id) {
+            credit["PublicId"] = json!(person_id.to_string());
+        }
+        if let Some(tag) = cached.and_then(|p| p.tag.as_deref()) {
+            credit["PrimaryImageTag"] = json!(tag);
+        }
+        credits.push(credit);
+    }
+    Ok(Some(Value::Array(credits)))
 }
 
 pub fn person_identity(
     provider_ids: &Value,
     source_server_id: &str,
     source_id: &str,
-    _name: &str,
-) -> String {
+) -> AppResult<String> {
     provider_id(provider_ids, "Tmdb")
         .map(|id| format!("tmdb-person-{id}"))
         .or_else(|| {
@@ -333,15 +362,15 @@ pub fn person_identity(
                 .or_else(|| provider_id(provider_ids, "Tvdb"))
                 .map(|id| format!("tvdb-person-{id}"))
         })
-        .unwrap_or_else(|| {
-            if source_id.is_empty() {
-                return Uuid::new_v4().to_string();
-            }
-            format!(
-                "emby-person-{}",
-                stable_identity(&format!("{source_server_id}:{source_id}"))
-            )
+        .or_else(|| {
+            (!source_id.is_empty()).then(|| {
+                format!(
+                    "emby-person-{}",
+                    stable_identity(&format!("{source_server_id}:{source_id}"))
+                )
+            })
         })
+        .ok_or_else(|| AppError::BadGateway("源 Emby 署名缺少可识别的 Id 或提供商编号".into()))
 }
 
 pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option<&'a str> {
@@ -356,11 +385,14 @@ pub(super) fn provider_id<'a>(provider_ids: &'a Value, provider: &str) -> Option
 
 pub(super) async fn save_person_image(
     state: &MigrationService,
-    image: &DownloadedImage,
+    image: DownloadedImage,
 ) -> AppResult<(String, String)> {
+    use crate::image_store::ImageStoreContext;
+    let bytes = bytes::Bytes::from(image.bytes);
+    state.images.validate_image(bytes.clone()).await?;
     let stored = emby_metadata::images::store_image_blob(
         &state.cache_dir,
-        &image.bytes,
+        &bytes,
         image.content_type.as_deref(),
         None,
     )

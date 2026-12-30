@@ -303,15 +303,16 @@ async fn download_asset(
     // Prefer Posterizarr's API-key-authenticated provider endpoint so custom
     // `AssetPath` roots and BasicAuth setups never hit the SPA fallback on
     // `/poster_assets/...`.
-    if (req.ids.tmdb.is_some() || req.ids.tvdb.is_some())
-        && let PosterizarrFetchResult::Hit {
+    match fetcher
+        .fetch_existing_asset(req.media, req.kind, &req.ids, req.library)
+        .await
+    {
+        PosterizarrFetchResult::Hit {
             bytes,
             content_type,
-        } = fetcher
-            .fetch_existing_asset(req.media, req.kind, &req.ids, req.library)
-            .await
-    {
-        return Ok((bytes, content_type));
+        } => return Ok((bytes, content_type)),
+        PosterizarrFetchResult::Miss => {}
+        PosterizarrFetchResult::Error(_) => return Err("Provider asset download failed"),
     }
 
     let response = client
@@ -364,9 +365,21 @@ async fn apply(
     else {
         return Ok(None);
     };
-    let Some(initial_row) = items::get_by_id(&state.db, target.item_id)
-        .await
-        .map_err(|_| "Asset lookup failed")?
+    let lock_fields = items::MediaItemFields {
+        images: false,
+        locked_fields: true,
+        ..items::MediaItemFields::BASIC
+    };
+    let Some(initial_row) = items::get_by_id_projected(
+        &state.db,
+        target.item_id,
+        items::MediaItemFields {
+            provider_ids: true,
+            ..lock_fields
+        },
+    )
+    .await
+    .map_err(|_| "Asset lookup failed")?
     else {
         return Ok(None);
     };
@@ -400,7 +413,8 @@ async fn apply(
     {
         return Ok(None);
     }
-    let Some(latest_row) = items::get_by_id(&state.db, target.item_id)
+    // The publisher compares the initial provider IDs while holding the owner lock.
+    let Some(latest_row) = items::get_by_id_projected(&state.db, target.item_id, lock_fields)
         .await
         .map_err(|_| "Asset recheck failed")?
     else {
@@ -426,7 +440,11 @@ async fn apply(
             target.entity_id,
             target.kind,
             Some(0),
-            ImageInput::Scraped(bytes.into()),
+            ImageInput::Scraped {
+                bytes: bytes.into(),
+                provider_ids: initial_row.provider_ids,
+                replace: true,
+            },
             Some(mime),
         )
         .await?;

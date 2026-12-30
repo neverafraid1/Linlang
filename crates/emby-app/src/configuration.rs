@@ -164,6 +164,10 @@ impl Configuration {
                 .unwrap_or_else(|| default.into_iter().map(String::from).collect())
         };
         let public_port = num_setting("public_port", port)?;
+        let discovery_url = db_settings
+            .get("discovery_advertise_url")
+            .map(|raw| crate::discovery::advertise_url(raw))
+            .transpose()?;
         Ok(json!({
             "EnableUPnP": false,
             "PublicPort": public_port,
@@ -225,7 +229,7 @@ impl Configuration {
                 false,
             )?,
             "EnableLanDiscovery": bool_setting("discovery_enabled", true)?,
-            "LanDiscoveryAdvertiseUrl": str_setting("discovery_advertise_url", ""),
+            "LanDiscoveryAdvertiseUrl": discovery_url.unwrap_or(""),
             "ScanDeleteProtectMinItems": deletion.min_items(),
             "ScanDeleteProtectMaxRatioPercent": deletion.max_ratio_percent(),
             "DatabaseCacheSizeMB": num_setting("database_cache_size_mb", 128)?,
@@ -700,17 +704,19 @@ fn stage_network_url_settings(
         }
         db_updates.push(("http_proxy", Some(proxy.to_owned())));
     }
-    if let Some(url) = body.get("LanDiscoveryAdvertiseUrl").and_then(Value::as_str) {
-        let url = url.trim().trim_end_matches('/');
-        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(AppError::ValidationError(
-                "LanDiscoveryAdvertiseUrl must start with http:// or https://".into(),
-            ));
-        }
-        db_updates.push((
-            "discovery_advertise_url",
-            (!url.is_empty()).then(|| url.to_owned()),
-        ));
+    if let Some(value) = body.get("LanDiscoveryAdvertiseUrl") {
+        let raw = value.as_str().ok_or_else(|| {
+            AppError::ValidationError("LanDiscoveryAdvertiseUrl must be a string".into())
+        })?;
+        let url = match raw.trim() {
+            "" => None,
+            url => Some(
+                crate::discovery::advertise_url(url)
+                    .map_err(|error| AppError::ValidationError(error.to_string()))?
+                    .to_owned(),
+            ),
+        };
+        db_updates.push(("discovery_advertise_url", url));
     }
     Ok(())
 }
@@ -1091,6 +1097,40 @@ mod tests {
             config_section_setting_key("Encoding", "H264Crf"),
             "configuration_section_Encoding_H264Crf"
         );
+    }
+
+    #[test]
+    fn discovery_base_url_rejects_private_or_malformed_values_before_saving() {
+        for invalid in [
+            json!("///"),
+            json!("http:///missing"),
+            json!("http://bad host"),
+            json!("http://nas:65536"),
+            json!("https://user:secret@nas"),
+            json!("https://nas/?api_key=secret"),
+            json!("https://nas/#secret"),
+            json!(true),
+        ] {
+            let mut updates = vec![];
+            let body = json!({"LanDiscoveryAdvertiseUrl": invalid});
+            assert!(stage_network_url_settings(&body, &mut updates).is_err());
+            assert!(updates.is_empty());
+        }
+        for (raw, expected) in [
+            (
+                " https://[::1]:8096/media/ ",
+                Some("https://[::1]:8096/media"),
+            ),
+            ("", None),
+        ] {
+            let mut updates = vec![];
+            let body = json!({"LanDiscoveryAdvertiseUrl": raw});
+            stage_network_url_settings(&body, &mut updates).unwrap();
+            assert_eq!(
+                updates,
+                [("discovery_advertise_url", expected.map(str::to_owned))]
+            );
+        }
     }
 
     #[test]

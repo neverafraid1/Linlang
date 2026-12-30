@@ -34,10 +34,7 @@ fn storage_id<'a>(id: &'a str, client: &str) -> &'a str {
 
 // Resolve the stored spelling on reads and writes, including legacy keys.
 // Never overwrite a malformed record or choose arbitrarily between duplicates.
-fn lookup(config: &Value, id: &str, client: &str) -> DbResult<(String, DisplayPreferences)> {
-    let clients = config
-        .get("DisplayPreferences")
-        .and_then(|root| root.get(storage_id(id, client)));
+fn lookup(clients: Option<&Value>, client: &str) -> DbResult<(String, DisplayPreferences)> {
     if let Some(clients) = clients {
         let clients = clients.as_object().ok_or_else(|| {
             DbError::InternalError("Invalid display preferences by client".into())
@@ -72,11 +69,16 @@ impl Accounts {
         id: &str,
         client: Option<&str>,
     ) -> AppResult<DisplayPreferences> {
-        let config = users::configuration(&self.db, uid).await?;
-        match client {
-            Some(client) => Ok(lookup(&config, id, client)?.1),
-            None => Ok(DisplayPreferences::default()),
-        }
+        let Some(client) = client else {
+            return match users::exists(&self.db, uid).await? {
+                true => Ok(DisplayPreferences::default()),
+                false => Err(AppError::NotFound(format!("User {uid} not found"))),
+            };
+        };
+        let clients =
+            users::configuration_entry(&self.db, uid, "DisplayPreferences", storage_id(id, client))
+                .await?;
+        Ok(lookup(clients.as_ref(), client)?.1)
     }
 
     pub async fn edit_display_preferences(
@@ -87,9 +89,13 @@ impl Accounts {
         edit: impl FnOnce(&mut DisplayPreferences),
     ) -> AppResult<()> {
         let updated = users::update_configuration_with(&self.db, uid, |config| {
-            let (key, mut prefs) = lookup(config, id, client)?;
+            let record = storage_id(id, client);
+            let clients = config
+                .get("DisplayPreferences")
+                .and_then(|prefs| prefs.get(record));
+            let (key, mut prefs) = lookup(clients, client)?;
             edit(&mut prefs);
-            config["DisplayPreferences"][storage_id(id, client)][key] = serde_json::json!(prefs);
+            config["DisplayPreferences"][record][key] = serde_json::json!(prefs);
             Ok(())
         })
         .await?;
@@ -109,14 +115,20 @@ mod tests {
     fn display_clients_have_one_unambiguous_owner() -> DbResult<()> {
         let config =
             json!({"DisplayPreferences": {"__emby__": {"Emby": {"CustomPrefs":{"theme":"dark"}}}}});
-        let (key, prefs) = lookup(&config, "library", "EMBY")?;
+        let (key, prefs) = lookup(
+            config["DisplayPreferences"].get(storage_id("library", "EMBY")),
+            "EMBY",
+        )?;
         assert_eq!(key, "Emby");
         assert_eq!(prefs.custom_prefs["theme"], "dark");
         assert!(
-            lookup(&config, "library", "other")?
-                .1
-                .custom_prefs
-                .is_empty()
+            lookup(
+                config["DisplayPreferences"].get(storage_id("library", "other")),
+                "other"
+            )?
+            .1
+            .custom_prefs
+            .is_empty()
         );
         Ok(())
     }
@@ -132,8 +144,7 @@ mod tests {
             json!({"emby":{"SortOrder":"bad"}}),
             json!({"emby":{"unknown":123}}),
         ] {
-            let config = json!({"DisplayPreferences":{"__emby__":stored}});
-            assert!(lookup(&config, "home", "emby").is_err());
+            assert!(lookup(Some(&stored), "emby").is_err());
         }
     }
 }

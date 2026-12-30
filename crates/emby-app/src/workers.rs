@@ -1065,64 +1065,71 @@ pub fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result
     Ok(removed)
 }
 
-/// 后台任务：每 30 秒批量更新活跃 session 的 last_activity_date。
-/// 请求路径只需往 channel 发一个 token（非阻塞），不做任何数据库操作。
+/// 每批按会话去重，满批或 30 秒时更新活动时间。
 pub fn start_activity_updater(
-    mut rx: mpsc::Receiver<String>,
+    rx: mpsc::Receiver<String>,
     pool: emby_db::PgPool,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    info!("Activity updater started (flush interval: 30s)");
+    tokio::spawn(run_activity_updater(rx, shutdown_rx, move |ids| {
+        let pool = pool.clone();
+        async move { emby_db::repo::sessions::touch_batch(&pool, &ids).await }
+    }))
+}
 
-        loop {
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
-                    while let Ok(token) = rx.try_recv() {
-                        if pending.len() >= MAX_PENDING_ACTIVITY_UPDATES
-                            && !pending.contains(&token)
-                        {
-                            flush_session_activity(&pool, &mut pending).await;
-                        }
-                        if pending.len() < MAX_PENDING_ACTIVITY_UPDATES {
-                            pending.insert(token);
-                        }
+async fn run_activity_updater<Fut: Future<Output = emby_db::DbResult<()>>>(
+    mut rx: mpsc::Receiver<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut touch: impl FnMut(std::sync::Arc<[String]>) -> Fut,
+) {
+    let batch_limit = rx.max_capacity().min(MAX_PENDING_ACTIVITY_UPDATES);
+    let mut interval = tokio::time::interval(Duration::from_secs(30));
+    let mut pending = HashSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx), if !rx.is_closed() => {
+                rx.close();
+                continue;
+            }
+            _ = interval.tick(), if !pending.is_empty() => {}
+            session = rx.recv() => {
+                if let Some(id) = session {
+                    if pending.is_empty() {
+                        interval.reset();
                     }
-                    flush_session_activity(&pool, &mut pending).await;
+                    pending.insert(id);
+                    if pending.len() < batch_limit {
+                        continue;
+                    }
+                } else if pending.is_empty() {
                     break;
-                }
-                token = rx.recv() => {
-                    match token {
-                        Some(token) => {
-                            let was_empty = pending.is_empty();
-                            if pending.len() >= MAX_PENDING_ACTIVITY_UPDATES
-                                && !pending.contains(&token)
-                            {
-                                flush_session_activity(&pool, &mut pending).await;
-                            }
-                            if pending.len() < MAX_PENDING_ACTIVITY_UPDATES {
-                                pending.insert(token);
-                            }
-                            if was_empty && !pending.is_empty() {
-                                interval.reset();
-                            }
-                        }
-                        None => {
-                            flush_session_activity(&pool, &mut pending).await;
-                            break;
-                        }
-                    }
-                }
-                _ = interval.tick(), if !pending.is_empty() => {
-                    flush_session_activity(&pool, &mut pending).await;
                 }
             }
         }
-    });
-    info!("Activity updater started (flush interval: 30s)");
-    handle
+        let batch: std::sync::Arc<[String]> = pending.drain().collect();
+        let count = batch.len();
+        let mut result = touch(batch.clone()).await;
+        // One retry at the next interval. Leave new events in the bounded
+        // channel so neither request traffic nor a full batch drives retry I/O.
+        if let Err(error) = &result
+            && error.is_retryable_db_error()
+            && !rx.is_closed()
+        {
+            warn!(%error, count, "Transient session activity failure, retrying next interval");
+            interval.reset();
+            tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => rx.close(),
+                _ = interval.tick() => {}
+            }
+            result = touch(batch).await;
+        }
+        match result {
+            Ok(()) => debug!(count, "Updated session activity"),
+            Err(error) => tracing::error!(%error, count, "Session activity batch failed"),
+        }
+    }
 }
 
 pub fn start_playback_progress_updater(
@@ -1293,27 +1300,46 @@ pub(crate) async fn flush_deleted_media_events(
     }
 }
 
-pub(crate) async fn flush_session_activity(
-    pool: &emby_db::PgPool,
-    pending: &mut std::collections::HashSet<String>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    let tokens: Vec<String> = pending.iter().cloned().collect();
-    let count = tokens.len();
-    match emby_db::repo::sessions::touch_batch(pool, &tokens).await {
-        Ok(_) => {
-            pending.clear();
-            debug!("activity_updater: updated {count} sessions");
-        }
-        Err(error) => warn!("activity_updater: update failed, will retry: {error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn session_activity_retries_only_transient_batches_once_and_drains_on_shutdown() {
+        let (tx, rx) = mpsc::channel(2);
+        let (shutdown, stopped) = watch::channel(false);
+        let (record, mut batches) = mpsc::unbounded_channel();
+        let mut failures = ["23505", "40001", "40001"].into_iter();
+        let mut worker = std::pin::pin!(run_activity_updater(rx, stopped, |ids| {
+            let mut batch = ids.to_vec();
+            batch.sort();
+            record.send(batch).unwrap();
+            std::future::ready(match failures.next() {
+                Some(code) => Err(emby_db::DbError::test_sqlstate(code)),
+                None => Ok(()),
+            })
+        }));
+
+        for pair in [["a", "b"], ["c", "d"], ["e", "e"]] {
+            for id in pair {
+                tx.try_send(id.into()).unwrap();
+            }
+            assert!(futures_util::poll!(&mut worker).is_pending());
+        }
+        assert_eq!(batches.try_recv().unwrap(), ["a", "b"]);
+        assert_eq!(batches.try_recv().unwrap(), ["c", "d"]);
+        assert!(batches.try_recv().is_err());
+        assert_eq!(tx.capacity(), 0);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(batches.try_recv().unwrap(), ["c", "d"]);
+        assert!(batches.try_recv().is_err());
+        assert_eq!(tx.capacity(), 2);
+        shutdown.send(true).unwrap();
+        worker.await;
+        assert_eq!(batches.try_recv().unwrap(), ["e"]);
+        assert!(batches.try_recv().is_err());
+    }
 
     #[test]
     fn rendered_image_budget_defaults_only_on_absence_and_rejects_zero_and_overflow() {

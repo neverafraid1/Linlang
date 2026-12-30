@@ -1,14 +1,14 @@
 use super::*;
 
-pub(super) async fn read_local_entity_posters(
+pub(super) async fn append_local_entity_posters(
     state: &ImageStore,
     entity_ids: &[i64],
     prefer_backdrop: bool,
     limit: usize,
-) -> AppResult<Vec<CoverPosterInput>> {
+    posters: &mut Vec<CoverPosterInput>,
+) -> AppResult<()> {
     let paths = emby_db::repo::images::get_entity_artwork_paths(&state.db, entity_ids).await?;
-    let mut posters = Vec::with_capacity(limit);
-    let mut has_backdrop = false;
+    let mut has_backdrop = posters.iter().any(|poster| poster.is_backdrop);
     for &entity_id in entity_ids {
         if posters.len() >= limit {
             break;
@@ -26,7 +26,7 @@ pub(super) async fn read_local_entity_posters(
             }
         }
     }
-    Ok(posters)
+    Ok(())
 }
 
 async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {

@@ -97,6 +97,10 @@ impl TrackSelectionWrite {
             .on_conflict(
                 OnConflict::columns([Show::UserId, Show::SeriesEntityId, Show::TrackType])
                     .update_columns([Show::Selection, Show::UpdatedAt])
+                    .action_and_where(
+                        Expr::col((series::Entity, Show::Selection))
+                            .ne(Expr::col(("excluded", Show::Selection))),
+                    )
                     .to_owned(),
             )
             .exec_without_returning(db)
@@ -113,6 +117,10 @@ impl TrackSelectionWrite {
         .on_conflict(
             OnConflict::columns([File::UserId, File::VersionId, File::TrackType])
                 .update_columns([File::Selection, File::UpdatedAt])
+                .action_and_where(
+                    Expr::col((files::Entity, File::Selection))
+                        .ne(Expr::col(("excluded", File::Selection))),
+                )
                 .to_owned(),
         )
         .exec_without_returning(db)

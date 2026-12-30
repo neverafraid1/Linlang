@@ -45,12 +45,11 @@ impl ManualProbePort for ManualProbe {
         &self,
         row: &emby_db::models::MediaItemRow,
         options: ProbeOptions,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let _permit = self.gate.acquire().await;
         self.refresh_item_media_info(row, options)
             .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map_err(|e| e.to_string())
     }
 }
 impl ManualProbe {
@@ -95,6 +94,9 @@ impl ManualProbe {
         else {
             return Ok(false);
         };
+        if !resolved.has_av_stream() {
+            return Err(crate::AppError::ValidationError("未探测到音视频流".into()));
+        }
         if !resolved.persist(&self.db, row).await? {
             return Ok(false);
         }

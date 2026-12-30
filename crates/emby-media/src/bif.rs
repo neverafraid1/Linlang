@@ -27,7 +27,7 @@ const BIF_TAG_METADATA_CONCURRENCY: usize = 16;
 const FFPROBE_DURATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FFMPEG_BIF_EXTRACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-static BIF_GENERATION_LOCKS: LazyLock<KeyedAsyncLocks<(i64, i32)>> =
+static BIF_GENERATION_LOCKS: LazyLock<KeyedAsyncLocks<PathBuf>> =
     LazyLock::new(KeyedAsyncLocks::default);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -58,6 +58,7 @@ pub struct BifGenerateParams<'a> {
     pub ffmpeg_path: &'a Path,
     pub ffprobe_path: &'a Path,
     pub item_id: i64,
+    pub content_revision: i64,
     pub media_input: &'a str,
     pub run_time_ticks: Option<i64>,
     pub width_px: Option<i32>,
@@ -66,17 +67,26 @@ pub struct BifGenerateParams<'a> {
     pub cancel_rx: Option<&'a tokio::sync::watch::Receiver<bool>>,
 }
 
+// A queued extraction may start after replacement has cleared the old cache.
+// Reuse the original layout only while the source is still the original file.
+fn bif_dir(cache_dir: &Path, item_id: i64, revision: i64, width: i32) -> PathBuf {
+    let key = if revision == 0 {
+        width.to_string()
+    } else {
+        format!("{width}-{revision}")
+    };
+    cache_dir.join("bif").join(item_id.to_string()).join(key)
+}
+
 /// Read an already-generated BIF asset from the disk cache without invoking FFmpeg.
 pub async fn cached_bif_asset_for_item(
     cache_dir: &Path,
     item_id: i64,
+    content_revision: i64,
     requested_width: Option<i32>,
 ) -> Option<BifAsset> {
     let width = normalize_width(requested_width);
-    let dir = cache_dir
-        .join("bif")
-        .join(item_id.to_string())
-        .join(width.to_string());
+    let dir = bif_dir(cache_dir, item_id, content_revision, width);
     let manifest_path = dir.join("manifest.json");
     let bif_path = dir.join("index.bif");
     read_cached_manifest(&manifest_path, &bif_path)
@@ -103,11 +113,12 @@ pub fn empty_bif_bytes() -> Vec<u8> {
 /// returning the cached asset immediately if present.
 pub async fn ensure_bif_asset_for_item(params: BifGenerateParams<'_>) -> MediaResult<BifAsset> {
     let width = normalize_width(params.requested_width);
-    let dir = params
-        .cache_dir
-        .join("bif")
-        .join(params.item_id.to_string())
-        .join(width.to_string());
+    let dir = bif_dir(
+        params.cache_dir,
+        params.item_id,
+        params.content_revision,
+        width,
+    );
     let manifest_path = dir.join("manifest.json");
     let bif_path = dir.join("index.bif");
 
@@ -115,7 +126,7 @@ pub async fn ensure_bif_asset_for_item(params: BifGenerateParams<'_>) -> MediaRe
         return Ok(BifAsset { manifest, bif_path });
     }
 
-    let lock = BIF_GENERATION_LOCKS.lock_for((params.item_id, width));
+    let lock = BIF_GENERATION_LOCKS.lock_for(dir.clone());
     let _guard = lock.lock().await;
     if let Some(manifest) = read_cached_manifest(&manifest_path, &bif_path).await {
         return Ok(BifAsset { manifest, bif_path });
@@ -779,7 +790,6 @@ case "$*" in
 esac
 for last in "$@"; do :; done
 out_dir="$(dirname "$last")"
-sleep 0.05
 printf 'jpeg-bytes' > "$out_dir/frame_00001.jpg"
 exit 0
 "#,
@@ -793,12 +803,13 @@ exit 0
             .unwrap();
 
         let cache_dir = root.join("cache");
-        let run_one = || {
+        let run_one = |revision| {
             ensure_bif_asset_for_item(BifGenerateParams {
                 cache_dir: &cache_dir,
                 ffmpeg_path: &fake_ffmpeg,
                 ffprobe_path: &fake_ffprobe,
                 item_id: 9001,
+                content_revision: revision,
                 media_input: "/media/hdr.mkv",
                 run_time_ticks: None,
                 width_px: Some(3840),
@@ -807,7 +818,7 @@ exit 0
                 cancel_rx: None,
             })
         };
-        let (first, second) = tokio::join!(run_one(), run_one());
+        let (first, second) = tokio::join!(run_one(0), run_one(0));
         let asset = first.unwrap();
         assert_eq!(
             asset.manifest.thumbnails.len(),
@@ -819,6 +830,23 @@ exit 0
         assert_eq!(
             zscale_runs, 1,
             "expected singleflight 1 zscale extraction, log:\n{log}"
+        );
+
+        // Even if the previous generation remains on disk, it cannot satisfy
+        // a request for the replacement that kept the same public media ID.
+        assert!(
+            cached_bif_asset_for_item(&cache_dir, 9001, 1, None)
+                .await
+                .is_none()
+        );
+        let replacement = run_one(1).await.unwrap();
+        assert_ne!(asset.bif_path, replacement.bif_path);
+        assert_eq!(
+            cached_bif_asset_for_item(&cache_dir, 9001, 1, None)
+                .await
+                .unwrap()
+                .bif_path,
+            replacement.bif_path
         );
 
         // Verify an existing `index.bif` is NOT deleted if a regeneration fails (missing manifest).
@@ -839,6 +867,7 @@ exit 0
             ffmpeg_path: &failing_ffmpeg,
             ffprobe_path: &fake_ffprobe,
             item_id: 9001,
+            content_revision: 0,
             media_input: "/media/hdr.mkv",
             run_time_ticks: Some(200_000_000),
             width_px: None,

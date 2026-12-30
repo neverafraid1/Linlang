@@ -1129,6 +1129,12 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     // First STRM resolution and token rotation retain the content revision,
     // but neither may accept probe output from an earlier target.
     movie.path = Some(format!("/tmp/probe/{suffix}.strm"));
+    movie.chapters = json!([
+        {"StartPositionTicks": 0, "MarkerType": "Chapter"},
+        {"StartPositionTicks": 10, "MarkerType": "IntroStart"},
+        {"StartPositionTicks": 20, "MarkerType": "IntroEnd"},
+        {"StartPositionTicks": 90, "MarkerType": "CreditsStart"}
+    ]);
     let strm_id = items::insert(&pool, &movie).await.unwrap();
     let mut snapshot = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
     assert!(snapshot.strm_target.is_none());
@@ -1203,6 +1209,15 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     assert_eq!(after.content_revision, snapshot.content_revision);
     assert_eq!(after.strm_target, snapshot.strm_target);
     assert!(after.video_codec.is_some());
+    assert_eq!(after.chapters, movie.chapters);
+    assert_eq!(
+        (
+            after.intro_start_ticks,
+            after.intro_end_ticks,
+            after.credits_start_ticks
+        ),
+        (Some(10), Some(20), Some(90))
+    );
     // After A -> B -> A the path and target both match the stale snapshot.
     // Only the content revision distinguishes this result from a fresh one.
     for target in [
@@ -1215,6 +1230,15 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     }
     let restored = items::get_by_id(&pool, strm_id).await.unwrap().unwrap();
     assert_eq!(restored.strm_target, snapshot.strm_target);
+    assert_eq!(restored.chapters, json!([]));
+    assert_eq!(
+        (
+            restored.intro_start_ticks,
+            restored.intro_end_ticks,
+            restored.credits_start_ticks
+        ),
+        (None, None, None)
+    );
     assert_eq!(restored.content_revision, snapshot.content_revision + 2);
     assert!(
         scan.apply_scan(&pool, stale_target())
@@ -1271,6 +1295,30 @@ async fn concurrent_probe_and_subtitle_edits_keep_both_stream_lists_in_sync() {
     assert_eq!(row.media_streams[0]["Type"], "Video");
     assert_eq!(row.media_streams[1]["Path"], "upload.srt");
     assert_eq!(row.media_sources[0]["MediaStreams"], row.media_streams);
+    // An identical observation is current (and can still publish a sidecar),
+    // but must not rewrite the row or advance DateModified.
+    let version_xmin = async || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM media_versions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let original_xmin = version_xmin().await;
+    assert!(
+        items::persist_probed_media(&pool, &row, &fields)
+            .await
+            .unwrap()
+    );
+    assert_eq!(version_xmin().await, original_xmin);
+    let mut stale = row;
+    stale.strm_target = Some("https://example.invalid/other".into());
+    assert!(
+        !items::persist_probed_media(&pool, &stale, &fields)
+            .await
+            .unwrap()
+    );
+    assert_eq!(version_xmin().await, original_xmin);
     shared_subtitle_file_survives_until_last_reference(&pool, lib_id).await;
     emby_db::repo::libraries::delete(&pool, lib_id)
         .await
@@ -1417,6 +1465,11 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
         .unwrap();
     let empty = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_eq!(empty.extra_data["ChaptersProbedEmpty"], true);
+    items::mark_chapters_probed_empty(&pool, id, renamed.content_revision)
+        .await
+        .unwrap();
+    let repeated = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(repeated.date_modified, empty.date_modified);
     let image = json!({"StartPositionTicks": 0, "MarkerType": "Chapter", "ImageTag": "tag", "ImagePath": "preview.jpg"});
     assert!(
         items::merge_chapter_images(
@@ -1450,6 +1503,45 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     assert_eq!(updated.intro_end_ticks, Some(21));
     assert_eq!(updated.credits_start_ticks, Some(91));
 
+    // A season with a new episode may be fingerprinted again. When only one
+    // marker is found this time, retain the other marker and chapter images.
+    let rev = updated.content_revision;
+    assert!(
+        items::merge_intro_markers(&pool, id, rev, None, Some(92))
+            .await
+            .unwrap()
+    );
+    let credits_only = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(credits_only.intro_start_ticks, Some(11));
+    assert_eq!(credits_only.intro_end_ticks, Some(21));
+    assert_eq!(credits_only.chapters[2]["StartPositionTicks"], 21);
+    assert!(
+        items::merge_intro_markers(&pool, id, rev, Some((12, 22)), None)
+            .await
+            .unwrap()
+    );
+    let intro_only = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(intro_only.credits_start_ticks, Some(92));
+    assert_eq!(intro_only.chapters[3]["StartPositionTicks"], 92);
+    assert_eq!(intro_only.chapters[0]["ImageTag"], "tag");
+    let stamp = || {
+        sqlx::query_scalar::<_, i64>("SELECT xmin::text::bigint FROM media_versions WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+    };
+    let stable = stamp().await.unwrap();
+    assert!(
+        !items::merge_intro_markers(&pool, id, rev, Some((12, 22)), Some(92))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !items::merge_chapter_images(&pool, id, rev, std::slice::from_ref(&image))
+            .await
+            .unwrap()
+    );
+    assert_eq!(stamp().await.unwrap(), stable);
+
     // A worker that probed before the source changed cannot publish its results.
     items::replace_media_content(&pool, id, None).await.unwrap();
     assert!(
@@ -1468,9 +1560,15 @@ async fn directory_rename_escapes_like_wildcards_and_chapter_marker_updates_pres
     let current = items::get_by_id(&pool, id).await.unwrap().unwrap();
     assert_ne!(current.content_revision, updated.content_revision);
     assert!(current.extra_data.get("ChaptersProbedEmpty").is_none());
-    assert!(current.chapters.as_array().unwrap().iter().all(|chapter| {
-        chapter.get("ImagePath").is_none() && chapter.get("ImageTag").is_none()
-    }));
+    assert_eq!(current.chapters, json!([]));
+    assert_eq!(
+        (
+            current.intro_start_ticks,
+            current.intro_end_ticks,
+            current.credits_start_ticks
+        ),
+        (None, None, None)
+    );
 
     let damaged = json!({"unexpected": true});
     sqlx::query("UPDATE media_versions SET chapters = $2 WHERE id = $1")

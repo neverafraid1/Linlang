@@ -4,24 +4,15 @@ use crate::{AppResult, sessions::stable_numeric_id, types::EMBY_COMPAT_VERSION};
 use emby_catalog::presentation::emby_date;
 use serde_json::{Value, json};
 
-pub async fn list(
-    state: &Accounts,
-    (start, page_limit, reports_total): (usize, usize, bool),
-) -> AppResult<Value> {
-    let total = if reports_total {
-        emby_db::repo::api_keys::count_all(&state.db).await?.max(0) as usize
-    } else {
-        0
-    };
-    let rows =
-        emby_db::repo::api_keys::list_page(&state.db, start as i64, page_limit as i64).await?;
-    let items: Vec<Value> = rows.iter().map(|row| api_key_to_json(state, row)).collect();
-    let total = if reports_total && start < total {
-        total
-    } else {
-        0
-    };
-    Ok(json!({ "Items": items, "TotalRecordCount": total }))
+pub async fn list(state: &Accounts, page: (usize, usize, bool)) -> AppResult<Value> {
+    super::admin_page(
+        &state.db,
+        page,
+        emby_db::repo::api_keys::list_page,
+        emby_db::repo::api_keys::count_all,
+        |row| api_key_to_json(state, row),
+    )
+    .await
 }
 pub async fn create(state: &Accounts, name: String, ip_address: String) -> AppResult<()> {
     let key = uuid::Uuid::new_v4().simple().to_string();

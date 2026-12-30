@@ -52,7 +52,7 @@ pub async fn insert_with_library(
 
 async fn bind_on(
     tx: &DatabaseTransaction,
-    id: i64,
+    current: &ExternalListRow,
     target_library_id: Option<i64>,
     target_collection_id: Option<i64>,
 ) -> DbResult<ExternalListRow> {
@@ -61,7 +61,7 @@ async fn bind_on(
         target_collection_id: Set(target_collection_id),
         ..Default::default()
     };
-    update_on(tx, id, patch).await?.ok_or_else(missing_list)
+    update_on(tx, current, patch, false).await
 }
 
 fn validate_destination(row: &LibraryRow, list_id: Option<i64>) -> DbResult<()> {
@@ -311,18 +311,9 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
             return Err(DbError::InternalError("Missing bound library".into()));
         }
         validate_target(&owners, &current, &action)?;
-        let count = if let Some(keys) = keys {
-            let target = current
-                .target_collection_id
-                .ok_or_else(|| DbError::Conflict("Missing collection target".into()))?;
-            collections::replace_locked_collection_items_orm(&tx, target, &keys).await?;
-            Some(keys.len())
-        } else {
-            None
-        };
         let outcome = match action {
             Action::Rename { library_id, name } => Applied::Saved(
-                Box::new(rename_on(&tx, id, old_library, library_id, name).await?),
+                Box::new(rename_on(&tx, &current, old_library, library_id, name).await?),
                 None,
             ),
             Action::Bind {
@@ -334,7 +325,7 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
                 {
                     collections::set_management(&tx, target, "external").await?;
                 }
-                let saved = bind_on(&tx, id, library, collection).await?;
+                let saved = bind_on(&tx, &current, library, collection).await?;
                 if let Some(old) = collection_id
                     && Some(old) != collection
                 {
@@ -354,17 +345,26 @@ async fn apply(pool: &PgPool, id: i64, action: Action<'_>) -> DbResult<Option<Ap
                         &current,
                         old_library,
                         input,
-                        overview,
-                        update_overview,
+                        (overview, update_overview),
                         selection.ok_or_else(|| {
                             DbError::InternalError("Missing list selection".into())
                         })?,
+                        keys.as_deref(),
                     )
                     .await?,
                 ),
                 None,
             ),
             Action::Sync { change, .. } => {
+                let count = if let Some(keys) = keys {
+                    let target = current
+                        .target_collection_id
+                        .ok_or_else(|| DbError::Conflict("Missing collection target".into()))?;
+                    collections::replace_locked_collection_items_orm(&tx, target, &keys).await?;
+                    Some(keys.len())
+                } else {
+                    None
+                };
                 Applied::Saved(Box::new(sync_on(&tx, &current, change).await?), count)
             }
             Action::Delete { delete_target } => Applied::Deleted(
@@ -450,48 +450,46 @@ async fn edit_on(
     existing: &ExternalListRow,
     old_library: Option<LibraryRow>,
     input: &UpdateExternalList<'_>,
-    overview: Option<&str>,
-    update_overview: bool,
+    (overview, update_overview): (Option<&str>, bool),
     selection: ListScope,
+    keys: Option<&[i64]>,
 ) -> DbResult<ExternalListRow> {
-    let id = existing.id;
-    match (
+    let target_changed = match (
         input.output_mode,
         old_library,
         existing.target_collection_id,
     ) {
-        ("virtual_library", Some(library), None) if libraries::owns_target(&library, id)? => {
-            let options = library.options;
-            libraries::update_virtual_library_on(
-                tx,
-                library.id,
-                input.name,
-                input.collection_type,
-                options,
-            )
-            .await?;
+        ("virtual_library", Some(library), None)
+            if libraries::owns_target(&library, existing.id)? =>
+        {
+            edit_library(tx, library, input.name, input.collection_type).await?
         }
         ("collection", None, Some(collection_id)) => {
-            collections::update_manual_metadata_orm(
+            collections::update_locked_managed_collection(
                 tx,
                 collection_id,
-                Some(input.name),
+                input.name,
                 overview,
                 update_overview,
                 None,
-                None,
+                keys,
             )
-            .await?;
+            .await?
         }
         _ => return Err(DbError::Conflict("Invalid external list target".into())),
-    }
+    };
     let source_changed = input.provider != existing.provider
         || input.source_url != existing.source_url
         || input.source_list_id != existing.source_list_id;
-    let row = update_and_reset_on(tx, id, input, source_changed, selection)
-        .await?
-        .ok_or_else(missing_list)?;
-    Ok(row)
+    update_and_reset_on(
+        tx,
+        existing,
+        input,
+        source_changed,
+        selection,
+        target_changed,
+    )
+    .await
 }
 
 async fn delete_on(
@@ -556,13 +554,26 @@ async fn sync_on(
             patch.last_error = Set(Some(error.into()));
         }
     }
-    update_on(tx, id, patch).await?.ok_or_else(missing_list)
+    update_on(tx, current, patch, true).await
 }
 
-/// A valid binding can only refer to a global collection with one rule owner.
+async fn edit_library(
+    tx: &DatabaseTransaction,
+    library: LibraryRow,
+    name: &str,
+    collection_type: &str,
+) -> DbResult<bool> {
+    if library.name == name && library.r#type == collection_type {
+        return Ok(false);
+    }
+    libraries::update_virtual_library_on(tx, library.id, name, collection_type, library.options)
+        .await?;
+    Ok(true)
+}
+
 async fn rename_on(
     tx: &DatabaseTransaction,
-    id: i64,
+    current: &ExternalListRow,
     library: Option<LibraryRow>,
     library_id: i64,
     name: &str,
@@ -576,19 +587,13 @@ async fn rename_on(
     let Some(library) = library else {
         return Err(DbError::Conflict("External list library detached".into()));
     };
-    if library.id != library_id || !libraries::owns_target(&library, id)? {
+    if library.id != library_id || !libraries::owns_target(&library, current.id)? {
         return Err(DbError::Conflict("External list library changed".into()));
     }
-    libraries::update_virtual_library_on(tx, library_id, name, &library.r#type, library.options)
-        .await?;
-    update_on(
-        tx,
-        id,
-        external_lists::ActiveModel {
-            name: Set(name.to_owned()),
-            ..Default::default()
-        },
-    )
-    .await?
-    .ok_or_else(missing_list)
+    let target_changed = edit_library(tx, library, name, &current.collection_type).await?;
+    let patch = external_lists::ActiveModel {
+        name: Set(name.to_owned()),
+        ..Default::default()
+    };
+    update_on(tx, current, patch, target_changed).await
 }

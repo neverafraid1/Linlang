@@ -397,14 +397,7 @@ pub async fn download_image(
         bytes.extend_from_slice(&chunk);
     }
 
-    let (bytes, (width, height)) = tokio::task::spawn_blocking(move || {
-        let dimensions = decode_image_with_limits(&bytes)
-            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))?
-            .dimensions();
-        Ok::<_, MetadataError>((bytes, dimensions))
-    })
-    .await
-    .map_err(|error| MetadataError::InternalError(format!("Image validation failed: {error}")))??;
+    let (bytes, (width, height)) = validate_remote_image(bytes).await?;
     let format_hint = image_extension(url);
     let mut stored = store_image_blob(
         cache_dir,
@@ -417,6 +410,19 @@ pub async fn download_image(
     stored.height = Some(height);
     debug!(path = %stored.path.display(), reused = stored.already_existed, "Stored image blob");
     Ok(stored)
+}
+
+/// Decode downloaded artwork on the blocking pool before publishing its blob.
+/// A valid signature and dimensions do not guarantee a usable pixel stream.
+pub async fn validate_remote_image(bytes: Vec<u8>) -> ProviderResult<(Vec<u8>, (u32, u32))> {
+    tokio::task::spawn_blocking(move || {
+        let dimensions = decode_image_with_limits(&bytes)
+            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))?
+            .dimensions();
+        Ok::<_, MetadataError>((bytes, dimensions))
+    })
+    .await
+    .map_err(|error| MetadataError::InternalError(format!("Image validation failed: {error}")))?
 }
 
 fn image_extension(url: &str) -> &'static str {

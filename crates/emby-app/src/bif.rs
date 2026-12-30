@@ -31,7 +31,13 @@ pub async fn cached_bif_asset(
     row: &emby_db::models::MediaItemRow,
     requested_width: Option<i32>,
 ) -> Option<BifAsset> {
-    emby_media::bif::cached_bif_asset_for_item(&state.cache_dir, row.id, requested_width).await
+    emby_media::bif::cached_bif_asset_for_item(
+        &state.cache_dir,
+        row.id,
+        row.content_revision,
+        requested_width,
+    )
+    .await
 }
 
 /// Resolves an item for BIF reads. Emby accepts well-formed but unknown item

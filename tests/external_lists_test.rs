@@ -4,7 +4,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use axum::{
@@ -91,6 +91,185 @@ async fn insert_movie_with_tmdb(
     emby_db::repo::items::insert(pool, &movie)
         .await
         .expect("insert test movie")
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn external_list_snapshot_rejects_damage_and_preserves_unchanged_rows() {
+    use emby_db::repo::{collections, external_lists, libraries, users};
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("snapshot-{}", Uuid::new_v4());
+    let (admin, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let library = insert_test_library(&pool, &name, "movies").await;
+    let tmdb = unique_tmdb_id();
+    let movie =
+        insert_movie_with_tmdb(&pool, library, &name, &tmdb.to_string(), None, 2020, &name).await;
+    let target = collections::insert_with_items(&pool, &name, None, &[movie], false)
+        .await
+        .unwrap();
+    let payload = Arc::new(Mutex::new(json!({"error":"List not found","items":[]})));
+    let response = payload.clone();
+    let (cancel, cancellation) = tokio::sync::watch::channel(false);
+    let router = Router::new().route(
+        "/lists/mock/snapshot/json",
+        get(move || {
+            let body = response.lock().unwrap().clone();
+            if body["error"] == "cancel" {
+                cancel.send(true).unwrap();
+            }
+            async move { Json(body) }
+        }),
+    );
+    let (origin, handle) = spawn_mock_router(router).await;
+    app.state.runtime_config.write().await.http_proxy = Some(origin);
+    let created: Value = app
+        .post_auth("/Linlang/ExternalLists", &token)
+        .json(&json!({
+            "Name": name, "Provider": "mdblist", "CollectionType": "movies",
+            "SourceUrl": "http://mdblist.example.test/lists/mock/snapshot/json",
+            "SourceLibraryIds": [library.to_string()], "AutoRefreshHours": 24,
+            "OutputMode": "collection", "AdoptCollectionId": target.to_string(),
+            "ShowMissingItems": false, "SyncNow": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id: i64 = created["Id"].as_str().unwrap().parse().unwrap();
+    let url = format!("/Linlang/ExternalLists/{id}");
+    let sync = async || {
+        app.post_auth(&format!("{url}/Sync"), &token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let list = async || external_lists::get_by_id(&pool, id).await.unwrap().unwrap();
+    let members = async || collections::get_item_ids(&pool, target).await.unwrap();
+    // PostgreSQL xmin changes on any UPDATE or delete + reinsert, even with the same ID.
+    let snapshot =
+        async || {
+            sqlx::query_as::<_,(i64, String)>(
+        "SELECT id, xmin::text FROM external_list_items WHERE list_id = $1 ORDER BY position"
+    ).bind(id).fetch_all(&pool).await.unwrap()
+        };
+    assert_eq!(sync().await, StatusCode::BAD_GATEWAY);
+    assert_eq!(members().await, [movie]);
+    assert!(list().await.last_synced_at.is_none());
+
+    // Hold the due batch at the dispatch boundary while an administrator
+    // disables the list. A manual refresh must still be possible.
+    let at = chrono::Utc::now();
+    assert!(
+        external_lists::due_ids(&pool, at)
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+    let state = app.state.library_admin();
+    // The HTTP handler signals cancellation before returning a different error.
+    // A stopped run must not report or publish that response as a failed sync.
+    let prior = list().await;
+    *payload.lock().unwrap() = json!({"error":"cancel"});
+    let stopped = emby_app::external_lists::execute(
+        &state,
+        emby_app::external_lists::ListAction::SyncDue {
+            id,
+            at,
+            cancel: Some(&cancellation),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(*cancellation.borrow());
+    assert!(stopped.is_none());
+    assert_eq!(list().await, prior);
+    assert_eq!(members().await, [movie]);
+    let scheduled = async || {
+        emby_app::external_lists::execute(
+            &state,
+            emby_app::external_lists::ListAction::SyncDue {
+                id,
+                at,
+                cancel: None,
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let enabled = async |value: bool| {
+        put_auth(&app, &url, &token)
+            .json(&json!({
+                "Name": name, "Provider": "mdblist", "CollectionType": "movies",
+                "SourceUrl": "http://mdblist.example.test/lists/mock/snapshot/json",
+                "SourceLibraryIds": [library.to_string()], "AutoRefreshHours": 24,
+                "ShowMissingItems": false, "Enabled": value
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    };
+    enabled(false).await;
+    assert!(scheduled().await.is_none());
+    let first = json!({"title":"Movie","id":tmdb});
+    let middle = json!({"title":"No provider id"});
+    let last = json!({"title":"Third","id":unique_tmdb_id()});
+    *payload.lock().unwrap() = json!([first, middle, last]);
+    assert_eq!(sync().await, StatusCode::OK);
+    let before = snapshot().await;
+    assert_eq!(before.len(), 3);
+    enabled(true).await;
+    // The manual sync has now satisfied the previously captured due batch.
+    assert!(scheduled().await.is_none());
+    assert_eq!(sync().await, StatusCode::OK);
+    assert_eq!(snapshot().await, before);
+    let good_sync = list().await.last_synced_at;
+    assert!(good_sync.is_some());
+    for bad in [
+        json!([null]),
+        json!([last, {}]),
+        json!({"error":"bad","results":[]}),
+    ] {
+        *payload.lock().unwrap() = bad;
+        assert_eq!(sync().await, StatusCode::BAD_GATEWAY);
+        let failed = list().await;
+        assert_eq!(failed.last_sync_status, "error");
+        assert_eq!(failed.last_synced_at, good_sync);
+        assert_eq!(snapshot().await, before);
+        assert_eq!(members().await, [movie]);
+    }
+    *payload.lock().unwrap() = json!([last, middle, first]);
+    assert_eq!(sync().await, StatusCode::OK);
+    let swapped = snapshot().await;
+    assert_eq!(swapped[0].0, before[2].0);
+    assert_eq!(swapped[1], before[1]);
+    assert_eq!(swapped[2].0, before[0].0);
+    *payload.lock().unwrap() = json!([last,middle,first,{"title":"Fourth"}]);
+    assert_eq!(sync().await, StatusCode::OK);
+    let extended = snapshot().await;
+    assert_eq!(extended.len(), 4);
+    assert_eq!(extended[..3], swapped);
+    *payload.lock().unwrap() = json!([]);
+    assert_eq!(sync().await, StatusCode::OK);
+    assert!(snapshot().await.is_empty());
+    assert!(members().await.is_empty());
+    assert_eq!(list().await.last_sync_status, "ok");
+    app.delete_auth(&format!("{url}?DeleteTarget=true"), &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    libraries::delete(&pool, library).await.unwrap();
+    users::delete(&pool, admin).await.unwrap();
+    handle.abort();
 }
 
 /// Test 1: MDBList virtual library full-chart display (`LocationType: "Virtual"`),
@@ -360,23 +539,49 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
     app.state.runtime_config.write().await.http_proxy = None;
 
     // 6. Toggle ShowMissingItems = false -> only owned Inception remains
-    let update_resp = put_auth(
-        &app,
-        &format!("/Linlang/ExternalLists/{list_id}"),
-        &admin_token,
-    )
-    .json(&json!({
-        "Name": list_name,
-        "Provider": "mdblist",
-        "SourceUrl": mdblist_url,
-        "ShowMissingItems": false,
-        "CollectionType": "movies",
-        "SourceLibraryIds": [lib_a.to_string()]
-    }))
-    .send()
-    .await
-    .expect("PUT external list failed");
-    assert_eq!(update_resp.status(), 200);
+    let revisions = async || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT e.xmin::text, l.xmin::text FROM external_lists e
+             JOIN libraries l ON l.id = e.target_library_id WHERE e.id = $1",
+        )
+        .bind(list_id.parse::<i64>().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let lib_b = insert_test_library(&pool, &format!("ElReplay_{suffix}"), "movies").await;
+    let save = async |pins: Vec<String>| {
+        let response = put_auth(
+            &app,
+            &format!("/Linlang/ExternalLists/{list_id}"),
+            &admin_token,
+        )
+        .json(&json!({
+            "Name": list_name,
+            "Provider": "mdblist",
+            "SourceUrl": mdblist_url,
+            "ShowMissingItems": false,
+            "CollectionType": "movies",
+            "SourceLibraryIds": [lib_b.to_string(), lib_a.to_string(), lib_b.to_string()], "PinnedItemIds": pins
+        }))
+        .send()
+        .await
+        .unwrap();
+        response.status()
+    };
+    let original = revisions().await;
+    assert_eq!(save(vec![]).await, 200);
+    let changed = revisions().await;
+    assert_ne!(original.0, changed.0);
+    assert_eq!(original.1, changed.1);
+    let epoch = app.state.media_cache.media_read_cache_epoch();
+    assert_eq!(save(vec![]).await, 200);
+    assert_eq!(revisions().await, changed);
+    assert_eq!(app.state.media_cache.media_read_cache_epoch(), epoch);
+
+    let too_many = (1..=101).map(|id| id.to_string()).collect();
+    assert_eq!(save(too_many).await, 400);
+    assert_eq!(revisions().await, changed);
 
     let owned_only: Value = app
         .get_auth(
@@ -454,6 +659,24 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
         assert_eq!(detail["ChildCount"], count);
     }
 
+    // Pins name entities, so replaying a different file of the same movie
+    // must preserve both the list row and its backing virtual library.
+    let alternate = insert_movie_with_tmdb(
+        &pool,
+        lib_a,
+        "Inception",
+        "27205",
+        Some("tt1375666"),
+        2010,
+        &format!("{suffix}_alt"),
+    )
+    .await;
+    assert_ne!(alternate, inception_id);
+    assert_eq!(save(vec![inception_id.to_string()]).await, 200);
+    let pinned = revisions().await;
+    assert_eq!(save(vec![alternate.to_string()]).await, 200);
+    assert_eq!(revisions().await, pinned);
+
     // A physical library can never be adopted. An explicitly detached list
     // must also refuse updates until a valid external target is restored.
     let chart = list_id.parse::<i64>().unwrap();
@@ -522,6 +745,7 @@ async fn external_list_mdblist_virtual_library_full_chart_and_missing_items() {
         .await
         .unwrap();
     assert_eq!(del_resp.status(), 204);
+    let _ = emby_db::repo::libraries::delete(&pool, lib_b).await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_a).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     mock_handle.abort();
@@ -713,6 +937,19 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         ]
     );
 
+    let scope_versions = async || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT s.xmin::text, p.xmin::text
+             FROM external_list_sources s JOIN external_list_pins p ON p.list_id=s.list_id
+             WHERE s.list_id=$1 AND s.library_id=$2 AND p.position=0",
+        )
+        .bind(list_id.parse::<i64>().unwrap())
+        .bind(lib_col)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let scope_before = scope_versions().await;
     // 2. Toggle ShowMissingItems = true -> 4 items [PinnedMovie, MovieB, Missing(300, Virtual), MovieA]
     let update_resp = put_auth(
         &app,
@@ -732,6 +969,8 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
     .await
     .unwrap();
     assert_eq!(update_resp.status(), 200);
+    // Adding a second pin leaves the first pin and the existing source untouched.
+    assert_eq!(scope_versions().await, scope_before);
 
     let full_col_body: Value = app
         .get_auth(
@@ -1061,7 +1300,11 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
                 3 => json!([last]),
                 _ => panic!("unexpected TMDB list page {page}"),
             };
-            async move { Json(json!({"id":8251, "page":page, "total_pages":3, "items":items})) }
+            async move {
+                Json(
+                    json!({"id":8251, "page":page, "total_pages":3, "item_count":4, "items":items}),
+                )
+            }
         }),
     );
     let (mock_origin, mock_handle) = spawn_mock_router(mock_router).await;
@@ -1279,6 +1522,8 @@ async fn external_list_acl_isolation_and_tmdb_list_provider() {
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
 async fn external_list_admin_auth_crud_and_delete_target() {
+    use emby_core::state::MediaResourceKind;
+
     let app = TestApp::spawn().await;
     let pool = test_pool().await;
     let suffix = &Uuid::new_v4().simple().to_string()[..8];
@@ -1411,6 +1656,15 @@ async fn external_list_admin_auth_crud_and_delete_target() {
         .expect("TargetCollectionId")
         .parse()
         .unwrap();
+    let cache = &app.state.media_cache;
+    assert_eq!(
+        cache.cached_media_resource_kind(target_lib_id),
+        Some(MediaResourceKind::Library)
+    );
+    assert_eq!(
+        cache.cached_media_resource_kind(target_col_id),
+        Some(MediaResourceKind::Collection)
+    );
 
     // Both appear in GET /Linlang/ExternalLists and their targets exist in DB
     let listed: Value = app
@@ -1464,6 +1718,10 @@ async fn external_list_admin_auth_crud_and_delete_target() {
             .unwrap()
             .unwrap();
         assert_eq!(list.target_library_id, Some(target_lib_id));
+        assert_eq!(
+            cache.cached_media_resource_kind(target_lib_id),
+            Some(MediaResourceKind::Library)
+        );
     }
 
     // 4. DELETE ?DeleteTarget=true removes both the external list and backing targets
@@ -1476,6 +1734,7 @@ async fn external_list_admin_auth_crud_and_delete_target() {
         .await
         .unwrap();
     assert_eq!(del_vlib.status(), 204);
+    assert_eq!(cache.cached_media_resource_kind(target_lib_id), None);
     assert!(
         emby_db::repo::external_lists::get_by_id(&pool, vlib_list_id)
             .await
@@ -1498,6 +1757,7 @@ async fn external_list_admin_auth_crud_and_delete_target() {
         .await
         .unwrap();
     assert_eq!(del_col.status(), 204);
+    assert_eq!(cache.cached_media_resource_kind(target_col_id), None);
     assert!(
         emby_db::repo::external_lists::get_by_id(&pool, col_list_id)
             .await
@@ -2841,15 +3101,24 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
             }
         }
     ]);
+    let shrink = Arc::new(AtomicBool::new(false));
+    let shrink_on_second_page = shrink.clone();
     let mock_router = Router::new().route(
         "/users/alex/lists/top-scifi/items",
-        get({
-            let body = trakt_items.clone();
-            move || {
-                let body = body.clone();
-                async move { Json(body) }
-            }
-        }),
+        // The upstream server may use a smaller page size than requested.
+        get(
+            move |axum::extract::Query(query): axum::extract::Query<
+                std::collections::HashMap<String, String>,
+            >| {
+                let page = query["page"].parse::<usize>().unwrap();
+                let (count, body) = if page == 2 && shrink_on_second_page.load(Ordering::SeqCst) {
+                    ("1", json!([]))
+                } else {
+                    ("2", json!([trakt_items[page - 1]]))
+                };
+                async move { ([("X-Pagination-Page-Count", count)], Json(body)) }
+            },
+        ),
     );
     let (mock_origin, mock_handle) = spawn_mock_router(mock_router).await;
     emby_db::repo::settings::set(&pool, "trakt_api_base", &mock_origin)
@@ -2932,6 +3201,25 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
     let synced: Value = sync.json().await.unwrap();
     assert_eq!(synced["TotalEntries"], 2);
     assert_eq!(synced["MatchedEntries"], 2);
+
+    // Page two now contradicts the first response. Do not replace the
+    // adopted collection with a partially fetched first page.
+    shrink.store(true, Ordering::SeqCst);
+    let failed = app
+        .post_auth(
+            &format!("/Linlang/ExternalLists/{list_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        emby_db::repo::collections::get_item_ids(&pool, pre_col_id)
+            .await
+            .unwrap(),
+        [m2_id, m1_id]
+    );
 
     let col_children: Value = app
         .get_auth(&children_url, &admin_token)

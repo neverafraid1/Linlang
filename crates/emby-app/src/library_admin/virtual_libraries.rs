@@ -23,7 +23,7 @@ use emby_core::virtual_library::{
 };
 use emby_db::{
     models::{LibraryRow, SmartCollectionRow},
-    repo::items::ItemQuery,
+    repo::items::{ItemQuery, MediaItemFields},
 };
 use emby_dto::admin::{
     SmartCollectionSyncResponse, UpsertVirtualLibraryRequest, VirtualHdrFilterDto,
@@ -301,12 +301,11 @@ pub async fn list_virtual_libraries(state: &LibraryAdmin) -> AppResult<VirtualLi
     let pool = &state.db;
 
     let mut libs = Vec::new();
-    for library in emby_db::repo::libraries::get_all(pool).await? {
-        if let Some(rule) = library.virtual_library_config()?
-            && rule.mode != VirtualLibraryMode::ExternalList
-        {
-            libs.push((library, rule));
-        }
+    for library in emby_db::repo::libraries::list_virtual(pool).await? {
+        let rule = library.virtual_library_config()?.ok_or_else(|| {
+            AppError::InternalError(format!("Missing rule for virtual library {}", library.id))
+        })?;
+        libs.push((library, rule));
     }
     let lib_ids: Vec<_> = libs.iter().map(|(lib, _)| lib.id).collect();
     let mut lib_primary_tags = library_primary_image_tags(pool, &lib_ids).await?;
@@ -446,7 +445,11 @@ pub async fn preview_virtual_library(
         start_index: 0,
         limit: Some(limit),
         collapse_media_versions: true,
-        skip_total_count: false,
+        fields: MediaItemFields {
+            images: false,
+            primary_image_only: true,
+            ..MediaItemFields::BASIC
+        },
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);

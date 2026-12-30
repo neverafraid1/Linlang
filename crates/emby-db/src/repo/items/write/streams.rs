@@ -1,6 +1,6 @@
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, ExprTrait, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, ExprTrait, QueryFilter,
+    QuerySelect, TransactionTrait,
     sea_query::{Expr, Func, LockType, Query, UpdateStatement},
 };
 
@@ -11,7 +11,6 @@ use crate::orm::{orm_db, orm_err};
 /// The streams column is authoritative, including for subtitles shared across
 /// containers and across library roots. Do not rely on the selected version alone.
 pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
-    use sea_orm::QueryFilter;
     Ok(MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -27,15 +26,15 @@ pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
         .is_some())
 }
 
-enum StreamWrite {
+enum StreamWrite<'a> {
     Edit,
-    Probe,
+    Probe(Option<&'a crate::models::MediaItemRow>),
 }
 
 async fn lock_media_streams(
     tx: &DatabaseTransaction,
     id: i64,
-    write: StreamWrite,
+    write: StreamWrite<'_>,
 ) -> DbResult<Option<(JsonValue, Vec<JsonValue>, i64)>> {
     let query = MediaVersions::find_by_id(id)
         .select_only()
@@ -46,9 +45,25 @@ async fn lock_media_streams(
             .lock(LockType::NoKeyUpdate),
         // Probes replace sources. Skip the wide stored JSON and permit FK
         // ownership checks on a concurrently promoted sibling.
-        StreamWrite::Probe => query
-            .column_as(Expr::cust("'[]'::jsonb"), "media_sources")
-            .lock(LockType::NoKeyUpdate),
+        StreamWrite::Probe(observed) => {
+            let mut query = query.column_as(Expr::cust("'[]'::jsonb"), "media_sources");
+            if let Some(row) = observed {
+                // Resolving the first STRM target and refreshing a signed URL
+                // do not change the content revision. Check all three facts
+                // under the same lock before merging the observed streams.
+                query = query.filter(VerCol::ContentRevision.eq(row.content_revision));
+                for (column, value) in [
+                    (VerCol::Path, row.path.as_deref()),
+                    (VerCol::StrmTarget, row.strm_target.as_deref()),
+                ] {
+                    query = query.filter(match value {
+                        Some(value) => column.eq(value),
+                        None => column.is_null(),
+                    });
+                }
+            }
+            query.lock(LockType::NoKeyUpdate)
+        }
     };
     let current = query
         .column(VerCol::ContentRevision)
@@ -81,11 +96,7 @@ fn is_external_subtitle(stream: &JsonValue) -> bool {
         .get("Type")
         .and_then(JsonValue::as_str)
         .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
-        && (stream.get("IsExternal").and_then(JsonValue::as_bool) == Some(true)
-            || stream
-                .get("Path")
-                .and_then(JsonValue::as_str)
-                .is_some_and(|s| !s.is_empty()))
+        && emby_core::media_info::subtitle_is_external(stream) == Some(true)
 }
 
 pub(in crate::repo::items) fn merge_external_subtitles(
@@ -376,28 +387,43 @@ async fn write_media_info(
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_item_for_edit(&tx, id).await?;
-    let (_, existing, _) = lock_media_streams(&tx, id, StreamWrite::Probe)
-        .await?
-        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
+    let mut update = Query::update();
+    update.table(MediaVersions).and_where(VerCol::Id.eq(id));
+    if !set_media_info(&tx, id, &mut update, fields, observed).await? {
+        tx.rollback().await.map_err(orm_err)?;
+        return Ok(false);
+    }
+    require_changed_fields(&mut update);
+    update.value(VerCol::DateModified, Expr::current_timestamp());
+    tx.execute(&update).await.map_err(orm_err)?;
+    tx.commit().await.map_err(orm_err)?;
+    // An identical, current probe may still need to publish its sidecar.
+    Ok(true)
+}
+
+pub(super) async fn set_media_info(
+    tx: &DatabaseTransaction,
+    id: i64,
+    update: &mut UpdateStatement,
+    fields: &emby_core::media_info::ProbedMediaFields,
+    observed: Option<&crate::models::MediaItemRow>,
+) -> DbResult<bool> {
+    let Some((_, existing, _)) = lock_media_streams(tx, id, StreamWrite::Probe(observed)).await?
+    else {
+        return if observed.is_some() {
+            Ok(false)
+        } else {
+            Err(DbError::NotFound(format!("Item {id} not found")))
+        };
+    };
     let merged = merge_external_subtitles(&fields.media_streams, existing);
     let mut sources = fields.media_sources.clone();
     if merged != fields.media_streams {
         sync_source_streams(&mut sources, &merged);
     }
-    let mut update = stream_update(id, sources, merged);
-    if let Some(row) = observed {
-        update.and_where(VerCol::ContentRevision.eq(row.content_revision));
-        // First STRM resolution and signed URL refreshes keep the revision.
-        for (column, observed) in [
-            (VerCol::Path, row.path.as_deref()),
-            (VerCol::StrmTarget, row.strm_target.as_deref()),
-        ] {
-            update.and_where(match observed {
-                Some(value) => column.eq(value),
-                None => column.is_null(),
-            });
-        }
-    }
+    update
+        .value(VerCol::MediaSources, sources)
+        .value(VerCol::MediaStreams, merged);
     update
         .value(VerCol::VideoCodec, fields.video_codec.as_deref())
         .value(VerCol::AudioCodec, fields.audio_codec.as_deref())
@@ -410,25 +436,7 @@ async fn write_media_info(
     if let Some(size) = fields.size.filter(|size| *size > 0) {
         update.value(VerCol::Size, size);
     }
-    let written = tx.execute(&update).await.map_err(orm_err)?.rows_affected() == 1;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(written)
-}
-
-pub(super) fn strip_chapter_image_fields(chapters: JsonValue) -> JsonValue {
-    let JsonValue::Array(mut entries) = chapters else {
-        return JsonValue::Array(Vec::new());
-    };
-    for entry in &mut entries {
-        if is_skip_marker_entry(entry) {
-            continue;
-        }
-        if let Some(obj) = entry.as_object_mut() {
-            obj.remove("ImageTag");
-            obj.remove("ImagePath");
-        }
-    }
-    JsonValue::Array(entries)
+    Ok(true)
 }
 
 /// Clear stored technical media info on a physical version (e.g. when a local
@@ -457,21 +465,10 @@ pub(super) async fn replace_media_content_tx(
     new_target: Option<&str>,
     replacement_size: Option<i64>,
 ) -> DbResult<()> {
-    let (raw_streams, raw_chapters) = MediaVersions::find_by_id(id)
-        .select_only()
-        .columns([VerCol::MediaStreams, VerCol::Chapters])
-        .lock(LockType::NoKeyUpdate)
-        .into_tuple::<(JsonValue, JsonValue)>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?
+    let (_, mut streams, _) = lock_media_streams(tx, id, StreamWrite::Probe(None))
+        .await?
         .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
-    let mut streams = match raw_streams {
-        JsonValue::Array(streams) => streams,
-        _ => Vec::new(),
-    };
     streams.retain(is_external_subtitle);
-    let chapters = strip_chapter_image_fields(raw_chapters);
     let extra_data: Expr = Func::coalesce([
         Expr::col(VerCol::ExtraData),
         Expr::val(serde_json::json!({})),
@@ -483,7 +480,12 @@ pub(super) async fn replace_media_content_tx(
             VerCol::ContentRevision,
             Expr::col(VerCol::ContentRevision).add(1_i64),
         )
-        .value(VerCol::Chapters, chapters)
+        // Chapter offsets and skip markers describe the old cut. Signed URL
+        // rotation and an ordinary reprobe do not enter this replacement path.
+        .value(VerCol::Chapters, serde_json::json!([]))
+        .value(VerCol::IntroStartTicks, None::<i64>)
+        .value(VerCol::IntroEndTicks, None::<i64>)
+        .value(VerCol::CreditsStartTicks, None::<i64>)
         .value(VerCol::VideoCodec, None::<String>)
         .value(VerCol::AudioCodec, None::<String>)
         .value(VerCol::Width, None::<i32>)

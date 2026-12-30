@@ -1512,21 +1512,23 @@ async fn lookup_deleted_media_row(
     state: &IndexingService,
     library_id: Option<i64>,
     path_str: &str,
+    capture_webhook: bool,
 ) -> Result<Option<emby_db::models::MediaItemRow>, DeletedMediaRemovalOutcome> {
-    let row = match library_id {
-        Some(library_id) => {
-            emby_db::repo::items::get_by_path_in_library(&state.db, library_id, path_str).await
-        }
-        None => emby_db::repo::items::get_by_path(&state.db, path_str).await,
+    let fields = items::MediaItemFields {
+        images: false,
+        provider_ids: capture_webhook,
+        ..items::MediaItemFields::BASIC
     };
-    row.map_err(|error| {
-        if matches!(error, emby_db::DbError::Conflict(_)) {
-            warn!(path_str, %error, "Ambiguous deleted media path");
-            DeletedMediaRemovalOutcome::AmbiguousPath
-        } else {
-            DeletedMediaRemovalOutcome::Failed(error)
-        }
-    })
+    items::get_by_path_projected(&state.db, library_id, path_str, fields)
+        .await
+        .map_err(|error| {
+            if matches!(error, emby_db::DbError::Conflict(_)) {
+                warn!(path_str, %error, "Ambiguous deleted media path");
+                DeletedMediaRemovalOutcome::AmbiguousPath
+            } else {
+                DeletedMediaRemovalOutcome::Failed(error)
+            }
+        })
 }
 
 async fn remove_deleted_media_item(
@@ -1537,10 +1539,14 @@ async fn remove_deleted_media_item(
     directory_budget: Option<(&LibraryRow, &mut DeleteBudgetGuard)>,
 ) -> DeletedMediaRemovalOutcome {
     let path_str = path.to_string_lossy().to_string();
-    let Some(row) = (match lookup_deleted_media_row(state, library_id, &path_str).await {
-        Ok(row) => row,
-        Err(outcome) => return outcome,
-    }) else {
+    let capture_webhook = state.events.has_deleted_webhook_subscribers()
+        && !library_id.is_some_and(|id| state.indexing.is_library_import_active(id));
+    let Some(row) =
+        (match lookup_deleted_media_row(state, library_id, &path_str, capture_webhook).await {
+            Ok(row) => row,
+            Err(outcome) => return outcome,
+        })
+    else {
         return DeletedMediaRemovalOutcome::NotIndexed;
     };
 
@@ -1611,7 +1617,8 @@ async fn remove_deleted_media_item(
 
     debug!("Auto-removed deleted file: {path_str}");
     remove_deleted_media_cache(state, &cleanup).await;
-    if !state.indexing.is_library_import_active(row.library_id)
+    if capture_webhook
+        && !state.indexing.is_library_import_active(row.library_id)
         && matches!(row.r#type.as_str(), "Movie" | "Episode")
     {
         state
@@ -1863,6 +1870,9 @@ async fn scan_single_library(
 ) -> anyhow::Result<HashSet<PathBuf>> {
     let library_scan_lock = state.indexing.library_scan_lock(library_id);
     let library_scan_guard = library_scan_lock.lock().await;
+    if scan_is_cancelled(cancel_rx) {
+        return Ok(HashSet::new());
+    }
     // Other libraries may have spent hours scanning since this request was queued.
     let Some(lib) = libraries::get_by_id(&state.db, library_id).await? else {
         return Ok(HashSet::new());
@@ -1918,8 +1928,14 @@ async fn scan_single_library(
     if !is_incremental_scan && !scan.indexer().mounts_healthy().await {
         return Ok(HashSet::new());
     }
-    scan.run(scan_targets, library_scan_guard, changed_sidecars)
-        .await
+    let result = scan
+        .run(scan_targets, library_scan_guard, changed_sidecars)
+        .await;
+    if result.is_err() {
+        // A later failure cannot roll back earlier committed files.
+        state.media_cache.invalidate_media_read_cache().await;
+    }
+    result
 }
 
 impl LibraryScan {
@@ -2117,10 +2133,11 @@ impl LibraryScan {
             }
         };
 
+        let reconciled = !reconciliation_blocked && !scan_is_cancelled(&self.cancel_rx);
         let deferred_orphan_prune =
-            !reconciliation_blocked && state.indexing.take_tv_orphan_prune_needed(lib.id);
+            reconciled && state.indexing.take_tv_orphan_prune_needed(lib.id);
         if lib.r#type == "tvshows"
-            && !reconciliation_blocked
+            && reconciled
             && (!self.is_incremental_scan || deferred_orphan_prune)
         {
             let orphaned_ids = remove_orphaned_tv_hierarchy(state, lib.id, None, None).await?;
@@ -2139,12 +2156,16 @@ impl LibraryScan {
             }
         }
 
-        emby_db::repo::libraries::touch_scan(&state.db, lib.id).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-        let complete = !self.is_incremental_scan
-            && !reconciliation_blocked
-            && !scan_had_errors
-            && !scan_is_cancelled(&self.cancel_rx);
+        if changes.has_catalog_changes() || scan_had_errors {
+            state.media_cache.invalidate_media_read_cache().await;
+        }
+        // Watcher registration uses this timestamp to skip a full catch-up.
+        // A partial scan cannot establish freshness outside its own scope.
+        let complete =
+            !self.is_incremental_scan && reconciled && !scan_is_cancelled(&self.cancel_rx);
+        if complete {
+            libraries::touch_scan(&state.db, lib.id).await?;
+        }
         if complete && changes.removed_count == 0 {
             with_mount_protection(&self.protection, |guard| {
                 guard
@@ -2165,7 +2186,7 @@ impl LibraryScan {
         // ── LibraryChanged 广播（防抖：只在有实际变化时广播一次）────────
         // 不在每个 item 插入时广播，而是整个库扫描完成后统一广播一次
         // 这样大批量入库时也只触发一次客户端刷新
-        if inserted > 0 || removed_count > 0 || updated_count > 0 {
+        if changes.has_catalog_changes() {
             let added_ids = library_changed_item_ids(&changes.inserted_ids, inserted);
             let removed_ids = library_changed_item_ids(&changes.removed_ids_list, removed_count);
             let broadcast_updated_ids =

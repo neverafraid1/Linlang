@@ -8,6 +8,7 @@ mod hierarchy;
 pub(in crate::repo) use hierarchy::series_parent_ids;
 mod lookup;
 mod provider_bindings;
+pub(super) use provider_bindings::provider_snapshot_matches;
 mod query;
 mod series_metadata;
 mod sort;
@@ -121,10 +122,11 @@ pub use lookup::{
     entity_candidates_by_providers, entity_id_for_version, entity_ids_for_versions,
     existing_version_ids, find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
     find_synthetic_season_by_number, find_synthetic_series_by_name_and_year,
-    find_synthetic_series_by_path, find_synthetic_series_by_provider_ids, get_ancestors,
-    get_ancestors_projected, get_by_entity_media_source_id, get_by_id, get_by_id_projected,
-    get_by_ids, get_by_ids_projected, get_by_path, get_by_path_in_library, get_by_presentation_ids,
-    get_episode_ids_by_seasons, get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
+    find_synthetic_series_by_path, find_synthetic_series_by_provider_ids, first_episode,
+    get_ancestors, get_ancestors_projected, get_by_entity_media_source_id, get_by_id,
+    get_by_id_projected, get_by_ids, get_by_ids_projected, get_by_path, get_by_path_in_library,
+    get_by_path_projected, get_by_presentation_ids, get_episode_ids_by_seasons,
+    get_episode_ids_by_series, get_item_tree_ids, get_item_tree_paths,
     get_provider_ids_for_version, get_recursive_refresh_version_ids, get_scanner_items_by_paths,
     get_similar_items, get_similar_items_projected, get_visible_ancestors_projected,
     get_visible_by_ids_projected, is_version_locked, item_type_for_version, list_episode_intros,

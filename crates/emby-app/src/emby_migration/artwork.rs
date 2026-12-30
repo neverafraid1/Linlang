@@ -37,7 +37,7 @@ pub(super) async fn import_artwork(
                     owner_id,
                     &image_type,
                     index,
-                    &image.bytes,
+                    image.bytes,
                     image.content_type.as_deref(),
                 )
                 .await
@@ -120,7 +120,7 @@ pub(super) async fn import_library_artwork(
             library_id,
             "Primary",
             0,
-            &image.bytes,
+            image.bytes,
             image.content_type.as_deref(),
         )
         .await?;

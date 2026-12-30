@@ -8,6 +8,7 @@ use super::*;
 use crate::repo::items::version_locks::{
     clear_entity_provider_identity_tx, create_provisional_entity, move_presentation_to_entity,
 };
+use emby_core::media_info::ProbedMediaFields;
 
 async fn sync_canonical_keys_in_tx_orm(
     tx: &DatabaseTransaction,
@@ -35,7 +36,7 @@ async fn sync_canonical_keys_in_tx_orm(
 /// identity resolution. For normal files this is `id`; a duplicate synthetic
 /// Series/Season is collapsed into the canonical hierarchy version.
 pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> DbResult<i64> {
-    let write = update_metadata_with_status(&orm_db(pool), id, row, false, None).await?;
+    let write = update_metadata_with_status(&orm_db(pool), id, row, MetadataSource::Manual).await?;
     Ok(write.version_id)
 }
 
@@ -43,7 +44,30 @@ impl MediaItemUpdate {
     /// Background writes must honor locks on both a direct target
     /// and a survivor selected under canonical provider locks.
     pub async fn apply_unlocked(&self, pool: &PgPool, id: i64) -> DbResult<MigrationWrite> {
-        update_metadata_with_status(&orm_db(pool), id, self, true, None).await
+        update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::Background).await
+    }
+
+    /// Store the imported file facts with their metadata, after resolving
+    /// ownership. Only physical versions can carry technical media fields.
+    pub async fn apply_imported(
+        &self,
+        pool: &PgPool,
+        id: i64,
+        media: Option<&ProbedMediaFields>,
+        chapters: Option<&JsonValue>,
+        hierarchy: bool,
+    ) -> DbResult<MigrationWrite> {
+        update_metadata_with_status(
+            &orm_db(pool),
+            id,
+            self,
+            MetadataSource::Import {
+                media,
+                chapters,
+                hierarchy,
+            },
+        )
+        .await
     }
 
     /// The final scrape patch was computed from this entity's field locks.
@@ -53,17 +77,82 @@ impl MediaItemUpdate {
         pool: &PgPool,
         observed: &crate::models::MediaItemRow,
     ) -> DbResult<MigrationWrite> {
-        update_metadata_with_status(&orm_db(pool), observed.id, self, true, Some(observed)).await
+        update_metadata_with_status(
+            &orm_db(pool),
+            observed.id,
+            self,
+            MetadataSource::Scrape(observed),
+        )
+        .await
     }
+}
+
+#[derive(Clone, Copy)]
+enum MetadataSource<'a> {
+    Manual,
+    Background,
+    Scrape(&'a crate::models::MediaItemRow),
+    Import {
+        media: Option<&'a ProbedMediaFields>,
+        chapters: Option<&'a JsonValue>,
+        hierarchy: bool,
+    },
+}
+
+async fn write_version_fields(
+    tx: &DatabaseTransaction,
+    id: i64,
+    runtime: Option<i64>,
+    source: MetadataSource<'_>,
+) -> DbResult<()> {
+    let mut update = Query::update();
+    update.table(MediaVersions).and_where(VerCol::Id.eq(id));
+    if let MetadataSource::Import {
+        media: Some(media), ..
+    } = source
+    {
+        streams::set_media_info(tx, id, &mut update, media, None).await?;
+    } else if let Some(ticks) = runtime {
+        // Compare the effective value enforced by set_version_runtime. A
+        // metadata hint must not touch the version when its source owns this field.
+        update.value(
+            VerCol::RunTimeTicks,
+            Expr::cust_with_values(
+                "COALESCE(linlang_extract_media_source_run_time_ticks(media_sources), $1::bigint)",
+                [(ticks > 0).then_some(ticks)],
+            ),
+        );
+    }
+    if let MetadataSource::Import {
+        chapters: Some(entries),
+        ..
+    } = source
+    {
+        chapters::set_chapters(
+            &mut update,
+            entries.clone(),
+            extract_skip_marker_ticks(entries),
+        );
+    }
+    if !update.get_values().is_empty() {
+        require_changed_fields(&mut update);
+        update.value(VerCol::DateModified, Expr::current_timestamp());
+        tx.execute(&update).await.map_err(orm_err)?;
+    }
+    Ok(())
 }
 
 async fn update_metadata_with_status(
     db: &DatabaseConnection,
     id: i64,
     row: &MediaItemUpdate,
-    abort_if_source_locked: bool,
-    observed: Option<&crate::models::MediaItemRow>,
+    source: MetadataSource<'_>,
 ) -> DbResult<MigrationWrite> {
+    let abort_if_source_locked = !matches!(source, MetadataSource::Manual);
+    let observed = match source {
+        MetadataSource::Scrape(row) => Some(row),
+        _ => None,
+    };
     let provider_ids_obj = row.provider_ids.as_ref();
     let replace_provider_ids = row.replace_provider_ids && provider_ids_obj.is_some();
     let will_sync_key = provider_ids_obj.is_some()
@@ -92,7 +181,20 @@ async fn update_metadata_with_status(
                 continue;
             }
             CanonicalResolution::SourceLocked(entity_id) => {
-                transaction.rollback().await.map_err(orm_err)?;
+                // LockData protects shared metadata. A physical file may still
+                // receive its own tracks and chapters, never those of a sibling.
+                if matches!(
+                    source,
+                    MetadataSource::Import {
+                        hierarchy: false,
+                        ..
+                    }
+                ) {
+                    write_version_fields(&transaction, id, None, source).await?;
+                    transaction.commit().await.map_err(orm_err)?;
+                } else {
+                    transaction.rollback().await.map_err(orm_err)?;
+                }
                 return Ok(MigrationWrite::preserved(id, entity_id));
             }
         };
@@ -100,7 +202,14 @@ async fn update_metadata_with_status(
         let preserved_locked_target =
             canonical.redirected_to_existing_entity && canonical.target_is_locked;
         if !preserved_locked_target
-            && !write_current_metadata(&transaction, entity_id, row, observed).await?
+            && !write_current_metadata(
+                &transaction,
+                entity_id,
+                row,
+                observed,
+                canonical.bindings_changed,
+            )
+            .await?
         {
             // Canonical resolution may have changed bindings in this transaction.
             transaction.rollback().await.map_err(orm_err)?;
@@ -111,16 +220,14 @@ async fn update_metadata_with_status(
             sync_canonical_keys_in_tx_orm(&transaction, &canonical, replace_provider_ids).await?;
         }
 
-        if let Some(run_time_ticks) = row.run_time_ticks
-            && (!preserved_locked_target || canonical.version_id == id)
-        {
-            let update = Query::update()
-                .table(MediaVersions)
-                .value(VerCol::RunTimeTicks, run_time_ticks)
-                .value(VerCol::DateModified, Expr::current_timestamp())
-                .and_where(VerCol::Id.eq(canonical.version_id))
-                .take();
-            transaction.execute(&update).await.map_err(orm_err)?;
+        if !preserved_locked_target || canonical.version_id == id {
+            write_version_fields(
+                &transaction,
+                canonical.version_id,
+                row.run_time_ticks,
+                source,
+            )
+            .await?;
         }
         transaction.commit().await.map_err(orm_err)?;
         return Ok(MigrationWrite {
@@ -210,64 +317,81 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     (update, cleaned_extra_data)
 }
 
-pub(super) async fn write_entity_metadata(
-    tx: &DatabaseTransaction,
-    entity_id: i64,
-    row: &MediaItemUpdate,
-) -> DbResult<()> {
-    write_current_metadata(tx, entity_id, row, None)
-        .await
-        .map(|_| ())
-}
-
-async fn write_current_metadata(
+pub(super) async fn write_current_metadata(
     tx: &DatabaseTransaction,
     entity_id: i64,
     row: &MediaItemUpdate,
     observed: Option<&crate::models::MediaItemRow>,
+    bindings_changed: bool,
 ) -> DbResult<bool> {
-    let mut query = MediaEntities::find_by_id(entity_id);
-    if let Some(snapshot) = observed {
-        if snapshot.entity_id != entity_id {
-            return Ok(false);
-        }
-        query = query.filter(EntCol::LockedFields.eq(snapshot.locked_fields.clone()));
-    }
-    let current = query
-        .select_only()
-        .columns([
-            EntCol::Name,
-            EntCol::OriginalTitle,
-            EntCol::SortName,
-            EntCol::ExtraData,
-        ])
-        .into_tuple::<(String, Option<String>, Option<String>, JsonValue)>()
-        .one(tx)
-        .await
-        .map_err(orm_err)?;
-    let Some((name, original_title, sort_name, extra_data)) = current else {
-        return Ok(false);
-    };
-
     let (mut update, patch) = metadata_fields(row);
-    let extra_data = if patch.is_some() || !extra_data.is_object() {
-        merge_entity_extra_data(&extra_data, patch.as_ref(), &[])
-    } else {
-        extra_data
+    // The first scrape step only resolves ownership. Do not recalculate
+    // search keys or touch the entity timestamp on an identical binding.
+    let needs_search = row.name.is_some()
+        || row.sort_name.is_some()
+        || row.original_title.is_some()
+        || patch.is_some();
+    if needs_search || observed.is_some() {
+        let mut query = MediaEntities::find_by_id(entity_id);
+        if let Some(snapshot) = observed {
+            if snapshot.entity_id != entity_id {
+                return Ok(false);
+            }
+            query = query.filter(EntCol::LockedFields.eq(snapshot.locked_fields.clone()));
+            // The provider was bound before artwork I/O. A later manual
+            // reidentification must never be overwritten by this old result.
+            query = query.filter(crate::repo::items::provider_snapshot_matches(
+                &snapshot.provider_ids,
+            ));
+        }
+        let current = query
+            .select_only()
+            .columns([
+                EntCol::Name,
+                EntCol::OriginalTitle,
+                EntCol::SortName,
+                EntCol::ExtraData,
+            ])
+            .into_tuple::<(String, Option<String>, Option<String>, JsonValue)>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?;
+        let Some((name, original_title, sort_name, extra_data)) = current else {
+            return Ok(false);
+        };
+
+        if needs_search {
+            let extra_data = if patch.is_some() {
+                let merged = merge_entity_extra_data(&extra_data, patch.as_ref(), &[]);
+                if merged != extra_data {
+                    update.value(EntCol::ExtraData, merged.clone());
+                }
+                merged
+            } else {
+                extra_data
+            };
+            let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
+                row.name.as_deref().unwrap_or(&name),
+                row.original_title.as_deref().or(original_title.as_deref()),
+                row.sort_name.as_deref().or(sort_name.as_deref()),
+                &extra_data,
+            );
+            update
+                .value(EntCol::SearchText, search_text)
+                .value(EntCol::PinyinSortName, pinyin_sort_name);
+        }
+    }
+    let credits_changed = match &row.people {
+        Some(people) => crate::repo::people::replace_credits(tx, entity_id, people).await?,
+        None => false,
     };
-    let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
-        row.name.as_deref().unwrap_or(&name),
-        row.original_title.as_deref().or(original_title.as_deref()),
-        row.sort_name.as_deref().or(sort_name.as_deref()),
-        &extra_data,
-    );
-    if let Some(people) = &row.people {
-        crate::repo::people::replace_credits(tx, entity_id, people).await?;
+    if !bindings_changed && !credits_changed {
+        if update.get_values().is_empty() {
+            return Ok(true);
+        }
+        require_changed_fields(&mut update);
     }
     update
-        .value(EntCol::ExtraData, extra_data)
-        .value(EntCol::SearchText, search_text)
-        .value(EntCol::PinyinSortName, pinyin_sort_name)
         .value(EntCol::DateModified, Expr::current_timestamp())
         .and_where(EntCol::Id.eq(entity_id));
     tx.execute(&update).await.map_err(orm_err)?;

@@ -27,15 +27,17 @@ pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGenera
 /// valid snapshot. A failed edit cannot replace the original settings.
 pub(super) async fn save_config(
     state: &ImageStore,
-    edit: impl FnOnce(&mut CoverGeneratorConfig) -> AppResult<bool>,
+    edit: impl FnOnce(&mut CoverGeneratorConfig) -> AppResult<()>,
 ) -> AppResult<CoverGeneratorConfig> {
     let _guard = config_lock().lock().await;
     emby_db::repo::settings::update_locked(&state.db, COVER_GENERATOR_SETTING_KEY, |raw| {
-        let mut cfg = parse_persisted_config(raw)?;
-        if !edit(&mut cfg)? {
-            return Ok((None, cfg));
-        }
+        let current = parse_persisted_config(raw)?;
+        let mut cfg = current.clone();
+        edit(&mut cfg)?;
         let normalized = cfg.normalized();
+        if normalized == current {
+            return Ok((None, current));
+        }
         let serialized = encode_config(&normalized)?;
         Ok((Some(serialized), normalized))
     })
@@ -54,11 +56,7 @@ pub async fn update_config(
     state: &ImageStore,
     req: UpdateCoverGeneratorConfigRequest,
 ) -> AppResult<CoverGeneratorConfig> {
-    save_config(state, |cfg| {
-        apply_config_patch(cfg, req)?;
-        Ok(true)
-    })
-    .await
+    save_config(state, |cfg| apply_config_patch(cfg, req)).await
 }
 
 pub(super) fn apply_config_patch(
@@ -69,7 +67,10 @@ pub(super) fn apply_config_patch(
 
     let mut explicitly_patched_excluded: HashMap<String, bool> = HashMap::new();
     if let Some(excluded_keys) = req.excluded_target_keys {
-        let canonical_keys = parse_and_dedupe_target_keys(&excluded_keys)?;
+        let canonical_keys: Vec<_> = parse_and_dedupe_target_keys(&excluded_keys)?
+            .into_iter()
+            .map(|(kind, id)| format_cover_target_key(kind, id))
+            .collect();
         let excluded_set: HashSet<&str> = canonical_keys.iter().map(String::as_str).collect();
         for (key, target) in &mut cfg.targets {
             target.excluded = excluded_set.contains(key.as_str());

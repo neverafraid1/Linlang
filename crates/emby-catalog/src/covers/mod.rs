@@ -7,6 +7,7 @@ use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::{
     DbResult, PgPool,
     models::LibraryRow,
+    repo::collections::{CoverOrder, cover_entity_ids},
     repo::items::{CoverCandidate, ItemQuery, query_cover_artwork},
 };
 use serde::{Deserialize, Serialize};
@@ -24,28 +25,39 @@ const MIN_CANDIDATE_POOL: usize = 24;
 const MAX_CANDIDATE_POOL: usize = 128;
 const MAX_BOXSET_SAMPLE_COLLECTIONS: usize = 30;
 
+#[derive(Clone, Copy)]
 pub enum CoverSource<'a> {
     Physical(&'a LibraryRow),
     Virtual(&'a LibraryRow, &'a VirtualLibraryConfig),
     Collection(i64),
 }
 
-/// Keep pins separate so a seeded shuffle affects the candidate pool only.
+pub fn candidate_batch_size(limit: usize) -> usize {
+    (limit.saturating_mul(5)).clamp(MIN_CANDIDATE_POOL, MAX_CANDIDATE_POOL)
+}
+
+/// Only ranked individual collections can supply another page. Library
+/// sampling and seeded shuffling both operate on a single, fixed pool.
+/// Keep missing slots until after shuffling so the seed remains reproducible.
 pub async fn candidate_entities(
     pool: &PgPool,
     source: CoverSource<'_>,
     mode: CoverSelectionMode,
-    pinned: &[i64],
     excluded: &[i64],
-    limit: usize,
-) -> DbResult<(Vec<i64>, Vec<i64>)> {
-    let candidate_limit = (limit.saturating_mul(5)).clamp(MIN_CANDIDATE_POOL, MAX_CANDIDATE_POOL);
-    let pinned_entities = resolve_pinned_entities(pool, pinned).await?;
-    let excluded_set = excluded.iter().copied().filter(|&id| id > 0).collect();
+    offset: usize,
+    candidate_limit: usize,
+) -> DbResult<(Vec<Option<i64>>, bool)> {
+    let excluded_set = || excluded.iter().copied().filter(|&id| id > 0).collect();
     let candidates = match source {
         CoverSource::Physical(library) => {
-            collect_physical_library_candidates(pool, library, mode, &excluded_set, candidate_limit)
-                .await?
+            collect_physical_library_candidates(
+                pool,
+                library,
+                mode,
+                &excluded_set(),
+                candidate_limit,
+            )
+            .await?
         }
         CoverSource::Virtual(library, config) => {
             collect_virtual_library_candidates(
@@ -53,18 +65,38 @@ pub async fn candidate_entities(
                 library,
                 config,
                 mode,
-                &excluded_set,
+                &excluded_set(),
                 candidate_limit,
             )
             .await?
         }
         CoverSource::Collection(id) => {
-            collect_collection_candidates(pool, id, mode, &excluded_set).await?
+            let order = match mode {
+                CoverSelectionMode::TopRated => CoverOrder::Rating,
+                CoverSelectionMode::RecentlyAdded => CoverOrder::DateCreated,
+                CoverSelectionMode::Random => CoverOrder::Membership,
+            };
+            let mut ids = cover_entity_ids(
+                pool,
+                id,
+                excluded,
+                order,
+                offset,
+                candidate_limit.saturating_add(1),
+            )
+            .await?;
+            let more = order != CoverOrder::Membership && ids.len() > candidate_limit;
+            if more {
+                ids.pop();
+            }
+            return Ok((ids, more));
         }
     };
-    Ok((pinned_entities, candidates))
+    Ok((candidates.into_iter().map(Some).collect(), false))
 }
-async fn resolve_pinned_entities(pool: &PgPool, pinned: &[i64]) -> DbResult<Vec<i64>> {
+
+/// Keep pins separate so a seeded shuffle affects the candidate pool only.
+pub async fn resolve_pinned_entities(pool: &PgPool, pinned: &[i64]) -> DbResult<Vec<i64>> {
     let clean_ids: Vec<i64> = pinned.iter().copied().filter(|&id| id > 0).collect();
     if clean_ids.is_empty() {
         return Ok(Vec::new());
@@ -203,20 +235,6 @@ async fn collect_external_list_library_candidates(
     )
     .await?;
     order_hydrated_versions(pool, &versions, mode).await
-}
-
-async fn collect_collection_candidates(
-    pool: &PgPool,
-    collection_id: i64,
-    mode: CoverSelectionMode,
-    excluded_set: &HashSet<i64>,
-) -> DbResult<Vec<i64>> {
-    let member_ids: Vec<i64> = emby_db::repo::collections::get_item_ids(pool, collection_id)
-        .await?
-        .into_iter()
-        .filter(|id| !excluded_set.contains(id))
-        .collect();
-    order_hydrated_versions(pool, &member_ids, mode).await
 }
 
 pub(super) async fn order_hydrated_versions(

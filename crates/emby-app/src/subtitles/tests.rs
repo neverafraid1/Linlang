@@ -125,8 +125,13 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
     let external = input.with_extension("srt");
     tokio::fs::write(&external, b"external").await.unwrap();
     row.media_streams = serde_json::json!([
-        {"Type":"Subtitle","Index":2,"Codec":"srt"},
-        {"Type":"Subtitle","Index":3,"Codec":"srt","Path":external,"IsExternal":true}
+        {"Type":"Subtitle","Index":2,"Codec":"srt","Path":input,"IsExternal":false},
+        {"Type":"Subtitle","Index":3,"Codec":"srt","Path":external,"IsExternal":true},
+        {"Type":"Subtitle","Index":4,"Codec":"srt","Path":external},
+        {"Type":"Subtitle","Index":5,"Codec":"srt","Path":input,"IsExternal":"false"},
+        {"Type":"Subtitle","Index":6,"Codec":"srt","Path":input},
+        {"Type":"Subtitle","Index":7,"Codec":"srt","Path":external,"IsExternal":false},
+        {"Type":"Subtitle","Index":8,"Codec":"srt","Path":input,"IsExternal":true}
     ]);
     let extract = async || {
         cached_extraction(
@@ -170,6 +175,34 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
         .unwrap();
     tokio::fs::write(&cached, b"cached").await.unwrap();
     assert_eq!(extract().await.unwrap(), cached);
+    assert_eq!(
+        resolve_subtitle_path(&state, &row, None, 2, "srt")
+            .await
+            .unwrap(),
+        cached.to_string_lossy()
+    );
+    assert_eq!(
+        resolve_subtitle_path(&state, &row, None, 4, "srt")
+            .await
+            .unwrap(),
+        external.to_string_lossy()
+    );
+    for index in [5, 8] {
+        assert!(matches!(
+            resolve_subtitle_path(&state, &row, None, index, "srt").await,
+            Err(AppError::ValidationError(_))
+        ));
+    }
+    for index in [6, 7] {
+        let extracted = cached.with_file_name(format!("0-embedded-{index}.srt"));
+        tokio::fs::write(&extracted, b"cached").await.unwrap();
+        assert_eq!(
+            resolve_subtitle_path(&state, &row, None, index, "srt")
+                .await
+                .unwrap(),
+            extracted.to_string_lossy()
+        );
+    }
 
     // A successful live reload with no policies enables ordinary local files.
     state.delivery.direct_link.apply_persisted(None).unwrap();

@@ -113,7 +113,23 @@ fn only_embedded_subtitles_need_the_mount_guard() {
     assert!(!needs_embedded_subtitle_check(&source));
     source.media_streams[1].is_external = false;
     source.media_streams[1].path = Some("movie.srt".into());
-    assert!(!needs_embedded_subtitle_check(&source));
+    assert!(needs_embedded_subtitle_check(&source));
+    let mut explicit_internal = source.media_streams[1].clone();
+    configure_subtitle_delivery(&mut explicit_internal, "1", "source", "", false);
+    assert!(explicit_internal.delivery_url.is_none());
+    source.media_streams[1].path = Some("movie.mkv".into());
+    assert!(needs_embedded_subtitle_check(&source));
+    let mut embedded = source.media_streams[1].clone();
+    configure_subtitle_delivery(&mut embedded, "1", "source", "", false);
+    assert!(embedded.delivery_url.is_none());
+    let mut allowed = source.media_streams[1].clone();
+    configure_subtitle_delivery(&mut allowed, "1", "source", "", true);
+    assert!(
+        allowed
+            .delivery_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with("/Stream.srt"))
+    );
     source.media_streams[1].path = None;
     source.media_streams[1].is_external_url = Some(true);
     source.media_streams[1].delivery_url = Some("https://example.invalid/movie.srt".into());

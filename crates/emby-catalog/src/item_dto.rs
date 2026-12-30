@@ -366,12 +366,27 @@ pub fn canonical_parent_thumb(
     }
 }
 
-pub fn normalize_media_streams(mut streams: Vec<MediaStream>) -> Vec<MediaStream> {
-    for stream in &mut streams {
+pub fn normalize_media_streams(streams: Vec<MediaStream>) -> Vec<MediaStream> {
+    normalize_stored_media_streams(streams, None)
+}
+
+fn normalize_stored_media_streams(
+    mut streams: Vec<MediaStream>,
+    stored: Option<&Value>,
+) -> Vec<MediaStream> {
+    for (position, stream) in streams.iter_mut().enumerate() {
         let stream_type = stream
             .stream_type
             .clone()
             .unwrap_or(MediaStreamType::Unknown);
+        // The DTO's bool default cannot distinguish an absent legacy flag
+        // from an explicit false. Read the corresponding JSON before sorting.
+        if stream_type == MediaStreamType::Subtitle
+            && let Some(raw) = stored.and_then(|rows| rows.get(position))
+            && let Some(external) = emby_core::media_info::subtitle_is_external(raw)
+        {
+            stream.is_external = external;
+        }
         stream.protocol.get_or_insert(MediaProtocol::File);
 
         if stream.display_language.is_none() {
@@ -439,11 +454,10 @@ pub fn playback_media_sources_for_row(row: &emby_db::models::MediaItemRow) -> Ve
 fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
     let mut sources: Vec<MediaSourceInfo> =
         decode_jsonb_or_default(row.id, "media_sources", &row.media_sources);
-    let streams = normalize_media_streams(decode_jsonb_or_default(
-        row.id,
-        "media_streams",
-        &row.media_streams,
-    ));
+    let streams = normalize_stored_media_streams(
+        decode_jsonb_or_default(row.id, "media_streams", &row.media_streams),
+        Some(&row.media_streams),
+    );
     let kind = if !is_strm_item_row(row) {
         SourceKind::File
     } else if strm_item_has_target_media_info(row, &sources, &streams) {
@@ -525,7 +539,12 @@ fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
         source.media_streams = if source.media_streams.is_empty() {
             streams.clone()
         } else {
-            normalize_media_streams(std::mem::take(&mut source.media_streams))
+            normalize_stored_media_streams(
+                std::mem::take(&mut source.media_streams),
+                row.media_sources
+                    .get(index)
+                    .and_then(|source| source.get("MediaStreams")),
+            )
         };
         fill_stream_defaults(source, kind);
     }
@@ -1037,6 +1056,31 @@ pub fn media_mime_type(container: Option<&str>, path: Option<&str>) -> Option<&'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_subtitle_paths_are_classified_before_the_dto_loses_the_flag() {
+        use serde_json::json;
+        let mut row = emby_db::sample_media_row(false, json!([]), json!({}));
+        row.path = Some("/movie.mkv".into());
+        row.media_streams = json!([
+            {"Type":"Subtitle", "Index":2, "Path":"old.srt"},
+            {"Type":"Subtitle", "Index":3, "Path":"old.mkv"},
+            {"Type":"Subtitle", "Index":4, "Path":"old.srt", "IsExternal":false}
+        ]);
+        row.media_sources = json!([{}, {"Id":"alias", "MediaStreams":[
+            {"Type":"Subtitle", "Index":2, "Path":"other.mkv"},
+            {"Type":"Subtitle", "Index":3, "Path":"other.ASS"}
+        ]}]);
+        let playback = playback_media_sources_for_row(&row);
+        let dto = row_to_dto(row);
+        let flags =
+            |streams: &[MediaStream]| streams.iter().map(|s| s.is_external).collect::<Vec<_>>();
+        assert_eq!(flags(&dto.media_streams), [true, false, false]);
+        for sources in [dto.media_sources, playback] {
+            assert_eq!(flags(&sources[0].media_streams), [true, false, false]);
+            assert_eq!(flags(&sources[1].media_streams), [false, true]);
+        }
+    }
 
     #[test]
     fn detail_and_playback_describe_the_same_version_timeline() {

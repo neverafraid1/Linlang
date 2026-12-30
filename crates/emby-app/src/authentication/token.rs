@@ -99,26 +99,25 @@ impl From<emby_db::DbError> for TokenError {
 }
 
 impl Accounts {
-    async fn cached_token(
+    async fn cached_token<'a>(
         &self,
         token: &str,
-        device_id: impl FnOnce() -> Option<String>,
+        device_id: impl FnOnce() -> &'a str,
     ) -> Result<Option<SessionCache>, TokenError> {
         let cached = match self.session_cache.cached_session(token).await {
             Some(s) if s.is_api_key => {
-                let req_device_id = device_id().unwrap_or_else(|| "unknown".into());
+                let req_device_id = device_id();
                 if req_device_id == s.device_id {
                     Some(s)
                 } else {
                     self.session_cache
-                        .cached_api_key_session(token, &req_device_id)
+                        .cached_api_key_session(token, req_device_id)
                         .await
                 }
             }
             None => {
-                let req_device_id = device_id().unwrap_or_else(|| "unknown".into());
                 self.session_cache
-                    .cached_api_key_session(token, &req_device_id)
+                    .cached_api_key_session(token, device_id())
                     .await
             }
             other => other,
@@ -143,7 +142,16 @@ impl Accounts {
         device_id: impl FnOnce() -> Option<String>,
         device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
     ) -> Result<SessionCache, TokenError> {
-        if let Some(session) = self.cached_token(token, device_id).await? {
+        // Password sessions on the hot path need no request header parsing.
+        let device_id =
+            std::sync::LazyLock::new(|| device_id().unwrap_or_else(|| "unknown".into()));
+        if let Some(session) = self.cached_token(token, || device_id.as_str()).await? {
+            return Ok(session);
+        }
+        // Waiters re-read the live cache, including device and revocation checks.
+        // API keys can authenticate several distinct devices concurrently.
+        let _load = self.session_cache.lock_token_load(token, &device_id).await;
+        if let Some(session) = self.cached_token(token, || device_id.as_str()).await? {
             return Ok(session);
         }
         let epoch = self.session_cache.auth_cache_epoch();
@@ -153,7 +161,6 @@ impl Accounts {
                 .await?
                 .filter(|s| s.is_active)
                 .ok_or(TokenError::Invalid)?;
-            let _ = self.session_cache.activity_tx.try_send(session.id.clone());
             Some(session)
         } else {
             None
@@ -239,6 +246,7 @@ impl Accounts {
         let user_name = user.map(|u| u.name);
         upsert_device_info(self, user_id, user_name.as_deref(), &request_device).await?;
         let mut session = if let Some(row) = stored {
+            let _ = self.session_cache.activity_tx.try_send(row.id.clone());
             SessionCache {
                 session_id: row.id,
                 user_id,
@@ -383,5 +391,57 @@ impl Accounts {
                 && user_policy_allows_device(&policy, allowed_device)
                 && user_policy_allows_device(&policy, device_id)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cold_token_waiters_use_live_session_and_device_state_after_load() {
+        let accounts = crate::runtime::tests::test_state().accounts();
+        // A second database lookup after a successful fill would fail.
+        accounts.db.close().await;
+        let cache = &accounts.session_cache;
+        let session = SessionCache {
+            session_id: "phone-session".into(),
+            user_id: Uuid::new_v4(),
+            user_name: None,
+            device_id: "phone".into(),
+            is_admin: false,
+            is_api_key: true,
+            client_name: None,
+            device_name: None,
+        };
+        let request = || {
+            accounts.authenticate_token(
+                "key",
+                || Some("phone".into()),
+                |_, _| panic!("unexpected second device write"),
+            )
+        };
+        for (revoked, disabled) in [(false, false), (false, true), (true, false)] {
+            cache.remove_cached_session("key").await;
+            let leader = cache.lock_token_load("key", "phone").await;
+            let mut waiter = std::pin::pin!(request());
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            let mut other = std::pin::pin!(cache.lock_token_load("key", "tv"));
+            assert!(futures_util::poll!(&mut other).is_ready());
+            cache.cache_session("key".into(), session.clone()).await;
+            cache.cache_device_disabled("phone".into(), disabled).await;
+            if revoked {
+                cache.remove_cached_session("key").await;
+            }
+            drop(leader);
+            let result = waiter.await;
+            if revoked {
+                assert!(matches!(result, Err(TokenError::Service(_))));
+            } else if disabled {
+                assert!(matches!(result, Err(TokenError::DeviceDisabled)));
+            } else {
+                assert_eq!(result.unwrap().session_id, session.session_id);
+            }
+        }
     }
 }

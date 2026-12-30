@@ -111,6 +111,8 @@ pub enum ImageChange {
     },
     Refresh {
         url: String,
+        tmdb_id: String,
+        replace: bool,
     },
     Download {
         index: Option<i32>,
@@ -153,12 +155,23 @@ impl RemoteImages {
                     .await?;
             }
             ImageChange::Download { index, url } => {
-                save_remote_image(self, storage_type, storage_id, &kind, index, &url, false)
-                    .await?;
+                save_remote_image(self, storage_type, storage_id, &kind, index, &url, None).await?;
             }
-            ImageChange::Refresh { url } => {
-                save_remote_image(self, storage_type, storage_id, &kind, Some(0), &url, true)
-                    .await?;
+            ImageChange::Refresh {
+                url,
+                tmdb_id,
+                replace,
+            } => {
+                save_remote_image(
+                    self,
+                    storage_type,
+                    storage_id,
+                    &kind,
+                    Some(0),
+                    &url,
+                    Some((tmdb_id, replace)),
+                )
+                .await?;
             }
             ImageChange::Delete { index } => {
                 crate::image_store::delete_image_rows(
@@ -203,7 +216,7 @@ async fn save_remote_image(
     canonical_type: &str,
     index: Option<i32>,
     url: &str,
-    scraped: bool,
+    collection_refresh: Option<(String, bool)>,
 ) -> AppResult<()> {
     let _permit = state.acquire_remote_image_download_permit().await?;
     let response = send_remote_image_request(state, reqwest::Method::GET, url).await?;
@@ -219,8 +232,12 @@ async fn save_remote_image(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let bytes = read_remote_image_bytes(response).await?.into();
-    let input = if scraped {
-        ImageInput::Scraped(bytes)
+    let input = if let Some((tmdb_id, replace)) = collection_refresh {
+        ImageInput::Scraped {
+            bytes,
+            provider_ids: serde_json::json!({"Tmdb":tmdb_id}),
+            replace,
+        }
     } else {
         ImageInput::Upload(bytes)
     };

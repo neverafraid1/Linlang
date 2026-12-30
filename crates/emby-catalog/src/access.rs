@@ -661,10 +661,12 @@ pub async fn require_item_media_source_access(
     item_id: i64,
     media_source_id: Option<&str>,
 ) -> DbResult<emby_db::models::MediaItemRow> {
-    // Subtitle discovery also resolves provider IDs for the selected version.
+    // Discovery uses provider IDs, deletion uses the stream index and path.
+    // The alias predicate in the database does not require selecting sources.
     let fields = MediaItemFields {
         provider_ids: true,
-        ..MediaItemFields::PLAYBACK
+        media_streams: true,
+        ..MediaItemFields::ACCESS
     };
     resolve_media_source(service, user_id, item_id, media_source_id, fields)
         .await
@@ -682,7 +684,10 @@ pub async fn require_media_source_with_permissions(
         user_id,
         item_id,
         media_source_id,
-        MediaItemFields::PLAYBACK,
+        MediaItemFields {
+            chapters: false,
+            ..MediaItemFields::PLAYBACK
+        },
     )
     .await
 }

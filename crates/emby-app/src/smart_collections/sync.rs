@@ -93,13 +93,15 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
 pub async fn refresh_all_smart_collections(
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<usize> {
     let ids = emby_db::repo::smart_collections::list_ids(pool).await?;
     let mut refreshed = 0usize;
     let mut first_failure = None;
     for id in ids {
-        match super::service::sync_rule(pool, cache, id).await {
-            Ok(_) => refreshed += 1,
+        match super::service::sync_rule(pool, cache, id, cancel).await {
+            Ok(true) => refreshed += 1,
+            Ok(false) => break,
             // Another administrator can remove the rule after list_ids.
             Err(crate::AppError::NotFound(_)) => continue,
             Err(error) => {
@@ -119,6 +121,24 @@ pub async fn refresh_all_smart_collections(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn cancelling_while_a_manual_sync_owns_the_rule_skips_scheduled_work() {
+        let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        pool.close().await;
+        let cache = emby_catalog::MediaReadCache::new(None);
+        let (stop, cancel) = tokio::sync::watch::channel(false);
+        let _manual = lock_smart_collection_sync(-1).await;
+        let mut refresh = std::pin::pin!(super::super::service::sync_rule(
+            &pool,
+            &cache,
+            -1,
+            Some(&cancel)
+        ));
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        stop.send_replace(true);
+        assert!(!refresh.await.unwrap());
+    }
+
     #[test]
     fn smart_collection_rejects_damaged_and_per_viewer_rules() {
         for raw in [

@@ -12,7 +12,7 @@ use std::{
     },
 };
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tracing::info;
 struct CancellationMonitor(Option<tokio::task::JoinHandle<()>>);
 
 impl CancellationMonitor {
@@ -59,10 +59,6 @@ pub async fn detect_intro_markers_for_task(
     detect_intro_markers_scoped(analysis, library_scope, None, None, task_key).await
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: split episode selection and intro detection"
-)]
 pub async fn detect_intro_markers_scoped(
     analysis: &Analysis,
     library_scope: Option<i64>,
@@ -103,13 +99,11 @@ pub async fn detect_intro_markers_scoped(
     };
     let enabled_library_ids: Vec<i64> =
         enabled_libraries.iter().map(|library| library.id).collect();
-    let mut series = items::list_marker_series(&analysis.db, &enabled_library_ids).await?;
-    if let Some(scope) = series_scope {
-        series.retain(|row| scope.contains(&row.id));
-    }
+    let series =
+        items::list_marker_series(&analysis.db, &enabled_library_ids, series_scope).await?;
     if series.is_empty() {
         if let Some(key) = task_key {
-            let _ = tasks::set_progress_by_key(&analysis.db, key, 100.0).await;
+            tasks::set_progress_by_key(&analysis.db, key, 100.0).await?;
         }
         return Ok(());
     }
@@ -144,6 +138,7 @@ pub async fn detect_intro_markers_scoped(
     });
 
     let total_series = series.len();
+    let progress = emby_core::concurrency::ProgressThrottle::new();
     for (series_index, series) in series.into_iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -192,48 +187,51 @@ pub async fn detect_intro_markers_scoped(
             .await
             .map_err(|e| anyhow!("audio fingerprint pipeline: {e}"))?;
         let mut updated = Vec::new();
-        for detected in results {
-            let revision = revisions
-                .get(&detected.item_id)
-                .ok_or_else(|| anyhow!("marker result for unknown episode {}", detected.item_id))?;
-            if items::merge_intro_markers(
-                &analysis.db,
-                detected.item_id,
-                *revision,
-                detected.intro,
-                detected.credits,
-            )
-            .await?
-            {
-                updated.push(detected.item_id.to_string());
+        // Each episode commits independently. Publish already committed changes
+        // even if the next episode fails or detection is cancelled.
+        let result = async {
+            for detected in results {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let revision = revisions.get(&detected.item_id).ok_or_else(|| {
+                    anyhow!("marker result for unknown episode {}", detected.item_id)
+                })?;
+                if items::merge_intro_markers(
+                    &analysis.db,
+                    detected.item_id,
+                    *revision,
+                    detected.intro,
+                    detected.credits,
+                )
+                .await?
+                {
+                    updated.push(detected.item_id);
+                }
             }
+            Ok::<_, anyhow::Error>(())
         }
+        .await;
         if !updated.is_empty() {
-            analysis.media_cache.invalidate_media_read_cache().await;
-            for chunk in updated.chunks(1_000) {
-                analysis.broadcast(chunk, &[]);
-            }
+            analysis.publish_chapter_changes(&updated, &[]).await;
             info!(
                 count = updated.len(),
                 "Persisted detected intro/outro markers"
             );
         }
-        if let Some(key) = task_key {
+        result?;
+        if let Some(key) = task_key
+            && !cancelled.load(Ordering::Relaxed)
+        {
             super::report_progress(
                 &analysis.db,
                 key,
                 (series_index + 1) as i64,
                 total_series as i64,
-                None,
+                &progress,
             )
             .await;
         }
-    }
-    if !cancelled.load(Ordering::Relaxed)
-        && let Some(key) = task_key
-        && let Err(error) = tasks::set_progress_by_key(&analysis.db, key, 100.0).await
-    {
-        warn!(task_key = key, %error, "Failed to finalize intro marker task progress");
     }
     Ok(())
 }

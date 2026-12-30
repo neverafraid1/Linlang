@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::execution::TaskExecution;
-use super::service::{ClaimedTask, deadline_after, should_emit_supervised_webhook};
+use super::service::{ClaimedTask, deadline_after, should_emit_webhook, supervised_write};
 use super::{
     BackgroundTaskHooks, ScanHandle, TaskCommand, TaskCompletion, TaskCompletionStatus, TaskService,
 };
@@ -68,8 +68,7 @@ impl TaskSupervisor {
                         deadline_after,
                     )
                     .await;
-                    finish_scheduled_task(&service, &key, claim, outcome, None, RowLockMode::Wait)
-                        .await;
+                    finish_scheduled_task(&service, claim, outcome, None, RowLockMode::Wait).await;
                 });
             }
         })
@@ -84,7 +83,6 @@ impl TaskSupervisor {
             tokio::spawn(async move {
                 finish_scheduled_task(
                     &service,
-                    &key,
                     claim,
                     Ok(()),
                     Some(CancelReason::ServerShutdown),
@@ -201,12 +199,13 @@ where
 
 async fn finish_scheduled_task(
     service: &TaskService,
-    key: &str,
     claim: ClaimedTask,
     outcome: Result<(), String>,
     fallback_reason: Option<CancelReason>,
     lock_mode: RowLockMode,
 ) {
+    let run = claim.run();
+    let key = &run.key;
     let snapshot = service.shutdown_snapshot();
     let reason = (*claim.cancel_rx.borrow()).or(fallback_reason);
     if reason.is_none()
@@ -214,28 +213,20 @@ async fn finish_scheduled_task(
     {
         warn!(task_key = %key, "Scheduled task failed: {error}");
     }
-    let started_at = claim.started_at;
+    let started_at = run.started_at;
+    let write = supervised_write(&outcome, reason, snapshot.preserve_user_stop);
     let completion = retry_task_completion_write(
         key,
         &TASK_COMPLETION_RETRY_DELAYS,
         AppError::is_retryable_db_error,
-        || {
-            service.try_persist_supervised_completion(
-                key,
-                started_at,
-                &outcome,
-                reason,
-                snapshot.preserve_user_stop,
-                lock_mode,
-            )
-        },
+        || service.try_persist_terminal_write(run, write, lock_mode),
         deadline_after,
     )
     .await;
     match completion {
         Ok(completion) => {
             if let Some(completion) = completion
-                && should_emit_supervised_webhook(reason, snapshot.preserve_user_stop, &completion)
+                && should_emit_webhook(write, &completion)
             {
                 emit_task_completion_webhook(service.context(), completion);
             }

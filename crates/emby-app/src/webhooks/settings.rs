@@ -21,7 +21,13 @@ impl WebhookService {
         actor: Uuid,
         body: &UserNotificationInfo,
     ) -> AppResult<UserNotificationInfo> {
-        let entry = build_save_entry(self, actor, body).await?;
+        let (entry, current) = build_save_entry(self, actor, body).await?;
+        // The queue uses updated_at to retire deliveries after a real edit.
+        // Re-saving the same form must not retire messages already queued.
+        if let Some(row) = current.filter(|row| unchanged(&entry, row)) {
+            self.ensure_published(&row).await?;
+            return row_to_notification_info(&row);
+        }
         let service = Arc::clone(self);
         self.jobs
             .run_owned(async move {
@@ -95,11 +101,26 @@ fn row_to_notification_info(row: &UserNotificationRow) -> AppResult<UserNotifica
     })
 }
 
+fn unchanged(entry: &SaveUserNotification, row: &UserNotificationRow) -> bool {
+    entry.notifier_key == row.notifier_key
+        && entry.friendly_name == row.friendly_name
+        && entry.enabled == row.enabled
+        && entry.user_id == row.user_id
+        && entry.user_ids == row.user_ids
+        && entry.device_ids == row.device_ids
+        && entry.library_ids == row.library_ids
+        && entry.event_ids == row.event_ids
+        && entry.is_self_notification == row.is_self_notification
+        && entry.group_items == row.group_items
+        && entry.options == row.options
+        && entry.custom_headers == row.custom_headers
+}
+
 async fn build_save_entry(
     state: &WebhookService,
     actor: Uuid,
     body: &UserNotificationInfo,
-) -> AppResult<SaveUserNotification> {
+) -> AppResult<(SaveUserNotification, Option<UserNotificationRow>)> {
     let id = body
         .id
         .as_deref()
@@ -108,15 +129,16 @@ async fn build_save_entry(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| AppError::ValidationError("Invalid notification Id".into()))?;
-    let existing = match id {
+    let current = match id {
         Some(id) => {
             let row = notifications::get_by_id(&state.db, id)
                 .await?
                 .ok_or_else(|| AppError::NotFound(format!("Webhook {id}")))?;
-            Some(WebhookConfig::from_row(&row)?)
+            Some(row)
         }
         None => None,
     };
+    let existing = current.as_ref().map(WebhookConfig::from_row).transpose()?;
     let notifier_key = if body.notifier_key.trim().is_empty() {
         NOTIFIER_KEY.to_string()
     } else {
@@ -220,7 +242,7 @@ async fn build_save_entry(
         body.friendly_name.trim().to_string()
     };
 
-    Ok(SaveUserNotification {
+    let entry = SaveUserNotification {
         id,
         expected_updated_at: existing.as_ref().map(|config| config.updated_at),
         notifier_key,
@@ -235,7 +257,8 @@ async fn build_save_entry(
         group_items: body.group_items,
         options: Value::Object(clean_options),
         custom_headers: custom_headers_json,
-    })
+    };
+    Ok((entry, current))
 }
 
 async fn build_test_config(
@@ -243,7 +266,7 @@ async fn build_test_config(
     actor: Uuid,
     body: &UserNotificationInfo,
 ) -> AppResult<WebhookConfig> {
-    let entry = build_save_entry(state, actor, body).await?;
+    let (entry, _) = build_save_entry(state, actor, body).await?;
     let synthetic_row = UserNotificationRow {
         id: entry.id,
         notifier_key: entry.notifier_key,

@@ -13,7 +13,7 @@ use sqlx::PgPool;
 use tokio::fs;
 use uuid::Uuid;
 
-use crate::common::{TestApp, empty_media_insert, test_database_url, test_pool, unique_tmdb_id};
+use crate::common::{TestApp, empty_media_insert, unique_tmdb_id, with_isolated_app};
 
 struct Catalog {
     app: TestApp,
@@ -27,19 +27,7 @@ async fn with_catalog<F>(test: impl FnOnce(Catalog) -> F + Send + 'static)
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let maintenance = test_pool().await;
-    let name = format!("linlang_contract_{}_test", Uuid::new_v4().simple());
-    let mut url = reqwest::Url::parse(&test_database_url()).unwrap();
-    url.set_path(&name);
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
-        .execute(&maintenance)
-        .await
-        .unwrap();
-
-    // Keep cleanup outside the task so failed assertions also remove users and media.
-    let result = tokio::spawn(async move {
-        let app = TestApp::spawn_with_database_url(url.to_string()).await;
-        let pool = emby_db::pool::create_pool(url.as_str(), 2).await.unwrap();
+    with_isolated_app(|app, pool| async move {
         test(Catalog {
             app,
             pool,
@@ -48,15 +36,6 @@ where
         .await;
     })
     .await;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE {name} WITH (FORCE)"
-    )))
-    .execute(&maintenance)
-    .await
-    .unwrap();
-    if let Err(error) = result {
-        std::panic::resume_unwind(error.into_panic());
-    }
 }
 
 impl Catalog {
@@ -637,6 +616,13 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
         insert_part("Saga Bonus", "Saga.2024.Bonus.mkv").await;
         insert_part("Other", "Other.2024.cd1.mkv").await;
         insert_part("Other", "Other.2024.cd2.mkv").await;
+        // The prefix lookup also sees subdirectories and restricted files.
+        fs::create_dir(dir.join("Extras")).await.unwrap();
+        insert_part("Saga", "Extras/Saga.2024.cd4.mkv").await;
+        let path = dir.join("Saga.2024.cd5.mkv");
+        let mut restricted = local_video(library, "Movie", "Saga", &path, 64).await;
+        restricted.tags = json!(["restricted-tag"]);
+        let cd5 = items::insert(&c.pool, &restricted).await.unwrap();
 
         let tmdb = unique_tmdb_id().to_string();
         let mut versions = Vec::new();
@@ -652,11 +638,13 @@ async fn test_multipart_additional_parts_and_multiversion_ordering_stability() {
             versions.push(Version { id, path });
         }
 
-        let viewer = c.viewer("member", &[library], &[]).await;
+        let viewer = c.viewer("member", &[library], &["restricted-tag"]).await;
         let outside = c.viewer("outside", &[], &[]).await;
         let parts = format!("/emby/Videos/{cd1}/AdditionalParts");
         let page = json_ok(viewer.get(&format!("{parts}?UserId={}", viewer.id))).await;
         assert_eq!(page_ids(&page), [cd2, cd3, cd10]);
+        let hidden = viewer.get(&format!("/emby/Videos/{cd5}/AdditionalParts"));
+        assert_concealed(hidden, &["Saga"]).await;
         let denied = outside.get(&format!("{parts}?UserId={}", outside.id));
         assert_concealed(denied, &["Saga"]).await;
 
@@ -762,6 +750,19 @@ async fn test_scoped_search_ancestors_acl_and_per_user_item_counts() {
         let admin = c.admin().await;
         let tv_user = c.viewer("tv", &[tv], &[]).await;
         let movie_user = c.viewer("films", &[movies], &["restricted-tag"]).await;
+
+        // The same filter targets Folder on the global root and is ignored on the user root.
+        let filter = "ExcludeItemTypes=Folder&Fields=ChildCount";
+        let global = json_ok(movie_user.get(&format!("/emby/Items?{filter}"))).await;
+        assert!(page_ids(&global).is_empty());
+        let user = movie_user.items(filter).await;
+        assert_eq!(page_ids(&user), [movies]);
+        assert_eq!(user["Items"][0]["Type"], "CollectionFolder");
+        let include = format!("/emby/Items?{filter}&IncludeItemTypes=Folder&IsFolder=false");
+        let global = json_ok(movie_user.get(&include)).await;
+        assert_eq!(page_ids(&global), [movies]);
+        assert_eq!(global["Items"][0]["Type"], "Folder");
+        assert_eq!(global["Items"][0]["ChildCount"], 1);
 
         // The searcher can see every matching title in both libraries.
         let mut under_a = vec![a1, a2];

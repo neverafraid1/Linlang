@@ -1,6 +1,83 @@
 use super::*;
-use emby_scraping::refresh::RefreshPlan;
+use emby_scraping::refresh::{ProbeOptions, RefreshPlan};
+
+async fn refresh_target(
+    state: &Metadata,
+    item_id: i64,
+) -> AppResult<Option<emby_db::models::MediaItemRow>> {
+    Ok(emby_db::repo::items::get_by_id_projected(
+        &state.db,
+        item_id,
+        emby_db::repo::items::MediaItemFields {
+            images: false,
+            ..emby_db::repo::items::MediaItemFields::BASIC
+        },
+    )
+    .await?)
+}
+
+// The admin probe action acknowledges the guarded write itself. A metadata
+// refresh notification cannot tell the caller whether a probe was committed.
+async fn probe_only(state: Metadata, item_id: i64) -> AppResult<()> {
+    let claim = state
+        .try_claim_metadata_refresh(item_id)
+        .ok_or_else(|| AppError::Conflict("该项目正在刷新".into()))?;
+    state
+        .jobs
+        .clone()
+        .run_owned(async move {
+            let _claim = claim;
+            let _permit = state.acquire_metadata_refresh_permit().await?;
+            let row = refresh_target(&state, item_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("媒体项目不存在".into()))?;
+            if !matches!(row.r#type.as_str(), "Movie" | "Episode") || row.play_path().is_none() {
+                return Err(AppError::ValidationError(
+                    "请选择有媒体源的电影或单集".into(),
+                ));
+            }
+            let options = ProbeOptions {
+                force_reprobe: true,
+                prefer_mediainfo_sidecar: false,
+                persist_media_info_mode: state
+                    .runtime_config
+                    .read()
+                    .await
+                    .enhancements
+                    .persist_media_info_mode,
+            };
+            let written = state
+                .service
+                .probe
+                .probe(&row, options)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(item_id, %error, "Manual media probe failed");
+                    AppError::BadGateway("媒体探测失败，请检查媒体源和服务器日志".into())
+                })?;
+            if !written {
+                return Err(AppError::Conflict("媒体源已变化，未保存探测结果".into()));
+            }
+            state
+                .media_cache
+                .invalidate_media_versions(&[item_id])
+                .await;
+            crate::runtime::broadcast_library_changed(
+                &state.ws,
+                &[],
+                &[],
+                &[item_id.to_string()],
+                &[],
+            );
+            Ok(())
+        })
+        .await
+}
+
 pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResult<()> {
+    if q.probe_only {
+        return probe_only(state, item_id).await;
+    }
     let (replace_metadata, replace_images) = q.replacement_flags();
     let Some(refresh_claim) = state.try_claim_metadata_refresh(item_id) else {
         return Ok(());
@@ -17,16 +94,7 @@ pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResul
         return Ok(());
     }
 
-    let Some(row) = emby_db::repo::items::get_by_id_projected(
-        &state.db,
-        item_id,
-        emby_db::repo::items::MediaItemFields {
-            images: false,
-            ..emby_db::repo::items::MediaItemFields::BASIC
-        },
-    )
-    .await?
-    else {
+    let Some(row) = refresh_target(&state, item_id).await? else {
         // Emby treats a refresh for an item that disappeared between the
         // caller's query and its refresh request as a successful no-op.
         return Ok(());
@@ -108,6 +176,7 @@ pub async fn reset(state: &Metadata, item_ids: Vec<i64>) -> AppResult<()> {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct RefreshQuery {
+    pub probe_only: bool,
     pub recursive: Option<bool>,
     pub metadata_refresh_mode: Option<String>,
     pub image_refresh_mode: Option<String>,
@@ -170,12 +239,15 @@ pub(super) async fn refresh_collection(
         let result = async {
             let _permit = state.acquire_metadata_refresh_permit().await?;
             let metadata = provider.get_collection_metadata(&tmdb_id, Some(&cfg.language)).await?;
-            let existing = emby_db::repo::images::list_owner_images_ordered(
-                &state.db, "Collection", collection_id,
-            )
-            .await?;
+            let existing = if replace_images {
+                Vec::new()
+            } else {
+                emby_db::repo::images::list_owner_image_tags(
+                    &state.db, "Collection", &[collection_id],
+                ).await?
+            };
             let missing = |kind: &str| {
-                replace_images || !existing.iter().any(|img| img.image_type.eq_ignore_ascii_case(kind))
+                !existing.iter().any(|(_, name, _)| name.eq_ignore_ascii_case(kind))
             };
             let wanted: Vec<_> = ["Primary", "Backdrop"].into_iter().filter(|kind| missing(kind)).collect();
             let images = if wanted.is_empty() {
@@ -198,7 +270,7 @@ pub(super) async fn refresh_collection(
                 if let Some(image) = images.iter().find(|image| image.image_type == kind)
                     && let Err(error) = state.remote.change(
                         ImageOwner {storage_type: "Collection", storage_id: collection_id}, kind,
-                        ImageChange::Refresh { url: image.url.clone() }, None,
+                        ImageChange::Refresh { url: image.url.clone(), tmdb_id: tmdb_id.clone(), replace: replace_images }, None,
                     ).await
                 {
                     tracing::warn!(%collection_id, kind, %error, "Keeping existing collection artwork");

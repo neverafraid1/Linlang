@@ -125,7 +125,7 @@ pub async fn generate_and_apply_cover(
     let target_lock = target_cover_lock(&canonical_key);
     let _target_guard = target_lock.lock().await;
 
-    let descriptor = resolve_target_descriptor(state, &canonical_key).await?;
+    let descriptor = resolve_target_by_id(state, kind, id).await?;
     let cfg = load_config(state).await?;
     let overrides = params.overrides.validated()?;
     let rendered = render_for_descriptor(state, &descriptor, cfg, Some(&overrides)).await?;
@@ -170,7 +170,7 @@ pub(crate) async fn apply_rendered_cover(
         let image = state
             .stage_primary_image(&rendered.bytes, rendered.content_type)
             .await?;
-        let previous = {
+        let (previous, changed) = {
             let _guard = config_lock().lock().await;
             let tx = emby_db::begin_tx(&state.db).await?;
             let raw =
@@ -198,19 +198,22 @@ pub(crate) async fn apply_rendered_cover(
             entry.last_generated_tag = Some(image.tag.clone());
             entry.last_generated_at = Some(Utc::now().to_rfc3339());
             let serialized = encode_config(&cfg.normalized())?;
-            if !previous
-                .as_ref()
-                .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag)
-            {
+            let changed = !image.reused_blob
+                || !previous
+                    .as_ref()
+                    .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag);
+            if changed {
                 emby_db::repo::images::replace_locked_owner_image_tx(&tx, owner_type, id, &image)
                     .await?;
             }
             emby_db::repo::settings::set_tx(&tx, COVER_GENERATOR_SETTING_KEY, &serialized).await?;
             tx.commit().await?;
-            previous
+            (previous, changed)
         };
-        state.media_cache.invalidate_media_read_cache().await;
-        state.broadcast_image_change(id);
+        if changed {
+            state.media_cache.invalidate_media_read_cache().await;
+            state.broadcast_image_change(id);
+        }
         if let Some((path, _)) = previous
             && path != image.path
         {

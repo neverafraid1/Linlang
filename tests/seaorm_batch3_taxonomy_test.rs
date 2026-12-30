@@ -157,6 +157,28 @@ async fn check_facets(pool: PgPool) -> Result<()> {
     let types = &["Movie"];
     let include = &["movie".to_owned()];
     let tags = &[" FAMILY ".to_owned()];
+    let second = insert_test_library(&pool, "Other studios", "movies").await;
+    let mut other = empty_media_insert("Elsewhere".into(), "Movie", second);
+    other.path = Some("/media/other/elsewhere.mkv".into());
+    other.studios = json!(["Elsewhere"]);
+    other.tags = json!(["Family"]);
+    other.official_rating = Some("PG".into());
+    items::insert(&pool, &other).await?;
+    let mut spellings = taxonomy::visible_facet_spellings(
+        &pool,
+        TaxonomyKind::Studios,
+        types,
+        &[library, second],
+        Some((library, true)),
+        emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: Some(5),
+            blocked_tags: Some(tags),
+            tag_blocking_mode_inclusive: true,
+        },
+    )
+    .await?;
+    spellings.sort();
+    assert_eq!(spellings, ["Studio", "Unscoped Studio", "studio"]);
     for (kind, allowed, other) in [
         (TaxonomyKind::Genres, "Drama", "9 Lives Genre"),
         (TaxonomyKind::Studios, "Studio", "9 Lives Studio"),
@@ -301,6 +323,22 @@ async fn check_facets(pool: PgPool) -> Result<()> {
         values.sort();
         assert_eq!(values, expected, "{kind:?}");
     }
+    // The values shown by the filter bar must select the title that supplied
+    // them, including stream-only codecs and compound container names.
+    let mut query = items::ItemQuery {
+        library_id: Some(library),
+        studios: Some(vec!["STUDIO".into()]),
+        tags: Some(vec!["fun".into()]),
+        containers: Some(vec!["MOV".into()]),
+        video_codecs: Some(vec!["AV1".into()]),
+        subtitle_codecs: Some(vec!["ass".into()]),
+        ..Default::default()
+    };
+    let page = items::query_items(&pool, &query).await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].name, "Alpha");
+    query.video_codecs = Some(vec!["aac".into()]);
+    assert!(items::query_items(&pool, &query).await?.items.is_empty());
     Ok(())
 }
 

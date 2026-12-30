@@ -87,45 +87,89 @@ fn require_user_view_scope(auth: &AuthenticatedUser, user_id: Uuid) -> AppResult
     }
 }
 
-fn configured_view_order(configuration: &Value) -> (bool, Vec<i64>) {
-    let configured = configuration
-        .get("LinlangLibraryDisplayConfigured")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let Some(values) = configuration.get("OrderedViews").and_then(Value::as_array) else {
-        return (configured, Vec::new());
-    };
-    let mut seen = HashSet::new();
-    let ordered = values
-        .iter()
-        .filter_map(crate::resource_ids::parse_json_media_id)
-        .filter(|id| seen.insert(*id))
-        .collect::<Vec<_>>();
-    // Existing Emby configurations use a nonempty OrderedViews field without
-    // Linlang's marker. Treat it as an intentional display configuration.
-    (configured || !values.is_empty(), ordered)
+struct ViewOrder {
+    visible: Option<Vec<i64>>,
+    all: Vec<i64>,
 }
 
-fn configured_library_display_order(configuration: &Value) -> Vec<i64> {
-    let Some(values) = configuration
-        .get(LIBRARY_DISPLAY_ORDER_KEY)
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
-    let mut seen = HashSet::new();
-    values
-        .iter()
-        .filter_map(crate::resource_ids::parse_json_media_id)
-        .filter(|id| seen.insert(*id))
-        .collect()
+impl ViewOrder {
+    fn read(configuration: &Value) -> emby_db::DbResult<Self> {
+        let invalid = |key: &str| {
+            emby_db::DbError::InternalError(format!("Invalid stored library preference {key}"))
+        };
+        let config = configuration
+            .as_object()
+            .ok_or_else(|| invalid("configuration"))?;
+        let ids = |key: &str| -> emby_db::DbResult<Vec<i64>> {
+            let Some(value) = config.get(key) else {
+                return Ok(Vec::new());
+            };
+            let mut result = Vec::new();
+            let mut seen = HashSet::new();
+            for value in value.as_array().ok_or_else(|| invalid(key))? {
+                let id =
+                    crate::resource_ids::parse_json_media_id(value).ok_or_else(|| invalid(key))?;
+                if seen.insert(id) {
+                    result.push(id);
+                }
+            }
+            Ok(result)
+        };
+        let configured = match config.get("LinlangLibraryDisplayConfigured") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(invalid("LinlangLibraryDisplayConfigured")),
+        };
+        // Legacy clients sent an empty list for the default. Only an explicit
+        // display configuration can intentionally hide every library.
+        let visible = ids("OrderedViews")?;
+        Ok(Self {
+            visible: (configured || !visible.is_empty()).then_some(visible),
+            all: ids(LIBRARY_DISPLAY_ORDER_KEY)?,
+        })
+    }
+
+    fn complete(&self, available: &[i64]) -> Vec<i64> {
+        let order = if self.all.is_empty() {
+            self.visible.as_deref().unwrap_or_default()
+        } else {
+            &self.all
+        };
+        complete_library_order(order, available)
+    }
+
+    fn shown(&self, libraries: &[emby_db::models::LibraryRow]) -> Vec<i64> {
+        let Some(visible) = &self.visible else {
+            return libraries.iter().map(|lib| lib.id).collect();
+        };
+        let available: HashSet<_> = libraries.iter().map(|lib| lib.id).collect();
+        let mut shown: Vec<_> = visible
+            .iter()
+            .copied()
+            .filter(|id| available.contains(id))
+            .collect();
+        if shown.is_empty() {
+            return shown;
+        }
+        for lib in libraries
+            .iter()
+            .filter(|lib| emby_db::repo::libraries::is_system_boxsets_library(lib))
+        {
+            if self.all.contains(&lib.id) || shown.contains(&lib.id) {
+                continue;
+            }
+            shown.push(lib.id);
+        }
+        shown
+    }
 }
 
-fn complete_library_order(order: Vec<i64>, available: &[i64]) -> Vec<i64> {
+fn complete_library_order(order: &[i64], available: &[i64]) -> Vec<i64> {
     let available_set = available.iter().copied().collect::<HashSet<_>>();
     let mut seen = HashSet::new();
     let mut order = order
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|id| available_set.contains(id))
         .filter(|id| seen.insert(*id))
         .collect::<Vec<_>>();
@@ -133,91 +177,21 @@ fn complete_library_order(order: Vec<i64>, available: &[i64]) -> Vec<i64> {
     order
 }
 
-fn complete_library_display_order(configuration: &Value, available: &[i64]) -> Vec<i64> {
-    let configured = configured_library_display_order(configuration);
-    let legacy_visible_order = configured_view_order(configuration).1;
-    complete_library_order(
-        if configured.is_empty() {
-            legacy_visible_order
-        } else {
-            configured
-        },
-        available,
-    )
-}
-
 fn order_user_view_libraries(
-    libraries: Vec<emby_db::models::LibraryRow>,
+    mut libraries: Vec<emby_db::models::LibraryRow>,
     allowed: &HashSet<i64>,
-    configuration: &Value,
+    order: &ViewOrder,
     include_hidden: bool,
 ) -> (Vec<emby_db::models::LibraryRow>, Vec<i64>) {
-    if !include_hidden {
-        return order_displayed_libraries(libraries, allowed, configuration);
-    }
-    let available = libraries
-        .into_iter()
-        .filter(|library| allowed.contains(&library.id))
-        .collect::<Vec<_>>();
-    let available_ids = available
-        .iter()
-        .map(|library| library.id)
-        .collect::<Vec<_>>();
-    let display_order = complete_library_display_order(configuration, &available_ids);
-    let mut by_id = available
-        .into_iter()
-        .map(|library| (library.id, library))
-        .collect::<HashMap<_, _>>();
-    let result = display_order
-        .iter()
-        .filter_map(|id| by_id.remove(id))
-        .collect::<Vec<_>>();
-    let ids = result.iter().map(|library| library.id).collect();
-    (result, ids)
-}
-
-fn order_displayed_libraries(
-    libraries: Vec<emby_db::models::LibraryRow>,
-    allowed: &HashSet<i64>,
-    configuration: &Value,
-) -> (Vec<emby_db::models::LibraryRow>, Vec<i64>) {
-    let visible = libraries
-        .into_iter()
-        .filter(|library| allowed.contains(&library.id))
-        .collect::<Vec<_>>();
-    let (configured, ordered) = configured_view_order(configuration);
-    if !configured {
-        // The repository's stable name order is the backward-compatible
-        // default until a user first saves this preference.
-        let ids = visible.iter().map(|library| library.id).collect();
-        return (visible, ids);
-    }
-    let mut by_id: HashMap<i64, emby_db::models::LibraryRow> = visible
-        .into_iter()
-        .map(|library| (library.id, library))
-        .collect();
-
-    let mut result = Vec::with_capacity(ordered.len());
-    for id in ordered {
-        if let Some(library) = by_id.remove(&id) {
-            result.push(library);
-        }
-    }
-    if !result.is_empty() {
-        let known_order: HashSet<i64> = configured_library_display_order(configuration)
-            .into_iter()
-            .collect();
-        let mut newly_added_boxsets: Vec<emby_db::models::LibraryRow> = by_id
-            .into_values()
-            .filter(|lib| {
-                emby_db::repo::libraries::is_system_boxsets_library(lib)
-                    && !known_order.contains(&lib.id)
-            })
-            .collect();
-        newly_added_boxsets.sort_by_key(|lib| lib.id);
-        result.extend(newly_added_boxsets);
-    }
-    let ids = result.iter().map(|library| library.id).collect();
+    libraries.retain(|lib| allowed.contains(&lib.id));
+    let ids = if include_hidden {
+        let available: Vec<_> = libraries.iter().map(|lib| lib.id).collect();
+        order.complete(&available)
+    } else {
+        order.shown(&libraries)
+    };
+    let mut by_id: HashMap<_, _> = libraries.into_iter().map(|lib| (lib.id, lib)).collect();
+    let result = ids.iter().filter_map(|id| by_id.remove(id)).collect();
     (result, ids)
 }
 
@@ -245,7 +219,7 @@ pub async fn get_library_display_preferences(
     let user_id = parse_emby_path_user_id(&user_id_str)?;
     require_user_view_scope(&auth, user_id)?;
     let _ = ensure_system_boxsets_library_for_state(&state.libraries).await?;
-    let configuration = emby_db::repo::users::configuration(&state.db, user_id).await?;
+    let order = ViewOrder::read(&emby_db::repo::users::configuration(&state.db, user_id).await?)?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
@@ -256,16 +230,16 @@ pub async fn get_library_display_preferences(
     {
         libraries.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
     }
-    let (_, shown_ids) = order_displayed_libraries(libraries.clone(), &allowed, &configuration);
     let available = libraries
         .into_iter()
         .filter(|library| allowed.contains(&library.id))
         .collect::<Vec<_>>();
+    let shown_ids = order.shown(&available);
     let available_ids = available
         .iter()
         .map(|library| library.id)
         .collect::<Vec<_>>();
-    let display_order = complete_library_display_order(&configuration, &available_ids);
+    let display_order = order.complete(&available_ids);
     let mut by_id = available
         .into_iter()
         .map(|library| (library.id, library))
@@ -326,26 +300,31 @@ pub async fn update_library_display_preferences(
     let selected = parse_library_display_ids(body.ordered_views, "OrderedViews", &allowed)?;
     let requested_display_order =
         parse_library_display_ids(body.display_order, "DisplayOrder", &allowed)?;
-    let mut libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-    if libraries
+    let libraries = emby_db::repo::libraries::list_ids_and_types(&state.db).await?;
+    let hide_boxsets = libraries
         .iter()
-        .any(emby_db::repo::libraries::is_system_boxsets_library)
-        && !user_has_visible_collections(&state, user_id, &access).await?
-    {
-        libraries.retain(|lib| !emby_db::repo::libraries::is_system_boxsets_library(lib));
-    }
+        .any(|(id, system)| *system && allowed.contains(id))
+        && !user_has_visible_collections(&state, user_id, &access).await?;
     let available_ids = libraries
-        .iter()
-        .filter(|library| allowed.contains(&library.id))
-        .map(|library| library.id)
+        .into_iter()
+        .filter_map(|(id, system)| {
+            if hide_boxsets && system {
+                return None;
+            }
+            allowed.contains(&id).then_some(id)
+        })
         .collect::<Vec<_>>();
     let selected = selected.into_iter().collect::<HashSet<_>>();
-    let updated =
-        emby_db::repo::users::update_configuration_with(&state.db, user_id, move |config| {
+    let updated = emby_db::repo::users::update_name_and_configuration_with(
+        &state.db,
+        user_id,
+        None,
+        move |config| {
+            let order = ViewOrder::read(config)?;
             let display_order = if requested_display_order.is_empty() {
-                complete_library_display_order(config, &available_ids)
+                order.complete(&available_ids)
             } else {
-                complete_library_order(requested_display_order, &available_ids)
+                complete_library_order(&requested_display_order, &available_ids)
             };
             let ordered = display_order
                 .iter()
@@ -373,10 +352,16 @@ pub async fn update_library_display_preferences(
             );
             configuration.insert("LinlangLibraryDisplayConfigured".into(), Value::Bool(true));
             Ok(())
-        })
-        .await?;
-    if !updated {
-        return Err(AppError::NotFound(format!("User {user_id} not found")));
+        },
+    )
+    .await?;
+    use emby_db::repo::users::ConfigurationWrite;
+    match updated {
+        ConfigurationWrite::Missing => {
+            return Err(AppError::NotFound(format!("User {user_id} not found")));
+        }
+        ConfigurationWrite::Unchanged => return Ok(()),
+        ConfigurationWrite::Changed => {}
     }
     state
         .media_cache
@@ -396,11 +381,11 @@ async fn ordered_user_view_libraries(
 )> {
     let _ = ensure_system_boxsets_library_for_state(&state.libraries).await?;
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let configuration = emby_db::repo::users::configuration(&state.db, user_id).await?;
+    let order = ViewOrder::read(&emby_db::repo::users::configuration(&state.db, user_id).await?)?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
     let (mut result, mut ids) =
-        order_user_view_libraries(libraries, &allowed, &configuration, include_hidden);
+        order_user_view_libraries(libraries, &allowed, &order, include_hidden);
     if result
         .iter()
         .any(emby_db::repo::libraries::is_system_boxsets_library)
@@ -830,8 +815,7 @@ pub async fn get_user_suggestions(
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_library_display_order, complete_library_order, configured_view_order,
-        order_user_view_libraries, require_user_view_scope,
+        ViewOrder, complete_library_order, order_user_view_libraries, require_user_view_scope,
     };
     use crate::authentication::AuthenticatedUser;
     use crate::error::AppError;
@@ -843,31 +827,42 @@ mod tests {
     #[test]
     fn empty_legacy_order_keeps_all_authorized_libraries_visible() {
         assert_eq!(
-            configured_view_order(&json!({ "OrderedViews": [] })),
-            (false, vec![])
+            ViewOrder::read(&json!({"OrderedViews": []}))
+                .unwrap()
+                .visible,
+            None
         );
     }
 
     #[test]
     fn explicit_empty_order_hides_all_libraries() {
         assert_eq!(
-            configured_view_order(&json!({
+            ViewOrder::read(&json!({
                 "LinlangLibraryDisplayConfigured": true,
                 "OrderedViews": [],
-            })),
-            (true, vec![]),
+            }))
+            .unwrap()
+            .visible,
+            Some(vec![]),
         );
     }
 
     #[test]
     fn order_is_deduplicated_and_accepts_decimal_library_ids() {
-        let first = 10_i64;
-        let second = 11_i64;
-        let (configured, order) = configured_view_order(&json!({
-            "OrderedViews": [first.to_string(), second.to_string(), first.to_string()],
-        }));
-        assert!(configured);
-        assert_eq!(order, vec![first, second]);
+        let order = ViewOrder::read(&json!({"OrderedViews": ["10", 11, 10]})).unwrap();
+        assert_eq!(order.visible, Some(vec![10, 11]));
+    }
+
+    #[test]
+    fn malformed_stored_order_fails_as_a_whole() {
+        for config in [
+            json!(null),
+            json!({"LinlangLibraryDisplayConfigured": 1}),
+            json!({"OrderedViews": [1,"broken"]}),
+            json!({"LinlangLibraryDisplayOrder": null}),
+        ] {
+            assert!(ViewOrder::read(&config).is_err());
+        }
     }
 
     #[test]
@@ -882,11 +877,13 @@ mod tests {
         });
 
         assert_eq!(
-            complete_library_display_order(&configuration, &available),
+            ViewOrder::read(&configuration)
+                .unwrap()
+                .complete(&available),
             vec![first, hidden, last]
         );
         assert_eq!(
-            complete_library_order(vec![first, last], &available),
+            complete_library_order(&[first, last], &available),
             vec![first, last, hidden]
         );
     }
@@ -899,14 +896,15 @@ mod tests {
         let available = vec![first, second, hidden];
 
         assert_eq!(
-            complete_library_display_order(
-                &json!({ "OrderedViews": [second.to_string(), first.to_string()] }),
-                &available,
-            ),
+            ViewOrder::read(&json!({ "OrderedViews": [second.to_string(), first.to_string()] }))
+                .unwrap()
+                .complete(&available),
             vec![second, first, hidden]
         );
         assert_eq!(
-            complete_library_display_order(&json!({ "OrderedViews": [second, first] }), &available,),
+            ViewOrder::read(&json!({ "OrderedViews": [second, first] }))
+                .unwrap()
+                .complete(&available),
             vec![second, first, hidden]
         );
     }
@@ -957,6 +955,7 @@ mod tests {
             "OrderedViews": ["12", "10"],
         });
 
+        let configuration = ViewOrder::read(&configuration).unwrap();
         let (_, visible_only) =
             order_user_view_libraries(libraries.clone(), &allowed, &configuration, false);
         assert_eq!(visible_only, vec![12, 10]);
@@ -1000,7 +999,7 @@ mod tests {
         let (_, shown) = order_user_view_libraries(
             vec![movies.clone(), boxsets.clone()],
             &allowed,
-            &before_boxsets_cfg,
+            &ViewOrder::read(&before_boxsets_cfg).unwrap(),
             false,
         );
         assert_eq!(shown, vec![10, 99]);
@@ -1014,7 +1013,7 @@ mod tests {
         let (_, hidden) = order_user_view_libraries(
             vec![movies, boxsets],
             &allowed,
-            &explicitly_hidden_cfg,
+            &ViewOrder::read(&explicitly_hidden_cfg).unwrap(),
             false,
         );
         assert_eq!(hidden, vec![10]);

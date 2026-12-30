@@ -42,52 +42,23 @@ pub(in crate::browse::items) fn is_user_root_items_request(
     !recursive && query.ids.is_none()
 }
 
-/// The unscoped `/Items` root is made of `Folder` entries. `IncludeItemTypes`
-/// and `IsFolder` are evaluated against those synthetic roots after they have
-/// been built; an explicit include list takes precedence over excludes.
-pub(in crate::browse::items) fn filter_global_root_items(
-    items: &mut Vec<Value>,
+/// User roots ignore item filters. Global roots contain only Folder entries,
+/// and a nonempty include list takes precedence over both IsFolder and excludes.
+pub(in crate::browse::items) fn root_accepts_folders(
     query: &ItemsQuery,
-) {
-    let include_types = csv_values(query.include_item_types.as_deref());
-    if !include_types.is_empty() {
-        items.retain(|item| {
-            item.get("Type")
-                .and_then(Value::as_str)
-                .is_some_and(|item_type| {
-                    include_types
-                        .iter()
-                        .any(|include_type| item_type.eq_ignore_ascii_case(include_type))
-                })
-        });
-        return;
+    is_user_context: bool,
+) -> bool {
+    if is_user_context {
+        return true;
     }
-
-    if query.is_folder == Some(false) {
-        items.clear();
-        return;
+    let included = csv_values(query.include_item_types.as_deref());
+    if !included.is_empty() {
+        return included
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case("Folder"));
     }
-
-    let exclude_types = csv_values(query.exclude_item_types.as_deref());
-    if exclude_types
-        .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Folder"))
-    {
-        // The only remaining reference item is the Live TV view. Linlang does
-        // not support that explicitly excluded subsystem, so the video-only
-        // root is empty.
-        items.clear();
-    }
-}
-
-pub(in crate::browse::items) fn root_folder_total(total: i32, query: &ItemsQuery) -> i32 {
-    let mut representative_items = vec![json!({ "Type": "Folder" })];
-    filter_global_root_items(&mut representative_items, query);
-    if representative_items.is_empty() {
-        0
-    } else {
-        total
-    }
+    query.is_folder.unwrap_or(true)
+        && !crate::browse::params::has_item_filter(query.exclude_item_types.as_deref(), "Folder")
 }
 
 /// Projects the minimal DTO that Emby returns when a virtual root is selected
@@ -171,25 +142,14 @@ pub(in crate::browse::items) async fn root_items_response(
         RootBrowseMode::UserRootFolder => true,
     };
     let include_user_data = requested_user_context && q.enable_user_data != Some(false);
-    let (mut items, total) = root_folder_items(
+    let (items, total) = root_folder_items(
         state,
         visibility_user_id,
         is_user_context,
         include_user_data,
-        q.start_index.unwrap_or(0),
-        q.limit,
-        q.fields.as_deref(),
-        q.enable_images,
-        q.enable_image_types.as_deref(),
-        q.image_type_limit,
+        q,
     )
     .await?;
-    let total = if is_user_context {
-        total
-    } else {
-        filter_global_root_items(&mut items, q);
-        root_folder_total(total, q)
-    };
     let total = root_total_record_count(q, total, items.len(), is_user_context);
     Ok(json!({
         "Items": items,
@@ -197,28 +157,26 @@ pub(in crate::browse::items) async fn root_items_response(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::browse::items) async fn root_folder_items(
+async fn root_folder_items(
     state: &Browse,
     visibility_user_id: Uuid,
     is_user_context: bool,
     include_user_data: bool,
-    start_index: i64,
-    limit: Option<i64>,
-    fields: Option<&str>,
-    enable_images: Option<bool>,
-    enable_image_types: Option<&str>,
-    image_type_limit: Option<i32>,
+    q: &ItemsQuery,
 ) -> AppResult<(Vec<Value>, i32)> {
-    let requested_fields = requested_fields(fields);
     let libraries = load_visible_libraries(&state.libraries, visibility_user_id).await?;
+    if !root_accepts_folders(q, is_user_context) {
+        return Ok((Vec::new(), 0));
+    }
     let total = libraries.len();
-    let start = start_index.max(0) as usize;
-    let take = limit
-        .unwrap_or_else(|| total.saturating_sub(start) as i64)
-        .max(0) as usize;
+    let start = q.start_index.unwrap_or(0).max(0) as usize;
+    let take = q.limit.unwrap_or(total as i64).max(0) as usize;
     let page_libraries: Vec<_> = libraries.into_iter().skip(start).take(take).collect();
-    let primary_image_tags = if enable_images != Some(false) {
+    if page_libraries.is_empty() {
+        return Ok((Vec::new(), total as i32));
+    }
+    let requested_fields = requested_fields(q.fields.as_deref());
+    let primary_image_tags = if q.enable_images != Some(false) {
         library_primary_image_tags(
             &state.db,
             &page_libraries
@@ -284,7 +242,7 @@ pub(in crate::browse::items) async fn root_folder_items(
             };
             item.insert("UserData".into(), user_data);
         }
-        if enable_images != Some(false) {
+        if q.enable_images != Some(false) {
             let image_tags = primary_image_tags
                 .get(&library.id)
                 .map(|tag| json!({ "Primary": tag }))
@@ -296,9 +254,9 @@ pub(in crate::browse::items) async fn root_folder_items(
     }
     apply_image_options_to_values(
         &mut items,
-        enable_images,
-        enable_image_types,
-        image_type_limit,
+        q.enable_images,
+        q.enable_image_types.as_deref(),
+        q.image_type_limit,
     );
     Ok((items, total as i32))
 }

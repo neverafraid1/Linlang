@@ -104,14 +104,37 @@ async fn check_writes(pool: PgPool) -> Result<()> {
     .await?;
     assert_eq!(credits, 2);
 
-    people::set_favorite(&pool, user, id, true).await?;
+    let favorite_rows = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM user_person_data WHERE user_id=$1 AND person_id=$2",
+        )
+        .bind(user)
+        .bind(id)
+        .fetch_one(&pool)
+    };
+    assert!(!people::set_favorite(&pool, user, id, false).await?);
+    assert_eq!(favorite_rows().await?, 0);
+    // A legacy false row is still an unset favorite.
+    sqlx::query(
+        "INSERT INTO user_person_data (user_id, person_id, is_favorite) VALUES ($1,$2,FALSE)",
+    )
+    .bind(user)
+    .bind(id)
+    .execute(&pool)
+    .await?;
+    assert!(!people::set_favorite(&pool, user, id, false).await?);
+    assert!(!people::is_favorite(&pool, user, id).await?);
+    assert!(people::set_favorite(&pool, user, id, true).await?);
+    assert!(!people::set_favorite(&pool, user, id, true).await?);
     assert!(people::is_favorite(&pool, user, id).await?);
     assert_eq!(
         people::favorite_ids(&pool, user, &[writer.id, id, id]).await?,
         [id].into()
     );
-    people::set_favorite(&pool, user, id, false).await?;
+    assert!(people::set_favorite(&pool, user, id, false).await?);
+    assert!(!people::set_favorite(&pool, user, id, false).await?);
     assert!(!people::is_favorite(&pool, user, id).await?);
+    assert_eq!(favorite_rows().await?, 0);
 
     let mut blocker = PgConnection::connect_with(&pool.connect_options()).await?;
     let mut lock = blocker.begin().await?;
@@ -585,6 +608,13 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     );
     let ids = rows.iter().map(|r| r.id).collect::<Vec<_>>();
     let visible_ids = people::get_by_ids_in_libraries(&pool, &ids, libraries, policy).await?;
+    for id in &ids {
+        assert_eq!(
+            people::has_visible_credit(&pool, *id, libraries, policy).await?,
+            visible_ids.iter().any(|person| person.id == *id),
+        );
+    }
+    assert!(!people::has_visible_credit(&pool, fast[0].id, &[a], unrestricted).await?);
     let mut expected = filtered.iter().map(|p| p.id).collect::<Vec<_>>();
     expected.sort_unstable();
     assert_eq!(

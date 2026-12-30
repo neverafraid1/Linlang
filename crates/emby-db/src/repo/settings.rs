@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use crate::error::DbResult;
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QuerySelect, Statement,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, ExprTrait, QueryFilter, QuerySelect,
+    Statement,
     sea_query::{Expr, OnConflict},
 };
 use sqlx::PgPool;
@@ -103,9 +104,12 @@ pub(crate) async fn set_on<C: ConnectionTrait>(conn: &C, key: &str, value: &str)
             OnConflict::column(Column::Key)
                 .update_column(Column::Value)
                 .value(Column::UpdatedAt, Expr::current_timestamp())
+                .action_and_where(
+                    Expr::col((ServerSettings, Column::Value)).ne(Expr::cust("EXCLUDED.value")),
+                )
                 .to_owned(),
         )
-        .exec(conn)
+        .exec_without_returning(conn)
         .await
         .map_err(orm_err)?;
     Ok(())
@@ -181,7 +185,8 @@ async fn apply_batch_on(
            INSERT INTO server_settings (key, value)
            SELECT key, value FROM patch WHERE value IS NOT NULL ORDER BY key
            ON CONFLICT (key) DO UPDATE
-               SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP"#,
+               SET value = EXCLUDED.value, updated_at = CURRENT_TIMESTAMP
+             WHERE server_settings.value <> EXCLUDED.value"#,
         [serde_json::Value::Object(patch).into()],
     );
     db.execute_raw(stmt).await.map_err(orm_err)?;

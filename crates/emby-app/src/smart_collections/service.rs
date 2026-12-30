@@ -109,7 +109,7 @@ pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<
             Ok(target)
         }
         RuleAction::Sync(id) => {
-            sync_rule(&state.db, &state.media_cache, id).await?;
+            sync_rule(&state.db, &state.media_cache, id, None).await?;
             reload_collection(&state.db, id).await
         }
     }
@@ -118,8 +118,13 @@ pub(super) async fn sync_rule(
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
     id: i64,
-) -> AppResult<()> {
-    let _guard = lock_smart_collection_sync(id).await;
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> AppResult<bool> {
+    let Some(_guard) =
+        emby_core::concurrency::until_cancelled(cancel, lock_smart_collection_sync(id)).await
+    else {
+        return Ok(false);
+    };
     let Some(current) = smart_collections::get_by_collection_id(pool, id).await? else {
         if let Some(lib) = libraries::get_by_id(pool, id).await? {
             let message = if lib.virtual_library_config()?.is_some() {
@@ -141,10 +146,15 @@ pub(super) async fn sync_rule(
         &config,
     )
     .await?;
+    // Finish the current query, then decide whether to begin publication.
+    // Once started, publication and its cache invalidation must complete.
+    if cancel.is_some_and(|rx| *rx.borrow()) {
+        return Ok(false);
+    }
     if smart_collections::refresh_members(pool, &current, &ordered_version_ids).await? {
         cache.invalidate_media_read_cache().await;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn save_library(
@@ -158,40 +168,43 @@ async fn save_library(
         config,
         ..
     } = input;
-    let library = if let Some(RuleTarget::VirtualLibrary(lib)) = existing {
-        libraries::update_virtual_library(&state.db, lib.id, name, collection_type, config).await?
+    if let Some(RuleTarget::VirtualLibrary(lib)) = existing {
+        let (library, changed) =
+            libraries::update_virtual_library(&state.db, lib.id, name, collection_type, config)
+                .await?;
+        if changed {
+            state.invalidate_all_visible_library_ids().await;
+        }
+        return Ok(RuleTarget::VirtualLibrary(library));
+    }
+    let mut options = json!({});
+    VirtualLibraryConfig::write_into_library_options(&mut options, config)
+        .map_err(|error| AppError::ValidationError(error.to_string()))?;
+    let id = if let Some(RuleTarget::SmartCollection(source)) = existing {
+        let _guard = lock_smart_collection_sync(source.collection_id).await;
+        let (id, images) = smart_collections::convert_to_library(
+            &state.db,
+            source,
+            name,
+            collection_type,
+            &options,
+        )
+        .await?;
+        collection_removed(state, source.collection_id, &images).await;
+        id
     } else {
-        let mut options = json!({});
-        VirtualLibraryConfig::write_into_library_options(&mut options, config)
-            .map_err(|error| AppError::ValidationError(error.to_string()))?;
-        let id = if let Some(RuleTarget::SmartCollection(source)) = existing {
-            let _guard = lock_smart_collection_sync(source.collection_id).await;
-            let (id, images) = smart_collections::convert_to_library(
-                &state.db,
-                source,
-                name,
-                collection_type,
-                &options,
-            )
-            .await?;
-            collection_removed(state, source.collection_id, &images).await;
-            id
-        } else {
-            libraries::insert(&state.db, name, collection_type, &json!([]), &options).await?
-        };
-        state
-            .media_cache
-            .cache_media_resource_kind(id, MediaResourceKind::Library);
-        state.invalidate_all_visible_library_ids().await;
-        return libraries::get_by_id(&state.db, id)
-            .await?
-            .map(RuleTarget::VirtualLibrary)
-            .ok_or_else(|| {
-                AppError::InternalError("Created virtual library could not be reloaded".into())
-            });
+        libraries::insert(&state.db, name, collection_type, &json!([]), &options).await?
     };
+    state
+        .media_cache
+        .cache_media_resource_kind(id, MediaResourceKind::Library);
     state.invalidate_all_visible_library_ids().await;
-    Ok(RuleTarget::VirtualLibrary(library))
+    libraries::get_by_id(&state.db, id)
+        .await?
+        .map(RuleTarget::VirtualLibrary)
+        .ok_or_else(|| {
+            AppError::InternalError("Created virtual library could not be reloaded".into())
+        })
 }
 
 async fn save_collection(

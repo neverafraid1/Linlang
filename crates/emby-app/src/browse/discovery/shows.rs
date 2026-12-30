@@ -186,92 +186,72 @@ async fn virtual_episode_response(
         None
     };
     // Missing and Upcoming always use aired order, independent of browse sorting.
+    let options = q.list_options(ItemProjection::ShowBrowse, false);
+    let image_requested = |kind: &str| {
+        options.load_images()
+            && options.enable_image_types.is_none_or(|types| {
+                types
+                    .split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case(kind))
+            })
+    };
     let page = emby_db::repo::episode_catalog::virtual_episode_page(
         &state.db,
         &access.visible_library_ids,
         access.visibility_policy(),
-        series_id,
-        kind,
-        q.start_index.unwrap_or(0),
-        q.limit,
+        emby_db::repo::episode_catalog::VirtualEpisodeQuery {
+            series_id,
+            kind,
+            start_index: q.start_index.unwrap_or(0),
+            limit: q.limit,
+            include_total: q.enable_total_record_count != Some(false),
+            primary_image: image_requested("Primary"),
+            thumb_image: image_requested("Thumb"),
+        },
     )
     .await?;
-    let items = page
+    let items: Vec<_> = page
         .items
         .into_iter()
         .map(|entry| virtual_episode_dto(state, entry))
         .collect();
-
     Ok(json!({
-        "Items": project_virtual_episode_items(items),
+        "Items": items,
         "TotalRecordCount": page.total_count
     }))
 }
 
-fn virtual_episode_dto(state: &Browse, row: VirtualEpisode) -> BaseItemDto {
-    let entry = row.episode;
-    let image_tags: HashMap<String, String> =
-        serde_json::from_value(row.series_image_tags).unwrap_or_default();
-    let series_primary_image_tag = image_tags.get("Primary").cloned();
-    let series_thumb_image_tag = image_tags.get("Thumb").cloned();
-    BaseItemDto {
-        name: entry.name,
-        server_id: Some(state.server_id.clone()),
-        overview: entry.overview,
-        premiere_date: entry
-            .premiere_date
-            .map(emby_catalog::presentation::emby_date),
-        production_year: entry.production_year,
-        index_number: Some(entry.episode_number),
-        parent_index_number: Some(entry.season_number),
-        provider_ids: Some(HashMap::new()),
-        item_type: Some("Episode".into()),
-        series_name: Some(row.series_name),
-        series_id: Some(entry.series_id.to_string()),
-        series_primary_image_tag,
-        parent_thumb_item_id: series_thumb_image_tag
-            .as_ref()
-            .map(|_| entry.series_id.to_string()),
-        parent_thumb_image_tag: series_thumb_image_tag,
-        location_type: Some(LocationType::Virtual),
-        ..Default::default()
+/// Virtual episodes deliberately have no local ID, file or playback fields.
+fn virtual_episode_dto(state: &Browse, row: VirtualEpisode) -> Value {
+    let series_id = row.series_id.to_string();
+    let mut item = json!({
+        "ServerId": state.server_id,
+        "PremiereDate": emby_catalog::presentation::emby_date(row.premiere_date),
+        "IndexNumber": row.episode_number,
+        "ParentIndexNumber": row.season_number,
+        "ProviderIds": {},
+        "Type": "Episode",
+        "SeriesName": row.series_name,
+        "SeriesId": series_id,
+        "LocationType": "Virtual",
+    });
+    if let Some(name) = row.name {
+        item["Name"] = name.into();
     }
-}
-
-/// Missing and upcoming episodes deliberately have no local item ID. Emby
-/// projects them into this compact virtual shape rather than a normal episode
-/// DTO with file, image, and playback fields.
-fn project_virtual_episode_items(items: Vec<BaseItemDto>) -> Vec<Value> {
-    const KEYS: [&str; 15] = [
-        "Name",
-        "ServerId",
-        "PremiereDate",
-        "Overview",
-        "ProductionYear",
-        "IndexNumber",
-        "ParentIndexNumber",
-        "ProviderIds",
-        "Type",
-        "SeriesName",
-        "SeriesId",
-        "SeriesPrimaryImageTag",
-        "ParentThumbItemId",
-        "ParentThumbImageTag",
-        "LocationType",
-    ];
-
-    items
-        .into_iter()
-        .map(|item| {
-            let mut object = match serde_json::to_value(item) {
-                Ok(Value::Object(object)) => object,
-                _ => Map::new(),
-            };
-            object.retain(|key, _| KEYS.contains(&key.as_str()));
-            object.entry("ProviderIds").or_insert_with(|| json!({}));
-            Value::Object(object)
-        })
-        .collect()
+    if let Some(overview) = row.overview {
+        item["Overview"] = overview.into();
+    }
+    if let Some(year) = row.production_year {
+        item["ProductionYear"] = year.into();
+    }
+    if let Some(tag) = row.series_primary_tag {
+        item["SeriesPrimaryImageTag"] = tag.into();
+    }
+    if let Some(tag) = row.series_thumb_tag {
+        item["ParentThumbItemId"] = series_id.into();
+        item["ParentThumbImageTag"] = tag.into();
+    }
+    item
 }
 
 pub async fn get_seasons(

@@ -53,6 +53,7 @@ pub struct PlaybackEvent<'a> {
     pub library_id: Option<i64>,
     pub run_time_ticks: Option<i64>,
     pub occurred_at: DateTime<Utc>,
+    pub playback_rate: Option<f64>,
     pub change: PlaybackChange,
 }
 
@@ -84,6 +85,7 @@ pub struct PlaybackRuntimeSnapshot {
     pub media_source_id: Option<String>,
     pub play_session_id: Option<String>,
     pub clock: PlaybackClock,
+    pub pending_position: std::sync::Weak<progress::PlaybackProgress>,
     pub reported_heartbeat: Option<ReportedHeartbeat>,
     pub last_audio_stream_index: Option<i32>,
     pub last_subtitle_stream_index: Option<i32>,
@@ -294,6 +296,23 @@ impl PlaybackRuntime {
         if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
             runtime.supersede_progress();
         }
+    }
+
+    /// The caller holds the lifecycle lock. A restart of the same shared
+    /// content must not revive an old seek or overwrite a manual reset.
+    pub fn pending_before_switch(
+        &self,
+        session_id: &str,
+        next: &PlaybackRuntimeSnapshot,
+    ) -> Option<progress::PlaybackProgressUpdate> {
+        let session = self.playback_runtimes.get(session_id)?;
+        let active = session.active.as_ref()?;
+        if active.user_id == next.user_id && active.content_id == next.content_id {
+            return None;
+        }
+        active.pending_position.upgrade().filter(|update| {
+            !update.user_id.is_nil() && !update.write.revoked.load(Ordering::Acquire)
+        })
     }
 
     pub fn progress_write(&self, session_id: &str) -> progress::ProgressWrite {

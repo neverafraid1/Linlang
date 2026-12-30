@@ -8,14 +8,15 @@ pub(super) fn parse_target_key_checked(raw: &str) -> AppResult<(CoverTargetKind,
     })
 }
 
-pub(super) fn parse_and_dedupe_target_keys(raw_keys: &[String]) -> AppResult<Vec<String>> {
+pub(super) fn parse_and_dedupe_target_keys(
+    raw_keys: &[String],
+) -> AppResult<Vec<(CoverTargetKind, i64)>> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(raw_keys.len());
     for raw in raw_keys {
-        let (kind, id) = parse_target_key_checked(raw)?;
-        let canonical = format_cover_target_key(kind, id);
-        if seen.insert(canonical.clone()) {
-            out.push(canonical);
+        let key = parse_target_key_checked(raw)?;
+        if seen.insert(key) {
+            out.push(key);
         }
     }
     Ok(out)

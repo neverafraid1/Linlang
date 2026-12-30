@@ -28,6 +28,33 @@ fn test_config(root: &Path) -> AppConfig {
 }
 
 #[test]
+fn staging_and_live_trees_must_be_disjoint_before_backup_or_restore() {
+    let root = tempfile::tempdir().unwrap();
+    test_runtime().block_on(async {
+        let mut config = test_config(root.path());
+        let backups = config.data_dir.join(BACKUP_DIR_NAME);
+        tokio::fs::create_dir_all(&backups).await.unwrap();
+        // Separate children of DATA_DIR are valid even on a fresh installation.
+        config.cache_dir = config.data_dir.join("cache");
+        check_backup_roots(&config, &backups).await.unwrap();
+        assert!(!tokio::fs::try_exists(&config.cache_dir).await.unwrap());
+        for invalid in [
+            config.data_dir.clone(),
+            config.cache_dir.clone(),
+            config.cache_dir.join("nested"),
+            backups.join("nested"),
+            config.data_dir.join("fonts"),
+        ] {
+            config.config_dir = invalid;
+            assert!(matches!(
+                check_backup_roots(&config, &backups).await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+    });
+}
+
+#[test]
 fn backup_and_restore_share_a_slot_that_is_released_on_drop_or_finish() {
     let status = Arc::new(StdMutex::new(BackupStatus::default()));
     let (snapshot, guard) =
@@ -98,8 +125,20 @@ fn an_interrupted_restore_preserves_the_recovery_point_and_blocks_startup() {
         state.config = Arc::new(test_config(root.path()));
         check_interrupted_restore(&state.config).await.unwrap();
         let dir = ensure_backup_directory(&state).await.unwrap();
+        let unavailable = RestorePoint::create(&dir).await.unwrap();
+        tokio::fs::remove_dir(&unavailable.root).await.unwrap();
+        assert!(unavailable.begin_restore(&state).await.is_err());
+        check_interrupted_restore(&state.config).await.unwrap();
+
         let point = RestorePoint::create(&dir).await.unwrap();
         drop(point.begin_restore(&state).await.unwrap());
+        let archive = tokio::fs::File::create(dir.join("unread")).await.unwrap();
+        let mut restart = true;
+        assert!(matches!(
+            restore_backup(&state, archive, &mut restart).await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        assert!(!restart);
         assert!(point.begin_restore(&state).await.is_err());
         assert!(check_interrupted_restore(&state.config).await.is_err());
         assert_eq!(
@@ -347,20 +386,22 @@ fn v1_requires_manifest_and_dump_but_allows_omitted_persistent_trees() {
 fn write_archive_with_file(archive_path: &Path, entry: &str) {
     write_manifest_fixture(
         archive_path,
-        entry,
+        &[entry],
         br#"{"format":"linlang-backup","version":1,"created_at":"2025-01-01T00:00:00Z"}"#,
     );
 }
 
-fn write_manifest_fixture(archive_path: &Path, entry: &str, manifest: &[u8]) {
+fn write_manifest_fixture(archive_path: &Path, entries: &[&str], manifest: &[u8]) {
     let file = std::fs::File::create(archive_path).unwrap();
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut archive = tar::Builder::new(encoder);
     for (path, bytes) in [
         ("manifest.json", manifest),
         ("database.dump", b"dump".as_slice()),
-        (entry, b"image".as_slice()),
-    ] {
+    ]
+    .into_iter()
+    .chain(entries.iter().map(|&path| (path, b"image".as_slice())))
+    {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o600);
@@ -398,6 +439,28 @@ fn archive_validation_handles_spaces_without_relaxing_entry_types() {
 }
 
 #[test]
+fn inspection_rejects_unrestorable_file_collisions() {
+    let directory = tempfile::tempdir().unwrap();
+    let archive = directory.path().join("collision.tar.gz");
+    let runtime = test_runtime();
+    for entries in [
+        ["data/config/a", "data/config/a"],
+        ["data/config/a/b", "data/config/a"],
+        ["data/config/a", "data/config/a/b"],
+    ] {
+        write_manifest_fixture(
+            &archive,
+            &entries,
+            br#"{"format":"linlang-backup","version":1,"created_at":"2025-01-01T00:00:00Z"}"#,
+        );
+        assert!(matches!(
+            runtime.block_on(inspect_archive(&archive)),
+            Err(AppError::ValidationError(_))
+        ));
+    }
+}
+
+#[test]
 fn inspection_and_extraction_reject_invalid_manifests() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bad.tar.gz");
@@ -408,7 +471,7 @@ fn inspection_and_extraction_reject_invalid_manifests() {
         r#"{"format":"linlang-backup","version":2,"created_at":"2025-01-01T00:00:00Z"}"#,
         r#"{"format":"linlang-backup","version":1,"created_at":"2025-01-01T00:00:00Z","unrecognized":true}"#,
     ] {
-        write_manifest_fixture(&path, "data/cache/image.jpg", manifest.as_bytes());
+        write_manifest_fixture(&path, &["data/cache/image.jpg"], manifest.as_bytes());
         rt.block_on(async {
             assert!(matches!(
                 inspect_archive(&path).await,

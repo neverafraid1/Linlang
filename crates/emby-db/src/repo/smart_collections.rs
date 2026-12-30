@@ -167,29 +167,32 @@ async fn publish_on(
     // Acquire Tier 2a -> Tier 2c shared locks BEFORE Tier 3b collection FOR UPDATE lock.
     let content_ids = collections::resolve_rule_keys(tx, ordered_version_ids).await?;
     let updating = matches!(target, CollectionDestination::Update(_));
-    let creating = matches!(target, CollectionDestination::Create(_));
     let smart = collections::ManagedCollection::Smart;
     match target {
         CollectionDestination::Update(expected) => {
             lock_current_rule(tx, &expected).await?;
-            collections::update_manual_metadata_orm(
+            collections::update_locked_managed_collection(
                 tx,
                 collection_id,
-                Some(name),
+                name,
                 overview,
                 update_overview,
-                None,
                 Some(true),
+                Some(&content_ids),
             )
             .await?;
         }
         CollectionDestination::Adopt(id) => {
             smart.adopt(tx, id, name, overview, update_overview).await?;
+            collections::sync_collection_items(tx, id, &content_ids).await?;
         }
         CollectionDestination::Create(_) => {
             smart
                 .create(tx, Some(collection_id), name, overview)
                 .await?;
+            if !content_ids.is_empty() {
+                collections::sync_collection_items(tx, collection_id, &content_ids).await?;
+            }
         }
     }
     let matched_count = i32::try_from(content_ids.len()).unwrap_or(i32::MAX);
@@ -225,11 +228,6 @@ async fn publish_on(
             .map_err(|e| orm_err(DbErr::Custom(e.to_string())))?
             .to_owned();
         tx.execute(&insert).await.map_err(orm_err)?;
-    }
-    if creating {
-        collections::append_locked_items(tx, collection_id, &content_ids).await?;
-    } else {
-        collections::replace_locked_collection_items_orm(tx, collection_id, &content_ids).await?;
     }
     Ok(matched_count)
 }

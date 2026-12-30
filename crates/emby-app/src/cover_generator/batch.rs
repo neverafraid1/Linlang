@@ -7,13 +7,18 @@ pub async fn generate_batch_covers(
     cancel_rx: Option<watch::Receiver<bool>>,
     task_key: Option<&str>,
 ) -> AppResult<BatchGenerateOutcome> {
+    let requested = target_keys
+        .as_deref()
+        .map(parse_and_dedupe_target_keys)
+        .transpose()?;
     let _batch_guard = batch_lock().lock().await;
     let initial_cfg = load_config(state).await?;
-    let all_targets = list_targets(state, &initial_cfg).await?;
+    let targets = list_scoped_targets(state, &initial_cfg, requested.as_deref()).await?;
     let mut outcome = BatchGenerateOutcome::default();
 
-    let selected_targets = select_batch_targets(all_targets, target_keys, &mut outcome)?;
+    let selected_targets = select_batch_targets(targets, requested, &mut outcome);
     let total = selected_targets.len();
+    let progress = emby_core::concurrency::ProgressThrottle::new();
     for (idx, target) in selected_targets.into_iter().enumerate() {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             break;
@@ -28,7 +33,7 @@ pub async fn generate_batch_covers(
                 target.current_image_tag.clone(),
             )))
         } else {
-            process_single_batch_target(state, &target.target_key, force, cancel_rx.as_ref()).await
+            process_single_batch_target(state, &target, force, cancel_rx.as_ref()).await
         };
         let (status, image_tag, error) = match result {
             Ok(None) => break,
@@ -54,7 +59,9 @@ pub async fn generate_batch_covers(
         });
         if let Some(key) = task_key {
             let pct = ((idx + 1) as f32 / total as f32) * 100.0;
-            emby_db::repo::tasks::set_progress_by_key(&state.db, key, pct).await?;
+            if progress.should_report(pct, idx + 1 == total) {
+                emby_db::repo::tasks::set_progress_by_key(&state.db, key, pct).await?;
+            }
         }
     }
 
@@ -69,23 +76,23 @@ pub async fn generate_batch_covers(
 }
 
 fn select_batch_targets(
-    all_targets: Vec<CoverTargetSummary>,
-    requested_keys: Option<Vec<String>>,
+    targets: Vec<CoverTargetSummary>,
+    requested_keys: Option<Vec<(CoverTargetKind, i64)>>,
     outcome: &mut BatchGenerateOutcome,
-) -> AppResult<Vec<CoverTargetSummary>> {
-    let Some(raw_keys) = requested_keys else {
-        return Ok(all_targets);
+) -> Vec<CoverTargetSummary> {
+    let Some(keys) = requested_keys else {
+        return targets;
     };
-    let canonical_keys = parse_and_dedupe_target_keys(&raw_keys)?;
-    let mut by_key: HashMap<String, CoverTargetSummary> = all_targets
+    let mut by_key: HashMap<_, _> = targets
         .into_iter()
-        .map(|summary| (summary.target_key.clone(), summary))
+        .map(|summary| ((summary.kind, summary.id), summary))
         .collect();
-    let mut selected = Vec::with_capacity(canonical_keys.len());
-    for key in canonical_keys {
+    let mut selected = Vec::with_capacity(keys.len());
+    for key in keys {
         if let Some(summary) = by_key.remove(&key) {
             selected.push(summary);
         } else {
+            let key = format_cover_target_key(key.0, key.1);
             outcome.record(BatchItemOutcome {
                 target_key: key.clone(),
                 name: key,
@@ -95,7 +102,7 @@ fn select_batch_targets(
             });
         }
     }
-    Ok(selected)
+    selected
 }
 
 impl BatchGenerateOutcome {
@@ -129,13 +136,13 @@ impl CoverGeneratorConfig {
 
 async fn process_single_batch_target(
     state: &ImageStore,
-    key: &str,
+    target: &CoverTargetSummary,
     force: bool,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<Option<CoverPublication>> {
-    let target_lock = target_cover_lock(key);
+    let target_lock = target_cover_lock(&target.target_key);
     let _target_guard = target_lock.lock().await;
-    let descriptor = resolve_target_descriptor(state, key).await?;
+    let descriptor = resolve_target_by_id(state, target.kind, target.id).await?;
     let cfg = load_config(state).await?;
     let rendered = render_for_descriptor(state, &descriptor, cfg, None).await?;
     if cancel_rx.is_some_and(|rx| *rx.borrow()) {

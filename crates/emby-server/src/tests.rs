@@ -691,6 +691,7 @@ fn hierarchy_item_queues_artwork_refresh_for_scraped_season_missing_primary() {
     let scraped_season = HierarchyItem {
         id: 100,
         version_path: None,
+        catalog_changed: false,
         needs_scrape: false,
         force_title_search: false,
         display_name: Some("Season 1".into()),
@@ -2933,17 +2934,21 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
         .unwrap();
     state
         .playback_progress_tx
-        .send(emby_playback::progress::PlaybackProgressUpdate {
-            write: emby_playback::PlaybackRuntime::default().progress_write(&session_id),
-            session_id: session_id.clone(),
-            user_id,
-            item_id,
-            version_id: item_id,
-            position_ticks: expected_ticks,
-            run_time_ticks: Some(72_000_000_000),
-            played_to_completion: Some(false),
-            reported_at: chrono::Utc::now(),
-        })
+        .send(
+            emby_playback::progress::PlaybackProgress {
+                write: emby_playback::PlaybackRuntime::default().progress_write(&session_id),
+                session_written: false,
+                session_id: session_id.clone(),
+                user_id,
+                item_id,
+                version_id: item_id,
+                position_ticks: expected_ticks,
+                run_time_ticks: Some(72_000_000_000),
+                played_to_completion: Some(false),
+                reported_at: chrono::Utc::now(),
+            }
+            .into(),
+        )
         .await
         .unwrap();
 
@@ -3232,22 +3237,46 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     std::fs::create_dir_all(&show_c_dir).unwrap();
     let stale_nfo = show_c_dir.join("tvshow.nfo");
     std::fs::write(&stale_nfo, "<tvshow><tmdbid>100</tmdbid></tvshow>").unwrap();
-    let resolved_without_nfo = ensure_series_item(
-        &pool,
-        library_id,
-        "Other Show",
-        "Other Show",
-        None,
-        Some(&show_c_dir),
-        Some(&stale_nfo),
-        false,
-    )
-    .await
-    .unwrap();
+    let resolve = |search: &'static str| {
+        ensure_series_item(
+            &pool,
+            library_id,
+            "Other Show",
+            search,
+            None,
+            Some(&show_c_dir),
+            Some(&stale_nfo),
+            false,
+        )
+    };
+    let resolved_without_nfo = resolve("Other Show").await.unwrap();
     assert_ne!(
         resolved_without_nfo.id, show_a_id,
         "ensure_series_item must ignore tvshow.nfo when read_local_metadata is false"
     );
+    assert!(resolved_without_nfo.catalog_changed);
+    assert!(!resolve("Other Show").await.unwrap().catalog_changed);
+    let series_id = resolved_without_nfo.id;
+    for locked in [false, true] {
+        emby_db::repo::items::update_metadata(
+            &pool,
+            series_id,
+            &emby_db::repo::items::MediaItemUpdate {
+                is_locked: Some(locked),
+                extra_data: Some(json!({"EditorNote":"retain"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let updated = resolve(if locked { "Ignored" } else { "New Name" })
+            .await
+            .unwrap();
+        assert_eq!(updated.catalog_changed, !locked);
+        let stored = items::get_by_id(&pool, series_id).await.unwrap().unwrap();
+        assert_eq!(stored.extra_data["EditorNote"], "retain");
+        assert_eq!(stored.extra_data["ParsedSearchName"], "New Name");
+    }
 
     // 4. NFO trusted ID (IMDb) must take priority over conflicting folder [tmdbid-100] (P1-G)
     let show_b_id = series_rows
@@ -3418,6 +3447,59 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     assert_eq!(owners[0], owners[1]);
     assert_ne!(owners[0].0, owners[2].0);
 
+    // Realtime deletions carry the same IDs as scan summaries, but do not
+    // enqueue snapshots when no subscriber wants library.deleted.
+    while webhook_rx.try_recv().is_ok() {}
+    for (file, subscribed) in [("乙.mkv", true), ("甲.2160p.mkv", false)] {
+        state
+            .library_events()
+            .set_deleted_webhook_subscribers(subscribed);
+        let path = media_root.join(file);
+        let item = items::get_by_path(&pool, &path.to_string_lossy())
+            .await?
+            .context("indexed movie")?;
+        if subscribed {
+            items::update_metadata(
+                &pool,
+                item.id,
+                &items::MediaItemUpdate {
+                    provider_ids: Some(json!({"Tmdb": "7654321"})),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        std::fs::remove_file(&path)?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut retries = std::collections::VecDeque::new();
+        handle_deleted_fs_event(
+            &state.indexer(),
+            subscribed.then_some(library_id),
+            &path,
+            &tokio::sync::Mutex::new(PendingScanQueue::new()),
+            &tokio::sync::Notify::new(),
+            &tx,
+            &mut retries,
+            0,
+            &Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        )
+        .await;
+        assert!(retries.is_empty());
+        assert!(rx.try_recv().is_ok());
+        assert!(items::get_by_id(&pool, item.id).await?.is_none());
+        if subscribed {
+            let emby_core::webhook::WebhookEvent::LibraryDeleted { items, .. } =
+                webhook_rx.try_recv()?
+            else {
+                anyhow::bail!("missing deletion summary");
+            };
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].id, item.id);
+            assert_eq!(items[0].provider_ids["Tmdb"], "7654321");
+        }
+        assert!(webhook_rx.try_recv().is_err());
+    }
+
     // 4. The application completion path must observe a cancellation recorded in the DB.
     emby_app::tasks::ensure_builtin_tasks(&pool).await?;
     let key = emby_app::tasks::REFRESH_LIBRARY_TASK_KEY;
@@ -3450,9 +3532,35 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL via TEST_DATABASE_URL"]
-async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only() {
-    let (database_url, pool) = disposable_test_pool().await.unwrap();
+async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only()
+-> anyhow::Result<()> {
+    use sqlx::ConnectOptions;
 
+    // Restart restores a database-wide plan, and the scheduled refresh scans
+    // every library. It must never ingest another test's in-progress fixture.
+    let (_, admin) = disposable_test_pool().await?;
+    let name = format!("linlang_watcher_{}_test", uuid::Uuid::new_v4().simple());
+    let options = admin.connect_options().as_ref().clone().database(&name);
+    let url = options.to_url_lossy().to_string();
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&admin)
+        .await?;
+    let result = tokio::spawn(async move {
+        let pool = create_pool(&url, 4).await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        check_watcher_sidecar_recovery(url, pool).await;
+    })
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await?;
+    result?;
+    Ok(())
+}
+
+async fn check_watcher_sidecar_recovery(database_url: String, pool: emby_db::PgPool) {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let temp_dir = tempfile::tempdir().unwrap();
     let media_root = temp_dir.path().join("movies");
@@ -3598,118 +3706,8 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     assert_ne!(backdrops[0].as_str().unwrap(), backdrop_v1);
     assert_eq!(after_fanart.image_tags["Primary"], primary_v2);
 
-    // 5. Watcher incremental event on a partial NFO updates unlocked plot locally
-    // without online providers and WITHOUT wiping previously scraped TMDB arrays.
-    let seeded_people = serde_json::json!([{"Name": "Harrison Ford", "Type": "Actor"}]);
-    let seeded_genres = serde_json::json!(["Sci-Fi"]);
-    let seeded_studios = serde_json::json!([{"Name": "Warner Bros."}]);
-    let seeded_tags = serde_json::json!(["cyberpunk"]);
-    emby_db::repo::items::update_metadata(
-        &pool,
-        item.id,
-        &emby_db::repo::items::MediaItemUpdate {
-            people: Some(seeded_people.clone()),
-            genres: Some(seeded_genres.clone()),
-            studios: Some(seeded_studios.clone()),
-            tags: Some(seeded_tags.clone()),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let before_nfo = emby_db::repo::items::get_by_id(&pool, item.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(before_nfo.people[0]["Name"], seeded_people[0]["Name"]);
-    // A newly discovered banner schedules backfill. Reusing the existing
-    // canonical metadata must not suppress the explicit NFO change.
-    std::fs::write(movie_dir.join("banner.jpg"), b"banner").unwrap();
-    std::fs::write(
-        &nfo,
-        "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
-    )
-    .unwrap();
-    let nfo_change = std::collections::HashSet::from([nfo.clone()]);
-    run_library_scan(
-        &state.indexer(),
-        Some(library_id),
-        Some(&nfo_change),
-        false,
-        false,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    let after_nfo = emby_db::repo::items::get_by_id(&pool, item.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
-    assert!(after_nfo.image_tags["Banner"].is_string());
-    assert_eq!(after_nfo.people, before_nfo.people);
-    assert_eq!(after_nfo.genres, seeded_genres);
-    assert_eq!(after_nfo.studios, seeded_studios);
-    assert_eq!(after_nfo.tags, seeded_tags);
-
-    // Drain accepted edits during shutdown, then run the restored full scan
-    // through the real dispatcher. A plain full scan skips these occupied slots.
-    std::fs::write(&poster, b"poster-v3-restart").unwrap();
-    std::fs::write(
-        &nfo,
-        "<movie><title>Blade Runner</title><plot>Recovered plot</plot><tmdbid>78</tmdbid></movie>",
-    )
-    .unwrap();
-    let (tx, rx) = mpsc::channel(2);
-    for path in [&poster, &nfo] {
-        tx.send(emby_core::state::FsEvent {
-            library_id: Some(library_id),
-            path: path.clone(),
-            kind: emby_core::state::FsEventKind::Modified,
-        })
-        .await
-        .unwrap();
-    }
-    let (_stop, shutdown) = watch::channel(true);
-    let (workers, _) = start_fs_watcher(
-        rx,
-        state.indexer(),
-        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
-        shutdown,
-    )
-    .await;
-    for (_, worker) in workers {
-        worker.await.unwrap();
-    }
-    let pending = emby_db::repo::settings::get(&pool, "indexing.interrupted_libraries")
-        .await
-        .unwrap()
-        .unwrap();
-    let plan: std::collections::HashMap<i64, HashSet<PathBuf>> =
-        serde_json::from_str(&pending).unwrap();
-    assert_eq!(
-        plan[&library_id],
-        HashSet::from([poster.clone(), nfo.clone()])
-    );
-
-    let (_tx, rx) = mpsc::channel(2);
-    let (stop, shutdown) = watch::channel(false);
-    let (workers, handle) = start_fs_watcher(
-        rx,
-        state.indexer(),
-        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
-        shutdown,
-    )
-    .await;
-    let (_cancel, cancel_rx) = watch::channel(false);
-    emby_app::tasks::ScanHandle::refresh_library(&handle, cancel_rx)
-        .await
-        .unwrap();
-    stop.send(true).unwrap();
-    for (_, worker) in workers {
-        worker.await.unwrap();
-    }
+    check_partial_watcher_nfo(&state, library_id, item.id, &movie_dir, &nfo).await;
+    replay_watcher_changes_after_restart(&state, library_id, &poster, &nfo).await;
     let restored = items::get_by_id(&pool, item.id).await.unwrap().unwrap();
     assert_eq!(restored.overview.as_deref(), Some("Recovered plot"));
     assert_ne!(restored.image_tags["Primary"], primary_v2);
@@ -3761,6 +3759,134 @@ async fn watcher_incremental_sidecar_refresh_updates_changed_slots_and_nfo_only(
     emby_db::repo::libraries::delete(&pool, library_id)
         .await
         .unwrap();
+}
+
+async fn check_partial_watcher_nfo(
+    state: &ServiceFactory,
+    library_id: i64,
+    item_id: i64,
+    movie_dir: &Path,
+    nfo: &Path,
+) {
+    // 5. Watcher incremental event on a partial NFO updates unlocked plot locally
+    // without online providers and WITHOUT wiping previously scraped TMDB arrays.
+    let seeded_people = serde_json::json!([{"Name": "Harrison Ford", "Type": "Actor"}]);
+    let seeded_genres = serde_json::json!(["Sci-Fi"]);
+    let seeded_studios = serde_json::json!([{"Name": "Warner Bros."}]);
+    let seeded_tags = serde_json::json!(["cyberpunk"]);
+    emby_db::repo::items::update_metadata(
+        &state.db,
+        item_id,
+        &emby_db::repo::items::MediaItemUpdate {
+            people: Some(seeded_people.clone()),
+            genres: Some(seeded_genres.clone()),
+            studios: Some(seeded_studios.clone()),
+            tags: Some(seeded_tags.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let before_nfo = emby_db::repo::items::get_by_id(&state.db, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before_nfo.people[0]["Name"], seeded_people[0]["Name"]);
+    // A newly discovered banner schedules backfill. Reusing the existing
+    // canonical metadata must not suppress the explicit NFO change.
+    std::fs::write(movie_dir.join("banner.jpg"), b"banner").unwrap();
+    std::fs::write(
+        nfo,
+        "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    let nfo_change = std::collections::HashSet::from([nfo.to_owned()]);
+    run_library_scan(
+        &state.indexer(),
+        Some(library_id),
+        Some(&nfo_change),
+        false,
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let after_nfo = emby_db::repo::items::get_by_id(&state.db, item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_nfo.overview.as_deref(), Some("Updated local plot"));
+    assert!(after_nfo.image_tags["Banner"].is_string());
+    assert_eq!(after_nfo.people, before_nfo.people);
+    assert_eq!(after_nfo.genres, seeded_genres);
+    assert_eq!(after_nfo.studios, seeded_studios);
+    assert_eq!(after_nfo.tags, seeded_tags);
+}
+
+async fn replay_watcher_changes_after_restart(
+    state: &ServiceFactory,
+    library_id: i64,
+    poster: &Path,
+    nfo: &Path,
+) {
+    // Drain accepted edits during shutdown, then run the restored full scan
+    // through the real dispatcher. A plain full scan skips these occupied slots.
+    std::fs::write(poster, b"poster-v3-restart").unwrap();
+    std::fs::write(
+        nfo,
+        "<movie><title>Blade Runner</title><plot>Recovered plot</plot><tmdbid>78</tmdbid></movie>",
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::channel(2);
+    for path in [poster, nfo] {
+        tx.send(emby_core::state::FsEvent {
+            library_id: Some(library_id),
+            path: path.to_owned(),
+            kind: emby_core::state::FsEventKind::Modified,
+        })
+        .await
+        .unwrap();
+    }
+    let (_stop, shutdown) = watch::channel(true);
+    let (workers, _) = start_fs_watcher(
+        rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        shutdown,
+    )
+    .await;
+    for (_, worker) in workers {
+        worker.await.unwrap();
+    }
+    let pending = emby_db::repo::settings::get(&state.db, "indexing.interrupted_libraries")
+        .await
+        .unwrap()
+        .unwrap();
+    let plan: std::collections::HashMap<i64, HashSet<PathBuf>> =
+        serde_json::from_str(&pending).unwrap();
+    assert_eq!(
+        plan[&library_id],
+        HashSet::from([poster.to_owned(), nfo.to_owned()])
+    );
+
+    let (_tx, rx) = mpsc::channel(2);
+    let (stop, shutdown) = watch::channel(false);
+    let (workers, handle) = start_fs_watcher(
+        rx,
+        state.indexer(),
+        Arc::new(std::sync::Mutex::new(MountProtectionState::new())),
+        shutdown,
+    )
+    .await;
+    let (_cancel, cancel_rx) = watch::channel(false);
+    emby_app::tasks::ScanHandle::refresh_library(&handle, cancel_rx)
+        .await
+        .unwrap();
+    stop.send(true).unwrap();
+    for (_, worker) in workers {
+        worker.await.unwrap();
+    }
 }
 
 async fn seed_delayed_scrape(

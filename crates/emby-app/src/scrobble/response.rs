@@ -222,39 +222,123 @@ pub(super) fn extract_nested_str(val: &Value, path: &[&str]) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(super) fn parse_sync_write_counts(text: &str) -> SyncWriteCounts {
-    let Ok(val) = serde_json::from_str::<Value>(text) else {
-        return SyncWriteCounts::default();
+/// A successful status alone cannot confirm how many writes the provider
+/// applied. Validate the counters for the resources actually sent.
+pub(super) fn parse_sync_write_counts(
+    text: &str,
+    path: &str,
+    payload: &Value,
+) -> Result<SyncWriteCounts, ScrobbleClientError> {
+    let invalid = || ScrobbleClientError::Upstream {
+        status: None,
+        message: format!("{path} 写入回执缺失或损坏，无法确认同步结果"),
     };
-    let count_num = |obj: &str, field: &str| -> u64 {
-        val.get(obj)
-            .and_then(|o| o.get(field))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let count_arr = |field: &str| -> u64 {
-        val.get("not_found")
-            .and_then(|o| o.get(field))
-            .and_then(Value::as_array)
-            .map(|a| a.len() as u64)
-            .unwrap_or(0)
-    };
-    SyncWriteCounts {
-        added_movies: count_num("added", "movies"),
-        added_shows: count_num("added", "shows"),
-        added_episodes: count_num("added", "episodes"),
-        deleted_movies: count_num("deleted", "movies"),
-        deleted_episodes: count_num("deleted", "episodes"),
-        not_found_movies: count_arr("movies"),
-        not_found_shows: count_arr("shows"),
-        not_found_episodes: count_arr("episodes"),
+    let val: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if val.get("error").is_some()
+        || val
+            .get("errors")
+            .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err(invalid());
     }
+    let remove = path.ends_with("/remove");
+    let counters = val
+        .get(if remove { "deleted" } else { "added" })
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?;
+    let count = |key: &str| {
+        counters
+            .get(key)
+            .map(|value| value.as_u64().ok_or_else(invalid))
+            .transpose()
+    };
+    let movies = count("movies")?;
+    let shows = count("shows")?;
+    let episodes = count("episodes")?;
+    if payload.get("movies").is_some() && movies.is_none() {
+        return Err(invalid());
+    }
+    if payload.get("shows").is_some() {
+        let valid = match path {
+            "/sync/collection" => shows.is_some() || episodes.is_some(),
+            "/sync/history" | "/sync/history/remove" => episodes.is_some(),
+            _ => shows.is_some(),
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    let mut result = SyncWriteCounts::default();
+    if remove {
+        result.deleted_movies = movies.unwrap_or_default();
+        result.deleted_shows = shows.unwrap_or_default();
+        result.deleted_episodes = episodes.unwrap_or_default();
+    } else {
+        result.added_movies = movies.unwrap_or_default();
+        result.added_shows = shows.unwrap_or_default();
+        result.added_episodes = episodes.unwrap_or_default();
+    }
+    if let Some(missing) = val.get("not_found") {
+        let missing = missing.as_object().ok_or_else(invalid)?;
+        let length = |key: &str| {
+            missing.get(key).map_or(Ok(0), |items| {
+                items
+                    .as_array()
+                    .map(|items| items.len() as u64)
+                    .ok_or_else(invalid)
+            })
+        };
+        result.not_found_movies = length("movies")?;
+        result.not_found_shows = length("shows")?;
+        result.not_found_episodes = length("episodes")?;
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_collection_write_needs_an_explicit_counter_even_on_http_success() {
+        let payload = json!({"shows": [{"ids":{"tmdb":42}}]});
+        let parse = |text| parse_sync_write_counts(text, "/sync/collection", &payload);
+        for malformed in [
+            "",
+            "bad",
+            "{}",
+            r#"{"added":{}}"#,
+            r#"{"added":{"movies":1}}"#,
+            r#"{"added":{"shows":-1}}"#,
+            r#"{"added":{"shows":1,"episodes":null}}"#,
+            r#"{"added":{"episodes":"1"}}"#,
+            r#"{"added":{"shows":1},"not_found":{"shows":false}}"#,
+            r#"{"added":{"shows":1},"error":"failure"}"#,
+        ] {
+            assert!(parse(malformed).is_err(), "{malformed}");
+        }
+        for (reply, expected) in [
+            (
+                r#"{"added":{"shows":0,"episodes":0},"not_found":{"shows":[]}}"#,
+                0,
+            ),
+            (r#"{"added":{"episodes":37}}"#, 37),
+            (r#"{"added":{"shows":1,"episodes":37}}"#, 1),
+        ] {
+            assert_eq!(parse(reply).unwrap().added_series_or_episodes(), expected);
+        }
+        assert!(
+            parse_sync_write_counts(r#"{"added":{"shows":1}}"#, "/sync/history", &payload).is_err()
+        );
+        let removed = parse_sync_write_counts(
+            r#"{"deleted":{"shows":1}}"#,
+            "/sync/favorites/remove",
+            &payload,
+        )
+        .unwrap();
+        assert_eq!(removed.deleted_shows, 1);
+    }
 
     #[test]
     fn pagination_retains_advertised_totals_and_rejects_inconsistent_pages() {

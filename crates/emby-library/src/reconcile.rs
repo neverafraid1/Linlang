@@ -21,6 +21,7 @@ struct ReconciliationPlan {
 
 #[derive(Default)]
 pub struct ScanChanges {
+    pub hierarchy_changed: bool,
     pub inserted: usize,
     pub inserted_ids: Vec<i64>,
     pub updated_count: usize,
@@ -30,6 +31,15 @@ pub struct ScanChanges {
     pub new_entity_ids: HashSet<i64>,
     pub skip_enrichment_new_ids: Vec<i64>,
     pub touched_series_ids: HashSet<i64>,
+}
+
+impl ScanChanges {
+    pub fn has_catalog_changes(&self) -> bool {
+        self.hierarchy_changed
+            || self.inserted > 0
+            || self.removed_count > 0
+            || self.updated_count > 0
+    }
 }
 
 pub trait RemovalSink: Sync {
@@ -144,9 +154,8 @@ impl LibraryIndexer<'_> {
         {
             return Ok(None);
         }
-        let existing = count_library_physical_versions(pool, lib.id).await?;
         let allow_mass_delete = self.delete_policy.allow_mass_delete;
-        let blocked = |missing: usize| {
+        let blocked = |existing: usize, missing: usize| {
             // An empty subdirectory says nothing about the rest of its mount.
             let discovered = if self.is_incremental_scan {
                 existing.saturating_sub(missing)
@@ -179,12 +188,17 @@ impl LibraryIndexer<'_> {
             }
             false
         };
-        if !self.is_incremental_scan
+        let mut baseline = None;
+        if !allow_mass_delete
+            && !self.is_incremental_scan
             && scanned_paths.is_empty()
             && self.pending_renames().is_empty()
-            && blocked(existing)
         {
-            return Ok(None);
+            let existing = count_library_physical_versions(pool, lib.id).await?;
+            if blocked(existing, existing) {
+                return Ok(None);
+            }
+            baseline = Some(existing);
         }
         let mut roots = RootInventory::from_discovery(self.library_paths, scanned_paths);
         let options = discovery_options(self.opts);
@@ -216,8 +230,19 @@ impl LibraryIndexer<'_> {
                 }
                 candidates.push((id, path));
             }
-            if blocked(candidates.len()) || self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Ok(None);
+            }
+            // A healthy directory event should not count an entire library.
+            // Keep the early size guard and fresh reservation when rows vanish.
+            if !allow_mass_delete && !candidates.is_empty() {
+                let existing = match baseline {
+                    Some(value) => value,
+                    None => *baseline.insert(count_library_physical_versions(pool, lib.id).await?),
+                };
+                if blocked(existing, candidates.len()) {
+                    return Ok(None);
+                }
             }
             if (page_len as i64) < PAGE_SIZE {
                 break;
@@ -280,17 +305,8 @@ impl LibraryIndexer<'_> {
             let mut deleted_summaries: Vec<emby_core::webhook::DeletedItemSummary> =
                 if sink.capture_deletions(lib.id) {
                     let ids: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
-                    match items::get_by_ids(self.db, &ids).await {
-                        Ok(rows) => rows
-                            .iter()
-                            .filter(|row| {
-                                matches!(
-                                    row.r#type.as_str(),
-                                    "Movie" | "Episode" | "Series" | "Season"
-                                )
-                            })
-                            .map(emby_db::models::MediaItemRow::to_deleted_webhook_summary)
-                            .collect(),
+                    match items::deletion_summaries(self.db, &ids).await {
+                        Ok(summaries) => summaries,
                         Err(error) => {
                             warn!(
                                 library_id = %lib.id, %error,

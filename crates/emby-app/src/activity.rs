@@ -42,6 +42,96 @@ impl ActivityContext {
         }
     }
 
+    fn user_created_name(&self, user_name: &str) -> String {
+        if self.chinese {
+            format!("{} 上创建了新用户 {user_name}", self.server_name)
+        } else {
+            format!("New user {user_name} was created on {}", self.server_name)
+        }
+    }
+
+    async fn record_user_event_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        user_id: Uuid,
+        event_type: &str,
+        name: &str,
+    ) -> AppResult<()> {
+        emby_db::repo::activity::insert_tx(
+            tx,
+            name,
+            event_type,
+            Some(user_id),
+            None,
+            "Info",
+            None,
+            Some(&activity_overview(self, None)),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn record_user_created_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        id: Uuid,
+        name: &str,
+    ) -> AppResult<()> {
+        self.record_user_event_tx(tx, id, "user.created", &self.user_created_name(name))
+            .await
+    }
+
+    pub(crate) async fn record_user_password_changed_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        id: Uuid,
+        user_name: &str,
+    ) -> AppResult<()> {
+        let name = if self.chinese {
+            format!("{} 上 {user_name} 的密码已更改", self.server_name)
+        } else {
+            format!("{user_name}'s password was changed on {}", self.server_name)
+        };
+        self.record_user_event_tx(tx, id, "user.passwordchanged", &name)
+            .await
+    }
+
+    pub(crate) async fn record_user_policy_updated_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        id: Uuid,
+        name: &str,
+    ) -> AppResult<()> {
+        self.record_user_event_tx(
+            tx,
+            id,
+            "user.policyupdated",
+            &self.policy_updated_name(name),
+        )
+        .await
+    }
+
+    pub(crate) async fn record_user_deleted_tx(
+        &self,
+        tx: &emby_db::DbTransaction,
+        id: Uuid,
+        user_name: &str,
+    ) -> AppResult<()> {
+        let name = if self.chinese {
+            format!("已从 {} 删除了用户 {user_name}", self.server_name)
+        } else {
+            format!("User {user_name} was deleted from {}", self.server_name)
+        };
+        emby_db::repo::activity::insert_deleted_user_tx(
+            tx,
+            id,
+            &name,
+            &activity_overview(self, None),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn record_login_tx(
         &self,
         tx: &emby_db::DbTransaction,
@@ -79,17 +169,8 @@ impl ActivityContext {
         .await?;
         // Emby records the login first, then the one-time provider change.
         if provider_initialized {
-            emby_db::repo::activity::insert_tx(
-                tx,
-                &self.policy_updated_name(&user.name),
-                "user.policyupdated",
-                Some(user.id),
-                None,
-                "Info",
-                None,
-                Some(&activity_overview(self, None)),
-            )
-            .await?;
+            self.record_user_policy_updated_tx(tx, user.id, &user.name)
+                .await?;
         }
         Ok(())
     }
@@ -209,96 +290,14 @@ impl<'a> ActivityLog<'a> {
         })
     }
 
-    async fn record_user_event(
-        &self,
-        user_id: Uuid,
-        event_type: &str,
-        name: impl FnOnce(&ActivityContext) -> String,
-        detail: Option<String>,
-    ) -> AppResult<()> {
+    pub async fn record_user_created(&self, user_id: Uuid, user_name: &str) -> AppResult<()> {
         let context = self.activity_context().await?;
         emby_db::repo::activity::insert(
             self.db,
-            &name(&context),
-            event_type,
+            &context.user_created_name(user_name),
+            "user.created",
             Some(user_id),
             None,
-            "Info",
-            None,
-            Some(&activity_overview(&context, detail.as_deref())),
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn record_user_created(&self, user_id: Uuid, user_name: &str) -> AppResult<()> {
-        self.record_user_event(
-            user_id,
-            "user.created",
-            |context| {
-                if context.chinese {
-                    format!("{} 上创建了新用户 {user_name}", context.server_name)
-                } else {
-                    format!(
-                        "New user {user_name} was created on {}",
-                        context.server_name
-                    )
-                }
-            },
-            None,
-        )
-        .await
-    }
-
-    pub async fn record_user_password_changed(
-        &self,
-        user_id: Uuid,
-        user_name: &str,
-    ) -> AppResult<()> {
-        self.record_user_event(
-            user_id,
-            "user.passwordchanged",
-            |context| {
-                if context.chinese {
-                    format!("{} 上 {user_name} 的密码已更改", context.server_name)
-                } else {
-                    format!(
-                        "{user_name}'s password was changed on {}",
-                        context.server_name
-                    )
-                }
-            },
-            None,
-        )
-        .await
-    }
-
-    pub async fn record_user_policy_updated(
-        &self,
-        user_id: Uuid,
-        user_name: &str,
-    ) -> AppResult<()> {
-        self.record_user_event(
-            user_id,
-            "user.policyupdated",
-            |context| context.policy_updated_name(user_name),
-            None,
-        )
-        .await
-    }
-
-    pub async fn record_user_deleted(&self, user_id: Uuid, user_name: &str) -> AppResult<()> {
-        let context = self.activity_context().await?;
-        let name = if context.chinese {
-            format!("已从 {} 删除了用户 {user_name}", context.server_name)
-        } else {
-            format!("User {user_name} was deleted from {}", context.server_name)
-        };
-        emby_db::repo::activity::insert_for_deleted_user(
-            self.db,
-            &name,
-            "user.deleted",
-            user_id,
             "Info",
             None,
             Some(&activity_overview(&context, None)),
@@ -316,7 +315,9 @@ impl<'a> ActivityLog<'a> {
         loaded: Option<&emby_db::models::MediaItemRow>,
         started: bool,
     ) -> AppResult<Option<emby_db::repo::playstate::PlaybackActivity>> {
-        let Some(user) = emby_db::repo::users::get_name_by_id(self.db, user_id).await? else {
+        let Some((user, device_name)) =
+            emby_db::repo::activity::playback_names(self.db, user_id, session_id).await?
+        else {
             return Ok(None);
         };
         // Sibling versions share the title and episode metadata. A cached
@@ -338,10 +339,8 @@ impl<'a> ActivityLog<'a> {
             };
             activity_item_name(&item)
         };
-        let session = emby_db::repo::sessions::get_by_id(self.db, session_id).await?;
-        let device = session
-            .as_ref()
-            .and_then(|session| session.device_name.as_deref())
+        let device = device_name
+            .as_deref()
             .or(client_name)
             .unwrap_or("Unknown device");
         let context = self.activity_context().await?;

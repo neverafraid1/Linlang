@@ -1168,6 +1168,10 @@ export const api = {
     return request('POST', `/Items/${id}`, item)
   },
 
+  async probeItemMediaInfo(id: string): Promise<void> {
+    return request('POST', `/Items/${id}/Refresh?ProbeOnly=true`)
+  },
+
   // 刮削
   async refreshItemMetadata(id: string, replaceAll = false, recursive = false): Promise<void> {
     const mode = replaceAll ? 'FullRefresh' : 'Default'

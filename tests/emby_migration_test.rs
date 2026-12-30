@@ -540,6 +540,73 @@ async fn spawn_mock_emby(state: MockEmbyState) -> String {
     format!("http://{addr}")
 }
 
+async fn check_boxset_favorite_batch(pool: &emby_db::PgPool, user: Uuid, server: &str) {
+    use emby_db::repo::collections;
+
+    // One legacy false row, one missing relation and one matching ID on another server.
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO collections (name, source_server_id, source_item_id)
+         VALUES ('Legacy', $1, 'legacy'), ('New', $1, 'new'), ('Elsewhere', $2, 'new')
+         RETURNING id",
+    )
+    .bind(server)
+    .bind(Uuid::new_v4().to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO user_collection_data (user_id, collection_id) VALUES ($1, $2)")
+        .bind(user)
+        .bind(ids[0])
+        .execute(pool)
+        .await
+        .unwrap();
+    let batch = ["src-boxset-1", "new", "missing", "legacy", "new"].map(str::to_owned);
+    let apply = async || {
+        collections::import_favorites(pool, user, server, &batch)
+            .await
+            .unwrap()
+    };
+    // Simulate a concurrent user deletion. It must still be able to lock the
+    // existing child when the new favorite waits for the parent key.
+    let mut deletion = pool.begin().await.unwrap();
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user)
+            .fetch_one(&mut *deletion)
+            .await
+            .unwrap();
+    let check_order = async {
+        crate::common::wait_for_blocked_query(&mut deletion, pid)
+            .await
+            .unwrap();
+        sqlx::query("SELECT 1 FROM user_collection_data WHERE user_id = $1 AND collection_id = $2 FOR UPDATE NOWAIT")
+            .bind(user).bind(ids[0]).fetch_one(&mut *deletion).await.unwrap();
+        deletion.rollback().await.unwrap();
+    };
+    let ((), count) = tokio::join!(check_order, apply());
+    assert_eq!(count, 4);
+    let stored = async || {
+        sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT collection_id, xmin::text, xmax::text FROM user_collection_data
+         WHERE user_id = $1 AND is_favorite ORDER BY collection_id",
+        )
+        .bind(user)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let before = stored().await;
+    assert_eq!(before.len(), 3);
+    assert!(before.iter().any(|row| row.0 == ids[0]));
+    assert!(before.iter().any(|row| row.0 == ids[1]));
+    assert!(before.iter().all(|row| row.0 != ids[2]));
+    assert_eq!(apply().await, 4);
+    assert_eq!(stored().await, before);
+    for id in ids {
+        collections::delete(pool, id).await.unwrap();
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_emby_full_migration_libraries_collections_users_userdata_playlists_and_history() {
@@ -713,6 +780,7 @@ async fn test_emby_full_migration_libraries_collections_users_userdata_playlists
         .await
         .unwrap();
     assert!(fav_cols.contains(&collection_id));
+    check_boxset_favorite_batch(&pool, admin_id, &source_server_id).await;
 
     // Verify watched movie (merged across 2 versions -> play_count=3, favorite=true),
     // Season 0 resumable episode (9_000_000_000 ticks), Series favorite, and deferred movie key!
@@ -1521,6 +1589,121 @@ async fn test_emby_migration_preserves_containers_on_post_lock_missing_and_malfo
         }
         other => panic!("expected Created, got {other:?}"),
     };
+
+    // Reimporting the same list keeps both the client-visible occurrence IDs
+    // and the parent ETags. A collection deduplicates the same input.
+    let publish = async |ids: &[i64], name: &str| {
+        let members: Vec<_> = ids
+            .iter()
+            .copied()
+            .map(emby_db::repo::user_data_key::ResolvedMediaRef::local)
+            .collect();
+        emby_db::repo::playlists::upsert_imported_with_refs(
+            &pool,
+            admin_id,
+            &source_server_id,
+            "pl-1",
+            name,
+            Some("Video"),
+            &members,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        emby_db::repo::collections::upsert_imported_with_refs(
+            &pool,
+            &source_server_id,
+            "col-1",
+            "Existing Col",
+            None,
+            &json!({}),
+            false,
+            &members,
+            true,
+        )
+        .await
+        .unwrap();
+    };
+    let parents = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT p.xmin::text::bigint, c.xmin::text::bigint FROM playlists p, collections c
+         WHERE p.id=$1 AND c.id=$2",
+        )
+        .bind(pl_id)
+        .bind(col_id)
+        .fetch_one(&pool)
+    };
+    let entries = || {
+        sqlx::query_as::<_,(i64,i64)>(
+        "SELECT entry_id, xmin::text::bigint FROM playlist_items WHERE playlist_id=$1 ORDER BY sort_order, entry_id"
+    ).bind(pl_id).fetch_all(&pool)
+    };
+    let members = || {
+        sqlx::query_as::<_,(i64,chrono::DateTime<chrono::Utc>,i64)>(
+        "SELECT content_id, added_at, xmin::text::bigint FROM collection_items WHERE collection_id=$1 ORDER BY sort_order"
+    ).bind(col_id).fetch_all(&pool)
+    };
+    let versions = parents().await.unwrap();
+    let old = entries().await.unwrap();
+    let original_members = members().await.unwrap();
+    publish(&[m1, m2, m1], "Existing PL").await;
+    assert_eq!(parents().await.unwrap(), versions);
+    assert_eq!(entries().await.unwrap(), old);
+    assert_eq!(members().await.unwrap(), original_members);
+    publish(&[m1, m2, m1], "Only name changed").await;
+    let renamed = parents().await.unwrap();
+    assert_ne!(renamed.0, versions.0);
+    assert_eq!(renamed.1, versions.1);
+    assert_eq!(entries().await.unwrap(), old);
+    publish(&[m2, m1, m1], "Only name changed").await;
+    let reordered = entries().await.unwrap();
+    assert_eq!(reordered[0].0, old[1].0);
+    assert_eq!(reordered[1].0, old[0].0);
+    assert_eq!(reordered[2], old[2]);
+    let swapped = members().await.unwrap();
+    for (item, prior) in swapped.iter().zip(original_members.iter().rev()) {
+        assert_eq!((item.0, item.1), (prior.0, prior.1));
+    }
+    publish(&[m2], "Only name changed").await;
+    assert_eq!(entries().await.unwrap(), &reordered[..1]);
+    assert_eq!(members().await.unwrap(), &swapped[..1]);
+    publish(&[], "Only name changed").await;
+    assert!(entries().await.unwrap().is_empty());
+    assert!(members().await.unwrap().is_empty());
+    publish(&[m1, m2, m1], "Existing PL").await;
+    assert!(
+        entries()
+            .await
+            .unwrap()
+            .iter()
+            .all(|item| !old.iter().any(|old| old.0 == item.0))
+    );
+
+    // A previous removal can leave gaps in the stored positions.
+    sqlx::query(
+        "UPDATE playlist_items SET sort_order=sort_order+1 WHERE playlist_id=$1 AND sort_order>0",
+    )
+    .bind(pl_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE collection_items SET sort_order=sort_order+1 WHERE collection_id=$1 AND sort_order>0")
+        .bind(col_id).execute(&pool).await.unwrap();
+    let sparse = (
+        parents().await.unwrap(),
+        entries().await.unwrap(),
+        members().await.unwrap(),
+    );
+    publish(&[m1, m2, m1], "Existing PL").await;
+    assert_eq!(
+        (
+            parents().await.unwrap(),
+            entries().await.unwrap(),
+            members().await.unwrap()
+        ),
+        sparse
+    );
 
     // (a) Post-lock missing version (simulating concurrent delete between outside resolution and DB tx):
     // must NOT wipe M2 from existing collection or playlist!
@@ -5148,6 +5331,20 @@ mod lazy_tv {
         ) -> axum::response::Response {
             if let Some(ids) = query.get("Ids") {
                 source.requests.lock().await.push(format!("Ids={ids}"));
+                if source.scenario == Scenario::Reimport {
+                    if ids.split(',').any(|id| id == "unavailable") {
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    let people: Vec<_> = ids
+                        .split(',')
+                        .filter(|id| *id != "missing")
+                        .map(|id| {
+                            let name = if id == "actor-a" { "Actor A" } else { id };
+                            json!({"Id":id, "Name":name})
+                        })
+                        .collect();
+                    return Json(json!({"Items":people})).into_response();
+                }
                 if matches!(
                     source.scenario,
                     Scenario::Fresh | Scenario::CancelAfterFailure
@@ -5250,6 +5447,15 @@ mod lazy_tv {
                 )
                 .route("/Users/Query", get(|| async { Json(json!({"Items": []})) }))
                 .route("/Items", get(TvSource::page))
+                .route(
+                    "/Items/ep-1/Images/Primary",
+                    get(|| async {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                            JPEG_HEADER,
+                        )
+                    }),
+                )
                 .route(
                     "/Items/series-a/Images/Logo",
                     get(|State(s): State<Arc<TvSource>>| async move {
@@ -5833,6 +6039,123 @@ mod lazy_tv {
             item["ParentIndexNumber"] = json!(number);
         }
         item
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL test database"]
+    async fn reimport_preserves_incomplete_credits_and_accepts_explicit_clear() {
+        let f = Fixture::new(Scenario::Reimport).await;
+        let mut item = episode(1, "season-u", Some(7));
+        let cast = |id: &str| json!({"Id": id, "Name": id, "Type": "Actor"});
+        item["RunTimeTicks"] = json!(24_000_000_000_i64);
+        item["MediaSources"] = json!([{
+            "Container":"mkv","Path":"/tv/A/Season 01/E1.mkv","Size":4096,
+            "RunTimeTicks":27_000_000_000_i64,"Bitrate":20_000_000,
+            "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"Height":2160,"Index":0}]
+        }]);
+        item["Chapters"] = json!([{"MarkerType":"IntroEnd","StartPositionTicks":10000000}]);
+        item["People"] = json!([cast("Casta"), cast("Castb")]);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let library_id = f.library_id().await;
+        let original = f.episode_at(library_id, 1).await;
+        let before = original.people.clone();
+        assert_eq!(before[1]["Name"], "Castb");
+        let credits = || {
+            sqlx::query_as::<_, (i64,i64)>(
+            "SELECT person_id, xmin::text::bigint FROM person_credits WHERE entity_id=$1 ORDER BY ordinal"
+        ).bind(original.entity_id).fetch_all(&f.pool)
+        };
+        let profile_stamps = || {
+            sqlx::query_scalar::<_,i64>(
+            "SELECT p.xmin::text::bigint FROM people p JOIN person_credits c ON c.person_id=p.id WHERE c.entity_id=$1 ORDER BY c.ordinal"
+        ).bind(original.entity_id).fetch_all(&f.pool)
+        };
+        let profiles = profile_stamps().await.unwrap();
+        let rows = credits().await.unwrap();
+        assert_eq!(rows.len(), 2);
+        f.import_episodes(vec![item.clone()], 3).await;
+        assert_eq!(profile_stamps().await.unwrap(), profiles);
+        let version_stamps = || {
+            sqlx::query_as::<_, (i64,i64,i64,i64)>(
+            "SELECT v.xmin::text::bigint, e.xmin::text::bigint, v.run_time_ticks, v.intro_end_ticks
+             FROM media_versions v JOIN media_entities e ON e.id=v.entity_id WHERE v.id=$1"
+        ).bind(original.id).fetch_one(&f.pool)
+        };
+        let stable = version_stamps().await.unwrap();
+        assert_eq!((stable.2, stable.3), (27_000_000_000, 10_000_000));
+        f.import_episodes(vec![item.clone()], 3).await;
+        assert_eq!(version_stamps().await.unwrap(), stable);
+        item["Chapters"][0]["StartPositionTicks"] = json!(20_000_000);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let changed = version_stamps().await.unwrap();
+        assert_ne!(changed.0, stable.0);
+        assert_eq!(changed.1, stable.1);
+        assert_eq!(changed.3, 20_000_000);
+        f.import_episodes(vec![episode(1, "season-u", Some(7))], 3)
+            .await;
+        assert_eq!(credits().await.unwrap(), rows);
+        for id in ["unavailable", "missing"] {
+            item["People"] = json!([cast("Casta"), cast(id)]);
+            let mut other = episode(2, "season-u", Some(7));
+            other["People"] = json!([cast("Casta")]);
+            let job = f.run_episodes(vec![item.clone(), other]).await;
+            assert_eq!(
+                job["SummaryJson"]["Failures"][0]["Stage"], "people",
+                "{job}"
+            );
+            assert_eq!(credits().await.unwrap(), rows);
+            assert_eq!(f.episode_at(library_id, 1).await.people, before);
+            let other = f.episode_at(library_id, 2).await;
+            if id == "missing" {
+                assert_eq!(other.people[0]["Name"], "Casta");
+            } else {
+                assert_eq!(other.people, json!([]));
+            }
+        }
+        item["People"] = json!([cast("Castb"), cast("Casta")]);
+        f.import_episodes(vec![item.clone()], 3).await;
+        let reordered = f.episode_at(library_id, 1).await;
+        assert_eq!(reordered.people[0]["Name"], "Castb");
+        assert_eq!(reordered.people[1]["Name"], "Casta");
+        item["People"] = json!([]);
+        f.import_episodes(vec![item], 3).await;
+        assert_eq!(f.episode_at(library_id, 1).await.people, json!([]));
+        assert!(credits().await.unwrap().is_empty());
+    }
+
+    // The response has a complete HTTP body and valid 1x1 frame dimensions,
+    // but there is no scan data.
+    const JPEG_HEADER: &[u8] = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00";
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL test database"]
+    async fn truncated_image_import_keeps_the_previous_poster() {
+        use emby_db::repo::images::get_owner_image_path_and_tag;
+        use emby_metadata::images::{decode_image_with_limits, read_image_dimensions_with_limits};
+        assert_eq!(
+            read_image_dimensions_with_limits(JPEG_HEADER).unwrap(),
+            (1, 1)
+        );
+        assert!(decode_image_with_limits(JPEG_HEADER).is_err());
+        let f = Fixture::new(Scenario::Reimport).await;
+        let mut item = episode(1, "season-u", Some(7));
+        f.import_episodes(vec![item.clone()], 3).await;
+        let row = f.episode_at(f.library_id().await, 1).await;
+        let upload = f.app.post_auth(&format!("/Items/{}/Images/Primary", row.id), &f.token)
+            .body("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+            .send().await.unwrap();
+        assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+        let slot = || get_owner_image_path_and_tag(&f.pool, "Entity", row.entity_id, "Primary", 0);
+        let before = slot().await.unwrap().unwrap();
+        item["ImageTags"] = json!({"Primary":"new-tag"});
+        let job = f.run_episodes(vec![item]).await;
+        assert_eq!(
+            job["SummaryJson"]["Failures"][0]["Stage"], "artwork",
+            "{job}"
+        );
+        assert_eq!(slot().await.unwrap().unwrap(), before);
+        let bytes = tokio::fs::read(&before.0).await.unwrap();
+        assert!(decode_image_with_limits(&bytes).is_ok());
     }
 
     fn reimport_order(parent: &str, existing_first: bool, old_number: Option<i32>) -> Vec<Value> {

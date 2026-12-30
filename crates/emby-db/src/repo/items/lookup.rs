@@ -13,7 +13,7 @@ use sea_orm::{
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     entities::{
@@ -410,15 +410,24 @@ pub async fn get_by_entity_media_source_id(
 /// A path identifies a version only within a library. An unscoped watcher
 /// event must never pick an arbitrary owner of a shared mount.
 pub async fn get_by_path(pool: &PgPool, path: &str) -> DbResult<Option<MediaItemRow>> {
-    let mut hits = fetch_items(
-        &orm_db(pool),
-        versions()
-            .and_where(VerCol::Path.is_not_null())
-            .and_where(VerCol::Path.eq(path))
-            .limit(2),
-        MediaItemFields::default(),
-    )
-    .await?;
+    get_by_path_projected(pool, None, path, MediaItemFields::default()).await
+}
+
+pub async fn get_by_path_projected(
+    pool: &PgPool,
+    library_id: Option<i64>,
+    path: &str,
+    fields: MediaItemFields,
+) -> DbResult<Option<MediaItemRow>> {
+    let mut query = versions();
+    query
+        .and_where(VerCol::Path.is_not_null())
+        .and_where(VerCol::Path.eq(path));
+    if let Some(id) = library_id {
+        query.and_where(VerCol::LibraryId.eq(id));
+        return fetch_item(&orm_db(pool), &mut query, fields).await;
+    }
+    let mut hits = fetch_items(&orm_db(pool), query.limit(2), fields).await?;
     if hits.len() > 1 {
         return Err(crate::DbError::Conflict(
             "Path belongs to multiple libraries".into(),
@@ -822,15 +831,7 @@ pub async fn get_by_path_in_library(
     library_id: i64,
     path: &str,
 ) -> DbResult<Option<MediaItemRow>> {
-    fetch_item(
-        &orm_db(pool),
-        versions()
-            .and_where(VerCol::LibraryId.eq(library_id))
-            .and_where(VerCol::Path.is_not_null())
-            .and_where(VerCol::Path.eq(path)),
-        MediaItemFields::default(),
-    )
-    .await
+    get_by_path_projected(pool, Some(library_id), path, MediaItemFields::default()).await
 }
 
 /// One snapshot per finalization page, so existing episode paths and new
@@ -1225,8 +1226,11 @@ async fn ordered_episode_ids(
         .collect()
 }
 
-// Both standalone expansion and playlist edits group by the public folder ID.
-fn episode_groups_sql(predicate: &'static str) -> String {
+// Choose the representative before sorting episodes, even for a single result.
+const EPISODE_ORDER: &str =
+    "season_number NULLS LAST, index_number NULLS LAST, sort_name NULLS LAST, name, id";
+
+fn logical_episodes_sql(predicate: &'static str) -> String {
     format!(
         r#"WITH logical_episodes AS (
                SELECT DISTINCT ON (scope.folder_id, entity.content_id)
@@ -1239,13 +1243,43 @@ fn episode_groups_sql(predicate: &'static str) -> String {
                 WHERE entity.type = 'Episode' AND {predicate}
                   AND entity.primary_version_id IS NOT NULL
                 ORDER BY scope.folder_id, entity.content_id, entity.date_created ASC, entity.id ASC
-           )
-           SELECT folder_id AS parent_id, ARRAY_AGG(primary_version_id ORDER BY
-                    season_number NULLS LAST, index_number NULLS LAST,
-                    sort_name NULLS LAST, name, id) AS episode_ids
+           )"#
+    )
+}
+
+fn episode_groups_sql(predicate: &'static str) -> String {
+    let episodes = logical_episodes_sql(predicate);
+    format!(
+        r#"{episodes}
+           SELECT folder_id AS parent_id, ARRAY_AGG(primary_version_id ORDER BY {EPISODE_ORDER}) AS episode_ids
              FROM logical_episodes
             GROUP BY folder_id"#
     )
+}
+
+/// The same first file as playlist expansion, without aggregating every ID.
+pub async fn first_episode(
+    pool: &PgPool,
+    folder_id: i64,
+    kind: &str,
+) -> DbResult<Option<MediaItemRow>> {
+    let episodes = logical_episodes_sql("scope.folder_id = $1 AND scope.folder_type = $2");
+    let first = Expr::cust_with_values(
+        format!(
+            "media_versions.id = ({episodes}
+             SELECT primary_version_id FROM logical_episodes ORDER BY {EPISODE_ORDER} LIMIT 1)"
+        ),
+        [sea_orm::Value::from(folder_id), kind.into()],
+    );
+    fetch_item(
+        &orm_db(pool),
+        versions().and_where(first),
+        MediaItemFields {
+            images: false,
+            ..MediaItemFields::BASIC
+        },
+    )
+    .await
 }
 
 query_result! {
@@ -1431,6 +1465,7 @@ pub async fn list_library_video_items_after(
     item_types: &[&str],
     after_id: Option<i64>,
     limit: i64,
+    fields: MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
     if limit <= 0 || item_types.is_empty() {
         return Ok(Vec::new());
@@ -1440,11 +1475,6 @@ pub async fn list_library_video_items_after(
     if let Some(id) = after_id {
         query.and_where(VerCol::Id.gt(id));
     }
-    let fields = MediaItemFields {
-        images: false,
-        chapters: true,
-        ..MediaItemFields::BASIC
-    };
     apply_media_item_projection(
         &mut query,
         Alias::new("media_entities"),
@@ -1568,6 +1598,13 @@ pub async fn find_scraped_episode_by_hierarchy(
     .await
 }
 
+// Scanner planning uses provider identity and artwork, but never cast,
+// chapters, streams or taxonomy to resolve a series or season.
+const SCAN_FOLDER_FIELDS: MediaItemFields = MediaItemFields {
+    provider_ids: true,
+    ..MediaItemFields::BASIC
+};
+
 fn synthetic_folders(library_id: i64, kind: &'static str) -> SelectStatement {
     let mut query = versions();
     query
@@ -1595,7 +1632,7 @@ pub async fn find_synthetic_series_by_path(
             .and_where(VerCol::Path.is_not_null())
             .and_where(VerCol::Path.eq(trimmed))
             .order_by((MediaVersions, VerCol::Id), Order::Asc),
-        MediaItemFields::default(),
+        SCAN_FOLDER_FIELDS,
     )
     .await
 }
@@ -1667,7 +1704,7 @@ pub async fn find_synthetic_series_by_provider_ids(
     query
         .order_by_expr(priority.into(), Order::Asc)
         .order_by((MediaVersions, VerCol::Id), Order::Asc);
-    fetch_item(&orm_db(pool), &mut query, MediaItemFields::default()).await
+    fetch_item(&orm_db(pool), &mut query, SCAN_FOLDER_FIELDS).await
 }
 
 /// Look up an existing scanner-owned synthetic `Series` container by parsed/display/original
@@ -1721,7 +1758,7 @@ pub async fn find_synthetic_series_by_name_and_year(
     }
     exclude_provider_conflicts(&mut query, &incoming);
     query.order_by((MediaVersions, VerCol::Id), Order::Asc);
-    fetch_item(&orm_db(pool), &mut query, MediaItemFields::default()).await
+    fetch_item(&orm_db(pool), &mut query, SCAN_FOLDER_FIELDS).await
 }
 
 /// Look up an existing scanner-owned synthetic `Season` container by series and
@@ -1741,7 +1778,7 @@ pub async fn find_synthetic_season_by_number(
         synthetic_folders(library_id, "Season")
             .and_where(EntCol::TvParentId.in_subquery(super::series_parent_ids(series_id)))
             .and_where(number),
-        MediaItemFields::default(),
+        SCAN_FOLDER_FIELDS,
     )
     .await
 }
@@ -1777,11 +1814,18 @@ query_result! {
 pub async fn list_marker_series(
     pool: &PgPool,
     library_ids: &[i64],
+    series_ids: Option<&HashSet<i64>>,
 ) -> DbResult<Vec<MarkerSeriesRow>> {
-    if library_ids.is_empty() {
+    if library_ids.is_empty() || series_ids.is_some_and(HashSet::is_empty) {
         return Ok(Vec::new());
     }
     let mut query = versions();
+    if let Some(ids) = series_ids {
+        query.and_where(col_eq_any(
+            VerCol::Id,
+            ids.iter().copied().collect::<Vec<_>>(),
+        ));
+    }
     query
         .column((MediaVersions, VerCol::Id))
         .column((MediaEntities, EntCol::Name))

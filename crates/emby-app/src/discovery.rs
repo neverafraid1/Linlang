@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::runtime::RuntimeConfigStore;
 use emby_core::config::{DEFAULT_DISCOVERY_BIND_ADDR, DEFAULT_SERVER_NAME};
+use emby_core::error::{DomainError, DomainResult};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -18,6 +19,31 @@ use emby_core::concurrency::wait_for_shutdown;
 
 const EMBY_DISCOVERY_REQUEST: &str = "who is embyserver?";
 const MAX_DISCOVERY_DATAGRAM_BYTES: usize = 512;
+
+/// This address is returned verbatim to unauthenticated discovery clients.
+pub(crate) fn advertise_url(raw: &str) -> DomainResult<&str> {
+    let invalid = || {
+        DomainError::InvalidConfiguration(
+            "LanDiscoveryAdvertiseUrl must be an HTTP(S) base URL without credentials, query or fragment".into(),
+        )
+    };
+    let raw = raw.trim();
+    let (scheme, authority) = raw.split_once("://").ok_or_else(invalid)?;
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !scheme.eq_ignore_ascii_case(url.scheme())
+        || authority.starts_with('/')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_whitespace)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(raw.trim_end_matches('/'))
+}
 
 /// Spawn the UDP LAN discovery listener on UDP port 7359.
 ///

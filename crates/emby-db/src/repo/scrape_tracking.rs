@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DbBackend, DerivePartialModel, EntityTrait, ExprTrait,
     FromQueryResult, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait,
-    Statement, TransactionTrait,
+    SelectExt, Statement, TransactionTrait,
     prelude::DateTimeWithTimeZone,
     sea_query::{Expr, LockType, Query, QueryStatementBuilder},
 };
@@ -108,17 +108,17 @@ pub async fn record_scrape_outcome(
     record_scrape_outcome_on(&db, entity_id, status, error, next_retry_at).await
 }
 
-pub async fn is_scrape_in_backoff(pool: &PgPool, entity_id: i64) -> DbResult<bool> {
-    let db = orm_db(pool);
-    let hit = MediaEntities::find_by_id(entity_id)
-        .filter(entity_not_in_backoff_condition().not())
-        .select_only()
-        .column(EntCol::Id)
-        .into_tuple::<i64>()
-        .one(&db)
+/// Check the version's current owner and retry window in the same snapshot.
+pub async fn can_catch_up(pool: &PgPool, version_id: i64) -> DbResult<bool> {
+    MediaVersions::find_by_id(version_id)
+        .join(
+            JoinType::InnerJoin,
+            media_versions::Relation::MediaEntities.def(),
+        )
+        .filter(scrape_due_condition())
+        .exists(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
-    Ok(hit.is_some())
+        .map_err(orm_err)
 }
 
 query_result! {
@@ -222,7 +222,7 @@ pub async fn enqueue_scan_scrapes<'a>(
         .filter_map(|(&id, item)| pinned.contains(&item.library_id).then_some(id))
         .collect::<Vec<_>>();
     let versions = super::items::lock_version_owners(&tx, &ids).await?;
-    let can_scrape: Expr = Expr::case(entity_not_in_backoff_condition(), true)
+    let can_scrape: Expr = Expr::case(scrape_due_condition(), true)
         .finally(false)
         .into();
     let unlocked: HashMap<_, _> = MediaEntities::find()
@@ -329,7 +329,7 @@ fn automatic_retry_allowed() -> Condition {
         .add(EntCol::ScrapeNextRetryAt.is_not_null())
 }
 
-fn entity_not_in_backoff_condition() -> Condition {
+fn scrape_due_condition() -> Condition {
     Condition::all().add(automatic_retry_allowed()).add(
         Condition::any()
             .add(EntCol::ScrapeNextRetryAt.is_null())
@@ -390,7 +390,7 @@ fn due_scrapes() -> sea_orm::Select<MetadataScrapeQueue> {
             Expr::col((MediaEntities, EntCol::Type))
                 .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
         )
-        .filter(entity_not_in_backoff_condition())
+        .filter(scrape_due_condition())
         .column(VerCol::LibraryId)
         .column_as(VerCol::Path, "version_path")
 }

@@ -277,7 +277,11 @@ pub async fn merge_imported_user_data_batch(
                play_count = CASE WHEN {use_watch} THEN GREATEST(user_item_data.play_count, EXCLUDED.play_count) ELSE user_item_data.play_count END,
                last_played_date = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.last_played_date) ELSE user_item_data.last_played_date END,
                playback_position_updated_at = CASE WHEN {use_watch} THEN COALESCE(EXCLUDED.last_played_date, user_item_data.playback_position_updated_at) ELSE user_item_data.playback_position_updated_at END,
-               hide_from_resume = {hide_update_clause}"#
+               hide_from_resume = {hide_update_clause}
+           WHERE {use_watch}
+              OR (EXCLUDED.is_favorite AND NOT user_item_data.is_favorite)
+              OR (user_item_data.rating IS NULL AND EXCLUDED.rating IS NOT NULL)
+              OR user_item_data.hide_from_resume IS DISTINCT FROM {hide_update_clause}"#
     );
     // arch-guard: allow-raw-sql(Nullable JSONB recordset and C-collated conflict order for atomic watch imports)
     let statement =

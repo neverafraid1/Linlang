@@ -20,6 +20,8 @@ pub struct ReportWrite<'a> {
     pub session_id: &'a str,
     pub item_id: i64,
     pub now_playing: NowPlaying<'a>,
+    /// The previous item's deferred resume, if this report switches content.
+    pub previous: Option<(i64, HistoryWrite)>,
     pub history: Option<HistoryWrite>,
     pub activity: Option<PlaybackActivity>,
     pub tracks: Option<TrackSelectionWrite>,
@@ -155,12 +157,17 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         session_id,
         item_id,
         now_playing,
+        previous,
         history,
         activity,
         tracks,
     } = report;
-    let history = history.and_then(|change| change.prepare(item_id));
-    if now_playing.is_empty() && history.is_none() && activity.is_none() {
+    let observations: Vec<_> = previous
+        .into_iter()
+        .chain(history.map(|change| (item_id, change)))
+        .filter_map(|(item, change)| Some((item, change.prepare(item)?)))
+        .collect();
+    if now_playing.is_empty() && observations.is_empty() && activity.is_none() {
         if let Some(tracks) = tracks {
             tracks.save(pool).await?;
         }
@@ -171,9 +178,9 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
     // Pin activity owners before touching sessions to avoid inverting login
     // and user-deletion transactions, which take the user lock first.
     let mut ids = Vec::new();
-    if let Some(change) = &history {
-        ids.push(item_id);
-        if change.version_id != item_id {
+    for (item, change) in &observations {
+        ids.push(*item);
+        if change.version_id != *item {
             ids.push(change.version_id);
         }
     }
@@ -182,12 +189,17 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
         ids.extend(tracks.series_id);
     }
     let keys = resolve_version_content_ids_locked_orm(tx.conn(), &ids).await?;
-    let history = history
-        .zip(keys.get(&item_id).copied())
-        .filter(|(change, key)| keys.get(&change.version_id) == Some(key));
+    let mut history: Vec<_> = observations
+        .into_iter()
+        .filter_map(|(item, change)| {
+            let key = keys.get(&item)?;
+            (keys.get(&change.version_id) == Some(key)).then_some((*key, change))
+        })
+        .collect();
+    history.sort_by_key(|(key, change)| (change.user_id, *key));
     let users: Vec<_> = history
         .iter()
-        .map(|(change, _)| change.user_id)
+        .map(|(_, change)| change.user_id)
         .chain(activity.iter().map(|event| event.user_id))
         .chain(tracks.iter().map(|tracks| tracks.user_id))
         .collect();
@@ -195,7 +207,7 @@ pub async fn commit_report(pool: &PgPool, report: ReportWrite<'_>) -> DbResult<b
     if let Some(missing) = users.iter().find(|user| !pinned.contains(user)) {
         return Err(DbError::NotFound(format!("User {missing} not found")));
     }
-    if let Some((change, key)) = history {
+    for (key, change) in history {
         match change.progress {
             Some((position, played)) => {
                 record_playback_progress_on(
@@ -260,6 +272,7 @@ mod tests {
                     capabilities: None,
                 },
                 history,
+                previous: None,
                 activity: None,
                 tracks: None,
             };

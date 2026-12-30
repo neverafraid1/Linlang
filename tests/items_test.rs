@@ -1490,9 +1490,8 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
     let (admin_id, token, _) = app
         .create_and_login_user(&pool, &format!("bigint-adm-{suffix}"), true)
         .await;
-    let (avatar_user_id, _, _) = app
-        .create_and_login_user(&pool, &format!("bigint-avatar-{suffix}"), false)
-        .await;
+    let avatar_name = format!("bigint-avatar-{suffix}");
+    let (avatar_user_id, _, _) = app.create_and_login_user(&pool, &avatar_name, false).await;
 
     let lib_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1708,12 +1707,25 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
         .await
         .unwrap();
     assert_eq!(serve_avatar.status(), 200);
+    assert_eq!(serve_avatar.headers()["content-type"], "image/png");
     assert_eq!(serve_avatar.headers()["etag"], r#""avatar-tag-1""#);
     assert_eq!(
         serve_avatar.headers()["cache-control"],
         "private, max-age=0, must-revalidate"
     );
     assert_eq!(serve_avatar.bytes().await.unwrap().as_ref(), PNG_1X1);
+    let check_missing = async |url: &str, name: &str, kind: &str| {
+        let response = app.get_auth(url, &token).send().await.unwrap();
+        assert_eq!(response.status(), 404);
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!("{name} does not have an image of type {kind}")
+        );
+    };
+    for (kind, index) in [("Primary", 1), ("Thumb", 0)] {
+        let url = format!("/Users/{avatar_user_id}/Images/{kind}/{index}");
+        check_missing(&url, &avatar_name, kind).await;
+    }
     let lower = format!("/Users/{avatar_user_id}/Images/primary/0");
     let head = || {
         app.client
@@ -1743,10 +1755,7 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
     tokio::fs::remove_file(&avatar_path).await.unwrap();
     assert_eq!(head().await.unwrap().status(), 404);
     assert_eq!(revalidate().await.unwrap().status(), 404);
-    assert_eq!(
-        app.get_auth(&lower, &token).send().await.unwrap().status(),
-        404
-    );
+    check_missing(&lower, &avatar_name, "primary").await;
     tokio::fs::write(&avatar_path, PNG_1X1).await.unwrap();
     // Delete one slot, keep the external file, then exercise the user cascade.
     assert_eq!(
@@ -1790,6 +1799,9 @@ async fn test_single_bigint_wire_contracts_polymorphic_lookup_and_user_images() 
         .await
         .unwrap();
     assert_eq!(del_user.status(), 204);
+    let deleted = avatar_user_id.simple().to_string();
+    let url = format!("/Users/{deleted}/Images/Primary");
+    check_missing(&url, &deleted, "Primary").await;
     let _ = tokio::fs::remove_file(&avatar_path).await;
     let remaining_user_images: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_images WHERE user_id = $1")
@@ -1838,10 +1850,36 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
         &name,
         unique_tmdb_id(),
         100_000_000,
-        &[(1, 2, "Local aired"), (1, 6, "Local future")],
+        &[(1, 2, "Local aired")],
     )
     .await;
+    // Local episodes may sit directly on a series or under a season. The
+    // parent's index wins over the observed number on a season child.
+    let mut season = crate::common::empty_media_insert("Season 1".into(), "Season", library);
+    season.is_folder = true;
+    season.parent_id = Some(series);
+    season.series_id = Some(series);
+    season.index_number = Some(1);
+    season.path = Some(format!("/media/{name}/Season 1"));
+    let season_id = emby_db::repo::items::insert(&pool, &season).await.unwrap();
+    let mut future = crate::common::empty_media_insert("Local future".into(), "Episode", library);
+    future.parent_id = Some(season_id);
+    future.season_id = Some(season_id);
+    future.series_id = Some(series);
+    future.index_number = Some(6);
+    future.path = Some(format!("/media/{name}/Season 1/E06.mkv"));
+    emby_db::repo::items::insert(&pool, &future).await.unwrap();
     let (user, token, _) = app.create_and_login_user(&pool, &name, false).await;
+    crate::common::set_artwork(
+        &pool,
+        series,
+        &[
+            ("Primary", "series-art"),
+            ("Thumb", "series-thumb"),
+            ("Logo", "series-logo"),
+        ],
+    )
+    .await;
     let now = Utc::now();
     let entries: Vec<_> = (1..=9)
         .map(|number| episode_catalog::RemoteEpisodeCatalogEntry {
@@ -1863,6 +1901,43 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
         .await
         .unwrap();
 
+    let stamps = || {
+        sqlx::query_as::<_, (i32, i64)>(
+            "SELECT episode_number, xmin::text::bigint FROM remote_episode_catalog
+         WHERE series_entity_id=(SELECT entity_id FROM media_versions WHERE id=$1)
+         ORDER BY episode_number",
+        )
+        .bind(series)
+        .fetch_all(&pool)
+    };
+    let before = stamps().await.unwrap();
+    let mut edit = entries.clone();
+    edit.reverse();
+    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
+        .await
+        .unwrap();
+    assert_eq!(stamps().await.unwrap(), before);
+    edit[1].overview = None;
+    edit.remove(0);
+    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
+        .await
+        .unwrap();
+    let after = stamps().await.unwrap();
+    assert_eq!(after.len(), 8);
+    assert_eq!(after[..7], before[..7]);
+    assert_ne!(after[7], before[7]);
+    edit.push(edit[0].clone());
+    assert!(
+        episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &edit)
+            .await
+            .is_err()
+    );
+    assert_eq!(stamps().await.unwrap(), after);
+    episode_catalog::replace_series_catalog(&pool, series, "Tmdb", &entries)
+        .await
+        .unwrap();
+    assert_eq!(stamps().await.unwrap()[..7], before[..7]);
+
     for (kind, expected) in [("Missing", [4, 1, 3]), ("Upcoming", [8, 5, 7])] {
         let url = format!("/Shows/{kind}?ParentId={series}&SortOrder=Descending");
         for (index, number) in expected.into_iter().enumerate() {
@@ -1883,6 +1958,41 @@ async fn virtual_episode_pages_exclude_local_and_undated_entries_before_counting
             assert_eq!(item["ProviderIds"], json!({}));
             assert!(item.get("Id").is_none());
         }
+        for (flags, primary, thumb) in [
+            ("EnableImages=false", false, false),
+            ("ImageTypeLimit=0", false, false),
+            ("EnableImageTypes=Logo", false, false),
+            ("EnableImageTypes=primary", true, false),
+            ("EnableImageTypes=Thumb", false, true),
+            ("EnableImageTypes=Primary,Thumb", true, true),
+        ] {
+            let page = item_response(app.get_auth(
+                &format!("{url}&{flags}&Limit=1&EnableTotalRecordCount=false"),
+                &token,
+            ))
+            .await;
+            assert_eq!(page["TotalRecordCount"], 0);
+            let item = &page["Items"][0];
+            assert_eq!(item["IndexNumber"], expected[0]);
+            assert_eq!(
+                item.get("SeriesPrimaryImageTag"),
+                primary.then(|| json!("series-art")).as_ref()
+            );
+            assert_eq!(
+                item.get("ParentThumbImageTag"),
+                thumb.then(|| json!("series-thumb")).as_ref()
+            );
+            assert_eq!(
+                item.get("ParentThumbItemId"),
+                thumb.then(|| json!(series.to_string())).as_ref()
+            );
+        }
+        let empty = item_response(app.get_auth(
+            &format!("{url}&Limit=0&EnableTotalRecordCount=false"),
+            &token,
+        ))
+        .await;
+        assert_eq!(empty, json!({"Items": [], "TotalRecordCount": 0}));
         for bounds in ["StartIndex=3&Limit=1", "StartIndex=0&Limit=0"] {
             let page = item_response(app.get_auth(&format!("{url}&{bounds}"), &token)).await;
             assert_eq!(page, json!({"Items": [], "TotalRecordCount": 3}));
@@ -1926,15 +2036,25 @@ async fn box_set_pages_apply_compact_search_visibility_and_favorites_before_pagi
         ids[0], ids[1], ids[2]
     );
     for (index, id) in [ids[2], ids[1]].into_iter().enumerate() {
-        let page = item_response(
-            app.get_auth(&format!("{url}&StartIndex={index}&Limit=1"), &token)
+        for show_user_data in [true, false] {
+            let page = item_response(
+                app.get_auth(
+                    &format!("{url}&StartIndex={index}&Limit=1&EnableUserData={show_user_data}"),
+                    &token,
+                )
                 .query(&[("SearchTerm", "三体 黑暗森林")]),
-        )
-        .await;
-        assert_eq!(page["TotalRecordCount"], 2);
-        assert_eq!(page["Items"].as_array().unwrap().len(), 1);
-        assert_eq!(page["Items"][0]["Id"], id.to_string());
-        assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], index == 0);
+            )
+            .await;
+            assert_eq!(page["TotalRecordCount"], 2);
+            assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+            let item = &page["Items"][0];
+            assert_eq!(item["Id"], id.to_string());
+            if show_user_data {
+                assert_eq!(item["UserData"]["IsFavorite"], index == 0);
+            } else {
+                assert!(item.get("UserData").is_none());
+            }
+        }
     }
     let filtered = item_response(app.get_auth(
         &format!("{url}&IsFavorite=true&ListItemIds={series}&Limit=0"),

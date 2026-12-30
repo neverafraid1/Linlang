@@ -5,6 +5,42 @@ use super::{
 };
 use crate::playback_reporting::PlaybackReportingQueue;
 
+#[test]
+fn start_with_only_a_cursor_keeps_the_queue_only_for_a_matching_item() {
+    use serde_json::json;
+    for (item, index, length, preserve) in [
+        ("102", 1, 2, true),
+        ("103", 1, 2, false),
+        ("102", 0, 2, false),
+        ("101", 0, 1, false),
+    ] {
+        let mut caps = json!({"LinlangSessionState": {"PlayQueue": {
+            "ItemIds": ["101", "102"], "PlaylistItemIds": ["first", "second"],
+            "PlaylistIndex": 0, "PlaylistLength": 2
+        }}});
+        let report = PlaybackProgressInfo {
+            item_id: Some(item.into()),
+            playlist_index: Some(index),
+            playlist_length: Some(length),
+            ..Default::default()
+        };
+        PlayerUpdate::from_report(&report, PlaybackReportKind::Start)
+            .unwrap()
+            .apply(&mut caps)
+            .unwrap();
+        let queue = &caps["LinlangSessionState"]["PlayQueue"];
+        assert_eq!(queue["PlaylistLength"], length);
+        assert_eq!(queue["PlaylistIndex"], index);
+        if preserve {
+            assert_eq!(queue["ItemIds"], json!(["101", "102"]));
+            assert_eq!(queue["PlaylistItemIds"][1], "second");
+        } else {
+            assert!(queue["ItemIds"].is_null());
+            assert!(queue["PlaylistItemIds"].is_null());
+        }
+    }
+}
+
 #[tokio::test]
 async fn canonical_playback_source_reuses_the_authorized_version() {
     let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();

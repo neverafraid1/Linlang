@@ -144,8 +144,13 @@ fn root_and_in_memory_pages_preserve_embys_distinct_total_rules() {
     assert_eq!(root_total_record_count(&query, 2, 0, false), 0);
     assert_eq!(root_total_record_count(&query, 2, 0, true), 2);
 
-    let (page, total) =
-        paginate_projected_items(vec![json!({ "Id": "1" }), json!({ "Id": "2" })], 3, Some(1));
+    let (page, total) = requested_page(
+        &HashMap::from([("1".into(), 0), ("2".into(), 1)]),
+        [1, 2],
+        &[],
+        3,
+        Some(1),
+    );
     assert!(page.is_empty());
     assert_eq!(total, 2);
     assert_eq!(paged_total_record_count(&query, total, page.len()), 0);
@@ -411,32 +416,19 @@ fn global_items_ids_reserve_emby_system_roots() {
 
 #[test]
 fn global_root_applies_include_type_before_folder_state() {
-    let mut folders = vec![json!({ "Type": "Folder" })];
-
-    let movie_only: ItemsQuery = serde_urlencoded::from_str("IncludeItemTypes=Movie").unwrap();
-    filter_global_root_items(&mut folders, &movie_only);
-    assert!(folders.is_empty());
-
-    let mut folders = vec![json!({ "Type": "Folder" })];
-    let folder_with_exclusion: ItemsQuery =
-        serde_urlencoded::from_str("IncludeItemTypes=Folder&ExcludeItemTypes=Folder").unwrap();
-    filter_global_root_items(&mut folders, &folder_with_exclusion);
-    assert_eq!(folders.len(), 1);
-
-    let mut folders = vec![json!({ "Type": "Folder" })];
-    let not_folder: ItemsQuery = serde_urlencoded::from_str("IsFolder=false").unwrap();
-    filter_global_root_items(&mut folders, &not_folder);
-    assert!(folders.is_empty());
-
-    let mut folders = vec![json!({ "Type": "Folder" })];
-    let excluded_folder: ItemsQuery =
-        serde_urlencoded::from_str("ExcludeItemTypes=Folder").unwrap();
-    filter_global_root_items(&mut folders, &excluded_folder);
-    assert!(folders.is_empty());
-
-    let page: ItemsQuery = serde_urlencoded::from_str("Limit=1").unwrap();
-    assert_eq!(root_folder_total(4, &page), 4);
-    assert_eq!(root_folder_total(4, &movie_only), 0);
+    for (raw, accepts) in [
+        ("Limit=1", true),
+        ("IsFolder=false", false),
+        ("ExcludeItemTypes=Movie,Folder", false),
+        ("IncludeItemTypes=Movie&IsFolder=true", false),
+        ("IncludeItemTypes=Folder&ExcludeItemTypes=Folder", true),
+        ("IncludeItemTypes=Movie,fOlDeR&IsFolder=false", true),
+        ("IncludeItemTypes=,%20&ExcludeItemTypes=folder", false),
+    ] {
+        let query: ItemsQuery = serde_urlencoded::from_str(raw).unwrap();
+        assert_eq!(root_accepts_folders(&query, false), accepts, "{raw}");
+        assert!(root_accepts_folders(&query, true), "{raw}");
+    }
 }
 
 #[test]
@@ -760,6 +752,12 @@ fn requested_resource_positions_keep_the_first_duplicate() {
     let positions = requested_item_positions_with_virtual_entries(&requested.entries, &[]);
     assert_eq!(positions.get("10"), Some(&0));
     assert_eq!(positions.get("11"), Some(&1));
+    let requested = parse_requested_item_ids(Some("1,12,11,10,11")).unwrap();
+    let roots = [json!({"Id":"1"})];
+    let positions = requested_item_positions_with_virtual_entries(&requested.entries, &roots);
+    let (page, total) = requested_page(&positions, [10, 11, 11], &roots, 1, Some(1));
+    assert_eq!(total, 3);
+    assert_eq!(page.into_iter().collect::<Vec<_>>(), ["11"]);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 use super::*;
 use crate::authentication::{self, LoginDeviceInfo, LoginError, LoginIdentity};
-use crate::sessions::{load_now_playing_items, projection::session_row_to_emby_json};
+use crate::sessions::{
+    additional_user_ids, load_now_playing_items, projection::session_row_to_emby_json,
+};
 
 pub async fn login(
     state: Users,
@@ -46,17 +48,25 @@ pub async fn login(
         } else {
             None
         };
+        let members = additional_user_ids(&row.capabilities).collect::<Vec<_>>();
+        let member_names = match emby_db::repo::users::get_names_by_ids(&state.accounts.db, &members).await {
+            Ok(names) => names.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(%error, "Cannot load additional users at login");
+                std::collections::HashMap::new()
+            }
+        };
         let session = session_row_to_emby_json(
             &state.accounts.server_id,
             row,
             &login.user.name,
+            &member_names,
             login.session.internal_device_id,
             item.as_ref(),
         );
-        let fields = UserFields::Private { subtitle_mode: login.subtitle_mode };
         let image = login.primary_image.map(UserPrimaryImage::from);
         Ok(json!({
-            "User": user_row_to_emby_json(&login.user, &state.accounts.server_id, &fields, image.as_ref()),
+            "User": user_row_to_emby_json(&login.user, &state.accounts.server_id, &login.subtitle_mode, image.as_ref()),
             "SessionInfo": session,
             "AccessToken": login.session.token,
             "ServerId": state.accounts.server_id.clone()

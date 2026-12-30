@@ -89,10 +89,52 @@ async fn insert_missing_user_activity(
                 play_duration_secs: 2,
                 ..update.clone()
             },
-            update,
+            update.clone(),
         ],
     )
     .await?;
+    let row = || {
+        sqlx::query_as::<_, (String, i32, String)>(
+        "SELECT xmin::text, play_duration_secs, playback_method FROM playback_activity WHERE id = $1",
+    ).bind(id).fetch_one(pool)
+    };
+    let saved = row().await?;
+    assert_eq!(saved.1, 3900);
+    update_activity_batch(pool, std::slice::from_ref(&update)).await?;
+    assert_eq!(
+        row().await?,
+        saved,
+        "a duplicate settlement must not rewrite the snapshot"
+    );
+    update_activity_batch(
+        pool,
+        &[ActivityDurationUpdate {
+            updated_at: start + Duration::seconds(100),
+            play_duration_secs: 100,
+            playback_method: Some("DirectPlay".into()),
+            ..update.clone()
+        }],
+    )
+    .await?;
+    assert_eq!(
+        row().await?,
+        saved,
+        "late snapshot must not rewind the completed session"
+    );
+    update_activity_batch(
+        pool,
+        &[ActivityDurationUpdate {
+            playback_method: Some("DirectStream".into()),
+            ..update.clone()
+        }],
+    )
+    .await?;
+    assert_eq!(
+        row().await?.2,
+        "DirectStream",
+        "method changes at the same instant still apply"
+    );
+    update_activity_batch(pool, &[update]).await?;
     // A different foreign key error must propagate, even if retrying with NULL
     // would succeed. This isolated database is dedicated to this case.
     let user = users::insert(pool, "Constrained", "", &json!({}), &json!({})).await?;
@@ -183,11 +225,35 @@ async fn import_episode(pool: &PgPool, start: DateTime<Utc>) -> Result<(Uuid, i6
     let short = imported.clone();
     imported.item_id = Some(episodes[0]);
     imported.play_duration_secs = 600;
-    let second = insert_imported_activities_batch(pool, &[imported, short]).await?;
+    let second = insert_imported_activities_batch(pool, &[imported.clone(), short.clone()]).await?;
     assert_eq!(
         (second.inserted, second.updated, second.conflict_skipped),
         (0, 1, 0)
     );
+    let version = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM playback_activity WHERE source_import_key = 'source:episode'",
+        )
+        .fetch_one(pool)
+    };
+    let before = version().await?;
+    for snapshot in [imported, short] {
+        let repeated = insert_imported_activities_batch(pool, &[snapshot]).await?;
+        assert_eq!(
+            (
+                repeated.inserted,
+                repeated.updated,
+                repeated.unchanged,
+                repeated.conflict_skipped
+            ),
+            (0, 0, 1, 0)
+        );
+        assert_eq!(
+            version().await?,
+            before,
+            "same or shorter history is already represented"
+        );
+    }
     assert_eq!(
         insert_imported_activities_batch(pool, &[conflict])
             .await?

@@ -577,6 +577,9 @@ async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution(
         let path = format!("/Videos/{id}/stream?static=true");
         assert_redirect(f.request(Method::GET, &path, &f.viewer, WAN)).await;
         assert_eq!(f.admin_get(CONFIG).await["CacheEntryCount"], 1);
+        let unchanged = f.configure(json!({"Enabled": true})).await;
+        assert_eq!(unchanged["CacheEntryCount"], 1);
+        assert_redirect(f.request(Method::GET, &path, &f.viewer, WAN)).await;
         assert_eq!(f.resolver.count(), 1);
         let result = json_ok(
             f.request(Method::POST, TEST, &f.admin, WAN)
@@ -600,7 +603,7 @@ async fn real_item_test_bypasses_cache_and_clear_forces_fresh_remote_resolution(
         assert_eq!(f.resolver.count(), 3);
         assert_eq!(f.admin_get(PREFETCH).await["DirectPaths"], 0);
         let logs = f.admin_get(LOGS).await;
-        assert_eq!(logs.as_array().unwrap().len(), 2);
+        assert_eq!(logs.as_array().unwrap().len(), 3);
         assert_redacted(&logs);
 
         // Stopping a remote STRM must not clear a local marker in the same session.

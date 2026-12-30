@@ -6,15 +6,17 @@ pub(super) fn build_hls_master_playlist(
     video_transcoding_enabled: bool,
     q: &StreamQuery,
 ) -> String {
+    let video = selected_stream(&row.media_streams, "Video", q.video_stream_index);
     let bandwidth = q
         .video_bit_rate
         .map(u64::from)
-        .unwrap_or_else(|| hls_bandwidth(row));
+        .unwrap_or_else(|| hls_bandwidth(row, video));
     let average_bandwidth = (bandwidth as f64 * 0.85).round() as u64;
-    let (width, height) = hls_resolution(row).unwrap_or((1920, 1080));
-    let frame_rate = hls_frame_rate(row).unwrap_or(24.0);
+    let (width, height) = hls_resolution(row, video).unwrap_or((1920, 1080));
+    let frame_rate = hls_frame_rate(row, video).unwrap_or(24.0);
     let direct_stream_attributes = if !video_transcoding_enabled {
-        hls_direct_stream_attributes(row)
+        let audio = selected_stream(&row.media_streams, "Audio", q.audio_stream_index);
+        hls_direct_stream_attributes(video, audio)
     } else {
         Default::default()
     };
@@ -90,30 +92,20 @@ pub(super) fn hls_media_playlist_url(
     format!("main.m3u8?{}", query_parts.join("&"))
 }
 
-/// Emby advertises source codec capabilities in the HLS master only when the
-/// user's policy disallows video transcoding. Clients use this to decide if
-/// direct HLS is possible before requesting the media playlist.
-fn hls_direct_stream_attributes(row: &emby_app::delivery::DeliverySource) -> String {
-    hls_direct_stream_attributes_for_streams(&row.media_streams)
+// FFmpeg maps an explicit index by its absolute stream number, not its
+// ordinal among tracks of the same type. Never advertise a different track.
+fn selected_stream<'a>(streams: &'a Value, kind: &str, index: Option<i32>) -> Option<&'a Value> {
+    streams.as_array()?.iter().find(|stream| {
+        stream
+            .get("Type")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.eq_ignore_ascii_case(kind))
+            && index
+                .is_none_or(|i| stream.get("Index").and_then(Value::as_i64) == Some(i64::from(i)))
+    })
 }
 
-fn streams_of_type<'a>(media_streams: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
-    media_streams
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(move |stream| {
-            stream
-                .get("Type")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value.eq_ignore_ascii_case(kind))
-        })
-}
-
-pub(super) fn hls_direct_stream_attributes_for_streams(media_streams: &Value) -> String {
-    let video = streams_of_type(media_streams, "Video").next();
-    let audio = streams_of_type(media_streams, "Audio").next();
-
+fn hls_direct_stream_attributes(video: Option<&Value>, audio: Option<&Value>) -> String {
     let mut attributes = String::new();
     if video
         .and_then(|stream| stream.get("ColorTransfer"))
@@ -182,10 +174,10 @@ fn hls_audio_codec(stream: &Value) -> Option<&'static str> {
     (codec.eq_ignore_ascii_case("aac") && profile.eq_ignore_ascii_case("LC")).then_some("mp4a.40.2")
 }
 
-fn hls_bandwidth(row: &emby_app::delivery::DeliverySource) -> u64 {
-    let stream_bitrate = streams_of_type(&row.media_streams, "Video")
-        .find_map(|stream| stream.get("BitRate").and_then(Value::as_u64));
-    stream_bitrate
+fn hls_bandwidth(row: &emby_app::delivery::DeliverySource, video: Option<&Value>) -> u64 {
+    video
+        .and_then(|stream| stream.get("BitRate")?.as_u64())
+        .filter(|&rate| rate > 0)
         .or_else(|| {
             let size = row.size? as f64;
             let duration = row.run_time_ticks? as f64 / 10_000_000.0;
@@ -195,27 +187,25 @@ fn hls_bandwidth(row: &emby_app::delivery::DeliverySource) -> u64 {
         .max(64_000)
 }
 
-fn hls_resolution(row: &emby_app::delivery::DeliverySource) -> Option<(i32, i32)> {
-    match (row.width, row.height) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
-        _ => streams_of_type(&row.media_streams, "Video").find_map(|stream| {
+fn hls_resolution(
+    row: &emby_app::delivery::DeliverySource,
+    video: Option<&Value>,
+) -> Option<(i32, i32)> {
+    video
+        .and_then(|stream| {
             let width = i32::try_from(stream.get("Width")?.as_i64()?).ok()?;
             let height = i32::try_from(stream.get("Height")?.as_i64()?).ok()?;
             (width > 0 && height > 0).then_some((width, height))
-        }),
-    }
+        })
+        .or_else(|| row.width.zip(row.height).filter(|&(w, h)| w > 0 && h > 0))
 }
 
-fn hls_frame_rate(row: &emby_app::delivery::DeliverySource) -> Option<f32> {
-    row.average_frame_rate.filter(|fps| *fps > 0.0).or_else(|| {
-        streams_of_type(&row.media_streams, "Video").find_map(|stream| {
-            stream
-                .get("AverageFrameRate")
-                .and_then(Value::as_f64)
-                .filter(|fps| *fps > 0.0)
-                .map(|fps| fps as f32)
-        })
-    })
+fn hls_frame_rate(row: &emby_app::delivery::DeliverySource, video: Option<&Value>) -> Option<f32> {
+    video
+        .and_then(|stream| stream.get("AverageFrameRate")?.as_f64())
+        .filter(|fps| *fps > 0.0)
+        .map(|fps| fps as f32)
+        .or_else(|| row.average_frame_rate.filter(|fps| *fps > 0.0))
 }
 
 pub(super) fn rewrite_hls_playlist_urls(

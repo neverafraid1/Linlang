@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
 use crate::browse::access::{
-    UserAccessContext, parse_emby_query_user_id, require_admin, require_item_access,
+    UserAccessContext, parse_emby_query_user_id, require_admin,
     require_item_row_access_with_context,
 };
 use crate::browse::{
@@ -41,7 +41,6 @@ use emby_db::repo::{
     episode_catalog::{VirtualEpisode, VirtualEpisodeKind},
     items::ItemQuery,
 };
-use emby_dto::{base_item::BaseItemDto, enums::LocationType};
 
 #[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
@@ -127,6 +126,24 @@ impl BrowseQuery {
     }
 }
 
+async fn visible_source(
+    state: &Browse,
+    user_id: Uuid,
+    uid: i64,
+) -> AppResult<(UserAccessContext, emby_db::models::MediaItemRow)> {
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let source_fields = emby_db::repo::items::MediaItemFields {
+        images: false,
+        tags: access.tag_visibility_policy.is_some(),
+        ..emby_db::repo::items::MediaItemFields::BASIC
+    };
+    let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, source_fields)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
+    require_item_row_access_with_context(state.catalog_access(), &access, &item).await?;
+    Ok((access, item))
+}
+
 /// GET /Videos/{id}/AdditionalParts — 多段视频兼容入口。
 pub async fn get_video_additional_parts(
     state: Browse,
@@ -135,7 +152,7 @@ pub async fn get_video_additional_parts(
     q: BrowseQuery,
 ) -> AppResult<Value> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let item = require_item_access(state.catalog_access(), auth.user_id, uid).await?;
+    let (access, item) = visible_source(&state, auth.user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
         return Ok(empty_items_value());
     };
@@ -144,45 +161,35 @@ pub async fn get_video_additional_parts(
     };
     let Some(parent_dir) = std::path::Path::new(item_path)
         .parent()
-        .map(|p| p.to_string_lossy().to_string())
+        .and_then(std::path::Path::to_str)
         .filter(|p| !p.is_empty())
     else {
         return Ok(empty_items_value());
     };
-    let sibling_paths = emby_db::repo::items::list_library_paths_under_prefix(
+    let sibling_paths = emby_db::repo::items::list_scoped_physical_paths_after(
         &state.db,
         item.library_id,
-        &parent_dir,
+        &[parent_dir],
+        None,
         1_000,
     )
     .await?;
-    let matching_paths: Vec<String> = sibling_paths
+    let sibling_number = |id: i64, path: &str| {
+        if id == item.id || path == item_path {
+            return None;
+        }
+        let info = multipart_info(path)?;
+        (info.dir_key == current_part.dir_key && info.base_key == current_part.base_key)
+            .then_some(info.part_number)
+    };
+    let matching_ids: Vec<_> = sibling_paths
         .into_iter()
-        .filter(|sibling_path| {
-            sibling_path != item_path
-                && multipart_info(sibling_path).is_some_and(|info| {
-                    info.dir_key == current_part.dir_key && info.base_key == current_part.base_key
-                })
-        })
+        .filter_map(|(id, path)| sibling_number(id, &path).map(|_| id))
         .collect();
-    if matching_paths.is_empty() {
-        return Ok(empty_items_value());
-    }
-    let matching_ids: Vec<i64> = emby_db::repo::items::get_scanner_items_by_paths(
-        &state.db,
-        item.library_id,
-        &matching_paths,
-    )
-    .await?
-    .into_iter()
-    .map(|row| row.id)
-    .filter(|id| *id != item.id)
-    .collect();
     if matching_ids.is_empty() {
         return Ok(empty_items_value());
     }
 
-    let access = UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
     let mut query = ItemQuery {
         library_id: Some(item.library_id),
         item_type: Some(item.r#type.clone()),
@@ -190,10 +197,10 @@ pub async fn get_video_additional_parts(
         sort_by: Some("SortName".into()),
         sort_order: Some("Ascending".into()),
         limit: Some(100),
+        skip_total_count: true,
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    query.library_ids = None;
     query.fields = q
         .list_options(ItemProjection::Browse, false)
         .media_fields(Some(&query));
@@ -202,12 +209,9 @@ pub async fn get_video_additional_parts(
         .items
         .into_iter()
         .filter_map(|row| {
-            if row.id == item.id {
-                return None;
-            }
-            let info = row.path.as_deref().and_then(multipart_info)?;
-            (info.dir_key == current_part.dir_key && info.base_key == current_part.base_key)
-                .then_some((info.part_number, row))
+            // A file may have been renamed since the directory lookup.
+            let number = sibling_number(row.id, row.path.as_deref()?)?;
+            Some((number, row))
         })
         .collect::<Vec<_>>();
     part_rows.sort_by_key(|(part_number, _)| *part_number);
@@ -237,7 +241,6 @@ pub async fn get_video_additional_parts(
 struct MultipartInfo {
     dir_key: String,
     base_key: String,
-    base_name: String,
     part_number: i32,
 }
 
@@ -256,8 +259,7 @@ fn multipart_info(path: &str) -> Option<MultipartInfo> {
     let matched = captures.get(0)?;
     let part_number = captures.name("num")?.as_str().parse::<i32>().ok()?;
     let base_name = stem[..matched.start()]
-        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '_' | '-' | '[' | '('))
-        .to_string();
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '_' | '-' | '[' | '('));
     if base_name.is_empty() {
         return None;
     }
@@ -267,8 +269,7 @@ fn multipart_info(path: &str) -> Option<MultipartInfo> {
         .unwrap_or_default();
     Some(MultipartInfo {
         dir_key,
-        base_key: normalize_multipart_key(&base_name),
-        base_name,
+        base_key: normalize_multipart_key(base_name),
         part_number,
     })
 }
@@ -331,17 +332,7 @@ pub async fn get_similar_items(
         }
     };
 
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
-    let source_fields = emby_db::repo::items::MediaItemFields {
-        images: false,
-        tags: access.tag_visibility_policy.is_some(),
-        ..emby_db::repo::items::MediaItemFields::BASIC
-    };
-    let item = emby_db::repo::items::get_by_id_projected(&state.db, uid, source_fields)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("Item {uid} not found")))?;
-    require_item_row_access_with_context(state.catalog_access(), &access, &item).await?;
-
+    let (access, item) = visible_source(&state, user_id, uid).await?;
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     // The source is checked on every request. Read the projected matches and current user data together.
     let options = q.list_options(ItemProjection::Browse, true);
@@ -360,7 +351,7 @@ pub async fn get_similar_items(
     let items = options
         .finalize_rows(&state, rows, user_id, &[], &access, None)
         .await?;
-    let total = items.len() as i32;
+    let total = browse_total_record_count(&q, items.len() as i32);
     Ok(json!({
         "Items": items,
         "TotalRecordCount": total

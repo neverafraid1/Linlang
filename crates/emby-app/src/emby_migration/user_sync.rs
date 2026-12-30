@@ -114,7 +114,8 @@ impl<'a> UserSyncProgress<'a> {
     }
 
     fn record_playback_batch(&mut self, batch: &ImportPlaybackHistoryResult) {
-        self.record_imported(batch.inserted + batch.updated);
+        // The import summary counts every successfully reconciled source row.
+        self.record_imported(batch.inserted + batch.updated + batch.unchanged);
         self.record_skipped(batch.conflict_skipped);
     }
 
@@ -293,16 +294,14 @@ pub(super) async fn sync_user_data_for_user(
         idx = end;
     }
 
-    sync_favorite_collections(
-        state,
-        source,
-        user,
-        source_server_id,
-        import_cache,
-        cancel_rx,
-        stats,
-    )
-    .await
+    let result =
+        sync_favorite_collections(state, source, user, source_server_id, cancel_rx, stats).await;
+    // A later collection batch can fail or be cancelled after earlier commits.
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(user.target_user_id)
+        .await;
+    result
 }
 
 async fn sync_favorite_collections(
@@ -310,42 +309,29 @@ async fn sync_favorite_collections(
     source: &SourceEmby,
     user: &ResolvedMigrationUser,
     source_server_id: &str,
-    import_cache: &MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
-    // Separate BoxSet favorite query (safe against mixed-type Emby/Linlang query semantics).
+    // Emby and Linlang apply different filters to mixed media and BoxSet requests.
     let favorites = source.user_favorite_boxset_ids(&user.source_user_id);
-    let Some(boxset_res) = until_cancelled(cancel_rx, favorites).await else {
-        state
-            .media_cache
-            .invalidate_user_media_read_cache(user.target_user_id)
-            .await;
+    let Some(result) = until_cancelled(cancel_rx, favorites).await else {
         return Ok(());
     };
-    match boxset_res {
-        Ok(boxset_ids) => {
-            for source_boxset_id in boxset_ids {
-                let target_collection_id = if let Some(&cid) = import_cache
-                    .source_collection_targets
-                    .get(&source_boxset_id)
-                {
-                    Some(cid)
-                } else {
-                    collections::id_by_source_identity(
-                        &state.db,
-                        source_server_id,
-                        &source_boxset_id,
-                    )
-                    .await?
-                };
-                if let Some(collection_id) = target_collection_id {
-                    collections::set_favorite(&state.db, user.target_user_id, collection_id, true)
-                        .await?;
-                    stats.record_imported(1);
-                } else {
-                    stats.record_skipped(1);
+    match result {
+        Ok(ids) => {
+            for batch in ids.chunks(USER_DATA_BATCH_SIZE) {
+                if is_cancelled(cancel_rx) {
+                    break;
                 }
+                let matched = collections::import_favorites(
+                    &state.db,
+                    user.target_user_id,
+                    source_server_id,
+                    batch,
+                )
+                .await?;
+                stats.record_imported(matched);
+                stats.record_skipped(batch.len() - matched);
             }
         }
         Err(error) => {
@@ -358,10 +344,6 @@ async fn sync_favorite_collections(
         }
     }
 
-    state
-        .media_cache
-        .invalidate_user_media_read_cache(user.target_user_id)
-        .await;
     Ok(())
 }
 
@@ -832,7 +814,8 @@ mod tests {
                 UserSyncProgress::new(&mut progress, UserSyncStage::PlaybackHistory, "Ada");
             stats.record_playback_batch(&ImportPlaybackHistoryResult {
                 inserted: 3,
-                updated: 2,
+                updated: 1,
+                unchanged: 1,
                 conflict_skipped: 1,
             });
             let _ = shutdown.send_replace(Some(CancelReason::ServerShutdown));

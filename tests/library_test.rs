@@ -4,6 +4,58 @@ use crate::common::{TestApp, test_pool, test_pool_with_size};
 
 // ── LibraryService ────────────────────────────────────────────────────────────
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn probe_only_waits_for_technical_data_and_rejects_an_unreadable_locked_movie()
+-> anyhow::Result<()> {
+    use crate::common::{empty_media_insert, insert_test_library};
+    use emby_db::repo::items;
+
+    let app = TestApp::spawn().await;
+    let pool = test_pool().await;
+    let name = format!("probe-only-{}", uuid::Uuid::new_v4().simple());
+    let (uid, token, _) = app.create_and_login_user(&pool, &name, true).await;
+    let lib = insert_test_library(&pool, &name, "movies").await;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clip.wav");
+    // 80 silent 16-bit mono samples at 8 kHz, with no external tool dependency.
+    let mut wav = b"RIFF\xc4\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\xa0\0\0\0".to_vec();
+    wav.resize(204, 0);
+    std::fs::write(&path, wav)?;
+    std::fs::write(
+        path.with_extension("nfo"),
+        "<movie><title>Do not scrape</title><plot>Imported</plot></movie>",
+    )?;
+    let mut movie = empty_media_insert(name.clone(), "Movie", lib);
+    movie.path = Some(path.to_string_lossy().into_owned());
+    let id = items::insert(&pool, &movie).await?;
+    let url = format!("/Items/{id}/Refresh?ProbeOnly=true");
+    let response = app.post_auth(&url, &token).send().await?;
+    assert_eq!(response.status(), 204);
+    let current = items::get_by_id(&pool, id).await?.unwrap();
+    assert_eq!(current.name, name);
+    assert_eq!(current.overview, None);
+    assert_eq!(current.media_streams[0]["Type"], "Audio");
+    assert_eq!(current.size, Some(204));
+
+    std::fs::remove_file(path)?;
+    sqlx::query("UPDATE media_entities SET is_locked=true WHERE id=$1")
+        .bind(current.entity_id)
+        .execute(&pool)
+        .await?;
+    let response = app.post_auth(&url, &token).send().await?;
+    assert_eq!(response.status(), 502);
+    let body = response.json::<serde_json::Value>().await?;
+    assert!(body["message"].as_str().unwrap().contains("探测失败"));
+    assert!(!body.to_string().contains("clip.wav"));
+    let after = items::get_by_id(&pool, id).await?.unwrap();
+    assert_eq!(after.media_streams, current.media_streams);
+    assert_eq!(after.date_modified, current.date_modified);
+    emby_db::repo::libraries::delete(&pool, lib).await?;
+    emby_db::repo::users::delete(&pool, uid).await?;
+    Ok(())
+}
+
 /// POST /Library/Refresh — 需要管理员认证
 #[tokio::test]
 #[ignore = "需要 PostgreSQL（运行时加 --include-ignored）"]
@@ -127,6 +179,47 @@ async fn test_rename_virtual_folder_requires_auth() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
+
+    let pool = &app.state.db;
+    let name = format!("rename-{}", uuid::Uuid::new_v4().simple());
+    let (user, token, _) = app.create_and_login_user(pool, &name, true).await;
+    let id = crate::common::insert_test_library(pool, &name, "movies").await;
+    let rename = || {
+        app.post_auth("/Library/VirtualFolders/Name", &token)
+            .json(&serde_json::json!({"Id":id, "NewName":"Renamed"}))
+            .send()
+    };
+    let stamp = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM libraries WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+    };
+    let initial = stamp().await.unwrap();
+    assert_eq!(rename().await.unwrap().status(), 204);
+    let renamed = stamp().await.unwrap();
+    assert_ne!(initial, renamed);
+    let epoch = app.state.media_cache.media_read_cache_epoch();
+    assert_eq!(rename().await.unwrap().status(), 204);
+    assert_eq!(stamp().await.unwrap(), renamed);
+    assert_eq!(app.state.media_cache.media_read_cache_epoch(), epoch);
+    let lib = emby_db::repo::libraries::get_by_id(pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lib.name, "Renamed");
+    let rewritten = emby_db::repo::libraries::update(
+        pool,
+        id,
+        Some(&lib.name),
+        Some(&lib.paths),
+        Some(&lib.options),
+    )
+    .await
+    .unwrap();
+    assert!(!rewritten);
+    assert_eq!(stamp().await.unwrap(), renamed);
+    emby_db::repo::libraries::delete(pool, id).await.unwrap();
+    emby_db::repo::users::delete(pool, user).await.unwrap();
 }
 
 /// POST /Library/VirtualFolders/Paths — 需要管理员认证

@@ -1106,6 +1106,18 @@ async fn parental_rating_and_tag_policies_enforced_across_counts_persons_playlis
         items[0]["PlaylistItemId"].as_str().unwrap(),
         items[1]["PlaylistItemId"].as_str().unwrap()
     );
+    let projected = load_playlist("&Fields=Tags&EnableImages=false&EnableUserData=false").await;
+    let projected_items = projected["Items"].as_array().unwrap();
+    assert_eq!(projected_items.len(), 2);
+    for (entry, original) in projected_items.iter().zip(items) {
+        assert_eq!(entry["PlaylistItemId"], original["PlaylistItemId"]);
+        assert_eq!(entry["RunTimeTicks"], 120_000_000);
+        assert_eq!(entry["Container"], "mkv");
+        assert_eq!(entry["Tags"], json!(["SafeTag"]));
+        for key in ["ImageTags", "UserData", "People"] {
+            assert!(entry.get(key).is_none(), "unexpected {key}");
+        }
+    }
 
     // 4. Browse hides fully blocked collections. Among visible collections,
     // only the viewer's own collection allows membership changes.

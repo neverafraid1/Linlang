@@ -1,6 +1,6 @@
 //! A single owner for admin requests, first sync and scheduled runs.
 use super::*;
-use emby_catalog::library_admin::{DeletedLibrary, LibraryAdminService, validate_source_libraries};
+use emby_catalog::library_admin::DeletedLibrary;
 use emby_core::state::MediaResourceKind;
 use emby_db::repo::external_lists::{NewExternalList, UpdateExternalList};
 
@@ -42,6 +42,10 @@ pub enum ListAction<'a> {
     },
     Sync {
         id: i64,
+    },
+    SyncDue {
+        id: i64,
+        at: chrono::DateTime<Utc>,
         cancel: Option<&'a watch::Receiver<bool>>,
     },
 }
@@ -67,17 +71,13 @@ impl From<ExternalListRow> for ListOutcome {
     }
 }
 
-/// A deleted list returns its last snapshot. Only explicit cancellation returns None.
+/// A deleted list returns its last snapshot. A skipped or cancelled scheduled
+/// sync returns None without publishing any changes.
 pub async fn execute(
     state: &LibraryAdmin,
     action: ListAction<'_>,
 ) -> AppResult<Option<ListOutcome>> {
     use ListAction::*;
-    if let Create { input, .. } | Update { input, .. } = &action
-        && let Some(ids) = input.source_library_ids.as_deref()
-    {
-        validate_source_libraries(&state.db, ids).await?;
-    }
     let id = match &action {
         Create {
             input,
@@ -92,36 +92,51 @@ pub async fn execute(
             }
             created.id
         }
-        RenameLibrary { id, .. } | Delete { id, .. } | Sync { id, .. } | Update { id, .. } => *id,
+        RenameLibrary { id, .. }
+        | Delete { id, .. }
+        | Sync { id }
+        | SyncDue { id, .. }
+        | Update { id, .. } => *id,
     };
     let _guard = sync_lock_for_list(id).lock_owned().await;
-    if let Sync { cancel, .. } = &action
-        && is_cancelled(*cancel)
-    {
-        return Ok(None);
-    }
-    let current = load(state, id).await?;
+    // A previous list or a manual request may have occupied the worker since
+    // the candidate IDs were read. Recheck using the same batch cutoff.
+    let current = if let SyncDue { at, cancel, .. } = &action {
+        if is_cancelled(*cancel) {
+            return Ok(None);
+        }
+        let Some(current) = external_lists::get_if_due(&state.db, id, *at).await? else {
+            return Ok(None);
+        };
+        current
+    } else {
+        load(state, id).await?
+    };
     match action {
         Update {
             input, overview, ..
         } => {
             let updated = update(state, &current, &input, overview).await?;
-            invalidate_targets(state).await;
+            if updated != current {
+                state.invalidate_all_visible_library_ids().await;
+            }
             Ok(Some(updated.into()))
         }
         RenameLibrary {
             library_id, name, ..
         } => {
             let row = external_lists::rename_library(&state.db, id, library_id, name).await?;
-            state.media_cache.invalidate_media_read_cache().await;
-            state.indexing.notify_library_watchers();
+            if row != current {
+                state.media_cache.invalidate_media_read_cache().await;
+            }
             Ok(Some(row.into()))
         }
         Delete { delete_target, .. } => {
             remove(state, id, delete_target).await?;
             Ok(Some(current.into()))
         }
-        Sync { cancel, .. } => sync::run_locked(state, &current, cancel).await,
+        SyncDue { cancel, .. } => sync::run_locked(state, &current, cancel).await,
+        Sync { .. } => sync::run_locked(state, &current, None).await,
         Create { .. } => match sync::run_locked(state, &current, None).await {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
@@ -131,10 +146,6 @@ pub async fn execute(
             }
         },
     }
-}
-
-async fn invalidate_targets(state: &LibraryAdmin) {
-    state.invalidate_all_visible_library_ids().await;
 }
 
 async fn create(
@@ -171,13 +182,11 @@ async fn create(
         .await?;
         (row, id, MediaResourceKind::Collection)
     } else {
-        let (row, id) = LibraryAdminService::new(&state.db)
-            .create_managed_library(&new_list)
-            .await?;
+        let (row, id) = external_lists::insert_with_library(&state.db, &new_list).await?;
         (row, id, MediaResourceKind::Library)
     };
     state.media_cache.cache_media_resource_kind(id, kind);
-    invalidate_targets(state).await;
+    state.invalidate_all_visible_library_ids().await;
     Ok(list)
 }
 
@@ -211,7 +220,7 @@ async fn update(
     } else {
         None
     };
-    let updated = emby_db::repo::external_lists::update_and_reset_if_source_changed(
+    let updated = external_lists::update_and_reset_if_source_changed(
         &state.db,
         existing,
         &UpdateExternalList {
@@ -239,8 +248,7 @@ async fn update(
 }
 
 async fn remove(state: &LibraryAdmin, list_id: i64, delete_target: bool) -> AppResult<()> {
-    let deleted = LibraryAdminService::new(&state.db)
-        .remove_external_list(list_id, delete_target)
+    let deleted = external_lists::delete_with_targets(&state.db, list_id, delete_target)
         .await?
         .ok_or_else(|| missing(list_id))?;
 
@@ -249,7 +257,7 @@ async fn remove(state: &LibraryAdmin, list_id: i64, delete_target: bool) -> AppR
             .library_removed(DeletedLibrary { id, image_paths })
             .await;
     } else {
-        invalidate_targets(state).await;
+        state.invalidate_all_visible_library_ids().await;
     }
     if let Some(col_id) = deleted.removed_collection_id {
         state.media_cache.invalidate_media_resource_kind(col_id);

@@ -386,6 +386,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         {"Name":shared_actor, "Id": other_key, "Type":"Actor"},
         {"Name":shared_actor, "Id": other_key, "Type":"Director"}
     ]);
+    source.genres = json!(["Drama"]);
     let movie_a1 = emby_db::repo::items::insert(&pool, &source).await.unwrap();
     let mut other = insert_movie(
         lib_a,
@@ -394,6 +395,8 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     );
     // The second person has no other acting credit but directed another movie.
     other.people = json!([{"Name":shared_actor, "Id": other_key, "Type":"Director"}]);
+    other.genres = json!(["Drama"]);
+    other.overview = Some("Requested overview".into());
     let other_movie = emby_db::repo::items::insert(&pool, &other).await.unwrap();
     let movie_a2 = emby_db::repo::items::insert(
         &pool,
@@ -436,6 +439,54 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .unwrap()
         .unwrap();
 
+    // A virtual library only contains the two dramas in A. The unscoped
+    // second actor film in the same physical library must stay out.
+    let virtual_library: Value = app
+        .post_auth("/Linlang/VirtualLibraries", &token)
+        .json(&json!({
+            "Name": format!("Drama-{suffix}"),
+            "CollectionType": "movies",
+            "Config": { "SourceLibraryIds": [lib_a.to_string()], "Genres": ["Drama"] }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let virtual_id = virtual_library["Id"]
+        .as_str()
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let recommendations = async || {
+        app.get_auth(
+            &format!(
+                "/Movies/Recommendations?ParentId={virtual_id}&Fields=Overview&EnableImages=false"
+            ),
+            &token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    let cold = recommendations().await;
+    let cold_groups = cold.as_array().unwrap();
+    assert_eq!(cold_groups.len(), 1, "{cold}");
+    let cold_items = cold_groups[0]["Items"].as_array().unwrap();
+    assert_eq!(cold_items.len(), 1);
+    assert!(
+        [movie_a1.to_string(), other_movie.to_string()]
+            .contains(&cold_items[0]["Id"].as_str().unwrap().to_owned())
+    );
+
     // Mark movie_a1 as played so it becomes a recommendation source
     let played_resp = app
         .post(&format!(
@@ -448,6 +499,14 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .await
         .unwrap();
     assert_eq!(played_resp.status(), 200);
+
+    let warm = recommendations().await;
+    assert_eq!(warm.as_array().unwrap().len(), 1, "{warm}");
+    assert_eq!(warm[0]["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(warm[0]["Items"][0]["Id"], other_movie.to_string());
+    assert_eq!(warm[0]["Items"][0]["Overview"], "Requested overview");
+    assert!(warm[0]["Items"][0].get("People").is_none());
+    assert!(warm[0]["Items"][0].get("ImageTags").is_none());
 
     // 1. GET /Movies/Recommendations?ParentId={lib_a} must only return Lib A items (never Lib B)
     let rec_resp = app
@@ -771,6 +830,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     let _ = emby_db::repo::collections::delete(&pool, col_id).await;
+    let _ = emby_db::repo::libraries::delete(&pool, virtual_id).await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_a).await;
     let _ = emby_db::repo::libraries::delete(&pool, lib_b).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;

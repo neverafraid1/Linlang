@@ -530,7 +530,7 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
             date_created: Utc::now(),
             production_year: Some(2021),
             community_rating: Some(8.5),
-            media_sources: json!([]),
+            media_sources: json!([{"RunTimeTicks": 222}]),
             media_streams: json!([]),
             genres: json!([]),
             studios: json!([]),
@@ -570,6 +570,9 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
     for bad in [
         json!({"Tags":["visible", 4]}),
         json!({"Genres":{}}),
+        json!({"Studios":[{"Name":"Real"}, {"Name":" "}]}),
+        json!({"ExternalUrls":[{"Url":"https://example.org"}, false]}),
+        json!({"RemoteTrailers":[{"Url":123}]}),
         json!({"ProductionYear":"2024"}),
         json!({"CommunityRating": 11}),
         json!({"ProviderIds":[]}),
@@ -582,7 +585,20 @@ async fn manual_metadata_edits_preserve_omissions_and_replace_provider_bindings(
         let response = edit(patch.clone()).await.unwrap();
         assert_eq!(response.status(), 400, "{patch}");
     }
+    assert_eq!(edit(json!({"Name":"  "})).await.unwrap().status(), 400);
+    let version_xmin = || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM media_versions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+    };
+    let initial = version_xmin().await.unwrap();
+    assert_eq!(
+        edit(json!({"RunTimeTicks":111})).await.unwrap().status(),
+        204
+    );
+    assert_eq!(version_xmin().await.unwrap(), initial);
     let unchanged = items::get_by_id(&pool, id).await.unwrap().unwrap();
+    assert_eq!(unchanged.run_time_ticks, Some(222));
     assert_eq!(unchanged.name, before.name);
     assert_eq!(unchanged.provider_ids, before.provider_ids);
     assert_eq!(unchanged.date_modified, before.date_modified);

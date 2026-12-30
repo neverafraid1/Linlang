@@ -16,6 +16,19 @@ use sea_orm::{
 };
 use sqlx::PgPool;
 
+/// Compare only the business columns, before appending date_modified.
+/// NULL and an explicit clear are equal when the column is already NULL.
+pub(crate) fn require_changed_fields(update: &mut sea_orm::sea_query::UpdateStatement) {
+    let mut changed = sea_orm::Condition::any();
+    for (column, value) in update.get_values() {
+        changed = changed.add(Expr::cust_with_exprs(
+            "$1 IS DISTINCT FROM $2",
+            [Expr::col(column.clone()), value.as_ref().clone()],
+        ));
+    }
+    update.cond_where(changed);
+}
+
 /// Match SQLx binary timestamptz precision before JSONB serialization.
 /// PostgreSQL rounds extra fractional digits when parsing timestamp text.
 pub(crate) fn truncate_to_micros(dt: DateTime<Utc>) -> DateTime<Utc> {

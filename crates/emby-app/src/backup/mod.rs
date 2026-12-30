@@ -362,6 +362,7 @@ pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
     let config = &state.config;
     let params = PgConnectionParams::parse(&config.database_url)?;
     let backups = ensure_backup_directory(state).await?;
+    check_backup_roots(config, &backups).await?;
     let name = new_backup_name("linlang");
     let archive = backups.join(&name);
     let temporary_archive = backups.join(format!(".{name}.part"));
@@ -458,9 +459,11 @@ async fn restore_backup(
     restart: &mut bool,
 ) -> AppResult<()> {
     *restart = false;
+    check_interrupted_restore(&state.config).await?;
     let params = PgConnectionParams::parse(&state.config.database_url)?;
     state.set_message("Validating backup archive");
     let backups = backups_dir(state);
+    check_backup_roots(&state.config, &backups).await?;
     let staging = StagingDirectory::create(&backups, "restore").await?;
     let result = async {
         extract_archive(archive, &staging.path)

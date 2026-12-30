@@ -183,7 +183,7 @@ fn deduplicate_imports(
 
 #[derive(FromQueryResult)]
 struct ImportOutcome {
-    inserted: bool,
+    inserted: Option<bool>,
 }
 
 /// Upsert imported history monotonically and skip conflicts owned by other users.
@@ -201,13 +201,17 @@ pub async fn insert_imported_activities_batch(
     // arch-guard: allow-raw-sql(PG jsonb_to_recordset upsert with partial import key conflict and OLD outcome)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"INSERT INTO playback_activity (
-               source_import_key, started_at, updated_at,
-               user_id, user_id_raw, user_name_snapshot,
-               item_id, entity_id, series_id, series_name,
-               item_type, item_name, playback_method, remote_address, play_duration_secs
-           )
-           SELECT inc.*
+        r#"WITH incoming AS (
+           SELECT inc.*, EXISTS (
+               SELECT 1 FROM playback_activity p
+               WHERE p.source_import_key = inc.source_import_key AND p.user_id = inc.user_id
+                 AND p.play_duration_secs >= inc.play_duration_secs
+                 AND p.updated_at >= inc.updated_at
+                 AND (p.item_id IS NOT NULL OR inc.item_id IS NULL)
+                 AND (p.entity_id IS NOT NULL OR inc.entity_id IS NULL)
+                 AND (p.series_id IS NOT NULL OR inc.series_id IS NULL)
+                 AND (p.series_name IS NOT NULL OR inc.series_name IS NULL)
+           ) AS unchanged
            FROM jsonb_to_recordset($1::jsonb) AS inc(
                source_import_key text, started_at timestamptz, updated_at timestamptz,
                user_id uuid, user_id_raw text, user_name_snapshot text,
@@ -215,7 +219,18 @@ pub async fn insert_imported_activities_batch(
                item_type text, item_name text, playback_method text, remote_address text,
                play_duration_secs integer
            )
-           ORDER BY inc.source_import_key COLLATE "C"
+           ), written AS (
+           INSERT INTO playback_activity (
+               source_import_key, started_at, updated_at,
+               user_id, user_id_raw, user_name_snapshot,
+               item_id, entity_id, series_id, series_name,
+               item_type, item_name, playback_method, remote_address, play_duration_secs
+           )
+           SELECT source_import_key, started_at, updated_at, user_id, user_id_raw,
+                  user_name_snapshot, item_id, entity_id, series_id, series_name,
+                  item_type, item_name, playback_method, remote_address, play_duration_secs
+           FROM incoming WHERE NOT unchanged
+           ORDER BY source_import_key COLLATE "C"
            ON CONFLICT (source_import_key) WHERE source_import_key IS NOT NULL
            DO UPDATE SET
                play_duration_secs = GREATEST(playback_activity.play_duration_secs, EXCLUDED.play_duration_secs),
@@ -225,14 +240,22 @@ pub async fn insert_imported_activities_batch(
                series_id = COALESCE(playback_activity.series_id, EXCLUDED.series_id),
                series_name = COALESCE(playback_activity.series_name, EXCLUDED.series_name)
            WHERE playback_activity.user_id = EXCLUDED.user_id
-           RETURNING OLD.id IS NULL AS inserted"#,
+           RETURNING OLD.id IS NULL AS inserted
+           )
+           SELECT inserted FROM written
+           UNION ALL SELECT NULL FROM incoming WHERE unchanged"#,
         [payload.into()],
     );
     let outcomes = fetch_all::<ImportOutcome>(&orm_db(pool), stmt).await?;
-    let inserted = outcomes.iter().filter(|row| row.inserted).count();
+    let inserted = outcomes
+        .iter()
+        .filter(|row| row.inserted == Some(true))
+        .count();
+    let unchanged = outcomes.iter().filter(|row| row.inserted.is_none()).count();
     Ok(ImportPlaybackHistoryResult {
         inserted,
-        updated: outcomes.len() - inserted,
+        updated: outcomes.len() - inserted - unchanged,
+        unchanged,
         conflict_skipped: conflicts + total.saturating_sub(outcomes.len()),
     })
 }
@@ -271,7 +294,11 @@ pub async fn update_activity_batch(
                id bigint, play_duration_secs integer, pause_duration_secs integer,
                playback_method text, updated_at timestamptz
            )
-           WHERE pa.id = batch.id"#,
+           WHERE pa.id = batch.id
+             AND pa.updated_at <= batch.updated_at
+             AND (pa.updated_at, pa.play_duration_secs, pa.pause_duration_secs, pa.playback_method)
+                 IS DISTINCT FROM (batch.updated_at, batch.play_duration_secs, batch.pause_duration_secs,
+                                   COALESCE(batch.playback_method, pa.playback_method))"#,
         [payload.into()],
     );
     orm_db(pool).execute_raw(stmt).await.map_err(orm_err)?;

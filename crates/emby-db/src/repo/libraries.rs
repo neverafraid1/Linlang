@@ -95,6 +95,30 @@ pub async fn physical_ids(pool: &PgPool) -> DbResult<Vec<i64>> {
         .map_err(orm_err)
 }
 
+/// Directory dispatch needs neither credentials in options nor list bindings.
+pub async fn physical_paths(
+    pool: &PgPool,
+    visible: Option<&[i64]>,
+) -> DbResult<Vec<(i64, JsonValue)>> {
+    let mut query = Libraries::find()
+        .select_only()
+        .columns([Column::Id, Column::Paths])
+        .filter(Column::Kind.eq("physical"));
+    if let Some(ids) = visible {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(crate::orm::col_in_scope(Column::Id, ids.iter().copied()));
+    }
+    query
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .into_tuple::<(i64, JsonValue)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 /// Source restrictions and the viewer's grants are independent. An empty
 /// selection on either side must stay empty even when the other is unbounded.
 pub async fn physical_sources(
@@ -121,22 +145,97 @@ pub async fn physical_sources(
 }
 
 pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
-    get_all_on(&orm_db(pool)).await
-}
-
-pub async fn get_all_tx(tx: &DbTransaction) -> DbResult<Vec<LibraryRow>> {
-    get_all_on(tx.conn()).await
-}
-
-async fn get_all_on(db: &impl ConnectionTrait) -> DbResult<Vec<LibraryRow>> {
     let rows = library_query()
         .order_by_asc(Column::Name)
         .order_by_asc(Column::Id)
         .into_model::<LibrarySnapshot>()
-        .all(db)
+        .all(&orm_db(pool))
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(snapshot_row).collect())
+}
+
+/// Cover listings only need the target identity and display fields.
+pub async fn list_cover_targets(
+    pool: &PgPool,
+    ids: Option<&[i64]>,
+) -> DbResult<Vec<(i64, String, String, bool)>> {
+    let mut query = Libraries::find()
+        .select_only()
+        .columns([Column::Id, Column::Name, Column::Type])
+        .column_as(Column::Kind.ne("physical"), "is_virtual");
+    if let Some(ids) = ids {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        query = query.filter(crate::orm::col_eq_any(Column::Id, ids.to_vec()));
+    } else {
+        query = query.order_by_asc(Column::Name).order_by_asc(Column::Id);
+    }
+    query
+        .into_tuple::<(i64, String, String, bool)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+/// External-list targets have their own management endpoint. Only virtual
+/// records store rules here, so no membership lookup or physical roots are needed.
+pub async fn list_virtual(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
+    let rows = Libraries::find()
+        .filter(Column::Kind.eq("virtual"))
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(model_to_row).collect())
+}
+
+query_result! {
+    pub struct LibraryOptionsRow {
+        pub id: i64,
+        pub name: String,
+        pub r#type: String,
+        pub kind: String,
+        pub options: JsonValue,
+    }
+
+    #[derive(sea_orm::DerivePartialModel)]
+    #[sea_orm(entity = "Libraries")]
+    struct LibraryOptionsQueryRow;
+}
+
+pub async fn physical_options(pool: &PgPool) -> DbResult<Vec<LibraryOptionsRow>> {
+    options_on(&orm_db(pool), Vec::new()).await
+}
+
+/// Include explicitly patched targets in the same snapshot so the caller can
+/// distinguish an unsupported virtual library from an unknown ID.
+pub async fn options_for_patch_tx(
+    tx: &DbTransaction,
+    patch_ids: Vec<i64>,
+) -> DbResult<Vec<LibraryOptionsRow>> {
+    options_on(tx.conn(), patch_ids).await
+}
+
+async fn options_on(
+    db: &impl ConnectionTrait,
+    patch_ids: Vec<i64>,
+) -> DbResult<Vec<LibraryOptionsRow>> {
+    let mut scope = sea_orm::Condition::any().add(Column::Kind.eq("physical"));
+    if !patch_ids.is_empty() {
+        scope = scope.add(crate::orm::col_in_scope(Column::Id, patch_ids));
+    }
+    Libraries::find()
+        .filter(scope)
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .into_partial_model::<LibraryOptionsQueryRow>()
+        .all(db)
+        .await
+        .map(|rows| rows.into_iter().map(Into::into).collect())
+        .map_err(orm_err)
 }
 
 /// Compare the complete old options so concurrent edits to inherited paths,
@@ -367,22 +466,30 @@ pub async fn update(
     name: Option<&str>,
     paths: Option<&JsonValue>,
     options: Option<&JsonValue>,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     if name.is_none() && paths.is_none() && options.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let mut upd = Libraries::update_many().filter(Column::Id.eq(id));
+    let mut changed = sea_orm::Condition::any();
     if let Some(name) = name {
+        changed = changed.add(Column::Name.ne(name));
         upd = upd.col_expr(Column::Name, Expr::val(name.to_owned()));
     }
     if let Some(paths) = paths {
+        changed = changed.add(Column::Paths.ne(paths.clone()));
         upd = upd.col_expr(Column::Paths, Expr::val(paths.clone()));
     }
     if let Some(options) = options {
+        changed = changed.add(Column::Options.ne(options.clone()));
         upd = upd.col_expr(Column::Options, Expr::val(options.clone()));
     }
-    upd.exec(&orm_db(pool)).await.map_err(orm_err)?;
-    Ok(())
+    let outcome = upd
+        .filter(changed)
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(outcome.rows_affected > 0)
 }
 
 pub async fn update_virtual_library(
@@ -391,7 +498,7 @@ pub async fn update_virtual_library(
     name: &str,
     collection_type: &str,
     rule: &emby_core::virtual_library::VirtualLibraryConfig,
-) -> DbResult<LibraryRow> {
+) -> DbResult<(LibraryRow, bool)> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let mut current = lock_library(&tx, id)
         .await?
@@ -404,6 +511,13 @@ pub async fn update_virtual_library(
             "Use external list management to bind a library".into(),
         ));
     }
+    if current.name == name
+        && current.r#type == collection_type
+        && current.virtual_library_config()?.as_ref() == Some(rule)
+    {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok((current, false));
+    }
     emby_core::virtual_library::VirtualLibraryConfig::write_into_library_options(
         &mut current.options,
         rule,
@@ -411,7 +525,7 @@ pub async fn update_virtual_library(
     .map_err(|e| crate::DbError::ValidationError(e.to_string()))?;
     let row = update_virtual_library_on(&tx, id, name, collection_type, current.options).await?;
     tx.commit().await.map_err(orm_err)?;
-    Ok(row)
+    Ok((row, true))
 }
 
 pub(super) async fn update_virtual_library_on(

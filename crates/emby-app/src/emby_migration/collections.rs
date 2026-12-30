@@ -139,9 +139,6 @@ async fn import_single_collection(
         Ok(None) => return false,
         Ok(Some((outcome, unmatched))) => {
             let collection_id = outcome.id();
-            import_cache
-                .source_collection_targets
-                .insert(source_id, collection_id);
             match outcome {
                 emby_db::repo::collections::CollectionUpsertOutcome::Created {
                     member_count,

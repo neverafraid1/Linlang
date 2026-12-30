@@ -2,8 +2,8 @@
 
 use crate::error::DbResult;
 use sea_orm::{
-    ColumnTrait, Condition, EntityTrait, ExprTrait, JoinType, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, RelationTrait,
+    ColumnTrait, Condition, EntityTrait, ExprTrait, FromQueryResult, JoinType, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, RelationTrait,
     sea_query::{Alias, Expr, Query, SelectStatement},
 };
 use sqlx::PgPool;
@@ -12,9 +12,10 @@ use crate::{
     entities::{
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_entity_provider_ids::{Column as ProviderCol, Entity as ProviderIds},
-        media_versions::Relation as VerRel,
+        media_versions::{Column as VerCol, Entity as Versions, Relation as VerRel},
     },
-    orm::{orm_db, orm_err},
+    orm::{col_eq_any, fetch_rows, orm_db, orm_err},
+    projections::media_item::Catalog,
 };
 
 pub struct AssetLookup<'a> {
@@ -148,4 +149,58 @@ pub async fn find_assets(pool: &PgPool, key: &AssetLookup<'_>) -> DbResult<Vec<(
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)
+}
+
+query_result! {
+    #[derive(Debug)]
+    pub struct DispatchEpisode {
+        pub version_id: i64,
+        pub entity_id: i64,
+        pub series_entity_id: i64,
+        pub season: i32,
+        pub number: i32,
+        pub name: String,
+    }
+
+    #[derive(FromQueryResult)]
+    struct DispatchEpisodeRow;
+}
+
+/// Candidate episodes share the leading event's validated library settings
+/// and series payload. Only the episode identity, grouping and title vary.
+pub async fn dispatch_episodes(
+    pool: &PgPool,
+    library_id: i64,
+    version_ids: Vec<i64>,
+) -> DbResult<Vec<DispatchEpisode>> {
+    if version_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = Query::select()
+        .expr_as(Expr::col((Versions, VerCol::Id)), "version_id")
+        .column((Versions, VerCol::EntityId))
+        .column(("ep", Catalog::SeriesEntityId))
+        .expr_as(Expr::col(("ep", Catalog::ParentIndexNumber)), "season")
+        .expr_as(Expr::col(("ep", EntCol::IndexNumber)), "number")
+        .column(("ep", EntCol::Name))
+        .from(Versions)
+        .join_as(
+            JoinType::InnerJoin,
+            Catalog::Table,
+            "ep",
+            Expr::col((Versions, VerCol::EntityId)).equals(("ep", EntCol::Id)),
+        )
+        .and_where(col_eq_any(VerCol::Id, version_ids))
+        .and_where(Expr::col(("ep", EntCol::LibraryId)).eq(library_id))
+        .and_where(Expr::col(("ep", EntCol::Type)).eq("Episode"))
+        .and_where(Expr::col(("ep", EntCol::IsLocked)).eq(false))
+        .and_where(Expr::col(("ep", Catalog::SeriesEntityId)).is_not_null())
+        .and_where(Expr::col(("ep", Catalog::ParentIndexNumber)).is_not_null())
+        .and_where(Expr::col(("ep", EntCol::IndexNumber)).is_not_null())
+        .take();
+    Ok(fetch_rows::<DispatchEpisodeRow>(&orm_db(pool), &query)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
 }

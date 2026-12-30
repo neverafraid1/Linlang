@@ -2959,7 +2959,7 @@ path = "external.rs"
         self.assertEqual(len(migrated), 5)
         entries = [e for e in ledger["additional_tests"] if e["package"] == "emby-app"]
         additional = {entry["test"] for entry in entries}
-        self.assertEqual(len(entries), 44)
+        self.assertEqual(len(entries), 45)
         self.assertEqual([entry["test"] for entry in entries], sorted(additional))
         self.assertTrue(migrated.isdisjoint(additional))
         for entry in entries:
@@ -2968,7 +2968,7 @@ path = "external.rs"
                 "environment": "TEST_DATABASE_URL", "kind": "pg19",
             })
         app_pg_tests = self.guard.collect_ignored_pg_tests(root, "emby-app")
-        self.assertEqual(len(app_pg_tests), 49)
+        self.assertEqual(len(app_pg_tests), 50)
         self.assertEqual(migrated | additional, app_pg_tests)
         self.assertTrue(all(test.startswith(app_filter) for test in app_pg_tests))
 
@@ -2980,6 +2980,14 @@ path = "external.rs"
              "environment": "TEST_DATABASE_URL", "kind": "pg19"}
             for test in sorted(db_tests)
         ])
+
+        # CI runs the full API suite on a separate database. Track new
+        # regressions without duplicating its historical test inventory.
+        regressions = ledger["integration_regressions"]
+        self.assertEqual(len(regressions), 6)
+        self.assertEqual(regressions, sorted(set(regressions)))
+        integration = self.guard.collect_ignored_pg_tests(root, "emby-integration-tests")
+        self.assertLessEqual(set(regressions), integration)
 
         self.assertEqual(len(ledger["excluded_tests"]), 5)
         for package in ("emby-core", "emby-clouddrive"):

@@ -791,10 +791,8 @@ async fn available_users(state: &Reports) -> AppResult<Vec<PlaybackStatsUserOpti
         .collect())
 }
 
-fn top_users(mut rows: Vec<UserActivitySummaryRow>) -> Vec<PlaybackUserRank> {
-    rows.sort_by_key(|row| std::cmp::Reverse(row.total_time_secs));
+fn top_users(rows: Vec<UserActivitySummaryRow>) -> Vec<PlaybackUserRank> {
     rows.into_iter()
-        .take(10)
         .map(|row| PlaybackUserRank {
             user_id: row.user_id_raw,
             user_name: row.user_name,
@@ -816,7 +814,6 @@ fn transcoding_info(plan: &emby_media::playback::plan::PlaybackPlan) -> Value {
 
 fn breakdown(rows: Vec<BreakdownRow>) -> Vec<PlaybackBreakdownItem> {
     rows.into_iter()
-        .take(10)
         .map(|row| PlaybackBreakdownItem {
             label: row.label,
             count: row.count,
@@ -850,13 +847,12 @@ pub async fn admin_summary(
     let tz = clamp_tz_offset_mins(q.tz_offset_minutes.unwrap_or(0));
     let (from_date, to_date, start_utc, end_utc) = build_admin_date_bounds(q.days, tz)?;
     let cfg = state.reports.get_config();
-    let item_types = parse_csv_types(q.item_type.as_deref());
     let filter = PlaybackStatsFilter {
         start_utc,
         end_utc,
         tz_offset_mins: tz,
         user_id_raw: user_filter(q.user_id.as_deref())?,
-        item_types: item_types.clone(),
+        item_types: parse_csv_types(q.item_type.as_deref()),
         min_duration_secs: cfg.effective_min_duration_secs(),
         exclude_ignored_users: true,
     };
@@ -916,13 +912,6 @@ pub async fn admin_summary(
     let daily_trend = daily_trend(daily_raw, from_date, to_date);
     let users = available_users(state).await?;
 
-    // Hide Movie/Episode ranking sections only when user explicitly filtered
-    // exclusively to an incompatible media type.
-    let show_movies =
-        item_types.is_empty() || item_types.iter().any(|t| t.eq_ignore_ascii_case("Movie"));
-    let show_episodes =
-        item_types.is_empty() || item_types.iter().any(|t| t.eq_ignore_ascii_case("Episode"));
-
     Ok(PlaybackStatsSummary {
         enabled: cfg.enabled,
         totals: PlaybackStatsTotals {
@@ -936,16 +925,8 @@ pub async fn admin_summary(
         },
         daily_trend,
         hourly_heatmap,
-        top_movies: if show_movies {
-            media_ranking(top_movies)
-        } else {
-            Vec::new()
-        },
-        top_shows: if show_episodes {
-            media_ranking(top_shows)
-        } else {
-            Vec::new()
-        },
+        top_movies: media_ranking(top_movies),
+        top_shows: media_ranking(top_shows),
         top_users: top_users(user_rows),
         by_client: breakdown(by_client),
         by_device: breakdown(by_device),

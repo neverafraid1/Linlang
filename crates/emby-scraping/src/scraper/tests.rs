@@ -1157,7 +1157,7 @@ mod decoupling_unit_tests {
              <title>Local</title><plot>Sidecar</plot><country>China</country>\
              <set><name>Films</name><tmdbid>90</tmdbid></set></movie>",
         )?);
-        let update = metadata_update(&session, &row, &local, row.provider_ids.clone(), false);
+        let update = metadata_update(&session, &row, &local);
         assert_eq!(update.is_locked, Some(true));
         assert_eq!(
             update.locked_fields,
@@ -1321,9 +1321,10 @@ mod decoupling_unit_tests {
             image("Thumb", "thumb"),
             image("Banner", "banner"),
         ];
+        let row = sample_row("Movie");
         let mut artwork = ArtworkRefresh {
             client: reqwest::Client::builder().no_proxy().build()?,
-            entity_id: 1,
+            observed: &row,
             tags: HashMap::new(),
             backdrops: Vec::new(),
             downloaded: HashSet::new(),
@@ -1332,12 +1333,22 @@ mod decoupling_unit_tests {
         };
         let dir = std::env::temp_dir().join(format!("art-{}", Uuid::new_v4()));
         let pool = closed_pool().await?;
-        let row = sample_row("Movie");
         let options = ScrapeOptions {
             replace_images: true,
             ..Default::default()
         };
         let session = artwork_session(&pool, &row, &options, &dir);
+        // A complete frame header with no pixel data must not occupy a slot
+        // or prevent another provider from supplying a valid poster.
+        let truncated = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00";
+        assert_eq!(
+            emby_metadata::images::read_image_dimensions_with_limits(truncated)?,
+            (1, 1)
+        );
+        artwork
+            .store_asset(&session, "Primary", truncated.to_vec(), "image/jpeg")
+            .await?;
+        assert!(artwork.staged.is_empty() && !artwork.tags.contains_key("Primary"));
         assert_eq!(artwork.plan(&images, "en", &options)[0].candidates.len(), 4);
         let (seen, published) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(

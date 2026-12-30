@@ -1,12 +1,8 @@
-//! Library and external-list mutations. Only committed deletions are
+//! Library deletions and conversions. Only committed deletions are
 //! returned to the application for cache, watcher and artwork cleanup.
 use emby_db::{
     DbError, DbResult, PgPool,
-    models::ExternalListRow,
-    repo::{
-        external_lists::{self, NewExternalList},
-        libraries, smart_collections,
-    },
+    repo::{libraries, smart_collections},
 };
 
 pub use emby_db::repo::smart_collections::{CollectionDestination, CollectionRule};
@@ -48,21 +44,6 @@ impl<'a> LibraryAdminService<'a> {
         let image_paths =
             smart_collections::convert_virtual_library(self.pool, id, destination, rule).await?;
         Ok(DeletedLibrary { id, image_paths })
-    }
-
-    pub async fn create_managed_library(
-        &self,
-        input: &NewExternalList<'_>,
-    ) -> DbResult<(ExternalListRow, i64)> {
-        external_lists::insert_with_library(self.pool, input).await
-    }
-
-    pub async fn remove_external_list(
-        &self,
-        id: i64,
-        delete_target: bool,
-    ) -> DbResult<Option<external_lists::DeletedExternalList>> {
-        external_lists::delete_with_targets(self.pool, id, delete_target).await
     }
 }
 

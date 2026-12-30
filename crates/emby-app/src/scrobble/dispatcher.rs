@@ -839,11 +839,8 @@ async fn handle_playback_scrobble_outcome(
                 detail,
             );
             record_delivery_status(app_state, policy, None).await;
-            if should_deliver_multi_episode_completion_tail(
-                kind,
-                played_to_completion,
-                res.duplicate || res.progress_too_low,
-            ) {
+            if should_deliver_multi_episode_completion_tail(kind, played_to_completion, &res.action)
+            {
                 deliver_multi_episode_completion_tail(
                     app_state,
                     scrobble_state,
@@ -886,9 +883,11 @@ async fn handle_playback_scrobble_outcome(
 fn should_deliver_multi_episode_completion_tail(
     kind: ScrobblePlaybackKind,
     played_to_completion: bool,
-    duplicate: bool,
+    action: &str,
 ) -> bool {
-    kind == ScrobblePlaybackKind::Stop && played_to_completion && !duplicate
+    // A stop may only have saved a pause. Append the remaining episodes
+    // once the provider has confirmed the first watch.
+    kind == ScrobblePlaybackKind::Stop && played_to_completion && action == "scrobble"
 }
 
 async fn deliver_multi_episode_completion_tail(
@@ -1131,18 +1130,21 @@ async fn deliver_favorites_batch(
         Ok(counts) => {
             let detail = if is_favorite {
                 format!(
-                    "已收藏（电影 {} / 未匹配 {}）",
+                    "已收藏（电影 {} / 剧集 {} / 未匹配 {}）",
                     counts.added_movies,
+                    counts.added_shows,
                     counts.not_found_movies + counts.not_found_shows
                 )
             } else {
                 format!(
-                    "已取消收藏（电影 {} / 未匹配 {}）",
+                    "已取消收藏（电影 {} / 剧集 {} / 未匹配 {}）",
                     counts.deleted_movies,
+                    counts.deleted_shows,
                     counts.not_found_movies + counts.not_found_shows
                 )
             };
             scrobble_state.push_log(policy.user_id, policy.provider, action_name, true, detail);
+            record_delivery_status(app_state, policy, None).await;
         }
         Err(err) => {
             record_delivery_failure(
@@ -1164,15 +1166,29 @@ async fn record_delivery_status(
     policy: &CachedAccountPolicy,
     error: Option<&str>,
 ) {
-    if let Err(err) = emby_db::repo::scrobble::record_error(
-        &app_state.db,
-        policy.user_id,
-        policy.provider.as_str(),
-        policy.binding_version,
-        error,
-    )
-    .await
-    {
+    use emby_db::repo::scrobble;
+    let provider = policy.provider.as_str();
+    let result = match error {
+        Some(message) => {
+            scrobble::record_error(
+                &app_state.db,
+                policy.user_id,
+                provider,
+                policy.binding_version,
+                Some(message),
+            )
+            .await
+        }
+        None => scrobble::clear_delivery_error(
+            &app_state.db,
+            policy.user_id,
+            provider,
+            policy.binding_version,
+        )
+        .await
+        .map_err(Into::into),
+    };
+    if let Err(err) = result {
         debug!(?err, "Could not update scrobble delivery status");
     }
 }
@@ -1694,21 +1710,24 @@ mod tests {
         assert!(should_deliver_multi_episode_completion_tail(
             ScrobblePlaybackKind::Stop,
             true,
-            false,
+            "scrobble",
         ));
-        assert!(
-            !should_deliver_multi_episode_completion_tail(ScrobblePlaybackKind::Stop, true, true),
-            "409 duplicate scrobble stop must not re-submit multi-episode tail to /sync/history"
-        );
+        for action in ["duplicate", "progress_too_low", "pause"] {
+            assert!(!should_deliver_multi_episode_completion_tail(
+                ScrobblePlaybackKind::Stop,
+                true,
+                action
+            ));
+        }
         assert!(!should_deliver_multi_episode_completion_tail(
             ScrobblePlaybackKind::Stop,
             false,
-            false,
+            "scrobble",
         ));
         assert!(!should_deliver_multi_episode_completion_tail(
             ScrobblePlaybackKind::Pause,
             true,
-            false,
+            "scrobble",
         ));
     }
 

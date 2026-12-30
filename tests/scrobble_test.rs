@@ -17,7 +17,8 @@ use axum::{
 use chrono::{Duration as ChronoDuration, Utc};
 use emby_app::scrobble::{ScrobbleEndpointOverride, ScrobbleProvider, ScrobbleRuntimeOverrides};
 use emby_db::repo::scrobble::{
-    self, BindingWriteError, RemoteResumeUpdate, RemoteUnwatchedUpdate, RemoteWatchedUpdate,
+    self, BindingWriteError, RemoteBatch, RemoteResumeUpdate, RemoteUnwatchedUpdate,
+    RemoteWatchedUpdate,
 };
 
 const TEST_TRAKT_CLIENT_ID: &str = "test-trakt-client-id";
@@ -1236,6 +1237,22 @@ async fn assert_options_preserve_hidden_exclusions(
             .binding_version,
         saved.binding_version
     );
+    let hidden_xmin = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM scrobble_excluded_libraries
+             WHERE user_id = $1 AND provider = 'trakt' AND library_id = $2",
+        )
+        .bind(user)
+        .bind(hidden)
+        .fetch_one(pool)
+    };
+    let original = hidden_xmin().await.unwrap();
+    for exclusions in [json!([visible.to_string()]), json!([])] {
+        options["ExcludedLibraryIds"] = exclusions.clone();
+        assert_eq!(save(&options).await, StatusCode::NO_CONTENT);
+        assert_eq!(status().await["ExcludedLibraryIds"], exclusions);
+        assert_eq!(hidden_xmin().await.unwrap(), original);
+    }
     options["ExcludedLibraryIds"] = json!([hidden.to_string()]);
     assert_eq!(save(&options).await, StatusCode::FORBIDDEN);
     change_scope(true).await;
@@ -2094,7 +2111,13 @@ async fn scrobble_write_waits_for_user_deletion_before_locking_binding() {
             .unwrap();
         deletion.commit().await.unwrap();
     };
-    let write = scrobble::apply_remote_watched_batch(&pool, user, "trakt", binding, &updates);
+    let write = scrobble::apply_remote_batch(
+        &pool,
+        user,
+        "trakt",
+        binding,
+        RemoteBatch::Watched(&updates),
+    );
     let ((), result) = tokio::join!(delete, write);
     assert!(matches!(result, Err(BindingWriteError::StaleBinding)));
 }
@@ -2211,18 +2234,28 @@ async fn test_scrobble_reconnect_rejects_stale_playback_tokens_and_cursors() {
         observed_updated_at: None,
         observed_last_played_at: None,
     }];
-    assert!(matches!(
-        scrobble::apply_remote_watched_batch(pool, user, "trakt", old, &watched).await,
-        Err(BindingWriteError::StaleBinding)
-    ));
-    assert!(matches!(
-        scrobble::apply_remote_resume_batch(pool, user, "trakt", old, &resume).await,
-        Err(BindingWriteError::StaleBinding)
-    ));
-    assert!(matches!(
-        scrobble::apply_remote_unwatched_batch(pool, user, "trakt", old, &unmark).await,
-        Err(BindingWriteError::StaleBinding)
-    ));
+    for empty in [
+        RemoteBatch::Watched(&[]),
+        RemoteBatch::Resume(&[]),
+        RemoteBatch::Unwatched(&[]),
+    ] {
+        assert_eq!(
+            scrobble::apply_remote_batch(pool, user, "trakt", old, empty)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    for updates in [
+        RemoteBatch::Watched(&watched),
+        RemoteBatch::Resume(&resume),
+        RemoteBatch::Unwatched(&unmark),
+    ] {
+        assert!(matches!(
+            scrobble::apply_remote_batch(pool, user, "trakt", old, updates).await,
+            Err(BindingWriteError::StaleBinding)
+        ));
+    }
     assert!(matches!(
         scrobble::update_sync_state(
             pool,
@@ -2266,6 +2299,30 @@ async fn test_scrobble_reconnect_rejects_stale_playback_tokens_and_cursors() {
     assert_eq!(account.last_activities, json!({}));
     assert_eq!(account.last_etags, json!({}));
     assert_eq!(account.access_token, "trakt-access-1");
+    scrobble::clear_delivery_error(pool, user, "trakt", current)
+        .await
+        .unwrap();
+    let clean = scrobble::get(pool, user, "trakt").await.unwrap().unwrap();
+    assert_eq!(clean.updated_at, account.updated_at);
+    scrobble::record_error(pool, user, "trakt", current, Some("delivery failed"))
+        .await
+        .unwrap();
+    scrobble::clear_delivery_error(pool, user, "trakt", old)
+        .await
+        .unwrap();
+    let failed = scrobble::get(pool, user, "trakt").await.unwrap().unwrap();
+    assert_eq!(failed.last_error.as_deref(), Some("delivery failed"));
+    scrobble::clear_delivery_error(pool, user, "trakt", current)
+        .await
+        .unwrap();
+    assert!(
+        scrobble::get(pool, user, "trakt")
+            .await
+            .unwrap()
+            .unwrap()
+            .last_error
+            .is_none()
+    );
     assert!(
         emby_db::repo::playstate::get(pool, user, version_id)
             .await
@@ -2277,7 +2334,8 @@ async fn test_scrobble_reconnect_rejects_stale_playback_tokens_and_cursors() {
         .await
         .unwrap();
     assert!(matches!(
-        scrobble::apply_remote_watched_batch(pool, user, "trakt", current, &watched).await,
+        scrobble::apply_remote_batch(pool, user, "trakt", current, RemoteBatch::Watched(&watched))
+            .await,
         Err(BindingWriteError::StaleBinding)
     ));
     assert!(bind_trakt(pool, user).await > current);
@@ -2319,13 +2377,13 @@ async fn test_scrobble_reidentification_skips_all_snapshot_writes() {
         plays: 5,
     }];
     assert_eq!(
-        scrobble::apply_remote_resume_batch(pool, user, "trakt", binding, &resume)
+        scrobble::apply_remote_batch(pool, user, "trakt", binding, RemoteBatch::Resume(&resume))
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        scrobble::apply_remote_watched_batch(pool, user, "trakt", binding, &watched)
+        scrobble::apply_remote_batch(pool, user, "trakt", binding, RemoteBatch::Watched(&watched))
             .await
             .unwrap(),
         0
@@ -2349,12 +2407,40 @@ async fn test_scrobble_reidentification_skips_all_snapshot_writes() {
         observed_last_played_at: None,
     }];
     assert_eq!(
-        scrobble::apply_remote_unwatched_batch(pool, user, "trakt", binding, &unmark)
-            .await
-            .unwrap(),
+        scrobble::apply_remote_batch(
+            pool,
+            user,
+            "trakt",
+            binding,
+            RemoteBatch::Unwatched(&unmark)
+        )
+        .await
+        .unwrap(),
         0
     );
     assert!(f.playback(version_id).await.played);
+
+    // Both observations reference the same file. Only the current content
+    // identity can contribute a watch, and replaying it must not write again.
+    let fresh = RemoteWatchedUpdate {
+        expected_content_id: crate::common::content_for_version(pool, version_id).await,
+        plays: 1,
+        ..watched[0].clone()
+    };
+    let mixed = [watched[0].clone(), fresh];
+    for expected in [1, 0] {
+        let count = scrobble::apply_remote_batch(
+            pool,
+            user,
+            "trakt",
+            binding,
+            RemoteBatch::Watched(&mixed),
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, expected);
+        assert_eq!(f.playback(version_id).await.play_count, 1);
+    }
 }
 
 #[tokio::test]
@@ -2387,16 +2473,27 @@ async fn test_scrobble_reverse_unmark_preserves_concurrent_rewatch() {
             ..current.clone()
         },
     ] {
-        let written =
-            scrobble::apply_remote_unwatched_batch(pool, user, "trakt", binding, &[stale])
-                .await
-                .unwrap();
+        let written = scrobble::apply_remote_batch(
+            pool,
+            user,
+            "trakt",
+            binding,
+            RemoteBatch::Unwatched(&[stale]),
+        )
+        .await
+        .unwrap();
         assert_eq!(written, 0);
         assert!(f.playback(version_id).await.played);
     }
-    let written = scrobble::apply_remote_unwatched_batch(pool, user, "trakt", binding, &[current])
-        .await
-        .unwrap();
+    let written = scrobble::apply_remote_batch(
+        pool,
+        user,
+        "trakt",
+        binding,
+        RemoteBatch::Unwatched(&[current]),
+    )
+    .await
+    .unwrap();
     assert_eq!(written, 1);
     assert!(!f.playback(version_id).await.played);
 }

@@ -15,7 +15,7 @@ pub trait ManualProbePort: Send + Sync {
         &self,
         row: &emby_db::models::MediaItemRow,
         options: ProbeOptions,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
 }
 pub struct ProbeOptions {
     pub prefer_mediainfo_sidecar: bool,

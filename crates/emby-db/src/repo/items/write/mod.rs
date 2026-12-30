@@ -42,7 +42,7 @@ use crate::{
         media_entity_provider_ids,
         media_versions::{Column as VerCol, Entity as MediaVersions},
     },
-    orm::{col_eq_any, fetch_values, orm_db, orm_err},
+    orm::{col_eq_any, fetch_values, orm_db, orm_err, require_changed_fields},
     repo::{
         search_index::entity_search_and_sort_keys,
         user_data_key::{
@@ -763,61 +763,5 @@ mod tests {
             merge_entity_extra_data(&json!(null), Some(&json!({"IsPublic": true})), &[]),
             json!({"IsPublic": true})
         );
-    }
-
-    #[test]
-    fn strip_chapter_image_fields_clears_thumbnail_refs_while_preserving_skip_markers() {
-        use super::strip_chapter_image_fields;
-
-        let chapters = json!([
-            {
-                "StartPositionTicks": 0,
-                "Name": "Chapter 1",
-                "MarkerType": "Chapter",
-                "ChapterIndex": 0,
-                "ImageTag": "stale-tag-0",
-                "ImagePath": "/cache/chapters/42/chapter_0000.jpg"
-            },
-            {
-                "StartPositionTicks": 900_000_000_i64,
-                "Name": "IntroStart",
-                "MarkerType": "IntroStart",
-                "ChapterIndex": 1
-            },
-            {
-                "StartPositionTicks": 1_800_000_000_i64,
-                "Name": "IntroEnd",
-                "MarkerType": "IntroEnd",
-                "ChapterIndex": 2
-            },
-            {
-                "StartPositionTicks": 3_600_000_000_i64,
-                "Name": "Chapter 2",
-                "ChapterIndex": 3,
-                "ImageTag": "stale-tag-1",
-                "ImagePath": "/cache/chapters/42/chapter_0001.jpg"
-            },
-            {
-                "StartPositionTicks": 25_000_000_000_i64,
-                "Name": "CreditsStart",
-                "MarkerType": "CreditsStart",
-                "ChapterIndex": 4
-            }
-        ]);
-
-        let cleaned = strip_chapter_image_fields(chapters);
-        let arr = cleaned.as_array().unwrap();
-        assert_eq!(arr.len(), 5);
-        assert!(arr[0].get("ImageTag").is_none());
-        assert!(arr[0].get("ImagePath").is_none());
-        assert_eq!(arr[0]["Name"], "Chapter 1");
-        assert_eq!(arr[1]["MarkerType"], "IntroStart");
-        assert_eq!(arr[1]["StartPositionTicks"], 900_000_000_i64);
-        assert_eq!(arr[2]["MarkerType"], "IntroEnd");
-        assert!(arr[3].get("ImageTag").is_none());
-        assert!(arr[3].get("ImagePath").is_none());
-        assert_eq!(arr[3]["Name"], "Chapter 2");
-        assert_eq!(arr[4]["MarkerType"], "CreditsStart");
-        assert_eq!(arr[4]["StartPositionTicks"], 25_000_000_000_i64);
     }
 }

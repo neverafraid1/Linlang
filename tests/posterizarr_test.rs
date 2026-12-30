@@ -74,6 +74,9 @@ async fn asset(State(tx): State<Events>, uri: Uri, headers: HeaderMap) -> Respon
     if uri.path().ends_with("/42") {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if uri.path().ends_with("/47") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     (
         [("content-type", "image/png")],
         STANDARD.decode(PNG).unwrap_or_default(),
@@ -97,6 +100,8 @@ async fn socket(
             ("Title {tmdb-41}", "Movies"),
             ("Title {tmdb-41}", "Movies"),
             ("Editing {tmdb-43}", "Movies"),
+            ("Reidentified {tmdb-45}", "Movies"),
+            ("Denied {tmdb-47}", "Movies"),
             ("Untagged", "Movies"),
         ] {
             let event = json!({
@@ -622,6 +627,65 @@ async fn posterizarr_fast_hit_or_ordered_fallback_and_dispatch() -> Result<()> {
             assert!(tags["Primary"].is_string());
         }
 
+        let tv = libraries::insert(
+            &state.db,
+            "Shows",
+            "tvshows",
+            &json!(["/tv"]),
+            &json!({"TypeOptions":[
+                {"Type":"Series","ImageFetchers":["Posterizarr"]},
+                {"Type":"Season","ImageFetchers":["Posterizarr"]}
+            ]}),
+        )
+        .await?;
+        let (series, _) = crate::common::insert_test_series_and_episodes(
+            &state.db,
+            tv,
+            "Show",
+            43,
+            100,
+            &[(2, 1, "Earlier import")],
+        )
+        .await;
+        let mut folder = empty_media_insert("Season 1".into(), "Season", tv);
+        folder.is_folder = true;
+        folder.is_synthetic = true;
+        folder.parent_id = Some(series);
+        folder.series_id = Some(series);
+        folder.index_number = Some(1);
+        let season = items::insert(&state.db, &folder).await?;
+        // The first file of S01E01 wins even if the newer copy sorts earlier.
+        let mut episode = empty_media_insert("Z".into(), "Episode", tv);
+        episode.parent_id = Some(season);
+        episode.series_id = Some(series);
+        episode.season_id = Some(season);
+        episode.parent_index_number = Some(1);
+        episode.index_number = Some(1);
+        episode.path = Some("/tv/HD/S01E01.mkv".into());
+        let first = items::insert(&state.db, &episode).await?;
+        episode.path = Some("/tv/UHD/S01E01.mkv".into());
+        episode.name = "A".into();
+        episode.sort_name = Some("a".into());
+        items::insert(&state.db, &episode).await?;
+        for id in [series, season] {
+            state
+                .scraping()
+                .emit_for_outcome(
+                    id,
+                    &ScrapeOutcome::Updated {
+                        posterizarr_dispatch_needed: true,
+                        tmdb_collection_id: None,
+                        tmdb_collection_name: None,
+                    },
+                    true,
+                )
+                .await;
+            let call = f.recv().await?;
+            assert_eq!(call["body"]["series"]["id"], series);
+            assert_eq!(call["body"]["episodeFile"]["id"], first);
+            assert_eq!(call["body"]["episodes"][0]["seasonNumber"], 1);
+        }
+
         // Unmatched ID-less movie in a Posterizarr library must stay NoMatch and never dispatch.
         let mut unmatched_row = empty_media_insert("Unknown Film".into(), "Movie", lib);
         unmatched_row.path = Some("/media/Unknown/movie.mkv".into());
@@ -696,6 +760,8 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         namesake.path = Some("/media/different/movie.mkv".into());
         let namesake = items::insert(&f.app.state.db, &namesake).await?;
         let editing = f.movie(lib, "Editing", 43, false).await?;
+        let reidentified = f.movie(lib, "Reidentified", 45, false).await?;
+        let denied = f.movie(lib, "Denied", 47, false).await?;
         let untagged = f.movie(lib, "Untagged", 44, false).await?;
         // Keep the lock edit invisible to the initial lookups. Automatic
         // publication must respect it when it reaches the image owner.
@@ -718,10 +784,26 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         assert_eq!(f.recv().await?, "connected");
         let (_, query) = wait_for_blocked_query(&mut edit, pid).await?;
         assert!(query.contains("media_entities") && query.contains("FOR "), "{query}");
+        // The WS lookup and final recheck still see TMDB 45. Change the
+        // binding only once the image publisher is waiting on the owner.
+        let mut change = f.app.state.db.begin().await?;
+        let (entity, blocker): (i64, i32) = sqlx::query_as(
+            "SELECT id, pg_backend_pid() FROM media_entities
+             WHERE id = (SELECT entity_id FROM media_versions WHERE id=$1) FOR NO KEY UPDATE"
+        ).bind(reidentified).fetch_one(&mut *change).await?;
         edit.commit().await?;
-        // The duplicate and the newly locked item must not emit notifications.
+        let (_, query) = wait_for_blocked_query(&mut change, blocker).await?;
+        assert!(query.contains("media_entities") && query.contains("FOR "), "{query}");
+        let changed_rows = sqlx::query(
+            "UPDATE media_entity_provider_ids SET external_id = '46'
+             WHERE entity_id=$1 AND provider='tmdb' AND external_id='45'"
+        ).bind(entity).execute(&mut *change).await?.rows_affected();
+        assert_eq!(changed_rows, 1);
+        change.commit().await?;
+        // A duplicate, a user lock or a stale provider must not send updates.
         changed(&mut updates, untagged).await?;
-        for id in [41, 41, 43, 44] {
+        // An explicit denial must not fetch the file by path or publish its bytes.
+        for id in [41, 41, 43, 45, 47, 44] {
             let request = f.recv().await?;
             assert!(request["url"].as_str().context("asset URL")?
                 .starts_with(&format!("/api/provider/v1/asset/movie/{id}?")));
@@ -729,7 +811,7 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
         }
         assert!(f.events.try_recv().is_err());
         assert_eq!(epoch + 2, f.app.state.media_cache.media_read_cache_epoch());
-        for id in [on, locked, namesake, off, editing, untagged] {
+        for id in [on, locked, namesake, off, editing, reidentified, denied, untagged] {
             let (tags, _) = images::get_entity_image_tags(&f.app.state.db, id)
                 .await?
                 .context("tags")?;
@@ -743,6 +825,7 @@ async fn posterizarr_asset_updated_respects_scope_and_lock() -> Result<()> {
             }
         }
         assert!(service.logs().iter().any(|v| v.action == "ws_applied"));
+        assert!(service.logs().iter().any(|v| v.action == "ws_error"));
         stop.send(true)?;
         timeout(WAIT, worker).await??;
         Ok(())

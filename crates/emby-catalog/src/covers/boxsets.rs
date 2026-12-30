@@ -25,7 +25,7 @@ fn policy_blocks_unrated_items(policy: &serde_json::Value) -> bool {
 /// Returns `None` if no libraries or ratings remain universally accessible.
 pub(super) fn compute_universal_boxset_scope(
     all_content_library_ids: &[i64],
-    users: &[emby_db::models::UserRow],
+    active_policies: &[serde_json::Value],
 ) -> Option<UniversalBoxsetScope> {
     let mut allowed: Vec<i64> = all_content_library_ids.to_vec();
     allowed.sort_unstable();
@@ -40,11 +40,7 @@ pub(super) fn compute_universal_boxset_scope(
         std::collections::BTreeSet::new();
     let mut inclusive_tag_allowlists: Vec<Vec<String>> = Vec::new();
 
-    for user in users {
-        let policy = &user.policy;
-        if user.is_disabled {
-            continue;
-        }
+    for policy in active_policies {
         let is_admin = policy
             .get("IsAdministrator")
             .and_then(serde_json::Value::as_bool)
@@ -115,8 +111,9 @@ pub(super) async fn collect_boxsets_library_candidates(
             .into_iter()
             .filter_map(|(id, is_system_boxsets)| (!is_system_boxsets).then_some(id))
             .collect();
-        let users = emby_db::repo::users::get_all(pool).await?;
-        let Some(universal) = compute_universal_boxset_scope(&content_library_ids, &users) else {
+        let policies = emby_db::repo::users::list_active_policies(pool).await?;
+        let Some(universal) = compute_universal_boxset_scope(&content_library_ids, &policies)
+        else {
             return Ok(Vec::new());
         };
         let db_scope = emby_db::repo::collections::PublicCollectionSampleScope {
@@ -188,7 +185,7 @@ pub(super) fn sample_boxset_item_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
+    use serde_json::json;
     #[test]
     fn boxsets_sampling_round_robins_items() {
         let per_col = vec![
@@ -207,41 +204,16 @@ mod tests {
 
     #[test]
     fn universal_boxset_scope_intersects_active_non_admin_folders_ratings_and_tags() {
-        let now = Utc::now();
-        let make_user = |is_disabled: bool, policy: serde_json::Value| emby_db::models::UserRow {
-            id: Uuid::new_v4(),
-            name: "u".to_string(),
-            password_hash: String::new(),
-            policy,
-            configuration: serde_json::json!({}),
-            is_disabled,
-            created_at: now,
-            last_login_at: None,
-            last_activity_at: None,
-        };
-
-        // Admin and disabled restricted users do not restrict universal scope.
-        let admin = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": true,
-                "EnableAllFolders": false,
-                "EnabledFolders": ["10"],
-                "MaxParentalRating": 1,
-                "BlockedTags": ["Secret"]
-            }),
-        );
-        let disabled_row = make_user(
-            true,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "IsDisabled": true,
-                "EnableAllFolders": false,
-                "EnabledFolders": []
-            }),
-        );
+        // Admin users do not restrict universal scope.
+        let admin = json!({
+            "IsAdministrator": true,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["10"],
+            "MaxParentalRating": 1,
+            "BlockedTags": ["Secret"]
+        });
         let unrestricted =
-            compute_universal_boxset_scope(&[20, 10, 30], &[admin.clone(), disabled_row])
+            compute_universal_boxset_scope(&[20, 10, 30], std::slice::from_ref(&admin))
                 .expect("all libraries remain accessible");
         assert_eq!(unrestricted.allowed_library_ids, vec![10, 20, 30]);
         assert_eq!(unrestricted.max_parental_rating, None);
@@ -250,27 +222,21 @@ mod tests {
 
         // Active non-admin users intersect EnabledFolders, pick strictest MaxParentalRating,
         // union BlockedTags, and honor BlockUnratedItems.
-        let user_a = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "EnableAllFolders": false,
-                "EnabledFolders": ["10", "20"],
-                "MaxParentalRating": 9,
-                "BlockedTags": [" NSFW ", "Adult"]
-            }),
-        );
-        let user_b = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "EnableAllFolders": false,
-                "EnabledFolders": ["20", "30"],
-                "MaxParentalRating": 5,
-                "BlockUnratedItems": ["Movie", "Series"],
-                "BlockedTags": ["adult", "Horror"]
-            }),
-        );
+        let user_a = json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["10", "20"],
+            "MaxParentalRating": 9,
+            "BlockedTags": [" NSFW ", "Adult"]
+        });
+        let user_b = json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["20", "30"],
+            "MaxParentalRating": 5,
+            "BlockUnratedItems": ["Movie", "Series"],
+            "BlockedTags": ["adult", "Horror"]
+        });
         let intersected =
             compute_universal_boxset_scope(&[10, 20, 30], &[admin, user_a.clone(), user_b])
                 .expect("library 20 is shared");
@@ -287,38 +253,29 @@ mod tests {
         );
 
         // Disjoint EnabledFolders yields None so a clean typography cover is rendered.
-        let user_c = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "EnableAllFolders": false,
-                "EnabledFolders": ["30"]
-            }),
-        );
+        let user_c = json!({
+            "IsAdministrator": false,
+            "EnableAllFolders": false,
+            "EnabledFolders": ["30"]
+        });
         assert_eq!(
             compute_universal_boxset_scope(&[10, 20, 30], &[user_a, user_c]),
             None
         );
 
         // Boolean BlockUnratedItems and negative MaxParentalRating are also respected.
-        let user_bool_unrated = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "BlockUnratedItems": true
-            }),
-        );
+        let user_bool_unrated = json!({
+            "IsAdministrator": false,
+            "BlockUnratedItems": true
+        });
         let scope_unrated =
             compute_universal_boxset_scope(&[10], &[user_bool_unrated]).expect("scope");
         assert!(scope_unrated.exclude_unrated);
 
-        let user_neg_rating = make_user(
-            false,
-            serde_json::json!({
-                "IsAdministrator": false,
-                "MaxParentalRating": -1
-            }),
-        );
+        let user_neg_rating = json!({
+            "IsAdministrator": false,
+            "MaxParentalRating": -1
+        });
         assert_eq!(
             compute_universal_boxset_scope(&[10], &[user_neg_rating]),
             None

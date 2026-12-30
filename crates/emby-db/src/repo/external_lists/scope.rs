@@ -7,7 +7,7 @@ use crate::{
     entities::{external_list_pins as pins, external_list_sources as sources, libraries},
     repo::user_data_key::lock_version_entity_ids_orm,
 };
-use sea_orm::DatabaseTransaction;
+use sea_orm::{DatabaseTransaction, sea_query::OnConflict};
 
 #[derive(FromQueryResult)]
 pub(super) struct ListSnapshot {
@@ -140,25 +140,58 @@ impl ListScope {
         })
     }
 
-    pub(super) async fn replace(&self, tx: &DatabaseTransaction, list_id: i64) -> DbResult<()> {
-        sources::Entity::delete_many()
-            .filter(sources::Column::ListId.eq(list_id))
-            .exec(tx)
-            .await
-            .map_err(orm_err)?;
-        pins::Entity::delete_many()
-            .filter(pins::Column::ListId.eq(list_id))
-            .exec(tx)
-            .await
-            .map_err(orm_err)?;
-        if let Some(sources) = self.sources.as_ref().filter(|s| !s.is_empty()) {
-            sources::Entity::insert_many(sources.iter().map(|&library_id| sources::ActiveModel {
-                list_id: Set(list_id),
-                library_id: Set(library_id),
-            }))
-            .exec_without_returning(tx)
-            .await
-            .map_err(orm_err)?;
+    pub(super) async fn save(
+        &self,
+        tx: &DatabaseTransaction,
+        list_id: i64,
+        edit: Option<(&ExternalListRow, &[i64])>,
+    ) -> DbResult<bool> {
+        // Both source arrays are sorted and unique. Only write the difference.
+        let old = edit
+            .and_then(|(row, _)| row.source_library_ids.as_deref())
+            .unwrap_or_default();
+        let new = self.sources.as_deref().unwrap_or_default();
+        let mut changed = old != new;
+        if changed {
+            let removed = old
+                .iter()
+                .copied()
+                .filter(|id| new.binary_search(id).is_err())
+                .collect::<Vec<_>>();
+            if !removed.is_empty() {
+                sources::Entity::delete_many()
+                    .filter(sources::Column::ListId.eq(list_id))
+                    .filter(col_eq_any(sources::Column::LibraryId, removed))
+                    .exec(tx)
+                    .await
+                    .map_err(orm_err)?;
+            }
+            let mut added = new
+                .iter()
+                .copied()
+                .filter(|id| old.binary_search(id).is_err())
+                .peekable();
+            if added.peek().is_some() {
+                sources::Entity::insert_many(added.map(|library_id| sources::ActiveModel {
+                    list_id: Set(list_id),
+                    library_id: Set(library_id),
+                }))
+                .exec_without_returning(tx)
+                .await
+                .map_err(orm_err)?;
+            }
+        }
+        if let Some((row, requested)) = edit {
+            if row.pinned_item_ids == requested {
+                return Ok(changed);
+            }
+            let removed = pins::Entity::delete_many()
+                .filter(pins::Column::ListId.eq(list_id))
+                .filter(col_eq_any(pins::Column::EntityId, self.pins.clone()).not())
+                .exec(tx)
+                .await
+                .map_err(orm_err)?;
+            changed |= removed.rows_affected > 0;
         }
         if !self.pins.is_empty() {
             let pins = self
@@ -175,12 +208,22 @@ impl ListScope {
                 })
                 .collect::<DbResult<Vec<_>>>()?;
             for chunk in pins.chunks(1000) {
-                pins::Entity::insert_many(chunk.iter().cloned())
+                let written = pins::Entity::insert_many(chunk.iter().cloned())
+                    .on_conflict(
+                        OnConflict::columns([pins::Column::ListId, pins::Column::EntityId])
+                            .update_column(pins::Column::Position)
+                            .action_and_where(
+                                Expr::col((pins::Entity, pins::Column::Position))
+                                    .ne(Expr::col(("excluded", pins::Column::Position))),
+                            )
+                            .to_owned(),
+                    )
                     .exec_without_returning(tx)
                     .await
                     .map_err(orm_err)?;
+                changed |= written > 0;
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }

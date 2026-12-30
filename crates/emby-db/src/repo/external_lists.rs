@@ -81,50 +81,37 @@ pub struct UpdateExternalList<'a> {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct UpsertExternalListItem {
-    pub position: i32,
-    pub media_type: String,
-    pub title: String,
-    pub original_title: Option<String>,
-    pub production_year: Option<i32>,
-    pub overview: Option<String>,
-    pub community_rating: Option<f32>,
-    pub tmdb_id: Option<String>,
-    pub imdb_id: Option<String>,
-    pub poster_url: Option<String>,
-    pub backdrop_url: Option<String>,
-    pub genres: JsonValue,
+query_result! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct UpsertExternalListItem {
+        pub position: i32,
+        pub media_type: String,
+        pub title: String,
+        pub original_title: Option<String>,
+        pub production_year: Option<i32>,
+        pub overview: Option<String>,
+        pub community_rating: Option<f32>,
+        pub tmdb_id: Option<String>,
+        pub imdb_id: Option<String>,
+        pub poster_url: Option<String>,
+        pub backdrop_url: Option<String>,
+        pub genres: JsonValue,
+    }
+
+    #[derive(Debug, PartialEq, FromQueryResult)]
+    struct ListItemFields;
 }
 
-#[derive(Debug, Clone, DerivePartialModel)]
-#[sea_orm(entity = "ExternalListItems")]
+#[derive(FromQueryResult)]
 struct ExistingItemSnapshot {
     id: i64,
-    media_type: String,
-    tmdb_id: Option<String>,
-    imdb_id: Option<String>,
-    overview: Option<String>,
-    poster_url: Option<String>,
-    backdrop_url: Option<String>,
-    genres: JsonValue,
+    #[sea_orm(nested)]
+    item: ListItemFields,
 }
 
-#[derive(Debug, Clone)]
-struct PreparedListItem {
-    preserved_id: Option<i64>,
-    position: i32,
-    media_type: String,
-    title: String,
-    original_title: Option<String>,
-    production_year: Option<i32>,
-    overview: Option<String>,
-    community_rating: Option<f32>,
-    tmdb_id: Option<String>,
-    imdb_id: Option<String>,
-    poster_url: Option<String>,
-    backdrop_url: Option<String>,
-    genres: JsonValue,
+struct ListItemChanges {
+    remove: Vec<i64>,
+    insert: Vec<(Option<i64>, ListItemFields)>,
 }
 
 query_result! {
@@ -304,17 +291,19 @@ async fn insert_on(
     .exec_with_returning(conn)
     .await
     .map_err(orm_err)?;
-    scope.replace(conn, row.id).await?;
+    scope.save(conn, row.id, None).await?;
     scope::load(conn, row.id).await?.ok_or_else(missing_list)
 }
 
 async fn update_and_reset_on(
     tx: &sea_orm::DatabaseTransaction,
-    id: i64,
+    existing: &ExternalListRow,
     input: &UpdateExternalList<'_>,
     source_changed: bool,
     scope: ListScope,
-) -> DbResult<Option<ExternalListRow>> {
+    target_changed: bool,
+) -> DbResult<ExternalListRow> {
+    let id = existing.id;
     let mut patch = external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
         provider: Set(input.provider.to_owned()),
@@ -349,26 +338,35 @@ async fn update_and_reset_on(
         patch.total_entries = Set(counts.total);
         patch.matched_entries = Set(counts.matched);
     }
-    scope.replace(tx, id).await?;
-    update_on(tx, id, patch).await
+    let selection_changed = scope
+        .save(tx, id, Some((existing, input.pinned_item_ids)))
+        .await?;
+    update_on(tx, existing, patch, target_changed || selection_changed).await
 }
 
-async fn update_on<C: ConnectionTrait>(
-    conn: &C,
-    id: i64,
+/// All callers have locked and reloaded the parent. Related rows that changed
+/// independently (membership, pins, sources) also advance its modification time.
+async fn update_on(
+    tx: &sea_orm::DatabaseTransaction,
+    current: &ExternalListRow,
     patch: external_lists::ActiveModel,
-) -> DbResult<Option<ExternalListRow>> {
-    let updated = ExternalLists::update_many()
-        .filter(Col::Id.eq(id))
-        .set(patch)
+    related_changed: bool,
+) -> DbResult<ExternalListRow> {
+    let mut update = ExternalLists::update_many()
+        .filter(Col::Id.eq(current.id))
+        .set(patch);
+    if !related_changed {
+        crate::orm::require_changed_fields(sea_orm::QueryTrait::query(&mut update));
+    }
+    let updated = update
         .col_expr(Col::UpdatedAt, Expr::current_timestamp())
-        .exec(conn)
+        .exec(tx)
         .await
         .map_err(orm_err)?;
     if updated.rows_affected == 0 {
-        return Ok(None);
+        return Ok(current.clone());
     }
-    scope::load(conn, id).await
+    scope::load(tx, current.id).await?.ok_or_else(missing_list)
 }
 
 fn missing_list() -> crate::error::DbError {
@@ -389,11 +387,19 @@ fn has_non_empty_json_array(value: &JsonValue) -> bool {
 fn prepare_replacement_items(
     existing: &[ExistingItemSnapshot],
     incoming: &[UpsertExternalListItem],
-) -> Vec<PreparedListItem> {
+) -> ListItemChanges {
     let mut by_tmdb: HashMap<(&str, &str), usize> = HashMap::with_capacity(existing.len());
     let mut by_imdb: HashMap<(&str, String), usize> = HashMap::with_capacity(existing.len());
 
-    for (idx, row) in existing.iter().enumerate() {
+    // Match title-only entries by the same key used for upstream deduplication.
+    let mut by_title = HashMap::new();
+    for (idx, stored) in existing.iter().enumerate() {
+        let row = &stored.item;
+        if row.tmdb_id.is_none() && row.imdb_id.is_none() {
+            by_title
+                .entry((row.media_type.as_str(), row.title.to_lowercase()))
+                .or_insert(idx);
+        }
         if let Some(tmdb) = row
             .tmdb_id
             .as_deref()
@@ -417,7 +423,8 @@ fn prepare_replacement_items(
     }
 
     let mut used_ids: HashSet<i64> = HashSet::with_capacity(existing.len());
-    let mut prepared = Vec::with_capacity(incoming.len());
+    let mut remove = Vec::new();
+    let mut insert = Vec::new();
 
     for item in incoming {
         let matched = item
@@ -439,12 +446,22 @@ fn prepare_replacement_items(
                     })
                     .filter(|&idx| !used_ids.contains(&existing[idx].id))
             })
+            .or_else(|| {
+                if item.tmdb_id.is_some() || item.imdb_id.is_some() {
+                    return None;
+                }
+                by_title
+                    .get(&(item.media_type.as_str(), item.title.to_lowercase()))
+                    .copied()
+                    .filter(|&idx| !used_ids.contains(&existing[idx].id))
+            })
             .map(|idx| &existing[idx]);
 
         let preserved_id = matched.map(|row| {
             used_ids.insert(row.id);
             row.id
         });
+        let matched = matched.map(|row| &row.item);
         let overview = non_empty_opt(item.overview.as_deref())
             .or_else(|| matched.and_then(|row| non_empty_opt(row.overview.as_deref())));
         let poster_url = non_empty_opt(item.poster_url.as_deref())
@@ -461,8 +478,7 @@ fn prepare_replacement_items(
             serde_json::json!([])
         };
 
-        prepared.push(PreparedListItem {
-            preserved_id,
+        let next = ListItemFields {
             position: item.position,
             media_type: item.media_type.clone(),
             title: item.title.clone(),
@@ -475,10 +491,21 @@ fn prepare_replacement_items(
             poster_url,
             backdrop_url,
             genres,
-        });
+        };
+        if matched == Some(&next) {
+            continue;
+        }
+        remove.extend(preserved_id);
+        insert.push((preserved_id, next));
     }
 
-    prepared
+    remove.extend(
+        existing
+            .iter()
+            .filter(|row| !used_ids.contains(&row.id))
+            .map(|row| row.id),
+    );
+    ListItemChanges { remove, insert }
 }
 
 /// Atomically replace all entries of an external list while preserving stable
@@ -489,30 +516,35 @@ async fn replace_items_on(
     list_id: i64,
     items: &[UpsertExternalListItem],
 ) -> DbResult<()> {
+    // All writers already hold the parent list lock. Avoid dirtying unchanged
+    // child pages with FOR UPDATE locks during periodic refresh.
     let existing = ordered_items(&[list_id])
-        .lock_exclusive()
-        .into_partial_model::<ExistingItemSnapshot>()
+        .into_model::<ExistingItemSnapshot>()
         .all(tx)
         .await
         .map_err(orm_err)?;
-    let prepared = prepare_replacement_items(&existing, items);
-    ExternalListItems::delete_many()
-        .filter(ItemCol::ListId.eq(list_id))
-        .exec(tx)
-        .await
-        .map_err(orm_err)?;
+    let changes = prepare_replacement_items(&existing, items);
+    // Free all changed positions before inserting any replacements, including
+    // cycles that cross chunk boundaries. Untouched rows retain their xmin.
+    if !changes.remove.is_empty() {
+        ExternalListItems::delete_many()
+            .filter(ItemCol::ListId.eq(list_id))
+            .filter(col_eq_any(ItemCol::Id, changes.remove))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
 
     // Each INSERT has one column list. Omit id for every fresh row so the public
     // media sequence supplies it, even when the incoming list interleaves both kinds.
-    let (preserved, fresh): (Vec<_>, Vec<_>) = prepared
-        .into_iter()
-        .partition(|item| item.preserved_id.is_some());
+    let (preserved, fresh): (Vec<_>, Vec<_>) =
+        changes.insert.into_iter().partition(|(id, _)| id.is_some());
     for group in [preserved, fresh] {
         let mut rows = group.into_iter();
         while rows.len() > 0 {
-            let models = rows.by_ref().take(INSERT_CHUNK_SIZE).map(|item| {
+            let models = rows.by_ref().take(INSERT_CHUNK_SIZE).map(|(id, item)| {
                 external_list_items::ActiveModel {
-                    id: item.preserved_id.map_or(NotSet, Set),
+                    id: id.map_or(NotSet, Set),
                     list_id: Set(list_id),
                     position: Set(item.position),
                     media_type: Set(item.media_type),
@@ -947,21 +979,41 @@ pub async fn find_matched_provider_keys(
     Ok((tmdb, imdb))
 }
 
-pub async fn list_due_for_refresh(
-    pool: &PgPool,
-    now: DateTime<Utc>,
-) -> DbResult<Vec<ExternalListRow>> {
-    let rows = list_query()
-        .filter(Expr::cust("enabled = TRUE"))
-        .filter(Col::AutoRefreshHours.gt(0))
-        .filter(Condition::any().add(Col::LastSyncedAt.is_null()).add(Expr::cust_with_values(
+fn due_at(now: DateTime<Utc>) -> Condition {
+    Condition::all()
+        .add(Expr::cust("enabled = TRUE"))
+        .add(Col::AutoRefreshHours.gt(0))
+        .add(Condition::any().add(Col::LastSyncedAt.is_null()).add(Expr::cust_with_values(
             "last_synced_at <= $1::timestamptz - make_interval(hours => auto_refresh_hours)", [now],
         )))
+}
+
+pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
+    ExternalLists::find()
+        .select_only()
+        .column(Col::Id)
+        .filter(due_at(now))
         .order_by_with_nulls(Col::LastSyncedAt, Order::Asc, NullOrdering::First)
         .order_by_asc(Col::Id)
+        .into_tuple::<i64>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn get_if_due(
+    pool: &PgPool,
+    id: i64,
+    now: DateTime<Utc>,
+) -> DbResult<Option<ExternalListRow>> {
+    list_query()
+        .filter(Col::Id.eq(id))
+        .filter(due_at(now))
         .into_model::<ListSnapshot>()
-        .all(&orm_db(pool)).await.map_err(orm_err)?;
-    Ok(rows.into_iter().map(list_row).collect())
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+        .map(|row| row.map(list_row))
 }
 
 #[cfg(test)]
@@ -974,23 +1026,37 @@ mod tests {
         let existing = vec![
             ExistingItemSnapshot {
                 id: 1001,
-                media_type: "Movie".into(),
-                tmdb_id: Some("278".into()),
-                imdb_id: Some("tt0111161".into()),
-                overview: Some("已缓存的中文简介".into()),
-                poster_url: Some("https://image.tmdb.org/t/p/w500/p1.jpg".into()),
-                backdrop_url: Some("https://image.tmdb.org/t/p/w1280/b1.jpg".into()),
-                genres: json!(["剧情", "犯罪"]),
+                item: ListItemFields {
+                    position: 1,
+                    title: "Old title".into(),
+                    original_title: None,
+                    production_year: Some(1994),
+                    community_rating: None,
+                    media_type: "Movie".into(),
+                    tmdb_id: Some("278".into()),
+                    imdb_id: Some("tt0111161".into()),
+                    overview: Some("已缓存的中文简介".into()),
+                    poster_url: Some("https://image.tmdb.org/t/p/w500/p1.jpg".into()),
+                    backdrop_url: Some("https://image.tmdb.org/t/p/w1280/b1.jpg".into()),
+                    genres: json!(["剧情", "犯罪"]),
+                },
             },
             ExistingItemSnapshot {
                 id: 1002,
-                media_type: "Series".into(),
-                tmdb_id: None,
-                imdb_id: Some("tt0903747".into()),
-                overview: Some("毒师简介".into()),
-                poster_url: Some("https://image.tmdb.org/t/p/w500/p2.jpg".into()),
-                backdrop_url: None,
-                genres: json!(["剧情"]),
+                item: ListItemFields {
+                    position: 2,
+                    title: "Breaking Bad".into(),
+                    original_title: None,
+                    production_year: None,
+                    community_rating: None,
+                    media_type: "Series".into(),
+                    tmdb_id: None,
+                    imdb_id: Some("tt0903747".into()),
+                    overview: Some("毒师简介".into()),
+                    poster_url: Some("https://image.tmdb.org/t/p/w500/p2.jpg".into()),
+                    backdrop_url: None,
+                    genres: json!(["剧情"]),
+                },
             },
         ];
 
@@ -1039,33 +1105,35 @@ mod tests {
             },
         ];
 
-        let prepared = prepare_replacement_items(&existing, &incoming);
+        let changes = prepare_replacement_items(&existing, &incoming);
+        assert_eq!(changes.remove, [1001, 1002]);
+        let prepared = changes.insert;
         assert_eq!(prepared.len(), 3);
 
-        assert_eq!(prepared[0].preserved_id, Some(1001));
-        assert_eq!(prepared[0].overview.as_deref(), Some("已缓存的中文简介"));
+        assert_eq!(prepared[0].0, Some(1001));
+        assert_eq!(prepared[0].1.overview.as_deref(), Some("已缓存的中文简介"));
         assert_eq!(
-            prepared[0].poster_url.as_deref(),
+            prepared[0].1.poster_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w500/p1.jpg")
         );
         assert_eq!(
-            prepared[0].backdrop_url.as_deref(),
+            prepared[0].1.backdrop_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w1280/b1.jpg")
         );
-        assert_eq!(prepared[0].genres, json!(["剧情", "犯罪"]));
+        assert_eq!(prepared[0].1.genres, json!(["剧情", "犯罪"]));
 
-        assert_eq!(prepared[1].preserved_id, Some(1002));
-        assert_eq!(prepared[1].overview.as_deref(), Some("新简介"));
+        assert_eq!(prepared[1].0, Some(1002));
+        assert_eq!(prepared[1].1.overview.as_deref(), Some("新简介"));
         assert_eq!(
-            prepared[1].poster_url.as_deref(),
+            prepared[1].1.poster_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w500/p2.jpg")
         );
         assert_eq!(
-            prepared[1].backdrop_url.as_deref(),
+            prepared[1].1.backdrop_url.as_deref(),
             Some("https://image.tmdb.org/t/p/w1280/b2.jpg")
         );
-        assert_eq!(prepared[1].genres, json!(["犯罪"]));
+        assert_eq!(prepared[1].1.genres, json!(["犯罪"]));
 
-        assert_eq!(prepared[2].preserved_id, None);
+        assert_eq!(prepared[2].0, None);
     }
 }

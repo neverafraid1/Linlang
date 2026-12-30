@@ -87,6 +87,27 @@ async fn check_server_partial_settings(app: &TestApp, token: &str) -> Result<()>
     .await?
     .error_for_status()?;
     assert_eq!(css().await?, "saved");
+    // A repeated save or a mixed patch must not create another tuple for
+    // values which already match. xmin distinguishes writes without a clock.
+    let css_revision = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM server_settings WHERE key = 'custom_css'",
+        )
+        .fetch_one(pool)
+    };
+    let original = css_revision().await?;
+    save(json!({"CustomCss": "saved"}))
+        .await?
+        .error_for_status()?;
+    assert_eq!(css_revision().await?, original);
+    save(json!({"CustomCss": "saved", "UICulture": "en-US"}))
+        .await?
+        .error_for_status()?;
+    assert_eq!(css_revision().await?, original);
+    assert_eq!(
+        settings::get(pool, "ui_culture").await?.as_deref(),
+        Some("en-US")
+    );
     assert_eq!(
         settings::get(pool, "opensubtitles_password")
             .await?

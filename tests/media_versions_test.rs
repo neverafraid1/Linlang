@@ -1962,6 +1962,42 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
     let after = detail_load_counts(pool, &sql).await?;
     assert_eq!(after, before.into_iter().map(|n| n + 1).collect::<Vec<_>>());
 
+    // Evict the personal response and expire the process-local projection.
+    // A full catalog invalidation would discard the Redis namespace too.
+    let cache = &app.state.media_cache;
+    cache.invalidate_user_media_read_cache(other).await;
+    cache.cache_item_detail_locally(
+        format!("item-detail:shared:{ready_id}"),
+        shared.clone(),
+        std::time::Duration::ZERO,
+    );
+    assert!(cached(ready_id).is_none());
+    let reloaded = detail(other, &other_token, ready_id).await?;
+    assert_eq!(reloaded["Name"], title);
+    assert_eq!(reloaded["UserData"]["IsFavorite"], false);
+    assert_eq!(cached(ready_id).unwrap(), shared);
+    let after_eviction = detail_load_counts(pool, &sql).await?;
+    let shared_cache_enabled = std::env::var_os("LINLANG_TEST_REDIS_URL").is_some();
+    let expected = if shared_cache_enabled {
+        after
+    } else {
+        after.into_iter().map(|n| n + 1).collect()
+    };
+    assert_eq!(after_eviction, expected);
+
+    cache.invalidate_media_versions(&[ready_id]).await;
+    assert!(cached(ready_id).is_none());
+    let refreshed = detail(viewer, &token, ready_id).await?;
+    assert_eq!(refreshed["UserData"]["IsFavorite"], true);
+    let after_revocation = detail_load_counts(pool, &sql).await?;
+    assert_eq!(
+        after_revocation,
+        after_eviction
+            .into_iter()
+            .map(|n| n + 1)
+            .collect::<Vec<_>>()
+    );
+
     // Files have not arrived yet. Let the initial probes finish before the
     // local sidecar becomes available, without relying on the cache TTL.
     for id in [hd, uhd] {
@@ -2010,6 +2046,23 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
         assert_eq!(target["MediaStreams"][0]["Codec"], "hevc", "detail {id}");
     }
     assert!(drained().await);
+
+    // The selected UHD file is now complete. Its HD sibling still lacks
+    // probe data, but neither the detail nor sibling query should run here.
+    let before = detail_load_counts(pool, &sql).await?;
+    let selected: Value = app
+        .post_auth(&format!("/Items/{uhd}/PlaybackInfo"), &token)
+        .json(&json!({"MediaSourceId": format!("mediasource_{uhd}")}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let sources = selected["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["ItemId"], uhd_id);
+    assert_eq!(sources[0]["MediaStreams"][0]["Codec"], "hevc");
+    assert_eq!(detail_load_counts(pool, &sql).await?, before);
     emby_db::repo::libraries::delete(pool, library).await?;
     emby_db::repo::users::delete(pool, other).await?;
     emby_db::repo::users::delete(pool, viewer).await?;

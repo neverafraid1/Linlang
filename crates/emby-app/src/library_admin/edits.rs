@@ -22,10 +22,22 @@ fn list_field<'a>(body: &'a Value, key: &str) -> AppResult<Option<&'a Value>> {
     let Some(values) = value.as_array() else {
         return Err(AppError::ValidationError(format!("{key} must be an array")));
     };
-    if matches!(key, "Tags" | "Genres" | "LockedFields") && !values.iter().all(Value::is_string) {
-        return Err(AppError::ValidationError(format!(
-            "{key} must contain strings"
-        )));
+    let valid = values.iter().all(|entry| match key {
+        "People" => entry.is_object(),
+        "Studios" => entry
+            .as_str()
+            .or_else(|| entry.get("Name").or_else(|| entry.get("name"))?.as_str())
+            .is_some_and(|name| !name.trim().is_empty()),
+        "ExternalUrls" | "RemoteTrailers" => {
+            entry["Url"]
+                .as_str()
+                .is_some_and(|url| !url.trim().is_empty())
+                && (entry["Name"].is_null() || entry["Name"].is_string())
+        }
+        _ => entry.is_string(),
+    });
+    if !valid {
+        return Err(AppError::ValidationError(format!("Invalid {key} entry")));
     }
     Ok(Some(value))
 }
@@ -43,6 +55,9 @@ pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()
     use emby_core::state::MediaResourceKind;
     let kind = crate::resource_ids::resource_kind(&state.db, &state.media_cache, uid).await?;
     let name = field::<&str>(&body, "Name")?;
+    if name.is_some_and(|value| value.trim().is_empty()) {
+        return Err(AppError::ValidationError("Name is required".into()));
+    }
     let overview = field::<&str>(&body, "Overview")?;
     let provider_ids = body.get("ProviderIds").filter(|value| !value.is_null());
     if provider_ids.is_some_and(|v| !v.is_object()) {
@@ -53,16 +68,13 @@ pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()
     match kind {
         Some(MediaResourceKind::Playlist) => {
             let Some(name) = name else { return Ok(()) };
-            if name.trim().is_empty() {
-                return Err(AppError::ValidationError("Name is required".into()));
-            }
             if !emby_db::repo::playlists::rename(&state.db, uid, name).await? {
                 return Ok(());
             }
         }
         Some(MediaResourceKind::Collection) => {
             // BoxSet updates do not persist LockData through this endpoint.
-            emby_db::repo::collections::update_manual_metadata(
+            if !emby_db::repo::collections::update_manual_metadata(
                 &state.db,
                 uid,
                 name,
@@ -71,7 +83,10 @@ pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()
                 provider_ids,
                 None,
             )
-            .await?;
+            .await?
+            {
+                return Ok(());
+            }
         }
         Some(MediaResourceKind::MediaVersion) => {
             let mut update = media_fields(&body)?;
@@ -378,6 +393,15 @@ mod tests {
         assert!(media_fields(&json!({"ProductionYear":i64::MAX})).is_err());
         assert!(media_fields(&json!({"Tags":["private",null]})).is_err());
         assert!(media_fields(&json!({"Taglines":[42]})).is_err());
+        let lists = json!({
+            "Studios":["One",{"Name":"Two"},{"name":"Three"}],
+            "ExternalUrls":[{"Name":"Site","Url":"https://example.org"}],
+            "RemoteTrailers":[{"Url":"https://example.org/watch"}]
+        });
+        let edited = media_fields(&lists)?;
+        assert_eq!(edited.studios.as_ref(), lists.get("Studios"));
+        assert_eq!(edited.external_urls.as_ref(), lists.get("ExternalUrls"));
+        assert_eq!(edited.remote_trailers.as_ref(), lists.get("RemoteTrailers"));
         Ok(())
     }
 }

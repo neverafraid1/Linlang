@@ -84,6 +84,55 @@ pub async fn get_by_id(pool: &PgPool, id: &str) -> DbResult<Option<SessionRow>> 
     Ok(row.map(model_to_row))
 }
 
+query_result! {
+    /// Client identity for delayed playback events, including ended sessions.
+    #[derive(Debug)]
+    pub struct SessionClient {
+        pub device_id: String,
+        pub device_name: Option<String>,
+        pub client_name: Option<String>,
+        pub app_version: Option<String>,
+        pub remote_end_point: Option<String>,
+    }
+
+    #[derive(sea_orm::DerivePartialModel)]
+    #[sea_orm(entity = "Sessions")]
+    struct SessionClientQueryRow;
+}
+
+pub async fn client_by_id(pool: &PgPool, id: &str) -> DbResult<Option<SessionClient>> {
+    Sessions::find_by_id(id)
+        .into_partial_model::<SessionClientQueryRow>()
+        .one(&orm_db(pool))
+        .await
+        .map(|row| row.map(Into::into))
+        .map_err(orm_err)
+}
+
+/// A position-less heartbeat only needs the matching item's last position.
+pub async fn now_playing_position(
+    pool: &PgPool,
+    id: &str,
+) -> DbResult<Option<(Option<i64>, Option<i64>)>> {
+    Sessions::find_by_id(id)
+        .select_only()
+        .columns([Column::NowPlayingItemId, Column::NowPlayingPositionTicks])
+        .into_tuple::<(Option<i64>, Option<i64>)>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn capabilities(pool: &PgPool, id: &str) -> DbResult<Option<JsonValue>> {
+    Sessions::find_by_id(id)
+        .select_only()
+        .column(Column::Capabilities)
+        .into_tuple::<JsonValue>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 /// Literal `sessions.is_active = TRUE` predicate so PostgreSQL's generic
 /// prepared-statement planner always matches partial index `idx_sessions_active`
 /// (`WHERE (is_active = true)`).
@@ -548,7 +597,8 @@ pub async fn update_now_playing_positions_batch(
             SET now_playing_position_ticks = updates.position_ticks
             FROM updates
             WHERE session.id = updates.session_id
-              AND session.now_playing_item_id = updates.item_id"#,
+              AND session.now_playing_item_id = updates.item_id
+              AND session.now_playing_position_ticks IS DISTINCT FROM updates.position_ticks"#,
         [session_ids.into(), item_ids.into(), positions.into()],
     );
     let res = orm_db(pool).execute_raw(stmt).await.map_err(orm_err)?;
@@ -676,52 +726,53 @@ pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> DbResult<()> 
     }
     let now = Utc::now().fixed_offset();
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let user_ids = Sessions::find()
-        .select_only()
+    let owners = Query::select()
         .column(Column::UserId)
-        .distinct()
-        .filter(col_eq_any(Column::Id, session_ids.to_vec()))
-        .filter(Column::UserId.is_not_null())
-        .order_by_asc(Column::UserId)
+        .from(Sessions)
+        .and_where(col_eq_any(Column::Id, session_ids.to_vec()))
+        .and_where(session_is_active_expr())
+        .take();
+    let mut locked = users::Entity::find()
+        .select_only()
+        .column(users::Column::Id)
+        .filter(users::Column::Id.in_subquery(owners))
+        .order_by_asc(users::Column::Id)
+        .lock_exclusive()
         .into_tuple::<Uuid>()
         .all(&tx)
         .await
         .map_err(orm_err)?;
 
-    if !user_ids.is_empty() {
-        let locked_user_ids = users::Entity::find()
-            .select_only()
-            .column(users::Column::Id)
-            .filter(col_eq_any(users::Column::Id, user_ids))
-            .order_by_asc(users::Column::Id)
-            .lock_exclusive()
-            .into_tuple::<Uuid>()
-            .all(&tx)
-            .await
-            .map_err(orm_err)?;
-
-        if !locked_user_ids.is_empty() {
-            users::Entity::update_many()
-                .col_expr(
-                    users::Column::LastActivityAt,
-                    Expr::cust_with_values("GREATEST(COALESCE(last_activity_at, $1), $1)", [now]),
-                )
-                .filter(col_eq_any(users::Column::Id, locked_user_ids))
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
+    // A logout can commit while we wait for user locks. Only advance owners
+    // of sessions that still accepted this heartbeat.
+    let update = Query::update()
+        .table(Sessions)
+        .value(Column::LastActivityDate, now)
+        .and_where(col_eq_any(Column::Id, session_ids.to_vec()))
+        .and_where(session_is_active_expr())
+        .and_where(Column::LastActivityDate.lt(now))
+        .returning_col(Column::UserId)
+        .take();
+    let mut touched = std::collections::HashSet::new();
+    for row in tx.query_all(&update).await.map_err(orm_err)? {
+        if let Some(id) = row.try_get_by_index::<Option<Uuid>>(0).map_err(orm_err)? {
+            touched.insert(id);
         }
     }
-
-    Sessions::update_many()
-        .col_expr(
-            Column::LastActivityDate,
-            Expr::cust_with_values("GREATEST(COALESCE(last_activity_date, $1), $1)", [now]),
-        )
-        .filter(col_eq_any(Column::Id, session_ids.to_vec()))
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
+    locked.retain(|id| touched.contains(id));
+    if !locked.is_empty() {
+        users::Entity::update_many()
+            .col_expr(users::Column::LastActivityAt, Expr::val(now))
+            .filter(col_eq_any(users::Column::Id, locked))
+            .filter(
+                Condition::any()
+                    .add(users::Column::LastActivityAt.is_null())
+                    .add(users::Column::LastActivityAt.lt(now)),
+            )
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
+    }
     tx.commit().await.map_err(orm_err)?;
     Ok(())
 }

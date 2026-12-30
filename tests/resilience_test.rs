@@ -980,7 +980,9 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
         .unwrap();
     let changed: serde_json::Value = app
         .get_auth(
-            &format!("/Items/{series_id}/Similar?UserId={user_id}&Limit=5"),
+            &format!(
+                "/Items/{series_id}/Similar?UserId={user_id}&Limit=5&EnableTotalRecordCount=false"
+            ),
             &token,
         )
         .send()
@@ -991,6 +993,7 @@ async fn emby_410_contract_home_sections_logs_direct_stream_parent_artwork_and_s
         .json()
         .await
         .unwrap();
+    assert_eq!(changed["TotalRecordCount"], 0);
     assert!(
         changed["Items"]
             .as_array()
@@ -2565,7 +2568,7 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
             provider_ids: json!({}),
             people: json!([]),
             genres: json!([]),
-            studios: json!([]),
+            studios: json!([format!("STUDIOCHIP{suffix}")]),
             tags: json!([]),
             chapters: json!([
                 { "StartPositionTicks": 100_000_000, "Name": "IntroStart", "MarkerType": "IntroStart" },
@@ -2637,6 +2640,25 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
         assert_eq!(detail["Id"], page["Items"][0]["Id"]);
     }
 
+    // Both IDs issued in the TV library must work locally and against movie
+    // titles whose studio spelling differs only in case.
+    let tv_studios = fetch(&format!("/Studios?ParentId={tv_lib}")).await;
+    let hex = tv_studios["Items"][0]["Id"]
+        .as_str()
+        .unwrap()
+        .to_ascii_uppercase();
+    let ep = fetch(&format!("/Users/{user_id}/Items/{ep_pub}")).await;
+    let numeric = ep["Studios"][0]["Id"].as_i64().unwrap();
+    for id in [hex, numeric.to_string()] {
+        for (library, kind, count) in [(tv_lib, "Episode", 1), (mv_lib, "Movie", 2)] {
+            let page = fetch(&format!(
+                "/Users/{user_id}/Items?ParentId={library}&Recursive=true&IncludeItemTypes={kind}&StudioIds={id}&Limit=1"
+            )).await;
+            assert_eq!(page["TotalRecordCount"], count, "{page}");
+            assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+        }
+    }
+
     // 2. PlaybackInfo external subtitle DeliveryMethod & DeliveryUrl
     let pb: serde_json::Value = app
         .post(&format!("/Items/{movie_pub}/PlaybackInfo?UserId={user_id}"))
@@ -2683,6 +2705,22 @@ async fn rich_media_detail_chips_subtitles_intros_collections_playlists_and_pers
                 && row["End"] == 900_000_000),
         "GET /Items/Intros must include chapter-based intro markers: {intros}"
     );
+
+    // A shorter replacement must stop advertising the old episode's skip range.
+    emby_db::repo::items::replace_media_content(&pool, ep_id, None)
+        .await
+        .unwrap();
+    let intros: Vec<serde_json::Value> = app
+        .get_auth("/Items/Intros", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!intros.iter().any(|row| row["Id"] == ep_pub));
 
     // 4. Person detail includes Overview, PremiereDate, ProductionYear, ProductionLocations
     let person_det: serde_json::Value = app

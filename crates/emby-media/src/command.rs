@@ -41,8 +41,6 @@ pub struct TranscodeParams {
     pub video_stream_index: Option<i32>,
     /// Audio stream index to select
     pub audio_stream_index: Option<i32>,
-    /// Subtitle stream index (-1 = none)
-    pub subtitle_stream_index: Option<i32>,
     /// Hardware backend selected by the startup self-test.
     pub hw_accel: Option<HardwareAcceleration>,
     /// Source video codec, used to avoid forcing a hardware decoder for an

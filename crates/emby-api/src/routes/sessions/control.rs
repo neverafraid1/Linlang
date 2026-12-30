@@ -416,11 +416,11 @@ pub(super) async fn send_command(
     State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
-    let command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
+    let command = parse_optional_json_object(body)?;
     let name = command
         .get("Name")
         .and_then(Value::as_str)
@@ -450,12 +450,11 @@ pub(super) async fn instruct_play(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlayInstructionQuery>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
-    let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
-    let root = ensure_json_object(&mut command);
+    let mut root = parse_optional_json_object(body)?;
     if let Some(item_ids) = comma_list(q.item_ids.as_deref()) {
         root.insert("ItemIds".into(), json!(item_ids));
     }
@@ -465,17 +464,36 @@ pub(super) async fn instruct_play(
     if let Some(play_command) = q.play_command.as_deref() {
         root.insert("PlayCommand".into(), json!(play_command));
     }
-    normalize_control_command_ids(&mut command);
-    send_play_command(&state, &id, auth.user_id, command);
+    if let Some(ids) = root.get_mut("ItemIds") {
+        let ids = ids
+            .as_array_mut()
+            .ok_or_else(|| ApiError::ValidationError("ItemIds must be an array".into()))?;
+        for value in ids {
+            let id = match &*value {
+                Value::String(text) => text.trim().parse::<i64>().ok(),
+                number => number.as_i64(),
+            }
+            .ok_or_else(|| ApiError::ValidationError("Invalid playback item ID".into()))?;
+            *value = Value::from(id);
+        }
+    }
+    send_play_command(&state, &id, auth.user_id, root);
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn parse_optional_json_object(body: Bytes) -> ApiResult<Value> {
+fn parse_optional_json_object(body: Bytes) -> ApiResult<Map<String, Value>> {
     if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(json!({}));
+        return Ok(Map::new());
     }
-    serde_json::from_slice::<Value>(&body)
-        .map_err(|err| ApiError::ValidationError(format!("Invalid JSON body: {err}")))
+    match serde_json::from_slice(&body) {
+        Ok(Value::Object(fields)) => Ok(fields),
+        Ok(_) => Err(ApiError::ValidationError(
+            "Expected a command object".into(),
+        )),
+        Err(err) => Err(ApiError::ValidationError(format!(
+            "Invalid JSON body: {err}"
+        ))),
+    }
 }
 
 pub(super) async fn playstate_command(
@@ -537,12 +555,11 @@ pub(super) async fn instruct_viewing(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<ViewingQuery>,
-    body: Option<Json<Value>>,
+    body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
     let id = canonical_session_id(&id);
     require_session_control(&state, &auth, &id).await?;
-    let mut command = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
-    let root = ensure_json_object(&mut command);
+    let mut root = parse_optional_json_object(body)?;
     if let Some(item_type) = q.item_type.as_deref() {
         root.insert("ItemType".into(), json!(item_type));
     }
@@ -552,8 +569,7 @@ pub(super) async fn instruct_viewing(
     if let Some(item_name) = q.item_name.as_deref() {
         root.insert("ItemName".into(), json!(item_name));
     }
-    normalize_control_command_ids(&mut command);
-    send_direct_general_command(&state, &id, "DisplayContent", command);
+    send_direct_general_command(&state, &id, "DisplayContent", Value::Object(root));
     Ok(StatusCode::NO_CONTENT)
 }
 

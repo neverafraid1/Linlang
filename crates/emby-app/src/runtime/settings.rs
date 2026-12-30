@@ -195,8 +195,8 @@ impl RuntimeConfig {
             "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
             "discovery_advertise_url" => {
                 self.discovery_advertise_url = value
-                    .map(|v| v.trim().trim_end_matches('/'))
-                    .filter(|v| !v.is_empty())
+                    .map(crate::discovery::advertise_url)
+                    .transpose()?
                     .map(str::to_owned)
             }
             MIN_ITEMS => {
@@ -254,6 +254,18 @@ mod tests {
             let settings = HashMap::from([(key.to_owned(), "invalid".to_owned())]);
             assert!(live.load_settings(&settings).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn unsafe_persisted_discovery_url_cannot_be_published_or_logged() {
+        let key = "discovery_advertise_url";
+        let url = "https://user:secret@nas";
+        let mut live = RuntimeConfig::default();
+        let settings = HashMap::from([(key.to_owned(), url.to_owned())]);
+        assert!(live.apply_setting(key, Some(url)).is_err());
+        let error = live.load_settings(&settings).unwrap_err();
+        assert!(!error.to_string().contains("secret"));
+        assert!(live.discovery_advertise_url.is_none());
     }
 
     #[test]

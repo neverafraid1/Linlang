@@ -71,6 +71,19 @@ pub struct ScanIngestion<S> {
     tv_cache: TvScanHierarchyCache,
 }
 
+fn pending_batch_items<'a>(
+    batch: &'a mut Vec<DiscoveredItem>,
+    paths: &'a [String],
+    cancel_rx: &'a Option<watch::Receiver<bool>>,
+) -> impl Iterator<Item = (DiscoveredItem, &'a String)> {
+    let mut seen = HashSet::with_capacity(batch.len());
+    batch
+        .drain(..)
+        .zip(paths)
+        .take_while(move |_| !scan_is_cancelled(cancel_rx))
+        .filter(move |(_, path)| seen.insert(*path))
+}
+
 impl<S: IndexBatchSink> ScanIngestion<S> {
     fn new(sink: S) -> Self {
         Self {
@@ -98,11 +111,9 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 .into_iter()
                 .map(|item| (item.path.clone(), item))
                 .collect::<std::collections::HashMap<_, _>>();
-        let mut batch_seen = std::collections::HashSet::with_capacity(discovered_batch.len());
-        for (discovered, path_str) in discovered_batch.drain(..).zip(&batch_paths) {
-            if !batch_seen.insert(path_str) {
-                continue;
-            }
+        for (discovered, path_str) in
+            pending_batch_items(discovered_batch, &batch_paths, scan.cancel_rx)
+        {
             let path = &discovered.media_path;
             if self.skipped_roots.iter().any(|root| path.starts_with(root)) {
                 continue;
@@ -188,6 +199,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             None
         };
 
+        if let Some(tv) = &tv {
+            self.changes.hierarchy_changed |=
+                tv.series.catalog_changed || tv.season.catalog_changed;
+        }
         let replacement = match existing {
             Some(existing) if tv.is_none() || existing.r#type == "Episode" => {
                 return self
@@ -662,5 +677,32 @@ impl LibraryIndexer<'_> {
         errors.append(&mut ingestion.errors);
         ingestion.errors = errors;
         Ok(ingestion)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_stops_between_items_without_processing_duplicates() {
+        let (tx, rx) = watch::channel(false);
+        let cancel = Some(rx);
+        let paths = ["a", "a", "b", "c"].map(str::to_owned);
+        let mut batch = paths
+            .iter()
+            .map(|path| DiscoveredItem {
+                media_path: PathBuf::from(path),
+                nfo_path: None,
+                subtitle_paths: vec![],
+                image_paths: vec![],
+                mediainfo_sidecar_path: None,
+            })
+            .collect();
+        let mut pending = pending_batch_items(&mut batch, &paths, &cancel);
+        assert_eq!(pending.next().map(|(_, path)| path.as_str()), Some("a"));
+        assert_eq!(pending.next().map(|(_, path)| path.as_str()), Some("b"));
+        tx.send_replace(true);
+        assert!(pending.next().is_none());
     }
 }

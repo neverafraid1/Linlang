@@ -110,7 +110,9 @@ async fn persist_background_updates(
         };
         guards.push(guard);
         let session_id = update.session_id.clone();
-        positions.push((session_id, update.item_id, update.position_ticks));
+        if !update.session_written {
+            positions.push((session_id, update.item_id, update.position_ticks));
+        }
         if !update.user_id.is_nil() {
             resume.push((
                 update.session_id.clone(),
@@ -698,6 +700,39 @@ async fn migrated_test_pool(url: &str, max_connections: u32) -> sqlx::PgPool {
         .await
         .expect("Test database migration failed");
     pool
+}
+
+/// Global readers must not observe intentionally corrupt or unrelated rows
+/// from concurrent cases. Keep both the HTTP service and SQL on the same database.
+pub async fn with_isolated_app<F>(test: impl FnOnce(TestApp, sqlx::PgPool) -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let maintenance = test_pool().await;
+    let name = format!("linlang_contract_{}_test", uuid::Uuid::new_v4().simple());
+    let mut url = reqwest::Url::parse(&test_database_url()).unwrap();
+    url.set_path(&name);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&maintenance)
+        .await
+        .unwrap();
+
+    // Keep cleanup outside the task so failed assertions also remove users and media.
+    let result = tokio::spawn(async move {
+        let app = TestApp::spawn_with_database_url(url.to_string()).await;
+        let pool = emby_db::pool::create_pool(url.as_str(), 2).await.unwrap();
+        test(app, pool).await;
+    })
+    .await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE {name} WITH (FORCE)"
+    )))
+    .execute(&maintenance)
+    .await
+    .unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error.into_panic());
+    }
 }
 
 /// Connect a PostgreSQL pool of the given size and ensure migrations are applied.

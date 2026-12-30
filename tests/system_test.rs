@@ -797,6 +797,48 @@ async fn private_preferences_survive_configuration_edits_and_preserve_client_ide
         .await,
         204
     );
+    // Distinct preferences share the same JSONB row. An identical save must
+    // acknowledge the request without writing a new row or invalidating media.
+    let stamp = || {
+        sqlx::query_scalar::<_, i64>("SELECT xmin::text::bigint FROM users WHERE id=$1")
+            .bind(uid)
+            .fetch_one(pool)
+    };
+    let prior = stamp().await.unwrap();
+    let epoch = app.state.media_cache.media_read_cache_epoch();
+    for (path, payload) in [
+        (link.as_str(), json!({"Id":"original"})),
+        (typed.as_str(), json!({"Audio":"ja"})),
+        (partial.as_str(), json!({"theme":"dark"})),
+        (config.as_str(), stale.clone()),
+        (
+            "/DisplayPreferences/a?Client=INFUSE",
+            json!({"SortBy":"Name","CustomPrefs":{"tab":"b"}}),
+        ),
+    ] {
+        assert_eq!(post(path, payload).await, 204, "{path}");
+        assert_eq!(stamp().await.unwrap(), prior, "{path}");
+        assert_eq!(
+            app.state.media_cache.media_read_cache_epoch(),
+            epoch,
+            "{path}"
+        );
+    }
+    assert!(matches!(
+        users::change_setting(pool, uuid::Uuid::new_v4(), users::SettingChange::Unlink).await,
+        Err(emby_db::DbError::NotFound(_))
+    ));
+    let missing = format!("{user}/TypedSettings/not-saved");
+    assert_eq!(get(&missing).await, json!({}));
+    assert_eq!(post(&missing, Value::Null).await, 204);
+    assert_eq!(get(&missing).await, Value::Null);
+    assert_eq!(get(&typed).await, json!({"Audio":"ja"}));
+    assert!(matches!(
+        users::configuration_entry(pool, uuid::Uuid::new_v4(), "TypedSettings", "playback").await,
+        Err(emby_db::DbError::NotFound(_))
+    ));
+    let no_client = get("/DisplayPreferences/a").await;
+    assert_eq!(no_client["CustomPrefs"], json!({}));
     let infuse = get("/DisplayPreferences/a?Client=Infuse").await;
     assert_eq!(infuse["CustomPrefs"]["tab"], "b");
     assert_eq!(infuse["SortBy"], "Name");

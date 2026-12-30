@@ -12,14 +12,13 @@ use axum::{
 use emby_app::runtime::WsMessage;
 use emby_app::sessions::{SessionAction, SessionActor};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::middleware::auth::AuthenticatedUser;
 use crate::query::admin_page_window;
-use crate::routes::ensure_json_object;
 use emby_app::resource_ids::{parse_media_id, resolve_media_item_id_cached};
 
 #[derive(Clone)]

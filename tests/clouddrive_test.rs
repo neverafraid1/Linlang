@@ -1133,13 +1133,26 @@ async fn test_list_library_paths_under_prefix_escapes_wildcards_and_boundary() {
     let pool = test_pool().await;
 
     let suffix = Uuid::new_v4().simple().to_string();
-    let library_id: i64 = sqlx::query_scalar(
-        "INSERT INTO libraries (name, type) VALUES ($1, 'tvshows') RETURNING id",
+    let paths = json!(["/media/100%_Show", "/media/100%_Show2", "/media/100X_Show"]);
+    let library_id = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("prefix_test_{suffix}"),
+        "tvshows",
+        &paths,
+        &json!({"EnableRealtimeMonitor": false}),
     )
-    .bind(format!("prefix_test_{suffix}"))
-    .fetch_one(&pool)
     .await
     .unwrap();
+    let visible = emby_db::repo::libraries::physical_paths(&pool, Some(&[library_id]))
+        .await
+        .unwrap();
+    assert_eq!(visible, vec![(library_id, paths)]);
+    assert!(
+        emby_db::repo::libraries::physical_paths(&pool, Some(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     for (name, path) in [
         ("match", "/media/100%_Show/S01/E01.mkv"),

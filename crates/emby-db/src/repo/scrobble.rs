@@ -513,26 +513,38 @@ pub async fn update_options(
     let mut excluded_library_ids = options.excluded_library_ids.clone();
     excluded_library_ids.sort_unstable();
     excluded_library_ids.dedup();
-    let changed = excluded_libraries(&tx, user_id, provider).await? != excluded_library_ids;
+    let previous = excluded_libraries(&tx, user_id, provider).await?;
+    let changed = previous != excluded_library_ids;
     if changed {
         use exclusions::Column as Ex;
         let pinned = pin_libraries_ordered(&tx, &excluded_library_ids).await?;
         if pinned.len() != excluded_library_ids.len() {
             return Err(DbError::ValidationError("Unknown excluded library".into()).into());
         }
-        exclusions::Entity::delete_many()
-            .filter(Ex::UserId.eq(user_id))
-            .filter(Ex::Provider.eq(provider))
-            .exec(&tx)
-            .await
-            .map_err(orm_err)?;
-        if !excluded_library_ids.is_empty() {
-            exclusions::Entity::insert_many(excluded_library_ids.iter().map(|&id| {
-                exclusions::ActiveModel {
-                    user_id: Set(user_id),
-                    provider: Set(provider.to_owned()),
-                    library_id: Set(id),
-                }
+        let removed: Vec<_> = previous
+            .iter()
+            .copied()
+            .filter(|id| excluded_library_ids.binary_search(id).is_err())
+            .collect();
+        if !removed.is_empty() {
+            exclusions::Entity::delete_many()
+                .filter(Ex::UserId.eq(user_id))
+                .filter(Ex::Provider.eq(provider))
+                .filter(col_eq_any(Ex::LibraryId, removed))
+                .exec(&tx)
+                .await
+                .map_err(orm_err)?;
+        }
+        let added: Vec<_> = excluded_library_ids
+            .iter()
+            .copied()
+            .filter(|id| previous.binary_search(id).is_err())
+            .collect();
+        if !added.is_empty() {
+            exclusions::Entity::insert_many(added.into_iter().map(|id| exclusions::ActiveModel {
+                user_id: Set(user_id),
+                provider: Set(provider.to_owned()),
+                library_id: Set(id),
             }))
             .exec_without_returning(&tx)
             .await
@@ -642,6 +654,28 @@ pub async fn update_sync_state(
         .await
         .map_err(orm_err)?;
     require_binding(res.rows_affected)
+}
+
+/// Successful live delivery can clear an existing error for this binding.
+/// A clean, removed or replaced binding needs no update.
+pub async fn clear_delivery_error(
+    pool: &PgPool,
+    user_id: Uuid,
+    provider: &str,
+    expected_binding_version: i64,
+) -> DbResult<()> {
+    UserScrobbleAccounts::update_many()
+        .col_expr(AccCol::LastError, Expr::val(Option::<String>::None))
+        .col_expr(AccCol::UpdatedAt, Expr::current_timestamp())
+        .filter(AccCol::UserId.eq(user_id))
+        .filter(AccCol::Provider.eq(provider))
+        .filter(AccCol::BindingVersion.eq(expected_binding_version))
+        .filter(AccCol::Enabled.eq(true))
+        .filter(AccCol::LastError.is_not_null())
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(())
 }
 
 pub async fn record_error(
@@ -1048,17 +1082,23 @@ pub async fn list_syncable_series(
         .map_err(orm_err)
 }
 
+/// A single remote snapshot. Each action has its own commit and retry scope.
+pub enum RemoteBatch<'a> {
+    Watched(&'a [RemoteWatchedUpdate]),
+    Unwatched(&'a [RemoteUnwatchedUpdate]),
+    Resume(&'a [RemoteResumeUpdate]),
+}
+
 /// Lock the user before the binding, then libraries, versions and entities. User deletion
 /// locks the parent before cascading to the binding, so waiting for the
 /// user_item_data foreign key check to lock the parent can deadlock.
-async fn lock_matching_updates<'a, T>(
+async fn lock_remote_targets(
     tx: &DatabaseTransaction,
     user_id: Uuid,
     provider: &str,
     expected_binding_version: i64,
-    updates: &'a [T],
-    identity: impl Fn(&T) -> (i64, i64),
-) -> Result<Vec<&'a T>, BindingWriteError> {
+    version_ids: Vec<i64>,
+) -> Result<HashMap<i64, i64>, BindingWriteError> {
     if !lock_id_exists(tx, Users, UserCol::Id, user_id, LockType::KeyShare).await? {
         return Err(BindingWriteError::StaleBinding);
     }
@@ -1080,10 +1120,7 @@ async fn lock_matching_updates<'a, T>(
     let scope = Query::select()
         .columns([VerCol::Id, VerCol::LibraryId])
         .from(MediaVersions)
-        .and_where(col_in_scope(
-            VerCol::Id,
-            updates.iter().map(|u| identity(u).0),
-        ))
+        .and_where(col_in_scope(VerCol::Id, version_ids))
         .take();
     let versions: Vec<(i64, i64)> = fetch_values(tx, &scope).await?;
     let libraries: Vec<_> = versions.iter().map(|&(_, library)| library).collect();
@@ -1092,99 +1129,60 @@ async fn lock_matching_updates<'a, T>(
         .into_iter()
         .filter_map(|(id, library)| pinned.binary_search(&library).is_ok().then_some(id))
         .collect();
-    let keys = resolve_version_content_ids_locked_orm(tx, &version_ids).await?;
-    Ok(updates
-        .iter()
-        .filter(|u| {
-            let (version_id, expected) = identity(u);
-            keys.get(&version_id).copied() == Some(expected)
-        })
-        .collect())
+    Ok(resolve_version_content_ids_locked_orm(tx, &version_ids).await?)
 }
 
-/// Dated watches can contribute historical play counts during a rewatch.
-/// Undated watches may only fill an empty playback state.
-pub async fn apply_remote_watched_batch(
+pub async fn apply_remote_batch(
     pool: &PgPool,
     user_id: Uuid,
     provider: &str,
     expected_binding_version: i64,
-    updates: &[RemoteWatchedUpdate],
+    batch: RemoteBatch<'_>,
 ) -> Result<usize, BindingWriteError> {
-    if updates.is_empty() {
-        return Ok(0);
-    }
-    let db = orm_db(pool);
-    let tx = db.begin().await.map_err(orm_err)?;
-    let updates = lock_matching_updates(
-        &tx,
-        user_id,
-        provider,
-        expected_binding_version,
-        updates,
-        |u| (u.version_id, u.expected_content_id),
-    )
-    .await?;
-    let affected = super::playstate::remote::watched_tx(&tx, user_id, updates).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(affected)
-}
+    use super::playstate::remote;
 
-/// Reverses `played` to `FALSE` only for rows that are currently `played = TRUE`,
-/// without destroying resume positions or play timestamps of active rewatches.
-pub async fn apply_remote_unwatched_batch(
-    pool: &PgPool,
-    user_id: Uuid,
-    provider: &str,
-    expected_binding_version: i64,
-    updates: &[RemoteUnwatchedUpdate],
-) -> Result<usize, BindingWriteError> {
-    if updates.is_empty() {
+    let version_ids: Vec<_> = match batch {
+        RemoteBatch::Watched(rows) => rows.iter().map(|u| u.version_id).collect(),
+        RemoteBatch::Unwatched(rows) => rows.iter().map(|u| u.version_id).collect(),
+        RemoteBatch::Resume(rows) => rows.iter().map(|u| u.version_id).collect(),
+    };
+    if version_ids.is_empty() {
         return Ok(0);
     }
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
-    let updates = lock_matching_updates(
+    let keys = lock_remote_targets(
         &tx,
         user_id,
         provider,
         expected_binding_version,
-        updates,
-        |u| (u.version_id, u.expected_content_id),
+        version_ids,
     )
     .await?;
-    let affected = super::playstate::remote::unwatched_tx(&tx, user_id, updates).await?;
-    tx.commit().await.map_err(orm_err)?;
-    Ok(affected)
-}
-
-/// Applies remote paused playback positions ONLY when the local item is not
-/// marked played and `paused_at` is strictly newer than the local
-/// `playback_position_updated_at`. Sets `last_played_date` and
-/// `hide_from_resume = FALSE` so imported progress is immediately visible in
-/// Emby's Continue Watching (`/Items/Resume`) query.
-pub async fn apply_remote_resume_batch(
-    pool: &PgPool,
-    user_id: Uuid,
-    provider: &str,
-    expected_binding_version: i64,
-    updates: &[RemoteResumeUpdate],
-) -> Result<usize, BindingWriteError> {
-    if updates.is_empty() {
-        return Ok(0);
-    }
-    let db = orm_db(pool);
-    let tx = db.begin().await.map_err(orm_err)?;
-    let updates = lock_matching_updates(
-        &tx,
-        user_id,
-        provider,
-        expected_binding_version,
-        updates,
-        |u| (u.version_id, u.expected_content_id),
-    )
-    .await?;
-    let affected = super::playstate::remote::resume_tx(&tx, user_id, updates).await?;
+    let matches = |version, expected| keys.get(&version) == Some(&expected);
+    let affected = match batch {
+        RemoteBatch::Watched(rows) => {
+            let updates = rows
+                .iter()
+                .filter(|u| matches(u.version_id, u.expected_content_id))
+                .collect();
+            remote::watched_tx(&tx, user_id, updates).await?
+        }
+        RemoteBatch::Unwatched(rows) => {
+            let updates = rows
+                .iter()
+                .filter(|u| matches(u.version_id, u.expected_content_id))
+                .collect();
+            remote::unwatched_tx(&tx, user_id, updates).await?
+        }
+        RemoteBatch::Resume(rows) => {
+            let updates = rows
+                .iter()
+                .filter(|u| matches(u.version_id, u.expected_content_id))
+                .collect();
+            remote::resume_tx(&tx, user_id, updates).await?
+        }
+    };
     tx.commit().await.map_err(orm_err)?;
     Ok(affected)
 }

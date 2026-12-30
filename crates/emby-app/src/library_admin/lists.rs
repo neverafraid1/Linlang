@@ -118,20 +118,6 @@ async fn row_to_dto_with_overview(
     Ok(row_to_dto(row, overview))
 }
 
-fn dedup_positive_ids(ids: Vec<i64>, cap: Option<usize>) -> Vec<i64> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for id in ids {
-        if id > 0 && seen.insert(id) {
-            out.push(id);
-            if cap.is_some_and(|limit| out.len() >= limit) {
-                break;
-            }
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn validate_external_list_fields(
     raw_name: &str,
@@ -198,11 +184,10 @@ fn validate_external_list_fields(
         }
     };
 
-    let source_library_ids = dedup_positive_ids(
-        parse_positive_ids(raw_source_library_ids, "SourceLibraryIds")
-            .map_err(AppError::ValidationError)?,
-        None,
-    );
+    let mut source_library_ids = parse_positive_ids(raw_source_library_ids, "SourceLibraryIds")
+        .map_err(AppError::ValidationError)?;
+    source_library_ids.sort_unstable();
+    source_library_ids.dedup();
 
     let source_library_ids = match scope {
         ExternalListSourceScopeDto::AllVisible if source_library_ids.is_empty() => None,
@@ -213,11 +198,15 @@ fn validate_external_list_fields(
         }
         ExternalListSourceScopeDto::Selected => Some(source_library_ids),
     };
-    let pinned_item_ids = dedup_positive_ids(
-        parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
-            .map_err(AppError::ValidationError)?,
-        Some(MAX_PINNED_ITEMS),
-    );
+    let mut pinned_item_ids = parse_positive_ids(raw_pinned_item_ids, "PinnedItemIds")
+        .map_err(AppError::ValidationError)?;
+    let mut seen = HashSet::new();
+    pinned_item_ids.retain(|id| seen.insert(*id));
+    if pinned_item_ids.len() > MAX_PINNED_ITEMS {
+        return Err(AppError::ValidationError(format!(
+            "PinnedItemIds supports at most {MAX_PINNED_ITEMS} items"
+        )));
+    }
     let max_items = raw_max_items
         .filter(|&v| v > 0)
         .map(|v| v.clamp(1, MAX_ITEMS_CAP));
@@ -370,14 +359,7 @@ pub async fn sync_external_list_handler(
     id_str: String,
 ) -> AppResult<ExternalListSyncResponse> {
     let list_id = parse_external_list_id(&id_str)?;
-    let outcome = run_action(
-        state,
-        ListAction::Sync {
-            id: list_id,
-            cancel: None,
-        },
-    )
-    .await?;
+    let outcome = run_action(state, ListAction::Sync { id: list_id }).await?;
     Ok(ExternalListSyncResponse {
         list: row_to_dto_with_overview(state, outcome.list).await?,
         total_entries: outcome.total_entries,

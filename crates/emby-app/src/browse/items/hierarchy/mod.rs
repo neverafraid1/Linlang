@@ -50,26 +50,6 @@ pub(super) fn collection_type_is_allowed(query: &ItemsQuery) -> bool {
             .any(|item_type| item_type.eq_ignore_ascii_case("BoxSet"))
 }
 
-pub(super) async fn collections_requested_by_id(
-    state: &Browse,
-    requested_ids: &[i64],
-) -> AppResult<Vec<emby_db::models::CollectionRow>> {
-    if requested_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let collections: HashMap<i64, emby_db::models::CollectionRow> =
-        emby_db::repo::collections::get_by_ids(&state.db, requested_ids)
-            .await?
-            .into_iter()
-            .map(|collection| (collection.id, collection))
-            .collect();
-    Ok(requested_ids
-        .iter()
-        .filter_map(|id| collections.get(id).cloned())
-        .collect())
-}
-
 pub(super) fn requested_item_positions_with_virtual_entries(
     requested_ids: &[RequestedItemId],
     virtual_items: &[Value],
@@ -93,35 +73,31 @@ pub(super) fn requested_item_positions_with_virtual_entries(
     positions
 }
 
-pub(super) fn merge_requested_items_with_virtual_entries(
-    mut media_items: Vec<Value>,
-    mut collections: Vec<Value>,
-    mut virtual_items: Vec<Value>,
+/// The caller loads payloads only for the retained public IDs. A missing or
+/// hidden ID must not consume a position, and duplicates use their first slot.
+pub(super) fn requested_page(
     positions: &HashMap<String, usize>,
+    ids: impl IntoIterator<Item = i64>,
+    roots: &[Value],
     start_index: i64,
     limit: Option<i64>,
-) -> (Vec<Value>, i32) {
-    media_items.append(&mut collections);
-    media_items.append(&mut virtual_items);
-    media_items.sort_by_key(|item| {
-        item.get("Id")
-            .and_then(Value::as_str)
-            .and_then(|id| positions.get(id))
-            .copied()
-            .unwrap_or(usize::MAX)
-    });
-    paginate_projected_items(media_items, start_index, limit)
-}
-
-pub(super) fn paginate_projected_items(
-    items: Vec<Value>,
-    start_index: i64,
-    limit: Option<i64>,
-) -> (Vec<Value>, i32) {
-    let total = items.len() as i32;
-    let start = start_index.max(0) as usize;
-    let take = limit
-        .unwrap_or_else(|| items.len().saturating_sub(start) as i64)
-        .max(0) as usize;
-    (items.into_iter().skip(start).take(take).collect(), total)
+) -> (HashSet<String>, i32) {
+    let mut visible: Vec<_> = ids
+        .into_iter()
+        .map(|id| id.to_string())
+        .chain(
+            roots
+                .iter()
+                .filter_map(|item| item["Id"].as_str().map(str::to_owned)),
+        )
+        .collect();
+    visible.sort_unstable_by_key(|id| positions.get(id).copied().unwrap_or(usize::MAX));
+    visible.dedup();
+    let total = visible.len() as i32;
+    let page = visible
+        .into_iter()
+        .skip(start_index.max(0) as usize)
+        .take(limit.unwrap_or(i64::MAX).max(0) as usize)
+        .collect();
+    (page, total)
 }

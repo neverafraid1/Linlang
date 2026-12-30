@@ -468,6 +468,16 @@ fn missing_run_identity(id: &str, key: &str, state: &str) -> DbError {
     ))
 }
 
+pub async fn stored_triggers(pool: &PgPool, id: &str) -> DbResult<Option<Value>> {
+    ScheduledTasks::find_by_id(id)
+        .select_only()
+        .column(Column::Triggers)
+        .into_tuple::<Value>()
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
 pub async fn set_schedule(
     pool: &PgPool,
     id: &str,
@@ -707,13 +717,18 @@ pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
 }
 
 pub async fn set_progress_by_key(pool: &PgPool, key: &str, progress: f32) -> DbResult<()> {
+    // Concurrent workers can finish their writes out of order. Each new run
+    // resets current_progress when claimed, so only advance the active run.
+    let progress = progress.clamp(0.0, 100.0);
     ScheduledTasks::update_many()
-        .col_expr(
-            Column::CurrentProgress,
-            Expr::val(Some(progress.clamp(0.0, 100.0))),
-        )
+        .col_expr(Column::CurrentProgress, Expr::val(Some(progress)))
         .filter(Column::Key.eq(key))
         .filter(Column::State.is_in(["Running", "Cancelling"]))
+        .filter(
+            sea_orm::Condition::any()
+                .add(Column::CurrentProgress.is_null())
+                .add(Column::CurrentProgress.lt(progress)),
+        )
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
@@ -743,151 +758,48 @@ pub enum RowLockMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FinishMode {
-    WorkerExit,
-    CancelPreservingUserStop,
-    CancelOverridingUserStop,
-}
-
-/// Ignore late completion attempts from a previous run of the same task.
-pub async fn finish_by_key_for_run(
-    pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error: Option<&str>,
-    next: NextRun,
-) -> DbResult<Option<TaskCompletion>> {
-    finish_by_key_for_run_with_lock(
-        pool,
-        key,
-        expected_started_at,
-        error,
-        RowLockMode::Wait,
-        next,
-    )
-    .await
-}
-
-pub async fn finish_by_key_for_run_with_lock(
-    pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error: Option<&str>,
-    lock_mode: RowLockMode,
-    next: NextRun,
-) -> DbResult<Option<TaskCompletion>> {
-    finish_task_for_run(
-        pool,
-        key,
-        Some(expected_started_at),
-        error,
-        FinishMode::WorkerExit,
-        lock_mode,
-        next,
-    )
-    .await
+pub enum TaskFinish<'a> {
+    WorkerExit(Option<&'a str>),
+    CancelPreservingUserStop(Option<&'a str>),
+    CancelOverridingUserStop(Option<&'a str>),
 }
 
 /// A retry after a lost commit acknowledgement may encounter a newer run.
-pub async fn finish_cancelled_by_key_for_run(
+/// Always verify the claimed identity under the same lock as the terminal write.
+pub async fn finish_run(
     pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error_message: Option<&str>,
-    next: NextRun,
-) -> DbResult<Option<TaskCompletion>> {
-    finish_cancelled_by_key_for_run_with_lock(
-        pool,
-        key,
-        expected_started_at,
-        error_message,
-        RowLockMode::Wait,
-        next,
-    )
-    .await
-}
-
-pub async fn finish_cancelled_by_key_for_run_with_lock(
-    pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error_message: Option<&str>,
+    run: &ClaimedTaskRun,
+    action: TaskFinish<'_>,
     lock_mode: RowLockMode,
     next: NextRun,
 ) -> DbResult<Option<TaskCompletion>> {
-    finish_task_for_run(
+    finish(
         pool,
-        key,
-        Some(expected_started_at),
-        error_message,
-        FinishMode::CancelOverridingUserStop,
+        &run.key,
+        Some(run.started_at),
+        action,
         lock_mode,
         next,
     )
     .await
 }
 
-/// A committed user stop takes precedence over a fallback cancellation error.
-pub async fn finish_cancelled_preserving_user_stop_for_run(
-    pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error_message: Option<&str>,
-    next: NextRun,
-) -> DbResult<Option<TaskCompletion>> {
-    finish_cancelled_preserving_user_stop_for_run_with_lock(
-        pool,
-        key,
-        expected_started_at,
-        error_message,
-        RowLockMode::Wait,
-        next,
-    )
-    .await
-}
-
-pub async fn finish_cancelled_preserving_user_stop_for_run_with_lock(
-    pool: &PgPool,
-    key: &str,
-    expected_started_at: DateTime<Utc>,
-    error_message: Option<&str>,
-    lock_mode: RowLockMode,
-    next: NextRun,
-) -> DbResult<Option<TaskCompletion>> {
-    finish_task_for_run(
-        pool,
-        key,
-        Some(expected_started_at),
-        error_message,
-        FinishMode::CancelPreservingUserStop,
-        lock_mode,
-        next,
-    )
-    .await
-}
-
-/// Compute the next run while holding the task row lock. The callback must be pure.
+/// Finish whichever run is current. A worker with a claim must use finish_run.
 pub async fn finish_task(
     pool: &PgPool,
     key: &str,
-    error: Option<&str>,
-    force_cancel: bool,
+    action: TaskFinish<'_>,
     next: NextRun,
 ) -> DbResult<Option<TaskCompletion>> {
-    let mode = if force_cancel {
-        FinishMode::CancelOverridingUserStop
-    } else {
-        FinishMode::WorkerExit
-    };
-    finish_task_for_run(pool, key, None, error, mode, RowLockMode::Wait, next).await
+    finish(pool, key, None, action, RowLockMode::Wait, next).await
 }
 
-async fn finish_task_for_run(
+/// Compute the next run while holding the task row lock. The callback must be pure.
+async fn finish(
     pool: &PgPool,
     key: &str,
     expected_started_at: Option<DateTime<Utc>>,
-    error: Option<&str>,
-    mode: FinishMode,
+    action: TaskFinish<'_>,
     lock_mode: RowLockMode,
     next: NextRun,
 ) -> DbResult<Option<TaskCompletion>> {
@@ -921,21 +833,20 @@ async fn finish_task_for_run(
     }
 
     let end_time = Utc::now();
-    let user_cancelling = task.state == "Cancelling";
-    let cancelled = mode != FinishMode::WorkerExit || user_cancelling;
-    let (status, status_enum) = if cancelled {
-        ("Cancelled", TaskCompletionStatus::Cancelled)
-    } else if error.is_some() {
-        ("Failed", TaskCompletionStatus::Failed)
-    } else {
-        ("Completed", TaskCompletionStatus::Completed)
+    let (status, status_enum, error) = match action {
+        TaskFinish::CancelOverridingUserStop(error) => {
+            ("Cancelled", TaskCompletionStatus::Cancelled, error)
+        }
+        _ if task.state == "Cancelling" => ("Cancelled", TaskCompletionStatus::Cancelled, None),
+        TaskFinish::CancelPreservingUserStop(error) => {
+            ("Cancelled", TaskCompletionStatus::Cancelled, error)
+        }
+        TaskFinish::WorkerExit(Some(error)) => {
+            ("Failed", TaskCompletionStatus::Failed, Some(error))
+        }
+        TaskFinish::WorkerExit(None) => ("Completed", TaskCompletionStatus::Completed, None),
     };
-    let effective_error = match mode {
-        FinishMode::WorkerExit => error.filter(|_| !cancelled),
-        FinishMode::CancelPreservingUserStop => error.filter(|_| !user_cancelling),
-        FinishMode::CancelOverridingUserStop => error,
-    }
-    .map(str::to_string);
+    let effective_error = error.map(str::to_owned);
     let mut result = json!({
         "StartTimeUtc": started_at,
         "EndTimeUtc": end_time,
@@ -1334,38 +1245,39 @@ mod tests {
         };
         assert_eq!(run1.key, key);
         assert_eq!(task_row(&pool, id).await?.started_at, Some(run1.started_at));
-        finish_by_key_for_run(&pool, key, run1.started_at, None, test_next_run)
-            .await?
-            .ok_or("missing run 1")?;
+        finish_run(
+            &pool,
+            &run1,
+            TaskFinish::WorkerExit(None),
+            RowLockMode::Wait,
+            test_next_run,
+        )
+        .await?
+        .ok_or("missing run 1")?;
         let StartTaskRunResult::Started(run2) = start_returning_run(&pool, id).await? else {
             return Err("second run did not start".into());
         };
         assert_eq!(run2.key, key);
         assert!(run2.started_at > run1.started_at);
-        assert!(
-            finish_by_key_for_run(&pool, key, run1.started_at, None, test_next_run)
-                .await?
-                .is_none()
-        );
-        assert!(
-            finish_cancelled_by_key_for_run(
-                &pool,
-                key,
-                run1.started_at,
-                Some("stale"),
-                test_next_run,
-            )
-            .await?
-            .is_none()
-        );
+        for action in [
+            TaskFinish::WorkerExit(None),
+            TaskFinish::CancelPreservingUserStop(Some("stale")),
+            TaskFinish::CancelOverridingUserStop(Some("stale")),
+        ] {
+            assert!(
+                finish_run(&pool, &run1, action, RowLockMode::Wait, test_next_run)
+                    .await?
+                    .is_none()
+            );
+        }
         let row = task_row(&pool, id).await?;
         assert_eq!(row.state, "Running");
         assert_eq!(row.started_at, Some(run2.started_at));
-        let completion = finish_cancelled_by_key_for_run(
+        let completion = finish_run(
             &pool,
-            key,
-            run2.started_at,
-            Some("current"),
+            &run2,
+            TaskFinish::CancelOverridingUserStop(Some("current")),
+            RowLockMode::Wait,
             test_next_run,
         )
         .await?
@@ -1381,7 +1293,7 @@ mod tests {
             return Err("third run did not start".into());
         };
         assert_eq!(run3.started_at, future + Duration::microseconds(1));
-        finish_task(&pool, key, None, false, test_next_run)
+        finish_task(&pool, key, TaskFinish::WorkerExit(None), test_next_run)
             .await?
             .ok_or("missing run 3")?;
 
@@ -1416,7 +1328,7 @@ mod tests {
         async fn assert_lock_unavailable(
             attempt: impl Future<Output = DbResult<Option<TaskCompletion>>>,
         ) -> TestResult {
-            let result = tokio::time::timeout(std::time::Duration::from_secs(3), attempt).await?;
+            let result = attempt.await;
             let Err(error) = result else {
                 return Err("expected NOWAIT to report a locked task".into());
             };
@@ -1433,42 +1345,21 @@ mod tests {
         };
         let blocker = crate::begin_tx(&pool).await?;
         assert!(lock_task_by_key_tx(&blocker, key).await?);
-        let preserve_stop = || {
-            finish_cancelled_preserving_user_stop_for_run_with_lock(
-                &pool,
-                key,
-                run.started_at,
-                None,
-                RowLockMode::Nowait,
-                test_next_run,
-            )
-        };
-        assert_lock_unavailable(finish_by_key_for_run_with_lock(
-            &pool,
-            key,
-            run.started_at,
-            None,
-            RowLockMode::Nowait,
-            test_next_run,
-        ))
-        .await?;
-        assert_lock_unavailable(finish_cancelled_by_key_for_run_with_lock(
-            &pool,
-            key,
-            run.started_at,
-            None,
-            RowLockMode::Nowait,
-            test_next_run,
-        ))
-        .await?;
-        assert_lock_unavailable(preserve_stop()).await?;
+        let attempt = |action| finish_run(&pool, &run, action, RowLockMode::Nowait, test_next_run);
+        for action in [
+            TaskFinish::WorkerExit(None),
+            TaskFinish::CancelPreservingUserStop(None),
+            TaskFinish::CancelOverridingUserStop(None),
+        ] {
+            assert_lock_unavailable(attempt(action)).await?;
+        }
         let row = task_row(&pool, id).await?;
         assert_eq!(row.state, "Running");
         assert_eq!(row.started_at, Some(run.started_at));
 
         blocker.rollback().await?;
-        let completion = tokio::time::timeout(std::time::Duration::from_secs(3), preserve_stop())
-            .await??
+        let completion = attempt(TaskFinish::CancelPreservingUserStop(None))
+            .await?
             .ok_or("missing cancellation after releasing the lock")?;
         assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
         assert_idle(&task_row(&pool, id).await?);
@@ -1492,6 +1383,18 @@ mod tests {
             StartTaskKeyResult::NotFound
         ));
         set_progress_by_key(&pool, key, 65.0).await?;
+        let progress_xmin = async || {
+            ScheduledTasks::find_by_id(id)
+                .select_only()
+                .column_as(Expr::cust("xmin::text"), "revision")
+                .into_tuple::<String>()
+                .one(&orm_db(&pool))
+                .await
+        };
+        let first_write = progress_xmin().await?.ok_or("missing progress row")?;
+        set_progress_by_key(&pool, key, 64.0).await?;
+        set_progress_by_key(&pool, key, 65.0).await?;
+        assert_eq!(progress_xmin().await?, Some(first_write));
         let running = task_row(&pool, id).await?;
         assert_eq!(running.current_progress, Some(65.0));
         assert!(running.started_at.is_some());
@@ -1505,10 +1408,15 @@ mod tests {
             .exec(tx_lock.conn())
             .await?;
         let pool_clone = pool.clone();
-        let handle =
-            tokio::spawn(
-                async move { finish_task(&pool_clone, key, None, false, test_next_run).await },
-            );
+        let handle = tokio::spawn(async move {
+            finish_task(
+                &pool_clone,
+                key,
+                TaskFinish::WorkerExit(None),
+                test_next_run,
+            )
+            .await
+        });
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !has_blocked_lock_waiter(&pool, blocker_pid).await? {
                 tokio::task::yield_now().await;
@@ -1614,10 +1522,15 @@ mod tests {
                 return Err("task cancellation was not recorded".into());
             };
             assert_eq!(task_row(&pool, id).await?.state, "Cancelling");
-            let completion =
-                finish_cancelled_by_key_for_run(&pool, key, run.started_at, error, test_next_run)
-                    .await?
-                    .ok_or("missing cancellation")?;
+            let completion = finish_run(
+                &pool,
+                &run,
+                TaskFinish::CancelOverridingUserStop(error),
+                RowLockMode::Wait,
+                test_next_run,
+            )
+            .await?
+            .ok_or("missing cancellation")?;
             assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
             assert_eq!(completion.error_message.as_deref(), error);
             let row = task_row(&pool, id).await?;
@@ -1649,11 +1562,11 @@ mod tests {
                 ));
             }
             assert_eq!(task_row(&pool, id).await?.state, state);
-            let completion = finish_cancelled_preserving_user_stop_for_run(
+            let completion = finish_run(
                 &pool,
-                key,
-                run.started_at,
-                Some(unavailable),
+                &run,
+                TaskFinish::CancelPreservingUserStop(Some(unavailable)),
+                RowLockMode::Wait,
                 test_next_run,
             )
             .await?
@@ -1686,8 +1599,7 @@ mod tests {
         let completion = finish_task(
             &pool,
             key,
-            Some("worker failed unexpectedly"),
-            false,
+            TaskFinish::WorkerExit(Some("worker failed unexpectedly")),
             test_next_run,
         )
         .await?
@@ -1701,9 +1613,14 @@ mod tests {
 
         assert_started(&pool, id, key).await?;
         let shutdown = "SERVER_SHUTDOWN: stopping";
-        let completion = finish_task(&pool, key, Some(shutdown), true, test_next_run)
-            .await?
-            .ok_or("missing shutdown cancellation")?;
+        let completion = finish_task(
+            &pool,
+            key,
+            TaskFinish::CancelOverridingUserStop(Some(shutdown)),
+            test_next_run,
+        )
+        .await?
+        .ok_or("missing shutdown cancellation")?;
         assert_eq!(completion.status, TaskCompletionStatus::Cancelled);
         assert_eq!(completion.error_message.as_deref(), Some(shutdown));
         let row = task_row(&pool, id).await?;

@@ -790,7 +790,7 @@ impl SourceEmby {
             .append_pair("Limit", &ids.len().to_string())
             .append_pair("EnableImageTypes", "Primary");
         let value = self.get_json(url, "person metadata").await?;
-        Ok(value_items(&value).to_vec())
+        Ok(strict_value_items(&value, "person metadata")?.to_vec())
     }
 
     pub(super) async fn image(
@@ -1009,7 +1009,6 @@ pub(super) struct MigrationImportCache {
     pub(super) imported_images: Arc<ImportedImageCache>,
     pub(super) people: PersonImportCache,
     pub(super) source_item_targets: HashMap<String, i64>,
-    pub(super) source_collection_targets: HashMap<String, i64>,
     pub(super) series_provider_ids: HashMap<String, Value>,
 }
 

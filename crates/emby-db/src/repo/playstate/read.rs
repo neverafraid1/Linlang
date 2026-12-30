@@ -105,28 +105,23 @@ fn join_first_visible(select: &mut Select<UserItemData>, mut candidates: SelectS
 /// Pushes library, parental-rating, and tag visibility predicates inside the
 /// `LATERAL` candidate selector so a user with access only to Library B is
 /// never shadowed by an earlier-created copy in Library A.
-#[allow(clippy::too_many_arguments)]
+/// A virtual library narrows eligible copies before the history limit too.
 pub async fn get_recently_played_item_ids_for_user(
     pool: &PgPool,
     user_id: Uuid,
     item_type: Option<&str>,
     visible_library_ids: &[i64],
-    parental_rating_limit: Option<i32>,
-    policy_tags: Option<&[String]>,
-    policy_inclusive: bool,
+    policy: VisibilityPolicy<'_>,
+    allowed_versions: Option<&[i64]>,
     limit: i64,
 ) -> DbResult<Vec<i64>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let mut candidates = visible_candidates(
-        visible_library_ids,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-        },
-    );
+    let mut candidates = visible_candidates(visible_library_ids, policy);
+    if let Some(ids) = allowed_versions {
+        candidates.and_where(col_in_scope(EntCol::PrimaryVersionId, ids.iter().copied()));
+    }
     if let Some(item_type) = item_type {
         // Generic plans can only match the catalog partial indexes for literal types.
         candidates.and_where(match item_type {

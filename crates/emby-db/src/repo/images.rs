@@ -903,6 +903,7 @@ pub async fn upsert_owner_image(
     let image = StagedImage {
         image_type: image_type.to_owned(),
         image_index: requested_index.unwrap_or(0),
+        reused_blob: false,
         path: path.to_owned(),
         tag: tag.to_owned(),
         width,
@@ -923,28 +924,73 @@ async fn accepts_scraped_images(
     tx: &DatabaseTransaction,
     owner_type: &str,
     owner_id: i64,
+    expected_provider_ids: Option<&JsonValue>,
+    fill: Option<&StagedImage>,
 ) -> DbResult<bool> {
+    // The decision to fill a gap precedes the download. An intervening manual
+    // upload wins, including an appended backdrop at the expected next slot.
+    let vacant = if let Some(image) = fill {
+        let mut occupied = Query::select();
+        occupied
+            .column(Col::Id)
+            .from(Images)
+            .cond_where(owner_images(owner_type, owner_id, &image.image_type)?)
+            .and_where(
+                Col::ImageIndex
+                    .eq(image.image_index)
+                    .or(Col::Tag.eq(image.tag.as_str())),
+            );
+        Condition::all().add(Expr::exists(occupied.take()).not())
+    } else {
+        Condition::all()
+    };
     match owner_type {
         "Entity" => {
-            let (locked, fields) = MediaEntities::find_by_id(owner_id)
+            let mut query = MediaEntities::find_by_id(owner_id).filter(vacant);
+            if let Some(ids) = expected_provider_ids {
+                query = query.filter(super::items::provider_snapshot_matches(ids));
+            }
+            let Some((locked, fields)) = query
                 .select_only()
                 .columns([EntCol::IsLocked, EntCol::LockedFields])
                 .into_tuple::<(bool, JsonValue)>()
                 .one(tx)
                 .await
                 .map_err(orm_err)?
-                .ok_or_else(|| DbError::NotFound(format!("Entity {owner_id} not found")))?;
+            else {
+                // The owner was locked above. A changed binding invalidates
+                // this download before it can replace a slot or a local copy.
+                return Ok(false);
+            };
             let fields: Vec<String> = serde_json::from_value(fields).map_err(|error| {
                 DbError::ValidationError(format!("Invalid locked fields: {error}"))
             })?;
             Ok(!locked && !emby_core::metadata_fields::field_locked(&fields, "Images"))
         }
-        "Collection" => Ok(collections::Entity::find_by_id(owner_id)
-            .filter(collections::Column::IsLocked.eq(false))
-            .one(tx)
-            .await
-            .map_err(orm_err)?
-            .is_some()),
+        "Collection" => {
+            let tmdb_id = expected_provider_ids
+                .and_then(|ids| ids.get("Tmdb"))
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    DbError::ValidationError("Missing collection TMDB identity".into())
+                })?;
+            Ok(collections::Entity::find_by_id(owner_id)
+                .select_only()
+                .column(collections::Column::Id)
+                .filter(vacant)
+                .filter(collections::Column::IsLocked.eq(false))
+                .filter(Expr::cust_with_values(
+                    "trim(provider_ids->>'Tmdb') = $1",
+                    [tmdb_id],
+                ))
+                .into_tuple::<i64>()
+                .one(tx)
+                .await
+                .map_err(orm_err)?
+                .is_some())
+        }
         _ => Err(DbError::ValidationError(format!(
             "Invalid scraped image owner: {owner_type}"
         ))),
@@ -957,10 +1003,19 @@ pub async fn publish_scraped_image(
     owner_id: i64,
     index: Option<i32>,
     image: &StagedImage,
+    expected_provider_ids: &JsonValue,
+    replace: bool,
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, owner_type, owner_id).await?;
-    let allowed = accepts_scraped_images(&tx, owner_type, owner_id).await?;
+    let allowed = accepts_scraped_images(
+        &tx,
+        owner_type,
+        owner_id,
+        Some(expected_provider_ids),
+        (!replace).then_some(image),
+    )
+    .await?;
     if allowed {
         insert_image_at(&tx, owner_type, owner_id, image, index).await?;
     }
@@ -981,7 +1036,7 @@ pub async fn publish_local_images(
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     lock_image_owner(&tx, "Entity", entity_id).await?;
-    if !accepts_scraped_images(&tx, "Entity", entity_id).await? {
+    if !accepts_scraped_images(&tx, "Entity", entity_id, None, None).await? {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);
     }
@@ -1102,6 +1157,9 @@ async fn insert_image_at(
 }
 
 pub struct StagedImage {
+    /// A repaired blob needs a fresh row ID even when its hash and path match.
+    /// This prevents an earlier missing-file observation from deleting the repair.
+    pub reused_blob: bool,
     pub image_type: String,
     pub image_index: i32,
     pub path: String,
@@ -1131,17 +1189,19 @@ impl StagedImage {
 }
 
 /// Replace only types with successful downloads and publish their tags atomically.
+/// Return None for a stale/locked owner, otherwise (catalog changed, old paths).
 pub async fn replace_entity_images(
     pool: &PgPool,
-    entity_id: i64,
+    observed: &crate::models::MediaItemRow,
     images: &[StagedImage],
-) -> DbResult<Option<Vec<String>>> {
+) -> DbResult<Option<(bool, Vec<String>)>> {
+    let entity_id = observed.entity_id;
     // Sequential upserts kept the last download for each slot.
     let mut slots = BTreeMap::new();
     for image in images {
-        slots.insert((image.image_type.as_str(), image.image_index), image);
+        slots.insert((image.image_type.clone(), image.image_index), image);
     }
-    let mut types: Vec<_> = slots.keys().map(|(kind, _)| (*kind).to_owned()).collect();
+    let mut types: Vec<_> = slots.keys().map(|(kind, _)| kind.clone()).collect();
     types.dedup();
 
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
@@ -1150,29 +1210,85 @@ pub async fn replace_entity_images(
             "image owner".into(),
         )));
     }
-    if !accepts_scraped_images(&tx, "Entity", entity_id).await? {
+    if !accepts_scraped_images(&tx, "Entity", entity_id, Some(&observed.provider_ids), None).await?
+    {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);
     }
     if images.is_empty() {
         tx.commit().await.map_err(orm_err)?;
-        return Ok(Some(Vec::new()));
+        return Ok(Some((false, Vec::new())));
     }
-    let paths = delete_returning(
-        &tx,
-        owner_filter("Entity", entity_id)?.add(col_in_scope(Col::ImageType, types)),
-        Col::Path,
-    )
-    .await?;
-    let models = slots
-        .into_values()
-        .map(|image| image.active_model(Col::EntityId, entity_id));
-    Images::insert_many(models)
-        .exec_without_returning(&tx)
+    // Compare only the image kinds successfully downloaded. Rows for failed
+    // kinds, and unchanged slots within a successful kind, stay untouched.
+    let existing = Images::find()
+        .select_only()
+        .columns([
+            Col::Id,
+            Col::ImageType,
+            Col::ImageIndex,
+            Col::Path,
+            Col::Tag,
+            Col::Width,
+            Col::Height,
+            Col::Size,
+            Col::Format,
+        ])
+        .filter(Col::EntityId.eq(entity_id))
+        .filter(col_in_scope(Col::ImageType, types))
+        .into_tuple::<(
+            i64,
+            String,
+            i32,
+            String,
+            String,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<String>,
+        )>()
+        .all(&tx)
         .await
         .map_err(orm_err)?;
+    let mut remove = Vec::new();
+    for (id, kind, index, path, tag, width, height, size, format) in existing {
+        let key = (kind, index);
+        if slots.get(&key).is_some_and(|image| {
+            image.reused_blob
+                && image.path == path
+                && image.tag == tag
+                && image.width == width
+                && image.height == height
+                && image.size == size
+                && Some(image.format.as_str()) == format.as_deref()
+        }) {
+            slots.remove(&key);
+        } else {
+            remove.push(id);
+        }
+    }
+    let paths = if remove.is_empty() {
+        Vec::new()
+    } else {
+        delete_returning(
+            &tx,
+            Condition::all().add(col_in_scope(Col::Id, remove)),
+            Col::Path,
+        )
+        .await?
+    };
+    let changed = !paths.is_empty() || !slots.is_empty();
+    if !slots.is_empty() {
+        let models = slots
+            .into_values()
+            .map(|image| image.active_model(Col::EntityId, entity_id));
+        Images::insert_many(models)
+            .exec_without_returning(&tx)
+            .await
+            .map_err(orm_err)?;
+    }
     tx.commit().await.map_err(orm_err)?;
-    Ok(Some(paths))
+    Ok(Some((changed, paths)))
 }
 
 // ============================================================
@@ -1216,30 +1332,44 @@ async fn compact_user_image_indices(
     .await
 }
 
-pub async fn get_user_image(
+/// Keep the user's name for the missing-image response even if the slot is empty.
+pub async fn get_user_image_with_name(
     pool: &PgPool,
     user_id: Uuid,
     image_type: &str,
     image_index: i32,
-) -> DbResult<Option<UserImageRow>> {
-    let row = UserImages::find()
-        .filter(user_images_filter(user_id, image_type))
-        .filter(UserCol::ImageIndex.eq(image_index))
-        .one(&orm_db(pool))
-        .await
-        .map_err(orm_err)?;
-    Ok(row.map(|image| UserImageRow {
-        id: image.id,
-        user_id: image.user_id,
-        image_type: image.image_type,
-        image_index: image.image_index,
-        path: image.path,
-        tag: image.tag,
-        width: image.width,
-        height: image.height,
-        size: image.size,
-        format: image.format,
-    }))
+) -> DbResult<Option<(String, Option<UserImageRow>)>> {
+    let query = Query::select()
+        .column((users::Entity, users::Column::Name))
+        .columns([UserCol::Path, UserCol::Tag, UserCol::Format].map(|col| (UserImages, col)))
+        .from(users::Entity)
+        .join(
+            JoinType::LeftJoin,
+            UserImages,
+            Condition::all()
+                .add(
+                    Expr::col((UserImages, UserCol::UserId))
+                        .equals((users::Entity, users::Column::Id)),
+                )
+                .add(UserCol::ImageType.eq(image_type))
+                .add(UserCol::ImageIndex.eq(image_index)),
+        )
+        .and_where(users::Column::Id.eq(user_id))
+        .to_owned();
+    let Some(row) = orm_db(pool).query_one(&query).await.map_err(orm_err)? else {
+        return Ok(None);
+    };
+    let name = row.try_get("", "name").map_err(orm_err)?;
+    // The path is NOT NULL on a matched slot.
+    let image = match row.try_get("", "path").map_err(orm_err)? {
+        Some(path) => Some(UserImageRow {
+            path,
+            tag: row.try_get("", "tag").map_err(orm_err)?,
+            format: row.try_get("", "format").map_err(orm_err)?,
+        }),
+        None => None,
+    };
+    Ok(Some((name, image)))
 }
 
 pub async fn get_user_image_path_and_tag(

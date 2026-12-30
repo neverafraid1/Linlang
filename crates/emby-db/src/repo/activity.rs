@@ -20,6 +20,26 @@ use crate::{
     repo::pagination::derived_total_from_page,
 };
 
+/// The playback user may be an additional user of the reporting session.
+pub async fn playback_names(
+    pool: &PgPool,
+    user_id: Uuid,
+    session_id: &str,
+) -> DbResult<Option<(String, Option<String>)>> {
+    use crate::entities::{sessions, users};
+
+    let mut names = users::Entity::find_by_id(user_id)
+        .select_only()
+        .column(users::Column::Name)
+        .column(sessions::Column::DeviceName);
+    QueryTrait::query(&mut names).join(
+        sea_orm::JoinType::LeftJoin,
+        sessions::Entity,
+        sessions::Column::Id.eq(session_id),
+    );
+    names.into_tuple().one(&orm_db(pool)).await.map_err(orm_err)
+}
+
 fn model_to_row(m: ActivityModel) -> ActivityLogRow {
     ActivityLogRow {
         id: m.id,
@@ -107,6 +127,28 @@ pub async fn insert_for_deleted_user(
         severity,
         short_overview,
         overview,
+    )
+    .await
+}
+
+/// The account row is already gone inside this transaction. Keep only its
+/// historical activity ID, just as for an earlier deletion.
+pub async fn insert_deleted_user_tx(
+    tx: &crate::DbTransaction,
+    id: Uuid,
+    name: &str,
+    overview: &str,
+) -> DbResult<i64> {
+    insert_on(
+        tx.conn(),
+        name,
+        "user.deleted",
+        None,
+        Some(id),
+        None,
+        "Info",
+        None,
+        Some(overview),
     )
     .await
 }

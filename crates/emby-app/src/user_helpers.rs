@@ -263,19 +263,23 @@ pub async fn update_configuration(
             update.apply(config, &mode)
         })
         .await?;
-    if updated {
-        state
-            .media_cache
-            .invalidate_user_media_read_cache(uid)
-            .await;
-        if let Some(name) = name {
-            state
-                .session_cache
-                .refresh_cached_user_name(uid, name)
-                .await;
-        }
+    use emby_db::repo::users::ConfigurationWrite;
+    match updated {
+        ConfigurationWrite::Missing => return Ok(false),
+        ConfigurationWrite::Unchanged => return Ok(true),
+        ConfigurationWrite::Changed => {}
     }
-    Ok(updated)
+    state
+        .media_cache
+        .invalidate_user_media_read_cache(uid)
+        .await;
+    if let Some(name) = name {
+        state
+            .session_cache
+            .refresh_cached_user_name(uid, name)
+            .await;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

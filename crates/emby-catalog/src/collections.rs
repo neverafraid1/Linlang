@@ -4,7 +4,7 @@ use crate::{
     access::{AccessService, UserAccessContext, require_items_access},
     lists::{ListAccessError, ListActor},
     presentation::{emby_date, stable_tag},
-    projection::{ItemProjection, project_item_dto_with_image_options, requested_fields},
+    projection::{ItemProjection, item_projector, requested_fields},
     user_data::default_user_data_with_favorite,
 };
 use emby_db::{DbError, DbResult, PgPool, repo::collections};
@@ -98,78 +98,82 @@ pub struct CollectionQuery<'a> {
     pub image_type_limit: Option<i32>,
 }
 
+impl CollectionQuery<'_> {
+    pub fn browse_query<'a>(
+        &'a self,
+        access: &'a UserAccessContext,
+        flags: SearchSortFlags,
+    ) -> collections::CollectionBrowseQuery<'a> {
+        collections::CollectionBrowseQuery {
+            viewer_user_id: self.viewer_user_id,
+            is_admin: self.is_admin,
+            visible_library_ids: &access.visible_library_ids,
+            policy: access.visibility_policy(),
+            collection_ids: self.collection_ids,
+            requested_item_ids: self.list_item_ids,
+            exclude_tokens: self.extra.exclude_tokens,
+            include_user_data: self.include_user_data,
+            is_favorite: self.is_favorite,
+            search_term: self.search_term,
+            enable_chinese_search: flags.enable_chinese_search,
+            enable_pinyin_sort: flags.enable_pinyin_sort,
+            name_starts_with: self.extra.name_starts_with,
+            name_starts_with_or_greater: self.extra.name_starts_with_or_greater,
+            name_less_than: self.extra.name_less_than,
+            sort_by: self.sort_by,
+            sort_order: self.sort_order,
+            start_index: self.start_index,
+            limit: self.limit,
+        }
+    }
+}
+
 pub async fn browse(
     service: AccessService<'_>,
     server_id: &str,
     flags: SearchSortFlags,
     query: CollectionQuery<'_>,
 ) -> DbResult<(Vec<Value>, i32)> {
+    if query.extra.is_folder == Some(false) {
+        return Ok((Vec::new(), 0));
+    }
+    let access = UserAccessContext::load(service, query.viewer_user_id).await?;
+    let include_child_count = query.projection == ItemProjection::Detail
+        || requested_fields(query.fields).contains("childcount");
+    let page = collections::browse_page_in_scope(
+        service.db,
+        &query.browse_query(&access, flags),
+        query.extra.scope_library_ids,
+        query.extra.scope_entity_ids,
+        include_child_count,
+    )
+    .await?;
     let CollectionQuery {
         viewer_user_id,
         is_admin,
         include_user_data,
-        is_favorite,
-        start_index,
-        limit,
-        list_item_ids,
-        collection_ids,
         extra,
-        search_term,
-        sort_by,
-        sort_order,
         projection,
         fields,
         enable_images,
         enable_image_types,
         image_type_limit,
+        ..
     } = query;
-    use emby_db::repo::collections::{CollectionBrowseQuery, browse_page_in_scope};
-
-    if extra.is_folder == Some(false) {
-        return Ok((Vec::new(), 0));
-    }
-
-    let SearchSortFlags {
-        enable_chinese_search,
-        enable_pinyin_sort,
-    } = flags;
-    let access = UserAccessContext::load(service, viewer_user_id).await?;
-    let page = browse_page_in_scope(
-        service.db,
-        &CollectionBrowseQuery {
-            viewer_user_id,
-            is_admin,
-            visible_library_ids: &access.visible_library_ids,
-            policy: access.visibility_policy(),
-            collection_ids,
-            requested_item_ids: list_item_ids,
-            exclude_tokens: extra.exclude_tokens,
-            include_user_data,
-            is_favorite,
-            search_term,
-            enable_chinese_search,
-            enable_pinyin_sort,
-            name_starts_with: extra.name_starts_with,
-            name_starts_with_or_greater: extra.name_starts_with_or_greater,
-            name_less_than: extra.name_less_than,
-            sort_by,
-            sort_order,
-            start_index,
-            limit,
-        },
-        extra.scope_library_ids,
-        extra.scope_entity_ids,
-    )
-    .await?;
     let total = i32::try_from(page.total_count).unwrap_or(i32::MAX);
     if page.items.is_empty() {
         return Ok((Vec::new(), total));
     }
-    let row_ids: Vec<i64> = page.items.iter().map(|row| row.collection.id).collect();
-    let mut image_tags = collection_image_tags_for_ids(service.db, &row_ids).await?;
-    let child_count_requested = requested_fields(fields).contains("childcount");
+    let read_images = projection == ItemProjection::Detail
+        || (enable_images != Some(false) && image_type_limit.is_none_or(|limit| limit > 0));
+    let mut image_tags = if read_images {
+        let ids: Vec<_> = page.items.iter().map(|row| row.collection.id).collect();
+        collection_image_tags_for_ids(service.db, &ids).await?
+    } else {
+        HashMap::new()
+    };
     // A library-scoped BoxSet page counts only members of that library.
-    let chart_counts = if (child_count_requested || matches!(projection, ItemProjection::Detail))
+    let chart_counts = if include_child_count
         && extra.scope_library_ids.is_none()
         && extra.scope_entity_ids.is_none()
     {
@@ -183,86 +187,79 @@ pub async fn browse(
     } else {
         HashMap::new()
     };
-    let mut items = Vec::with_capacity(page.items.len());
-    for row in page.items {
-        let collection = row.collection;
-        let (image_tags, backdrop_image_tags) =
-            image_tags.remove(&collection.id).unwrap_or_default();
-        let collection_name = collection.name.clone();
-        let collection_etag = collection_etag(&collection);
-        let provider_ids = normalize_collection_provider_ids(&collection.provider_ids);
-        let external_urls = collection_external_urls_from_providers(&provider_ids);
-        let overview = collection
-            .overview
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let has_primary_image = image_tags.contains_key("Primary");
-        let mut item = BaseItemDto {
-            id: Some(collection.id.to_string()),
-            name: Some(collection_name.clone()),
-            server_id: Some(server_id.to_owned()),
-            etag: Some(collection_etag),
-            date_created: Some(emby_date(collection.created_at)),
-            date_modified: Some(emby_date(collection.date_modified)),
-            can_delete: Some(
-                row.management == "manual"
-                    && (is_admin || collection.user_id == Some(viewer_user_id)),
-            ),
-            linlang_is_private_collection: Some(collection.user_id.is_some()),
-            can_download: Some(false),
-            supports_sync: Some(true),
-            display_order: Some("PremiereDate".into()),
-            display_preferences_id: Some(viewer_user_id.to_string()),
-            forced_sort_name: Some(collection_name.clone()),
-            sort_name: Some(collection_name),
-            overview,
-            child_count: Some(
-                chart_counts
+    let mut project = item_projector(
+        projection,
+        fields,
+        enable_images,
+        enable_image_types,
+        image_type_limit,
+    );
+    let items = page
+        .items
+        .into_iter()
+        .map(|row| {
+            let collection = row.collection;
+            let (image_tags, backdrop_image_tags) =
+                image_tags.remove(&collection.id).unwrap_or_default();
+            let collection_name = collection.name.clone();
+            let collection_etag = collection_etag(&collection);
+            let provider_ids = normalize_collection_provider_ids(&collection.provider_ids);
+            let external_urls = collection_external_urls_from_providers(&provider_ids);
+            let overview = collection
+                .overview
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let has_primary_image = image_tags.contains_key("Primary");
+            let mut item = BaseItemDto {
+                id: Some(collection.id.to_string()),
+                name: Some(collection_name.clone()),
+                server_id: Some(server_id.to_owned()),
+                etag: Some(collection_etag),
+                date_created: Some(emby_date(collection.created_at)),
+                date_modified: Some(emby_date(collection.date_modified)),
+                can_delete: Some(
+                    row.management == "manual"
+                        && (is_admin || collection.user_id == Some(viewer_user_id)),
+                ),
+                linlang_is_private_collection: Some(collection.user_id.is_some()),
+                can_download: Some(false),
+                supports_sync: Some(true),
+                display_order: Some("PremiereDate".into()),
+                display_preferences_id: Some(viewer_user_id.to_string()),
+                forced_sort_name: Some(collection_name.clone()),
+                sort_name: Some(collection_name),
+                overview,
+                child_count: chart_counts
                     .get(&collection.id)
                     .copied()
-                    .unwrap_or(row.visible_child_count)
-                    .try_into()
-                    .unwrap_or(i32::MAX),
-            ),
-            lock_data: Some(collection.is_locked),
-            presentation_unique_key: Some(collection.id.to_string()),
-            provider_ids: Some(provider_ids),
-            image_tags,
-            backdrop_image_tags,
-            primary_image_aspect_ratio: has_primary_image.then_some(2.0 / 3.0),
-            external_urls,
-            item_type: Some("BoxSet".into()),
-            is_folder: Some(true),
-            ..Default::default()
-        };
-        if include_user_data {
-            item.user_data = Some(default_user_data_with_favorite(row.is_favorite));
-        }
-        let mut item = project_item_dto_with_image_options(
-            item,
-            projection,
-            fields,
-            enable_images,
-            enable_image_types,
-            image_type_limit,
-        );
-        if matches!(projection, ItemProjection::Browse)
-            && let Some(object) = item.as_object_mut()
-        {
-            // Box sets omit the generic folder count in Emby's default browse
-            // projection unless explicitly requested via `Fields=ChildCount`,
-            // and an unlocked collection omits LockData.
-            if !child_count_requested {
-                object.remove("ChildCount");
+                    .or(row.visible_child_count)
+                    .map(|count| i32::try_from(count).unwrap_or(i32::MAX)),
+                lock_data: Some(collection.is_locked),
+                presentation_unique_key: Some(collection.id.to_string()),
+                provider_ids: Some(provider_ids),
+                image_tags,
+                backdrop_image_tags,
+                primary_image_aspect_ratio: has_primary_image.then_some(2.0 / 3.0),
+                external_urls,
+                item_type: Some("BoxSet".into()),
+                is_folder: Some(true),
+                ..Default::default()
+            };
+            if include_user_data {
+                item.user_data = Some(default_user_data_with_favorite(row.is_favorite));
             }
-            if !collection.is_locked {
+            let mut card = project(item);
+            if projection == ItemProjection::Browse
+                && !collection.is_locked
+                && let Some(object) = card.as_object_mut()
+            {
                 object.remove("LockData");
             }
-        }
-        items.push(item);
-    }
+            card
+        })
+        .collect();
     Ok((items, total))
 }
 
@@ -424,7 +421,7 @@ mod boxset_projection_tests {
             ..Default::default()
         };
 
-        let projected = project_item_dto_with_image_options(
+        let projected = crate::projection::project_item_dto_with_image_options(
             dto,
             ItemProjection::Browse,
             Some("ProviderIds,Overview"),

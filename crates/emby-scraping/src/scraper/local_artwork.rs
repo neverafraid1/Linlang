@@ -71,6 +71,7 @@ pub(super) async fn apply_local_images(
             continue;
         }
         staged.push(StagedImage {
+            reused_blob: false,
             image_type: image_type.to_owned(),
             image_index: 0,
             path: path.to_string_lossy().into_owned(),

@@ -13,6 +13,7 @@ use crate::{
 };
 use emby_catalog::presentation::emby_date;
 use emby_core::{concurrency::DynamicGate, webhook::UserWebhookKind};
+use emby_db::models::UserImageRow;
 use emby_db::repo::users::{self as user_repo, SettingChange};
 pub use login::{login, logout};
 use policy::*;
@@ -62,28 +63,17 @@ impl crate::runtime::ServiceFactory {
     }
 }
 
-pub struct Avatar {
-    pub path: String,
-    pub tag: String,
-    pub format: Option<String>,
-}
 pub async fn avatar(
     state: &Users,
     uid: Uuid,
     kind: &str,
     index: i32,
-) -> AppResult<(Option<String>, Option<Avatar>)> {
-    let name = state.accounts.user_name(uid).await?;
+) -> AppResult<Option<(String, Option<UserImageRow>)>> {
     let kind = crate::image_store::canonical_image_type(kind);
-    let row = emby_db::repo::images::get_user_image(&state.accounts.db, uid, &kind, index).await?;
-    Ok((
-        name,
-        row.map(|row| Avatar {
-            path: row.path,
-            format: row.format,
-            tag: row.tag,
-        }),
-    ))
+    Ok(
+        emby_db::repo::images::get_user_image_with_name(&state.accounts.db, uid, &kind, index)
+            .await?,
+    )
 }
 pub async fn delete_avatar(
     state: &Users,
@@ -100,13 +90,17 @@ pub async fn delete_avatar(
 
 pub async fn public_users(state: Users) -> AppResult<Vec<Value>> {
     let rows = emby_db::repo::users::get_public(&state.accounts.db).await?;
-    let items = user_rows_to_emby_json(&state, &rows, false).await?;
-    Ok(items)
+    let ids: Vec<_> = rows.iter().map(|user| user.id).collect();
+    let images = user_primary_images(&state, &ids).await?;
+    Ok(rows
+        .iter()
+        .map(|user| public_user_to_emby_json(user, &state.accounts.server_id, images.get(&user.id)))
+        .collect())
 }
 
 pub async fn all_users(state: Users) -> AppResult<Vec<Value>> {
     let rows = emby_db::repo::users::get_all(&state.accounts.db).await?;
-    let items = user_rows_to_emby_json(&state, &rows, true).await?;
+    let items = user_rows_to_emby_json(&state, &rows).await?;
     Ok(items)
 }
 
@@ -122,7 +116,7 @@ pub async fn item_exists(state: &Users, id: i64) -> AppResult<bool> {
 
 pub async fn query(state: Users, params: UserFilter) -> AppResult<Value> {
     let page = emby_db::repo::users::query(&state.accounts.db, &params).await?;
-    let items = user_rows_to_emby_json(&state, &page.items, true).await?;
+    let items = user_rows_to_emby_json(&state, &page.items).await?;
     Ok(json!({"Items": items, "TotalRecordCount": page.total_count}))
 }
 
@@ -188,9 +182,9 @@ pub async fn get(state: Users, uid: Uuid, user_id: String) -> AppResult<Value> {
     let row = emby_db::repo::users::get_by_id(&state.accounts.db, uid)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
-    let fields = UserFields::private(&state).await?;
+    let mode = subtitle_mode(&state).await?;
     let images = user_primary_images(&state, &[uid]).await?;
-    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &fields, images.get(&uid));
+    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &mode, images.get(&uid));
     Ok(user)
 }
 
@@ -222,23 +216,30 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
         .clone()
         .run_owned(async move {
             use emby_db::repo::users::DeleteUserResult;
+            let audit = state.accounts.activity_log().activity_context().await?;
             let owner = reset::owner(&state).await?;
-            let result = emby_db::repo::users::delete_guarded(&state.accounts.db, uid).await;
-            if matches!(result, Ok(DeleteUserResult::LastActiveAdmin)) {
-                return Err(AppError::ValidationError(
-                    "There must be at least one active administrator".into(),
-                ));
-            }
+            let tx = emby_db::begin_tx(&state.accounts.db).await?;
+            let (name, removed_images, reset_removed) =
+                match emby_db::repo::users::delete_guarded_tx(&tx, uid).await? {
+                    DeleteUserResult::Deleted {
+                        name,
+                        images,
+                        reset_removed,
+                    } => (name, images, reset_removed),
+                    DeleteUserResult::LastActiveAdmin => {
+                        return Err(AppError::ValidationError(
+                            "There must be at least one active administrator".into(),
+                        ));
+                    }
+                    DeleteUserResult::NotFound => {
+                        return Err(AppError::NotFound(format!("User {user_id} not found")));
+                    }
+                };
+            audit.record_user_deleted_tx(&tx, uid, &name).await?;
             // A lost commit acknowledgement can also mean the user is already gone.
+            let committed = tx.commit().await;
             evict_cached_user_sessions(&state, uid).await;
-            let DeleteUserResult::Deleted {
-                name,
-                images: removed_images,
-                reset_removed,
-            } = result?
-            else {
-                return Err(AppError::NotFound(format!("User {user_id} not found")));
-            };
+            committed?;
             if reset_removed {
                 reset::remove_password_reset_file(&state).await;
             }
@@ -252,15 +253,9 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             if let Err(error) = state.webhooks.reload().await {
                 tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
             }
-            let activity = state
-                .accounts
-                .activity_log()
-                .record_user_deleted(uid, &name)
-                .await;
             state
                 .accounts
                 .emit_user_change(UserWebhookKind::Deleted, uid, name);
-            activity?;
             Ok(())
         })
         .await
@@ -303,26 +298,18 @@ async fn finish_user_creation(
     configuration: &Value,
     copy_from: Option<Uuid>,
 ) -> AppResult<Value> {
-    let fields = UserFields::private(state).await?;
-    let row = emby_db::repo::users::create_with_optional_playstate_copy(
-        &state.accounts.db,
-        name,
-        hash,
-        policy,
-        configuration,
-        copy_from,
-    )
-    .await?;
-    state
-        .accounts
-        .activity_log()
-        .record_user_created(row.id, &row.name)
-        .await?;
+    let mode = subtitle_mode(state).await?;
+    let audit = state.accounts.activity_log().activity_context().await?;
+    let tx = emby_db::begin_tx(&state.accounts.db).await?;
+    let row =
+        emby_db::repo::users::create_tx(&tx, name, hash, policy, configuration, copy_from).await?;
+    audit.record_user_created_tx(&tx, row.id, &row.name).await?;
+    tx.commit().await?;
     state
         .accounts
         .emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
     // Creation copies configuration and playstate only, never an avatar.
-    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &fields, None);
+    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &mode, None);
     Ok(user)
 }
 
@@ -441,21 +428,27 @@ pub async fn change_password(
             let keep_session =
                 (body.reset_password != Some(true) && actor == uid && !session_id.is_empty())
                     .then_some(session_id.as_str());
+            let audit = state.accounts.activity_log().activity_context().await?;
             let owner = reset::owner(&state).await?;
-            let result = emby_db::repo::users::change_password(
-                &state.accounts.db,
+            let tx = emby_db::begin_tx(&state.accounts.db).await?;
+            let change = emby_db::repo::users::change_password_tx(
+                &tx,
                 uid,
                 (!is_admin).then_some(row.password_hash.as_str()),
                 &hash,
                 keep_session,
             )
-            .await;
-            if result.as_ref().is_ok_and(|change| change.reset_removed) {
+            .await?;
+            audit
+                .record_user_password_changed_tx(&tx, uid, &row.name)
+                .await?;
+            let committed = tx.commit().await;
+            if committed.is_ok() && change.reset_removed {
                 reset::remove_password_reset_file(&state).await;
             }
             drop(owner);
-            match (keep_session, result) {
-                (Some(keep), Ok(change)) => {
+            match (keep_session, committed) {
+                (Some(keep), Ok(())) => {
                     evict_revoked_sessions(&state, uid, keep, change.revoked).await
                 }
                 (_, result) => {
@@ -463,11 +456,6 @@ pub async fn change_password(
                     result?;
                 }
             }
-            state
-                .accounts
-                .activity_log()
-                .record_user_password_changed(row.id, &row.name)
-                .await?;
             state
                 .accounts
                 .emit_user_change(UserWebhookKind::PasswordChanged, row.id, row.name);
@@ -493,16 +481,27 @@ pub async fn update_policy(
         .clone()
         .run_owned(async move {
             use emby_db::repo::users::UpdateUserPolicyResult;
-            let result = emby_db::repo::users::update_policy(&state.accounts.db, uid, &body).await;
-            if matches!(result, Ok(UpdateUserPolicyResult::LastActiveAdmin)) {
-                return Err(AppError::ValidationError(
-                    "There must be at least one active administrator".into(),
-                ));
-            }
-            evict_cached_user_sessions(&state, uid).await;
-            let UpdateUserPolicyResult::Updated(row) = result? else {
-                return Err(AppError::NotFound(format!("User {user_id} not found")));
+            let audit = state.accounts.activity_log().activity_context().await?;
+            let tx = emby_db::begin_tx(&state.accounts.db).await?;
+            let name = match emby_db::repo::users::update_policy_tx(&tx, uid, &body).await? {
+                UpdateUserPolicyResult::Unchanged => {
+                    tx.commit().await?;
+                    return Ok(());
+                }
+                UpdateUserPolicyResult::LastActiveAdmin => {
+                    return Err(AppError::ValidationError(
+                        "There must be at least one active administrator".into(),
+                    ));
+                }
+                UpdateUserPolicyResult::NotFound => {
+                    return Err(AppError::NotFound(format!("User {user_id} not found")));
+                }
+                UpdateUserPolicyResult::Updated { name } => name,
             };
+            audit.record_user_policy_updated_tx(&tx, uid, &name).await?;
+            let committed = tx.commit().await;
+            evict_cached_user_sessions(&state, uid).await;
+            committed?;
             if let Err(error) = state
                 .scrobble
                 .reload_user(&state.scrobble_context, uid)
@@ -512,12 +511,7 @@ pub async fn update_policy(
             }
             state
                 .accounts
-                .activity_log()
-                .record_user_policy_updated(row.id, &row.name)
-                .await?;
-            state
-                .accounts
-                .emit_user_change(UserWebhookKind::PolicyUpdated, row.id, row.name);
+                .emit_user_change(UserWebhookKind::PolicyUpdated, uid, name);
             Ok(())
         })
         .await
@@ -585,14 +579,9 @@ pub async fn clear_tracks(
 }
 
 pub async fn typed_setting(state: Users, uid: Uuid, key: String) -> AppResult<Value> {
-    let config = user_repo::configuration(&state.accounts.db, uid).await?;
-    let value = config
-        .get("TypedSettings")
-        .and_then(Value::as_object)
-        .and_then(|settings| settings.get(&key))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    Ok(value)
+    let entry =
+        user_repo::configuration_entry(&state.accounts.db, uid, "TypedSettings", &key).await?;
+    Ok(entry.unwrap_or_else(|| json!({})))
 }
 
 pub async fn set_typed_setting(

@@ -124,33 +124,34 @@ pub(in crate::emby_migration) async fn import_source_item(
     source_server_id: &str,
     people_cache: &PersonImportCache,
 ) -> AppResult<items::MigrationWrite> {
-    let people = normalized_people(source_item, source_server_id, people_cache);
+    let people = normalized_people(source_item, source_server_id, people_cache)?;
     let extra_data = build_item_extra_data(source_item, source_server_id);
     let update = MediaItemUpdate {
         name: string_field(source_item, "Name"),
         run_time_ticks: i64_field(source_item, "RunTimeTicks"),
         index_number: i32_field(source_item, "IndexNumber"),
         parent_index_number: i32_field(source_item, "ParentIndexNumber").or(target.season_number),
-        people: Some(people),
+        people,
         extra_data: Some(Value::Object(extra_data)),
         ..metadata_fields(source_item)
     };
-    let write = update.apply_unlocked(&state.db, target.id).await?;
-    if write.preserved_locked_target && target.hierarchy {
-        return Ok(write);
-    }
-    let surviving_target_id = write.version_id;
-
-    if matches!(
-        string_field(source_item, "Type").as_deref(),
-        Some("Movie" | "Episode" | "Video")
-    ) {
-        import_media_info(state, source_item, surviving_target_id, mappings).await?;
-    }
-    if let Some(chapters) = extract_sanitized_chapters(source_item) {
-        items::update_chapters(&state.db, surviving_target_id, &chapters).await?;
-    }
-    Ok(write)
+    let media = match string_field(source_item, "Type").as_deref() {
+        Some("Movie" | "Episode" | "Video") => {
+            prepare_media_info(source_item, Some(target.id), mappings).map(Into::into)
+        }
+        _ => None,
+    };
+    let chapters = extract_sanitized_chapters(source_item)?;
+    update
+        .apply_imported(
+            &state.db,
+            target.id,
+            media.as_ref(),
+            chapters.as_ref(),
+            target.hierarchy,
+        )
+        .await
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

@@ -19,20 +19,39 @@ pub async fn get_movie_recommendations(
         .unwrap_or(20) as i64;
     let mut access = UserAccessContext::load(state.catalog_access(), user_id).await?;
 
+    let mut allowed_versions = None;
     if let Some(parent_id) = q.parent_id.as_deref() {
         validate_recommendation_parent_id(parent_id)?;
-        if let Some(resolved_parent) = parse_optional_parent_id(Some(parent_id))? {
-            if access.visible_library_ids.contains(&resolved_parent) {
-                access.visible_library_ids = vec![resolved_parent];
-            } else {
+        if let Some(id) = parse_optional_parent_id(Some(parent_id))? {
+            use emby_catalog::virtual_libraries::{
+                ResolvedScope, resolve_virtual_library_matched_scope,
+            };
+            if !access.visible_library_ids.contains(&id) {
                 return Ok(json!([]));
+            }
+            match resolve_virtual_library_matched_scope(
+                &state.db,
+                Some(id),
+                &access,
+                user_id,
+                Some(vec!["movie".into()]),
+            )
+            .await?
+            {
+                ResolvedScope::Physical => access.visible_library_ids = vec![id],
+                ResolvedScope::Empty => return Ok(json!([])),
+                ResolvedScope::Matched(scope) => {
+                    access.visible_library_ids = scope.effective_library_ids;
+                    allowed_versions = Some(scope.matched_version_ids);
+                }
             }
         }
     }
-
-    let mut source_rows = recommendation_source_rows(&state, user_id, &access).await?;
+    let mut source_rows =
+        recommendation_source_rows(&state, user_id, &access, allowed_versions.as_deref()).await?;
     if source_rows.is_empty() {
-        source_rows = recommendation_fallback_rows(&state, &access).await?;
+        source_rows =
+            recommendation_fallback_rows(&state, &access, allowed_versions.clone()).await?;
     }
 
     const MAX_CANDIDATE_PEOPLE: usize = 60;
@@ -53,10 +72,7 @@ pub async fn get_movie_recommendations(
     if candidate_people.is_empty() {
         return Ok(json!([]));
     }
-    let options = ItemListOptions {
-        fields: None,
-        ..q.list_options(ItemProjection::Suggestions, false)
-    };
+    let options = q.list_options(ItemProjection::Suggestions, false);
     let batch_ids = candidate_people
         .iter()
         .map(|(person, _)| person.id.to_string())
@@ -65,6 +81,7 @@ pub async fn get_movie_recommendations(
         .saturating_mul(4)
         .clamp(100, 600);
     let batch_query = ItemQuery {
+        ids: allowed_versions,
         person_ids: Some(batch_ids),
         person_types: Some(vec!["Actor".into(), "Director".into()]),
         sort_by: Some("CommunityRating".into()),
@@ -199,15 +216,15 @@ async fn recommendation_source_rows(
     state: &Browse,
     user_id: Uuid,
     access: &UserAccessContext,
+    allowed_versions: Option<&[i64]>,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
     let ids = emby_db::repo::playstate::get_recently_played_item_ids_for_user(
         &state.db,
         user_id,
         Some("Movie"),
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
+        allowed_versions,
         RECOMMENDATION_RECENT_SOURCE_LIMIT,
     )
     .await?;
@@ -230,8 +247,10 @@ async fn recommendation_source_rows(
 async fn recommendation_fallback_rows(
     state: &Browse,
     access: &UserAccessContext,
+    ids: Option<Vec<i64>>,
 ) -> AppResult<Vec<emby_db::models::MediaItemRow>> {
     let query = ItemQuery {
+        ids,
         sort_by: Some("CommunityRating".into()),
         sort_order: Some("Descending".into()),
         limit: Some(50),

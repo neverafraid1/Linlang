@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn multipart_info_detects_cd_suffix() {
     let info = multipart_info("/media/Movie Name CD2.mkv").unwrap();
-    assert_eq!(info.base_name, "Movie Name");
+    assert_eq!(info.dir_key, "/media");
     assert_eq!(info.base_key, "moviename");
     assert_eq!(info.part_number, 2);
 }

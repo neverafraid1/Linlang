@@ -6,7 +6,7 @@ use emby_db::repo::people::PersonRow;
 use emby_db::repo::taxonomy::{GenreRow, TaxonomyKind, VisibleTaxonomyValue};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::authentication::AuthenticatedUser;
 use crate::browse::Browse;
@@ -217,10 +217,94 @@ pub(super) async fn visible_facet_spellings(
         kind,
         VIDEO_ITEM_TYPES,
         &access.visible_library_ids,
+        None,
         access.visibility_policy(),
     )
     .await
     .map_err(Into::into)
+}
+
+/// The two public ID formats hash the spelling, while item filters match the
+/// name case-insensitively. A chip from a different library can therefore use
+/// a spelling absent from this parent. Only unresolved IDs need that lookup.
+pub(super) async fn studio_names_by_ids(
+    state: &Browse,
+    access: &emby_catalog::access::UserAccessContext,
+    query: &emby_db::repo::items::ItemQuery,
+    ids: &[String],
+) -> AppResult<Vec<String>> {
+    let mut pending: HashSet<_> = ids
+        .iter()
+        .filter(|id| match id.len() {
+            16 => id.bytes().all(|b| b.is_ascii_hexdigit()),
+            1..=10 => id.bytes().all(|b| b.is_ascii_digit()),
+            _ => false,
+        })
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let visible = access.visible_library_ids.as_slice();
+    let libraries = match &query.library_id {
+        Some(id) if visible.contains(id) => std::slice::from_ref(id),
+        Some(_) => return Ok(Vec::new()),
+        None => visible,
+    };
+    let parent = query
+        .series_id
+        .or(query.season_id)
+        .map(|id| (id, true))
+        .or_else(|| query.parent_id.map(|id| (id, false)));
+    let include = query
+        .item_types
+        .as_deref()
+        .unwrap_or(query.item_type.as_slice());
+    let types: Vec<_> = VIDEO_ITEM_TYPES
+        .iter()
+        .copied()
+        .filter(|kind| include.is_empty() || include.iter().any(|value| value.as_str() == *kind))
+        .collect();
+    let candidates = emby_db::repo::taxonomy::visible_facet_spellings(
+        &state.db,
+        TaxonomyKind::Studios,
+        &types,
+        libraries,
+        parent,
+        access.visibility_policy(),
+    )
+    .await?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut found = matching_studio_names(candidates, &mut pending);
+    let scoped = libraries != visible || parent.is_some() || types != VIDEO_ITEM_TYPES;
+    if scoped && !pending.is_empty() {
+        let other = visible_facet_spellings(state, access, TaxonomyKind::Studios).await?;
+        found.extend(matching_studio_names(other, &mut pending));
+    }
+    Ok(found)
+}
+
+fn matching_studio_names(mut names: Vec<String>, pending: &mut HashSet<String>) -> Vec<String> {
+    // The numeric ID has just 31 bits. Preserve all local matches if two
+    // different names happen to share the same ID.
+    let mut matched = HashSet::new();
+    names.retain(|name| {
+        let hex = taxonomy_id("Studio", name);
+        let numeric =
+            emby_catalog::item_dto::stable_numeric_id(&format!("studio:{name}")).to_string();
+        let mut found = false;
+        for id in [hex, numeric] {
+            if pending.contains(&id) {
+                matched.insert(id);
+                found = true;
+            }
+        }
+        found
+    });
+    pending.retain(|id| !matched.contains(id));
+    names
 }
 
 fn taxonomy_user_id(auth: &AuthenticatedUser, requested: Option<&str>) -> AppResult<Uuid> {
@@ -355,8 +439,8 @@ fn paged_taxonomy_values(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let mut unique = BTreeMap::<String, String>::new();
-    for value in values {
+    let mut unique = BTreeMap::<String, &str>::new();
+    for value in &values {
         let value = value.trim();
         if value.is_empty() {
             continue;
@@ -370,11 +454,12 @@ fn paged_taxonomy_values(
         }) {
             continue;
         }
-        unique
-            .entry(value.to_lowercase())
-            .or_insert_with(|| value.to_string());
+        // Dictionary SQL returns an unordered set. A label can also be its
+        // public ID, so the chosen spelling must not depend on row order.
+        let label = unique.entry(value.to_lowercase()).or_insert(value);
+        *label = (*label).min(value);
     }
-    let mut all_values: Vec<String> = unique.into_values().collect();
+    let mut all_values: Vec<_> = unique.into_values().collect();
     if numeric_years {
         // Years come from an integer column. Preserve numeric order for all widths.
         all_values.sort_by_key(|year| year.parse::<i32>().ok());
@@ -389,7 +474,12 @@ fn paged_taxonomy_values(
         .unwrap_or_else(|| all_values.len().saturating_sub(start) as i64)
         .max(0) as usize;
     PagedTaxonomyValues {
-        items: all_values.into_iter().skip(start).take(limit).collect(),
+        items: all_values
+            .into_iter()
+            .skip(start)
+            .take(limit)
+            .map(str::to_owned)
+            .collect(),
         total: if q.enable_total_record_count == Some(false) {
             0
         } else {
@@ -810,18 +900,17 @@ mod tests {
 
     #[test]
     fn tag_dictionary_folds_unicode_case_before_counting_and_paging() {
-        let page = paged_taxonomy_values(
-            vec!["ÉTÉ".into(), "été".into(), "Aventure".into()],
-            &TaxonomyQuery {
-                start_index: Some(1),
-                limit: Some(1),
-                ..Default::default()
-            },
-            false,
-            false,
-        );
-        assert_eq!(page.total, 2);
-        assert_eq!(page.items, ["ÉTÉ"]);
+        let query = TaxonomyQuery {
+            start_index: Some(1),
+            limit: Some(1),
+            ..Default::default()
+        };
+        for names in [["ÉTÉ", "été"], ["été", "ÉTÉ"]] {
+            let values = vec![names[0].into(), names[1].into(), "Aventure".into()];
+            let page = paged_taxonomy_values(values, &query, false, false);
+            assert_eq!(page.total, 2);
+            assert_eq!(page.items, ["ÉTÉ"]);
+        }
     }
 
     #[test]

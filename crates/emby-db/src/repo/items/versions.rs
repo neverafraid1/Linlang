@@ -657,6 +657,7 @@ async fn resolve_without_provider_change(
         return Ok(CanonicalResolution::SourceLocked(entity_id));
     }
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
+        bindings_changed: false,
         entity_id,
         version_id,
         locked_descendant_entity_ids: Vec::new(),
@@ -957,19 +958,23 @@ pub(super) async fn canonical_entity_for_version_with_options(
         current_entity_id = target_entity_id;
     }
 
-    if write_provider_bindings && !(redirected_to_existing_entity && target_is_locked) {
-        bind_canonical_provider_ids(
-            transaction,
-            current_entity_id,
-            library_id,
-            &item_type,
-            bindings,
-            replace_provider_ids && !redirected_to_existing_entity,
-        )
-        .await?;
-    }
+    let bindings_changed =
+        if write_provider_bindings && !(redirected_to_existing_entity && target_is_locked) {
+            bind_canonical_provider_ids(
+                transaction,
+                current_entity_id,
+                library_id,
+                &item_type,
+                bindings,
+                replace_provider_ids && !redirected_to_existing_entity,
+            )
+            .await?
+        } else {
+            false
+        };
 
     Ok(CanonicalResolution::Resolved(CanonicalVersion {
+        bindings_changed,
         entity_id: current_entity_id,
         version_id: canonical_version_id,
         locked_descendant_entity_ids,
@@ -982,6 +987,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
 }
 
 pub(super) struct CanonicalVersion {
+    pub(super) bindings_changed: bool,
     pub(super) entity_id: i64,
     pub(super) version_id: i64,
     pub(super) locked_descendant_entity_ids: Vec<i64>,

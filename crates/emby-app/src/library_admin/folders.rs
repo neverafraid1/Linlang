@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use crate::library_helpers::{
-    create_library_options, library_paths, options_with_path_infos, stored_path_info,
-    stored_path_infos, update_path_info, updated_library_options, valid_mount_fields,
-    validate_added_library_path, validate_library_paths, virtual_folder_library_options,
+    create_library_options, libraries_for_media_path, library_paths, options_with_path_infos,
+    physical_library_paths, stored_path_info, stored_path_infos, update_path_info,
+    updated_library_options, valid_mount_fields, validate_added_library_path,
+    validate_library_paths, virtual_folder_library_options,
 };
 #[cfg(test)]
 use emby_catalog::presentation::emby_date;
@@ -46,8 +47,8 @@ pub async fn refresh_library(state: &LibraryAdmin, query: RefreshLibraryQuery) -
         )
         .await?;
     } else if let Some(directory) = directory {
-        let libraries = emby_db::repo::libraries::get_all(&state.db).await?;
-        for library_id in libraries_for_media_path(&media_roots(&libraries)?, &directory) {
+        let libraries = physical_library_paths(&state.db, None).await?;
+        for library_id in libraries_for_media_path(&libraries, &directory) {
             enqueue_library_refresh(state, Some(library_id), directory.clone()).await?;
         }
     } else {
@@ -86,9 +87,15 @@ pub async fn media_updated(
     user_id: uuid::Uuid,
     body: Value,
 ) -> AppResult<()> {
-    let libraries = media_roots(&load_visible_libraries(state, user_id).await?)?;
-
-    if let Some(updates) = body.get("Updates").and_then(|v| v.as_array()) {
+    if let Some(updates) = body
+        .get("Updates")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+    {
+        let access =
+            emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
+        let libraries =
+            physical_library_paths(&state.db, Some(&access.visible_library_ids)).await?;
         for update in updates {
             let Some(path_str) = update
                 .get("Path")
@@ -129,27 +136,6 @@ fn media_update_kind(update_type: Option<&str>) -> FsEventKind {
     }
 }
 
-fn media_roots(libraries: &[emby_db::models::LibraryRow]) -> AppResult<Vec<(i64, Vec<String>)>> {
-    libraries
-        .iter()
-        .filter(|library| !library.is_virtual())
-        .map(|library| Ok((library.id, library_paths(library)?)))
-        .collect()
-}
-
-fn libraries_for_media_path(
-    libraries: &[(i64, Vec<String>)],
-    media_path: &std::path::Path,
-) -> Vec<i64> {
-    let mut matches = libraries
-        .iter()
-        .filter(|(_, paths)| paths.iter().any(|root| media_path.starts_with(root)))
-        .map(|(id, _)| *id)
-        .collect::<Vec<_>>();
-    matches.sort_unstable();
-    matches
-}
-
 pub async fn get_media_folders(state: &LibraryAdmin, user_id: uuid::Uuid) -> AppResult<Value> {
     let libs = load_visible_libraries(state, user_id).await?;
     let items = collection_folder_items(&state.db, &state.server_id, &libs, false).await?;
@@ -158,12 +144,11 @@ pub async fn get_media_folders(state: &LibraryAdmin, user_id: uuid::Uuid) -> App
 }
 
 pub async fn get_physical_paths(state: &LibraryAdmin) -> AppResult<Vec<String>> {
-    let libs = emby_db::repo::libraries::get_all(&state.db).await?;
-    let mut paths: Vec<String> = Vec::new();
-    for lib in &libs {
-        paths.extend(library_paths(lib)?);
-    }
-    Ok(paths)
+    Ok(physical_library_paths(&state.db, None)
+        .await?
+        .into_iter()
+        .flat_map(|(_, paths)| paths)
+        .collect())
 }
 
 pub async fn get_selectable_folders(state: &LibraryAdmin) -> AppResult<Vec<Value>> {
@@ -252,20 +237,20 @@ fn required_path_error(parameter: &str) -> AppError {
     AppError::MissingParameter(parameter.to_owned())
 }
 
+fn virtual_folder_id(raw: &str) -> AppResult<i64> {
+    if !crate::resource_ids::is_well_formed_media_id(raw) {
+        return Err(AppError::InvalidMediaId);
+    }
+    crate::resource_ids::parse_media_id(raw).ok_or(AppError::MissingObject)
+}
+
 async fn virtual_folder_by_id(
     state: &LibraryAdmin,
     id_str: &str,
 ) -> AppResult<emby_db::models::LibraryRow> {
-    let trimmed = id_str.trim();
-    let id = trimmed
-        .parse::<i64>()
-        .map_err(|_| AppError::InvalidMediaId)?;
-    let library = if crate::resource_ids::parse_media_id(trimmed).is_some() {
-        emby_db::repo::libraries::get_by_id(&state.db, id).await?
-    } else {
-        None
-    };
-    library.ok_or(AppError::MissingObject)
+    emby_db::repo::libraries::get_by_id(&state.db, virtual_folder_id(id_str)?)
+        .await?
+        .ok_or(AppError::MissingObject)
 }
 
 fn body_id_string(body: &Value) -> Option<String> {
@@ -385,10 +370,10 @@ pub async fn rename_virtual_folder(state: &LibraryAdmin, body: Value) -> AppResu
             },
         )
         .await?;
-    } else {
-        emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None).await?;
+    } else if emby_db::repo::libraries::update(&state.db, library.id, Some(new_name), None, None)
+        .await?
+    {
         state.media_cache.invalidate_media_read_cache().await;
-        state.indexing.notify_library_watchers();
     }
     Ok(())
 }
@@ -472,13 +457,16 @@ async fn change_path(
     action: PathAction,
     refresh: bool,
 ) -> AppResult<()> {
-    let library = virtual_folder_by_id(state, id).await?;
-    if matches!(action, PathAction::Add(_)) {
+    let library_id = if matches!(action, PathAction::Add(_)) {
+        let library = virtual_folder_by_id(state, id).await?;
         PathAction::validate_library(&library)?;
         validate_added_library_path(&path).await?;
-    }
+        library.id
+    } else {
+        virtual_folder_id(id)?
+    };
     let removed = matches!(action, PathAction::Remove).then(|| path.clone());
-    commit_locations(state, library.id, removed, refresh, move |locked| {
+    commit_locations(state, library_id, removed, refresh, move |locked| {
         action.apply(locked, &path)
     })
     .await
@@ -634,11 +622,15 @@ pub async fn update_virtual_folder_path(state: &LibraryAdmin, body: Value) -> Ap
 
 pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppResult<()> {
     let id_str = body_id_string(&body).ok_or(AppError::InvalidMediaId)?;
-    let library = virtual_folder_by_id(state, &id_str).await?;
+    let library_id = virtual_folder_id(&id_str)?;
     let Some(options) = library_options(&body)?.cloned() else {
-        return Ok(());
+        return if emby_db::repo::libraries::exists(&state.db, library_id).await? {
+            Ok(())
+        } else {
+            Err(AppError::MissingObject)
+        };
     };
-    commit_locations(state, library.id, None, false, move |locked| {
+    commit_locations(state, library_id, None, false, move |locked| {
         let persisted_options = updated_library_options(&options, &locked.r#type);
         let (_, infos) = library_locations(locked)?;
         Ok(Some((
@@ -824,14 +816,17 @@ mod tests {
         let movies = 10_i64;
         let shows = 11_i64;
         let duplicate_root = 12_i64;
-        let libraries = super::media_roots(&[
+        let libraries = [
             library(movies, json!(["/media/movies"])),
             library(shows, json!(["/media/shows"])),
             library(
                 duplicate_root,
                 json!(["/media/movies", "/media/movies/duplicates"]),
             ),
-        ])?;
+        ]
+        .into_iter()
+        .map(|row| Ok((row.id, super::library_paths(&row)?)))
+        .collect::<crate::AppResult<Vec<_>>>()?;
 
         assert_eq!(
             libraries_for_media_path(
@@ -848,7 +843,14 @@ mod tests {
             libraries_for_media_path(&libraries, std::path::Path::new("/unknown/file.mkv"))
                 .is_empty()
         );
-        assert!(super::media_roots(&[library(movies, json!(["/media", 42]))]).is_err());
+        assert!(
+            libraries_for_media_path(
+                &libraries,
+                std::path::Path::new("/media/movies/../shows/x.mkv")
+            )
+            .is_empty()
+        );
+        assert!(super::library_paths(&library(movies, json!(["/media", 42]))).is_err());
         Ok(())
     }
 

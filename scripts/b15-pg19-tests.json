@@ -278,6 +278,13 @@
       "environment": "TEST_DATABASE_URL",
       "kind": "pg19",
       "package": "emby-app",
+      "test": "tasks::pg19::smart_collection_failure_reaches_scheduled_task_result"
+    },
+    {
+      "ci_group": "app",
+      "environment": "TEST_DATABASE_URL",
+      "kind": "pg19",
+      "package": "emby-app",
       "test": "tasks::pg19::stale_settlement_retry_does_not_cancel_newer_run"
     },
     {
@@ -502,6 +509,14 @@
       "package": "emby-clouddrive",
       "test": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe"
     }
+  ],
+  "integration_regressions": [
+    "cover_generator_test::collection_cover_pages_preserve_rank_pins_and_seed",
+    "emby_migration_test::lazy_tv::reimport_preserves_incomplete_credits_and_accepts_explicit_clear",
+    "emby_migration_test::lazy_tv::truncated_image_import_keeps_the_previous_poster",
+    "external_lists_test::external_list_snapshot_rejects_damage_and_preserves_unchanged_rows",
+    "library_test::probe_only_waits_for_technical_data_and_rejects_an_unreadable_locked_movie",
+    "sessions_test::session_additional_users_follow_rename_and_deletion"
   ],
   "origin_counts": {
     "crates/emby-server/src/scanner_service.rs": 2,

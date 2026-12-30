@@ -153,9 +153,8 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     row.is_folder = true;
     row.is_synthetic = true;
     let id = items::insert(pool, &row).await?;
-    let entity = items::entity_id_for_version(pool, id)
-        .await?
-        .context("entity")?;
+    assert!(tracking::can_catch_up(pool, id).await?);
+    assert!(!tracking::can_catch_up(pool, -1).await?);
     let job = ScrapeQueueItem {
         library_id: lib,
         item_id: id,
@@ -203,7 +202,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
         miss.next_retry_at,
         miss.attempted_at.map(|t| t + Duration::hours(24))
     );
-    assert!(tracking::is_scrape_in_backoff(pool, entity).await?);
+    assert!(!tracking::can_catch_up(pool, id).await?);
     assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 0, 1));
     assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
     for mode in [ScrapeMode::Queued, ScrapeMode::CatchUp] {
@@ -250,7 +249,7 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     assert_eq!(response.status(), 204);
     let success = wait_for_status(pool, id, "ok").await?;
     assert!(success.error.is_none() && success.next_retry_at.is_none());
-    assert!(!tracking::is_scrape_in_backoff(pool, entity).await?);
+    assert!(tracking::can_catch_up(pool, id).await?);
     verify_queued_sidecar_after_rescan(&app, lib).await?;
     verify_failed_scrape_queue(&app, lib).await?;
     libraries::delete(pool, lib).await?;
@@ -399,10 +398,7 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
             }
         }
         assert_eq!(state.status.as_deref(), Some("failed"));
-        let entity = items::entity_id_for_version(pool, id)
-            .await?
-            .context("entity")?;
-        assert!(tracking::is_scrape_in_backoff(pool, entity).await?);
+        assert!(!tracking::can_catch_up(pool, id).await?);
         assert!(!tracking::scrape_queue_item_due(pool, id).await?);
         assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 0);
         assert_eq!(
@@ -513,7 +509,7 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     let terminal = history(&pool, id).await?;
     assert_eq!(terminal.status.as_deref(), Some("failed"));
     assert!(terminal.next_retry_at.is_none());
-    assert!(tracking::is_scrape_in_backoff(&pool, entity).await?);
+    assert!(!tracking::can_catch_up(&pool, id).await?);
     assert_eq!(tracking::enqueue_scrape_queue_items(&pool, jobs).await?, 0);
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 1, 0));
     assert_eq!(
@@ -563,6 +559,18 @@ async fn scrape_issues_and_retry_are_admin_only_and_scoped_to_the_library() -> R
     let missed = movie(pool, lib, "First", false).await?;
     let failed = movie(pool, lib, "Second", true).await?;
     let outside = movie(pool, other, "Second", true).await?;
+    items::update_metadata(
+        pool,
+        failed.item_id,
+        &items::MediaItemUpdate {
+            locked_fields: Some(json!(["Overview"])),
+            genres: Some(json!(["Drama"])),
+            studios: Some(json!([{"Name": "Studio"}])),
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::common::set_artwork(pool, failed.item_id, &[("Primary", "issue-poster")]).await;
     tracking::finish_scrape_attempt(pool, missed.item_id, tracking::ScrapeResult::NoMatch).await?;
     for job in [&failed, &outside] {
         tracking::finish_scrape_attempt(
@@ -605,7 +613,7 @@ async fn scrape_issues_and_retry_are_admin_only_and_scoped_to_the_library() -> R
         assert_eq!(item["ScrapeStatus"], status);
         assert!(!page.to_string().contains("hidden"));
     }
-    let path = format!("{issues}&SearchTerm=Second&IssueFilter=all");
+    let path = format!("{issues}&SearchTerm=Second&IssueFilter=all&Genres=Drama&Studios=Studio");
     let search: Value = app
         .get_auth(&path, &token)
         .send()
@@ -614,7 +622,12 @@ async fn scrape_issues_and_retry_are_admin_only_and_scoped_to_the_library() -> R
         .json()
         .await?;
     assert_eq!(search["TotalRecordCount"], 1);
-    assert_eq!(search["Items"][0]["Id"], failed.item_id.to_string());
+    let item = &search["Items"][0];
+    assert_eq!(item["Id"], failed.item_id.to_string());
+    assert_eq!(item["Overview"], "Synopsis");
+    assert_eq!(item["ImageTags"]["Primary"], "issue-poster");
+    assert_eq!(item["LockedFields"], json!(["Overview"]));
+    assert!(item["ProviderIds"]["Tmdb"].is_string());
     let path = format!("{issues}&StartIndex=1&Limit=1");
     let second: Value = app.get_auth(&path, &token).send().await?.json().await?;
     assert_eq!(second["TotalRecordCount"], 2);

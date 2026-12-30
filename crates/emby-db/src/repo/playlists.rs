@@ -274,6 +274,19 @@ pub async fn upsert_imported_with_refs(
     let resolved_keys = resolve_media_refs_locked_orm(&tx, member_refs).await?;
     let any_missing_post_lock = resolved_keys.iter().any(Option::is_none);
 
+    let mut deferred_count = 0usize;
+    let ordered_keys: Vec<i64> = resolved_keys
+        .into_iter()
+        .flatten()
+        .map(|resolved| {
+            if resolved.is_deferred {
+                deferred_count += 1;
+            }
+            resolved.content_id
+        })
+        .collect();
+
+    let member_count = ordered_keys.len();
     // A concurrent import can create this source while our insert waits.
     // Only the transaction that actually inserted a row may skip replacement checks.
     let inserted = Playlists::insert(playlists::ActiveModel {
@@ -308,14 +321,20 @@ pub async fn upsert_imported_with_refs(
                 tx.commit().await.map_err(orm_err)?;
                 return Ok(PlaylistUpsertOutcome::PreservedIncomplete { id });
             }
-            playlist_change(id)
+            let changed = sync_imported_entries(&tx, id, ordered_keys.as_slice()).await?;
+            let mut update = playlist_change(id);
+            if !changed {
+                update = update.filter(Expr::cust_with_values(
+                    "(name, media_type) IS DISTINCT FROM ($1::text, $2::text)",
+                    [
+                        name.to_owned().into(),
+                        sea_orm::Value::from(media_type.map(str::to_owned)),
+                    ],
+                ));
+            }
+            update
                 .col_expr(Col::Name, Expr::val(name.to_owned()))
                 .col_expr(Col::MediaType, Expr::val(media_type.map(str::to_owned)))
-                .exec(&tx)
-                .await
-                .map_err(orm_err)?;
-            PlaylistItems::delete_many()
-                .filter(ItemCol::PlaylistId.eq(id))
                 .exec(&tx)
                 .await
                 .map_err(orm_err)?;
@@ -324,20 +343,9 @@ pub async fn upsert_imported_with_refs(
         Err(err) => return Err(orm_err(err)),
     };
 
-    let mut deferred_count = 0usize;
-    let ordered_keys: Vec<i64> = resolved_keys
-        .into_iter()
-        .flatten()
-        .map(|resolved| {
-            if resolved.is_deferred {
-                deferred_count += 1;
-            }
-            resolved.content_id
-        })
-        .collect();
-
-    let member_count = ordered_keys.len();
-    append_locked_entries(&tx, id, ordered_keys).await?;
+    if !existed {
+        append_locked_entries(&tx, id, ordered_keys).await?;
+    }
 
     tx.commit().await.map_err(orm_err)?;
     if existed {
@@ -353,6 +361,43 @@ pub async fn upsert_imported_with_refs(
             deferred_count,
         })
     }
+}
+
+/// A playlist can contain the same film more than once. Pair occurrences in
+/// playback order so a retained entry ID never starts referring to another film.
+/// Only the current playlist participates in the full join, including removals.
+async fn sync_imported_entries(
+    tx: &DatabaseTransaction,
+    playlist_id: i64,
+    keys: &[i64],
+) -> DbResult<bool> {
+    // arch-guard: allow-raw-sql(PostgreSQL windowed occurrence matching and MERGE preserve playlist entry identities in one statement)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH previous AS (
+             SELECT content_id, entry_id, sort_order FROM playlist_items WHERE playlist_id = $1
+           ), numbered AS (
+             SELECT content_id, entry_id, row_number() OVER (
+                 PARTITION BY content_id ORDER BY sort_order, entry_id) AS occurrence
+             FROM previous
+           ), requested AS (
+             SELECT content_id, ord - 1 AS pos, row_number() OVER (
+                 PARTITION BY content_id ORDER BY ord) AS occurrence
+             FROM unnest($2::bigint[]) WITH ORDINALITY AS src(content_id, ord)
+           )
+           MERGE INTO playlist_items p
+           USING (SELECT entry_id, content_id, pos FROM numbered
+                  FULL JOIN requested USING (content_id, occurrence)
+                  WHERE (SELECT array_agg(content_id ORDER BY sort_order, entry_id)
+                         FROM previous) IS DISTINCT FROM $2::bigint[]) AS diff
+           ON p.playlist_id = $1 AND p.entry_id = diff.entry_id
+           WHEN MATCHED AND diff.pos IS NULL THEN DELETE
+           WHEN MATCHED AND p.sort_order <> diff.pos THEN UPDATE SET sort_order = diff.pos
+           WHEN NOT MATCHED THEN INSERT (playlist_id, content_id, sort_order)
+                VALUES ($1, diff.content_id, diff.pos)"#,
+        [playlist_id.into(), keys.to_vec().into()],
+    );
+    Ok(tx.execute_raw(stmt).await.map_err(orm_err)?.rows_affected() != 0)
 }
 
 pub async fn delete(pool: &PgPool, id: i64) -> DbResult<()> {

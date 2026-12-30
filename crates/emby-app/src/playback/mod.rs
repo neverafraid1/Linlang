@@ -178,7 +178,9 @@ impl PlaybackService {
             _ => None,
         };
         let tracks = tracks::prepare(&self, &mut runtime, &input.report, resolved).await?;
-        let capabilities = self.stage_player_update(&auth.session_id, &input).await?;
+        let capabilities = self
+            .stage_player_update(&auth.session_id, &input, starting)
+            .await?;
         // A time update only publishes in memory. Once a durable change can
         // begin, keep its session guard even if the HTTP future is cancelled.
         if !action.writes() && capabilities.is_none() && tracks.is_none() {
@@ -215,6 +217,13 @@ impl PlaybackService {
         let id = &auth.session_id;
         let history = action.history(&runtime, &input);
         let writes_history = history.is_some();
+        let previous = match action {
+            Action::Start { .. } | Action::Progress { starting: true, .. } => {
+                self.playback.pending_before_switch(id, &runtime)
+            }
+            _ => None,
+        };
+        let previous_user = previous.as_ref().map(|update| update.user_id);
         let mut changed = tracks.is_some();
         let written = playstate::commit_report(
             &self.db,
@@ -223,6 +232,19 @@ impl PlaybackService {
                 item_id: runtime.item_id,
                 now_playing: action
                     .now_playing(capabilities.as_ref().map(|pending| &pending.value)),
+                previous: previous.map(|update| {
+                    (
+                        update.item_id,
+                        HistoryWrite::Progress {
+                            user_id: update.user_id,
+                            version_id: update.version_id,
+                            position: update.position_ticks,
+                            duration: update.run_time_ticks,
+                            completed: update.played_to_completion,
+                            at: update.reported_at,
+                        },
+                    )
+                }),
                 history,
                 activity,
                 tracks,
@@ -239,7 +261,13 @@ impl PlaybackService {
         if action.replaces_progress() {
             self.playback.supersede_progress(id);
         }
-        if writes_history && let Some(user) = runtime.playback_user() {
+        let current_user = runtime.playback_user().filter(|_| writes_history);
+        if let Some(user) = previous_user.filter(|user| Some(*user) != current_user) {
+            self.media_cache
+                .invalidate_user_media_read_cache(user)
+                .await;
+        }
+        if let Some(user) = current_user {
             self.media_cache
                 .invalidate_user_media_read_cache(user)
                 .await;
@@ -254,8 +282,14 @@ impl PlaybackService {
         &self,
         id: &str,
         input: &PlaybackReport,
+        starting: bool,
     ) -> AppResult<Option<PendingCapabilities>> {
-        let Some(update) = PlayerUpdate::from_report(&input.report, input.kind) else {
+        let kind = if starting && input.kind == PlaybackReportKind::Progress {
+            PlaybackReportKind::Start
+        } else {
+            input.kind
+        };
+        let Some(update) = PlayerUpdate::from_report(&input.report, kind) else {
             return Ok(None);
         };
         let guard = self.sessions.session_runtime_lock(id).lock_owned().await;
@@ -274,10 +308,10 @@ impl PlaybackService {
         if let Some(value) = self.sessions.cached_session_capabilities(id) {
             return Ok(Some(value));
         }
-        let Some(row) = emby_db::repo::sessions::get_by_id(&self.db, id).await? else {
+        let Some(capabilities) = emby_db::repo::sessions::capabilities(&self.db, id).await? else {
             return Ok(None);
         };
-        let value = Arc::new(row.capabilities);
+        let value = Arc::new(capabilities);
         self.sessions.cache_session_capabilities(id, value.clone());
         Ok(Some(value))
     }

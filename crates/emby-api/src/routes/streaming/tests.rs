@@ -120,6 +120,16 @@ fn direct_hls_refreshes_share_only_the_same_normalized_playback() {
         key(1, "phone", "MediaSourceId=a&VideoBitRate=900000")
     );
     assert_ne!(first, key(1, "phone", "MediaSourceId=a&AudioStreamIndex=2"));
+    for index in [-1, 3, 4] {
+        assert_eq!(
+            first,
+            key(
+                1,
+                "phone",
+                &format!("MediaSourceId=a&SubtitleStreamIndex={index}")
+            )
+        );
+    }
     assert_eq!(key(1, "phone", "PlaySessionId=explicit"), "explicit");
 }
 
@@ -389,24 +399,42 @@ fn hls_direct_stream_codecs_match_emby_h264_and_hevc_samples() {
 
 #[test]
 fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
-    let hdr_aac = json!([
-        {"Type":"Video","Codec":"hevc","Profile":"Main 10","ColorTransfer":"smpte2084"},
-        {"Type":"Audio","Codec":"aac","Profile":"LC"}
-    ]);
-    assert_eq!(
-        hls_direct_stream_attributes_for_streams(&hdr_aac),
-        ",VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L150.B0,mp4a.40.2\""
-    );
-
-    let unsupported_audio = json!([
-        {"Type":"Video","Codec":"h264","Profile":"High","Level":41},
-        {"Type":"aUdIo","Codec":"dts","Profile":"DTS-HD MA"},
-        {"Type":"Audio","Codec":"aac","Profile":"LC"}
-    ]);
-    assert_eq!(
-        hls_direct_stream_attributes_for_streams(&unsupported_audio),
-        ""
-    );
+    let row = emby_app::delivery::DeliverySource {
+        id: 42,
+        width: Some(3840),
+        height: Some(2160),
+        average_frame_rate: Some(24.0),
+        media_streams: json!([
+            {"Index":0,"Type":"Video","Codec":"hevc","Profile":"Main 10","ColorTransfer":"smpte2084"},
+            {"Index":1,"Type":"Audio","Codec":"aac","Profile":"LC"},
+            {"Index":3,"Type":"aUdIo","Codec":"dts","Profile":"DTS-HD MA"},
+            {"Index":5,"Type":"Video","Codec":"h264","Profile":"High","Level":41,
+             "Width":1280,"Height":720,"AverageFrameRate":30,"BitRate":2500000}
+        ]),
+        ..Default::default()
+    };
+    let playlist = |video_stream_index, audio_stream_index| {
+        build_hls_master_playlist(
+            &row,
+            &hls_auth(),
+            false,
+            &StreamQuery {
+                video_stream_index,
+                audio_stream_index,
+                ..Default::default()
+            },
+        )
+    };
+    let primary = playlist(None, None);
+    assert!(primary.contains(r#",VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L150.B0,mp4a.40.2""#));
+    assert!(!playlist(None, Some(3)).contains("CODECS="));
+    assert!(!playlist(None, Some(99)).contains("CODECS="));
+    let selected = playlist(Some(5), Some(1));
+    assert!(selected.contains(r#"CODECS="avc1.640029,mp4a.40.2""#));
+    assert!(!selected.contains("VIDEO-RANGE=PQ"));
+    assert!(selected.contains("RESOLUTION=1280x720,FRAME-RATE=30.000"));
+    assert!(selected.contains("BANDWIDTH=2500000,"));
+    assert!(selected.contains("VideoStreamIndex=5&AudioStreamIndex=1"));
 }
 
 #[test]

@@ -122,27 +122,6 @@ fn parse_device_page_value(value: Option<&str>) -> ApiResult<Option<i32>> {
         .transpose()
 }
 
-#[cfg(test)]
-fn page_devices(
-    items: Vec<Value>,
-    raw_start_index: Option<i32>,
-    limit: Option<i32>,
-) -> (Vec<Value>, usize) {
-    let total_count = items.len();
-    let (start_index, page_limit, reports_total) = admin_page_window(raw_start_index, limit);
-    let total_record_count = if reports_total && start_index < total_count {
-        total_count
-    } else {
-        0
-    };
-    let items = items
-        .into_iter()
-        .skip(start_index)
-        .take(page_limit)
-        .collect();
-    (items, total_record_count)
-}
-
 async fn list_devices(
     State(state): State<Devices>,
     Extension(auth): Extension<AuthenticatedUser>,
@@ -279,8 +258,8 @@ async fn delete_camera_uploads(
 #[cfg(test)]
 mod tests {
     use super::{
-        camera_upload_unavailable_error, device_options_json, empty_camera_upload_history,
-        is_unknown_internal_device_id, page_devices, parse_device_page_value,
+        admin_page_window, camera_upload_unavailable_error, device_options_json,
+        empty_camera_upload_history, is_unknown_internal_device_id, parse_device_page_value,
         validate_legacy_user_id,
     };
     use crate::error::ApiError;
@@ -341,23 +320,10 @@ mod tests {
 
     #[test]
     fn device_paging_matches_emby_default_and_bounded_pages() {
-        let items = (0..301).map(|index| json!(index)).collect();
-        let (default_page, default_total) = page_devices(items, None, None);
-        assert_eq!(default_page.len(), 300);
-        assert_eq!(default_total, 0);
-
-        let items = (0..301).map(|index| json!(index)).collect();
-        let (bounded_page, bounded_total) = page_devices(items, Some(5), Some(5));
-        assert_eq!(
-            bounded_page,
-            vec![json!(5), json!(6), json!(7), json!(8), json!(9)]
-        );
-        assert_eq!(bounded_total, 301);
-
-        let items = (0..301).map(|index| json!(index)).collect();
-        let (offset_only_page, offset_only_total) = page_devices(items, Some(5), None);
-        assert_eq!(offset_only_page, vec![json!(5)]);
-        assert_eq!(offset_only_total, 301);
+        assert_eq!(admin_page_window(None, None), (0, 300, false));
+        assert_eq!(admin_page_window(Some(5), Some(5)), (5, 5, true));
+        assert_eq!(admin_page_window(Some(5), None), (5, 1, true));
+        assert_eq!(admin_page_window(None, Some(0)), (0, 0, true));
     }
 
     #[test]

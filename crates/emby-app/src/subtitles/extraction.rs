@@ -23,15 +23,26 @@ pub async fn resolve_subtitle_path(
                     .is_some_and(|value| value.eq_ignore_ascii_case("Subtitle"))
         })
         .ok_or_else(|| AppError::NotFound("Subtitle stream not found".into()))?;
-    if let Some(path) = stream
+    // An internal track can carry the container path. Only external tracks
+    // (including legacy records without a flag) may serve their path directly.
+    let path = stream
         .get("Path")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(path.to_owned());
-    }
-    if stream.get("IsExternal").and_then(Value::as_bool) == Some(true) {
-        return Err(AppError::NotFound("Subtitle file not found".into()));
+        .filter(|s| !s.is_empty());
+    match (emby_core::media_info::subtitle_is_external(stream), path) {
+        (Some(true), Some(path)) => {
+            if emby_media::subtitle::delivery_extension(None, Some(path), true).is_none() {
+                return Err(AppError::ValidationError(
+                    "Unsupported subtitle file".into(),
+                ));
+            }
+            return Ok(path.to_owned());
+        }
+        (Some(true), None) => {
+            return Err(AppError::NotFound("Subtitle file not found".into()));
+        }
+        (Some(false), _) => {}
+        (None, _) => return Err(AppError::ValidationError("Invalid subtitle stream".into())),
     }
     if !is_text_subtitle_stream(stream) {
         return Err(AppError::ValidationError(

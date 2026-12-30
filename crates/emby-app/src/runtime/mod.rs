@@ -332,6 +332,7 @@ impl ServiceFactory {
             session_cache: SessionRegistry {
                 sessions: Arc::new(DashMap::new()),
                 api_key_sessions: Arc::new(DashMap::new()),
+                token_loads: Arc::default(),
                 auth_cache_epoch,
                 device_disabled: Arc::new(DashMap::new()),
                 activity_tx,

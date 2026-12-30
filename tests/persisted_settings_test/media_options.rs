@@ -7,6 +7,14 @@ pub(super) async fn check_library_enhancements(app: &TestApp, token: &str) -> Re
     let previous = settings::get(pool, ENHANCEMENTS_SETTING_KEY).await?;
     let first = crate::common::insert_test_library(pool, "first", "movies").await;
     let second = crate::common::insert_test_library(pool, "second", "movies").await;
+    let virtual_id = libraries::insert(
+        pool,
+        "rules",
+        "movies",
+        &json!([]),
+        &json!({"LinlangVirtualLibrary":{"Mode":"rules","Genres":["Drama"]}}),
+    )
+    .await?;
     let read =
         async |id| -> Result<Value> { Ok(libraries::get_by_id(pool, id).await?.unwrap().options) };
     let save = async |body: Value| app.post_auth(ROUTE, token).json(&body).send().await;
@@ -14,7 +22,7 @@ pub(super) async fn check_library_enhancements(app: &TestApp, token: &str) -> Re
     libraries::update(pool, second, None, None, Some(&damaged)).await?;
     let batch = json!({"Global":{"MediaInfoConcurrency":4},"Libraries":[
         {"Id":first,"MarkerDetection":true,"MarkerDetectionOnScan":true},
-        {"Id":second,"ChapterImageExtraction":false,"ChapterImageExtractionOnScan":true}
+        {"Id":second,"ExtractMediaInfo":true,"ChapterImageExtraction":false,"ChapterImageExtractionOnScan":true}
     ]});
     assert_eq!(app.get_auth(ROUTE, token).send().await?.status(), 500);
     assert_eq!(save(batch.clone()).await?.status(), 500);
@@ -26,6 +34,51 @@ pub(super) async fn check_library_enhancements(app: &TestApp, token: &str) -> Re
     );
     let owned = json!({"LinlangEmbyImport": {"Source":"A"}, "PathInfos":[{"Path":"/media"}]});
     libraries::update(pool, second, None, None, Some(&owned)).await?;
+    for (id, status) in [(virtual_id, 400), (i64::MAX, 404)] {
+        let invalid = json!({"Libraries":[
+            {"Id":first,"MarkerDetection":true},
+            {"Id":id.to_string(),"ExtractMediaInfo":true}
+        ]});
+        assert_eq!(save(invalid).await?.status(), status);
+        assert_eq!(read(first).await?, json!({}));
+    }
+    let revisions = async || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM libraries WHERE id IN ($1,$2) ORDER BY id",
+        )
+        .bind(first)
+        .bind(second)
+        .fetch_all(pool)
+        .await
+    };
+    let before = revisions().await?;
+    let unchanged: Value = save(json!({"Libraries":[
+        {"Id":first,"RefreshMetadata":true,"MarkerDetection":false},
+        {"Id":second,"ExtractMediaInfo":false,"ThumbnailIntervalSeconds":-1}
+    ]}))
+    .await?
+    .error_for_status()?
+    .json()
+    .await?;
+    assert_eq!(revisions().await?, before);
+    let current: Value = app
+        .get_auth(ROUTE, token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(unchanged, current);
+    let virtual_id = virtual_id.to_string();
+    assert!(
+        current["Libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["Id"] != virtual_id)
+    );
+    assert_eq!(read(first).await?, json!({}));
+    assert_eq!(read(second).await?, owned);
     for invalid in [
         json!([{"Id":first},{"Id":first}]),
         json!([{"Id":first,"ThumbnailIntervalSeconds":1}]),
@@ -92,17 +145,22 @@ pub(super) async fn check_encoding_patches(app: &TestApp, token: &str) -> Result
             .error_for_status()?;
         Ok(())
     };
+    for (route, key) in [
+        (CODEC, "encoding_codec_parameters_libx264"),
+        (SUBS, "encoding_subtitle_options"),
+        (TONE, "encoding_tone_map_options"),
+    ] {
+        let options = read(route).await?;
+        save(route, options["Object"].clone()).await?;
+        assert_eq!(settings::get(pool, key).await?, None);
+        assert_eq!(read(route).await?["Object"], options["Object"]);
+    }
     save(CODEC, json!({"Preset":"slow","ThreadCount":4})).await?;
     save(CODEC, json!({"ConstantRateFactor":21,"ThreadCount":null})).await?;
     let codec = read(CODEC).await?;
     assert_eq!(codec["Object"]["Preset"], "slow");
     assert_eq!(codec["Object"]["ConstantRateFactor"], 21);
     assert!(codec["Object"]["ThreadCount"].is_null());
-    for route in [SUBS, TONE] {
-        let options = read(route).await?;
-        save(route, options["Object"].clone()).await?;
-        assert_eq!(read(route).await?["Object"], options["Object"]);
-    }
     save(SUBS, json!({"SubtitleOptionsOcr":{"FontSizeFactor":120}})).await?;
     save(
         SUBS,
@@ -122,6 +180,11 @@ pub(super) async fn check_encoding_patches(app: &TestApp, token: &str) -> Result
         .await?
         .unwrap();
     assert!(!raw.contains("OcrModels") && !raw.contains("OptionsVisibility"));
+    save(SUBS, options["Object"].clone()).await?;
+    assert_eq!(
+        settings::get(pool, "encoding_subtitle_options").await?,
+        Some(raw)
+    );
     check_rejected_setting(
         app,
         token,

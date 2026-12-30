@@ -290,23 +290,10 @@ pub(super) async fn apply_shared_items_query_filters(
 
     let mut studios = csv_or_pipe_values(q.studios.as_deref());
     let studio_id_tokens = csv_or_pipe_values(q.studio_ids.as_deref());
-    if !studio_id_tokens.is_empty() {
-        let all_studios = crate::browse::taxonomy::visible_facet_spellings(
-            state,
-            access,
-            emby_db::repo::taxonomy::TaxonomyKind::Studios,
-        )
-        .await?;
-        let resolved_studios: Vec<String> = all_studios
-            .into_iter()
-            .filter(|name| {
-                let hex_id = emby_catalog::taxonomy::taxonomy_id("Studio", name);
-                let numeric_id = stable_numeric_id(&format!("studio:{name}")).to_string();
-                studio_id_tokens
-                    .iter()
-                    .any(|wanted| wanted.eq_ignore_ascii_case(&hex_id) || wanted == &numeric_id)
-            })
-            .collect();
+    if !studio_id_tokens.is_empty() && !query.force_empty {
+        let resolved_studios =
+            crate::browse::taxonomy::studio_names_by_ids(state, access, query, &studio_id_tokens)
+                .await?;
         if resolved_studios.is_empty() && studios.is_empty() {
             query.force_empty = true;
         } else {

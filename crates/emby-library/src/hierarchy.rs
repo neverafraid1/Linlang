@@ -9,6 +9,7 @@ use emby_db::repo::items::MediaItemInsert;
 pub struct HierarchyItem {
     pub id: i64,
     pub version_path: Option<String>,
+    pub catalog_changed: bool,
     pub needs_scrape: bool,
     pub force_title_search: bool,
     pub display_name: Option<String>,
@@ -149,14 +150,31 @@ async fn resolve_hierarchy_version_path(
     id: i64,
     stored: Option<String>,
     discovered: Option<String>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<(Option<String>, bool)> {
     if let Some(path) = discovered.as_deref()
         && should_update_hierarchy_path(stored.as_deref(), path).await?
     {
         emby_db::repo::items::update_version_path(pool, id, path).await?;
-        return Ok(discovered);
+        return Ok((discovered, true));
     }
-    Ok(stored)
+    Ok((stored, false))
+}
+
+// Pass only scan-owned fields to the locked merge. Replaying an earlier
+// extra_data snapshot can overwrite unrelated edits made during discovery.
+async fn update_search_labels(
+    pool: &emby_db::PgPool,
+    id: i64,
+    patch: serde_json::Value,
+) -> anyhow::Result<bool> {
+    let update = emby_db::repo::items::MediaItemUpdate {
+        extra_data: Some(patch),
+        ..Default::default()
+    };
+    Ok(!update
+        .apply_unlocked(pool, id)
+        .await?
+        .preserved_locked_target)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -214,14 +232,26 @@ pub async fn ensure_series_item(
         }
     }
 
+    let parsed_identity = || {
+        let mut fields = serde_json::json!({
+            "ParsedName": name,
+            "ParsedSearchName": search_name,
+            "ParsedSearchVersion": SERIES_SEARCH_IDENTITY_VERSION,
+        });
+        if let Some(year) = year {
+            fields["ParsedYear"] = serde_json::json!(year);
+        }
+        fields
+    };
     if let Some(row) = existing {
-        let version_path =
+        let (version_path, path_changed) =
             resolve_hierarchy_version_path(pool, row.id, row.path, folder_path_str).await?;
         let has_provider_ids = row.provider_ids != serde_json::json!({});
         if has_provider_ids {
             return Ok(HierarchyItem {
                 id: row.id,
                 version_path,
+                catalog_changed: path_changed,
                 needs_scrape: false,
                 force_title_search: false,
                 display_name: Some(row.name),
@@ -241,32 +271,17 @@ pub async fn ensure_series_item(
                 .get("ParsedSearchVersion")
                 .and_then(serde_json::Value::as_i64)
                 != Some(SERIES_SEARCH_IDENTITY_VERSION);
-        let mut merged_extra = row.extra_data.clone();
-        let before = merged_extra.clone();
-        if !merged_extra.is_object() {
-            merged_extra = serde_json::json!({});
-        }
-        if let Some(obj) = merged_extra.as_object_mut() {
-            obj.insert("ParsedName".into(), serde_json::json!(name));
-            obj.insert("ParsedSearchName".into(), serde_json::json!(search_name));
-            obj.insert(
-                "ParsedSearchVersion".into(),
-                serde_json::json!(SERIES_SEARCH_IDENTITY_VERSION),
-            );
-            if let Some(year) = year {
-                obj.insert("ParsedYear".into(), serde_json::json!(year));
-            }
-        }
-        if merged_extra != before {
-            let update = emby_db::repo::items::MediaItemUpdate {
-                extra_data: Some(merged_extra),
-                ..Default::default()
-            };
-            emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
-        }
+        let patch = parsed_identity();
+        let parsed_changed = patch.as_object().is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|(key, value)| row.extra_data.get(key) != Some(value))
+        });
+        let parsed_updated = parsed_changed && update_search_labels(pool, row.id, patch).await?;
         return Ok(HierarchyItem {
             id: row.id,
             version_path,
+            catalog_changed: path_changed || parsed_updated,
             needs_scrape: true,
             force_title_search: search_changed,
             display_name: Some(row.name),
@@ -276,14 +291,6 @@ pub async fn ensure_series_item(
         });
     }
 
-    let mut parsed_identity = serde_json::json!({
-        "ParsedName": name,
-        "ParsedSearchName": search_name,
-        "ParsedSearchVersion": SERIES_SEARCH_IDENTITY_VERSION,
-    });
-    if let (Some(object), Some(year)) = (parsed_identity.as_object_mut(), year) {
-        object.insert("ParsedYear".into(), serde_json::json!(year));
-    }
     let row = MediaItemInsert {
         name: name.to_string(),
         sort_name: Some(name.to_lowercase()),
@@ -294,13 +301,14 @@ pub async fn ensure_series_item(
         date_created: chrono::Utc::now(),
         is_folder: true,
         is_synthetic: true,
-        extra_data: parsed_identity,
+        extra_data: parsed_identity(),
         ..MediaItemInsert::default()
     };
     let id = emby_db::repo::items::insert(pool, &row).await?;
     Ok(HierarchyItem {
         id,
         version_path: row.path,
+        catalog_changed: true,
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name.to_string()),
@@ -329,28 +337,25 @@ pub async fn ensure_season_item(
     )
     .await?
     {
-        let version_path =
+        let (version_path, path_changed) =
             resolve_hierarchy_version_path(pool, row.id, row.path, folder_path_str).await?;
         let has_provider_ids = row.provider_ids != serde_json::json!({});
         let display_name = if has_provider_ids { row.name } else { name };
         // Only supply a missing search label. Display names come from the
         // catalog, so a renamed parent needs no write to an existing season.
-        if row
+        let missing_label = row
             .extra_data
             .get("SeriesName")
             .and_then(serde_json::Value::as_str)
             .is_none_or(str::is_empty)
-            && !series_name.is_empty()
-        {
-            let update = emby_db::repo::items::MediaItemUpdate {
-                extra_data: Some(tv_display_names(series_name, &display_name)),
-                ..Default::default()
-            };
-            emby_db::repo::items::update_metadata(pool, row.id, &update).await?;
-        }
+            && !series_name.is_empty();
+        let label_updated = missing_label
+            && update_search_labels(pool, row.id, serde_json::json!({"SeriesName":series_name}))
+                .await?;
         return Ok(HierarchyItem {
             id: row.id,
             version_path,
+            catalog_changed: path_changed || label_updated,
             needs_scrape: !has_provider_ids,
             force_title_search: false,
             display_name: Some(display_name),
@@ -383,6 +388,7 @@ pub async fn ensure_season_item(
     Ok(HierarchyItem {
         id,
         version_path: row.path,
+        catalog_changed: true,
         needs_scrape: true,
         force_title_search: false,
         display_name: Some(name),

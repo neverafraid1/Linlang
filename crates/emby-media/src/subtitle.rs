@@ -9,6 +9,7 @@ mod timing;
 use crate::error::{MediaError, MediaResult};
 pub use timing::{SubtitleWindow, apply_subtitle_window, apply_vtt_timestamp_map};
 
+use emby_core::media_info::subtitle_file_extension as original_extension;
 use emby_core::timing::HlsClock;
 
 /// Supported subtitle formats.
@@ -22,10 +23,10 @@ pub enum SubtitleFormat {
 impl SubtitleFormat {
     /// Detect format from file extension.
     pub fn from_extension(ext: &str) -> Option<Self> {
-        match ext.trim().to_ascii_lowercase().as_str() {
-            "srt" | "subrip" => Some(Self::Srt),
+        match original_extension(ext)? {
+            "srt" => Some(Self::Srt),
             "ass" | "ssa" => Some(Self::Ass),
-            "vtt" | "webvtt" => Some(Self::Vtt),
+            "vtt" => Some(Self::Vtt),
             _ => None,
         }
     }
@@ -48,18 +49,6 @@ impl SubtitleFormat {
     }
 }
 
-/// Whitelist for external originals. Only formats recognized by
-/// SubtitleFormat are also eligible for conversion.
-fn original_extension(ext: &str) -> Option<&'static str> {
-    match ext.trim().to_ascii_lowercase().as_str() {
-        "ssa" => Some("ssa"),
-        "sub" => Some("sub"),
-        "ttml" => Some("ttml"),
-        "smi" | "sami" => Some("smi"),
-        _ => SubtitleFormat::from_extension(ext).map(|format| format.ffmpeg_output().0),
-    }
-}
-
 pub fn embedded_delivery_extension(codec: &str) -> Option<&'static str> {
     match codec.trim().to_ascii_lowercase().as_str() {
         "mov_text" | "text" => Some("srt"),
@@ -73,11 +62,8 @@ pub fn delivery_extension(
     path: Option<&str>,
     external: bool,
 ) -> Option<&'static str> {
-    if let Some(path) = path.filter(|path| !path.is_empty()) {
-        return file_extension(path);
-    }
     if external {
-        return None;
+        return file_extension(path?);
     }
     embedded_delivery_extension(codec?)
 }

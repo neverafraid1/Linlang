@@ -23,6 +23,16 @@ use crate::{
 
 type Identity = (String, String);
 
+/// Check the public provider map read before remote I/O. Both text and
+/// artwork publishers apply this predicate after locking the same owner.
+pub(in crate::repo) fn provider_snapshot_matches(expected: &JsonValue) -> Expr {
+    Expr::cust_with_values(
+        "COALESCE((SELECT jsonb_object_agg(emby_provider_name(b.provider), b.external_id)
+         FROM media_entity_provider_ids b WHERE b.entity_id = media_entities.id), '{}'::jsonb) = $1",
+        [expected.clone()],
+    )
+}
+
 /// A series/season hint on an episode is not the episode's external ID.
 /// Only identifiers of the item itself belong in the unique binding relation.
 pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
@@ -249,31 +259,45 @@ pub(super) async fn bind_canonical_provider_ids(
     item_type: &str,
     identities: Vec<Identity>,
     replace_existing: bool,
-) -> DbResult<()> {
-    if replace_existing {
-        Providers::delete_many()
-            .filter(ProviderCol::EntityId.eq(entity_id))
-            .exec(tx)
-            .await
-            .map_err(orm_err)?;
+) -> DbResult<bool> {
+    if identities.is_empty() && !replace_existing {
+        return Ok(false);
     }
-    if identities.is_empty() {
-        return Ok(());
+    let mut scope = Condition::any().add(ProviderCol::EntityId.eq(entity_id));
+    if !identities.is_empty() {
+        scope = scope.add(candidates(library_id, item_type, &identities));
     }
-
-    let bindings = Providers::find()
+    let mut bindings = Providers::find()
         .select_only()
         .columns(BINDING_COLUMNS)
-        .filter(
-            Condition::any()
-                .add(ProviderCol::EntityId.eq(entity_id))
-                .add(candidates(library_id, item_type, &identities)),
-        )
+        .filter(scope)
         .into_tuple::<Binding>()
         .all(tx)
         .await
         .map_err(orm_err)?;
-    let pending = identities
+    let mut removed = Vec::new();
+    if replace_existing {
+        bindings.retain(|(owner, provider, external_id)| {
+            let keep = *owner != entity_id
+                || identities
+                    .iter()
+                    .any(|(p, id)| p == provider && id == external_id);
+            if !keep {
+                removed.push(provider.clone());
+            }
+            keep
+        });
+    }
+    let changed = !removed.is_empty();
+    if changed {
+        Providers::delete_many()
+            .filter(ProviderCol::EntityId.eq(entity_id))
+            .filter(ProviderCol::Provider.is_in(removed))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    let pending: Vec<_> = identities
         .into_iter()
         .filter(|pair| {
             !conflicts(&bindings, entity_id, pair)
@@ -284,5 +308,7 @@ pub(super) async fn bind_canonical_provider_ids(
         .collect();
     // The same advisory locks protect the owner check and the insert. A unique
     // violation here means the caller did not hold the full binding scope.
-    insert_bindings(tx, entity_id, library_id, item_type, pending).await
+    let changed = changed || !pending.is_empty();
+    insert_bindings(tx, entity_id, library_id, item_type, pending).await?;
+    Ok(changed)
 }

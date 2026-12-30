@@ -1,7 +1,7 @@
 //! Session and play queue projection for HTTP, WebSocket and remote control.
 use super::{
-    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, SessionAction, SessionActor,
-    SessionDetails, SessionUpdates, additional_users_contains, additional_users_from_capabilities,
+    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, SESSION_STATE_KEY, SessionAction,
+    SessionActor, SessionDetails, SessionUpdates, additional_user_ids, additional_users_contains,
     session_player_state, session_state_object, stable_numeric_id,
 };
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
     runtime::{JobRuntime, SessionRegistry, WsMessage},
 };
 use emby_catalog::resource_ids::parse_media_id;
+use emby_dto::{base_item::BaseItemDto, query::QueryResult};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -84,35 +85,37 @@ impl Sessions {
         controllable_by: Option<&str>,
     ) -> AppResult<Vec<Value>> {
         let viewer = actor.user_id;
+        let Ok(controllable_by) = controllable_by.map(Uuid::parse_str).transpose() else {
+            return Ok(Vec::new());
+        };
         let mut rows = self.visible(actor, id, device).await?;
-        if let Some(uid) = controllable_by {
-            let Ok(target) = Uuid::parse_str(uid) else {
-                return Ok(Vec::new());
-            };
+        if let Some(target) = controllable_by {
             rows.retain(|row| {
                 row.user_id == Some(target) || additional_users_contains(&row.capabilities, target)
             });
         }
 
-        session_rows_to_emby_json(self, rows, Some(viewer)).await
+        session_rows_to_emby_json(self, rows, Some(viewer), controllable_by).await
     }
     pub async fn queue(
         &self,
         actor: SessionActor<'_>,
         id: Option<&str>,
         device: Option<&str>,
-    ) -> AppResult<Value> {
+    ) -> AppResult<QueryResult<BaseItemDto>> {
         let user_id = actor.user_id;
         // A device-less API key may have no session. Its queue is then empty.
         let id = id.or_else(|| device.is_none().then_some(actor.session_id));
         let rows = self.visible(actor, id, device).await?;
 
-        let queues: Vec<_> = rows.iter().map(play_queue_runtime).collect();
-        let mut item_ids: Vec<i64> = queues
+        let entries: Vec<_> = rows
             .iter()
-            .flat_map(|queue| queue.item_ids.iter())
-            .filter_map(|item_id| parse_media_id(item_id))
+            .flat_map(|row| {
+                let queue = &row.capabilities[SESSION_STATE_KEY][PLAY_QUEUE_STATE_KEY];
+                queue_entries(queue, row.now_playing_item_id)
+            })
             .collect();
+        let mut item_ids: Vec<_> = entries.iter().map(|(id, _)| *id).collect();
         item_ids.sort_unstable();
         item_ids.dedup();
 
@@ -122,33 +125,20 @@ impl Sessions {
         };
         let queue_items = emby_catalog::access::visible_items(access, user_id, &item_ids).await?;
 
-        let mut items = Vec::new();
-        for queue in queues {
-            for (index, item_id) in queue.item_ids.iter().enumerate() {
-                let Some(item) = parse_media_id(item_id).and_then(|id| queue_items.get(&id)) else {
-                    continue;
-                };
-                let mut item_json = serde_json::to_value(row_to_dto_with_server_id(
-                    item.clone(),
-                    Some(&self.server_id),
-                ))
-                .map_err(|e| AppError::InternalError(e.to_string()))?;
-                if let Some(playlist_item_id) = queue
-                    .playlist_item_ids
-                    .get(index)
-                    .filter(|value| !value.is_empty())
-                {
-                    item_json["PlaylistItemId"] = json!(playlist_item_id);
-                }
-                items.push(item_json);
-            }
-        }
-
-        let total_record_count = items.len();
-        Ok(json!({
-            "Items": items,
-            "TotalRecordCount": total_record_count,
-        }))
+        let items: Vec<_> = entries
+            .into_iter()
+            .filter_map(|(id, playlist_id)| {
+                let row = queue_items.get(&id)?;
+                let mut item = row_to_dto_with_server_id(row.clone(), Some(&self.server_id));
+                item.playlist_item_id = playlist_id;
+                Some(item)
+            })
+            .collect();
+        Ok(QueryResult {
+            total_record_count: items.len() as i32,
+            items,
+            ..Default::default()
+        })
     }
 }
 use emby_catalog::{item_dto::row_to_dto_with_server_id, presentation::emby_date};
@@ -206,23 +196,6 @@ fn value_to_i32(value: Option<&Value>) -> Option<i32> {
         .and_then(|value| i32::try_from(value).ok())
 }
 
-fn value_to_string_vec(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_str()
-                        .map(str::to_string)
-                        .or_else(|| item.as_i64().map(|value| value.to_string()))
-                        .or_else(|| item.as_u64().map(|value| value.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn session_capability_strings(capabilities: &Value, name: &str) -> Vec<String> {
     json_string_vec(json_field(capabilities, name))
 }
@@ -231,42 +204,44 @@ fn session_capability_icon_url(capabilities: &Value) -> Option<String> {
     json_string(json_field(capabilities, "IconUrl"))
 }
 
-#[derive(Debug, Clone, Default)]
-struct PlayQueueRuntime {
-    item_ids: Vec<String>,
-    playlist_item_ids: Vec<String>,
-    playlist_index: i32,
-    playlist_length: i32,
+// Older queues mix string and integer IDs. Both occupy a playlist slot,
+// even if an ID no longer resolves to an accessible media item.
+fn queue_slots(queue: &Value) -> impl Iterator<Item = &Value> {
+    queue["ItemIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
 }
 
-fn play_queue_runtime(row: &emby_db::models::SessionRow) -> PlayQueueRuntime {
-    let stored = session_state_object(&row.capabilities)
-        .and_then(|state| state.get(PLAY_QUEUE_STATE_KEY).and_then(Value::as_object));
-    let mut item_ids = value_to_string_vec(stored.and_then(|queue| queue.get("ItemIds")));
-    if item_ids.is_empty()
-        && let Some(item_id) = row.now_playing_item_id
-    {
-        // `now_playing_item_id` is an internal foreign key. It is only a
-        // fallback for legacy sessions; normal reports already keep the
-        // public ID in runtime state and are emitted unchanged.
-        item_ids.push(item_id.to_string());
-    }
-    let playlist_item_ids =
-        playlist_id_slots(stored.and_then(|queue| queue.get("PlaylistItemIds")));
-    let playlist_index = value_to_i32(stored.and_then(|queue| queue.get("PlaylistIndex")))
+fn queue_summary(queue: &Value, current: Option<i64>) -> (i32, i32) {
+    let count = queue_slots(queue).count() as i32;
+    let index = value_to_i32(queue.get("PlaylistIndex")).unwrap_or(0).max(0);
+    let length = value_to_i32(queue.get("PlaylistLength"))
         .unwrap_or(0)
-        .max(0);
-    let playlist_length = value_to_i32(stored.and_then(|queue| queue.get("PlaylistLength")))
-        .unwrap_or(item_ids.len() as i32)
-        .max(item_ids.len() as i32)
-        .max(0);
+        .max(count)
+        .max(i32::from(current.is_some()));
+    (index, length)
+}
 
-    PlayQueueRuntime {
-        item_ids,
-        playlist_item_ids,
-        playlist_index,
-        playlist_length,
-    }
+fn queue_entries(
+    queue: &Value,
+    current: Option<i64>,
+) -> impl Iterator<Item = (i64, Option<String>)> + '_ {
+    let mut ids = queue_slots(queue).peekable();
+    // Legacy sessions may only have the current item. A stored but unresolved
+    // slot must not cause the current item to appear in its place.
+    let legacy = current.filter(|_| ids.peek().is_none());
+    let mut slots = playlist_id_slots(queue.get("PlaylistItemIds")).into_iter();
+    ids.map(|id| match id.as_str() {
+        Some(text) => parse_media_id(text),
+        None => parse_media_id(&id.to_string()),
+    })
+    .chain(legacy.map(|id| parse_media_id(&id.to_string())))
+    .filter_map(move |id| {
+        let slot = slots.next().filter(|slot| !slot.is_empty());
+        Some((id?, slot))
+    })
 }
 
 pub fn subscribe_sessions(state: &Sessions) -> tokio::sync::broadcast::Receiver<String> {
@@ -317,7 +292,7 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     if messages.receiver_count() == 0 {
         return Ok(());
     }
-    let sessions = session_rows_to_emby_json(state, rows, None).await?;
+    let sessions = session_rows_to_emby_json(state, rows, None, None).await?;
     if messages.receiver_count() == 0 {
         return Ok(());
     }
@@ -338,20 +313,32 @@ pub(crate) fn session_row_to_emby_json(
     server_id: &str,
     mut row: emby_db::models::SessionRow,
     user_name: &str,
+    member_names: &std::collections::HashMap<Uuid, String>,
     internal_device_id: Option<i64>,
     now_playing_item: Option<&emby_db::models::MediaItemRow>,
 ) -> Value {
+    // Only the UUID is authoritative. Older documents also contain names,
+    // which can outlive a rename or deletion.
+    let additional_users = additional_user_ids(&row.capabilities)
+        .filter_map(|id| {
+            let name = member_names.get(&id)?;
+            let user_id = id.simple().to_string();
+            Some(json!({"UserId": user_id, "UserName": name, "UserInternalId": stable_numeric_id(&user_id)}))
+        })
+        .collect::<Vec<_>>();
     // Session access can outlive library access. Never expose source or queue
     // identifiers from the stored playback state of a hidden item.
     if row.now_playing_item_id.is_some() && now_playing_item.is_none() {
         row.now_playing_item_id = None;
         row.now_playing_position_ticks = None;
         if let Some(capabilities) = row.capabilities.as_object_mut() {
-            capabilities.remove(super::SESSION_STATE_KEY);
+            capabilities.remove(SESSION_STATE_KEY);
         }
     }
-    let queue = play_queue_runtime(&row);
-    let additional_users = additional_users_from_capabilities(&row.capabilities);
+    let (playlist_index, playlist_length) = queue_summary(
+        &row.capabilities[SESSION_STATE_KEY][PLAY_QUEUE_STATE_KEY],
+        row.now_playing_item_id,
+    );
     let playable_media_types = session_capability_strings(&row.capabilities, "PlayableMediaTypes");
     let supported_commands = session_capability_strings(&row.capabilities, "SupportedCommands");
     let internal_device_id =
@@ -369,8 +356,8 @@ pub(crate) fn session_row_to_emby_json(
         "RemoteEndPoint": row.remote_end_point.as_deref().unwrap_or_default(),
         "Protocol": "HTTP/1.1",
         "PlayableMediaTypes": playable_media_types,
-        "PlaylistIndex": queue.playlist_index,
-        "PlaylistLength": queue.playlist_length,
+        "PlaylistIndex": playlist_index,
+        "PlaylistLength": playlist_length,
         "Id": row.id,
         "ServerId": server_id,
         "Client": row.client_name.as_deref().unwrap_or_default(),
@@ -411,6 +398,7 @@ async fn session_rows_to_emby_json(
     state: &Sessions,
     rows: Vec<emby_db::models::SessionRow>,
     viewer: Option<Uuid>,
+    controllable_by: Option<Uuid>,
 ) -> AppResult<Vec<Value>> {
     let details = SessionDetails::load(
         &state.db,
@@ -418,6 +406,9 @@ async fn session_rows_to_emby_json(
         viewer.map(|id| (&state.authorization, id)),
     )
     .await?;
+    if controllable_by.is_some_and(|id| !details.user_names.contains_key(&id)) {
+        return Ok(Vec::new());
+    }
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -430,7 +421,54 @@ async fn session_rows_to_emby_json(
             let item = row
                 .now_playing_item_id
                 .and_then(|id| details.now_playing_items.get(&id));
-            session_row_to_emby_json(&state.server_id, row, user_name, device_id, item)
+            session_row_to_emby_json(
+                &state.server_id,
+                row,
+                user_name,
+                &details.user_names,
+                device_id,
+                item,
+            )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_slots_preserve_duplicates_and_entry_ids_across_unresolved_items() {
+        let queue = json!({
+            "ItemIds": [42, null, false, "missing", "42", 1.5, "53"],
+            "PlaylistItemIds": ["first", "missing", 7, null],
+            "PlaylistIndex": -1,
+            "PlaylistLength": 2,
+        });
+        assert_eq!(queue_summary(&queue, Some(99)), (0, 4));
+        assert_eq!(
+            queue_entries(&queue, Some(99)).collect::<Vec<_>>(),
+            [
+                (42, Some("first".into())),
+                (42, Some("7".into())),
+                (53, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn partial_queue_retains_reported_cursor_and_legacy_current_item() {
+        let mut queue = json!({
+            "PlaylistIndex": 3, "PlaylistLength": 9, "PlaylistItemIds": "entry"
+        });
+        assert_eq!(queue_summary(&queue, Some(42)), (3, 9));
+        assert_eq!(
+            queue_entries(&queue, Some(42)).next(),
+            Some((42, Some("entry".into())))
+        );
+        assert_eq!(queue_summary(&Value::Null, Some(42)), (0, 1));
+        assert_eq!(queue_summary(&Value::Null, None), (0, 0));
+        queue["ItemIds"] = json!(["unknown"]);
+        assert_eq!(queue_entries(&queue, Some(42)).next(), None);
+    }
 }

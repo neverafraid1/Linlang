@@ -1136,6 +1136,23 @@ async fn test_playback_stats_admin_api_settings_assets_and_cleanup() {
         .unwrap();
     assert_eq!(sum_filtered["Totals"]["TotalPlays"], 1);
     assert_eq!(sum_filtered["Totals"]["TotalDurationSecs"], 120);
+    assert_eq!(sum_filtered["TopMovies"].as_array().unwrap().len(), 1);
+    for kind in ["Movie", "Episode"] {
+        let page: Value = app
+            .get_auth(
+                &format!("/Linlang/PlaybackStats/Summary?Days=30&UserId={admin_raw}&TzOffsetMinutes=480&ItemType={kind}"),
+                &admin_token,
+            )
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(page["TopShows"], json!([]));
+        if kind == "Movie" {
+            assert_eq!(page["TopMovies"], sum_filtered["TopMovies"]);
+            assert_eq!(page["TopUsers"], sum_filtered["TopUsers"]);
+        } else {
+            assert_eq!(page["TopMovies"], json!([]));
+            assert_eq!(page["TopUsers"], json!([]));
+        }
+    }
     assert!(
         sum_filtered["LibraryAssets"]["MovieCount"]
             .as_i64()

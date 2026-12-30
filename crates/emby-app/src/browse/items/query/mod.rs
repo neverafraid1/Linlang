@@ -24,10 +24,9 @@ use super::dto::row_to_dto_with_server_id;
 use super::hierarchy::{
     BoxSetBrowseFilters, BoxSetParentScope, ItemListOptions, aggregate_root_item_value,
     collection_child_items, collection_detail_item, collection_type_is_allowed,
-    collections_requested_by_id, is_box_set_only_request, is_playlist_only_request,
-    is_root_items_request, is_user_root_items_request, library_detail_item,
-    merge_requested_items_with_virtual_entries, requested_item_positions_with_virtual_entries,
-    root_items_response, selected_system_root_items, user_root_item_value,
+    is_box_set_only_request, is_playlist_only_request, is_root_items_request,
+    is_user_root_items_request, library_detail_item, requested_item_positions_with_virtual_entries,
+    requested_page, root_items_response, selected_system_root_items, user_root_item_value,
     visible_collection_count,
 };
 use super::people::apply_person_filters;
@@ -520,29 +519,20 @@ async fn execute_items_query(
     let sort_order = q.sort_order.clone();
     let start_index = q.start_index.unwrap_or(0);
     let limit = q.limit;
-    let requested_collections = collections_requested_by_id(state, &requested_ids).await?;
-    let requested_collection_ids: Vec<i64> = requested_collections
-        .iter()
-        .map(|collection| collection.id)
-        .collect();
-    let include_requested_collections =
-        !requested_collection_ids.is_empty() && collection_type_is_allowed(q);
-    let requested_media_ids: Vec<i64> = requested_ids
-        .iter()
-        .copied()
-        .filter(|id| !requested_collection_ids.contains(id))
-        .collect();
+    // Media versions, people and collections share the public ID sequence.
+    // No other resource can match a version lookup for the same ID.
     let query_requested_ids = (!requested_item_ids.entries.is_empty()).then(|| {
-        if requested_media_ids.is_empty() {
+        if requested_ids.is_empty() {
             vec![NONEXISTENT_MEDIA_ID]
         } else {
-            requested_media_ids.clone()
+            requested_ids.clone()
         }
     });
+    let flags = state.search_sort_flags().await;
     let SearchSortFlags {
         enable_chinese_search,
         enable_pinyin_sort,
-    } = state.search_sort_flags().await;
+    } = flags;
     let is_favorite = requested_is_favorite(q);
     let is_played = played_filter(q.is_played, q.filters.as_deref());
     let is_resumable = resumable_filter(q.is_resumable, q.filters.as_deref());
@@ -646,6 +636,7 @@ async fn execute_items_query(
         && q.ids.is_none();
     if only_people
         && (include_people
+            || !requested_ids.is_empty()
             || (ctx.is_user_scoped
                 && recursive
                 && q.parent_id.is_none()
@@ -663,16 +654,88 @@ async fn execute_items_query(
         .await?;
         return Ok(q.paged_items(items, total as i32));
     }
-    let include_requested_virtual_people =
-        allow_people && !requested_media_ids.is_empty() && (!ctx.is_user_scoped || only_people);
-    let include_requested_system_roots =
-        !ctx.is_user_scoped && requested_item_ids.has_system_roots();
-    if include_requested_collections
-        || include_requested_virtual_people
-        || include_requested_system_roots
+    let mut roots = if !ctx.is_user_scoped && requested_item_ids.has_system_roots() {
+        selected_system_root_items(state, &requested_item_ids.entries, q)
+    } else {
+        Vec::new()
+    };
+    let mut person_ids = if allow_people && !ctx.is_user_scoped && !requested_ids.is_empty() {
+        let mut people = query.clone();
+        people.user_id.get_or_insert(ctx.visibility_user_id);
+        people.exclude_ids = Some(excluded_person_ids(&exclude_tokens));
+        emby_db::repo::people::requested_person_ids(pool, &people, access.visibility_policy())
+            .await?
+    } else {
+        Vec::new()
+    };
+    let list_item_ids = if !requested_ids.is_empty()
+        && collection_type_is_allowed(q)
+        && box_set_filters.is_folder != Some(false)
     {
+        Some(csv_media_ids(q.list_item_ids.as_deref())?)
+    } else {
+        None
+    };
+    let mut collections = emby_catalog::collections::CollectionQuery {
+        viewer_user_id: ctx.visibility_user_id,
+        is_admin: ctx.admin_collection_bypass,
+        include_user_data: has_user_context && q.enable_user_data != Some(false),
+        is_favorite,
+        start_index: 0,
+        limit: None,
+        list_item_ids: list_item_ids.as_deref().unwrap_or_default(),
+        collection_ids: &requested_ids,
+        extra: &box_set_filters,
+        search_term: q.search_term.as_deref(),
+        sort_by: None,
+        sort_order: None,
+        projection: ItemProjection::Browse,
+        fields: q.fields.as_deref(),
+        enable_images: q.enable_images,
+        enable_image_types: q.enable_image_types.as_deref(),
+        image_type_limit: q.image_type_limit,
+    };
+    let mut collection_ids = if list_item_ids.is_some() {
+        let mut keys = collections.browse_query(&access, flags);
+        keys.include_user_data = false;
+        emby_db::repo::collections::requested_collection_ids(pool, &keys).await?
+    } else {
+        Vec::new()
+    };
+
+    // Ordinary media requests keep their SQL limit. A genuine mixed page needs
+    // narrow visible keys from each source before we can place the page boundary.
+    let mixed = !person_ids.is_empty() || !roots.is_empty() || !collection_ids.is_empty();
+    let mut positions = None;
+    let mut mixed_total = None;
+    if mixed {
+        let order =
+            requested_item_positions_with_virtual_entries(&requested_item_ids.entries, &roots);
         query.start_index = 0;
         query.limit = None;
+        query.skip_total_count = true;
+        if start_index > 0 || limit.is_some() {
+            let mut media_ids =
+                emby_db::repo::items::query_ordered_version_ids(pool, &query).await?;
+            let (selected, total) = requested_page(
+                &order,
+                media_ids
+                    .iter()
+                    .chain(&person_ids)
+                    .chain(&collection_ids)
+                    .copied(),
+                &roots,
+                start_index,
+                limit,
+            );
+            mixed_total = Some(total);
+            roots.retain(|item| item["Id"].as_str().is_some_and(|id| selected.contains(id)));
+            media_ids.retain(|id| selected.contains(&id.to_string()));
+            person_ids.retain(|id| selected.contains(&id.to_string()));
+            collection_ids.retain(|id| selected.contains(&id.to_string()));
+            query.ids = Some(media_ids);
+        }
+        positions = Some(order);
     }
 
     let mut options = q.list_options(if ctx.is_user_scoped {
@@ -698,7 +761,7 @@ async fn execute_items_query(
         )
         .await?;
         (page.media, page.people, page.total_count)
-    } else if only_people {
+    } else if only_people || query.ids.as_ref().is_some_and(Vec::is_empty) {
         (Vec::new(), Vec::new(), 0)
     } else {
         let page = emby_db::repo::items::query_items(pool, &query).await?;
@@ -728,72 +791,44 @@ async fn execute_items_query(
         page.extend(media);
         items = page;
     }
-    if include_requested_virtual_people
-        || include_requested_system_roots
-        || include_requested_collections
-    {
-        let mut virtual_items = if include_requested_virtual_people {
-            person_items(
-                state,
-                ctx.visibility_user_id,
-                q,
-                query,
-                &exclude_tokens,
-                false,
-            )
-            .await?
-            .0
-        } else {
-            Vec::new()
-        };
-        if include_requested_system_roots {
-            virtual_items.extend(selected_system_root_items(
-                state,
-                &requested_item_ids.entries,
-                q,
-            ));
+    if let Some(order) = positions {
+        items.append(&mut roots);
+        if !person_ids.is_empty() {
+            query.ids = Some(person_ids);
+            items.extend(
+                person_items(
+                    state,
+                    ctx.visibility_user_id,
+                    q,
+                    query,
+                    &exclude_tokens,
+                    false,
+                )
+                .await?
+                .0,
+            );
         }
-        let (collections, _) = if include_requested_collections {
-            emby_catalog::collections::browse(
-                state.catalog_access(),
-                &state.server_id,
-                state.search_sort_flags().await,
-                emby_catalog::collections::CollectionQuery {
-                    viewer_user_id: ctx.visibility_user_id,
-                    is_admin: ctx.admin_collection_bypass,
-                    include_user_data: has_user_context && q.enable_user_data != Some(false),
-                    is_favorite: requested_is_favorite(q),
-                    start_index: 0,
-                    limit: None,
-                    list_item_ids: &csv_media_ids(q.list_item_ids.as_deref())?,
-                    collection_ids: &requested_collection_ids,
-                    extra: &box_set_filters,
-                    search_term: q.search_term.as_deref(),
-                    sort_by: None,
-                    sort_order: None,
-                    projection: ItemProjection::Browse,
-                    fields: q.fields.as_deref(),
-                    enable_images: q.enable_images,
-                    enable_image_types: q.enable_image_types.as_deref(),
-                    image_type_limit: q.image_type_limit,
-                },
-            )
-            .await?
-        } else {
-            (Vec::new(), 0)
-        };
-        let positions = requested_item_positions_with_virtual_entries(
-            &requested_item_ids.entries,
-            &virtual_items,
-        );
-        let (items, total) = merge_requested_items_with_virtual_entries(
-            items,
-            collections,
-            virtual_items,
-            &positions,
-            start_index,
-            limit,
-        );
+        if !collection_ids.is_empty() {
+            collections.collection_ids = &collection_ids;
+            items.extend(
+                emby_catalog::collections::browse(
+                    state.catalog_access(),
+                    &state.server_id,
+                    flags,
+                    collections,
+                )
+                .await?
+                .0,
+            );
+        }
+        items.sort_by_key(|item| {
+            item["Id"]
+                .as_str()
+                .and_then(|id| order.get(id))
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        let total = mixed_total.unwrap_or(items.len() as i32);
         return Ok(q.paged_items(items, total));
     }
     Ok(q.paged_items(items, total_count as i32))

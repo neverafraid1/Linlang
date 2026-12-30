@@ -25,7 +25,7 @@ use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
 use crate::webhooks::payload::{
     NotificationPlaybackInfo, NotificationSessionInfo, NotificationUserDto, WebhookPayload,
     build_deleted_item_value, build_test_payload, item_dto_to_webhook_value,
-    sanitize_item_for_webhook, sanitize_media_source_for_webhook,
+    sanitize_item_for_webhook,
 };
 use emby_catalog::item_dto::row_to_dto_with_server_id;
 
@@ -316,6 +316,22 @@ impl WebhookService {
         self.configs.read().await.generation
     }
 
+    pub(super) async fn ensure_published(&self, row: &UserNotificationRow) -> AppResult<()> {
+        let current = {
+            let snapshot = self.configs.read().await;
+            snapshot.generation != 0
+                && snapshot.endpoints.get(&row.id).map(|cfg| cfg.updated_at)
+                    == row.enabled.then_some(row.updated_at)
+        };
+        if !current {
+            // Initial loading or a post-commit reload may have failed. The
+            // form's row can already be stale, so use reload's publication
+            // check and a fresh read instead of inserting that row directly.
+            self.reload().await?;
+        }
+        Ok(())
+    }
+
     /// A successful mutation already returned its row. Only a racing publication
     /// can make that result stale, in which case reconcile from the database.
     pub(super) async fn publish_change(
@@ -431,13 +447,22 @@ impl WebhookService {
             .auth_fail_seen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(prev) = seen.get(&key)
-            && now.duration_since(*prev) < AUTH_FAILURE_RATE_LIMIT
-        {
-            return true;
+        if let Some(previous) = seen.get_mut(&key) {
+            if now.duration_since(*previous) < AUTH_FAILURE_RATE_LIMIT {
+                return true;
+            }
+            *previous = now;
+            return false;
         }
-        if seen.len() >= MAX_AUTH_FAILURE_TRACKED_KEYS {
-            seen.retain(|_, ts| now.duration_since(*ts) < AUTH_FAILURE_RATE_LIMIT);
+        // A burst of distinct failures can fill the entire window. Retire the
+        // oldest key first, even when no entry has expired yet.
+        if seen.len() >= MAX_AUTH_FAILURE_TRACKED_KEYS
+            && let Some(oldest) = seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+        {
+            seen.remove(&oldest);
         }
         seen.insert(key, now);
         false
@@ -470,7 +495,9 @@ impl WebhookService {
                     _ = wait_for_shutdown(&mut shutdown_rx) => {
                         // Drain already-queued events quickly without blocking shutdown.
                         while let Ok(ev) = rx.try_recv() {
-                            self.handle_event(ev, &mut pending_groups, &mut per_endpoint_queues).await;
+                            if let Err(error) = self.handle_event(ev, &mut pending_groups, &mut per_endpoint_queues).await {
+                                warn!(%error, "Failed to load webhook event data");
+                            }
                         }
                         if !pending_groups.is_empty() {
                             let all_keys: Vec<_> = pending_groups.keys().copied().collect();
@@ -506,7 +533,9 @@ impl WebhookService {
                         let Some(event) = maybe_event else {
                             break;
                         };
-                        self.handle_event(event, &mut pending_groups, &mut per_endpoint_queues).await;
+                        if let Err(error) = self.handle_event(event, &mut pending_groups, &mut per_endpoint_queues).await {
+                            warn!(%error, "Failed to load webhook event data");
+                        }
                         self.pump_deliveries(&mut per_endpoint_queues, &mut inflight_endpoints, &mut inflight_tasks, &mut inflight).await;
                     }
                     _ = async {
@@ -616,10 +645,10 @@ impl WebhookService {
         event: WebhookEvent,
         pending_groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
         per_endpoint_queues: &mut HashMap<Uuid, VecDeque<DeliveryBatch>>,
-    ) {
+    ) -> emby_db::DbResult<()> {
         let mut subscribers = self.configs.read().await.subscribers(&event);
         if subscribers.is_empty() {
-            return;
+            return Ok(());
         }
         let server_name = current_server_name(self).await;
         let server_id = &self.server_id;
@@ -639,11 +668,11 @@ impl WebhookService {
                     per_endpoint_queues,
                 )
                 .await;
-                return;
+                return Ok(());
             }
             WebhookEvent::LibraryDeleted { items, .. } => {
                 if items.is_empty() {
-                    return;
+                    return Ok(());
                 }
                 let payloads: VecDeque<Arc<WebhookPayload>> = items
                     .iter()
@@ -663,7 +692,7 @@ impl WebhookService {
                         payloads.clone(),
                     );
                 }
-                return;
+                return Ok(());
             }
             WebhookEvent::Playback {
                 kind,
@@ -679,15 +708,15 @@ impl WebhookService {
             } => {
                 let Some(row) = self
                     .load_event_item(item_id, library_id, &mut subscribers)
-                    .await
+                    .await?
                 else {
-                    return;
+                    return Ok(());
                 };
                 build_playback_payload(
                     kind,
                     &row,
-                    load_user_dto(&self.db, user_id).await,
-                    load_session_dto(&self.db, &session_id).await,
+                    load_user_dto(&self.db, user_id).await?,
+                    load_session_dto(&self.db, session_id).await?,
                     position_ticks,
                     played_to_completion,
                     play_session_id,
@@ -706,14 +735,14 @@ impl WebhookService {
             } => {
                 let Some(row) = self
                     .load_event_item(item_id, library_id, &mut subscribers)
-                    .await
+                    .await?
                 else {
-                    return;
+                    return Ok(());
                 };
                 build_user_data_payload(
                     kind,
                     &row,
-                    load_user_dto(&self.db, Some(user_id)).await,
+                    load_user_dto(&self.db, Some(user_id)).await?,
                     is_favorite,
                     &server_name,
                     server_id,
@@ -732,7 +761,7 @@ impl WebhookService {
                     && self.should_rate_limit_auth_failure(&user_name, remote_end_point.as_deref())
                 {
                     debug!(user = %user_name, "Rate-limited repeated authentication failure webhook");
-                    return;
+                    return Ok(());
                 }
                 build_user_event_payload(
                     kind,
@@ -797,6 +826,7 @@ impl WebhookService {
         for cfg in subscribers {
             enqueue_single(per_endpoint_queues, cfg.id, cfg.updated_at, payload.clone());
         }
+        Ok(())
     }
 
     async fn load_event_item(
@@ -804,18 +834,14 @@ impl WebhookService {
         item_id: i64,
         library_id: Option<i64>,
         subscribers: &mut Vec<Arc<WebhookConfig>>,
-    ) -> Option<MediaItemRow> {
-        let row = match emby_db::repo::items::get_by_id(&self.db, item_id).await {
-            Ok(row) => row?,
-            Err(error) => {
-                warn!(%error, %item_id, "Failed to load item for webhook");
-                return None;
-            }
+    ) -> emby_db::DbResult<Option<MediaItemRow>> {
+        let Some(row) = emby_db::repo::items::get_by_id(&self.db, item_id).await? else {
+            return Ok(None);
         };
         // An event can omit the library or refer to a title that has moved
         // since publication. Only the current row may authorize delivery.
         retain_item_subscribers(subscribers, library_id, row.library_id);
-        (!subscribers.is_empty()).then_some(row)
+        Ok((!subscribers.is_empty()).then_some(row))
     }
 
     async fn flush_series_group(
@@ -1061,32 +1087,33 @@ async fn current_server_name(state: &WebhookService) -> String {
 async fn load_user_dto(
     pool: &emby_db::PgPool,
     user_id: Option<Uuid>,
-) -> Option<NotificationUserDto> {
-    let uid = user_id?;
-    let name = emby_db::repo::users::get_name_by_id(pool, uid)
-        .await
-        .ok()??;
-    Some(NotificationUserDto {
-        name,
-        id: uid.simple().to_string(),
-    })
+) -> emby_db::DbResult<Option<NotificationUserDto>> {
+    let Some(uid) = user_id else {
+        return Ok(None);
+    };
+    Ok(emby_db::repo::users::get_name_by_id(pool, uid)
+        .await?
+        .map(|name| NotificationUserDto {
+            name,
+            id: uid.simple().to_string(),
+        }))
 }
 
 async fn load_session_dto(
     pool: &emby_db::PgPool,
-    session_id: &str,
-) -> Option<NotificationSessionInfo> {
-    let row = emby_db::repo::sessions::get_by_id(pool, session_id)
-        .await
-        .ok()??;
-    Some(NotificationSessionInfo {
+    session_id: String,
+) -> emby_db::DbResult<Option<NotificationSessionInfo>> {
+    let Some(row) = emby_db::repo::sessions::client_by_id(pool, &session_id).await? else {
+        return Ok(None);
+    };
+    Ok(Some(NotificationSessionInfo {
         remote_end_point: row.remote_end_point.filter(|v| !v.is_empty()),
         client: row.client_name.filter(|v| !v.is_empty()),
         device_name: row.device_name.filter(|v| !v.is_empty()),
         device_id: (!row.device_id.is_empty()).then_some(row.device_id),
         application_version: row.app_version.filter(|v| !v.is_empty()),
-        id: Some(row.id),
-    })
+        id: Some(session_id),
+    }))
 }
 
 fn format_item_display_title(row: &MediaItemRow) -> String {
@@ -1165,22 +1192,16 @@ fn build_playback_payload(
     let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
     sanitize_item_for_webhook(&mut dto, row.path.as_deref());
 
-    let media_source = {
-        let sources = &dto.media_sources;
-        let matched = media_source_id
-            .filter(|id| !id.trim().is_empty())
-            .and_then(|req| {
-                sources
-                    .iter()
-                    .find(|s| s.id.as_deref() == Some(req))
-                    .cloned()
-            })
-            .or_else(|| sources.first().cloned());
-        matched.map(|mut ms| {
-            sanitize_media_source_for_webhook(&mut ms, row.path.as_deref());
-            ms
+    // Both Item and PlaybackInfo use the same sanitized sources.
+    let media_source = media_source_id
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|id| {
+            dto.media_sources
+                .iter()
+                .find(|source| source.id.as_deref() == Some(id))
         })
-    };
+        .or_else(|| dto.media_sources.first())
+        .cloned();
 
     let user_name = user
         .as_ref()
@@ -1631,11 +1652,31 @@ mod tests {
                 // The lazy pool cannot acquire a connection in a single poll.
                 let mut dispatch =
                     std::pin::pin!(service.handle_event(event, &mut groups, &mut queues));
-                assert!(futures_util::poll!(&mut dispatch).is_ready());
+                assert!(matches!(
+                    futures_util::poll!(&mut dispatch),
+                    std::task::Poll::Ready(Ok(()))
+                ));
             }
         }
         assert_eq!(service.db.size(), 0);
         assert!(queues.is_empty());
+    }
+
+    #[tokio::test]
+    async fn database_failures_are_not_anonymous_webhook_events() {
+        let service = crate::runtime::tests::test_state().webhooks();
+        service.db.close().await;
+        assert!(load_user_dto(&service.db, None).await.unwrap().is_none());
+        assert!(
+            load_user_dto(&service.db, Some(Uuid::new_v4()))
+                .await
+                .is_err()
+        );
+        assert!(
+            load_session_dto(&service.db, "session".into())
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -1706,6 +1747,18 @@ mod tests {
             validate_custom_headers(&dup).is_err(),
             "case-insensitive duplicate custom headers must be rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn auth_failure_burst_keeps_the_deduplication_window_bounded() {
+        let service = crate::runtime::tests::test_state().webhooks();
+        for index in 0..MAX_AUTH_FAILURE_TRACKED_KEYS {
+            assert!(!service.should_rate_limit_auth_failure(&index.to_string(), None));
+        }
+        assert!(!service.should_rate_limit_auth_failure("Viewer", None));
+        assert!(service.should_rate_limit_auth_failure(" viewer ", None));
+        let tracked = service.auth_fail_seen.lock().unwrap();
+        assert_eq!(tracked.len(), MAX_AUTH_FAILURE_TRACKED_KEYS);
     }
 
     #[test]

@@ -241,7 +241,7 @@ async fn attach_to_owner(
         insert_singleton(tx, row, extracted, InsertMode::Migration, owner.id).await?
     };
     if !owner.is_locked {
-        provider_bindings::bind_canonical_provider_ids(
+        let bindings_changed = provider_bindings::bind_canonical_provider_ids(
             tx,
             owner.id,
             row.library_id,
@@ -255,7 +255,7 @@ async fn attach_to_owner(
             parent_index_number: row.parent_index_number,
             ..Default::default()
         };
-        write_entity_metadata(tx, owner.id, &update).await?;
+        write_current_metadata(tx, owner.id, &update, None, bindings_changed).await?;
         sync_locked_entities_user_data_keys_orm(
             tx,
             &[owner.id],

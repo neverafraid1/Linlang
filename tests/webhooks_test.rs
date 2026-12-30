@@ -213,7 +213,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
     let _guard = WEBHOOK_TEST_LOCK.lock().await;
     let app = TestApp::spawn_with_webhooks().await;
     let pool = test_pool().await;
-    let (_admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
+    let (admin_id, admin_token) = create_admin_and_login(&app, &pool).await;
     let (_user_id, user_token) = create_normal_user_and_login(&app, &pool).await;
     let (hook_url, receiver, receiver_handle) = spawn_mock_receiver().await;
 
@@ -343,7 +343,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
             "Enabled": true,
             "GroupItems": false,
             "LibraryIds": [lib.id.to_string()],
-            "EventIds": ["library.new", "playback.start"],
+            "EventIds": ["library.new", "library.deleted", "playback.start"],
             "Options": {
                 "Url": hook_url,
                 "EnableMultipartFormData": "false"
@@ -369,6 +369,36 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
         saved["Options"].get("Headers").is_none(),
         "Options must remain a strict string map"
     );
+    // The queue retires deliveries when the stored endpoint timestamp changes.
+    // Echoing a redacted form must preserve both queued work and the secret.
+    let endpoint_id = Uuid::parse_str(&saved_id).unwrap();
+    let endpoint = || emby_db::repo::notifications::get_by_id(&pool, endpoint_id);
+    let before = endpoint().await.unwrap().unwrap();
+    let repeated = app
+        .post("/Notifications/Services/Configured")
+        .header("X-Emby-Authorization", emby_auth_header(&admin_token))
+        .json(&saved)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), 200);
+    assert_eq!(repeated.json::<Value>().await.unwrap(), saved);
+    // A dispatcher whose initial load failed has no in-memory endpoints.
+    // An identical save must restore subscriptions without retiring jobs.
+    let (fs, _fs_rx) = tokio::sync::mpsc::channel(1);
+    let (webhook, _webhook_rx) = tokio::sync::mpsc::channel(1);
+    let (restarted, _, _) =
+        emby_app::runtime::ServiceFactory::new(pool.clone(), (*app.state.config).clone(), fs, None);
+    let restarted = restarted.with_webhook_sender(webhook);
+    let fresh = Arc::new(restarted.webhooks());
+    let events = restarted.library_events();
+    assert!(!events.has_deleted_webhook_subscribers());
+    let form = serde_json::from_value(saved.clone()).unwrap();
+    fresh.save(admin_id, &form).await.unwrap();
+    assert!(events.has_deleted_webhook_subscribers());
+    let after = endpoint().await.unwrap().unwrap();
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.custom_headers, before.custom_headers);
 
     // 6. /Linlang/Webhooks/Test against saved Id reuses persisted secret header and sends raw JSON.
     let admin_test_resp = app
@@ -688,6 +718,18 @@ async fn test_webhooks_playback_ordering_strm_sanitization_and_events() {
     // Verify MoviePilot fields, zero nulls, and STRM direct URL sanitization.
     let stop_payload = &playback_events[3].payload;
     assert_no_null_values(stop_payload, "stop");
+    let login = emby_db::repo::sessions::get_by_token(&pool, &admin_token)
+        .await
+        .unwrap()
+        .unwrap();
+    let session = &stop_payload["Session"];
+    assert_eq!(session["Id"], login.id);
+    assert_eq!(session["Client"], json!(login.client_name));
+    assert_eq!(session["DeviceId"], login.device_id);
+    assert_eq!(session["DeviceName"], json!(login.device_name));
+    assert_eq!(session["ApplicationVersion"], json!(login.app_version));
+    assert_eq!(session["RemoteEndPoint"], json!(login.remote_end_point));
+    assert!(session.get("Capabilities").is_none());
     assert_eq!(stop_payload["Item"]["Id"], ep_row.id.to_string());
     assert_eq!(stop_payload["Item"]["SeriesId"], series_row.id.to_string());
     assert_eq!(stop_payload["Item"]["SeriesName"], "Breaking Bad");

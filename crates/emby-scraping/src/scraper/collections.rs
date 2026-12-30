@@ -183,6 +183,7 @@ async fn refresh_collection_images(
     language: &str,
     proxy_url: Option<&str>,
 ) -> anyhow::Result<()> {
+    let provider_ids = serde_json::json!({"Tmdb":external_id});
     let images = tmdb.get_collection_images(external_id).await?;
     let client = build_http_client(proxy_url)?;
     for &image_type in missing {
@@ -198,8 +199,16 @@ async fn refresh_collection_images(
         };
         let image = stage_image(image_type, 0, &stored, Some(remote));
         let slot = (image_type != "Backdrop").then_some(0);
-        if let Err(error) =
-            publish_scraped_image(pool, "Collection", collection_id, slot, &image).await
+        if let Err(error) = publish_scraped_image(
+            pool,
+            "Collection",
+            collection_id,
+            slot,
+            &image,
+            &provider_ids,
+            false,
+        )
+        .await
         {
             warn!(%collection_id, image_type, %error, "Failed to store TMDB collection image");
         }

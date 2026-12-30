@@ -363,14 +363,5 @@ impl DedupItemCollector {
     }
 }
 
-fn deduplicate_and_cap_items(
-    items: Vec<UpsertExternalListItem>,
-    max_items: Option<i32>,
-) -> Vec<UpsertExternalListItem> {
-    let mut collector = DedupItemCollector::new(max_items);
-    collector.push_all(items);
-    collector.finish()
-}
-
 #[cfg(test)]
 mod tests;

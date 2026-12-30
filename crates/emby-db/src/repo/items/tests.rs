@@ -309,11 +309,16 @@ fn probe_preserves_external_subtitles_and_syncs_source_streams() {
             json!({"Index": 9, "Type": "Subtitle", "Path": "upload.srt"}),
             json!({"Index": 3, "Type": "Subtitle", "Path": "sidecar.srt"}),
             json!({"Index": 4, "Type": "Subtitle"}),
+            json!({"Index": 5, "Type": "Subtitle", "IsExternal": false, "Path": "old.mkv"}),
+            json!({"Index": 6, "Type": "Subtitle", "Path": "old.mkv"}),
+            json!({"Index": 7, "Type": "Subtitle", "IsExternal": false, "Path": "old.srt"}),
+            json!({"Index": 8, "Type": "Subtitle", "Path": "bitmap.SUP"}),
         ],
     );
-    assert_eq!(merged.as_array().unwrap().len(), 4);
+    assert_eq!(merged.as_array().unwrap().len(), 5);
     assert_eq!(merged[2]["Index"], 2);
     assert_eq!(merged[3]["Index"], 9);
+    assert_eq!(merged[4]["Path"], "bitmap.SUP");
     super::write::sync_source_streams(&mut sources, &merged);
     assert_eq!(sources[0]["MediaStreams"], merged);
     assert_eq!(sources[1]["MediaStreams"], merged);

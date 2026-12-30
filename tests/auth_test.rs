@@ -143,22 +143,63 @@ async fn test_no_auth_header_returns_401_with_error_body() {
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
 async fn test_full_auth_flow() {
-    let app = TestApp::spawn().await;
-
-    // 1. Create an admin user directly via DB (or use a seeded admin)
-    //    For now, verify the authenticate endpoint rejects bad creds
-    //    and returns the right shape on success when a real user exists.
-    //
-    //    Full E2E requires a seeded admin — skipping the success path here.
-    //    The invalid-credentials path is covered by test_authenticate_by_name_invalid_credentials.
-
-    // 2. Verify logout endpoint exists (requires auth → 401 without token)
+    let app = TestApp::spawn_with_background_workers().await;
+    let pool = &app.state.db;
     let resp = app.post("/Sessions/Logout").send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+
+    let name = format!("auth-flow-{}", uuid::Uuid::new_v4().simple());
+    let (user, token, session) = app.create_and_login_user(pool, &name, false).await;
+    let device = format!("dev-{name}");
+    let path = format!("/Users/{user}");
+    let versions = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT s.xmin::text, u.xmin::text FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id=$1",
+        )
+        .bind(&session)
+        .fetch_one(pool)
+    };
+    app.flush_background_workers().await.unwrap();
+    let before = versions().await.unwrap();
+    let cache = &app.state.session_cache;
+    cache.remove_cached_session(&token).await;
+    cache.cache_device_disabled(device.clone(), true).await;
+    let denied = app.get_auth(&path, &token).send().await.unwrap();
+    assert_eq!(denied.status(), 403);
+    app.flush_background_workers().await.unwrap();
+    assert_eq!(versions().await.unwrap(), before, "denied cold request");
+
+    cache.remove_cached_device_disabled(&device).await;
+    let accepted = app.get_auth(&path, &token).send().await.unwrap();
+    assert_eq!(accepted.status(), 200);
+    app.flush_background_workers().await.unwrap();
+    let active = versions().await.unwrap();
+    assert_ne!(active.0, before.0);
+    assert_ne!(active.1, before.1);
+
+    // Logout itself passes through auth and queues one last heartbeat.
+    let logout = app
+        .post_auth("/Sessions/Logout", &token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 204);
+    let revoked = versions().await.unwrap();
+    app.flush_background_workers().await.unwrap();
     assert_eq!(
-        resp.status(),
-        401,
-        "POST /Sessions/Logout should require auth"
+        versions().await.unwrap(),
+        revoked,
+        "late heartbeat after logout"
     );
+    let rejected = app.get_auth(&path, &token).send().await.unwrap();
+    assert_eq!(rejected.status(), 401);
+
+    emby_db::repo::users::delete(pool, user).await.unwrap();
+    sqlx::query("DELETE FROM devices WHERE id=$1")
+        .bind(device)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 async fn login_for_session_lock_test(
@@ -525,18 +566,35 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         .playback_track_preferences = original_preferences;
 
     // 1. Disable Alice via Policy, then re-enable via partial policy omitting IsDisabled.
-    let resp = app
-        .post(&format!("/Users/{alice_id}/Policy"))
-        .header("X-Emby-Token", &admin_token)
-        .json(&serde_json::json!({
-            "IsAdministrator": false,
-            "IsDisabled": true,
-            "EnableAllFolders": true
-        }))
-        .send()
+    let disable_alice = || {
+        app.post_auth(&format!("/Users/{alice_id}/Policy"), &admin_token)
+            .json(&serde_json::json!({
+                "IsAdministrator": false,
+                "IsDisabled": true,
+                "EnableAllFolders": true
+            }))
+            .send()
+    };
+    let policy_state = async || {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT u.xmin::text, (SELECT COUNT(*) FROM activity_log
+                WHERE user_id = u.id AND type = 'user.policyupdated')
+             FROM users u WHERE u.id = $1",
+        )
+        .bind(alice_id)
+        .fetch_one(&pool)
         .await
-        .unwrap();
-    assert_eq!(resp.status(), 204);
+        .unwrap()
+    };
+    let original = policy_state().await;
+    assert_eq!(disable_alice().await.unwrap().status(), 204);
+    let disabled = policy_state().await;
+    assert_ne!(disabled.0, original.0);
+    assert_eq!(disabled.1, original.1 + 1);
+    // A repeat sends the same partial policy without the normalized Live TV
+    // flags. It must neither replace the tuple nor emit a second activity.
+    assert_eq!(disable_alice().await.unwrap().status(), 204);
+    assert_eq!(policy_state().await, disabled);
 
     let disabled_login = app
         .post("/Users/AuthenticateByName")
@@ -690,6 +748,7 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
         denied_key_resp.status()
     );
 
+    assert_one_device_load_for_cold_requests(&app, &bob_api_key, &bob_allowed_dev).await;
     let allowed_key_resp = app
         .get(&format!("/Users/{}", bob_id.simple()))
         .header("X-Emby-Token", &bob_api_key)
@@ -762,6 +821,48 @@ async fn test_auth_policy_disabled_sync_public_user_id_login_and_device_rejectio
     let _ = emby_db::repo::users::delete(&pool, bob_id).await;
     let _ = emby_db::repo::users::delete(&pool, alice_id).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
+}
+
+async fn assert_one_device_load_for_cold_requests(app: &TestApp, key: &str, device: &str) {
+    use emby_app::authentication::RequestDeviceInfo;
+    let accounts = app.state.accounts();
+    let mut barrier = app.state.db.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM api_keys WHERE key=$1 FOR UPDATE")
+            .bind(key)
+            .fetch_one(&mut *barrier)
+            .await
+            .unwrap();
+    let loads = std::cell::Cell::new(0);
+    let requests = futures_util::future::join_all((0..8).map(|_| {
+        accounts.authenticate_token(
+            key,
+            || Some(device.into()),
+            |_, _| {
+                loads.set(loads.get() + 1);
+                RequestDeviceInfo {
+                    device_id: device.into(),
+                    client_name: None,
+                    device_name: None,
+                    version: None,
+                    remote_end_point: None,
+                    has_client_identity: false,
+                    has_client_endpoint: false,
+                }
+            },
+        )
+    }));
+    let release = async {
+        crate::common::wait_for_blocked_query(&mut barrier, blocker)
+            .await
+            .unwrap();
+        barrier.rollback().await.unwrap();
+    };
+    let (sessions, ()) = tokio::join!(requests, release);
+    for result in sessions {
+        assert_eq!(result.unwrap().device_id, device);
+    }
+    assert_eq!(loads.get(), 1);
 }
 
 async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
@@ -1147,9 +1248,6 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
                 .unwrap();
             assert_eq!(del_demoted.status(), 204);
 
-            // Inject an audit failure in this disposable database only. The
-            // deletion commits first, so a cached administrator must already
-            // have lost access by the time we report the audit failure.
             let (removed_id, removed_token, _) = app
                 .create_and_login_user(&pool, "deleted-admin", true)
                 .await;
@@ -1186,19 +1284,10 @@ async fn test_last_active_administrator_cannot_be_deleted_demoted_or_disabled() 
             );
             assert!(app.state.session_cache.cached_session(&removed_token).await.is_some());
             assert_password_reset_ownership(&app,&pool,&api_key).await;
-            sqlx::query(
-                "ALTER TABLE activity_log ADD CONSTRAINT fail_delete_audit \
-                 CHECK (type <> 'user.deleted') NOT VALID",
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
-            let failed_audit = app
-                .delete_auth(&format!("/Users/{removed_id}"), &api_key)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(failed_audit.status(), 500);
+            assert_account_audits_atomic(&app, &pool, &api_key, removed_id, &removed_token).await;
+            let removed = app.delete_auth(&format!("/Users/{removed_id}"), &api_key)
+                .send().await.unwrap();
+            assert_eq!(removed.status(), 204);
             assert!(emby_db::repo::users::get_by_id(&pool, removed_id).await.unwrap().is_none());
             assert!(app.state.session_cache.cached_session(&removed_token).await.is_none());
             assert_eq!(
@@ -1468,6 +1557,80 @@ async fn linlang_atomic_user_creation_and_private_collection_cascade_on_user_del
 
 // The surrounding test supplies a database dedicated to this app. Its rollback
 // probe has left an invalid PIN record which must never be silently replaced.
+// This database is private to the administrator test. An audit failure must
+// roll back the mutation and session revocations together before a retry.
+async fn assert_account_audits_atomic(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    id: uuid::Uuid,
+    token: &str,
+) {
+    use emby_db::repo::{sessions, users};
+    use serde_json::json;
+
+    let before = users::get_by_id(pool, id).await.unwrap().unwrap();
+    sqlx::query(
+        "ALTER TABLE activity_log ADD CONSTRAINT fail_account_audit CHECK (
+            type NOT IN ('user.created','user.passwordchanged','user.policyupdated','user.deleted')
+        ) NOT VALID",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for path in ["/Users/New", "/Linlang/Users"] {
+        let failed = app
+            .post_auth(path, admin)
+            .json(&json!({
+                "Name": "rolled-back",
+                "CopyFromUserId": id,
+                "UserCopyOptions": ["UserConfiguration", "UserData"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), 500);
+        assert!(
+            users::get_by_name(pool, "rolled-back")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let account = format!("/Users/{id}");
+    for request in [
+        app.post_auth(&format!("{account}/Password"), admin)
+            .json(&json!({"NewPw":"rolled-back"})),
+        app.post_auth(&format!("{account}/Policy"), admin)
+            .json(&json!({"IsDisabled":true})),
+        app.delete_auth(&account, admin),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), 500);
+        let after = users::get_by_id(pool, id).await.unwrap().unwrap();
+        assert_eq!(after.password_hash, before.password_hash);
+        assert_eq!(after.policy, before.policy);
+        assert!(
+            sessions::get_by_token(pool, token)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active
+        );
+        assert_eq!(
+            app.get_auth("/Auth/Keys", token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+    sqlx::query("ALTER TABLE activity_log DROP CONSTRAINT fail_account_audit")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn assert_password_reset_ownership(app: &TestApp, pool: &sqlx::PgPool, admin: &str) {
     use emby_db::repo::settings;
     use serde_json::{Value, json};
@@ -1683,9 +1846,15 @@ async fn assert_user_directory(app: &TestApp, pool: &sqlx::PgPool, token: &str) 
         ("Cathy", json!({"IsDisabled":true})),
     ] {
         ids.push(
-            users::insert(pool, name, "", &policy, &json!({}))
-                .await
-                .unwrap(),
+            users::insert(
+                pool,
+                name,
+                if name == "AMY" { "stored-hash" } else { "" },
+                &policy,
+                &json!({"PrivateField":"hidden"}),
+            )
+            .await
+            .unwrap(),
         );
     }
     let read = async |path: &str| {
@@ -1727,6 +1896,20 @@ async fn assert_user_directory(app: &TestApp, pool: &sqlx::PgPool, token: &str) 
             .iter()
             .all(|u| u.get("Policy").is_none() && u["Name"] != "Bill" && u["Name"] != "Cathy")
     );
+    for (name, has_password) in [("AMY", true), ("alex", false)] {
+        let tile = public
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|user| user["Name"] == name)
+            .unwrap();
+        assert_eq!(tile["HasPassword"], has_password);
+        assert_eq!(tile["HasConfiguredPassword"], has_password);
+        assert!(tile["LastLoginDate"].is_string() && tile["LastActivityDate"].is_string());
+        for field in ["DateCreated", "Configuration", "PasswordHash", "Policy"] {
+            assert!(tile.get(field).is_none(), "{field}");
+        }
+    }
     for id in ids {
         users::delete(pool, id).await.unwrap();
     }

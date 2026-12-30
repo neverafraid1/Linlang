@@ -53,10 +53,10 @@ pub fn normalize_tmdb_list_id(raw: &str) -> Result<String, String> {
     Err("请输入有效的 TMDB 数字榜单 ID 或 themoviedb.org/list/{id} 链接".into())
 }
 
-fn parse_tmdb_list_entry(entry: &Value, collection_type: &str) -> Option<UpsertExternalListItem> {
+fn parse_tmdb_list_entry(entry: &Value) -> Option<UpsertExternalListItem> {
     let obj = entry.as_object()?;
-    let media_type = match obj.get("media_type").and_then(Value::as_str) {
-        Some(raw) => normalize_media_type(raw)?,
+    let media_type = match obj.get("media_type") {
+        Some(raw) => normalize_media_type(raw.as_str()?)?,
         None => {
             if obj.contains_key("first_air_date")
                 || (obj.contains_key("name") && !obj.contains_key("title"))
@@ -69,10 +69,6 @@ fn parse_tmdb_list_entry(entry: &Value, collection_type: &str) -> Option<UpsertE
             }
         }
     };
-    if !matches_collection_type(media_type, collection_type) {
-        return None;
-    }
-
     let title = non_empty_str(obj.get("title")).or_else(|| non_empty_str(obj.get("name")))?;
     let original_title = non_empty_str(obj.get("original_title"))
         .or_else(|| non_empty_str(obj.get("original_name")));
@@ -100,15 +96,33 @@ fn parse_tmdb_list_entry(entry: &Value, collection_type: &str) -> Option<UpsertE
     })
 }
 
-pub fn parse_tmdb_list_page(
+pub(super) struct TmdbListPage {
+    pub(super) items: Vec<UpsertExternalListItem>,
+    pub(super) total_pages: i32,
+    raw_count: u64,
+    item_count: Option<u64>,
+}
+
+pub(super) fn parse_tmdb_list_page(
     body: &str,
     collection_type: &str,
-) -> Result<(Vec<UpsertExternalListItem>, i32), String> {
+    requested_page: i32,
+) -> Result<TmdbListPage, String> {
     let root: Value =
         serde_json::from_str(body).map_err(|err| format!("TMDB 榜单 JSON 解析失败: {err}"))?;
     let Some(obj) = root.as_object() else {
         return Err("TMDB 榜单响应不是有效的 JSON 对象".into());
     };
+    if obj
+        .get("success")
+        .is_some_and(|value| value.as_bool() != Some(true))
+    {
+        let message = obj
+            .get("status_message")
+            .and_then(Value::as_str)
+            .unwrap_or("榜单请求失败");
+        return Err(format!("TMDB 返回错误: {message}"));
+    }
     let Some(raw_items) = obj
         .get("items")
         .or_else(|| obj.get("results"))
@@ -120,35 +134,53 @@ pub fn parse_tmdb_list_page(
         return Err("TMDB 榜单响应缺少 items 数组".into());
     };
 
-    let total_pages = if let Some(pages) = obj
-        .get("total_pages")
-        .and_then(Value::as_i64)
-        .filter(|&p| p >= 1)
-    {
+    // Compare source metadata to the raw page. Filtering, deduplication and
+    // MaxItems can legitimately leave fewer (or no) entries to publish.
+    let count = |key: &str| {
+        obj.get(key)
+            .map(|value| {
+                value
+                    .as_u64()
+                    .ok_or_else(|| format!("TMDB 榜单 {key} 无效"))
+            })
+            .transpose()
+    };
+    if count("page")?.is_some_and(|page| page != requested_page as u64) {
+        return Err(format!("TMDB 榜单响应与请求的第 {requested_page} 页不符"));
+    }
+    let item_count = count("item_count")?.or(count("total_results")?);
+    let pages = count("total_pages")?;
+    if raw_items.is_empty() && (item_count.is_some_and(|n| n > 0) || pages.is_some_and(|n| n > 1)) {
+        return Err("TMDB 榜单页为空，与来源声明的条目数或页数不符".into());
+    }
+    let total_pages = if let Some(pages) = pages.filter(|&pages| pages > 0) {
         i32::try_from(pages).unwrap_or(i32::MAX)
-    } else if let Some(item_count) = obj
-        .get("item_count")
-        .and_then(Value::as_u64)
-        .filter(|&c| c > 0)
-    {
-        if (raw_items.len() as u64) >= item_count || raw_items.is_empty() {
-            1
-        } else {
-            i32::try_from(item_count.div_ceil(20)).unwrap_or(i32::MAX)
-        }
+    } else if let Some(item_count) = item_count.filter(|&count| count > raw_items.len() as u64) {
+        i32::try_from(item_count.div_ceil(20)).unwrap_or(i32::MAX)
     } else {
         1
     };
 
+    let raw_count = raw_items.len() as u64;
+    if item_count.is_some_and(|n| n < raw_count || (total_pages == 1 && n != raw_count)) {
+        return Err("TMDB 榜单条目数与来源声明不符".into());
+    }
     let mut items = Vec::with_capacity(raw_items.len());
-    for entry in raw_items {
-        if let Some(mut parsed) = parse_tmdb_list_entry(entry, collection_type) {
+    for (index, entry) in raw_items.iter().enumerate() {
+        let mut parsed = parse_tmdb_list_entry(entry)
+            .ok_or_else(|| format!("TMDB 榜单第 {} 条记录无效", index + 1))?;
+        if matches_collection_type(&parsed.media_type, collection_type) {
             parsed.position = (items.len() + 1) as i32;
             items.push(parsed);
         }
     }
 
-    Ok((items, total_pages))
+    Ok(TmdbListPage {
+        items,
+        total_pages,
+        raw_count,
+        item_count,
+    })
 }
 
 pub(super) fn resolve_tmdb_api_base(test_override: Option<&str>) -> String {
@@ -214,6 +246,8 @@ pub(super) async fn fetch_tmdb_list_items(
     let endpoint = build_tmdb_endpoint(&api_base, &format!("list/{list_id}"));
     let mut collector = DedupItemCollector::new(list.max_items);
     let mut max_page = 1;
+    let mut expected = None;
+    let mut received = 0;
 
     for page in 1..=MAX_TMDB_LIST_PAGES {
         if is_cancelled(cancel_rx) {
@@ -246,15 +280,25 @@ pub(super) async fn fetch_tmdb_list_items(
         let body = read_response_text_limited(response, "TMDB 榜单")
             .await
             .map_err(SyncStepError::Failed)?;
-        let (page_items, total_pages) = parse_tmdb_list_page(&body, &list.collection_type)
+        let parsed = parse_tmdb_list_page(&body, &list.collection_type, page)
             .map_err(AppError::BadGateway)
             .map_err(SyncStepError::Failed)?;
         if page == 1 {
-            max_page = total_pages;
+            max_page = parsed.total_pages;
+            expected = parsed.item_count;
+        }
+        received += parsed.raw_count;
+        if parsed.total_pages != max_page
+            || matches!((expected, parsed.item_count), (Some(a), Some(b)) if a != b)
+            || expected.is_some_and(|n| received > n || (page == max_page && received != n))
+        {
+            return Err(SyncStepError::Failed(AppError::BadGateway(
+                "TMDB 榜单分页数据不完整".into(),
+            )));
         }
         // A filtered page may contain no movies or only duplicates. Only the
         // source's page boundary and the number of distinct matches end a scan.
-        collector.push_all(page_items);
+        collector.push_all(parsed.items);
         if collector.is_full() || page >= max_page {
             break;
         }

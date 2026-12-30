@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "emby-api"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "emby-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "emby-catalog"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1199,7 +1199,7 @@ dependencies = [
 
 [[package]]
 name = "emby-clouddrive"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-stream",
  "axum",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "emby-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "emby-cover-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "emby-db"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "emby-core",
@@ -1265,7 +1265,7 @@ dependencies = [
 
 [[package]]
 name = "emby-dto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "serde",
@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "emby-integration-tests"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "emby-library"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "emby-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "butu-markers",
@@ -1351,7 +1351,7 @@ dependencies = [
 
 [[package]]
 name = "emby-metadata"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "emby-playback"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "dashmap",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "emby-scanner"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "emby-core",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "emby-scraping"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "linlang-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",

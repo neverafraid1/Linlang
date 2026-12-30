@@ -149,6 +149,7 @@ jobs:
             libclang-dev \
             mold \
             python3-requests \
+            python3-yaml \
             pkg-config \
             libavcodec-dev \
             libavformat-dev \
@@ -156,8 +157,9 @@ jobs:
             ffmpeg
           ffmpeg -version
 
-      - name: Test PostgreSQL and Emby comparison guards
+      - name: Test release workflow, PostgreSQL and Emby comparison guards
         run: |
+          /usr/bin/python3 -m unittest discover -s scripts -p 'test_release_workflow.py'
           python3 -m unittest discover -s scripts -p 'test_audit_pg_indexes.py'
           python3 -m unittest discover -s scripts/perf -p 'test_pg19_bench.py'
           /usr/bin/python3 -m unittest discover -s scripts -p 'test_emby_compare_guards.py'
@@ -246,10 +248,18 @@ jobs:
 
       - name: Install media build and test dependencies
         run: |
+          # The backup round trip needs pg_dump at least as new as its server.
           sudo apt-get update
+          if ! apt-cache show postgresql-client-19 >/dev/null 2>&1; then
+            curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$RUNNER_TEMP/pgdg.asc"
+            sudo install -m 0644 "$RUNNER_TEMP/pgdg.asc" /etc/apt/keyrings/pgdg.asc
+            echo "deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+            sudo apt-get update
+          fi
           sudo apt-get install -y --no-install-recommends \
-            clang libclang-dev mold pkg-config ffmpeg postgresql-client \
+            clang libclang-dev mold pkg-config ffmpeg postgresql-client-19 \
             libavcodec-dev libavformat-dev libavutil-dev
+          echo "/usr/lib/postgresql/19/bin" >> "$GITHUB_PATH"
 
       - name: Cache pinned sea-orm-cli
         id: sea_orm_cli_cache

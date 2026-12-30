@@ -1,6 +1,17 @@
 name: Publish release image
 
 on:
+  # Version bumps and dependency changes are prepared alongside CI. Only
+  # published releases and explicit rebuilds can write registry tags.
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
+      - rust-toolchain.toml
+      - docker/Dockerfile.ffmpeg
+      - .github/workflows/release.yml
   release:
     types: [published]
   workflow_dispatch:
@@ -16,7 +27,8 @@ on:
         type: boolean
 
 concurrency:
-  group: release-image-${{ github.event.release.tag_name || inputs.tag }}
+  # Manual rebuilds and release events share the same registry tags.
+  group: release-image-${{ github.event.release.tag_name || inputs.tag || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -26,23 +38,29 @@ env:
   PUBLISH_FLOATING: ${{ (github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) || (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true) }}
   PACKAGE_DESCRIPTION: "Linlang 是使用 Rust 编写、兼容 Emby 客户端的视频媒体服务器，支持电影、剧集、本地视频和 STRM 媒体库。"
 
+permissions:
+  contents: read
+
 jobs:
   verify:
-    name: Require verified Rust workspace
+    name: Resolve source and require CI before publishing
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       checks: read
       contents: read
 
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      candidate_run: ${{ steps.candidate.outputs.run }}
       publish_floating: ${{ env.PUBLISH_FLOATING }}
 
     steps:
-      - name: Check out the requested release tag
+      - name: Check out the requested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
           persist-credentials: false
 
       - name: Resolve the release commit
@@ -53,8 +71,17 @@ jobs:
           sha="$(git rev-parse HEAD)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          version="$RELEASE_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          elif [[ "$GITHUB_EVENT_NAME" == release && "$sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tag moved after release creation."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Require successful CI verification for the release commit
+        if: github.event_name != 'push'
         env:
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -108,6 +135,28 @@ jobs:
           echo "::error::Timed out waiting for Rust verification of ${RELEASE_TAG}."
           exit 1
 
+      - name: Find a successful main build of the exact release commit
+        id: candidate
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&branch=main&head_sha=$SOURCE_SHA&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')"
+          [[ -n "$run" ]] || exit 0
+          # A release created while CI is running can catch the slower
+          # architecture still compiling. Join that run before deciding.
+          gh run watch "$run" --repo "$GITHUB_REPOSITORY" --interval 15
+          result="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.conclusion')"
+          if [[ "$result" != success ]]; then
+            echo "Preparation ended with $result. Building the tagged source."
+            exit 0
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   resolve_ffmpeg:
     name: Resolve latest upstream FFmpeg release
     needs: verify
@@ -122,6 +171,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
+          persist-credentials: false
 
       - name: Select latest stable FFmpeg tag
         id: release
@@ -172,6 +222,7 @@ jobs:
           echo "libplacebo_version=$LIBPLACEBO_VERSION" >> "$GITHUB_OUTPUT"
 
   web_ui:
+    if: github.event_name != 'push'
     needs: verify
     name: Build bundled admin UI
     runs-on: ubuntu-24.04
@@ -181,6 +232,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -204,6 +256,7 @@ jobs:
           retention-days: 1
 
   fonts:
+    if: github.event_name != 'push'
     name: Prepare bundled fonts
     needs: verify
     runs-on: ubuntu-24.04
@@ -233,11 +286,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build:
-    name: Build ${{ matrix.platform }}
-    needs: [verify, resolve_ffmpeg, web_ui, fonts]
+  prepare:
+    name: Prepare ${{ matrix.platform }} release binary
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [verify, resolve_ffmpeg]
     runs-on: ${{ matrix.runner }}
-    strategy:
+    permissions:
+      contents: read
+      packages: read
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
@@ -247,39 +304,23 @@ jobs:
           - platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
-
     steps:
-      - name: Check out release source
+      - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
+          persist-credentials: false
 
-      - name: Download verified fonts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linlang-fonts
-          path: ${{ runner.temp }}/linlang-ctx/fonts/fonts
-
-      - name: Download bundled Web UI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: linlang-web-ui
-          path: ${{ runner.temp }}/linlang-ctx/web/web
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GitHub Container Registry
+      - &registry_login
+        name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Select reusable FFmpeg payload
+      - &ffmpeg_payload
+        name: Select reusable FFmpeg payload
         id: ffmpeg
         env:
           ARCH: ${{ matrix.arch }}
@@ -297,12 +338,182 @@ jobs:
             labels="$(docker image inspect --format '{{index .Config.Labels "io.linlang.ffmpeg.version"}}:{{index .Config.Labels "org.linlang.ffmpeg.recipe"}}' "$source")"
             if [[ "$labels" == "$FFMPEG_VERSION:$RECIPE" ]]; then
               echo "Reusing FFmpeg payload from $cache_image ($source)"
-              echo "source=$source" >> "$GITHUB_OUTPUT"
+              echo "FFMPEG_PAYLOAD_IMAGE=$source" >> "$GITHUB_ENV"
               echo "needs_build=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
           fi
           echo "needs_build=true" >> "$GITHUB_OUTPUT"
+
+      # A new SDK is built only by the verified publication job.
+      - &build_inputs
+        name: Identify release inputs
+        id: inputs
+        env:
+          ARCH: ${{ matrix.arch }}
+          SOURCE_SHA: ${{ needs.verify.outputs.source_sha }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          TRAKT: ${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
+          DUCKLOG: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${FFMPEG_PAYLOAD_IMAGE:-}" ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push ]]
+            echo "FFmpeg SDK not published yet. Skipping preparation."
+            exit 0
+          fi
+          sdk_digest="${FFMPEG_PAYLOAD_IMAGE##*@sha256:}"
+          [[ "$sdk_digest" =~ ^[a-f0-9]{64}$ ]]
+          fingerprint="$(printf '%s\0' "$SOURCE_SHA" "$VERSION" "$ARCH" "$sdk_digest" "$TRAKT" "$DUCKLOG" | sha256sum)"
+          echo "artifact=server-${ARCH}-${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+          # Workspace versions change at every release. Only third-party
+          # packages are retained in the shared Cargo cache.
+          python3 - >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import hashlib, tomllib
+          with open('Cargo.lock', 'rb') as lock:
+              packages = tomllib.load(lock)['package']
+          deps = [p for p in packages if 'source' in p]
+          print('deps=' + hashlib.sha256(repr(deps).encode()).hexdigest())
+          print('workspace=' + ' '.join(p['name'] for p in packages if 'source' not in p))
+          PYTHON
+          echo "prefix=release-rust-1.101.0-trixie-${ARCH}-${sdk_digest}-" >> "$GITHUB_OUTPUT"
+
+      - &restore_rust
+        name: Restore release dependencies
+        id: rust
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &rust_paths |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: ${{ steps.inputs.outputs.prefix }}${{ steps.inputs.outputs.deps }}
+          restore-keys: ${{ steps.inputs.outputs.prefix }}
+
+      - &extract_sdk
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
+        name: Extract FFmpeg SDK payload for Rust FFI build
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/ffmpeg-sdk"
+          docker pull --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" >/dev/null
+          cid="$(docker create --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" /opt/ffmpeg/bin/ffmpeg)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "${cid}:/opt/ffmpeg" "${RUNNER_TEMP}/ffmpeg-sdk"
+          test -d "${RUNNER_TEMP}/ffmpeg-sdk/include"
+          test -d "${RUNNER_TEMP}/ffmpeg-sdk/lib/pkgconfig"
+
+      - &compile_server
+        if: steps.inputs.outputs.artifact != '' && env.PREBUILT_SERVER != 'true'
+        name: Build linlang-server in Debian Trixie toolchain
+        env:
+          WORKSPACE_PACKAGES: ${{ steps.inputs.outputs.workspace }}
+          LINLANG_VERSION: ${{ needs.verify.outputs.version }}
+          LINLANG_GIT_REVISION: ${{ needs.verify.outputs.source_sha }}
+          LINLANG_TRAKT_CLIENT_ID: ${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
+          LINLANG_DUCKLOG_CLIENT_ID: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${HOME}/.cargo" "${RUNNER_TEMP}/linlang-ctx/bin"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/app" \
+            -v "${HOME}/.cargo:/cargo" \
+            -v "${RUNNER_TEMP}/linlang-ctx/bin:/out" \
+            -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro" \
+            -w /app \
+            -e CARGO_HOME=/cargo \
+            -e RUSTUP_TOOLCHAIN=1.101.0 \
+            -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
+            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
+            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
+            -e PREPARE_CACHE=${{ github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true' }} \
+            -e WORKSPACE_PACKAGES \
+            -e LINLANG_VERSION \
+            -e LINLANG_GIT_REVISION \
+            -e LINLANG_TRAKT_CLIENT_ID \
+            -e LINLANG_DUCKLOG_CLIENT_ID \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1.101.0-slim-trixie \
+            bash -c '
+              set -euo pipefail
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
+              apt-get update && apt-get install -y --no-install-recommends \
+                pkg-config libclang-dev clang mold nasm cmake make
+              cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe
+              install -m 755 target/release/linlang-server /out/linlang-server
+              if [[ "$PREPARE_CACHE" == true ]]; then
+                # Never retain workspace code or embedded client IDs in the dependency cache.
+                read -r -a members <<< "${WORKSPACE_PACKAGES:?}"
+                cargo clean --release "${members[@]/#/--package=}"
+              fi
+            '
+          test -x "${RUNNER_TEMP}/linlang-ctx/bin/linlang-server"
+
+      - name: Upload candidate for this commit
+        if: steps.inputs.outputs.artifact != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.inputs.outputs.artifact }}
+          path: ${{ runner.temp }}/linlang-ctx/bin/linlang-server
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Save dependencies on main only
+        if: steps.inputs.outputs.artifact != '' && steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *rust_paths
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+
+  build:
+    name: Build ${{ matrix.platform }}
+    if: github.event_name != 'push'
+    needs: [verify, resolve_ffmpeg, web_ui, fonts]
+    runs-on: ${{ matrix.runner }}
+    strategy: *platforms
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Download verified fonts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linlang-fonts
+          path: ${{ runner.temp }}/linlang-ctx/fonts/fonts
+
+      - name: Download bundled Web UI artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linlang-web-ui
+          path: ${{ runner.temp }}/linlang-ctx/web/web
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - *registry_login
+
+      - *ffmpeg_payload
 
       - name: Free disk space before FFmpeg source build
         if: steps.ffmpeg.outputs.needs_build == 'true'
@@ -327,6 +538,14 @@ jobs:
           build-args: |
             LIBPLACEBO_VERSION=${{ needs.resolve_ffmpeg.outputs.libplacebo_version }}
             FFMPEG_VERSION=${{ needs.resolve_ffmpeg.outputs.version }}
+
+      - name: Pin the new FFmpeg payload
+        if: steps.ffmpeg.outputs.needs_build == 'true'
+        env:
+          DIGEST: ${{ steps.payload.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "FFMPEG_PAYLOAD_IMAGE=${REGISTRY}/${IMAGE_NAME}@${DIGEST}" >> "$GITHUB_ENV"
 
       - name: Derive platform image metadata
         id: meta
@@ -365,74 +584,42 @@ jobs:
             echo "::warning::Repository secret LINLANG_DUCKLOG_CLIENT_ID is not set; DuckLog integration will be unconfigured in this image."
           fi
 
-      - name: Restore Rust release cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - *build_inputs
+      - name: Check candidate availability
+        if: needs.verify.outputs.candidate_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.verify.outputs.candidate_run }}
+          NAME: ${{ steps.inputs.outputs.artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          count="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?name=$NAME" |
+            jq --arg name "$NAME" '[.artifacts[] | select(.name == $name and .expired == false)] | length')"
+          if [[ "$count" == 0 ]]; then
+            echo "No matching binary. Building the tagged source."
+            exit 0
+          fi
+          [[ "$count" == 1 ]]
+          echo "PREBUILT_SERVER=true" >> "$GITHUB_ENV"
+
+      - name: Download the verified commit's server binary
+        if: env.PREBUILT_SERVER == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/release/deps
-            target/release/build
-            target/release/.fingerprint
-          key: release-rust-1.101.0-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            release-rust-1.101.0-trixie-ff${{ needs.resolve_ffmpeg.outputs.version }}-${{ needs.resolve_ffmpeg.outputs.recipe }}-${{ matrix.arch }}-
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.candidate_run }}
+          name: ${{ steps.inputs.outputs.artifact }}
+          path: ${{ runner.temp }}/linlang-ctx/bin
+          digest-mismatch: error
 
-      - name: Extract FFmpeg SDK payload for Rust FFI build
-        env:
-          FFMPEG_PAYLOAD_IMAGE: ${{ steps.ffmpeg.outputs.source || format('{0}/{1}@{2}', env.REGISTRY, env.IMAGE_NAME, steps.payload.outputs.digest) }}
-          PLATFORM: ${{ matrix.platform }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf "${RUNNER_TEMP}/ffmpeg-sdk"
-          docker pull --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" >/dev/null
-          cid="$(docker create --platform "$PLATFORM" "$FFMPEG_PAYLOAD_IMAGE" /opt/ffmpeg/bin/ffmpeg)"
-          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-          docker cp "${cid}:/opt/ffmpeg" "${RUNNER_TEMP}/ffmpeg-sdk"
-          test -d "${RUNNER_TEMP}/ffmpeg-sdk/include"
-          test -d "${RUNNER_TEMP}/ffmpeg-sdk/lib/pkgconfig"
+      - name: Restore executable permission on the downloaded server
+        if: env.PREBUILT_SERVER == 'true'
+        run: chmod 755 "$RUNNER_TEMP/linlang-ctx/bin/linlang-server"
 
-      - name: Build linlang-server in Debian Trixie toolchain
-        env:
-          LINLANG_VERSION: ${{ env.RELEASE_TAG }}
-          LINLANG_GIT_REVISION: ${{ needs.verify.outputs.source_sha }}
-          LINLANG_TRAKT_CLIENT_ID: ${{ secrets.LINLANG_TRAKT_CLIENT_ID }}
-          LINLANG_DUCKLOG_CLIENT_ID: ${{ secrets.LINLANG_DUCKLOG_CLIENT_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "${HOME}/.cargo" "${RUNNER_TEMP}/linlang-ctx/bin"
-          docker run --rm \
-            -v "${GITHUB_WORKSPACE}:/app" \
-            -v "${HOME}/.cargo:/cargo" \
-            -v "${RUNNER_TEMP}/linlang-ctx/bin:/out" \
-            -v "${RUNNER_TEMP}/ffmpeg-sdk:/opt/ffmpeg:ro" \
-            -w /app \
-            -e CARGO_HOME=/cargo \
-            -e RUSTUP_TOOLCHAIN=1.101.0 \
-            -e PKG_CONFIG_LIBDIR=/opt/ffmpeg/lib/pkgconfig \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
-            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
-            -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/ffmpeg/lib -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,--allow-shlib-undefined" \
-            -e LINLANG_VERSION \
-            -e LINLANG_GIT_REVISION \
-            -e LINLANG_TRAKT_CLIENT_ID \
-            -e LINLANG_DUCKLOG_CLIENT_ID \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            rust:1.101.0-slim-trixie \
-            bash -c '
-              set -euo pipefail
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /app/target /cargo /out >/dev/null 2>&1 || true'\'' EXIT
-              apt-get update && apt-get install -y --no-install-recommends \
-                pkg-config libclang-dev clang mold nasm cmake make
-              cargo build --release --locked --package linlang-server --bin linlang-server --features native-probe
-              install -m 755 target/release/linlang-server /out/linlang-server
-            '
-          test -x "${RUNNER_TEMP}/linlang-ctx/bin/linlang-server"
+      - *restore_rust
+      - *extract_sdk
+      - *compile_server
 
       - name: Build and push native platform image
         id: build
@@ -442,7 +629,7 @@ jobs:
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
           build-contexts: |
-            ffmpeg-runtime=docker-image://${{ steps.ffmpeg.outputs.source || format('{0}/{1}@{2}', env.REGISTRY, env.IMAGE_NAME, steps.payload.outputs.digest) }}
+            ffmpeg-runtime=docker-image://${{ env.FFMPEG_PAYLOAD_IMAGE }}
             server-bin=${{ runner.temp }}/linlang-ctx/bin
             fonts-assets=${{ runner.temp }}/linlang-ctx/fonts
             web-assets=${{ runner.temp }}/linlang-ctx/web
@@ -470,12 +657,11 @@ jobs:
           set -euo pipefail
           docker pull "$PUBLISHED_IMAGE"
 
-          ffmpeg_version="$(docker run --rm --entrypoint /usr/local/bin/ffmpeg "$PUBLISHED_IMAGE" -version | head -n 1)"
-          ffprobe_version="$(docker run --rm --entrypoint /usr/local/bin/ffprobe "$PUBLISHED_IMAGE" -version | head -n 1)"
-          echo "$ffmpeg_version"
-          echo "$ffprobe_version"
-          grep -Fq "ffmpeg version ${EXPECTED_FFMPEG_VERSION}" <<< "$ffmpeg_version"
-          grep -Fq "ffprobe version ${EXPECTED_FFMPEG_VERSION}" <<< "$ffprobe_version"
+          for tool in ffmpeg ffprobe; do
+            banner="$(docker run --rm --entrypoint "/usr/local/bin/$tool" "$PUBLISHED_IMAGE" -version | sed -n '1p')"
+            echo "$banner"
+            [[ "$banner" == "$tool version $EXPECTED_FFMPEG_VERSION "* ]]
+          done
 
           # Catch accidental reintroduction of a second full FFmpeg package or
           # a metadata-only ownership layer that duplicates the server binary.
@@ -493,8 +679,12 @@ jobs:
 
           docker run --rm --entrypoint /bin/sh "$PUBLISHED_IMAGE" -ec '
             test ! -e /usr/bin/ffmpeg
-            ! ldd /app/linlang-server | grep -q "not found"
-            ! ldd /opt/ffmpeg/bin/ffmpeg | grep -q "not found"
+            for binary in /app/linlang-server /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe; do
+              links="$(ldd "$binary")"
+              case "$links" in
+                *"not found"*) echo "Missing dependency for $binary: $links" >&2; exit 1 ;;
+              esac
+            done
             filters="$(/usr/local/bin/ffmpeg -hide_banner -filters 2>/dev/null)"
             encoders="$(/usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null)"
             for filter in scale subtitles tonemap zscale libplacebo; do
@@ -511,6 +701,7 @@ jobs:
           trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true; rm -rf "$verify_dir"' EXIT
 
           docker cp "${container_id}:/app/linlang-server" "${verify_dir}/linlang-server"
+          cmp "${verify_dir}/linlang-server" "$RUNNER_TEMP/linlang-ctx/bin/linlang-server"
           docker cp "${container_id}:/app/fonts" "${verify_dir}/fonts"
           awk '{print $1 "  " $2}' docker/fonts.sha256 | (cd "$verify_dir/fonts" && sha256sum -c -)
           binary_description="$(file "${verify_dir}/linlang-server")"
@@ -520,8 +711,8 @@ jobs:
             echo '::error::Published server binary still contains symbols or debug information.'
             exit 1
           fi
-          if readelf --dynamic "${verify_dir}/linlang-server" \
-            | grep -Eq 'Shared library: \[lib(avdevice|avfilter|swscale|swresample)'; then
+          dynamic="$(readelf --dynamic "${verify_dir}/linlang-server")"
+          if grep -Eq 'Shared library: \[lib(avdevice|avfilter|swscale|swresample)' <<< "$dynamic"; then
             echo '::error::Server directly links an unused FFmpeg feature library.'
             exit 1
           fi
@@ -566,6 +757,7 @@ jobs:
           retention-days: 1
 
   manifest:
+    if: github.event_name != 'push'
     name: Assemble multi-platform image
     needs: [verify, build]
     concurrency:
@@ -579,12 +771,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - *registry_login
 
       - name: Download verified platform digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

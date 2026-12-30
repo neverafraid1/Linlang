@@ -27,8 +27,23 @@ pub const NEXT_FILE_THRESHOLD: f64 = 0.90;
 pub const DIRECT_TTL: Duration = Duration::from_secs(12 * 3600);
 pub const STALE_SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
 const MAX_RECENT_ENTRIES: usize = 20;
+const MAX_RECENT_ENTRY_BYTES: usize = 512;
+pub const MAX_DIRECT_PATH_BYTES: usize = 4096;
+pub const MAX_DIRECT_ENTRIES_PER_SESSION: usize = 64;
+pub const MAX_DIRECT_ENTRIES_GLOBAL: usize = 4096;
 const MAX_NEXT_HINT_ATTEMPTS: u8 = 3;
 const MAX_VIDEO_SIBLINGS_SCAN: usize = 50_000;
+
+fn truncate_recent_entry(entry: &str) -> String {
+    if entry.len() <= MAX_RECENT_ENTRY_BYTES {
+        return entry.to_owned();
+    }
+    let mut end = MAX_RECENT_ENTRY_BYTES.saturating_sub(3);
+    while end > 0 && !entry.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &entry[..end])
+}
 
 const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "m4v", "mkv", "avi", "wmv", "mov", "flv", "f4v", "ts", "m2ts", "mts", "mpg", "mpeg",
@@ -206,13 +221,20 @@ pub(crate) struct ProgressAction {
     pub(crate) released_previous_cloud: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct DirectEntry {
+    registered_at: Instant,
+    last_used_seq: u64,
+}
+
 #[derive(Default)]
 struct PrefetchState {
     next_gen: u64,
+    direct_seq: u64,
     /// Active server-served playback instances keyed by `(auth_session_id, play_session_id)`.
     instances: HashMap<PlaybackInstanceKey, ActivePlaybackInstance>,
-    /// `(auth_session_id, canonical_server_path) -> registered_at` session-scoped direct opt-outs.
-    direct: HashMap<(String, String), Instant>,
+    /// `(auth_session_id, canonical_server_path) -> DirectEntry` session-scoped direct opt-outs.
+    direct: HashMap<(String, String), DirectEntry>,
     starts: i64,
     next_file_hints: i64,
     readers_closed: i64,
@@ -225,6 +247,11 @@ impl PrefetchState {
     fn next_generation(&mut self) -> u64 {
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         self.next_gen
+    }
+
+    fn next_direct_seq(&mut self) -> u64 {
+        self.direct_seq = self.direct_seq.wrapping_add(1).max(1);
+        self.direct_seq
     }
 
     fn is_current_instance(&self, key: &PlaybackInstanceKey, generation: u64) -> bool {
@@ -244,7 +271,11 @@ impl PrefetchState {
     }
 
     fn record(&mut self, entry: String) {
-        let stamped = format!("{}  {entry}", Utc::now().format("%H:%M:%S"));
+        let stamped = format!(
+            "{}  {}",
+            Utc::now().format("%H:%M:%S"),
+            truncate_recent_entry(&entry)
+        );
         self.recent.push_back(stamped);
         while self.recent.len() > MAX_RECENT_ENTRIES {
             self.recent.pop_front();
@@ -253,19 +284,85 @@ impl PrefetchState {
 
     fn sweep_direct(&mut self, now: Instant) {
         self.direct
-            .retain(|_, registered_at| now.saturating_duration_since(*registered_at) <= DIRECT_TTL);
+            .retain(|_, entry| now.saturating_duration_since(entry.registered_at) <= DIRECT_TTL);
     }
 
     fn is_direct(&mut self, auth_session_id: &str, canon_path: &str, now: Instant) -> bool {
         let key = (auth_session_id.to_string(), canon_path.to_string());
-        let Some(&registered_at) = self.direct.get(&key) else {
+        let Some(entry) = self.direct.get(&key).copied() else {
             return false;
         };
-        if now.saturating_duration_since(registered_at) > DIRECT_TTL {
+        if now.saturating_duration_since(entry.registered_at) > DIRECT_TTL {
             self.direct.remove(&key);
             return false;
         }
+        let seq = self.next_direct_seq();
+        if let Some(existing) = self.direct.get_mut(&key) {
+            existing.last_used_seq = seq;
+        }
         true
+    }
+
+    fn insert_direct_bounded(
+        &mut self,
+        auth_session_id: &str,
+        canon_path: String,
+        now: Instant,
+        max_per_session: usize,
+        max_global: usize,
+    ) {
+        self.sweep_direct(now);
+        let key = (auth_session_id.to_string(), canon_path);
+        let seq = self.next_direct_seq();
+        if let Some(existing) = self.direct.get_mut(&key) {
+            existing.registered_at = now;
+            existing.last_used_seq = seq;
+            return;
+        }
+
+        // Enforce per-session LRU capacity first so one abusive session can
+        // never push out another session's active direct-playback opt-out.
+        loop {
+            let session_count = self
+                .direct
+                .keys()
+                .filter(|(sid, _)| sid == auth_session_id)
+                .count();
+            if session_count < max_per_session {
+                break;
+            }
+            let Some(victim) = self
+                .direct
+                .iter()
+                .filter(|((sid, _), _)| sid == auth_session_id)
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.direct.remove(&victim);
+        }
+
+        // Enforce global LRU capacity across all sessions.
+        while self.direct.len() >= max_global {
+            let Some(victim) = self
+                .direct
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.direct.remove(&victim);
+        }
+
+        self.direct.insert(
+            key,
+            DirectEntry {
+                registered_at: now,
+                last_used_seq: seq,
+            },
+        );
     }
 
     fn has_active_cloud_ref(&self, cloud_path: &str) -> bool {
@@ -453,16 +550,26 @@ impl PlaybackPrefetchService {
     }
 
     /// Publish the marker and detach matching instances in one critical section.
-    /// None indicates an invalid path. Only the returned cloud paths need RPCs.
+    /// Rejects empty, traversal, or oversized paths. Only the returned cloud
+    /// paths need RPCs.
     pub(crate) fn begin_mark_direct(
         &self,
         auth_session_id: &str,
         server_path: &str,
         direct: bool,
-    ) -> Option<Vec<String>> {
+    ) -> Result<Vec<String>, &'static str> {
+        if server_path.trim().is_empty() {
+            return Err("Path is required.");
+        }
+        if server_path.len() > MAX_DIRECT_PATH_BYTES {
+            return Err("Path exceeds maximum allowed length.");
+        }
         let canon = PathFormat::canonical(server_path);
         if canon.is_empty() {
-            return None;
+            return Err("Invalid path.");
+        }
+        if canon.len() > MAX_DIRECT_PATH_BYTES {
+            return Err("Path exceeds maximum allowed length.");
         }
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,14 +577,19 @@ impl PlaybackPrefetchService {
         if !direct {
             guard.direct.remove(&key);
             guard.record(format!("direct off {canon}"));
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
 
         let now = Instant::now();
-        guard.sweep_direct(now);
-        guard.direct.insert(key, now);
+        guard.insert_direct_bounded(
+            auth_session_id,
+            canon.clone(),
+            now,
+            MAX_DIRECT_ENTRIES_PER_SESSION,
+            MAX_DIRECT_ENTRIES_GLOBAL,
+        );
         guard.record(format!("direct {canon}"));
-        Some(guard.release_session_instances(auth_session_id, Some(&canon)))
+        Ok(guard.release_session_instances(auth_session_id, Some(&canon)))
     }
 
     /// Synchronously register a playback start before spawning any async RPC,
@@ -1576,5 +1688,45 @@ mod tests {
             state.closed_readers.lock().unwrap().as_slice(),
             &["/115/Movies/Movie.mkv"]
         );
+    }
+
+    #[test]
+    fn direct_markers_enforce_path_length_traversal_and_lru_bounds() {
+        let svc = PlaybackPrefetchService::new();
+
+        // Reject traversal and oversized paths.
+        assert!(
+            svc.begin_mark_direct("s1", "/media/../etc/passwd", true)
+                .is_err()
+        );
+        let huge = format!("/media/{}", "a".repeat(MAX_DIRECT_PATH_BYTES + 1));
+        assert!(svc.begin_mark_direct("s1", &huge, true).is_err());
+
+        // Per-session LRU eviction keeps recently-used paths and bounds session size.
+        let mut state = PrefetchState::default();
+        let now = Instant::now();
+        state.insert_direct_bounded("s1", "/media/a.mkv".into(), now, 2, 4);
+        state.insert_direct_bounded("s1", "/media/b.mkv".into(), now, 2, 4);
+        // Touch a.mkv so b.mkv becomes the LRU victim for session s1.
+        assert!(state.is_direct("s1", "/media/a.mkv", now));
+        state.insert_direct_bounded("s1", "/media/c.mkv".into(), now, 2, 4);
+        assert_eq!(state.direct.len(), 2);
+        assert!(state.is_direct("s1", "/media/a.mkv", now));
+        assert!(state.is_direct("s1", "/media/c.mkv", now));
+        assert!(!state.is_direct("s1", "/media/b.mkv", now));
+
+        // Global LRU cap across sessions evicts globally oldest entry.
+        state.insert_direct_bounded("s2", "/media/d.mkv".into(), now, 2, 3);
+        assert_eq!(state.direct.len(), 3);
+        state.insert_direct_bounded("s3", "/media/e.mkv".into(), now, 2, 3);
+        assert_eq!(state.direct.len(), 3);
+        assert!(state.is_direct("s3", "/media/e.mkv", now));
+
+        // Recent entries are bounded in byte length cleanly on UTF-8 boundaries.
+        let long_cjk = "测试路径".repeat(300);
+        state.record(long_cjk);
+        let entry = state.recent.back().unwrap();
+        assert!(entry.len() <= MAX_RECENT_ENTRY_BYTES + 16);
+        assert!(entry.ends_with("..."));
     }
 }

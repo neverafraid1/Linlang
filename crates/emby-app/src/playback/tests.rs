@@ -121,22 +121,23 @@ async fn canonical_playback_source_reuses_the_authorized_version() {
 #[test]
 fn heartbeat_deltas_follow_the_resolved_instance_and_are_session_local() {
     let mut runtime = PlaybackRuntimeSnapshot::default();
+    let now = DateTime::UNIX_EPOCH;
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None, now).0,
         Some(true)
     );
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None, now).0,
         None
     );
     runtime.play_session_id = Some("late".into());
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut runtime, Some(true), None).0,
+        next_progress_heartbeat_deltas(&mut runtime, Some(true), None, now).0,
         Some(true)
     );
     let mut independent = PlaybackRuntimeSnapshot::default();
     assert_eq!(
-        next_progress_heartbeat_deltas(&mut independent, Some(true), None).0,
+        next_progress_heartbeat_deltas(&mut independent, Some(true), None, now).0,
         Some(true)
     );
 }
@@ -160,13 +161,49 @@ fn time_update_omitting_instance_and_pause_does_not_swallow_resume() {
             .clock
             .progress(positions, paused, DateTime::UNIX_EPOCH);
         assert_eq!(
-            next_progress_heartbeat_deltas(&mut runtime, paused, None).0,
+            next_progress_heartbeat_deltas(&mut runtime, paused, None, DateTime::UNIX_EPOCH).0,
             expected
         );
         let last = runtime.reported_heartbeat.as_ref().unwrap();
         assert_eq!(last.play_session_id.as_deref(), Some("active"));
         assert_eq!(last.paused, Some(runtime.clock.paused()));
     }
+}
+
+#[test]
+fn heartbeat_deltas_republish_play_method_and_pause_after_120s_idle_gap() {
+    let base = DateTime::UNIX_EPOCH;
+    let mut runtime = PlaybackRuntimeSnapshot {
+        play_session_id: Some("active".into()),
+        resolved_item_id: 42,
+        ..Default::default()
+    };
+    runtime.clock.start(Some(0), false, base);
+    assert_eq!(
+        next_progress_heartbeat_deltas(&mut runtime, Some(false), Some("Transcode".into()), base,),
+        (Some(false), Some("Transcode".into()))
+    );
+    // Within the 120s window, unchanged values stay coalesced.
+    assert_eq!(
+        next_progress_heartbeat_deltas(
+            &mut runtime,
+            Some(false),
+            Some("Transcode".into()),
+            base + chrono::Duration::seconds(119),
+        ),
+        (None, None)
+    );
+    // Crossing the 120s reporting boundary republishes full paused & play_method
+    // even when omitted or unchanged on the resuming heartbeat.
+    assert_eq!(
+        next_progress_heartbeat_deltas(
+            &mut runtime,
+            None,
+            None,
+            base + chrono::Duration::seconds(119 + 120),
+        ),
+        (Some(false), Some("Transcode".into()))
+    );
 }
 
 #[test]
@@ -324,4 +361,265 @@ fn omitted_is_paused_preserves_the_instance_until_explicit_resume() {
             Some(PauseTransition::Unpaused)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
+    let state = crate::runtime::tests::test_state();
+    state.db.close().await;
+    let tm = Arc::new(emby_media::transcode::TranscodeManager::new(
+        &state.config.ffmpeg_path,
+        &state.config.transcode_dir,
+    ));
+    let services = crate::assembly::ServiceWiring::new(&state, tm).finish();
+    let service = services.playback;
+    let user_id = Uuid::new_v4();
+    let auth = crate::authentication::AuthenticatedUser {
+        user_id,
+        user_name: Some("viewer".into()),
+        is_admin: false,
+        is_api_key: false,
+        device_id: "tv".into(),
+        client_name: Some("Emby".into()),
+        token: "tok".into(),
+        session_id: "sess-tv".into(),
+    };
+    let other_auth = crate::authentication::AuthenticatedUser {
+        session_id: "sess-phone".into(),
+        device_id: "phone".into(),
+        ..auth.clone()
+    };
+    state
+        .authorization
+        .cache_user_policy(
+            user_id,
+            serde_json::json!({
+                "SimultaneousStreamLimit": 1,
+            }),
+        )
+        .await;
+    let perms = emby_catalog::access::MediaPermissions::load(state.catalog_access(), user_id)
+        .await
+        .unwrap();
+    let mut permit = services
+        .delivery
+        .reserve_stream(&auth, &perms, 100, Some("ps-1"))
+        .unwrap()
+        .unwrap();
+    assert!(permit.deliver());
+
+    let caller = PlaybackCaller {
+        user_id,
+        session_id: auth.session_id.clone(),
+        device_id: auth.device_id.clone(),
+        client_name: auth.client_name.clone(),
+        is_api_key: false,
+    };
+    let base = Utc::now();
+    let mut runtime = PlaybackRuntimeSnapshot {
+        user_id,
+        item_id: 100,
+        resolved_item_id: 101,
+        play_session_id: Some("ps-1".into()),
+        run_time_ticks: Some(10_000_000_000),
+        ..Default::default()
+    };
+    runtime.clock.start(Some(0), false, base);
+
+    // 1. Progress crossing >90% triggers watch completion, yet MUST NOT drop the transport slot!
+    let at_91 = base + chrono::Duration::seconds(10);
+    let pos_91 = runtime.clock.positions(Some(9_100_000_000), 100, None);
+    let complete_action = Action::Progress {
+        positions: pos_91,
+        starting: false,
+        replace: false,
+        store: true,
+        completed: true,
+    };
+    service
+        .publish(
+            &caller,
+            PlaybackReport {
+                kind: PlaybackReportKind::Progress,
+                item_id: Some(100),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-1".into()),
+                    position_ticks: Some(9_100_000_000),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                occurred_at: at_91,
+                playback_user: Some(user_id),
+                inherit: false,
+            },
+            runtime,
+            complete_action,
+            false,
+        )
+        .await;
+    assert!(
+        permit.deliver(),
+        "90% watch completion must not sever the live stream permit"
+    );
+    drop(permit);
+
+    // 2. Post-90% heartbeats (when clock.completed() is already true) MUST keep renewing the slot.
+    let cached = service
+        .playback
+        .target(
+            &auth.session_id,
+            PlaybackReportKind::Progress,
+            Some(100),
+            Some("ps-1"),
+        )
+        .unwrap()
+        .cached
+        .unwrap();
+    assert!(cached.clock.completed());
+    tokio::time::advance(emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL / 2).await;
+    let at_95 = at_91 + chrono::Duration::seconds(90);
+    service
+        .publish(
+            &caller,
+            PlaybackReport {
+                kind: PlaybackReportKind::Progress,
+                item_id: Some(100),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-1".into()),
+                    position_ticks: Some(9_500_000_000),
+                    played_to_completion: Some(true),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                occurred_at: at_95,
+                playback_user: Some(user_id),
+                inherit: false,
+            },
+            cached,
+            Action::Progress {
+                positions: HeartbeatPositions {
+                    reported: Some(9_500_000_000),
+                    effective: Some(9_500_000_000),
+                },
+                starting: false,
+                replace: false,
+                store: false,
+                completed: false,
+            },
+            false,
+        )
+        .await;
+    tokio::time::advance(emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL * 3 / 4).await;
+    assert!(
+        services
+            .delivery
+            .reserve_stream(&other_auth, &perms, 100, Some("ps-2"))
+            .is_err(),
+        "post-90% progress must renew the slot so a second device cannot hijack it"
+    );
+
+    // 3. Explicit Stop AFTER completion MUST release the slot (no leaked slot).
+    let cached = service
+        .playback
+        .target(
+            &auth.session_id,
+            PlaybackReportKind::Stop,
+            Some(100),
+            Some("ps-1"),
+        )
+        .unwrap()
+        .cached
+        .unwrap();
+    service
+        .publish(
+            &caller,
+            PlaybackReport {
+                kind: PlaybackReportKind::Stop,
+                item_id: Some(100),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-1".into()),
+                    position_ticks: Some(9_900_000_000),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                occurred_at: at_95 + chrono::Duration::seconds(30),
+                playback_user: Some(user_id),
+                inherit: false,
+            },
+            cached,
+            Action::Stop {
+                position: Some(9_900_000_000),
+                reported_at: at_95 + chrono::Duration::seconds(30),
+                completed: true,
+                store: false,
+            },
+            false,
+        )
+        .await;
+    assert!(
+        services
+            .delivery
+            .reserve_stream(&other_auth, &perms, 100, Some("ps-2"))
+            .is_ok(),
+        "real Stop after prior 90% completion must release the concurrency slot"
+    );
+}
+
+#[test]
+fn missing_duration_refresh_targets_stop_and_completion_eligible_progress_only() {
+    let mut runtime = PlaybackRuntimeSnapshot {
+        resolved_item_id: 202,
+        ..Default::default()
+    };
+    let zero = PlaybackProgressInfo::default();
+    let positive = PlaybackProgressInfo {
+        position_ticks: Some(1_000),
+        ..Default::default()
+    };
+    let explicit = PlaybackProgressInfo {
+        played_to_completion: Some(true),
+        ..Default::default()
+    };
+    assert!(should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Stop,
+        &zero
+    ));
+    assert!(!should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Progress,
+        &zero
+    ));
+    assert!(should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Progress,
+        &positive
+    ));
+    assert!(should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Completion,
+        &explicit
+    ));
+    assert!(!should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Start,
+        &positive
+    ));
+
+    runtime.run_time_ticks = Some(10_000_000);
+    assert!(!should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Stop,
+        &zero
+    ));
+    runtime.run_time_ticks = None;
+    runtime.clock.complete();
+    assert!(!should_refresh_missing_duration(
+        &runtime,
+        PlaybackReportKind::Stop,
+        &zero
+    ));
 }

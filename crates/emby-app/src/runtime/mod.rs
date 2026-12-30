@@ -95,6 +95,8 @@ pub struct RuntimeConfig {
     pub enable_on_the_fly_attachment_extraction: bool,
     /// 反向代理与局域网白名单缓存（None 表示尚未从数据库加载）
     pub client_network: Option<ClientNetworkConfig>,
+    /// 全局公网播放码率上限（bits/sec；0 表示不限制）
+    pub remote_client_bitrate_limit: u64,
     /// 是否启用局域网 UDP 7359 自动发现
     pub discovery_enabled: bool,
     /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
@@ -144,6 +146,7 @@ impl Default for RuntimeConfig {
             enable_subtitle_extraction: false,
             enable_on_the_fly_attachment_extraction: false,
             client_network: None,
+            remote_client_bitrate_limit: 0,
             discovery_enabled: true,
             discovery_advertise_url: None,
             delete_settings_ready: false,

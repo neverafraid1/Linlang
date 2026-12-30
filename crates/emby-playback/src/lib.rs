@@ -58,9 +58,13 @@ pub struct PlaybackEvent<'a> {
 }
 
 const PLAYBACK_ACTIVITY_CACHE_LIMIT: usize = 16_384;
-/// Stale-now-playing cleanup in `main.rs` uses a 2-minute cutoff; keep an
-/// active playback runtime considered live slightly past that boundary so
-/// unclean client disconnects trigger DB cleanup and then let idle polling stop.
+/// Stale-now-playing cleanup in `workers.rs` clears `sessions.now_playing_item_id`
+/// after 2 minutes of inactivity. Match this cutoff so resumed heartbeats
+/// re-bind the session row without evicting cached playback state.
+pub const PLAYBACK_SESSION_STALE_TTL: Duration = Duration::from_secs(2 * 60);
+/// Keep an active playback runtime considered live slightly past the 2-minute
+/// DB cleanup cutoff so unclean client disconnects trigger DB cleanup and then
+/// let idle polling stop.
 pub const PLAYBACK_ACTIVE_RUNTIME_TTL: Duration = Duration::from_secs(3 * 60);
 #[derive(Debug, Clone)]
 pub struct ReportedHeartbeat {
@@ -69,6 +73,7 @@ pub struct ReportedHeartbeat {
     pub play_session_id: Option<String>,
     pub paused: Option<bool>,
     pub method: Option<String>,
+    pub last_reported_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -121,9 +126,23 @@ pub enum PlaybackReportKind {
     Stop,
 }
 
+/// Freshness of the cached session's `sessions.now_playing_item_id` row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionBinding {
+    /// No active playback instance was cached for this report.
+    Unbound,
+    /// Cached instance is fresh within `PLAYBACK_SESSION_STALE_TTL`.
+    Fresh,
+    /// Cached instance exceeded `PLAYBACK_SESSION_STALE_TTL`; DB cleanup may
+    /// have cleared `sessions.now_playing_item_id`, so the next heartbeat must
+    /// re-bind the session row while preserving runtime state and itemless Stop.
+    Stale,
+}
+
 pub struct PlaybackTarget {
     pub item_id: i64,
     pub cached: Option<PlaybackRuntimeSnapshot>,
+    pub binding: SessionBinding,
 }
 
 const STOPPED_INSTANCE_LIMIT: usize = 8;
@@ -183,9 +202,16 @@ impl PlaybackSessionRuntime {
             return None;
         }
         if let Some(entry) = current {
+            let binding =
+                if now.saturating_duration_since(self.cached_at) >= PLAYBACK_SESSION_STALE_TTL {
+                    SessionBinding::Stale
+                } else {
+                    SessionBinding::Fresh
+                };
             return Some(PlaybackTarget {
                 item_id: entry.item_id,
                 cached: Some(entry.clone()),
+                binding,
             });
         }
         let item_id = item_id?;
@@ -203,6 +229,7 @@ impl PlaybackSessionRuntime {
         Some(PlaybackTarget {
             item_id,
             cached: None,
+            binding: SessionBinding::Unbound,
         })
     }
 
@@ -285,6 +312,7 @@ impl PlaybackRuntime {
             return Some(PlaybackTarget {
                 item_id: item_id?,
                 cached: None,
+                binding: SessionBinding::Unbound,
             });
         };
         runtime.target(kind, item_id, play_session_id, Instant::now())
@@ -485,5 +513,51 @@ mod tests {
             assert_eq!(snapshot.clock.stop_observation(None, false, later), None);
             session.activate(snapshot, now);
         }
+    }
+
+    #[test]
+    fn stale_session_binding_requests_rebind_while_preserving_itemless_stop() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let mut session = PlaybackSessionRuntime::default();
+        let mut snap = playback_snapshot(101, Some("ps-1"));
+        snap.clock.start(Some(500_000_000), false, Utc::now());
+        session.activate(snap, now);
+
+        let fresh = session
+            .target(
+                Progress,
+                Some(101),
+                Some("ps-1"),
+                now + Duration::from_secs(119),
+            )
+            .unwrap();
+        assert_eq!(fresh.binding, SessionBinding::Fresh);
+        assert!(fresh.cached.is_some());
+
+        let after_cleanup = now + PLAYBACK_SESSION_STALE_TTL;
+        let stale_progress = session
+            .target(Progress, Some(101), Some("ps-1"), after_cleanup)
+            .unwrap();
+        assert_eq!(stale_progress.binding, SessionBinding::Stale);
+        assert_eq!(stale_progress.item_id, 101);
+        assert!(stale_progress.cached.is_some());
+
+        // Itemless Stop after the 2-minute window still resolves the last item
+        // and preserves the cached resume observation.
+        let itemless_stop = session
+            .target(Stop, None, Some("ps-1"), after_cleanup)
+            .unwrap();
+        assert_eq!(itemless_stop.item_id, 101);
+        assert_eq!(itemless_stop.binding, SessionBinding::Stale);
+        assert_eq!(
+            itemless_stop
+                .cached
+                .unwrap()
+                .clock
+                .stop_observation(None, false, Utc::now())
+                .map(|obs| obs.ticks),
+            Some(500_000_000)
+        );
     }
 }

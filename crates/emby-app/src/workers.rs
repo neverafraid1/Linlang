@@ -147,7 +147,10 @@ pub fn spawn_session_maintenance_worker(
             let is_full_maintenance_tick = tick_count.is_multiple_of(15);
             let has_active_playback = active();
             if is_full_maintenance_tick || has_active_playback || had_active_or_stale_playback {
-                let playback_cutoff = chrono::Utc::now() - chrono::Duration::minutes(2);
+                let playback_cutoff = chrono::Utc::now()
+                    - chrono::Duration::seconds(
+                        emby_playback::PLAYBACK_SESSION_STALE_TTL.as_secs() as i64,
+                    );
                 match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
                     .await
                 {

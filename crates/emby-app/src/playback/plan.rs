@@ -2,6 +2,14 @@
 use super::*;
 use serde_json::Value;
 
+/// Transport-level stream slot liveness, deliberately independent from
+/// watch-completion / scrobble state (`PlaybackChange::Stopped`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TransportLiveness {
+    KeepAlive,
+    Stopped,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Start {
@@ -55,6 +63,7 @@ impl PlaybackService {
                     starting,
                     input.legacy,
                     auth.user_id,
+                    auth.has_persisted_session(),
                 ))
             }
         }
@@ -104,6 +113,7 @@ fn progress(
     starting: bool,
     legacy: bool,
     caller: Uuid,
+    has_persisted_session: bool,
 ) -> Action {
     let active = !runtime.clock.completed();
     // A fallback preserves NowPlaying, but cannot advance the timestamp of
@@ -129,9 +139,11 @@ fn progress(
     if stationary {
         positions.reported = None;
     }
-    // The batch writer requires sessions.user_id to match the playback user.
-    // Delegated reports must persist directly, just like legacy reports.
-    let direct = !stationary && (legacy || (pos > 0 && runtime.user_id != caller));
+    // The batch writer requires a persisted `sessions` row whose `user_id`
+    // matches the playback user. Delegated reports, legacy reports, and
+    // sessionless API keys (`device_id == "unknown"`) persist directly.
+    let direct = !stationary
+        && (legacy || (pos > 0 && (runtime.user_id != caller || !has_persisted_session)));
     // Publish the paused position with the same UPDATE that changes IsPaused.
     // Repeated heartbeats in an unchanged player state remain deferred.
     let pause_changed = positions.effective.is_some()
@@ -187,6 +199,17 @@ fn stop(
 }
 
 impl Action {
+    /// Transport liveness is driven solely by `Start`/`Progress`/`Stop`:
+    /// crossing the 90% completion threshold or reporting `PlayedToCompletion`
+    /// on `Progress` marks watch history complete while keeping the stream
+    /// slot alive until the player sends `Stop` (or disconnects).
+    pub(super) fn transport_liveness(self) -> TransportLiveness {
+        match self {
+            Self::Start { .. } | Self::Progress { .. } => TransportLiveness::KeepAlive,
+            Self::Stop { .. } => TransportLiveness::Stopped,
+        }
+    }
+
     pub(super) fn writes(self) -> bool {
         !matches!(
             self,
@@ -282,7 +305,15 @@ mod tests {
         runtime.clock.start(Some(120), false, now);
         for ticks in [None, Some(0), Some(200)] {
             let positions = runtime.clock.positions(ticks, 1, None);
-            let action = progress(positions, &runtime, &paused, false, false, runtime.user_id);
+            let action = progress(
+                positions,
+                &runtime,
+                &paused,
+                false,
+                false,
+                runtime.user_id,
+                true,
+            );
             assert!(action.writes());
             assert_eq!(action.replaces_progress(), ticks.is_some());
         }
@@ -292,7 +323,15 @@ mod tests {
             Some(PauseTransition::Paused)
         );
         for legacy in [false, true] {
-            let repeat = progress(positions, &runtime, &paused, false, legacy, runtime.user_id);
+            let repeat = progress(
+                positions,
+                &runtime,
+                &paused,
+                false,
+                legacy,
+                runtime.user_id,
+                true,
+            );
             assert!(!repeat.writes() && !repeat.replaces_progress());
             assert!(matches!(
                 repeat,
@@ -333,7 +372,15 @@ mod tests {
         assert_eq!(positions.reported, None);
         assert_eq!(positions.effective, Some(23_000_000_000));
         assert!(matches!(
-            progress(positions, &runtime, &report, false, false, runtime.user_id),
+            progress(
+                positions,
+                &runtime,
+                &report,
+                false,
+                false,
+                runtime.user_id,
+                true,
+            ),
             Action::Progress {
                 completed: false,
                 replace: true,
@@ -388,19 +435,29 @@ mod tests {
         };
         let input = PlaybackProgressInfo::default();
         let position = runtime.clock.positions(Some(900_000_000), 1, None);
-        let plan =
-            |start, legacy, caller| progress(position, &runtime, &input, start, legacy, caller);
-        assert!(!plan(false, false, runtime.user_id).writes());
-        for (start, legacy, caller) in [
-            (true, false, runtime.user_id),
-            (false, true, runtime.user_id),
-            (false, false, Uuid::new_v4()),
+        let plan = |start, legacy, caller, persisted| {
+            progress(position, &runtime, &input, start, legacy, caller, persisted)
+        };
+        assert!(!plan(false, false, runtime.user_id, true).writes());
+        for (start, legacy, caller, persisted) in [
+            (true, false, runtime.user_id, true),
+            (false, true, runtime.user_id, true),
+            (false, false, Uuid::new_v4(), true),
+            (false, false, runtime.user_id, false),
         ] {
-            let action = plan(start, legacy, caller);
+            let action = plan(start, legacy, caller, persisted);
             assert!(action.writes() && action.replaces_progress());
         }
         let ending = runtime.clock.positions(Some(23_900_000_000), 1, None);
-        let final_tick = progress(ending, &runtime, &input, false, false, runtime.user_id);
+        let final_tick = progress(
+            ending,
+            &runtime,
+            &input,
+            false,
+            false,
+            runtime.user_id,
+            true,
+        );
         assert!(matches!(
             final_tick,
             Action::Progress {

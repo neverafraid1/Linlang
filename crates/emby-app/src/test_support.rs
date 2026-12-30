@@ -92,7 +92,10 @@ impl ServiceFactory {
                 meta,
             )
             .await?;
-        let _ = handle.exit_rx.wait_for(|done| *done).await;
+        let _ = handle
+            .outcome_rx
+            .wait_for(emby_media::transcode::ProcessOutcome::is_finished)
+            .await;
         let dir = handle
             .playlist_path
             .parent()

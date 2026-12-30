@@ -212,6 +212,25 @@ pub fn redact_media_urls_in_text(text: &str) -> String {
     output
 }
 
+/// Server-side HTTP redirect policy for remote STRM fetches and HEAD probes.
+/// Blocks cloud metadata endpoints, embedded credentials, non-HTTP(S) schemes,
+/// and excessive redirect chains while preserving authorized LAN origins
+/// (Alist/OpenList/CloudDrive2) and signed public CDNs.
+pub fn strm_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match emby_core::outbound::validate_http_redirect_url(
+            attempt.url().as_str(),
+            attempt.previous().len(),
+        ) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Redirect target rejected: {reason}"),
+            )),
+        }
+    })
+}
+
 /// Handles server-side relay for remote STRM sources.
 ///
 /// STRM media URLs are user-supplied media sources and are always fetched directly.
@@ -234,6 +253,7 @@ impl StrmRelayHandler {
     pub fn try_new() -> Result<Self, reqwest::Error> {
         let builder = Client::builder()
             .no_proxy()
+            .redirect(strm_redirect_policy())
             .connect_timeout(std::time::Duration::from_secs(10))
             // This is an inactivity timeout for each body read, not a limit on
             // the total movie duration. A dead upstream must not retain two
@@ -256,6 +276,11 @@ impl StrmRelayHandler {
             return Err(MediaError::ValidationError(
                 "Direct relay requires an HTTP(S) URL".into(),
             ));
+        }
+        if let Err(reason) = emby_core::outbound::validate_http_url(url) {
+            return Err(MediaError::ValidationError(format!(
+                "STRM direct relay URL rejected: {reason}"
+            )));
         }
         let client = self.client.as_ref().map_err(|error| {
             MediaError::InternalError(format!("Failed to build STRM HTTP client: {error}"))
@@ -577,6 +602,87 @@ mod tests {
 
         assert_eq!(response.status, 200);
         assert_eq!(body, b"pong");
+    }
+
+    #[tokio::test]
+    async fn relay_blocks_metadata_and_credential_urls_on_initial_request_and_redirect_hops() {
+        let relay = StrmRelayHandler::new();
+
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://user:pass@127.0.0.1:8080/movie.mkv",
+        ] {
+            let err = relay.relay(blocked, None, false).await.err().unwrap();
+            assert!(
+                matches!(err, MediaError::ValidationError(_)),
+                "expected ValidationError for {blocked}, got {err:?}"
+            );
+        }
+
+        // Redirect hop to cloud metadata IP must be blocked.
+        let redirect_bad = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = redirect_bad.local_addr().unwrap();
+        let bad_server = tokio::spawn(async move {
+            let (mut socket, _) = redirect_bad.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        });
+        assert!(
+            relay
+                .relay(&format!("http://{bad_addr}/movie.mkv"), None, false)
+                .await
+                .is_err(),
+            "redirect to IMDS IP must fail"
+        );
+        bad_server.await.unwrap();
+
+        // Legitimate LAN redirect hop succeeds.
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            let (mut socket, _) = target_listener.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .await;
+        });
+        let redirect_ok = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = redirect_ok.local_addr().unwrap();
+        let ok_server = tokio::spawn(async move {
+            let (mut socket, _) = redirect_ok.accept().await.unwrap();
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/signed.mp4\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let relayed = relay
+            .relay(&format!("http://{ok_addr}/movie.mkv"), None, false)
+            .await
+            .unwrap();
+        let bytes = relayed
+            .stream
+            .try_fold(Vec::new(), |mut acc, chunk| async move {
+                acc.extend_from_slice(&chunk);
+                Ok::<_, reqwest::Error>(acc)
+            })
+            .await
+            .unwrap();
+        ok_server.await.unwrap();
+        target_server.await.unwrap();
+        assert_eq!(relayed.status, 200);
+        assert_eq!(bytes, b"ok");
     }
 
     fn save_proxy_env() -> Vec<(&'static str, Option<String>)> {

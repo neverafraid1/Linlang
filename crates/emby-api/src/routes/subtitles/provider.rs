@@ -25,13 +25,35 @@ async fn require_subtitle_downloading(state: &SubtitleState, user_id: Uuid) -> A
     Ok(())
 }
 
+async fn require_subtitle_management_or_admin(
+    state: &SubtitleState,
+    auth: &AuthenticatedUser,
+) -> ApiResult<()> {
+    if auth.is_admin {
+        return Ok(());
+    }
+    if let Some(user_name) = crate::access::policy_denied_user_name(
+        state.catalog_access(),
+        auth.user_id,
+        "EnableSubtitleManagement",
+    )
+    .await
+    .map_err(emby_app::AppError::from)?
+    {
+        return Err(ApiError::Forbidden(format!(
+            "User {user_name} does not have access to SubtitleManagement feature."
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn download_remote_subtitle(
     State(state): State<SubtitleState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_subtitle_downloading(&state, auth.user_id).await?;
+    require_subtitle_management_or_admin(&state, &auth).await?;
     let item_id = parse_media_id(&id).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Unrecognized Guid format.".into(),
@@ -68,13 +90,18 @@ pub(super) async fn download_remote_subtitle(
     )
     .await?;
 
-    Ok(Json(json!({
-        "Result": "Success",
-        "ItemId": version_id.to_string(),
-        "MediaSourceId": q.media_source_id.unwrap_or_else(|| version_id.to_string()),
-        "SubtitleStreamIndex": next_index,
-        "Path": path.to_string_lossy(),
-    })))
+    let mut payload = serde_json::Map::new();
+    payload.insert("Result".into(), json!("Success"));
+    payload.insert("ItemId".into(), json!(version_id.to_string()));
+    payload.insert(
+        "MediaSourceId".into(),
+        json!(q.media_source_id.unwrap_or_else(|| version_id.to_string())),
+    );
+    payload.insert("SubtitleStreamIndex".into(), json!(next_index));
+    if auth.is_admin {
+        payload.insert("Path".into(), json!(path.to_string_lossy()));
+    }
+    Ok(Json(Value::Object(payload)))
 }
 
 pub(super) async fn download_provider_subtitle(
@@ -90,13 +117,12 @@ pub(super) async fn download_provider_subtitle(
     let downloaded = client.download(&subtitle_id).await?;
     let mime = SubtitleRequest::mime(&downloaded.format);
     let file_name = sanitize_attachment_filename(&downloaded.file_name);
+    let disposition = crate::media_io::content_disposition_attachment(&file_name);
     let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{file_name}\""),
-        )
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(downloaded.data))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     Ok(response)
@@ -108,6 +134,7 @@ pub(super) async fn search_remote_subtitles(
     Path((id, language)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> ApiResult<impl IntoResponse> {
+    require_subtitle_downloading(&state, auth.user_id).await?;
     let item_id =
         parse_media_id(&id).ok_or_else(|| ApiError::ValidationError("Invalid item ID".into()))?;
     let row = require_item_media_source_access(

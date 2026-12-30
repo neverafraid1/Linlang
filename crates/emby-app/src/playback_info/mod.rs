@@ -1,4 +1,5 @@
 //! Select playable versions, tracks and subtitle delivery for an authorized viewer.
+mod profile;
 mod source;
 mod urls;
 use crate::{
@@ -15,9 +16,14 @@ use emby_dto::{
     enums::MediaStreamType,
     media_source::{MediaSourceInfo, MediaStream},
 };
+pub use profile::{
+    DirectPlayProfile, PlaybackDeviceProfileInfo, effective_max_bitrate,
+    effective_remote_bitrate_cap,
+};
 use serde_json::{Value, json};
 use source::*;
 use urls::*;
+
 #[derive(Debug, Default)]
 pub struct PlaybackInfoQuery {
     pub user_id: Option<String>,
@@ -31,6 +37,8 @@ pub struct PlaybackInfoQuery {
     pub enable_direct_play: Option<bool>,
     pub enable_direct_stream: Option<bool>,
     pub enable_transcoding: Option<bool>,
+    pub device_profile: Option<PlaybackDeviceProfileInfo>,
+    pub is_remote_client: bool,
 }
 
 #[derive(Clone)]
@@ -57,21 +65,43 @@ impl crate::runtime::ServiceFactory {
     }
 }
 
-fn selected_source(row: &MediaItemRow, id: &str) -> Vec<(i64, MediaSourceInfo)> {
+struct PlaybackSourceEntry {
+    version_id: i64,
+    local_path: Option<String>,
+    source: MediaSourceInfo,
+}
+
+fn selected_source(row: &MediaItemRow, id: &str) -> Vec<PlaybackSourceEntry> {
     playback_media_sources_for_row(row)
         .into_iter()
         .find(|source| source.id.as_deref() == Some(id))
-        .map(|source| (row.id, source))
+        .map(|source| PlaybackSourceEntry {
+            version_id: row.id,
+            local_path: row.path.clone(),
+            source,
+        })
         .into_iter()
         .collect()
 }
 
 impl PlaybackInfo {
+    pub fn accounts(&self) -> &crate::authentication::Accounts {
+        &self.delivery.accounts
+    }
+
+    pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
+        self.access.service()
+    }
+
+    pub async fn global_remote_bitrate_limit(&self) -> u64 {
+        self.runtime_config.read().await.remote_client_bitrate_limit
+    }
+
     async fn sources(
         &self,
         row: MediaItemRow,
         q: &PlaybackInfoQuery,
-    ) -> AppResult<Vec<(i64, MediaSourceInfo)>> {
+    ) -> AppResult<Vec<PlaybackSourceEntry>> {
         // A canonical ID identifies the authorized file directly. Only a
         // probe write needs the sibling IDs to invalidate their details.
         if let Some(id) = q.media_source_id.as_deref()
@@ -120,9 +150,15 @@ impl PlaybackInfo {
         Ok(versions
             .iter()
             .flat_map(|version| {
+                let local_path = version.path.clone();
+                let version_id = version.id;
                 playback_media_sources_for_row(version)
                     .into_iter()
-                    .map(move |source| (version.id, source))
+                    .map(move |source| PlaybackSourceEntry {
+                        version_id,
+                        local_path: local_path.clone(),
+                        source,
+                    })
             })
             .collect())
     }
@@ -154,6 +190,7 @@ impl PlaybackInfo {
         let remuxing_allowed = permissions.allows("EnablePlaybackRemuxing");
         let allow_direct_play = q.enable_direct_play.unwrap_or(true);
         let stream_limited = permissions.stream_limit()? > 0;
+        let user_remote_bitrate_limit = permissions.remote_client_bitrate_limit();
         let allow_direct_stream = q.enable_direct_stream.unwrap_or(true);
         let allow_transcoding = q.enable_transcoding.unwrap_or(true)
             && (video_transcoding_allowed || audio_transcoding_allowed || remuxing_allowed);
@@ -168,24 +205,38 @@ impl PlaybackInfo {
         let target_version = match q.media_source_id.as_deref() {
             Some(id) => media_sources
                 .iter()
-                .find(|(_, s)| s.id.as_deref() == Some(id))
-                .map(|(id, _)| *id),
+                .find(|entry| entry.source.id.as_deref() == Some(id))
+                .map(|entry| entry.version_id),
             None => Some(version_id),
         };
 
-        let (enable_subtitle_extraction, global_track_prefs) = {
+        let (enable_subtitle_extraction, global_track_prefs, global_remote_bitrate_limit) = {
             let rt = state.runtime_config.read().await;
             (
                 rt.enable_subtitle_extraction,
                 rt.playback_track_preferences.clone()?,
+                rt.remote_client_bitrate_limit,
             )
         };
+        let effective_max_bitrate = effective_max_bitrate(
+            q.max_streaming_bitrate,
+            q.is_remote_client,
+            user_remote_bitrate_limit,
+            global_remote_bitrate_limit,
+        );
+        let remote_bitrate_limited = effective_remote_bitrate_cap(
+            q.is_remote_client,
+            user_remote_bitrate_limit,
+            global_remote_bitrate_limit,
+        )
+        .is_some();
+
         use emby_playback::track_selection::{
             ClassifiedTracks, EffectiveTrackPreferences, RememberedTracks, SelectedTracks,
         };
         let effective_prefs =
             EffectiveTrackPreferences::load(pool, user_id, &global_track_prefs).await?;
-        let mut version_ids: Vec<_> = media_sources.iter().map(|(id, _)| *id).collect();
+        let mut version_ids: Vec<_> = media_sources.iter().map(|e| e.version_id).collect();
         version_ids.dedup();
         let by_version =
             RememberedTracks::load(pool, user_id, &version_ids, series_id, &effective_prefs)
@@ -203,6 +254,8 @@ impl PlaybackInfo {
             allow_transcoding,
             video_transcoding_allowed,
             audio_transcoding_allowed,
+            remuxing_allowed,
+            effective_max_bitrate,
         };
         let target = if q.is_playback == Some(true)
             && ((q.audio_stream_index.is_some() && effective_prefs.remember_audio_selections)
@@ -211,14 +264,26 @@ impl PlaybackInfo {
         {
             media_sources
                 .iter()
-                .position(|(id, _)| Some(*id) == target_version)
+                .position(|entry| Some(entry.version_id) == target_version)
         } else {
             None
         };
         let mut sources = Vec::with_capacity(media_sources.len());
-        for (index, (version_id, mut source)) in media_sources.into_iter().enumerate() {
+        let mut any_playable = false;
+        let mut any_rate_limited = false;
+        for (index, entry) in media_sources.into_iter().enumerate() {
+            let PlaybackSourceEntry {
+                version_id,
+                local_path,
+                mut source,
+            } = entry;
             let remembered = by_version.get(&version_id).unwrap_or(&empty);
-            let tracks = ClassifiedTracks::new(&source.media_streams, source.path.as_deref());
+            let media_path = local_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .or(source.path.as_deref())
+                .map(str::to_owned);
+            let tracks = ClassifiedTracks::new(&source.media_streams, media_path.as_deref());
             let selected = tracks.select(
                 &effective_prefs,
                 remembered,
@@ -230,7 +295,8 @@ impl PlaybackInfo {
             let allow =
                 source_allows_embedded_subtitle_extraction(state, library_id, &source, &source_ctx)
                     .await;
-            configure_media_source_for_playback(&mut source, &source_ctx, allow, selected);
+            let plan =
+                configure_media_source_for_playback(&mut source, &source_ctx, allow, selected);
             if let Some(default) = baseline {
                 let changed = SelectedTracks {
                     audio_index: q.audio_stream_index.filter(|_| {
@@ -247,15 +313,34 @@ impl PlaybackInfo {
                     version_id,
                     series_id,
                     &source.media_streams,
-                    source.path.as_deref(),
+                    media_path.as_deref(),
                 ) {
                     write.save(pool).await?;
                 }
             }
-            if stream_limited {
+            if stream_limited
+                || (remote_bitrate_limited
+                    && (!source.supports_direct_play || source.bitrate.is_none()))
+            {
                 require_server_playback(&mut source);
             }
+            any_playable |= source.supports_direct_play
+                || source.supports_direct_stream
+                || source.supports_transcoding;
+            any_rate_limited |= plan.blocked_by_rate_limit;
             sources.push(source);
+        }
+
+        if !sources.is_empty() && !any_playable {
+            let error_code = if any_rate_limited {
+                "RateLimitExceeded"
+            } else {
+                "NoCompatibleStream"
+            };
+            return Ok(json!({
+                "MediaSources": [],
+                "ErrorCode": error_code,
+            }));
         }
 
         Ok(json!({
@@ -264,6 +349,7 @@ impl PlaybackInfo {
         }))
     }
 }
+
 struct PlaybackSourceConfigContext<'a> {
     fallback_item_id: &'a str,
     play_session_id: &'a str,
@@ -276,6 +362,8 @@ struct PlaybackSourceConfigContext<'a> {
     allow_transcoding: bool,
     video_transcoding_allowed: bool,
     audio_transcoding_allowed: bool,
+    remuxing_allowed: bool,
+    effective_max_bitrate: Option<i64>,
 }
 
 #[cfg(test)]

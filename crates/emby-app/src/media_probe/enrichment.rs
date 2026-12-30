@@ -19,6 +19,7 @@ pub struct PlaybackProbes {
     locks: Arc<KeyedAsyncLocks<i64>>,
     probe_semaphore: Arc<tokio::sync::Semaphore>,
     jobs: JobRuntime,
+    cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
 }
 impl crate::runtime::ServiceFactory {
     pub(crate) fn playback_probes(&self) -> PlaybackProbes {
@@ -31,6 +32,7 @@ impl crate::runtime::ServiceFactory {
             locks: Arc::new(KeyedAsyncLocks::default()),
             probe_semaphore: self.budget.probe_semaphore.clone(),
             jobs: self.jobs.clone(),
+            cloud: self.indexing.cloud.clone(),
         }
     }
 }
@@ -346,6 +348,23 @@ async fn probe_media_info_on_demand(
     let Some(source) = media_source_for_probe(&current).await? else {
         return Ok(None);
     };
+    let is_local_strm = !source.is_remote()
+        && (current.strm_target().is_some()
+            || current
+                .path
+                .as_deref()
+                .is_some_and(|p| emby_core::media_info::is_strm_file(std::path::Path::new(p))));
+    if is_local_strm {
+        crate::delivery::authorize_local_media_target(
+            &state.db,
+            state.cloud.as_deref(),
+            None,
+            current.library_id,
+            true,
+            &source.as_ffmpeg_input(),
+        )
+        .await?;
+    }
     let (prefer_sidecar, persist_mode) = {
         let rt = state.runtime_config.read().await;
         (
@@ -353,8 +372,8 @@ async fn probe_media_info_on_demand(
             rt.enhancements.persist_media_info_mode,
         )
     };
-    let Some(resolved) =
-        crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+    let Some(resolved) = crate::media_probe::resolve_media_probe_with_cloud(
+        crate::media_probe::MediaProbeRequest {
             intent: crate::media_probe::ProbeIntent::Playback,
             content: (current.id, current.content_revision),
             source: &source,
@@ -377,8 +396,10 @@ async fn probe_media_info_on_demand(
             known_sibling_sidecar: None,
             check_central_sidecar: true,
             known_local_file_size: None,
-        })
-        .await?
+        },
+        state.cloud.as_deref(),
+    )
+    .await?
     else {
         return Ok(None);
     };

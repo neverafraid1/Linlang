@@ -20,6 +20,20 @@ pub fn stream_limit(policy: &Value) -> DbResult<u32> {
         })
 }
 
+/// Missing means unlimited (`0`). A malformed limit (including explicit `null`,
+/// negative values, floats, strings, or > `i32::MAX`) fails closed.
+pub fn remote_client_bitrate_limit(policy: &Value) -> DbResult<u64> {
+    let Some(value) = policy.get("RemoteClientBitrateLimit") else {
+        return Ok(0);
+    };
+    value
+        .as_u64()
+        .filter(|&n| n <= i32::MAX as u64)
+        .ok_or_else(|| {
+            DbError::ValidationError("RemoteClientBitrateLimit 必须为非负的 32 位整数".into())
+        })
+}
+
 /// Strictly validated, immutable view of a persisted Emby `UserPolicy` JSONB document.
 ///
 /// Follows Fail-Closed discipline: absent fields take their Emby protocol
@@ -42,6 +56,7 @@ pub struct ParsedUserPolicy {
     pub tag_blocking_mode_inclusive: bool,
     pub block_unrated: BlockedUnratedItems,
     pub simultaneous_stream_limit: u32,
+    pub remote_client_bitrate_limit: u64,
     capabilities: HashMap<String, bool>,
 }
 
@@ -219,6 +234,7 @@ impl ParsedUserPolicy {
             parse_optional_bool(obj, "IsTagBlockingModeInclusive", false)?;
         let block_unrated = parse_block_unrated_items(obj)?;
         let simultaneous_stream_limit = stream_limit(raw)?;
+        let remote_client_bitrate_limit = remote_client_bitrate_limit(raw)?;
 
         let mut capabilities = HashMap::new();
         for (flag, &default) in default_boolean_capabilities() {
@@ -247,6 +263,7 @@ impl ParsedUserPolicy {
             tag_blocking_mode_inclusive,
             block_unrated,
             simultaneous_stream_limit,
+            remote_client_bitrate_limit,
             capabilities,
         })
     }
@@ -403,6 +420,35 @@ mod tests {
             json!("1"),
         ] {
             assert!(stream_limit(&json!({"SimultaneousStreamLimit": value})).is_err());
+        }
+    }
+
+    #[test]
+    fn remote_client_bitrate_limit_rejects_null_and_malformed_numbers() {
+        assert_eq!(remote_client_bitrate_limit(&json!({})).unwrap(), 0);
+        for n in [0_u64, 4_000_000, i32::MAX as u64] {
+            assert_eq!(
+                remote_client_bitrate_limit(&json!({"RemoteClientBitrateLimit": n})).unwrap(),
+                n
+            );
+            assert_eq!(
+                ParsedUserPolicy::parse(&json!({"RemoteClientBitrateLimit": n}))
+                    .unwrap()
+                    .remote_client_bitrate_limit,
+                n
+            );
+        }
+        for value in [
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!(2147483648_u64),
+            json!("4000000"),
+        ] {
+            assert!(
+                remote_client_bitrate_limit(&json!({"RemoteClientBitrateLimit": value})).is_err()
+            );
+            assert!(ParsedUserPolicy::parse(&json!({"RemoteClientBitrateLimit": value})).is_err());
         }
     }
 

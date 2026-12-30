@@ -147,6 +147,7 @@ impl From<emby_media::MediaError> for AppError {
             MediaError::TranscodeError(inner) => Self::TranscodeError(inner),
             MediaError::IoError(inner) => Self::IoError(inner),
             MediaError::TranscodeCapacity => Self::TranscodeCapacity,
+            MediaError::ServiceUnavailable(inner) => Self::ServiceUnavailable(inner),
         }
     }
 }

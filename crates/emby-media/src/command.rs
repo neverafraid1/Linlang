@@ -43,6 +43,9 @@ pub struct TranscodeParams {
     pub audio_stream_index: Option<i32>,
     /// Hardware backend selected by the startup self-test.
     pub hw_accel: Option<HardwareAcceleration>,
+    /// Whether the probed hardware backend supports GPU-resident scaling
+    /// (`scale_cuda` for NVENC). `None` defaults to `true` for compatibility.
+    pub hw_gpu_scale: Option<bool>,
     /// Source video codec, used to avoid forcing a hardware decoder for an
     /// unsupported source while still allowing a hardware encoder.
     pub source_video_codec: Option<String>,
@@ -68,9 +71,27 @@ pub struct TranscodeParams {
     pub copy_timestamps: bool,
 }
 
+impl TranscodeParams {
+    pub fn uses_gpu_scale(&self) -> bool {
+        self.hw_gpu_scale.unwrap_or(true)
+    }
+}
+
 pub const REMOTE_IO_TIMEOUT_MICROS: &str = "30000000";
 
 use emby_core::timing::HlsClock;
+
+/// Per-source-type FFmpeg `-protocol_whitelist` preventing untrusted playlists
+/// or non-allowlisted URI schemes from accessing unintended FFmpeg protocols.
+pub fn ffmpeg_protocol_whitelist(input: &str) -> &'static str {
+    match crate::strm::remote_media_protocol(input) {
+        Some(crate::strm::RemoteProtocol::Http) => "file,http,https,tcp,tls,crypto",
+        Some(crate::strm::RemoteProtocol::Rtsp) => "file,rtsp,rtp,tcp,udp,tls,crypto",
+        Some(crate::strm::RemoteProtocol::Rtmp) => "file,rtmp,rtmps,rtmpt,tcp,tls",
+        None => "file,pipe",
+    }
+}
+
 /// Limit network reads only for supported protocols. RTMP has distinct timeout semantics.
 pub fn supports_rw_timeout(input: &str) -> bool {
     input
@@ -163,6 +184,11 @@ fn build_args(params: &TranscodeParams, mode: OutputMode<'_>) -> (Vec<String>, P
     }
 
     append_hardware_input_args(&mut args, params, plan.hardware);
+
+    args.extend([
+        "-protocol_whitelist".into(),
+        ffmpeg_protocol_whitelist(&params.input).into(),
+    ]);
 
     if supports_rw_timeout(&params.input) {
         args.extend(["-rw_timeout".into(), REMOTE_IO_TIMEOUT_MICROS.into()]);
@@ -263,17 +289,19 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
     // client selects only an audio or video index; otherwise an audio-only
     // selection would silently produce a video-less response (and vice
     // versa). The trailing `?` keeps audio-only/video-only sources valid.
+    let video_index = params.video_stream_index.filter(|&i| i >= 0);
+    let audio_index = params.audio_stream_index.filter(|&i| i >= 0);
     if plan.video != TrackPlan::Absent {
-        if let Some(vi) = params.video_stream_index {
+        if let Some(vi) = video_index {
             args.extend(["-map".into(), format!("0:{vi}")]);
-        } else if params.audio_stream_index.is_some() {
+        } else if audio_index.is_some() {
             args.extend(["-map".into(), "0:v:0?".into()]);
         }
     }
     if plan.audio != TrackPlan::Absent {
-        if let Some(ai) = params.audio_stream_index {
+        if let Some(ai) = audio_index {
             args.extend(["-map".into(), format!("0:{ai}")]);
-        } else if params.video_stream_index.is_some() {
+        } else if video_index.is_some() {
             args.extend(["-map".into(), "0:a:0?".into()]);
         }
     }
@@ -334,8 +362,15 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
     }
 }
 
+fn even_dimension(limit: u32) -> u32 {
+    (limit & !1).max(2)
+}
+
 fn scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> Option<String> {
-    match (max_width, max_height) {
+    match (
+        max_width.map(even_dimension),
+        max_height.map(even_dimension),
+    ) {
         (Some(width), Some(height)) => Some(format!(
             "scale='min({width},iw)':'min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
         )),
@@ -373,12 +408,15 @@ fn append_hardware_input_args(
         return;
     }
     match backend {
-        HardwareAcceleration::Nvenc => args.extend([
+        HardwareAcceleration::Nvenc if params.uses_gpu_scale() => args.extend([
             "-hwaccel".into(),
             "cuda".into(),
             "-hwaccel_output_format".into(),
             "cuda".into(),
         ]),
+        // Without `scale_cuda`, keep decoded frames in system memory so CPU
+        // `scale` / `format=nv12` filters negotiate cleanly before `*_nvenc`.
+        HardwareAcceleration::Nvenc => args.extend(["-hwaccel".into(), "cuda".into()]),
         HardwareAcceleration::Vaapi => args.extend([
             "-hwaccel".into(),
             "vaapi".into(),
@@ -429,11 +467,17 @@ fn video_filter(
                 vaapi_scale_filter(params.max_width, params.max_height)
             ))
         }
-        HardwareAcceleration::Nvenc => {
+        HardwareAcceleration::Nvenc if params.uses_gpu_scale() => {
             let prefix = (!source_is_hardware_decodable).then_some("hwupload_cuda,");
             let scale = cuda_scale_filter(params.max_width, params.max_height, target_is_8bit);
             Some(format!("{}{}", prefix.unwrap_or_default(), scale))
         }
+        HardwareAcceleration::Nvenc => match (scale, target_is_8bit) {
+            (Some(scale), true) => Some(format!("{scale},format=nv12")),
+            (Some(scale), false) => Some(scale),
+            (None, true) => Some("format=nv12".into()),
+            (None, false) => None,
+        },
         // QSV can retain GPU frames end-to-end when no resize is requested,
         // converting 10-bit P010 surfaces to 8-bit NV12 via vpp_qsv when
         // targeting H.264. For software-decoded inputs, run CPU `scale` BEFORE
@@ -458,7 +502,10 @@ fn video_filter(
 }
 
 fn vaapi_scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> String {
-    match (max_width, max_height) {
+    match (
+        max_width.map(even_dimension),
+        max_height.map(even_dimension),
+    ) {
         (Some(width), Some(height)) => format!(
             "scale_vaapi=w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12"
         ),
@@ -470,7 +517,10 @@ fn vaapi_scale_filter(max_width: Option<u32>, max_height: Option<u32>) -> String
 
 fn cuda_scale_filter(max_width: Option<u32>, max_height: Option<u32>, force_nv12: bool) -> String {
     let fmt_suffix = if force_nv12 { ":format=nv12" } else { "" };
-    match (max_width, max_height) {
+    match (
+        max_width.map(even_dimension),
+        max_height.map(even_dimension),
+    ) {
         (Some(width), Some(height)) => format!(
             "scale_cuda=w={width}:h={height}:force_original_aspect_ratio=decrease:force_divisible_by=2{fmt_suffix}"
         ),
@@ -862,6 +912,67 @@ mod tests {
         });
         let vf_pos = unscaled.iter().position(|arg| arg == "-vf").unwrap();
         assert_eq!(unscaled[vf_pos + 1], "scale_cuda=format=nv12");
+    }
+
+    #[test]
+    fn nvenc_without_scale_cuda_falls_back_to_cpu_scaling_and_omits_cuda_output_format() {
+        let args = build_stream_args(&TranscodeParams {
+            input: "/media/hdr10.mkv".into(),
+            video_codec: Some("h264".into()),
+            source_video_codec: Some("hevc".into()),
+            max_width: Some(1281),
+            max_height: Some(721),
+            hw_accel: Some(HardwareAcceleration::Nvenc),
+            hw_gpu_scale: Some(false),
+            container: "mpegts".into(),
+            ..Default::default()
+        });
+        assert!(args.windows(2).any(|pair| pair == ["-hwaccel", "cuda"]));
+        assert!(
+            !args.iter().any(|arg| arg == "-hwaccel_output_format"),
+            "CPU scaling fallback must not force CUDA hardware output frames: {args:?}"
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "h264_nvenc"]));
+        let vf_pos = args.iter().position(|arg| arg == "-vf").unwrap();
+        assert_eq!(
+            args[vf_pos + 1],
+            "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=nv12"
+        );
+    }
+
+    #[test]
+    fn protocol_whitelist_matches_source_type_and_negative_indices_never_map() {
+        for (input, expected) in [
+            ("/media/movie.mkv", "file,pipe"),
+            (
+                "https://cdn.example/live.m3u8",
+                "file,http,https,tcp,tls,crypto",
+            ),
+            (
+                "rtsp://cam.local/stream",
+                "file,rtsp,rtp,tcp,udp,tls,crypto",
+            ),
+            ("rtmp://ingest.local/live", "file,rtmp,rtmps,rtmpt,tcp,tls"),
+            ("ftp://legacy.invalid/movie.mkv", "file,pipe"),
+        ] {
+            let args = build_stream_args(&TranscodeParams {
+                input: input.into(),
+                video_stream_index: Some(-1),
+                audio_stream_index: Some(-1),
+                ..Default::default()
+            });
+            let input_pos = args.iter().position(|arg| arg == "-i").unwrap();
+            assert!(
+                args[..input_pos]
+                    .windows(2)
+                    .any(|pair| pair == ["-protocol_whitelist", expected]),
+                "expected -protocol_whitelist {expected} for {input}: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "0:-1"),
+                "negative stream indices must never reach -map: {args:?}"
+            );
+        }
     }
 
     #[test]

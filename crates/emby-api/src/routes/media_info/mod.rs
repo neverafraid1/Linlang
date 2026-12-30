@@ -5,16 +5,21 @@ use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Extension, Path, Query, RawQuery, State},
+    extract::{ConnectInfo, Extension, Path, Query, RawQuery, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use emby_app::playback_info::{PlaybackInfo, PlaybackInfoQuery};
+use emby_app::playback_info::{
+    DirectPlayProfile, PlaybackDeviceProfileInfo, PlaybackInfo, PlaybackInfoQuery,
+};
 use request::*;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
+
+const MAX_BITRATE_TEST_SIZE_BYTES: u64 = 100_000_000;
 
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::resource_ids::parse_media_id;
@@ -105,9 +110,18 @@ fn require_live_stream_id(query: Option<&str>) -> ApiResult<()> {
 }
 
 async fn bitrate_test(
-    Extension(_auth): Extension<AuthenticatedUser>,
+    State(state): State<PlaybackInfo>,
+    Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
+    let permissions = crate::access::MediaPermissions::load(state.catalog_access(), auth.user_id)
+        .await
+        .map_err(emby_app::AppError::from)?;
+    if let Some(denial) =
+        crate::access::media_playback_denial(state.catalog_access(), &auth, &permissions).await
+    {
+        return Ok(denial);
+    }
     let size = parse_bitrate_test_size(query.as_deref())?;
     let stream = ReaderStream::new(tokio::io::repeat(0).take(size));
     Ok(axum::response::Response::builder()
@@ -127,10 +141,16 @@ fn parse_bitrate_test_size(query: Option<&str>) -> ApiResult<u64> {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: format!("The input string '{joined}' was not in a correct format."),
     })?;
-    u64::try_from(value).map_err(|_| ApiError::PlainText {
+    let size = u64::try_from(value).map_err(|_| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Arithmetic operation resulted in an overflow.".into(),
-    })
+    })?;
+    if size > MAX_BITRATE_TEST_SIZE_BYTES {
+        return Err(ApiError::ValidationError(format!(
+            "BitrateTest Size cannot exceed {MAX_BITRATE_TEST_SIZE_BYTES} bytes"
+        )));
+    }
+    Ok(size)
 }
 
 fn query_parameter_values(query: Option<&str>, parameter: &str) -> Vec<String> {

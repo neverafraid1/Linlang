@@ -68,10 +68,9 @@ impl ParsedSubtitleLru {
 static PARSED_SUBTITLE_CACHE: LazyLock<StdMutex<ParsedSubtitleLru>> =
     LazyLock::new(StdMutex::default);
 
-async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
+async fn read_bounded_subtitle_from_file(file: tokio::fs::File) -> AppResult<Vec<u8>> {
     use tokio::io::AsyncReadExt;
 
-    let file = tokio::fs::File::open(path).await?;
     let mut data = Vec::new();
     file.take(MAX_SUBTITLE_BYTES + 1)
         .read_to_end(&mut data)
@@ -86,39 +85,41 @@ async fn read_bounded_subtitle_bytes(path: &str) -> AppResult<Vec<u8>> {
     Ok(data)
 }
 
-pub async fn read_subtitle_payload(
-    path: &str,
+async fn read_verified_subtitle_payload(
+    verified: crate::delivery::VerifiedLocalFile,
     request: SubtitleRequest,
 ) -> AppResult<(Vec<u8>, &'static str)> {
+    let canonical = verified.canonical_path;
+    let path_str = canonical.to_string_lossy().into_owned();
     match request {
         SubtitleRequest::Direct { format, window } => {
-            let data = read_bounded_subtitle_bytes(path).await?;
-            let path = path.to_owned();
+            let data = read_bounded_subtitle_from_file(verified.file).await?;
             tokio::task::spawn_blocking(move || {
-                SubtitleRequest::render_direct(format, window, &path, data)
+                SubtitleRequest::render_direct(format, window, &path_str, data)
             })
             .await
             .map_err(|error| AppError::InternalError(format!("Subtitle task failed: {error}")))?
         }
         SubtitleRequest::Hls(window) => {
-            let meta = tokio::fs::metadata(path).await?;
-            if meta.len() > MAX_SUBTITLE_BYTES {
+            if verified.metadata.len() > MAX_SUBTITLE_BYTES {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "subtitle file exceeds the 32 MiB response limit",
                 )
                 .into());
             }
-            let cache_key: ParsedSubtitleKey =
-                (PathBuf::from(path), meta.modified().ok(), meta.len());
+            let cache_key: ParsedSubtitleKey = (
+                canonical,
+                verified.metadata.modified().ok(),
+                verified.metadata.len(),
+            );
             let cached = lock_unpoisoned(&PARSED_SUBTITLE_CACHE).get(&cache_key);
             let cues = match cached {
                 Some(hit) => hit,
                 None => {
-                    let data = read_bounded_subtitle_bytes(path).await?;
-                    let path_owned = path.to_owned();
+                    let data = read_bounded_subtitle_from_file(verified.file).await?;
                     let parsed = tokio::task::spawn_blocking(move || {
-                        IndexedSubtitleCues::parse(&path_owned, &data).map(Arc::new)
+                        IndexedSubtitleCues::parse(&path_str, &data).map(Arc::new)
                     })
                     .await
                     .map_err(|error| {
@@ -131,4 +132,31 @@ pub async fn read_subtitle_payload(
             Ok((cues.render(window), "text/vtt; charset=utf-8"))
         }
     }
+}
+
+/// Resolve, FD-verify, and render a subtitle directly from the verified file
+/// descriptor without reopening the path (eliminating TOCTOU races).
+pub async fn read_resolved_subtitle(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    source: Option<&Value>,
+    index: i32,
+    request: SubtitleRequest,
+) -> AppResult<(Vec<u8>, &'static str)> {
+    let verified = open_resolved_subtitle(state, row, source, index, request.format()).await?;
+    read_verified_subtitle_payload(verified, request).await
+}
+
+pub async fn read_subtitle_payload(
+    path: &str,
+    request: SubtitleRequest,
+) -> AppResult<(Vec<u8>, &'static str)> {
+    let file = tokio::fs::File::open(path).await?;
+    let metadata = file.metadata().await?;
+    let verified = crate::delivery::VerifiedLocalFile {
+        file,
+        metadata,
+        canonical_path: PathBuf::from(path),
+    };
+    read_verified_subtitle_payload(verified, request).await
 }

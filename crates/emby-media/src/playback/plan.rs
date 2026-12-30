@@ -89,6 +89,99 @@ impl TrackPlan {
     }
 }
 
+pub const SUPPORTED_VIDEO_CODECS: &[&str] = &[
+    "copy",
+    "h264",
+    "hevc",
+    "av1",
+    "vp9",
+    "vp8",
+    "mpeg4",
+    "msmpeg4v3",
+];
+
+pub const SUPPORTED_AUDIO_CODECS: &[&str] = &[
+    "copy",
+    "aac",
+    "mp3",
+    "libopus",
+    "ac3",
+    "eac3",
+    "flac",
+    "libvorbis",
+];
+
+pub const SUPPORTED_PROGRESSIVE_CONTAINERS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "matroska", "webm", "ts", "m2ts", "mts", "mpegts", "flv", "ogg",
+    "ogv", "mp3", "aac", "adts", "m4a", "flac", "opus", "oga", "wav",
+];
+
+/// Strictly allowlist logical video codec candidates (comma-separated) aligned
+/// with Linlang's supported encoders. Never passes unvalidated FFmpeg backend
+/// names through.
+pub fn resolve_allowed_video_codec(raw: Option<&str>, default: &str) -> Result<String, String> {
+    resolve_allowed_codec(raw, default, SUPPORTED_VIDEO_CODECS, "VideoCodec")
+}
+
+/// Strictly allowlist logical audio codec candidates (comma-separated).
+pub fn resolve_allowed_audio_codec(raw: Option<&str>, default: &str) -> Result<String, String> {
+    resolve_allowed_codec(raw, default, SUPPORTED_AUDIO_CODECS, "AudioCodec")
+}
+
+/// Strictly allowlist progressive output container names / extensions.
+pub fn resolve_allowed_progressive_container(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if SUPPORTED_PROGRESSIVE_CONTAINERS
+        .iter()
+        .any(|allowed| *allowed == normalized)
+    {
+        Ok(normalized)
+    } else {
+        Err(format!("Unsupported progressive container: {raw:?}"))
+    }
+}
+
+fn canonicalize_codec_alias(candidate: &str) -> &str {
+    match candidate {
+        "avc" | "x264" => "h264",
+        "h265" | "x265" => "hevc",
+        "av01" => "av1",
+        "msmpeg4" => "msmpeg4v3",
+        "libmp3lame" => "mp3",
+        "opus" => "libopus",
+        "vorbis" => "libvorbis",
+        "ec3" => "eac3",
+        other => other,
+    }
+}
+
+fn resolve_allowed_codec(
+    raw: Option<&str>,
+    default: &str,
+    supported: &[&str],
+    field: &str,
+) -> Result<String, String> {
+    let Some(raw) = raw else {
+        return Ok(default.to_string());
+    };
+    let mut saw_candidate = false;
+    for candidate in raw.split(',') {
+        let trimmed = candidate.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            continue;
+        }
+        saw_candidate = true;
+        let normalized = canonicalize_codec_alias(&trimmed);
+        if supported.contains(&normalized) {
+            return Ok(normalized.to_string());
+        }
+    }
+    if !saw_candidate {
+        return Ok(default.to_string());
+    }
+    Err(format!("Unsupported {field}: {raw:?}"))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackPlan {
     pub video: TrackPlan,
@@ -107,7 +200,7 @@ impl PlaybackPlan {
         let audio = match (params.tracks, params.audio_codec.as_deref()) {
             (TrackInventory::VideoOnly, _) => TrackPlan::Absent,
             (_, Some("copy")) => TrackPlan::Copy,
-            (_, codec) => TrackPlan::Encode(codec.unwrap_or("aac").to_owned()),
+            (_, codec) => TrackPlan::Encode(resolve_audio_encoder(codec)),
         };
         let hardware = params.hw_accel.filter(|backend| {
             matches!(video, TrackPlan::Encode(_))
@@ -124,10 +217,22 @@ impl PlaybackPlan {
         }
     }
 
+    pub fn requires_video_transcoding(&self) -> bool {
+        matches!(self.video, TrackPlan::Encode(_))
+    }
+
+    pub fn requires_audio_transcoding(&self) -> bool {
+        matches!(self.audio, TrackPlan::Encode(_))
+    }
+
+    pub fn copies_primary_track(&self) -> bool {
+        self.video.is_copy() || (self.video == TrackPlan::Absent && self.audio.is_copy())
+    }
+
     pub fn is_remux_only(&self) -> bool {
         (self.video.is_copy() || self.audio.is_copy())
-            && !matches!(self.video, TrackPlan::Encode(_))
-            && !matches!(self.audio, TrackPlan::Encode(_))
+            && !self.requires_video_transcoding()
+            && !self.requires_audio_transcoding()
     }
 
     pub fn play_method(&self) -> &'static str {
@@ -139,18 +244,41 @@ impl PlaybackPlan {
     }
 }
 
-/// Resolve the actual FFmpeg encoder name for a given codec + hardware acceleration.
+/// Resolve the actual FFmpeg video encoder strictly within the supported
+/// allowlist. Never passes unvalidated arbitrary strings to FFmpeg.
 fn resolve_video_encoder(codec: &str, hw_accel: Option<HardwareAcceleration>) -> String {
-    if let Some(encoder) = hw_accel.and_then(|backend| backend.encoder_for(codec)) {
+    let normalized = canonicalize_codec_alias(&codec.trim().to_ascii_lowercase()).to_string();
+    if let Some(encoder) = hw_accel.and_then(|backend| backend.encoder_for(&normalized)) {
         return encoder.into();
     }
-    match codec {
+    match normalized.as_str() {
         "h264" => "libx264".into(),
         "hevc" => "libx265".into(),
         "vp8" => "libvpx".into(),
         "vp9" => "libvpx-vp9".into(),
         "av1" => "libaom-av1".into(),
-        other => other.into(),
+        "mpeg4" => "mpeg4".into(),
+        "msmpeg4v3" => "msmpeg4".into(),
+        _ => "libx264".into(),
+    }
+}
+
+/// Resolve the actual FFmpeg audio encoder strictly within the supported
+/// allowlist.
+fn resolve_audio_encoder(codec: Option<&str>) -> String {
+    let Some(codec) = codec else {
+        return "aac".into();
+    };
+    let normalized = canonicalize_codec_alias(&codec.trim().to_ascii_lowercase()).to_string();
+    match normalized.as_str() {
+        "aac" => "aac".into(),
+        "mp3" => "mp3".into(),
+        "libopus" => "libopus".into(),
+        "ac3" => "ac3".into(),
+        "eac3" => "eac3".into(),
+        "flac" => "flac".into(),
+        "libvorbis" => "libvorbis".into(),
+        _ => "aac".into(),
     }
 }
 
@@ -173,6 +301,44 @@ mod tests {
         );
         assert_eq!(resolve_video_encoder("h264", None), "libx264");
         assert_eq!(resolve_video_encoder("vp8", None), "libvpx");
+        assert_eq!(resolve_video_encoder("mpeg4", None), "mpeg4");
+        assert_eq!(resolve_video_encoder("msmpeg4v3", None), "msmpeg4");
+        assert_eq!(resolve_video_encoder("h264_nvenc", None), "libx264");
+        assert_eq!(resolve_audio_encoder(Some("bogus")), "aac");
+    }
+
+    #[test]
+    fn codec_and_container_allowlists_reject_unapproved_backends_and_muxers() {
+        assert_eq!(resolve_allowed_video_codec(None, "h264").unwrap(), "h264");
+        assert_eq!(
+            resolve_allowed_video_codec(Some("avc,hevc"), "copy").unwrap(),
+            "h264"
+        );
+        assert_eq!(
+            resolve_allowed_video_codec(Some("h264_nvenc,h264"), "copy").unwrap(),
+            "h264"
+        );
+        for bad in ["h264_nvenc", "libsvtav1", "mpeg2video", "-vf"] {
+            assert!(
+                resolve_allowed_video_codec(Some(bad), "h264").is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            resolve_allowed_audio_codec(Some("opus,aac"), "copy").unwrap(),
+            "libopus"
+        );
+        assert!(resolve_allowed_audio_codec(Some("pcm_s16le"), "aac").is_err());
+
+        for ok in ["mp4", ".mkv", "ts", "webm", "m4a", "mp3"] {
+            assert!(resolve_allowed_progressive_container(ok).is_ok(), "{ok}");
+        }
+        for bad in ["tee", "null", "image2", "rtp", ""] {
+            assert!(
+                resolve_allowed_progressive_container(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

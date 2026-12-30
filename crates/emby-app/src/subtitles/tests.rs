@@ -1,7 +1,9 @@
 use super::*;
-fn test_api_state_for_subtitles(
+
+fn test_api_state_for_subtitles_with_roots(
     cache_dir: std::path::PathBuf,
     cloud_config: Result<emby_clouddrive::CloudDriveConfig, &'static str>,
+    library_roots: Vec<PathBuf>,
 ) -> (
     SubtitleState,
     std::sync::Arc<emby_clouddrive::CloudDriveService>,
@@ -14,9 +16,9 @@ fn test_api_state_for_subtitles(
         ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
         ffprobe_path: std::path::PathBuf::from("/nonexistent/ffprobe"),
         transcode_dir: cache_dir.join("transcodes"),
-        cache_dir,
-        config_dir: std::env::temp_dir(),
-        data_dir: std::env::temp_dir(),
+        cache_dir: cache_dir.clone(),
+        config_dir: cache_dir.join("config"),
+        data_dir: cache_dir.join("data"),
         server_id: "subtitle-gate-test".into(),
         web_dir: None,
     };
@@ -24,8 +26,20 @@ fn test_api_state_for_subtitles(
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let (app, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx);
     let cloud = emby_clouddrive::CloudDriveService::from_initial_config(cloud_config);
-    let delivery = app.delivery(Default::default(), cloud.clone());
+    let delivery = app
+        .delivery(Default::default(), cloud.clone())
+        .with_test_library_roots(library_roots);
     (app.subtitles(delivery), cloud)
+}
+
+fn test_api_state_for_subtitles(
+    cache_dir: std::path::PathBuf,
+    cloud_config: Result<emby_clouddrive::CloudDriveConfig, &'static str>,
+) -> (
+    SubtitleState,
+    std::sync::Arc<emby_clouddrive::CloudDriveService>,
+) {
+    test_api_state_for_subtitles_with_roots(cache_dir.clone(), cloud_config, vec![cache_dir])
 }
 
 fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::DeliverySource {
@@ -39,21 +53,40 @@ fn test_media_row(path: &str, strm_target: Option<&str>) -> crate::delivery::Del
 }
 
 #[tokio::test]
-async fn attachments_respect_stream_kind_and_external_paths_before_opening_files() {
+async fn attachments_respect_stream_kind_and_external_paths_and_reject_outside_roots() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, _) = test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
-    let mut row = test_media_row("/media/local.mkv", None);
+    let lib_dir = dir.path().join("media");
+    let outside_dir = dir.path().join("outside");
+    tokio::fs::create_dir_all(&lib_dir).await.unwrap();
+    tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+    let movie = lib_dir.join("local.mkv");
+    let font = lib_dir.join("font.ttf");
+    let legacy = lib_dir.join("legacy.otf");
+    let secret = outside_dir.join("secret.env");
+    tokio::fs::write(&movie, b"mkv").await.unwrap();
+    tokio::fs::write(&font, b"ttf").await.unwrap();
+    tokio::fs::write(&legacy, b"otf").await.unwrap();
+    tokio::fs::write(&secret, b"SECRET=1").await.unwrap();
+
+    let (state, _) = test_api_state_for_subtitles_with_roots(
+        dir.path().to_path_buf(),
+        Ok(Default::default()),
+        vec![lib_dir.clone()],
+    );
+    let mut row = test_media_row(movie.to_str().unwrap(), None);
     row.media_streams = serde_json::json!([
         {"Type":"Video","Index":0,"Path":row.path},
-        {"Type":"Attachment","Index":1,"Path":"/media/font.ttf","IsExternal":true},
-        {"Type":"Attachment","Index":2,"Path":"/media/legacy.otf"},
+        {"Type":"Attachment","Index":1,"Path":font,"IsExternal":true},
+        {"Type":"Attachment","Index":2,"Path":legacy},
         {"Type":"Attachment","Index":3,"Path":row.path},
         {"Type":"Attachment","Index":4,"Path":row.path,"IsExternal":true},
-        {"Type":"Attachment","Index":5,"Path":"/media/font.ttf","IsExternal":"false"}
+        {"Type":"Attachment","Index":5,"Path":font,"IsExternal":"false"},
+        {"Type":"Attachment","Index":7,"Path":secret,"IsExternal":true}
     ]);
+    let canon_lib = tokio::fs::canonicalize(&lib_dir).await.unwrap();
     for (index, name) in [(1, "font.ttf"), (2, "legacy.otf")] {
         let (path, filename) = resolve_attachment(&state, &row, index).await.unwrap();
-        assert_eq!(path, PathBuf::from("/media").join(name));
+        assert_eq!(path, canon_lib.join(name));
         assert_eq!(filename, name);
     }
     for index in [-1, 0, 3, 4, 6] {
@@ -66,10 +99,15 @@ async fn attachments_respect_stream_kind_and_external_paths_before_opening_files
         resolve_attachment(&state, &row, 5).await,
         Err(AppError::ValidationError(_))
     ));
+    // External attachment outside library root (e.g. injected via legacy DB row) is Forbidden.
+    assert!(matches!(
+        resolve_attachment(&state, &row, 7).await,
+        Err(AppError::Forbidden(_))
+    ));
 }
 
 #[tokio::test]
-async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_strm() {
+async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remote_and_cd2() {
     let dir = tempfile::tempdir().unwrap();
     let (state, cloud) =
         test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
@@ -111,20 +149,29 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
     assert!(!dir.path().join("subtitles").exists());
     assert!(!dir.path().join("attachments").exists());
 
-    // 3. CloudDrive2 mounts and scoped 302 direct-link paths are blocked on cache miss,
-    //    while pre-existing cached subtitles remain readable.
+    // 3. CloudDrive2 mounts and scoped 302 direct-link paths are blocked on cache miss
+    //    for BOTH embedded subtitles AND embedded attachments, while pre-existing cached
+    //    artifacts remain readable.
     cloud.reconfigure(emby_clouddrive::CloudDriveConfig {
         cloud_drive_url: "http://127.0.0.1:19798".into(),
         api_token: "tok".into(),
         path_prefix_overrides: "/CloudNAS=>/mnt/cd2".into(),
         ..Default::default()
     });
-    let cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
+    let mut cd_row = test_media_row("/mnt/cd2/115/Movie.mkv", None);
+    cd_row.media_streams = serde_json::json!([
+        {"Type":"Attachment","Index":3,"Title":"font.ttf","Path":cd_row.play_path()}
+    ]);
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&state, &cd_row, 2, "vtt").await,
         Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
     ));
+    assert!(matches!(
+        resolve_attachment(&state, &cd_row, 3).await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
     assert!(!dir.path().join("subtitles").exists());
+    assert!(!dir.path().join("attachments").exists());
 
     let pre_cached = dir.path().join("subtitles/42/0-embedded-2.vtt");
     tokio::fs::create_dir_all(pre_cached.parent().unwrap())
@@ -137,10 +184,28 @@ async fn embedded_subtitle_and_attachment_extraction_default_off_and_block_remot
             .unwrap(),
         pre_cached
     );
+    let pre_cached_att = dir.path().join("attachments/42/0-3_font.ttf");
+    tokio::fs::create_dir_all(pre_cached_att.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&pre_cached_att, b"TTF-FONT")
+        .await
+        .unwrap();
+    let (att_path, att_name) = resolve_attachment(&state, &cd_row, 3).await.unwrap();
+    assert_eq!(
+        att_path,
+        tokio::fs::canonicalize(&pre_cached_att).await.unwrap()
+    );
+    assert_eq!(att_name, "font.ttf");
+
     let mut replacement = cd_row;
     replacement.content_revision += 1;
     assert!(matches!(
         extract_embedded_subtitle_to_cache(&state, &replacement, 2, "vtt").await,
+        Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
+    ));
+    assert!(matches!(
+        resolve_attachment(&state, &replacement, 3).await,
         Err(crate::AppError::NotFound(msg)) if msg.contains("CloudDrive2")
     ));
 }
@@ -168,6 +233,7 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
         {"Type":"Subtitle","Index":7,"Codec":"srt","Path":external,"IsExternal":false},
         {"Type":"Subtitle","Index":8,"Codec":"srt","Path":input,"IsExternal":true}
     ]);
+    let canon_external = tokio::fs::canonicalize(&external).await.unwrap();
     let extract = async || {
         cached_extraction(
             &state,
@@ -202,25 +268,26 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
         resolve_subtitle_path(&state, &row, None, 3, "srt")
             .await
             .unwrap(),
-        external.to_string_lossy()
+        canon_external.to_string_lossy()
     );
     let cached = dir.path().join("subtitles/42/0-embedded-2.srt");
     tokio::fs::create_dir_all(cached.parent().unwrap())
         .await
         .unwrap();
     tokio::fs::write(&cached, b"cached").await.unwrap();
+    let canon_cached = tokio::fs::canonicalize(&cached).await.unwrap();
     assert_eq!(extract().await.unwrap(), cached);
     assert_eq!(
         resolve_subtitle_path(&state, &row, None, 2, "srt")
             .await
             .unwrap(),
-        cached.to_string_lossy()
+        canon_cached.to_string_lossy()
     );
     assert_eq!(
         resolve_subtitle_path(&state, &row, None, 4, "srt")
             .await
             .unwrap(),
-        external.to_string_lossy()
+        canon_external.to_string_lossy()
     );
     for index in [5, 8] {
         assert!(matches!(
@@ -231,11 +298,12 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
     for index in [6, 7] {
         let extracted = cached.with_file_name(format!("0-embedded-{index}.srt"));
         tokio::fs::write(&extracted, b"cached").await.unwrap();
+        let canon_extracted = tokio::fs::canonicalize(&extracted).await.unwrap();
         assert_eq!(
             resolve_subtitle_path(&state, &row, None, index, "srt")
                 .await
                 .unwrap(),
-            extracted.to_string_lossy()
+            canon_extracted.to_string_lossy()
         );
     }
 
@@ -259,9 +327,11 @@ async fn unavailable_mount_policy_blocks_only_uncached_embedded_subtitle_extract
 #[tokio::test]
 async fn cancelled_extraction_keeps_cache_lock_until_publish() {
     let dir = tempfile::tempdir().unwrap();
+    let movie = dir.path().join("local.mkv");
+    tokio::fs::write(&movie, b"mkv").await.unwrap();
     let (state, _cloud) =
         test_api_state_for_subtitles(dir.path().to_path_buf(), Ok(Default::default()));
-    let row = test_media_row("/media/local.mkv", None);
+    let row = test_media_row(movie.to_str().unwrap(), None);
     let path = dir
         .path()
         .join("attachments")
@@ -293,4 +363,70 @@ async fn cancelled_extraction_keeps_cache_lock_until_publish() {
     release.send(()).unwrap();
     let _done = lock.lock().await;
     assert_eq!(tokio::fs::read(path).await.unwrap(), b"font");
+}
+
+#[test]
+fn managed_subtitle_validation_rejects_binary_html_nul_and_oversized_payloads() {
+    assert!(
+        validate_managed_subtitle_content("srt", b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").is_ok()
+    );
+    assert!(
+        validate_managed_subtitle_content("vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n")
+            .is_ok()
+    );
+    // UTF-16 BOM text subtitles contain NUL bytes legitimately.
+    assert!(validate_managed_subtitle_content("srt", b"\xff\xfe1\x00\n\x00").is_ok());
+
+    for (fmt, payload) in [
+        ("zip", b"hello".as_slice()),
+        ("srt", b"".as_slice()),
+        ("srt", b"   \r\n\t  ".as_slice()),
+        ("srt", b"\x7fELF\x02\x01\x01\x00".as_slice()),
+        ("srt", b"PK\x03\x04zipdata".as_slice()),
+        (
+            "srt",
+            b"<!DOCTYPE html><html><body>blocked</body></html>".as_slice(),
+        ),
+        ("vtt", b"\xef\xbb\xbf<html>error</html>".as_slice()),
+        ("ass", b"hello\x00world".as_slice()),
+    ] {
+        assert!(
+            validate_managed_subtitle_content(fmt, payload).is_err(),
+            "expected validation error for format={fmt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn external_subtitle_read_rejects_symlink_escape_outside_library_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_dir = dir.path().join("library");
+    let outside_dir = dir.path().join("outside");
+    tokio::fs::create_dir_all(&lib_dir).await.unwrap();
+    tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+    let secret = outside_dir.join("secret.srt");
+    tokio::fs::write(&secret, b"1\n00:00:00,000 --> 00:00:01,000\nsecret\n")
+        .await
+        .unwrap();
+    let movie = lib_dir.join("movie.mkv");
+    tokio::fs::write(&movie, b"mkv").await.unwrap();
+
+    #[cfg(unix)]
+    {
+        let link = lib_dir.join("escape.srt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let (state, _) = test_api_state_for_subtitles_with_roots(
+            dir.path().to_path_buf(),
+            Ok(Default::default()),
+            vec![lib_dir],
+        );
+        let mut row = test_media_row(movie.to_str().unwrap(), None);
+        row.media_streams = serde_json::json!([
+            {"Type":"Subtitle","Index":1,"Codec":"srt","IsExternal":true,"Path":link}
+        ]);
+        assert!(matches!(
+            open_resolved_subtitle(&state, &row, None, 1, "srt").await,
+            Err(AppError::Forbidden(_))
+        ));
+    }
 }

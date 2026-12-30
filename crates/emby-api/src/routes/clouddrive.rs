@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::access::require_admin;
 use crate::middleware::auth::AuthenticatedUser;
-use emby_app::clouddrive::admin::CloudDriveAdmin;
+use emby_app::clouddrive::admin::{CloudDriveAdmin, NotifyFolderOutcome};
 pub fn router() -> Router<CloudDriveAdmin> {
     Router::new()
         // 8 official Emby-compatible CloudDrive2 plugin endpoints ([Authenticated])
@@ -100,32 +100,32 @@ fn direct_flag(raw_query: Option<&str>, body: &Value) -> ApiResult<bool> {
 
 async fn get_info(
     State(state): State<CloudDriveAdmin>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<impl serde::Serialize> {
-    Json(state.info().await)
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<Json<impl serde::Serialize>> {
+    Ok(Json(state.info_for(&auth).await?))
 }
 
 async fn get_path_mappings(
     State(state): State<CloudDriveAdmin>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<impl serde::Serialize> {
-    Json(state.mappings().await)
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<Json<impl serde::Serialize>> {
+    Ok(Json(state.mappings_for(&auth).await?))
 }
 
 async fn get_clouds(
     State(state): State<CloudDriveAdmin>,
-    Extension(_auth): Extension<AuthenticatedUser>,
-) -> Json<impl serde::Serialize> {
-    Json(state.accounts().await)
+    Extension(auth): Extension<AuthenticatedUser>,
+) -> ApiResult<Json<impl serde::Serialize>> {
+    Ok(Json(state.accounts_for(&auth).await?))
 }
 
 async fn resolve_path(
     State(state): State<CloudDriveAdmin>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
-) -> Json<impl serde::Serialize> {
+) -> ApiResult<Json<impl serde::Serialize>> {
     let path = extract_query_param(raw_query.as_deref(), "path").unwrap_or_default();
-    Json(state.resolve(&path).await)
+    Ok(Json(state.resolve_for(&auth, &path).await?))
 }
 
 async fn get_status(
@@ -144,12 +144,20 @@ async fn get_prefetch_status(
 
 async fn notify_folder_changed(
     State(state): State<CloudDriveAdmin>,
-    Extension(_auth): Extension<AuthenticatedUser>,
+    Extension(auth): Extension<AuthenticatedUser>,
     RawQuery(raw_query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Json<impl serde::Serialize>> {
     let path = command_path(raw_query.as_deref(), &command_body(&body)?);
-    Ok(Json(state.notify(&path).await))
+    match state.notify_for(&auth, &path).await? {
+        NotifyFolderOutcome::Completed(result) => Ok(Json(result)),
+        NotifyFolderOutcome::RateLimited { retry_after_secs } => Err(ApiError::TooManyRequests {
+            message: format!(
+                "Folder refresh is rate limited. Please try again in {retry_after_secs} seconds."
+            ),
+            retry_after_secs,
+        }),
+    }
 }
 
 async fn playback_direct(

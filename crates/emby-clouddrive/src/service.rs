@@ -192,6 +192,41 @@ impl CloudDriveService {
         }
     }
 
+    pub async fn get_info_cached(
+        &self,
+        plugin_version: &str,
+        server_kind: &str,
+    ) -> CloudDriveInfoDto {
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.get_info_cached(plugin_version, server_kind).await,
+            Err(_) => CloudDriveInfoDto {
+                plugin_version: plugin_version.to_string(),
+                server_kind: server_kind.to_string(),
+                cloud_drive_url: String::new(),
+                connected: false,
+                authenticated: false,
+                cloud_drive_version: String::new(),
+                account_name: String::new(),
+                error: Some(if snap.config.is_configured() {
+                    "CloudDrive2 service is unavailable.".into()
+                } else {
+                    "CloudDrive2 URL is not configured.".into()
+                }),
+            },
+        }
+    }
+
+    /// Return known mounted CloudDrive2 local server path prefixes for local
+    /// STRM target root authorization without performing any network I/O.
+    pub async fn authorized_mount_roots(&self) -> Vec<String> {
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.authorized_mount_roots().await,
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// No mount discovery RPC on the scan path. The monitor may still be
     /// starting or reconnecting when the first local files arrive.
     pub async fn isolate_probe(&self, path: &str) -> bool {
@@ -224,10 +259,32 @@ impl CloudDriveService {
         }
     }
 
+    pub async fn get_path_mappings_cached(&self) -> PathMappingsDto {
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.get_path_mappings_cached().await,
+            Err(error) => PathMappingsDto {
+                mappings: Vec::new(),
+                error: Some(error.clone()),
+            },
+        }
+    }
+
     pub async fn get_cloud_accounts(&self) -> CloudAccountsDto {
         let snap = self.snapshot();
         match &snap.client {
             Ok(client) => client.get_cloud_accounts().await,
+            Err(error) => CloudAccountsDto {
+                clouds: Vec::new(),
+                error: Some(error.clone()),
+            },
+        }
+    }
+
+    pub async fn get_cloud_accounts_cached(&self) -> CloudAccountsDto {
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.get_cloud_accounts_cached().await,
             Err(error) => CloudAccountsDto {
                 clouds: Vec::new(),
                 error: Some(error.clone()),
@@ -268,6 +325,17 @@ impl CloudDriveService {
         }
     }
 
+    pub async fn notify_mounted_folder_changed(&self, path: &str) -> NotifyFolderResultDto {
+        if path.trim().is_empty() {
+            return NotifyFolderResultDto::failed("Path is required.");
+        }
+        let snap = self.snapshot();
+        match &snap.client {
+            Ok(client) => client.notify_mounted_folder_changed(path).await,
+            Err(error) => NotifyFolderResultDto::failed(error),
+        }
+    }
+
     /// Publish session intent before the HTTP response. Once detached, reader
     /// cleanup belongs to the service even when the client disconnects.
     pub fn mark_direct(
@@ -277,15 +345,18 @@ impl CloudDriveService {
         direct: bool,
     ) -> DirectPlaybackResultDto {
         let snap = self.snapshot_tx.borrow();
-        let Some(released) = snap
+        let released = match snap
             .prefetch
             .begin_mark_direct(auth_session_id, server_path, direct)
-        else {
-            return DirectPlaybackResultDto {
-                accepted: false,
-                direct,
-                error: Some("Path is required.".into()),
-            };
+        {
+            Ok(released) => released,
+            Err(error) => {
+                return DirectPlaybackResultDto {
+                    accepted: false,
+                    direct,
+                    error: Some(error.into()),
+                };
+            }
         };
         Self::spawn_cleanup(Arc::clone(&snap), released);
         DirectPlaybackResultDto {

@@ -149,4 +149,78 @@ fn bitrate_test_size_matches_emby_query_parsing() {
         }
         other => panic!("expected plain-text error, got {other:?}"),
     }
+
+    assert_eq!(
+        parse_bitrate_test_size(Some("Size=100000000")).unwrap(),
+        100_000_000
+    );
+    assert!(matches!(
+        parse_bitrate_test_size(Some("Size=100000001")),
+        Err(ApiError::ValidationError(_))
+    ));
+    assert!(matches!(
+        parse_bitrate_test_size(Some("Size=9223372036854775807")),
+        Err(ApiError::ValidationError(_))
+    ));
+}
+
+#[test]
+fn playback_info_post_forgiving_field_parsing_preserves_valid_fields_and_normalizes_empty_ids() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    let payload = json!({
+        "UserId": "   ",
+        "MediaSourceId": "",
+        "StartTimeTicks": 123456.0,
+        "AudioStreamIndex": "2.0",
+        "SubtitleStreamIndex": -1,
+        "MaxStreamingBitrate": "not-a-number",
+        "EnableDirectPlay": "false",
+        "EnableDirectStream": "true",
+        "EnableTranscoding": 123,
+        "IsPlayback": "TRUE",
+        "DeviceProfile": {
+            "MaxStreamingBitrate": 8_000_000.0,
+            "DirectPlayProfiles": [
+                {
+                    "Type": "Video",
+                    "Container": "mp4, webm",
+                    "VideoCodec": "h264,vp9",
+                    "AudioCodec": "aac,opus"
+                }
+            ]
+        }
+    });
+    let (request, _) = parse_playback_info_request(&headers, payload.to_string().as_bytes());
+    assert_eq!(request.user_id, None);
+    assert_eq!(request.media_source_id, None);
+    assert_eq!(request.start_time_ticks, Some(123_456));
+    assert_eq!(request.audio_stream_index, Some(2));
+    assert_eq!(request.subtitle_stream_index, Some(-1));
+    assert_eq!(request.max_streaming_bitrate, None);
+    assert_eq!(request.enable_direct_play, Some(false));
+    assert_eq!(request.enable_direct_stream, Some(true));
+    assert_eq!(request.enable_transcoding, None);
+    assert_eq!(request.is_playback, Some(true));
+
+    let mut query = PlaybackInfoQuery::default();
+    merge_post_body(&mut query, request);
+    assert!(!query.media_source_id_from_body);
+    assert_eq!(query.max_streaming_bitrate, Some(8_000_000));
+    let profile = query
+        .device_profile
+        .expect("DeviceProfile must be preserved");
+    assert_eq!(profile.direct_play_profiles.len(), 1);
+    assert_eq!(
+        profile.direct_play_profiles[0].containers,
+        vec!["mp4", "webm"]
+    );
+    assert_eq!(
+        profile.direct_play_profiles[0].video_codecs,
+        vec!["h264", "vp9"]
+    );
+    assert_eq!(
+        profile.direct_play_profiles[0].audio_codecs,
+        vec!["aac", "opus"]
+    );
 }

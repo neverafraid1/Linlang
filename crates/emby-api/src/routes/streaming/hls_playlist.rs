@@ -1,5 +1,4 @@
 use super::*;
-use emby_app::streaming::ReusedPlaylist;
 use emby_core::hls::PlaylistOutcome;
 
 pub(super) async fn hls_master(
@@ -7,8 +6,13 @@ pub(super) async fn hls_master(
     State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
+    Query(mut q): Query<StreamQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if let Err(error) = validate_and_normalize_stream_query(&mut q) {
+        return ApiError::from(error).into_response();
+    }
     let (_, row, permissions) = match resolve_streaming_item(
         state.catalog_access(),
         &auth,
@@ -21,19 +25,32 @@ pub(super) async fn hls_master(
         Ok(item) => item,
         Err(response) => return response,
     };
+    let remote_cap = match resolve_streaming_remote_bitrate_cap(
+        &state,
+        &permissions,
+        &headers,
+        connect_info.as_ref().map(|Extension(info)| info),
+    )
+    .await
+    {
+        Ok(cap) => cap,
+        Err(error) => return error.into_response(),
+    };
+    clamp_query_bitrates(&mut q, remote_cap);
     if method != Method::HEAD && row.play_path().is_none_or(|path| path.trim().is_empty()) {
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
     let video_transcoding_enabled = permissions.allows("EnableVideoPlaybackTranscoding");
     let content = if method == Method::HEAD {
+        if let Err(error) = hls_playback(&q, &auth, row.id) {
+            return error.into_response();
+        }
         Body::empty()
     } else {
-        Body::from(build_hls_master_playlist(
-            &row,
-            &auth,
-            video_transcoding_enabled,
-            &q,
-        ))
+        match build_hls_master_playlist(&row, &auth, video_transcoding_enabled, &q) {
+            Ok(manifest) => Body::from(manifest),
+            Err(error) => return error.into_response(),
+        }
     };
     Response::builder()
         .status(StatusCode::OK)
@@ -49,23 +66,21 @@ pub(super) struct HlsPlayback {
     pub(super) audio_codec: String,
 }
 
-pub(super) fn hls_playback(q: &StreamQuery, auth: &AuthenticatedUser, item_id: i64) -> HlsPlayback {
-    let device_id = q
-        .device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(&auth.device_id)
-        .to_owned();
-    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264");
-    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac");
+pub(super) fn hls_playback(
+    q: &StreamQuery,
+    auth: &AuthenticatedUser,
+    item_id: i64,
+) -> ApiResult<HlsPlayback> {
+    let device_id = effective_stream_device_id(auth, q.device_id.as_deref()).to_owned();
+    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264")?;
+    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac")?;
     let session_id = hls_session_id(q, auth, item_id, &device_id, &video_codec, &audio_codec);
-    HlsPlayback {
+    Ok(HlsPlayback {
         session_id,
         device_id,
         video_codec,
         audio_codec,
-    }
+    })
 }
 
 pub(super) fn hls_session_id(
@@ -177,7 +192,11 @@ pub(super) fn playlist_response(
         Ok(PlaylistOutcome::Ready(content)) => {
             hls_playlist_ok_response(&content, auth, media_source_id)
         }
-        Ok(PlaylistOutcome::NotReady | PlaylistOutcome::HardwareFailed) => playlist_not_ready(),
+        Ok(PlaylistOutcome::NotReady) => playlist_not_ready(),
+        Ok(PlaylistOutcome::HardwareFailed) => {
+            ApiError::TranscodeError("Hardware transcode failed".into()).into_response()
+        }
+        Ok(PlaylistOutcome::Failed(reason)) => ApiError::TranscodeError(reason).into_response(),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -187,19 +206,27 @@ pub(super) async fn hls_media_playlist(
     State(state): State<StreamState>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
-    Query(q): Query<StreamQuery>,
+    Query(mut q): Query<StreamQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> Response {
+    if let Err(error) = validate_and_normalize_stream_query(&mut q) {
+        return ApiError::from(error).into_response();
+    }
     let media_source_id = normalized_media_source_id(&q);
     let user_id_str = auth.user_id.to_string();
-    let mut force_software_fallback = false;
+    let peer = connect_info.as_ref().map(|Extension(info)| info);
+    let mut fallback_target: Option<HlsFallbackTarget> = None;
     if let Some(parsed_id) = parse_media_id(&id) {
         match try_prepare_reusable_hls(
             &state,
             &auth,
-            &q,
+            &mut q,
             parsed_id,
             &media_source_id,
             &user_id_str,
+            &headers,
+            peer,
             method == Method::HEAD,
         )
         .await
@@ -214,16 +241,48 @@ pub(super) async fn hls_media_playlist(
                 )
                 .await;
             }
-            Ok(Some(ReusedPlaylist::Body(outcome))) => match outcome {
+            Ok(Some(ReusedPlaylist::Body {
+                outcome,
+                fallback_target: target,
+            })) => match outcome {
                 PlaylistOutcome::Ready(content) => {
                     return hls_playlist_ok_response(&content, &auth, q.media_source_id.as_deref());
                 }
                 PlaylistOutcome::NotReady => return playlist_not_ready(),
-                PlaylistOutcome::HardwareFailed => force_software_fallback = true,
+                PlaylistOutcome::Failed(reason) => {
+                    return ApiError::TranscodeError(reason).into_response();
+                }
+                PlaylistOutcome::HardwareFailed => fallback_target = Some(target),
             },
         }
     }
 
+    start_or_preview_hls_playlist(
+        method,
+        &state,
+        &auth,
+        &id,
+        q,
+        media_source_id,
+        &headers,
+        peer,
+        fallback_target,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_or_preview_hls_playlist(
+    method: Method,
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    mut q: StreamQuery,
+    media_source_id: Option<String>,
+    headers: &HeaderMap,
+    peer: Option<&ConnectInfo<SocketAddr>>,
+    fallback_target: Option<HlsFallbackTarget>,
+) -> Response {
     let access_epoch = state
         .catalog_access()
         .authorization
@@ -231,8 +290,8 @@ pub(super) async fn hls_media_playlist(
     let catalog_epoch = state.media_cache.media_read_cache_epoch();
     let (item_id, row, permissions) = match resolve_streaming_item(
         state.catalog_access(),
-        &auth,
-        &id,
+        auth,
+        id,
         q.media_source_id.as_deref(),
         MediaSourceProjection::Tracks,
     )
@@ -245,34 +304,35 @@ pub(super) async fn hls_media_playlist(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
+    if let Err(error) = validate_transcode_source_path(&row, &path) {
+        return ApiError::from(error).into_response();
+    }
+    let path = if row.remote() {
+        path
+    } else {
+        match state.delivery.authorize_local_media_path(&row, &path).await {
+            Ok(verified) => verified.to_string_lossy().into_owned(),
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    };
+    let remote_cap =
+        match resolve_streaming_remote_bitrate_cap(state, &permissions, headers, peer).await {
+            Ok(cap) => cap,
+            Err(error) => return error.into_response(),
+        };
+    clamp_query_bitrates(&mut q, remote_cap);
 
     let HlsPlayback {
         session_id,
         device_id,
         video_codec,
         audio_codec,
-    } = hls_playback(&q, &auth, item_id);
-    if let Some(response) = transcode_policy_denial(
-        &permissions,
-        state.catalog_access(),
-        &auth,
-        &video_codec,
-        &audio_codec,
-    )
-    .await
-    {
-        return response;
-    }
-
-    if method == Method::HEAD
-        && let Err(error) = state
-            .execution
-            .check_owner(&session_id, auth.user_id, &device_id)
-    {
-        return ApiError::from(emby_app::AppError::from(error)).into_response();
-    }
+    } = match hls_playback(&q, auth, item_id) {
+        Ok(playback) => playback,
+        Err(error) => return error.into_response(),
+    };
     let params = match build_transcode_params(
-        &state,
+        state,
         &row,
         path,
         &q,
@@ -287,6 +347,15 @@ pub(super) async fn hls_media_playlist(
         Ok(params) => params,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let plan = PlaybackPlan::new(&params, PlaybackOutput::Hls);
+    if let Some(response) =
+        transcode_plan_policy_denial(&permissions, state.catalog_access(), auth, &plan).await
+    {
+        return response;
+    }
+    if exceeds_remote_copy_bitrate(&row, &plan, remote_cap) {
+        return remote_bitrate_forbidden_response();
+    }
 
     let target = StreamTarget {
         session_id,
@@ -295,17 +364,24 @@ pub(super) async fn hls_media_playlist(
         user_id: auth.user_id,
     };
     if method == Method::HEAD {
+        if let Err(error) =
+            state
+                .execution
+                .check_owner(&target.session_id, auth.user_id, &target.device_id)
+        {
+            return ApiError::from(emby_app::AppError::from(error)).into_response();
+        }
         let existing_playlist = state.execution.preview(&target, &params);
         return hls_playlist_head_ok_response(
             existing_playlist.as_deref(),
-            &auth,
+            auth,
             q.media_source_id.as_deref(),
         )
         .await;
     }
 
     let permit = match state.delivery.reserve_stream(
-        &auth,
+        auth,
         &permissions,
         item_id,
         q.play_session_id.as_deref(),
@@ -314,7 +390,7 @@ pub(super) async fn hls_media_playlist(
         Err(error) => return ApiError::from(error).into_response(),
     };
     let request_meta = emby_core::hls::HlsRequestMetadata {
-        requested_item_id: parse_media_id(&id).unwrap_or(item_id).to_string(),
+        requested_item_id: parse_media_id(id).unwrap_or(item_id).to_string(),
         media_source_id,
         access_epoch,
         catalog_epoch,
@@ -322,13 +398,13 @@ pub(super) async fn hls_media_playlist(
 
     let result = state
         .execution
-        .playlist(target, params, request_meta, force_software_fallback)
+        .playlist(target, params, request_meta, fallback_target)
         .await;
     playback_response(
         permit,
         playlist_response(
             result.map_err(Into::into),
-            &auth,
+            auth,
             q.media_source_id.as_deref(),
         ),
     )

@@ -53,6 +53,29 @@ impl ManualProbePort for ManualProbe {
     }
 }
 impl ManualProbe {
+    async fn clouddrive_for_isolation(
+        &self,
+    ) -> AppResult<Option<Arc<emby_clouddrive::CloudDriveService>>> {
+        let Some(raw) =
+            emby_db::repo::settings::get(&self.db, emby_clouddrive::CLOUDDRIVE_SETTING_KEY).await?
+        else {
+            return Ok(None);
+        };
+        match emby_clouddrive::CloudDriveConfig::parse_persisted(Some(&raw)) {
+            Ok(cfg) if cfg.is_configured() => {
+                Ok(Some(emby_clouddrive::CloudDriveService::new(cfg)))
+            }
+            Ok(_) => Ok(None),
+            // Malformed persisted CloudDrive config fails closed into subprocess isolation.
+            Err(_) => Ok(Some(emby_clouddrive::CloudDriveService::new(
+                emby_clouddrive::CloudDriveConfig {
+                    cloud_drive_url: "http://127.0.0.1:1".into(),
+                    ..Default::default()
+                },
+            ))),
+        }
+    }
+
     async fn refresh_item_media_info(
         &self,
         row: &emby_db::models::MediaItemRow,
@@ -65,9 +88,31 @@ impl ManualProbe {
         let Some(source) = media_source_for_probe(row).await? else {
             return Ok(false);
         };
+        let cloud = if source.is_remote() {
+            None
+        } else {
+            self.clouddrive_for_isolation().await?
+        };
+        let is_local_strm = !source.is_remote()
+            && (row.strm_target().is_some()
+                || row
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p))));
+        if is_local_strm {
+            crate::delivery::authorize_local_media_target(
+                &self.db,
+                cloud.as_deref(),
+                None,
+                row.library_id,
+                true,
+                &source.as_ffmpeg_input(),
+            )
+            .await?;
+        }
 
-        let Some(resolved) =
-            crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+        let Some(resolved) = crate::media_probe::resolve_media_probe_with_cloud(
+            crate::media_probe::MediaProbeRequest {
                 content: (row.id, row.content_revision),
                 intent: if options.force_reprobe {
                     crate::media_probe::ProbeIntent::ForceRefresh
@@ -89,8 +134,10 @@ impl ManualProbe {
                 known_sibling_sidecar: None,
                 check_central_sidecar: true,
                 known_local_file_size: None,
-            })
-            .await?
+            },
+            cloud.as_deref(),
+        )
+        .await?
         else {
             return Ok(false);
         };

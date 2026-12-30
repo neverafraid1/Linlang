@@ -222,8 +222,9 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
             source.run_time_ticks,
             audio_index(source, query.audio_stream_index),
             None,
-            true,
-            true,
+            "h264",
+            "aac",
+            query.max_streaming_bitrate,
         )
     };
     let url = url_for(&source);
@@ -248,8 +249,9 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         None,
         Some(2),
         Some(-1),
-        true,
-        true,
+        "h264",
+        "aac",
+        None,
     );
     assert!(!disabled_sub_url.contains("SubtitleStreamIndex="));
 
@@ -266,8 +268,9 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         Some(100_000_000),
         None,
         None,
-        true,
-        true,
+        "h264",
+        "aac",
+        None,
     );
     assert!(!clamped_start_url.contains("StartTimeTicks="));
 
@@ -284,8 +287,9 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         Some(100_000_000),
         None,
         None,
-        true,
-        true,
+        "h264",
+        "aac",
+        None,
     );
     assert!(valid_start_url.contains("StartTimeTicks=50000000"));
 }
@@ -305,6 +309,8 @@ fn playback_urls_are_derived_from_this_request() {
         allow_transcoding: true,
         video_transcoding_allowed: true,
         audio_transcoding_allowed: true,
+        remuxing_allowed: true,
+        effective_max_bitrate: None,
     };
     let mut source = MediaSourceInfo {
         direct_stream_url: Some("/obsolete".into()),
@@ -332,4 +338,143 @@ fn playback_urls_are_derived_from_this_request() {
     assert_eq!(value["ItemId"], "1");
     assert_eq!(value["ReadAtNativeFramerate"], false);
     assert!(value.get("VideoType").is_none());
+}
+
+#[test]
+fn device_profile_selects_direct_play_audio_only_transcode_or_full_transcode() {
+    let browser_profile = PlaybackDeviceProfileInfo {
+        max_streaming_bitrate: None,
+        direct_play_profiles: vec![DirectPlayProfile {
+            media_type: Some("Video".into()),
+            containers: vec!["mp4".into(), "webm".into()],
+            video_codecs: vec!["h264".into(), "vp9".into()],
+            audio_codecs: vec!["aac".into(), "opus".into()],
+        }],
+    };
+    let make_source =
+        |container: &str, vcodec: &str, acodec: &str, total_br: i32, video_br: i32| {
+            MediaSourceInfo {
+                container: Some(container.into()),
+                bitrate: Some(total_br),
+                supports_direct_play: true,
+                supports_direct_stream: true,
+                supports_transcoding: true,
+                media_streams: vec![
+                    MediaStream {
+                        stream_type: Some(MediaStreamType::Video),
+                        index: 0,
+                        codec: Some(vcodec.into()),
+                        bit_rate: Some(video_br),
+                        ..Default::default()
+                    },
+                    MediaStream {
+                        stream_type: Some(MediaStreamType::Audio),
+                        index: 1,
+                        codec: Some(acodec.into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }
+        };
+
+    // 1. Browser playing H.264 + DTS MKV -> audio-only transcode (VideoCodec=copy&AudioCodec=aac).
+    let query = PlaybackInfoQuery {
+        device_profile: Some(browser_profile.clone()),
+        ..Default::default()
+    };
+    let ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "10",
+        play_session_id: "ps",
+        device_id: "browser",
+        token: "tok",
+        query: &query,
+        enable_subtitle_extraction: false,
+        allow_direct_play: true,
+        allow_direct_stream: true,
+        allow_transcoding: true,
+        video_transcoding_allowed: false,
+        audio_transcoding_allowed: true,
+        remuxing_allowed: true,
+        effective_max_bitrate: None,
+    };
+    let mut h264_dts = make_source("mkv", "h264", "dts", 6_000_000, 4_500_000);
+    configure_media_source_for_playback(
+        &mut h264_dts,
+        &ctx,
+        false,
+        emby_playback::track_selection::SelectedTracks {
+            audio_index: Some(1),
+            subtitle_index: None,
+        },
+    );
+    assert!(!h264_dts.supports_direct_play);
+    assert!(!h264_dts.supports_direct_stream);
+    assert!(h264_dts.supports_transcoding);
+    let url = h264_dts.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=copy"), "{url}");
+    assert!(url.contains("AudioCodec=aac"), "{url}");
+
+    // 2. Empty DirectPlayProfiles list must NOT be treated as "supports nothing".
+    let empty_profile_query = PlaybackInfoQuery {
+        device_profile: Some(PlaybackDeviceProfileInfo::default()),
+        ..Default::default()
+    };
+    let empty_ctx = PlaybackSourceConfigContext {
+        query: &empty_profile_query,
+        ..ctx
+    };
+    let mut direct_ok = make_source("mkv", "hevc", "dts", 6_000_000, 4_500_000);
+    configure_media_source_for_playback(
+        &mut direct_ok,
+        &empty_ctx,
+        false,
+        emby_playback::track_selection::SelectedTracks {
+            audio_index: Some(1),
+            subtitle_index: None,
+        },
+    );
+    assert!(direct_ok.supports_direct_play);
+    assert!(direct_ok.supports_direct_stream);
+
+    // 3. Exceeding max bitrate with EnableVideoPlaybackTranscoding=false MUST disallow
+    //    the stream instead of advertising VideoCodec=copy.
+    let limited_ctx = PlaybackSourceConfigContext {
+        video_transcoding_allowed: false,
+        effective_max_bitrate: Some(4_000_000),
+        ..empty_ctx
+    };
+    let mut over_budget = make_source("mp4", "h264", "aac", 12_000_000, 11_000_000);
+    let plan = configure_media_source_for_playback(
+        &mut over_budget,
+        &limited_ctx,
+        false,
+        emby_playback::track_selection::SelectedTracks {
+            audio_index: Some(1),
+            subtitle_index: None,
+        },
+    );
+    assert!(!over_budget.supports_direct_play);
+    assert!(!over_budget.supports_direct_stream);
+    assert!(!over_budget.supports_transcoding);
+    assert!(over_budget.transcoding_url.is_none());
+    assert!(plan.blocked_by_rate_limit);
+
+    // 4. Remote bitrate cap picks min positive across client, user, and server limits.
+    assert_eq!(
+        effective_max_bitrate(Some(10_000_000), false, 4_000_000, 2_000_000),
+        Some(10_000_000)
+    );
+    assert_eq!(
+        effective_max_bitrate(Some(10_000_000), true, 4_000_000, 6_000_000),
+        Some(4_000_000)
+    );
+    assert_eq!(
+        effective_max_bitrate(None, true, 0, 3_000_000),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        effective_max_bitrate(Some(2_000_000), true, 4_000_000, 3_000_000),
+        Some(2_000_000)
+    );
 }

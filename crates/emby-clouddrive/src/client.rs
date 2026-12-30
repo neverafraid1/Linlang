@@ -38,10 +38,15 @@ struct CachedJwt {
 
 #[derive(Default)]
 struct MountCacheState {
-    /// Last-known-good mount points and when they were last refreshed.
-    /// Preserved across transient RPC failures so FUSE/path protections and
-    /// monitor events never drop back to an empty mount table.
-    last_good: Option<(Vec<MountPoint>, Instant)>,
+    /// Last-known-good mount points for this client's connection identity.
+    /// Preserved across transient RPC failures and monitor reconnects so
+    /// FUSE/path protections and monitor events never drop back to an empty
+    /// or unknown mount table.
+    last_good: Option<Vec<MountPoint>>,
+    /// Expiration timestamp for freshness. Clearing `fresh_until` via
+    /// [`CloudDriveClient::mark_mount_cache_stale`] forces a refresh without
+    /// erasing `last_good`.
+    fresh_until: Option<Instant>,
     /// Most recent refresh failure and timestamp used for error-retry cooldown.
     last_failure: Option<(GrpcStatus, String, Instant)>,
 }
@@ -87,13 +92,41 @@ impl CloudDriveClient {
         *self.mount_cache.write().await = MountCacheState::default();
     }
 
+    /// Expire cached freshness so the next mount lookup refreshes from
+    /// CloudDrive2 while preserving `last_good` across transient reconnects
+    /// for the same connection identity.
+    pub async fn mark_mount_cache_stale(&self) {
+        let mut cache = self.mount_cache.write().await;
+        cache.fresh_until = None;
+        cache.last_failure = None;
+    }
+
     pub async fn last_known_good_mounts(&self) -> Option<Vec<MountPoint>> {
-        self.mount_cache
-            .read()
-            .await
-            .last_good
-            .as_ref()
-            .map(|(mounts, _)| mounts.clone())
+        self.mount_cache.read().await.last_good.clone()
+    }
+
+    /// Local server path prefixes known to be backed by CloudDrive2 mounts
+    /// (override targets + cached active mount prefixes), without performing
+    /// any network I/O on the file-delivery hot path.
+    pub async fn authorized_mount_roots(&self) -> Vec<String> {
+        let mut roots = Vec::new();
+        for rule in &self.overrides {
+            if !rule.to.is_empty() && !roots.contains(&rule.to) {
+                roots.push(rule.to.clone());
+            }
+        }
+        if let Some(mounts) = self.last_known_good_mounts().await {
+            for mount in mounts {
+                if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
+                    continue;
+                }
+                let mapped = apply_prefix_overrides(&mount.mount_path, &self.overrides);
+                if !mapped.is_empty() && !roots.contains(&mapped) {
+                    roots.push(mapped);
+                }
+            }
+        }
+        roots
     }
 
     /// Conditionally clear the cached password-minted JWT when a streaming or
@@ -241,7 +274,7 @@ impl CloudDriveClient {
                 .await
                 .last_good
                 .as_ref()
-                .is_none_or(|(mounts, _)| self.matches_mount(path, mounts))
+                .is_none_or(|mounts| self.matches_mount(path, mounts))
     }
 
     pub(crate) async fn manages_path(&self, path: &str) -> bool {
@@ -315,15 +348,15 @@ impl CloudDriveClient {
 
     async fn read_mount_cache_state(&self) -> Option<Result<Vec<MountPoint>, GrpcWebError>> {
         let guard = self.mount_cache.read().await;
-        if let Some((mounts, fetched_at)) = guard.last_good.as_ref()
-            && fetched_at.elapsed() < self.mount_cache_ttl
+        if let (Some(mounts), Some(fresh_until)) = (guard.last_good.as_ref(), guard.fresh_until)
+            && Instant::now() < fresh_until
         {
             return Some(Ok(mounts.clone()));
         }
         if let Some((status, message, failed_at)) = guard.last_failure.as_ref()
             && failed_at.elapsed() < MOUNT_FAILURE_BACKOFF
         {
-            if let Some((stale_mounts, _)) = guard.last_good.as_ref() {
+            if let Some(stale_mounts) = guard.last_good.as_ref() {
                 return Some(Ok(stale_mounts.clone()));
             }
             return Some(Err(GrpcWebError::Grpc {
@@ -356,7 +389,8 @@ impl CloudDriveClient {
         match res {
             Ok(result) => {
                 let mut cache = self.mount_cache.write().await;
-                cache.last_good = Some((result.mount_points.clone(), Instant::now()));
+                cache.last_good = Some(result.mount_points.clone());
+                cache.fresh_until = Some(Instant::now() + self.mount_cache_ttl);
                 cache.last_failure = None;
                 Ok(result.mount_points)
             }
@@ -365,6 +399,7 @@ impl CloudDriveClient {
                 let transient = error.is_transient();
                 if !transient {
                     cache.last_good = None;
+                    cache.fresh_until = None;
                 }
                 let status = match &error {
                     GrpcWebError::Grpc { status, .. } => *status,
@@ -511,6 +546,33 @@ impl CloudDriveClient {
         info
     }
 
+    /// Cached non-admin capability summary: never forces a live fresh mount RPC
+    /// and never returns admin-only internal URLs or account names.
+    pub async fn get_info_cached(
+        &self,
+        plugin_version: &str,
+        server_kind: &str,
+    ) -> CloudDriveInfoDto {
+        let mut info = CloudDriveInfoDto {
+            plugin_version: plugin_version.to_string(),
+            server_kind: server_kind.to_string(),
+            ..Default::default()
+        };
+
+        match self.get_mount_points_cached().await {
+            Ok(mounts) => {
+                info.connected = true;
+                info.authenticated = true;
+                info.cloud_drive_version = format!("{} mount(s)", mounts.len());
+            }
+            Err(_) => {
+                info.error = Some("CloudDrive2 service is unavailable.".into());
+            }
+        }
+
+        info
+    }
+
     pub(crate) fn map_mounts(&self, mounts: Vec<MountPoint>) -> Vec<PathMapping> {
         mounts
             .into_iter()
@@ -541,6 +603,22 @@ impl CloudDriveClient {
         }
     }
 
+    pub async fn get_path_mappings_cached(&self) -> PathMappingsDto {
+        match self.get_mount_points_cached().await {
+            Ok(mounts) => PathMappingsDto {
+                mappings: self.map_mounts(mounts),
+                error: None,
+            },
+            Err(err) => {
+                let fallback = self.last_known_good_mounts().await.unwrap_or_default();
+                PathMappingsDto {
+                    mappings: self.map_mounts(fallback),
+                    error: Some(err.to_string()),
+                }
+            }
+        }
+    }
+
     pub async fn get_cloud_accounts(&self) -> CloudAccountsDto {
         let mounts = match self.get_mount_points_fresh().await {
             Ok(mounts) => mounts,
@@ -551,7 +629,23 @@ impl CloudDriveClient {
                 };
             }
         };
+        self.collect_cloud_accounts(mounts).await
+    }
 
+    pub async fn get_cloud_accounts_cached(&self) -> CloudAccountsDto {
+        let mounts = match self.get_mount_points_cached().await {
+            Ok(mounts) => mounts,
+            Err(err) => {
+                return CloudAccountsDto {
+                    clouds: Vec::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+        self.collect_cloud_accounts(mounts).await
+    }
+
+    async fn collect_cloud_accounts(&self, mounts: Vec<MountPoint>) -> CloudAccountsDto {
         let mut clouds = Vec::new();
         for mount in mounts {
             if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
@@ -659,9 +753,31 @@ impl CloudDriveClient {
         };
 
         // Shared longest-prefix resolution; if the caller passed a CloudDrive
-        // virtual path directly, fall back to its canonical form.
+        // virtual path directly, fall back to its canonical form (fail closed
+        // on empty or dot-segment traversal paths).
         let cloud_path = PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)
             .unwrap_or_else(|| PathFormat::canonical(path));
+        if cloud_path.is_empty() {
+            return NotifyFolderResultDto::failed("Invalid path.");
+        }
+
+        self.refresh_cloud_folder(cloud_path).await
+    }
+
+    /// Scoped folder refresh for non-admin callers: requires an active mounted
+    /// CloudDrive server path mapping and never accepts raw unmounted virtual
+    /// paths.
+    pub async fn notify_mounted_folder_changed(&self, path: &str) -> NotifyFolderResultDto {
+        let mounts = match self.get_mount_points_cached().await {
+            Ok(mounts) => mounts,
+            Err(err) => return NotifyFolderResultDto::failed(err.to_string()),
+        };
+
+        let Some(cloud_path) =
+            PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)
+        else {
+            return NotifyFolderResultDto::failed("No CloudDrive mount covers this path.");
+        };
 
         self.refresh_cloud_folder(cloud_path).await
     }
@@ -732,19 +848,21 @@ mod tests {
         assert!(client.isolate_probe("/unknown/a").await);
         assert!(client.isolate_probe("/media/a").await);
         assert!(client.manages_path("/media/a").await);
-        client.mount_cache.write().await.last_good = Some((vec![], Instant::now()));
+        {
+            let mut cache = client.mount_cache.write().await;
+            cache.last_good = Some(vec![]);
+            cache.fresh_until = Some(Instant::now() + DEFAULT_MOUNT_CACHE_TTL);
+        }
         assert!(!client.isolate_probe("/local/a").await);
         assert!(!client.manages_path("/local/a").await);
         *client.mount_cache.write().await = MountCacheState {
-            last_good: Some((
-                vec![MountPoint {
-                    mount_path: "/mnt/cd2".into(),
-                    source_dir: "/".into(),
-                    is_mounted: true,
-                    ..Default::default()
-                }],
-                Instant::now() - DEFAULT_MOUNT_CACHE_TTL,
-            )),
+            last_good: Some(vec![MountPoint {
+                mount_path: "/mnt/cd2".into(),
+                source_dir: "/".into(),
+                is_mounted: true,
+                ..Default::default()
+            }]),
+            fresh_until: None,
             last_failure: Some((GrpcStatus::Unavailable, "offline".into(), Instant::now())),
         };
         assert!(client.isolate_probe("/mnt/cd2/a").await);
@@ -1061,14 +1179,7 @@ mod tests {
         assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
 
         // Let TTL expire, then simulate a transient CloudDrive2 outage during concurrent refreshes.
-        client
-            .mount_cache
-            .write()
-            .await
-            .last_good
-            .as_mut()
-            .unwrap()
-            .1 -= client.mount_cache_ttl;
+        client.mount_cache.write().await.fresh_until = None;
         state
             .get_mount_points_fail_count
             .store(10, Ordering::SeqCst);
@@ -1158,6 +1269,50 @@ mod tests {
             accounts.clouds[0].server_path, "/115(10001)",
             "root override must not produce corrupted UNC double-slash path"
         );
+    }
+
+    #[tokio::test]
+    async fn mark_mount_cache_stale_preserves_last_good_while_forcing_refresh_and_scoped_notify_rejects_raw_virtual_paths()
+     {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", "/")];
+        let server = MockServer::start(state.clone()).await;
+
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(client.get_mount_points_cached().await.unwrap().len(), 1);
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
+
+        // Marking stale must NOT erase last_good so local non-CD2 paths remain
+        // unclassified as CD2 during transient reconnects.
+        client.mark_mount_cache_stale().await;
+        assert!(client.last_known_good_mounts().await.is_some());
+        assert!(!client.isolate_probe("/local/movie.mkv").await);
+        assert!(client.isolate_probe("/media/115/movie.mkv").await);
+
+        // Next cached read refreshes mounts from CD2.
+        assert_eq!(client.get_mount_points_cached().await.unwrap().len(), 1);
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 2);
+
+        // Scoped notify rejects raw unmounted virtual paths and dot-segment escapes.
+        let raw_virtual = client.notify_mounted_folder_changed("/115/Private").await;
+        assert!(!raw_virtual.refreshed && raw_virtual.error.is_some());
+        let traversal = client.notify_mounted_folder_changed("/media/../etc").await;
+        assert!(!traversal.refreshed && traversal.error.is_some());
+        assert!(state.force_refreshed_folders.lock().unwrap().is_empty());
+
+        // Valid mounted path refreshes cleanly.
+        let mounted = client
+            .notify_mounted_folder_changed("/media/115/Movies")
+            .await;
+        assert!(mounted.refreshed, "{mounted:?}");
+        assert_eq!(mounted.cloud_path.as_deref(), Some("/115/Movies"));
     }
 
     #[tokio::test]

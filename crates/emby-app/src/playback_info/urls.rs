@@ -84,8 +84,9 @@ pub(super) fn build_transcoding_url(
     source_run_time_ticks: Option<i64>,
     resolved_audio_index: Option<i32>,
     resolved_subtitle_index: Option<i32>,
-    video_transcoding_allowed: bool,
-    audio_transcoding_allowed: bool,
+    video_codec: &str,
+    audio_codec: &str,
+    effective_max_bitrate: Option<i64>,
 ) -> String {
     let mut params = Vec::with_capacity(10);
     if !device_id.is_empty() && device_id != "unknown" {
@@ -99,22 +100,8 @@ pub(super) fn build_transcoding_url(
         "PlaySessionId={}",
         urlencoding::encode(play_session_id)
     ));
-    params.push(format!(
-        "VideoCodec={}",
-        if video_transcoding_allowed {
-            "h264"
-        } else {
-            "copy"
-        }
-    ));
-    params.push(format!(
-        "AudioCodec={}",
-        if audio_transcoding_allowed {
-            "aac"
-        } else {
-            "copy"
-        }
-    ));
+    params.push(format!("VideoCodec={video_codec}"));
+    params.push(format!("AudioCodec={audio_codec}"));
     if let Some(audio_index) = resolved_audio_index {
         params.push(format!("AudioStreamIndex={audio_index}"));
     }
@@ -127,7 +114,7 @@ pub(super) fn build_transcoding_url(
     {
         params.push(format!("StartTimeTicks={start_ticks}"));
     }
-    if let Some(max_bitrate) = q.max_streaming_bitrate.filter(|&br| br > 0) {
+    if let Some(max_bitrate) = effective_max_bitrate.filter(|&br| br > 0) {
         params.push(format!("VideoBitRate={max_bitrate}"));
     }
     if !token.is_empty() {

@@ -9,8 +9,10 @@ pub struct HlsRequestMetadata {
     pub catalog_epoch: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaylistOutcome {
     Ready(String),
     HardwareFailed,
+    Failed(String),
     NotReady,
 }

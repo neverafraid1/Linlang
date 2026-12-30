@@ -5,7 +5,7 @@ pub(super) fn build_hls_master_playlist(
     auth: &AuthenticatedUser,
     video_transcoding_enabled: bool,
     q: &StreamQuery,
-) -> String {
+) -> ApiResult<String> {
     let video = selected_stream(&row.media_streams, "Video", q.video_stream_index);
     let bandwidth = q
         .video_bit_rate
@@ -21,22 +21,22 @@ pub(super) fn build_hls_master_playlist(
         Default::default()
     };
 
-    let media_url = hls_media_playlist_url(q, auth, row.id);
-    format!(
+    let media_url = hls_media_playlist_url(q, auth, row.id)?;
+    Ok(format!(
         "#EXTM3U\n\
          #EXT-X-VERSION:3\n\
          #EXT-X-INDEPENDENT-SEGMENTS\n\
          #EXT-X-STREAM-INF:BANDWIDTH={bandwidth},AVERAGE-BANDWIDTH={average_bandwidth}{direct_stream_attributes},RESOLUTION={width}x{height},FRAME-RATE={frame_rate:.3}\n\
          {media_url}\n"
-    )
+    ))
 }
 
 pub(super) fn hls_media_playlist_url(
     q: &StreamQuery,
     auth: &AuthenticatedUser,
     item_id: i64,
-) -> String {
-    let playback = hls_playback(q, auth, item_id);
+) -> ApiResult<String> {
+    let playback = hls_playback(q, auth, item_id)?;
     let mut query_parts = vec![
         format!("api_key={}", query_token(auth)),
         "SegmentContainer=ts".to_string(),
@@ -45,17 +45,32 @@ pub(super) fn hls_media_playlist_url(
             urlencoding::encode(&playback.session_id)
         ),
     ];
-    if let Some(value) = q.device_id.as_deref().filter(|v| !v.is_empty()) {
-        query_parts.push(format!("DeviceId={}", urlencoding::encode(value)));
+    if !playback.device_id.is_empty() && playback.device_id != "unknown" {
+        query_parts.push(format!(
+            "DeviceId={}",
+            urlencoding::encode(&playback.device_id)
+        ));
     }
     if let Some(value) = q.media_source_id.as_deref().filter(|v| !v.is_empty()) {
         query_parts.push(format!("MediaSourceId={}", urlencoding::encode(value)));
     }
-    if let Some(value) = q.video_codec.as_deref().filter(|v| !v.is_empty()) {
-        query_parts.push(format!("VideoCodec={}", urlencoding::encode(value)));
+    if q.video_codec
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        query_parts.push(format!(
+            "VideoCodec={}",
+            urlencoding::encode(&playback.video_codec)
+        ));
     }
-    if let Some(value) = q.audio_codec.as_deref().filter(|v| !v.is_empty()) {
-        query_parts.push(format!("AudioCodec={}", urlencoding::encode(value)));
+    if q.audio_codec
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        query_parts.push(format!(
+            "AudioCodec={}",
+            urlencoding::encode(&playback.audio_codec)
+        ));
     }
     if let Some(v) = q.video_stream_index {
         query_parts.push(format!("VideoStreamIndex={v}"));
@@ -89,7 +104,7 @@ pub(super) fn hls_media_playlist_url(
     }
     query_parts.push(format!("VttTimestampMap={}", q.timing.hls_clock().mpegts));
 
-    format!("main.m3u8?{}", query_parts.join("&"))
+    Ok(format!("main.m3u8?{}", query_parts.join("&")))
 }
 
 // FFmpeg maps an explicit index by its absolute stream number, not its

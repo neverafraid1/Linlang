@@ -95,16 +95,18 @@ async fn cancel_terminates_the_tracked_child() {
         .kill_on_drop(true);
     let child = command.spawn().unwrap();
 
-    let (_, mut exit) = manager.track_child(
+    let (_, mut outcome) = manager.track_child(
         child,
-        test_task("cancel-test"),
         None,
+        "test",
+        test_task("cancel-test"),
         None,
         None,
         manager.acquire_transcode_slot().unwrap(),
     );
     assert!(manager.cancel("cancel-test"));
-    assert!(exit.wait_for(|done| *done).await.is_ok());
+    assert!(outcome.wait_for(ProcessOutcome::is_finished).await.is_ok());
+    assert_eq!(*outcome.borrow(), ProcessOutcome::Cancelled);
     assert!(!manager.active_tasks.contains_key("cancel-test"));
     assert!(!manager.cancel("cancel-test"));
 }
@@ -119,17 +121,24 @@ async fn immediately_exiting_child_does_not_leave_a_stale_task() {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let child = command.spawn().unwrap();
-    let (exit_tx, mut exit_rx) = watch::channel(false);
+    let (outcome_tx, mut outcome_rx) = watch::channel(ProcessOutcome::Running);
 
     manager.track_child(
         child,
+        None,
+        "test",
         test_task("short-test"),
         None,
-        Some(exit_tx),
-        None,
+        Some(outcome_tx),
         manager.acquire_transcode_slot().unwrap(),
     );
-    assert!(exit_rx.wait_for(|exited| *exited).await.is_ok());
+    assert!(
+        outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    assert_eq!(*outcome_rx.borrow(), ProcessOutcome::Succeeded);
     assert!(!manager.active_tasks.contains_key("short-test"));
 }
 
@@ -309,11 +318,12 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
         "user-a".into(),
         request_meta.clone(),
     );
+    let generation = Uuid::new_v4();
     manager.hls_outputs.insert(
         storage_id.clone(),
         HlsOutputInfo {
             session_id: "session-a".into(),
-            generation: Uuid::new_v4(),
+            generation,
             access: Arc::clone(&access),
             output_dir: output_dir.clone(),
             last_access_unix: Arc::new(AtomicI64::new(0)),
@@ -322,17 +332,17 @@ async fn matching_hls_playlist_reuses_the_existing_process_output() {
             plan: test_plan(false),
         },
     );
-    let (exit_tx, _) = watch::channel(false);
+    let (outcome_tx, _) = watch::channel(ProcessOutcome::Running);
     manager.hls_sessions.insert(
         "session-a".into(),
         HlsSessionInfo {
             storage_id,
+            generation,
             access,
             params: params.clone(),
             fell_back_to_software: false,
             playlist_path: playlist_path.clone(),
-            exit_tx,
-            exit_failed: Arc::new(AtomicBool::new(false)),
+            outcome_tx,
         },
     );
 
@@ -541,11 +551,12 @@ async fn reaper_cancels_active_hls_after_segment_inactivity() {
         },
     );
     let sessions = DashMap::new();
-    let (exit_tx, _) = watch::channel(false);
+    let (outcome_tx, _) = watch::channel(ProcessOutcome::Running);
     sessions.insert(
         "idle-session".into(),
         HlsSessionInfo {
             storage_id: storage_id.clone(),
+            generation,
             access: HlsAccessContext::new(
                 "device-a".into(),
                 "item-a".into(),
@@ -555,19 +566,18 @@ async fn reaper_cancels_active_hls_after_segment_inactivity() {
             params: TranscodeParams::default(),
             fell_back_to_software: false,
             playlist_path: root.join("playlist.m3u8"),
-            exit_tx,
-            exit_failed: Arc::new(AtomicBool::new(false)),
+            outcome_tx,
         },
     );
     let controls = DashMap::new();
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (_exit_tx, exit_rx) = watch::channel(true);
+    let (_outcome_tx, outcome_rx) = watch::channel(ProcessOutcome::Succeeded);
     controls.insert(
         "idle-session".into(),
         ProcessControl {
             generation,
             cancel_tx,
-            exit_rx,
+            outcome_rx,
         },
     );
 
@@ -610,7 +620,12 @@ async fn completed_hls_output(
         )
         .await
         .unwrap();
-    assert!(hls.exit_rx.wait_for(|exited| *exited).await.is_ok());
+    assert!(
+        hls.outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
     let dir = hls.playlist_path.parent().unwrap();
     assert!(tokio::fs::try_exists(dir).await.unwrap());
     let storage_id = manager

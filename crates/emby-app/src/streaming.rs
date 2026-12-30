@@ -7,14 +7,36 @@ mod segments;
 use crate::runtime::RuntimeConfigStore;
 use emby_media::{
     MediaError, MediaResult,
-    command::TranscodeParams,
     transcode::{HlsRequestMetadata, HlsSessionHandle, PlaylistOutcome, TranscodeManager},
 };
+pub use emby_media::{
+    command::TranscodeParams,
+    playback::plan::{Output as PlaybackOutput, PlaybackPlan, TrackInventory},
+    transcode::HlsFallbackTarget,
+};
 pub use params::{
-    ReusedPlaylist, StreamQuery, StreamState, StreamTiming, bitrate_kbps, build_transcode_params,
+    ReusableHlsSession, ReusedPlaylist, StreamQuery, StreamState, StreamTiming, bitrate_kbps,
+    build_transcode_params, clamp_query_bitrates, exceeds_remote_copy_bitrate,
+    resolve_allowed_audio_codec, resolve_allowed_progressive_container,
+    resolve_allowed_video_codec, source_bitrate_bps, validate_and_normalize_stream_query,
+    validate_transcode_source_path,
 };
 pub use segments::{HlsSegments, SegmentLookup};
 use std::sync::Arc;
+
+/// Derive transcode/remux feature enforcement directly from the effective
+/// `PlaybackPlan` so audio-only, video-only, and remux sessions agree across
+/// HLS playlists, progressive streams, and segment revalidation.
+pub fn denied_plan_feature(
+    permissions: &emby_catalog::access::MediaPermissions,
+    plan: &PlaybackPlan,
+) -> Option<(&'static str, &'static str)> {
+    denied_transcode_feature(
+        permissions,
+        plan.requires_video_transcoding(),
+        plan.requires_audio_transcoding(),
+    )
+}
 /// The playlist, progressive stream and retained segments must agree on
 /// which encoder or remux operation is permitted.
 pub fn denied_transcode_feature(
@@ -98,17 +120,21 @@ impl StreamExecution {
         self.transcode_manager
             .try_reuse_hls_session(session_id, device_id, user_id, meta, params)
     }
-    pub async fn configured_hardware_acceleration(
+    pub async fn configured_hardware_selection(
         &self,
         video_codec: &str,
-    ) -> Option<emby_media::hardware::HardwareAcceleration> {
+    ) -> Option<emby_media::hardware::HardwareSelection> {
         if !matches!(video_codec, "h264" | "hevc" | "av1") {
             return None;
         }
 
         self.transcode_manager
-            .hardware_backend_for_codec(video_codec)
+            .hardware_selection_for_codec(video_codec)
             .await
+    }
+
+    pub async fn global_remote_bitrate_limit(&self) -> u64 {
+        self.runtime_config.read().await.remote_client_bitrate_limit
     }
 
     pub fn check_owner(
@@ -170,7 +196,7 @@ impl StreamExecution {
         target: StreamTarget,
         params: TranscodeParams,
         meta: HlsRequestMetadata,
-        force_software: bool,
+        fallback_target: Option<HlsFallbackTarget>,
     ) -> emby_media::MediaResult<PlaylistOutcome> {
         let StreamTarget {
             session_id,
@@ -178,16 +204,17 @@ impl StreamExecution {
             item_id,
             user_id,
         } = target;
-        if force_software {
+        if let Some(expected) = fallback_target {
             let handle = self
                 .transcode_manager
-                .start_hls_software_fallback(
+                .start_hls_software_fallback_for(
                     params,
                     session_id,
                     device_id,
                     item_id.to_string(),
                     user_id.to_string(),
                     meta,
+                    expected,
                 )
                 .await?;
             return Ok(handle.playlist(false).await);

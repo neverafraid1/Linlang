@@ -77,10 +77,10 @@ fn master_refreshes_and_direct_media_requests_share_the_same_session() {
              &StartTimeTicks=300000000&VttTimestampMap=112500",
     )
     .unwrap();
-    let expected = hls_playback(&direct, &auth, 42).session_id;
+    let expected = hls_playback(&direct, &auth, 42).unwrap().session_id;
     assert!(expected.starts_with("implicit-"));
     for _ in 0..2 {
-        let url = hls_media_playlist_url(&master, &auth, 42);
+        let url = hls_media_playlist_url(&master, &auth, 42).unwrap();
         let query = url.strip_prefix("main.m3u8?").unwrap();
         let mut media: StreamQuery = serde_urlencoded::from_str(query).unwrap();
         assert_eq!(media.play_session_id.take().unwrap(), expected);
@@ -88,9 +88,15 @@ fn master_refreshes_and_direct_media_requests_share_the_same_session() {
             media.timing.hls_clock(),
             HlsClock::new(Some(30.0), Some(112_500))
         );
-        assert_eq!(hls_playback(&media, &auth, 42).session_id, expected);
+        assert_eq!(
+            hls_playback(&media, &auth, 42).unwrap().session_id,
+            expected
+        );
         media.timing.vtt_timestamp_map = None;
-        assert_ne!(hls_playback(&media, &auth, 42).session_id, expected);
+        assert_ne!(
+            hls_playback(&media, &auth, 42).unwrap().session_id,
+            expected
+        );
     }
 }
 
@@ -104,8 +110,8 @@ fn direct_hls_refreshes_share_only_the_same_normalized_playback() {
             &auth,
             item,
             device,
-            &normalize_requested_video_codec(q.video_codec.as_deref(), "h264"),
-            &normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac"),
+            &normalize_requested_video_codec(q.video_codec.as_deref(), "h264").unwrap(),
+            &normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac").unwrap(),
         )
     };
     let first = key(1, "phone", "MediaSourceId=a&VideoCodec=AVC");
@@ -424,6 +430,7 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
                 ..Default::default()
             },
         )
+        .unwrap()
     };
     let primary = playlist(None, None);
     assert!(primary.contains(r#",VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L150.B0,mp4a.40.2""#));
@@ -440,25 +447,196 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
 #[test]
 fn ffmpeg_container_and_codec_normalization_handles_extensions_lists_and_casing() {
     assert_eq!(
-        normalize_requested_video_codec(Some("H264,HEVC"), "copy"),
+        normalize_requested_video_codec(Some("H264,HEVC"), "copy").unwrap(),
         "h264"
     );
     assert_eq!(
-        normalize_requested_video_codec(Some("avc,hevc"), "copy"),
+        normalize_requested_video_codec(Some("avc,hevc"), "copy").unwrap(),
         "h264"
     );
     assert_eq!(
-        normalize_requested_audio_codec(Some("opus,aac"), "copy"),
+        normalize_requested_audio_codec(Some("opus,aac"), "copy").unwrap(),
         "libopus"
     );
     assert_eq!(
-        normalize_requested_audio_codec(Some("Vorbis"), "copy"),
+        normalize_requested_audio_codec(Some("Vorbis"), "copy").unwrap(),
         "libvorbis"
     );
     assert_eq!(
-        normalize_requested_audio_codec(Some("AAC,MP3"), "copy"),
+        normalize_requested_audio_codec(Some("AAC,MP3"), "copy").unwrap(),
         "aac"
     );
+    assert!(normalize_requested_video_codec(Some("h264_nvenc"), "h264").is_err());
+    assert!(normalize_requested_audio_codec(Some("pcm_s16le"), "aac").is_err());
+    assert_eq!(validate_progressive_container(".MP4").unwrap(), "mp4");
+    assert!(validate_progressive_container("tee").is_err());
+}
+
+#[test]
+fn effective_stream_device_id_prefers_authenticated_device_and_falls_back_for_unknown_api_key() {
+    let session_auth = hls_auth();
+    assert_eq!(
+        effective_stream_device_id(&session_auth, Some("spoofed-device")),
+        "phone"
+    );
+    let spoofed_query: StreamQuery =
+        serde_urlencoded::from_str("DeviceId=spoofed-device&VideoCodec=h264").unwrap();
+    let url = hls_media_playlist_url(&spoofed_query, &session_auth, 42).unwrap();
+    assert!(url.contains("DeviceId=phone"), "url: {url}");
+    assert!(!url.contains("spoofed-device"), "url: {url}");
+
+    let api_key_auth = AuthenticatedUser {
+        is_api_key: true,
+        device_id: "unknown".into(),
+        ..session_auth
+    };
+    assert_eq!(
+        effective_stream_device_id(&api_key_auth, Some(" web-player ")),
+        "web-player"
+    );
+    let api_query: StreamQuery =
+        serde_urlencoded::from_str("DeviceId=web-player&VideoCodec=h264").unwrap();
+    let api_url = hls_media_playlist_url(&api_query, &api_key_auth, 42).unwrap();
+    assert!(api_url.contains("DeviceId=web-player"), "url: {api_url}");
+}
+
+#[test]
+fn stream_query_validation_normalizes_auto_indices_and_preserves_disabled_subtitle() {
+    let mut valid = StreamQuery {
+        video_stream_index: Some(-1),
+        audio_stream_index: Some(-1),
+        subtitle_stream_index: Some(-1),
+        max_width: Some(1920),
+        max_height: Some(1080),
+        video_bit_rate: Some(4_000_000),
+        audio_bit_rate: Some(128_000),
+        audio_channels: Some(2),
+        audio_sample_rate: Some(48_000),
+        ..Default::default()
+    };
+    validate_and_normalize_stream_query(&mut valid).unwrap();
+    assert_eq!(valid.video_stream_index, None);
+    assert_eq!(valid.audio_stream_index, None);
+    assert_eq!(
+        valid.subtitle_stream_index,
+        Some(-1),
+        "SubtitleStreamIndex=-1 means disabled and must be preserved"
+    );
+
+    for bad in [
+        StreamQuery {
+            video_stream_index: Some(-2),
+            ..Default::default()
+        },
+        StreamQuery {
+            audio_stream_index: Some(-2),
+            ..Default::default()
+        },
+        StreamQuery {
+            subtitle_stream_index: Some(-2),
+            ..Default::default()
+        },
+        StreamQuery {
+            max_width: Some(1),
+            ..Default::default()
+        },
+        StreamQuery {
+            max_height: Some(0),
+            ..Default::default()
+        },
+        StreamQuery {
+            video_bit_rate: Some(0),
+            ..Default::default()
+        },
+        StreamQuery {
+            audio_bit_rate: Some(0),
+            ..Default::default()
+        },
+        StreamQuery {
+            audio_channels: Some(0),
+            ..Default::default()
+        },
+        StreamQuery {
+            audio_channels: Some(64),
+            ..Default::default()
+        },
+        StreamQuery {
+            audio_sample_rate: Some(1_000),
+            ..Default::default()
+        },
+    ] {
+        let mut q = bad;
+        assert!(validate_and_normalize_stream_query(&mut q).is_err());
+    }
+
+    let bad_remote = emby_app::delivery::DeliverySource {
+        target: Some("ftp://evil.example/file.mkv".into()),
+        ..Default::default()
+    };
+    assert!(
+        validate_transcode_source_path(&bad_remote, "ftp://evil.example/file.mkv").is_err(),
+        "unsupported remote protocols must be rejected before spawning FFmpeg"
+    );
+    let ok_remote = emby_app::delivery::DeliverySource {
+        target: Some("https://cdn.example/video.mkv".into()),
+        ..Default::default()
+    };
+    assert!(validate_transcode_source_path(&ok_remote, "https://cdn.example/video.mkv").is_ok());
+}
+
+#[test]
+fn streaming_remote_bitrate_clamping_and_copy_limit_enforcement() {
+    let mut q = StreamQuery {
+        video_bit_rate: Some(12_000_000),
+        audio_bit_rate: Some(320_000),
+        ..Default::default()
+    };
+    clamp_query_bitrates(&mut q, Some(4_000_000));
+    assert_eq!(q.video_bit_rate, Some(4_000_000));
+    assert_eq!(q.audio_bit_rate, Some(320_000));
+
+    let mut q_unbounded = StreamQuery::default();
+    clamp_query_bitrates(&mut q_unbounded, Some(4_000_000));
+    assert_eq!(q_unbounded.video_bit_rate, Some(4_000_000));
+
+    let row = emby_app::delivery::DeliverySource {
+        media_sources: json!([{"Bitrate": 20_000_000u64}]),
+        ..Default::default()
+    };
+    assert_eq!(source_bitrate_bps(&row), Some(20_000_000));
+
+    let copy_plan = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            video_codec: Some("copy".into()),
+            audio_codec: Some("aac".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
+    assert!(exceeds_remote_copy_bitrate(
+        &row,
+        &copy_plan,
+        Some(4_000_000)
+    ));
+    assert!(!exceeds_remote_copy_bitrate(
+        &row,
+        &copy_plan,
+        Some(25_000_000)
+    ));
+
+    let encode_plan = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
+    assert!(!exceeds_remote_copy_bitrate(
+        &row,
+        &encode_plan,
+        Some(4_000_000)
+    ));
 }
 
 mod hls;

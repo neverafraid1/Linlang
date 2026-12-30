@@ -1,54 +1,248 @@
 //! CloudDrive administration and protocol projections.
-use crate::{AppError, AppResult};
+use crate::{AppError, AppResult, authentication::AuthenticatedUser};
+use dashmap::DashMap;
 use emby_clouddrive::{
     CLOUDDRIVE_SETTING_KEY, ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveConfig,
     CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
     PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
+    path::{PathFormat, join_canonical},
 };
 use emby_core::linlang_version;
 use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const EMBY_SERVER_KIND: &str = "Emby";
+const NON_ADMIN_NOTIFY_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_NOTIFY_COOLDOWN_ENTRIES: usize = 4096;
+
+/// Scoped authorization model for Emby-compatible `/CloudDrive/*` routes.
+///
+/// Administrators receive the full global CloudDrive view, while non-admin
+/// callers are strictly scoped to their visible physical library roots so
+/// official CD2 plugin workflows keep working without exposing unshared mounts,
+/// internal CD2 host URLs/accounts, or arbitrary virtual paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudDriveAccessScope {
+    Admin,
+    Scoped {
+        user_id: Uuid,
+        authorized_roots: Vec<String>,
+    },
+}
+
+impl CloudDriveAccessScope {
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    pub fn authorizes_path(&self, path: &str) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Scoped {
+                authorized_roots, ..
+            } => {
+                let canon = PathFormat::canonical(path);
+                if canon.is_empty() {
+                    return false;
+                }
+                authorized_roots
+                    .iter()
+                    .any(|root| PathFormat::is_under(&canon, root).is_some())
+            }
+        }
+    }
+
+    pub fn intersects_prefix(&self, prefix: &str) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Scoped {
+                authorized_roots, ..
+            } => {
+                let canon = PathFormat::canonical(prefix);
+                if canon.is_empty() {
+                    return false;
+                }
+                authorized_roots.iter().any(|root| {
+                    PathFormat::is_under(root, &canon).is_some()
+                        || PathFormat::is_under(&canon, root).is_some()
+                })
+            }
+        }
+    }
+}
+
+/// Outcome of a scoped `/CloudDrive/NotifyFolderChanged` request.
+#[derive(Debug)]
+pub enum NotifyFolderOutcome {
+    Completed(NotifyFolderResultDto),
+    RateLimited { retry_after_secs: u64 },
+}
+
 #[derive(Clone)]
 pub struct CloudDriveAdmin {
     jobs: crate::runtime::JobRuntime,
     pool: emby_db::PgPool,
-    service: std::sync::Arc<emby_clouddrive::CloudDriveService>,
+    authorization: emby_catalog::AuthorizationCache,
+    service: Arc<CloudDriveService>,
+    notify_cooldowns: Arc<DashMap<(Uuid, String), Instant>>,
 }
-const EMBY_SERVER_KIND: &str = "Emby";
 
 impl crate::runtime::ServiceFactory {
-    pub fn cloud_admin(&self, service: std::sync::Arc<CloudDriveService>) -> CloudDriveAdmin {
+    pub fn cloud_admin(&self, service: Arc<CloudDriveService>) -> CloudDriveAdmin {
         CloudDriveAdmin {
             jobs: self.jobs.clone(),
             pool: self.db.clone(),
+            authorization: self.authorization.clone(),
             service,
+            notify_cooldowns: Arc::new(DashMap::new()),
         }
     }
 }
+
 impl CloudDriveAdmin {
+    async fn access_scope(&self, auth: &AuthenticatedUser) -> AppResult<CloudDriveAccessScope> {
+        if auth.is_admin {
+            return Ok(CloudDriveAccessScope::Admin);
+        }
+        let service = emby_catalog::access::AccessService {
+            db: &self.pool,
+            authorization: &self.authorization,
+        };
+        let ctx = emby_catalog::access::UserAccessContext::load(service, auth.user_id).await?;
+        if ctx.is_admin {
+            return Ok(CloudDriveAccessScope::Admin);
+        }
+        let authorized_roots = if ctx.visible_library_ids.is_empty() {
+            Vec::new()
+        } else {
+            crate::library_helpers::physical_library_paths(
+                &self.pool,
+                Some(&ctx.visible_library_ids),
+            )
+            .await?
+            .into_iter()
+            .flat_map(|(_, paths)| paths)
+            .collect()
+        };
+        Ok(CloudDriveAccessScope::Scoped {
+            user_id: auth.user_id,
+            authorized_roots,
+        })
+    }
+
     pub async fn info(&self) -> CloudDriveInfoDto {
         self.service
             .get_info(linlang_version(), EMBY_SERVER_KIND)
             .await
     }
+
+    pub async fn info_for(&self, auth: &AuthenticatedUser) -> AppResult<CloudDriveInfoDto> {
+        if self.access_scope(auth).await?.is_admin() {
+            return Ok(self.info().await);
+        }
+        let dto = self
+            .service
+            .get_info_cached(linlang_version(), EMBY_SERVER_KIND)
+            .await;
+        Ok(redact_info_for_non_admin(
+            dto,
+            self.service.config().is_configured(),
+        ))
+    }
+
     pub async fn mappings(&self) -> PathMappingsResponse {
         mappings_response(self.service.get_path_mappings().await)
     }
+
+    pub async fn mappings_for(&self, auth: &AuthenticatedUser) -> AppResult<PathMappingsResponse> {
+        let scope = self.access_scope(auth).await?;
+        if scope.is_admin() {
+            return Ok(self.mappings().await);
+        }
+        let dto = self.service.get_path_mappings_cached().await;
+        Ok(mappings_response(scope_path_mappings(dto, &scope)))
+    }
+
     pub async fn accounts(&self) -> CloudAccountsDto {
         self.service.get_cloud_accounts().await
     }
+
+    pub async fn accounts_for(&self, auth: &AuthenticatedUser) -> AppResult<CloudAccountsDto> {
+        let scope = self.access_scope(auth).await?;
+        if scope.is_admin() {
+            return Ok(self.accounts().await);
+        }
+        let dto = self.service.get_cloud_accounts_cached().await;
+        Ok(scope_cloud_accounts(dto, &scope))
+    }
+
     pub async fn resolve(&self, path: &str) -> ResolveResultDto {
         self.service.resolve_path(path).await
     }
+
+    pub async fn resolve_for(
+        &self,
+        auth: &AuthenticatedUser,
+        path: &str,
+    ) -> AppResult<ResolveResultDto> {
+        let scope = self.access_scope(auth).await?;
+        if scope.is_admin() {
+            return Ok(self.resolve(path).await);
+        }
+        if !scope.authorizes_path(path) {
+            return Err(AppError::Forbidden(
+                "Path is outside your authorized libraries".into(),
+            ));
+        }
+        Ok(redact_resolve_for_non_admin(
+            self.service.resolve_path(path).await,
+        ))
+    }
+
     pub fn monitor(&self, admin: bool) -> ChangeMonitorStatusDto {
         redact_monitor_status(self.service.monitor_status(), admin)
     }
+
     pub fn prefetch(&self, admin: bool) -> PrefetchStatusDto {
         redact_prefetch_status(self.service.prefetch_status(), admin)
     }
+
     pub async fn notify(&self, path: &str) -> NotifyFolderResultDto {
         self.service.notify_folder_changed(path).await
     }
+
+    pub async fn notify_for(
+        &self,
+        auth: &AuthenticatedUser,
+        path: &str,
+    ) -> AppResult<NotifyFolderOutcome> {
+        let scope = self.access_scope(auth).await?;
+        let CloudDriveAccessScope::Scoped { user_id, .. } = &scope else {
+            return Ok(NotifyFolderOutcome::Completed(self.notify(path).await));
+        };
+        let canon = PathFormat::canonical(path);
+        if canon.is_empty() || !scope.authorizes_path(&canon) {
+            return Err(AppError::Forbidden(
+                "Path is outside your authorized libraries".into(),
+            ));
+        }
+        if let Err(retry_after_secs) = check_and_record_notify_cooldown(
+            &self.notify_cooldowns,
+            *user_id,
+            &canon,
+            Instant::now(),
+        ) {
+            return Ok(NotifyFolderOutcome::RateLimited { retry_after_secs });
+        }
+        Ok(NotifyFolderOutcome::Completed(redact_notify_for_non_admin(
+            self.service.notify_mounted_folder_changed(&canon).await,
+        )))
+    }
+
     pub fn direct(&self, id: &str, path: &str, direct: bool) -> DirectPlaybackResultDto {
         self.service.mark_direct(id, path, direct)
     }
@@ -65,6 +259,118 @@ impl CloudDriveAdmin {
             CloudDriveService::test_connection(draft).await,
         ))
     }
+}
+
+fn check_and_record_notify_cooldown(
+    cooldowns: &DashMap<(Uuid, String), Instant>,
+    user_id: Uuid,
+    canon_path: &str,
+    now: Instant,
+) -> Result<(), u64> {
+    let key = (user_id, canon_path.to_string());
+    if let Some(last) = cooldowns.get(&key) {
+        let elapsed = now.saturating_duration_since(*last);
+        if elapsed < NON_ADMIN_NOTIFY_COOLDOWN {
+            let remaining = NON_ADMIN_NOTIFY_COOLDOWN.saturating_sub(elapsed);
+            return Err(remaining.as_secs().max(1));
+        }
+    }
+    if cooldowns.len() >= MAX_NOTIFY_COOLDOWN_ENTRIES {
+        cooldowns.retain(|_, recorded| {
+            now.saturating_duration_since(*recorded) < NON_ADMIN_NOTIFY_COOLDOWN
+        });
+        if cooldowns.len() >= MAX_NOTIFY_COOLDOWN_ENTRIES {
+            cooldowns.clear();
+        }
+    }
+    cooldowns.insert(key, now);
+    Ok(())
+}
+
+fn redact_info_for_non_admin(mut dto: CloudDriveInfoDto, is_configured: bool) -> CloudDriveInfoDto {
+    dto.cloud_drive_url.clear();
+    dto.account_name.clear();
+    dto.cloud_drive_version.clear();
+    if is_configured && dto.error.is_some() {
+        dto.error = Some("CloudDrive2 is currently unavailable".into());
+    }
+    dto
+}
+
+fn scope_path_mappings(dto: PathMappingsDto, scope: &CloudDriveAccessScope) -> PathMappingsDto {
+    let CloudDriveAccessScope::Scoped {
+        authorized_roots, ..
+    } = scope
+    else {
+        return dto;
+    };
+    let mut seen = HashSet::new();
+    let mut scoped = Vec::new();
+    for mapping in dto.mappings {
+        let prefix_canon = PathFormat::canonical(&mapping.server_prefix);
+        if prefix_canon.is_empty() {
+            continue;
+        }
+        for root in authorized_roots {
+            let root_canon = PathFormat::canonical(root);
+            if root_canon.is_empty() {
+                continue;
+            }
+            let projected = if let Some(tail) = PathFormat::is_under(&root_canon, &prefix_canon) {
+                PathMapping {
+                    server_prefix: root_canon,
+                    cloud_path: join_canonical(&mapping.cloud_path, &tail),
+                    is_mounted: mapping.is_mounted,
+                    local_mount: mapping.local_mount,
+                    read_only: mapping.read_only,
+                }
+            } else if PathFormat::is_under(&prefix_canon, &root_canon).is_some() {
+                mapping.clone()
+            } else {
+                continue;
+            };
+            if seen.insert((
+                projected.server_prefix.clone(),
+                projected.cloud_path.clone(),
+            )) {
+                scoped.push(projected);
+            }
+        }
+    }
+    PathMappingsDto {
+        mappings: scoped,
+        error: dto
+            .error
+            .map(|_| "CloudDrive2 path mappings are unavailable".into()),
+    }
+}
+
+fn scope_cloud_accounts(
+    mut dto: CloudAccountsDto,
+    scope: &CloudDriveAccessScope,
+) -> CloudAccountsDto {
+    if !scope.is_admin() {
+        dto.clouds
+            .retain(|cloud| scope.intersects_prefix(&cloud.server_path));
+        if dto.error.is_some() {
+            dto.error = Some("CloudDrive2 cloud list is unavailable".into());
+        }
+    }
+    dto
+}
+
+fn redact_resolve_for_non_admin(mut dto: ResolveResultDto) -> ResolveResultDto {
+    if dto.error.is_some() {
+        dto.error = Some("Unable to resolve CloudDrive path".into());
+    }
+    dto
+}
+
+fn redact_notify_for_non_admin(mut dto: NotifyFolderResultDto) -> NotifyFolderResultDto {
+    if dto.error.is_some() {
+        dto.error = Some("Unable to refresh CloudDrive folder".into());
+    }
+    dto
 }
 fn config_view(cfg: &CloudDriveConfig) -> CloudDriveConfigView {
     CloudDriveConfigView {
@@ -564,5 +870,148 @@ mod tests {
         assert!(redacted_prefetch.last_error.is_none());
         assert_eq!(redacted_prefetch.starts, 2);
         assert_eq!(redact_prefetch_status(prefetch.clone(), true), prefetch);
+    }
+
+    #[test]
+    fn non_admin_scope_projects_mappings_filters_accounts_redacts_info_and_limits_notify() {
+        let user_id = Uuid::new_v4();
+        let scope = CloudDriveAccessScope::Scoped {
+            user_id,
+            authorized_roots: vec!["/media/115(10001)/TV".into()],
+        };
+        assert!(scope.authorizes_path("/media/115(10001)/TV/Show/S01E01.mkv"));
+        assert!(!scope.authorizes_path("/media/115(10001)/Private/Secret.mkv"));
+        assert!(!scope.authorizes_path("/media/115(10001)/TV/../Private/Secret.mkv"));
+        assert!(!scope.authorizes_path("/115(10001)/TV"));
+        assert!(!scope.authorizes_path(""));
+
+        let mappings = scope_path_mappings(
+            PathMappingsDto {
+                mappings: vec![
+                    PathMapping {
+                        server_prefix: "/media".into(),
+                        cloud_path: "/".into(),
+                        is_mounted: true,
+                        local_mount: false,
+                        read_only: false,
+                    },
+                    PathMapping {
+                        server_prefix: "/other".into(),
+                        cloud_path: "/OtherCloud".into(),
+                        is_mounted: true,
+                        local_mount: false,
+                        read_only: false,
+                    },
+                ],
+                error: Some("internal gRPC error at http://10.0.0.5:19798".into()),
+            },
+            &scope,
+        );
+        assert_eq!(mappings.mappings.len(), 1);
+        assert_eq!(mappings.mappings[0].server_prefix, "/media/115(10001)/TV");
+        assert_eq!(mappings.mappings[0].cloud_path, "/115(10001)/TV");
+        assert!(
+            mappings
+                .error
+                .as_deref()
+                .is_some_and(|err| !err.contains("10.0.0.5"))
+        );
+
+        let accounts = scope_cloud_accounts(
+            CloudAccountsDto {
+                clouds: vec![
+                    emby_clouddrive::CloudAccountDto {
+                        server_path: "/media/115(10001)".into(),
+                        cloud_path: "/115(10001)".into(),
+                        api_name: "115".into(),
+                        user_name: "10001".into(),
+                        nick_name: "Public".into(),
+                    },
+                    emby_clouddrive::CloudAccountDto {
+                        server_path: "/media/aliyun(99999)".into(),
+                        cloud_path: "/aliyun(99999)".into(),
+                        api_name: "aliyun".into(),
+                        user_name: "99999".into(),
+                        nick_name: "Private".into(),
+                    },
+                ],
+                error: Some("internal gRPC error at 10.0.0.5".into()),
+            },
+            &scope,
+        );
+        assert_eq!(accounts.clouds.len(), 1);
+        assert_eq!(accounts.clouds[0].server_path, "/media/115(10001)");
+        assert!(
+            accounts
+                .error
+                .as_deref()
+                .is_some_and(|err| !err.contains("10.0.0.5"))
+        );
+
+        let redacted_unconfigured = redact_info_for_non_admin(
+            CloudDriveInfoDto {
+                plugin_version: "1.0".into(),
+                server_kind: "Emby".into(),
+                cloud_drive_url: "http://10.0.0.5:19798".into(),
+                connected: false,
+                authenticated: false,
+                cloud_drive_version: "2 mount(s)".into(),
+                account_name: "secret-admin".into(),
+                error: Some("CloudDrive2 is not configured".into()),
+            },
+            false,
+        );
+        assert!(redacted_unconfigured.cloud_drive_url.is_empty());
+        assert!(redacted_unconfigured.account_name.is_empty());
+        assert!(redacted_unconfigured.cloud_drive_version.is_empty());
+        assert_eq!(
+            redacted_unconfigured.error.as_deref(),
+            Some("CloudDrive2 is not configured")
+        );
+
+        let redacted_configured_err = redact_info_for_non_admin(
+            CloudDriveInfoDto {
+                plugin_version: "1.0".into(),
+                server_kind: "Emby".into(),
+                cloud_drive_url: "http://10.0.0.5:19798".into(),
+                connected: false,
+                authenticated: false,
+                cloud_drive_version: "2 mount(s)".into(),
+                account_name: "secret-admin".into(),
+                error: Some("connect failed: 10.0.0.5:19798".into()),
+            },
+            true,
+        );
+        assert!(
+            redacted_configured_err
+                .error
+                .as_deref()
+                .is_some_and(|err| !err.contains("10.0.0.5"))
+        );
+
+        let cooldowns = DashMap::new();
+        let t0 = Instant::now();
+        assert!(
+            check_and_record_notify_cooldown(&cooldowns, user_id, "/media/115(10001)/TV", t0)
+                .is_ok()
+        );
+        assert!(matches!(
+            check_and_record_notify_cooldown(
+                &cooldowns,
+                user_id,
+                "/media/115(10001)/TV",
+                t0 + Duration::from_secs(5),
+            ),
+            Err(secs) if secs >= 25
+        ));
+        assert!(
+            check_and_record_notify_cooldown(
+                &cooldowns,
+                user_id,
+                "/media/115(10001)/TV",
+                t0 + NON_ADMIN_NOTIFY_COOLDOWN,
+            )
+            .is_ok()
+        );
     }
 }

@@ -14,6 +14,7 @@ pub struct Analysis {
     runtime_config: Arc<RuntimeConfigStore>,
     media_cache: emby_catalog::MediaReadCache,
     ws: Arc<tokio::sync::broadcast::Sender<String>>,
+    cloud: Option<Arc<emby_clouddrive::CloudDriveService>>,
 }
 impl ServiceFactory {
     pub fn analysis(&self) -> Analysis {
@@ -25,6 +26,7 @@ impl ServiceFactory {
             runtime_config: self.runtime_config.clone(),
             media_cache: self.media_cache.clone(),
             ws: self.ws_broadcast_tx.clone(),
+            cloud: self.indexing.cloud.clone(),
         }
     }
 }

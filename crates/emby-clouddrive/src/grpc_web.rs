@@ -401,11 +401,13 @@ impl GrpcWebChannel {
         let base_url = crate::config::CloudDriveConfig::normalize_endpoint(&base_url.into())
             .map_err(GrpcWebError::InvalidUrl)?;
         let unary_client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
             .timeout(UNARY_TIMEOUT)
             .build()?;
         let stream_client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(STREAM_CONNECT_TIMEOUT)
             .build()?;
@@ -824,5 +826,54 @@ mod tests {
         );
         redirect_task.abort();
         capture_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn grpc_web_channel_ignores_environment_http_proxy() {
+        static PROXY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        const VARS: [&str; 6] = [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ];
+
+        let _guard = PROXY_LOCK.lock().await;
+        let saved: Vec<_> = VARS.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        for key in VARS {
+            // SAFETY: serialized by PROXY_LOCK and restored before release.
+            unsafe {
+                std::env::set_var(key, "http://127.0.0.1:9");
+            }
+        }
+
+        let state = crate::test_mock::MockState::new();
+        let server = crate::test_mock::MockServer::start(state).await;
+        let channel = GrpcWebChannel::new(&server.url).unwrap();
+        let sys = channel
+            .unary::<crate::proto::EmptyRequest, crate::proto::CloudDriveSystemInfo>(
+                "clouddrive.CloudDriveFileSrv",
+                "GetSystemInfo",
+                &crate::proto::EmptyRequest,
+                None,
+            )
+            .await;
+
+        for (key, value) in saved {
+            // SAFETY: serialized by PROXY_LOCK.
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+
+        assert!(
+            sys.is_ok(),
+            "GrpcWebChannel must ignore HTTP_PROXY env vars: {sys:?}"
+        );
     }
 }

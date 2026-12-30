@@ -98,7 +98,9 @@ impl PlaybackService {
                 );
                 changed |= starting || transition.is_some() || completed;
             }
-            Action::Progress { .. } => {}
+            Action::Progress { .. } => {
+                runtime.clock.record_received_at(at);
+            }
             Action::Stop {
                 position,
                 completed,
@@ -128,15 +130,13 @@ impl PlaybackService {
                 changed = true;
             }
         }
-        if let Some(change) = observation {
-            self.streams.report(
-                auth.user_id,
-                id,
-                Some((runtime.item_id, runtime.resolved_item_id)),
-                runtime.play_session_id.as_deref(),
-                matches!(change, PlaybackChange::Stopped { .. }),
-            );
-        }
+        self.streams.report(
+            auth.user_id,
+            id,
+            Some((runtime.item_id, runtime.resolved_item_id)),
+            runtime.play_session_id.as_deref(),
+            action.transport_liveness() == plan::TransportLiveness::Stopped,
+        );
         if let Some((kind, position_ticks, played_to_completion)) = webhook {
             self.events.emit_webhook(WebhookEvent::Playback {
                 kind,
@@ -209,6 +209,7 @@ impl PlaybackService {
                     play_session_id: play_session_id.clone(),
                     paused: Some(runtime.clock.paused()),
                     method: play_method.clone(),
+                    last_reported_at: occurred_at,
                 });
                 PlaybackReportingEvent::Start {
                     session_id: auth.session_id.clone(),
@@ -227,7 +228,7 @@ impl PlaybackService {
             }
             PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
                 let (delta_paused, delta_play_method) =
-                    next_progress_heartbeat_deltas(runtime, paused, play_method());
+                    next_progress_heartbeat_deltas(runtime, paused, play_method(), occurred_at);
                 PlaybackReportingEvent::Progress {
                     session_id: auth.session_id.clone(),
                     user_id,
@@ -283,11 +284,24 @@ pub(super) fn next_progress_heartbeat_deltas(
     runtime: &mut PlaybackRuntimeSnapshot,
     paused: Option<bool>,
     method: Option<String>,
+    occurred_at: DateTime<Utc>,
 ) -> (Option<bool>, Option<String>) {
+    let stale_timeout =
+        chrono::Duration::seconds(emby_core::playback_reporting::STALE_PLAYBACK_TIMEOUT_SECS);
     if let Some(last) = &mut runtime.reported_heartbeat
         && last.item_id == runtime.resolved_item_id
         && last.play_session_id == runtime.play_session_id
     {
+        let idle_expired =
+            occurred_at.signed_duration_since(last.last_reported_at) >= stale_timeout;
+        last.last_reported_at = occurred_at;
+        if idle_expired {
+            let effective_paused = paused.or(last.paused).unwrap_or(runtime.clock.paused());
+            let effective_method = method.or_else(|| last.method.clone());
+            last.paused = Some(effective_paused);
+            last.method = effective_method.clone();
+            return (Some(effective_paused), effective_method);
+        }
         return compute_heartbeat_deltas(&mut last.paused, &mut last.method, paused, method);
     }
     runtime.reported_heartbeat = Some(ReportedHeartbeat {
@@ -295,6 +309,7 @@ pub(super) fn next_progress_heartbeat_deltas(
         play_session_id: runtime.play_session_id.clone(),
         paused: Some(paused.unwrap_or(runtime.clock.paused())),
         method: method.clone(),
+        last_reported_at: occurred_at,
     });
     (paused, method)
 }

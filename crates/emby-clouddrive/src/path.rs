@@ -9,8 +9,16 @@ use crate::proto::MountPoint;
 pub struct PathFormat;
 
 impl PathFormat {
+    /// Returns `true` if `path` contains a `.` or `..` traversal path segment
+    /// under either POSIX (`/`) or Windows (`\`) separators. Filenames that
+    /// merely start with or include dots (`.hidden`, `movie..v2.mkv`) are valid.
+    pub fn has_dot_segment(path: &str) -> bool {
+        path.split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    }
+
     pub fn canonical(path: &str) -> String {
-        if path.is_empty() {
+        if path.is_empty() || Self::has_dot_segment(path) {
             return String::new();
         }
         let slashed = path.replace('\\', "/");
@@ -531,5 +539,44 @@ mod tests {
                 "/media/all/archive/a.mkv".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn path_format_and_resolver_fail_closed_on_dot_traversal_segments() {
+        let mounts = vec![mount("/CloudNAS", "/115/Movies", true)];
+        let overrides = parse_prefix_overrides("/CloudNAS=>/media").unwrap();
+
+        for bad in [
+            ".",
+            "..",
+            "/media/../etc/passwd",
+            "/media/./movie.mkv",
+            "/media/sub/..",
+            r"E:\Movies\..\secret.mkv",
+            r"\\nas\share\..\secret.mkv",
+            r"\CloudNAS\115\.\movie.mkv",
+        ] {
+            assert!(PathFormat::has_dot_segment(bad), "{bad}");
+            assert_eq!(PathFormat::canonical(bad), "", "{bad}");
+            assert_eq!(PathFormat::is_under(bad, "/media"), None, "{bad}");
+            assert_eq!(
+                PathResolver::server_path_to_cloud_path(bad, &mounts, &overrides),
+                None,
+                "{bad}"
+            );
+        }
+
+        // Legitimate filenames containing dots (hidden files, double-dots in names) remain allowed.
+        for ok in [
+            "/media/.hidden/movie.mkv",
+            "/media/..strange/movie..v2.mkv",
+            r"E:\123云盘\Movie.2024.mkv",
+            r"\\nas\share\Show.S01E01.mkv",
+        ] {
+            assert!(!PathFormat::has_dot_segment(ok), "{ok}");
+            assert!(!PathFormat::canonical(ok).is_empty(), "{ok}");
+        }
+        assert!(parse_prefix_overrides("/CloudNAS/../etc=>/media").is_err());
+        assert!(parse_prefix_overrides("/CloudNAS=>/media/../etc").is_err());
     }
 }

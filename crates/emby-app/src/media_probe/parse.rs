@@ -66,6 +66,38 @@ pub(super) fn parse_emby_media_source_sidecar(
 ) -> Result<ProbeResult, String> {
     let mut source_info: MediaSourceInfo = serde_json::from_value(value.clone())
         .map_err(|error| format!("invalid Emby MediaSourceInfo: {error}"))?;
+
+    // Sidecar JSON is untrusted technical metadata only: drop any externally
+    // referenced streams and strip all host-path/URL/delivery fields so a
+    // third-party `-mediainfo.json` can never inject arbitrary file reads.
+    source_info
+        .media_streams
+        .retain(|stream| !stream.is_external);
+    for stream in &mut source_info.media_streams {
+        stream.is_external = false;
+        stream.path = None;
+        stream.protocol = None;
+        stream.delivery_url = None;
+        stream.is_external_url = None;
+        if stream.stream_type == Some(MediaStreamType::Subtitle)
+            && matches!(
+                stream.delivery_method,
+                Some(SubtitleDeliveryMethod::External)
+            )
+        {
+            stream.delivery_method = Some(SubtitleDeliveryMethod::Embed);
+        }
+    }
+    source_info.encoder_path = None;
+    source_info.encoder_protocol = None;
+    source_info.probe_path = None;
+    source_info.probe_protocol = None;
+    source_info.direct_stream_url = None;
+    source_info.transcoding_url = None;
+    source_info.open_token = None;
+    source_info.live_stream_id = None;
+    source_info.required_http_headers.clear();
+
     if !contains_av_stream(&source_info.media_streams) {
         return Err("Emby MediaSourceInfo contains no video or audio streams".to_string());
     }

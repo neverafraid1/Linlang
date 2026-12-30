@@ -57,13 +57,13 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
     let session = session_id.as_str();
     let generation = task.generation;
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let (exit_tx, exit_rx) = watch::channel(false);
+    let (outcome_tx, outcome_rx) = watch::channel(ProcessOutcome::Running);
     manager.process_controls.insert(
         session.into(),
         ProcessControl {
             generation,
             cancel_tx,
-            exit_rx,
+            outcome_rx,
         },
     );
     manager.active_tasks.insert(session.into(), task);
@@ -95,13 +95,15 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
     // Publish gen 3 after the snapshot, while Stop waits for gen 2.
     let replace = async {
         cancel_rx.changed().await.unwrap();
+        let new_gen = Uuid::new_v4();
         manager
             .hls_outputs
-            .insert("new".into(), output("new", Uuid::new_v4()));
+            .insert("new".into(), output("new", new_gen));
         manager.hls_sessions.insert(
             session.into(),
             HlsSessionInfo {
                 storage_id: "new".into(),
+                generation: new_gen,
                 access: HlsAccessContext::new(
                     "test-device".into(),
                     "test-item".into(),
@@ -111,11 +113,10 @@ async fn assert_stop_preserves_replacement(task: TranscodeTaskInfo, hls_generati
                 params: TranscodeParams::default(),
                 fell_back_to_software: false,
                 playlist_path: root.join("new/playlist.m3u8"),
-                exit_tx: watch::channel(false).0,
-                exit_failed: Arc::new(AtomicBool::new(false)),
+                outcome_tx: watch::channel(ProcessOutcome::Running).0,
             },
         );
-        exit_tx.send(true).unwrap();
+        outcome_tx.send(ProcessOutcome::Cancelled).unwrap();
     };
     let (stopped, ()) = tokio::join!(
         manager.stop_matching(Some(session), None, Some("test-device")),
@@ -174,14 +175,14 @@ async fn caller_stop_requires_both_the_stream_owner_and_device() {
     task.device_id = "device-a".into();
     let generation = task.generation;
     let (cancel_tx, cancel_rx) = watch::channel(false);
-    let (_exit_tx, exit_rx) = watch::channel(true);
+    let (_outcome_tx, outcome_rx) = watch::channel(ProcessOutcome::Succeeded);
     manager.active_tasks.insert("owned-session".into(), task);
     manager.process_controls.insert(
         "owned-session".into(),
         ProcessControl {
             generation,
             cancel_tx,
-            exit_rx,
+            outcome_rx,
         },
     );
 
@@ -313,7 +314,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
     // process to exit before removing its HLS temp directory.
     let generation_b = manager.hls_outputs.get("bbbb").unwrap().generation;
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let (proc_exit_tx, proc_exit_rx) = watch::channel(false);
+    let (proc_outcome_tx, proc_outcome_rx) = watch::channel(ProcessOutcome::Running);
     manager.active_tasks.insert(
         "ps-b".into(),
         TranscodeTaskInfo {
@@ -330,14 +331,15 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
         ProcessControl {
             generation: generation_b,
             cancel_tx,
-            exit_rx: proc_exit_rx,
+            outcome_rx: proc_outcome_rx,
         },
     );
-    let (exit_tx, _) = watch::channel(false);
+    let (outcome_tx, _) = watch::channel(ProcessOutcome::Running);
     manager.hls_sessions.insert(
         "ps-b".into(),
         HlsSessionInfo {
             storage_id: "bbbb".into(),
+            generation: generation_b,
             access: HlsAccessContext::new(
                 "device-b".into(),
                 "item-2".into(),
@@ -347,8 +349,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
             params: TranscodeParams::default(),
             fell_back_to_software: false,
             playlist_path: dir_b.join("bbbb.m3u8"),
-            exit_tx,
-            exit_failed: Arc::new(AtomicBool::new(false)),
+            outcome_tx,
         },
     );
     manager.cancel_by_device("device-b");
@@ -373,7 +374,7 @@ async fn stop_all_for_device_and_ownership_checks_cover_completed_hls_outputs() 
     watcher
         .watch(&root, notify::RecursiveMode::NonRecursive)
         .unwrap();
-    proc_exit_tx.send(true).unwrap();
+    proc_outcome_tx.send(ProcessOutcome::Cancelled).unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while tokio::fs::try_exists(&dir_b).await.unwrap() {
             removed.notified().await;
@@ -416,8 +417,14 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
         )
         .await
         .unwrap();
-    assert!(handle.exit_rx.wait_for(|done| *done).await.is_ok());
-    assert!(!handle.exit_failed.load(Ordering::Acquire));
+    assert!(
+        handle
+            .outcome_rx
+            .wait_for(ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
+    assert!(handle.outcome_rx.borrow().failed_reason().is_none());
 
     let retained = manager
         .hls_outputs
@@ -439,7 +446,7 @@ async fn software_fallback_hls_session_reuses_under_global_hw_accel_and_distingu
         .try_reuse_hls_session("ps-fb", "dev-1", "user-1", &request_meta, &hw_params)
         .expect("software fallback session must reuse when global HW accel stays enabled");
     assert_eq!(reused.playlist_path, handle.playlist_path);
-    assert!(!reused.hardware);
+    assert_eq!(reused.plan.hardware, None);
 
     // A cancelled child must NOT set `exit_failed` (only unexpected non-zero exits do).
     let cancel_manager = TranscodeManager::new(blocking_ffmpeg(), &root);
@@ -587,4 +594,211 @@ async fn play_session_id_is_bound_to_user_and_device_across_start_and_cancel() {
 
     manager.shutdown_all().await;
     let _ = tokio::fs::remove_dir_all(root).await;
+}
+
+#[tokio::test]
+async fn progressive_fails_before_headers_on_zero_bytes_and_aborts_stream_on_midstream_crash() {
+    use futures_util::StreamExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn make_script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        tokio::fs::write(&path, body).await.unwrap();
+        let mut perms = tokio::fs::metadata(&path).await.unwrap().permissions();
+        perms.set_mode(0o755);
+        tokio::fs::set_permissions(&path, perms).await.unwrap();
+        path
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. FFmpeg fails immediately with 0 bytes -> Err(TranscodeError), never empty 200 OK.
+    let fail_empty = make_script(
+        dir.path(),
+        "fail-empty.sh",
+        "#!/bin/sh\necho 'boom' >&2\nexit 1\n",
+    )
+    .await;
+    let manager = TranscodeManager::new(&fail_empty, dir.path());
+    let err = manager
+        .start_progressive(
+            TranscodeParams::default(),
+            "ps-fail".into(),
+            "dev".into(),
+            "1".into(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(err, Err(MediaError::TranscodeError(_))));
+
+    // 2. FFmpeg exits 0 with 0 bytes -> Err(TranscodeError), never empty 200 OK.
+    let ok_empty = make_script(dir.path(), "ok-empty.sh", "#!/bin/sh\nexit 0\n").await;
+    let manager = TranscodeManager::new(&ok_empty, dir.path());
+    let err = manager
+        .start_progressive(
+            TranscodeParams::default(),
+            "ps-empty".into(),
+            "dev".into(),
+            "1".into(),
+            None,
+            false,
+        )
+        .await;
+    assert!(matches!(err, Err(MediaError::TranscodeError(_))));
+
+    // 3. FFmpeg outputs initial bytes then crashes non-zero -> first chunk
+    //    succeeds, then EOF yields Err(io::Error) to abort chunked transfer.
+    let mid_crash = make_script(
+        dir.path(),
+        "mid-crash.sh",
+        "#!/bin/sh\nprintf 'partial-chunk'\necho 'midstream error' >&2\nexit 2\n",
+    )
+    .await;
+    let manager = TranscodeManager::new(&mid_crash, dir.path());
+    let mut stream = manager
+        .start_progressive(
+            TranscodeParams::default(),
+            "ps-mid".into(),
+            "dev".into(),
+            "1".into(),
+            None,
+            false,
+        )
+        .await
+        .expect("initial non-empty chunk commits stream");
+    let mut chunks = Vec::new();
+    let mut saw_error = false;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(bytes) => chunks.extend_from_slice(&bytes),
+            Err(_) => {
+                saw_error = true;
+                break;
+            }
+        }
+    }
+    assert_eq!(chunks, b"partial-chunk");
+    assert!(
+        saw_error,
+        "mid-stream non-zero FFmpeg exit must yield an io::Error on stdout EOF"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_admission_gate_rejects_new_starts_and_drains_in_flight_launches() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = Arc::new(TranscodeManager::new(blocking_ffmpeg(), dir.path()));
+
+    // Simulate a launch that passed admission just before shutdown_all() runs.
+    let launch_guard = manager.try_begin_launch().unwrap();
+    let shutdown_manager = Arc::clone(&manager);
+    let mut shutdown_fut = Box::pin(shutdown_manager.shutdown_all());
+    assert!(
+        futures_util::poll!(&mut shutdown_fut).is_pending(),
+        "shutdown_all must wait for in-flight launches to drain"
+    );
+
+    // Admission is already closed: new stream & HLS starts reject immediately with 503.
+    assert!(matches!(
+        manager
+            .start_stream(
+                TranscodeParams::default(),
+                "ps-new".into(),
+                "dev".into(),
+                "1".into(),
+                None,
+            )
+            .await,
+        Err(MediaError::ServiceUnavailable(_))
+    ));
+    assert!(matches!(
+        manager
+            .start_hls(
+                TranscodeParams::default(),
+                "ps-hls-new".into(),
+                "dev".into(),
+                "1".into(),
+                "user".into(),
+                HlsRequestMetadata::default(),
+            )
+            .await,
+        Err(MediaError::ServiceUnavailable(_))
+    ));
+
+    // Releasing the in-flight launch unblocks shutdown_all immediately.
+    drop(launch_guard);
+    shutdown_fut.await;
+    assert!(manager.is_shutting_down());
+}
+
+#[tokio::test]
+async fn superseded_hw_fallback_does_not_overwrite_newer_hls_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/bin/true", dir.path());
+    let meta = HlsRequestMetadata {
+        requested_item_id: "10".into(),
+        ..Default::default()
+    };
+
+    // Start generation 1 (representing a failing HW session) and capture its fallback target.
+    let mut first = manager
+        .start_hls(
+            TranscodeParams {
+                video_codec: Some("h264".into()),
+                container: "hls".into(),
+                ..Default::default()
+            },
+            "ps-race".into(),
+            "dev".into(),
+            "10".into(),
+            "user".into(),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+    let stale_target = first.fallback_target();
+    let _ = first.outcome_rx.wait_for(ProcessOutcome::is_finished).await;
+
+    // A newer request/seek for the same session supersedes generation 1.
+    let second = manager
+        .start_hls(
+            TranscodeParams {
+                video_codec: Some("h264".into()),
+                start_time_secs: Some(60.0),
+                container: "hls".into(),
+                ..Default::default()
+            },
+            "ps-race".into(),
+            "dev".into(),
+            "10".into(),
+            "user".into(),
+            meta.clone(),
+        )
+        .await
+        .unwrap();
+    let newer_storage = second.storage_id.clone();
+
+    // Delayed software fallback for generation 1 MUST be rejected and MUST NOT clobber generation 2.
+    let fallback = manager
+        .start_hls_software_fallback_for(
+            TranscodeParams {
+                video_codec: Some("h264".into()),
+                container: "hls".into(),
+                ..Default::default()
+            },
+            "ps-race".into(),
+            "dev".into(),
+            "10".into(),
+            "user".into(),
+            meta,
+            stale_target,
+        )
+        .await;
+    assert!(matches!(fallback, Err(MediaError::TranscodeError(_))));
+    assert_eq!(
+        manager.hls_sessions.get("ps-race").unwrap().storage_id,
+        newer_storage,
+        "newer HLS generation must remain untouched"
+    );
 }

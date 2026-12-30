@@ -168,6 +168,12 @@ impl Fixture {
         let path = dir.path().join("Example.mkv").to_str().unwrap().to_owned();
         tokio::fs::write(&path, MEDIA).await.unwrap();
         let library_id = insert_test_library(&pool, "Movies", "movies").await;
+        sqlx::query("UPDATE libraries SET paths = $1 WHERE id = $2")
+            .bind(json!([dir.path()]))
+            .bind(library_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let mut movie = empty_media_insert("Example".into(), "Movie", library_id);
         movie.path = Some(path.clone());
         movie.size = Some(MEDIA.len() as i64);
@@ -712,11 +718,19 @@ async fn stream_limit_covers_hls_reuse_segments_and_progressive_transcoding() {
         let progressive =
             format!("{base}/stream.ts?VideoCodec=copy&AudioCodec=aac&PlaySessionId=pipe");
         let other = format!("{base}/live.m3u8?PlaySessionId=second");
-        // The original fixture contains invalid media. A failed HLS launch must
+        // The original fixture contains invalid media. Definitive FFmpeg
+        // failures must return 500 (not retryable 503 or empty 200 OK) and
         // leave the other login free to play a valid file.
-        send(f.app.get_auth(&other, &tv), StatusCode::SERVICE_UNAVAILABLE).await;
-        let empty = send(f.app.get_auth(&progressive, &tv), StatusCode::OK).await;
-        assert!(empty.bytes().await.unwrap().is_empty());
+        send(
+            f.app.get_auth(&other, &tv),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        send(
+            f.app.get_auth(&progressive, &tv),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
         prepare_clip_with_attachment(&f).await;
         let manifest = send(f.app.get_auth(&playlist, &phone), StatusCode::OK)
             .await

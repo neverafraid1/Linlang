@@ -5,7 +5,7 @@ mod extraction;
 mod management;
 use crate::{AppError, AppResult, delivery::DeliverySource, temp_file::TempFileGuard};
 pub use attachments::*;
-pub use cache::read_subtitle_payload;
+pub use cache::{read_resolved_subtitle, read_subtitle_payload};
 use emby_core::concurrency::KeyedAsyncLocks;
 use emby_core::concurrency::lock_unpoisoned;
 use emby_media::subtitle::{
@@ -71,6 +71,7 @@ pub struct SubtitleState {
     db: emby_db::PgPool,
     media_cache: emby_catalog::MediaReadCache,
     jobs: crate::runtime::JobRuntime,
+    indexing: crate::runtime::IndexingState,
     access: emby_catalog::access::CatalogAccess,
     pub config: Arc<emby_core::config::AppConfig>,
     pub runtime_config: Arc<crate::runtime::RuntimeConfigStore>,
@@ -104,6 +105,7 @@ impl crate::runtime::ServiceFactory {
             db: self.db.clone(),
             media_cache: self.media_cache.clone(),
             jobs: self.jobs.clone(),
+            indexing: self.indexing.clone(),
             access: emby_catalog::access::CatalogAccess::new(
                 self.db.clone(),
                 self.authorization.clone(),

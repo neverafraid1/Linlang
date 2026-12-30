@@ -95,6 +95,21 @@ fn persisted_flag(key: &str, value: Option<&str>, default: bool) -> DomainResult
     }
 }
 
+fn persisted_remote_bitrate_limit(value: Option<&str>) -> DomainResult<u64> {
+    let Some(raw) = value else {
+        return Ok(0);
+    };
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v <= i32::MAX as u64)
+        .ok_or_else(|| {
+            DomainError::InvalidConfiguration(
+                "Invalid persisted remote_client_bitrate_limit, expected 0..=2147483647".into(),
+            )
+        })
+}
+
 impl ClientNetworkConfig {
     pub(crate) const KEYS: [&'static str; 3] = [
         "is_behind_proxy",
@@ -192,6 +207,9 @@ impl RuntimeConfig {
                 persisted_flag(key, value, false)?;
             }
             "local_network_addresses" | "local_network_subnets" => self.client_network = None,
+            "remote_client_bitrate_limit" => {
+                self.remote_client_bitrate_limit = persisted_remote_bitrate_limit(value)?;
+            }
             "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
             "discovery_advertise_url" => {
                 self.discovery_advertise_url = value
@@ -359,6 +377,23 @@ mod tests {
             assert!(rt.load_settings(&stored).is_err());
             assert!(!rt.delete_settings_ready);
             assert_eq!(rt.server_name.as_deref(), Some("NAS"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remote_client_bitrate_limit_parses_strictly_on_patch_and_load() -> DomainResult<()> {
+        let mut rt = RuntimeConfig::default();
+        rt.apply_setting("remote_client_bitrate_limit", Some("4000000"))?;
+        assert_eq!(rt.remote_client_bitrate_limit, 4_000_000);
+        rt.apply_setting("remote_client_bitrate_limit", None)?;
+        assert_eq!(rt.remote_client_bitrate_limit, 0);
+        for bad in ["-1", "abc", "", "2147483648"] {
+            assert!(
+                rt.apply_setting("remote_client_bitrate_limit", Some(bad))
+                    .is_err(),
+                "{bad}"
+            );
         }
         Ok(())
     }

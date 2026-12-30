@@ -109,6 +109,7 @@ pub(super) async fn audio_stream(
 }
 
 async fn direct_stream_head(
+    state: &StreamState,
     row: &emby_app::delivery::DeliverySource,
     path: &str,
     content_type: &str,
@@ -116,10 +117,9 @@ async fn direct_stream_head(
     let metadata_len = if row.remote() {
         None
     } else {
-        match tokio::fs::metadata(path).await {
-            Ok(metadata) if metadata.is_file() => Some(metadata.len()),
-            Ok(_) => return (StatusCode::NOT_FOUND, "File not found").into_response(),
-            Err(error) => return media_io_error_response(path, "metadata", error),
+        match state.delivery.open_local_media(row, path).await {
+            Ok(verified) => Some(verified.metadata.len()),
+            Err(error) => return ApiError::from(error).into_response(),
         }
     };
     // GET serves the current local file, even while the scanner still has
@@ -199,18 +199,53 @@ async fn stream_item(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
-    let direct = is_direct_stream_request(&q);
-    let projection = if direct || method == Method::HEAD {
-        MediaSourceProjection::File
+    if is_direct_stream_request(&q) {
+        serve_direct_stream(
+            method,
+            state,
+            auth,
+            id,
+            q,
+            content_type,
+            headers,
+            connect_info,
+            explicit_container,
+        )
+        .await
     } else {
-        MediaSourceProjection::Tracks
-    };
+        serve_transcoded_stream(
+            method,
+            state,
+            auth,
+            id,
+            q,
+            container,
+            content_type,
+            headers,
+            connect_info,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_direct_stream(
+    method: Method,
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    q: StreamQuery,
+    content_type: &str,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    explicit_container: bool,
+) -> Response {
     let (item_id, row, permissions) = match resolve_streaming_item(
         state.catalog_access(),
         auth,
         id,
         q.media_source_id.as_deref(),
-        projection,
+        MediaSourceProjection::File,
     )
     .await
     {
@@ -221,71 +256,193 @@ async fn stream_item(
         Some(p) => p,
         None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
     };
-
-    let permit = if method == Method::HEAD {
-        None
-    } else {
-        match state.delivery.reserve_stream(
-            auth,
-            &permissions,
-            item_id,
-            q.play_session_id.as_deref(),
-        ) {
-            Ok(permit) => permit,
-            Err(error) => return ApiError::from(error).into_response(),
-        }
-    };
-
-    if direct {
-        let direct_content_type =
-            direct_stream_content_type(&row, &path, content_type, explicit_container);
-        if method == Method::HEAD {
-            return direct_stream_head(&row, &path, &direct_content_type).await;
-        }
-        if let Some(response) = try_direct_link_redirect(
-            &state.delivery,
-            auth,
-            &row,
-            &path,
-            DirectLinkRequest {
-                request_type: DirectLinkRequestType::Stream,
-                headers: &headers,
-                connect_info,
-                play_session_id: q.play_session_id.as_deref(),
-            },
-        )
-        .await
-        {
-            return playback_response(permit, response);
-        }
-        let response = if row.remote() {
-            crate::media_io::relay_remote_media(
-                &state.delivery,
-                &path,
-                &direct_content_type,
-                headers,
-                None,
-                false,
-            )
-            .await
-        } else {
-            serve_file_with_range(&path, &direct_content_type, headers).await
-        };
-        return playback_response(permit, response);
-    }
-
-    let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "copy");
-    let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy");
-    if let Some(response) = transcode_policy_denial(
+    let remote_cap = match resolve_streaming_remote_bitrate_cap(
+        state,
         &permissions,
-        state.catalog_access(),
-        auth,
-        &video_codec,
-        &audio_codec,
+        &headers,
+        connect_info.as_ref().map(|Extension(info)| info),
     )
     .await
     {
+        Ok(cap) => cap,
+        Err(error) => return error.into_response(),
+    };
+    if let Some(cap) = remote_cap {
+        let bitrate = match source_bitrate_bps(&row) {
+            Some(br) => Some(br),
+            None => match resolve_streaming_item(
+                state.catalog_access(),
+                auth,
+                id,
+                q.media_source_id.as_deref(),
+                MediaSourceProjection::Tracks,
+            )
+            .await
+            {
+                Ok((_, tracks_row, _)) => source_bitrate_bps(&tracks_row),
+                Err(response) => return response,
+            },
+        };
+        if bitrate.is_some_and(|br| br > cap) {
+            return remote_bitrate_forbidden_response();
+        }
+    }
+
+    let direct_content_type =
+        direct_stream_content_type(&row, &path, content_type, explicit_container);
+    if method == Method::HEAD {
+        return direct_stream_head(state, &row, &path, &direct_content_type).await;
+    }
+    let permit = match state.delivery.reserve_stream(
+        auth,
+        &permissions,
+        item_id,
+        q.play_session_id.as_deref(),
+    ) {
+        Ok(permit) => permit,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    if let Some(response) = try_direct_link_redirect(
+        &state.delivery,
+        auth,
+        &row,
+        &path,
+        DirectLinkRequest {
+            request_type: DirectLinkRequestType::Stream,
+            headers: &headers,
+            connect_info,
+            play_session_id: q.play_session_id.as_deref(),
+        },
+    )
+    .await
+    {
+        return playback_response(permit, response);
+    }
+    let response = if row.remote() {
+        crate::media_io::relay_remote_media(
+            &state.delivery,
+            &path,
+            &direct_content_type,
+            headers,
+            None,
+            false,
+        )
+        .await
+    } else {
+        match state.delivery.open_local_media(&row, &path).await {
+            Ok(verified) => crate::media_io::serve_verified_local_media(
+                verified,
+                &direct_content_type,
+                headers,
+                None,
+            )
+            .await
+            .unwrap_or_else(|(op, error)| {
+                if op == "seek" {
+                    tracing::warn!(path = %path, %error, "Media file seek failed");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                } else {
+                    media_io_error_response(&path, op, error)
+                }
+            }),
+            Err(error) => ApiError::from(error).into_response(),
+        }
+    };
+    playback_response(permit, response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_transcoded_stream(
+    method: Method,
+    state: &StreamState,
+    auth: &AuthenticatedUser,
+    id: &str,
+    mut q: StreamQuery,
+    container: &str,
+    content_type: &str,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Response {
+    let container = match validate_progressive_container(container) {
+        Ok(container) => container,
+        Err(error) => return error.into_response(),
+    };
+    if let Err(error) = validate_and_normalize_stream_query(&mut q) {
+        return ApiError::from(error).into_response();
+    }
+    let video_codec = match normalize_requested_video_codec(q.video_codec.as_deref(), "copy") {
+        Ok(codec) => codec,
+        Err(error) => return error.into_response(),
+    };
+    let audio_codec = match normalize_requested_audio_codec(q.audio_codec.as_deref(), "copy") {
+        Ok(codec) => codec,
+        Err(error) => return error.into_response(),
+    };
+
+    let (item_id, row, permissions) = match resolve_streaming_item(
+        state.catalog_access(),
+        auth,
+        id,
+        q.media_source_id.as_deref(),
+        MediaSourceProjection::Tracks,
+    )
+    .await
+    {
+        Ok(item) => item,
+        Err(response) => return response,
+    };
+    let path = match row.play_path().map(str::to_owned) {
+        Some(p) => p,
+        None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
+    };
+    if let Err(error) = validate_transcode_source_path(&row, &path) {
+        return ApiError::from(error).into_response();
+    }
+    let path = if row.remote() {
+        path
+    } else {
+        match state.delivery.authorize_local_media_path(&row, &path).await {
+            Ok(verified) => verified.to_string_lossy().into_owned(),
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    };
+    let remote_cap = match resolve_streaming_remote_bitrate_cap(
+        state,
+        &permissions,
+        &headers,
+        connect_info.as_ref().map(|Extension(info)| info),
+    )
+    .await
+    {
+        Ok(cap) => cap,
+        Err(error) => return error.into_response(),
+    };
+    clamp_query_bitrates(&mut q, remote_cap);
+
+    let params = match build_transcode_params(
+        state,
+        &row,
+        path,
+        &q,
+        video_codec,
+        audio_codec,
+        container,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(params) => params,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let plan = PlaybackPlan::new(&params, PlaybackOutput::Progressive);
+    if let Some(response) =
+        transcode_plan_policy_denial(&permissions, state.catalog_access(), auth, &plan).await
+    {
         return response;
+    }
+    if exceeds_remote_copy_bitrate(&row, &plan, remote_cap) {
+        return remote_bitrate_forbidden_response();
     }
 
     let session = q
@@ -293,12 +450,7 @@ async fn stream_item(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let device = q
-        .device_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&auth.device_id);
+    let device = effective_stream_device_id(auth, q.device_id.as_deref());
     if method == Method::HEAD {
         if let Some(id) = session
             && let Err(error) = state.execution.check_owner(id, auth.user_id, device)
@@ -311,31 +463,21 @@ async fn stream_item(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
+    let permit = match state.delivery.reserve_stream(
+        auth,
+        &permissions,
+        item_id,
+        q.play_session_id.as_deref(),
+    ) {
+        Ok(permit) => permit,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
     let session_id = session
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let device_id = device.to_owned();
-
-    let params = match build_transcode_params(
-        state,
-        &row,
-        path,
-        &q,
-        video_codec,
-        audio_codec,
-        container.to_string(),
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(params) => params,
-        Err(error) => return ApiError::from(error).into_response(),
-    };
-
     let target = StreamTarget {
         session_id,
-        device_id,
+        device_id: device.to_owned(),
         item_id,
         user_id: auth.user_id,
     };

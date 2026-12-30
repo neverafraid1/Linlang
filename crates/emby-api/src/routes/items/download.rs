@@ -123,12 +123,26 @@ pub(super) async fn serve_item_file(
         )
         .await
     } else {
-        serve_local_download(path, headers).await?
+        serve_local_download(&state.delivery, &row, path, headers).await?
     };
     Ok(playback_response(permit, response))
 }
 
-pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiResult<Response> {
+pub(super) async fn serve_local_download(
+    delivery: &emby_app::delivery::Delivery,
+    row: &emby_app::delivery::DeliverySource,
+    path: &str,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let verified = delivery
+        .open_local_media(row, path)
+        .await
+        .map_err(|error| match error {
+            emby_app::AppError::NotFound(_) => {
+                ApiError::NotFound("Item has no downloadable file".into())
+            }
+            other => ApiError::from(other),
+        })?;
     let content_type = match std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -148,7 +162,7 @@ pub(super) async fn serve_local_download(path: &str, headers: HeaderMap) -> ApiR
         .filter(|name| !name.is_empty())
         .unwrap_or("download");
     let disposition = attachment_header(download_name);
-    crate::media_io::serve_local_media(path, content_type, headers, Some(disposition))
+    crate::media_io::serve_verified_local_media(verified, content_type, headers, Some(disposition))
         .await
         .map_err(|(op, error)| {
             if error.kind() == std::io::ErrorKind::NotFound {

@@ -671,3 +671,152 @@ fn catalog_classification_does_not_expand_live_protocols() {
     .unwrap();
     assert_eq!(source.as_ffmpeg_input(), "/shows/movie.mkv");
 }
+
+#[test]
+fn sidecar_sanitization_drops_external_streams_and_strips_paths_and_urls() {
+    let malicious = br#"{
+        "MediaSourceInfo": {
+            "Container": "mkv",
+            "Size": 4096,
+            "DirectStreamUrl": "http://169.254.169.254/latest/meta-data/",
+            "EncoderPath": "/etc/shadow",
+            "ProbePath": "/app/.env",
+            "RequiredHttpHeaders": { "Authorization": "Bearer stolen" },
+            "MediaStreams": [
+                {
+                    "Index": 0,
+                    "Type": "Video",
+                    "Codec": "hevc",
+                    "Width": 1920,
+                    "Height": 1080,
+                    "Path": "/app/.env",
+                    "DeliveryUrl": "https://evil.example/payload",
+                    "IsExternalUrl": true
+                },
+                {
+                    "Index": 1,
+                    "Type": "Attachment",
+                    "IsExternal": true,
+                    "Path": "/app/.env",
+                    "Title": "stolen.txt"
+                },
+                {
+                    "Index": 2,
+                    "Type": "Subtitle",
+                    "Codec": "srt",
+                    "IsExternal": true,
+                    "Path": "/etc/passwd"
+                },
+                {
+                    "Index": 3,
+                    "Type": "Subtitle",
+                    "Codec": "subrip",
+                    "IsExternal": false,
+                    "Path": "/etc/passwd",
+                    "DeliveryMethod": "External",
+                    "DeliveryUrl": "/evil",
+                    "IsExternalUrl": true
+                },
+                {
+                    "Index": 4,
+                    "Type": "Attachment",
+                    "IsExternal": false,
+                    "Path": "/etc/hosts",
+                    "Title": "font.ttf"
+                }
+            ]
+        }
+    }"#;
+
+    let parsed = parse_mediainfo_sidecar(malicious, "/media/movie.mkv").unwrap();
+    assert!(parsed.source_info.direct_stream_url.is_none());
+    assert!(parsed.source_info.encoder_path.is_none());
+    assert!(parsed.source_info.probe_path.is_none());
+    assert!(parsed.source_info.required_http_headers.is_empty());
+    assert_eq!(parsed.source_info.media_streams.len(), 3);
+    for stream in &parsed.source_info.media_streams {
+        assert!(!stream.is_external);
+        assert!(stream.path.is_none(), "stream path must be stripped");
+        assert!(stream.delivery_url.is_none());
+        assert!(stream.is_external_url.is_none());
+        assert!(stream.protocol.is_none());
+    }
+    let subtitle = parsed
+        .source_info
+        .media_streams
+        .iter()
+        .find(|s| s.index == 3)
+        .unwrap();
+    assert_eq!(
+        subtitle.delivery_method,
+        Some(SubtitleDeliveryMethod::Embed)
+    );
+
+    // A sidecar whose only A/V stream is external must be rejected after stripping.
+    let only_external = br#"{
+        "MediaStreams": [
+            { "Index": 0, "Type": "Video", "Codec": "h264", "IsExternal": true, "Path": "/etc/passwd" }
+        ]
+    }"#;
+    assert!(parse_mediainfo_sidecar(only_external, "/media/movie.mkv").is_err());
+}
+
+#[tokio::test]
+async fn unified_probe_isolation_covers_all_intents_for_clouddrive_and_fuse_mounts() {
+    let mountinfo = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+35 22 0:40 / /mnt/cd2\\040pool rw,nosuid,nodev - fuse.clouddrive clouddrive rw\n\
+36 22 0:41 / /mnt/nas ro,relatime - nfs4 192.168.1.2:/media ro\n\
+37 35 8:2 / /mnt/cd2\\040pool/local_ssd rw - ext4 /dev/sdb1 rw\n";
+
+    assert_eq!(
+        pipeline::mountinfo_fstype_for_path(mountinfo, Path::new("/media/movie.mkv")).as_deref(),
+        Some("ext4")
+    );
+    assert_eq!(
+        pipeline::mountinfo_fstype_for_path(mountinfo, Path::new("/mnt/cd2 pool/115/a.mkv"))
+            .as_deref(),
+        Some("fuse.clouddrive")
+    );
+    assert_eq!(
+        pipeline::mountinfo_fstype_for_path(mountinfo, Path::new("/mnt/nas/movie.mkv")).as_deref(),
+        Some("nfs4")
+    );
+    // Longest mount point prefix wins.
+    assert_eq!(
+        pipeline::mountinfo_fstype_for_path(
+            mountinfo,
+            Path::new("/mnt/cd2 pool/local_ssd/fast.mkv")
+        )
+        .as_deref(),
+        Some("ext4")
+    );
+
+    assert!(pipeline::is_isolated_mount_fstype("fuse"));
+    assert!(pipeline::is_isolated_mount_fstype("fuse.clouddrive"));
+    assert!(pipeline::is_isolated_mount_fstype("nfs4"));
+    assert!(pipeline::is_isolated_mount_fstype("cifs"));
+    assert!(!pipeline::is_isolated_mount_fstype("ext4"));
+    assert!(!pipeline::is_isolated_mount_fstype("tmpfs"));
+
+    let cloud = emby_clouddrive::CloudDriveService::new(emby_clouddrive::CloudDriveConfig {
+        cloud_drive_url: "http://127.0.0.1:19798".into(),
+        api_token: "tok".into(),
+        path_prefix_overrides: "/CloudNAS=>/mnt/cd2".into(),
+        ..Default::default()
+    });
+    for intent in [
+        ProbeIntent::Scan,
+        ProbeIntent::IsolatedScan,
+        ProbeIntent::Playback,
+        ProbeIntent::ManualRefresh,
+        ProbeIntent::ForceRefresh,
+    ] {
+        assert_eq!(
+            pipeline::decide_local_probe_execution(intent, "/mnt/cd2/115/film.mkv", Some(&cloud))
+                .await,
+            pipeline::LocalProbeExecution::IsolatedWorker,
+            "intent {intent:?} must isolate CloudDrive2 mount probes"
+        );
+    }
+}

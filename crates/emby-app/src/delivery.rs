@@ -18,7 +18,12 @@ use emby_playback::{
     },
 };
 use serde_json::Value;
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    io::ErrorKind,
+    net::IpAddr,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 pub const NETWORK_UNAVAILABLE: &str = "Unable to verify client network for direct-link policy";
 pub const CONTEXT_UNAVAILABLE: &str = "Unable to resolve direct-link context";
@@ -54,6 +59,14 @@ impl DeliverySource {
         self.play_path()
             .is_some_and(emby_media::strm::is_remote_target)
     }
+    pub fn is_local_strm(&self) -> bool {
+        !self.remote()
+            && (self.target.is_some()
+                || self
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p))))
+    }
 }
 impl From<MediaItemRow> for DeliverySource {
     fn from(row: MediaItemRow) -> Self {
@@ -87,6 +100,10 @@ pub struct Delivery {
     jobs: crate::runtime::JobRuntime,
     clouddrive: Arc<emby_clouddrive::CloudDriveService>,
     relay: emby_media::strm::StrmRelayHandler,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    #[cfg(test)]
+    test_library_roots: Option<Vec<PathBuf>>,
 }
 impl crate::runtime::ServiceFactory {
     pub fn delivery(
@@ -100,6 +117,10 @@ impl crate::runtime::ServiceFactory {
             direct_link,
             clouddrive,
             relay: emby_media::strm::StrmRelayHandler::new(),
+            data_dir: self.config.data_dir.clone(),
+            cache_dir: self.config.cache_dir.clone(),
+            #[cfg(test)]
+            test_library_roots: None,
         }
     }
 }
@@ -245,5 +266,668 @@ impl Delivery {
         self.direct_link
             .record_error(ctx, allow_fallback, message)
             .into_plan(intent, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_library_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.test_library_roots = Some(roots);
+        self
+    }
+
+    async fn resolve_base_library_roots(
+        &self,
+        library_id: i64,
+        include_local_strm_roots: bool,
+    ) -> AppResult<Vec<PathBuf>> {
+        #[cfg(test)]
+        if let Some(roots) = &self.test_library_roots {
+            let mut canonical = Vec::new();
+            for root in roots {
+                push_canonical_root(&mut canonical, root).await?;
+            }
+            if include_local_strm_roots {
+                append_runtime_local_strm_roots(
+                    &mut canonical,
+                    Some(&self.clouddrive),
+                    Some(&self.direct_link),
+                )
+                .await?;
+            }
+            return Ok(canonical);
+        }
+        load_library_read_roots(
+            &self.accounts.db,
+            library_id,
+            include_local_strm_roots,
+            Some(&self.clouddrive),
+            Some(&self.direct_link),
+        )
+        .await
+    }
+
+    /// Open a local media file (or local STRM target) and validate via its
+    /// opened file descriptor that it is a regular file contained within the
+    /// item's authorized read roots.
+    pub async fn open_local_media(
+        &self,
+        row: &DeliverySource,
+        path: &str,
+    ) -> AppResult<VerifiedLocalFile> {
+        let roots = self
+            .resolve_base_library_roots(row.library_id, row.is_local_strm())
+            .await?;
+        open_verified_file_in_roots(Path::new(path), &roots)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// Verify a local media or local STRM path via opened-FD containment and
+    /// return its verified canonical path (suitable for FFmpeg/transcode/HEAD
+    /// callers such as `hls_playlist.rs` and `progressive.rs`).
+    pub async fn authorize_local_media_path(
+        &self,
+        row: &DeliverySource,
+        path: &str,
+    ) -> AppResult<PathBuf> {
+        self.open_local_media(row, path)
+            .await
+            .map(|verified| verified.canonical_path)
+    }
+
+    /// Open an external, managed, or cached-extracted subtitle file for an
+    /// item, verifying regular-file type and canonical containment via the
+    /// opened file descriptor.
+    pub async fn open_item_subtitle(
+        &self,
+        library_id: i64,
+        item_id: i64,
+        path: &str,
+    ) -> AppResult<VerifiedLocalFile> {
+        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        push_canonical_root(
+            &mut roots,
+            &self.data_dir.join("subtitles").join(item_id.to_string()),
+        )
+        .await?;
+        push_canonical_root(
+            &mut roots,
+            &self.cache_dir.join("subtitles").join(item_id.to_string()),
+        )
+        .await?;
+        open_verified_file_in_roots(Path::new(path), &roots)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// Open an external or cached-extracted attachment file for an item,
+    /// verifying regular-file type and canonical containment via the opened
+    /// file descriptor.
+    pub async fn open_item_attachment(
+        &self,
+        library_id: i64,
+        item_id: i64,
+        path: &str,
+    ) -> AppResult<VerifiedLocalFile> {
+        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        push_canonical_root(
+            &mut roots,
+            &self.cache_dir.join("attachments").join(item_id.to_string()),
+        )
+        .await?;
+        open_verified_file_in_roots(Path::new(path), &roots)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// Validate a subtitle deletion target using parent canonical containment
+    /// inside the item's library roots or `{data_dir}/subtitles/{item_id}`.
+    /// Never grants delete permission from local STRM target roots.
+    pub async fn authorize_subtitle_delete(
+        &self,
+        library_id: i64,
+        item_id: i64,
+        path: &Path,
+    ) -> AppResult<Option<PathBuf>> {
+        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        push_canonical_root(
+            &mut roots,
+            &self.data_dir.join("subtitles").join(item_id.to_string()),
+        )
+        .await?;
+        authorize_file_delete_in_roots(path, &roots).await
+    }
+}
+
+/// An opened regular file whose canonical path has been verified via the opened
+/// file descriptor against an explicit list of canonicalized allowed roots.
+#[derive(Debug)]
+pub struct VerifiedLocalFile {
+    pub file: tokio::fs::File,
+    pub metadata: std::fs::Metadata,
+    pub canonical_path: PathBuf,
+}
+
+/// Error classification for opened-FD local file security checks.
+#[derive(Debug)]
+pub enum LocalFileOpenError {
+    /// Relative path, empty allowed roots, or symlink/path escape outside allowed roots.
+    OutsideAllowedRoots(String),
+    /// Missing file or non-regular entry (directory, FIFO, socket, device).
+    NotFound,
+    /// Underlying OS / storage I/O error (e.g. FUSE EIO, EACCES inside authorized root).
+    Io(std::io::Error),
+}
+
+impl From<LocalFileOpenError> for AppError {
+    fn from(error: LocalFileOpenError) -> Self {
+        match error {
+            LocalFileOpenError::OutsideAllowedRoots(message) => AppError::Forbidden(message),
+            LocalFileOpenError::NotFound => AppError::NotFound("File not found".into()),
+            LocalFileOpenError::Io(io_err) => AppError::IoError(io_err),
+        }
+    }
+}
+
+fn canonical_path_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    a.len() == b.len() && a.modified().ok() == b.modified().ok()
+}
+
+async fn resolve_opened_file_canonical_path(
+    file: &tokio::fs::File,
+    original_path: &Path,
+    opened_meta: &std::fs::Metadata,
+) -> Result<PathBuf, LocalFileOpenError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        if let Ok(resolved) = tokio::fs::read_link(&fd_link).await {
+            if resolved
+                .to_str()
+                .is_some_and(|text| text.ends_with(" (deleted)"))
+            {
+                return Err(LocalFileOpenError::NotFound);
+            }
+            if resolved.is_absolute() {
+                return Ok(resolved);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+
+    let canonical = tokio::fs::canonicalize(original_path)
+        .await
+        .map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                LocalFileOpenError::NotFound
+            } else {
+                LocalFileOpenError::Io(err)
+            }
+        })?;
+    let canon_meta = tokio::fs::metadata(&canonical).await.map_err(|err| {
+        if err.kind() == ErrorKind::NotFound {
+            LocalFileOpenError::NotFound
+        } else {
+            LocalFileOpenError::Io(err)
+        }
+    })?;
+    if !same_file_identity(opened_meta, &canon_meta) {
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
+            "File changed during path verification".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Open `path` for read and verify via the opened file descriptor that:
+/// 1. `path` is absolute and `allowed_roots` is non-empty,
+/// 2. the opened object is a regular file (rejecting directories, FIFOs, sockets),
+/// 3. the opened object's kernel-resolved canonical path lies within `allowed_roots`
+///    (blocking leaf symlink escapes, parent symlink escapes, and TOCTOU races).
+pub async fn open_verified_file_in_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<VerifiedLocalFile, LocalFileOpenError> {
+    if !path.is_absolute() {
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
+            "File path must be absolute".into(),
+        ));
+    }
+
+    // Fast pre-check via stat/canonicalize so missing files (including files
+    // under a removed library directory) return `NotFound` and special files or
+    // out-of-root targets are never even passed to `open()`.
+    let pre_meta = match tokio::fs::metadata(path).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            if allowed_roots.is_empty() || path_known_outside_roots(path, allowed_roots).await {
+                return Err(LocalFileOpenError::OutsideAllowedRoots(
+                    "File path is outside authorized storage roots".into(),
+                ));
+            }
+            return Err(LocalFileOpenError::Io(err));
+        }
+        Err(err) => return Err(LocalFileOpenError::Io(err)),
+    };
+    if !pre_meta.is_file() {
+        return Err(LocalFileOpenError::NotFound);
+    }
+    if allowed_roots.is_empty() {
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
+            "No authorized storage roots available".into(),
+        ));
+    }
+    if let Ok(canon) = tokio::fs::canonicalize(path).await
+        && !canonical_path_in_roots(&canon, allowed_roots)
+    {
+        tracing::warn!(
+            path = %path.display(),
+            resolved = %canon.display(),
+            "Rejected local file read outside authorized roots"
+        );
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
+            "File path is outside authorized storage roots".into(),
+        ));
+    }
+
+    let mut options = tokio::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            if path_known_outside_roots(path, allowed_roots).await {
+                return Err(LocalFileOpenError::OutsideAllowedRoots(
+                    "File path is outside authorized storage roots".into(),
+                ));
+            }
+            return Err(LocalFileOpenError::Io(err));
+        }
+        Err(err) => return Err(LocalFileOpenError::Io(err)),
+    };
+
+    let metadata = file.metadata().await.map_err(LocalFileOpenError::Io)?;
+    if !metadata.is_file() {
+        return Err(LocalFileOpenError::NotFound);
+    }
+
+    let canonical_path = resolve_opened_file_canonical_path(&file, path, &metadata).await?;
+    if !canonical_path_in_roots(&canonical_path, allowed_roots) {
+        tracing::warn!(
+            path = %path.display(),
+            resolved = %canonical_path.display(),
+            "Rejected local file read outside authorized roots"
+        );
+        return Err(LocalFileOpenError::OutsideAllowedRoots(
+            "File path is outside authorized storage roots".into(),
+        ));
+    }
+
+    Ok(VerifiedLocalFile {
+        file,
+        metadata,
+        canonical_path,
+    })
+}
+
+async fn path_known_outside_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if let Ok(canon) = tokio::fs::canonicalize(path).await {
+        return !canonical_path_in_roots(&canon, allowed_roots);
+    }
+    if let Some(parent) = path.parent()
+        && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
+    {
+        return !canonical_path_in_roots(&canon_parent, allowed_roots);
+    }
+    false
+}
+
+/// Authorize a file unlink using parent canonical containment (suitable for
+/// delete semantics: unlinking a leaf symlink removes the link entry itself
+/// rather than following it, while escaping parent symlinks are rejected).
+///
+/// Returns `Ok(None)` when the target file is already absent on disk (after
+/// still checking that an existing parent directory lies within `allowed_roots`).
+pub async fn authorize_file_delete_in_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> AppResult<Option<PathBuf>> {
+    if !path.is_absolute() {
+        return Err(AppError::Forbidden(
+            "Refusing to delete file outside authorized storage roots".into(),
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| AppError::Forbidden("Delete target has no parent directory".into()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| AppError::Forbidden("Delete target has no file name".into()))?;
+
+    let exists = match tokio::fs::symlink_metadata(path).await {
+        Ok(meta) if meta.is_dir() => {
+            return Err(AppError::Forbidden("Refusing to delete a directory".into()));
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(AppError::IoError(err)),
+    };
+
+    let canon_parent = match tokio::fs::canonicalize(parent).await {
+        Ok(canon) => canon,
+        Err(err) if err.kind() == ErrorKind::NotFound && !exists => return Ok(None),
+        Err(err) => return Err(AppError::IoError(err)),
+    };
+    if !canonical_path_in_roots(&canon_parent, allowed_roots) {
+        tracing::warn!(
+            path = %path.display(),
+            parent = %canon_parent.display(),
+            "Refusing to delete file outside authorized storage roots"
+        );
+        return Err(AppError::Forbidden(
+            "Refusing to delete file outside authorized storage roots".into(),
+        ));
+    }
+    Ok(exists.then(|| canon_parent.join(file_name)))
+}
+
+async fn push_canonical_root(out: &mut Vec<PathBuf>, candidate: &Path) -> AppResult<()> {
+    if !candidate.is_absolute() {
+        return Ok(());
+    }
+    match tokio::fs::canonicalize(candidate).await {
+        Ok(canon) => {
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(AppError::IoError(err)),
+    }
+}
+
+/// Fail-closed parser for the optional library option `AllowedLocalStrmRoots`.
+pub fn allowed_local_strm_roots_from_options(options: &Value) -> AppResult<Vec<PathBuf>> {
+    let Some(raw) = options
+        .as_object()
+        .and_then(|obj| obj.get("AllowedLocalStrmRoots"))
+    else {
+        return Ok(Vec::new());
+    };
+    let entries = raw.as_array().ok_or_else(|| {
+        AppError::ValidationError("AllowedLocalStrmRoots must be an array of absolute paths".into())
+    })?;
+    let mut roots = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(text) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(AppError::ValidationError(
+                "AllowedLocalStrmRoots entries must be non-empty strings".into(),
+            ));
+        };
+        let path = PathBuf::from(text);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return Err(AppError::ValidationError(
+                "AllowedLocalStrmRoots entries must be absolute paths without '..'".into(),
+            ));
+        }
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    Ok(roots)
+}
+
+async fn append_runtime_local_strm_roots(
+    roots: &mut Vec<PathBuf>,
+    clouddrive: Option<&emby_clouddrive::CloudDriveService>,
+    direct_link: Option<&DirectLinkService>,
+) -> AppResult<()> {
+    let env_roots = emby_core::settings::allowed_local_strm_roots_from_env()
+        .map_err(|err| AppError::InternalError(err.into()))?;
+    for root in env_roots {
+        push_canonical_root(roots, &root).await?;
+    }
+    if let Some(cloud) = clouddrive {
+        for root in cloud.authorized_mount_roots().await {
+            push_canonical_root(roots, Path::new(&root)).await?;
+        }
+    }
+    if let Some(dl) = direct_link {
+        let cfg = dl.config();
+        for prefix in &cfg.path_prefixes {
+            let trimmed = prefix.trim();
+            let candidate = Path::new(trimmed);
+            if candidate.is_absolute()
+                && !candidate
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+            {
+                push_canonical_root(roots, candidate).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load canonicalized authorized read roots for a library.
+///
+/// Ordinary media uses ONLY the library's configured roots. Local STRM targets
+/// additionally authorize explicitly configured `AllowedLocalStrmRoots`,
+/// `ALLOWED_LOCAL_STRM_ROOTS`, active CloudDrive2 mount prefixes, and
+/// configured DirectLink path prefixes.
+pub async fn load_library_read_roots(
+    db: &emby_db::PgPool,
+    library_id: i64,
+    include_local_strm_roots: bool,
+    clouddrive: Option<&emby_clouddrive::CloudDriveService>,
+    direct_link: Option<&DirectLinkService>,
+) -> AppResult<Vec<PathBuf>> {
+    let library = emby_db::repo::libraries::get_by_id(db, library_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Library {library_id} not found")))?;
+    let raw_paths = crate::library_helpers::library_paths(&library)?;
+    let mut roots = Vec::new();
+    for raw in raw_paths {
+        push_canonical_root(&mut roots, Path::new(&raw)).await?;
+    }
+    if include_local_strm_roots {
+        for opt_root in allowed_local_strm_roots_from_options(&library.options)? {
+            push_canonical_root(&mut roots, &opt_root).await?;
+        }
+        append_runtime_local_strm_roots(&mut roots, clouddrive, direct_link).await?;
+    }
+    Ok(roots)
+}
+
+/// Shared local media/STRM path verifier for background probe and preview
+/// workers that hold a DB pool and optional CloudDrive handle.
+pub async fn authorize_local_media_target(
+    db: &emby_db::PgPool,
+    clouddrive: Option<&emby_clouddrive::CloudDriveService>,
+    direct_link: Option<&DirectLinkService>,
+    library_id: i64,
+    is_local_strm: bool,
+    path: &str,
+) -> AppResult<PathBuf> {
+    let roots =
+        load_library_read_roots(db, library_id, is_local_strm, clouddrive, direct_link).await?;
+    open_verified_file_in_roots(Path::new(path), &roots)
+        .await
+        .map(|verified| verified.canonical_path)
+        .map_err(AppError::from)
+}
+
+#[cfg(test)]
+mod file_access_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn opened_fd_read_allows_in_root_and_rejects_escapes_leaf_symlinks_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_root = dir.path().join("library");
+        let outside_dir = dir.path().join("outside");
+        let cd2_mount = dir.path().join("cd2_mount");
+        for d in [&lib_root, &outside_dir, &cd2_mount] {
+            tokio::fs::create_dir_all(d).await.unwrap();
+        }
+        let in_lib = lib_root.join("movie.mkv");
+        let secret = outside_dir.join("secret.env");
+        let cd2_movie = cd2_mount.join("mounted.mkv");
+        tokio::fs::write(&in_lib, b"media").await.unwrap();
+        tokio::fs::write(&secret, b"DB_PASS=123").await.unwrap();
+        tokio::fs::write(&cd2_movie, b"cd2-media").await.unwrap();
+
+        let canon_lib = tokio::fs::canonicalize(&lib_root).await.unwrap();
+        let canon_cd2 = tokio::fs::canonicalize(&cd2_mount).await.unwrap();
+
+        // 1. Regular file inside library root succeeds.
+        let opened = open_verified_file_in_roots(&in_lib, std::slice::from_ref(&canon_lib))
+            .await
+            .unwrap();
+        assert_eq!(opened.metadata.len(), 5);
+        assert_eq!(
+            opened.canonical_path,
+            tokio::fs::canonicalize(&in_lib).await.unwrap()
+        );
+
+        // 2. Direct outside path, relative path, empty roots on existing file,
+        //    missing file under deleted root, and directory are handled accurately.
+        assert!(matches!(
+            open_verified_file_in_roots(&secret, std::slice::from_ref(&canon_lib)).await,
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
+        ));
+        assert!(matches!(
+            open_verified_file_in_roots(&secret, &[]).await,
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
+        ));
+        assert!(matches!(
+            open_verified_file_in_roots(&dir.path().join("removed-root/movie.srt"), &[]).await,
+            Err(LocalFileOpenError::NotFound)
+        ));
+        assert!(matches!(
+            open_verified_file_in_roots(
+                Path::new("relative/movie.mkv"),
+                std::slice::from_ref(&canon_lib)
+            )
+            .await,
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
+        ));
+        assert!(matches!(
+            open_verified_file_in_roots(&lib_root, std::slice::from_ref(&canon_lib)).await,
+            Err(LocalFileOpenError::NotFound)
+        ));
+
+        // 3. Local STRM targeting CD2 mount is rejected when only library root is allowed,
+        //    and allowed once CD2 mount root is included.
+        assert!(matches!(
+            open_verified_file_in_roots(&cd2_movie, std::slice::from_ref(&canon_lib)).await,
+            Err(LocalFileOpenError::OutsideAllowedRoots(_))
+        ));
+        let opened_cd2 = open_verified_file_in_roots(&cd2_movie, &[canon_lib.clone(), canon_cd2])
+            .await
+            .unwrap();
+        assert_eq!(opened_cd2.metadata.len(), 9);
+
+        #[cfg(unix)]
+        {
+            // 4. Leaf symlink escaping library root MUST be rejected on READ,
+            //    while intra-library symlink is allowed.
+            let escaping_leaf = lib_root.join("evil.srt");
+            std::os::unix::fs::symlink(&secret, &escaping_leaf).unwrap();
+            assert!(matches!(
+                open_verified_file_in_roots(&escaping_leaf, std::slice::from_ref(&canon_lib)).await,
+                Err(LocalFileOpenError::OutsideAllowedRoots(_))
+            ));
+
+            let escaping_parent = lib_root.join("escaped_dir");
+            std::os::unix::fs::symlink(&outside_dir, &escaping_parent).unwrap();
+            assert!(matches!(
+                open_verified_file_in_roots(
+                    &escaping_parent.join("secret.env"),
+                    std::slice::from_ref(&canon_lib)
+                )
+                .await,
+                Err(LocalFileOpenError::OutsideAllowedRoots(_))
+            ));
+
+            let internal_link = lib_root.join("alias.mkv");
+            std::os::unix::fs::symlink(&in_lib, &internal_link).unwrap();
+            assert!(
+                open_verified_file_in_roots(&internal_link, std::slice::from_ref(&canon_lib))
+                    .await
+                    .is_ok()
+            );
+
+            // 5. Delete semantics: leaf symlink inside root CAN be authorized
+            //    (unlinking removes the link itself, not the target), while parent
+            //    symlink escape or outside path is rejected!
+            let del_leaf =
+                authorize_file_delete_in_roots(&escaping_leaf, std::slice::from_ref(&canon_lib))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(del_leaf, canon_lib.join("evil.srt"));
+
+            assert!(matches!(
+                authorize_file_delete_in_roots(
+                    &escaping_parent.join("secret.env"),
+                    std::slice::from_ref(&canon_lib)
+                )
+                .await,
+                Err(AppError::Forbidden(_))
+            ));
+            assert!(matches!(
+                authorize_file_delete_in_roots(&secret, std::slice::from_ref(&canon_lib)).await,
+                Err(AppError::Forbidden(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn allowed_local_strm_roots_option_fails_closed_on_malformed_values() {
+        assert_eq!(
+            allowed_local_strm_roots_from_options(&serde_json::json!({})).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            allowed_local_strm_roots_from_options(
+                &serde_json::json!({"AllowedLocalStrmRoots": ["/mnt/cd2", "/mnt/fuse", "/mnt/cd2"]})
+            )
+            .unwrap(),
+            vec![PathBuf::from("/mnt/cd2"), PathBuf::from("/mnt/fuse")]
+        );
+        for bad in [
+            serde_json::json!({"AllowedLocalStrmRoots": "/mnt/cd2"}),
+            serde_json::json!({"AllowedLocalStrmRoots": ["relative/dir"]}),
+            serde_json::json!({"AllowedLocalStrmRoots": ["/mnt/cd2/../etc"]}),
+            serde_json::json!({"AllowedLocalStrmRoots": [123]}),
+            serde_json::json!({"AllowedLocalStrmRoots": [""]}),
+        ] {
+            assert!(
+                allowed_local_strm_roots_from_options(&bad).is_err(),
+                "expected invalid option to fail closed: {bad}"
+            );
+        }
     }
 }

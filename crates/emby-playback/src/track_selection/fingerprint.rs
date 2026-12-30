@@ -9,11 +9,20 @@ pub(super) fn match_remembered_track(
     if remembered.disabled {
         return None;
     }
+    if !is_audio
+        && is_item_scope
+        && remembered.is_external
+        && remembered.language.is_none()
+        && remembered.signature_label.is_none()
+    {
+        return match_untagged_external_subtitle(candidates, remembered);
+    }
     let remembered_is_commentary = is_audio
-        && remembered
-            .signature_label
-            .as_deref()
-            .is_some_and(is_commentary_text);
+        && (remembered.is_commentary
+            || remembered
+                .signature_label
+                .as_deref()
+                .is_some_and(is_commentary_text));
 
     let mut best: Option<(i32, bool, std::cmp::Reverse<i32>)> = None;
     for candidate in candidates {
@@ -36,6 +45,28 @@ pub(super) fn match_remembered_track(
         }
     }
     best.map(|(_, _, std::cmp::Reverse(index))| index)
+}
+
+/// Within the same physical version only, allow strict unique structural
+/// matching for an untagged external subtitle (`Movie.srt`) whose language and
+/// signature label are both absent.
+fn match_untagged_external_subtitle(
+    candidates: &[ClassifiedStream<'_>],
+    remembered: &TrackFingerprint,
+) -> Option<i32> {
+    let expected_index = remembered.stream_index?;
+    let mut matches = candidates.iter().filter(|candidate| {
+        candidate.stream.is_external
+            && candidate.language.is_none()
+            && candidate.signature_label.is_none()
+            && candidate.stream.index == expected_index
+            && candidate.variant == remembered.variant
+            && candidate.codec == remembered.codec
+            && candidate.stream.is_forced == remembered.is_forced
+            && candidate.is_hearing_impaired == remembered.is_hearing_impaired
+    });
+    let matched = matches.next()?;
+    matches.next().is_none().then_some(matched.stream.index)
 }
 
 fn remembered_candidate_is_compatible(

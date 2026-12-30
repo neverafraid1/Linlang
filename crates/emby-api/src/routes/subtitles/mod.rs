@@ -22,7 +22,7 @@ use axum::{
 };
 use emby_app::runtime::non_empty_config_value;
 use emby_app::subtitles::{
-    ManagedSubtitle, SubtitleState, delete_subtitle_stream, resolve_attachment,
+    ManagedSubtitle, SubtitleState, delete_subtitle_stream, open_attachment,
     sanitize_attachment_filename, save_managed_subtitle,
 };
 use emby_core::timing::{HlsClock, SubtitleWindow};

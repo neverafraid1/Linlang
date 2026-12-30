@@ -1,9 +1,51 @@
 //! Common HTTP destination policy for configured services and redirect targets.
 use std::{net::IpAddr, str::FromStr};
 
+pub const MAX_HTTP_REDIRECTS: usize = 10;
+
 fn is_blocked_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    octets == [169, 254, 169, 254] || octets == [169, 254, 170, 2]
+    matches!(
+        v4.octets(),
+        [169, 254, 169, 254]
+            | [169, 254, 170, 2]
+            | [169, 254, 169, 253]
+            | [169, 254, 169, 123]
+            | [100, 100, 100, 200]
+    )
+}
+
+fn is_blocked_metadata_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        || segs == [0xfe80, 0, 0, 0, 0, 0, 0xa9fe, 0xa9fe]
+    {
+        return true;
+    }
+    if v6.to_ipv4_mapped().is_some_and(is_blocked_metadata_ipv4) {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 form (`::a.b.c.d`) can still parse as
+    // an IPv6 literal and reach IPv4 metadata services on dual-stack stacks.
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let embedded = std::net::Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        if is_blocked_metadata_ipv4(embedded) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_blocked_metadata_host(lower_host: &str) -> bool {
+    matches!(
+        lower_host,
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "metadata.azure.internal"
+            | "metadata.tencentyun.com"
+            | "metadata.aliyuncs.com"
+    )
 }
 
 pub fn validate_http_url(raw: &str) -> Result<url::Url, &'static str> {
@@ -25,22 +67,36 @@ pub fn validate_http_url(raw: &str) -> Result<url::Url, &'static str> {
         .trim_matches(['[', ']'])
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    if lower_host == "metadata.google.internal" {
+    if is_blocked_metadata_host(&lower_host) {
         return Err("target host is not allowed");
     }
     if let Ok(ip) = IpAddr::from_str(&lower_host) {
         let blocked = match ip {
             IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
-            IpAddr::V6(v6) => {
-                v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                    || v6.to_ipv4_mapped().is_some_and(is_blocked_metadata_ipv4)
-            }
+            IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
         };
         if blocked {
             return Err("target metadata IP is not allowed");
         }
     }
     Ok(parsed)
+}
+
+/// Validate a redirect hop for server-side HTTP(S) fetches (STRM relay,
+/// remote Content-Length HEAD probes). Blocks cloud metadata endpoints,
+/// embedded credentials, non-HTTP(S) schemes, and redirect loops while
+/// preserving authorized LAN media origins and signed public CDNs.
+pub fn validate_http_redirect(url: &url::Url, previous_len: usize) -> Result<(), &'static str> {
+    validate_http_redirect_url(url.as_str(), previous_len)
+}
+
+/// String-based redirect validator so callers using `reqwest::Url` do not rely
+/// on identical `url` crate types across workspace crates.
+pub fn validate_http_redirect_url(raw: &str, previous_len: usize) -> Result<(), &'static str> {
+    if previous_len >= MAX_HTTP_REDIRECTS {
+        return Err("exceeded maximum redirect count");
+    }
+    validate_http_url(raw).map(|_| ())
 }
 
 /// HTTP responses for which the caller can retry an idempotent operation.
@@ -70,4 +126,50 @@ pub fn transient_network_cause(error: &dyn std::error::Error) -> bool {
         cause = source.source();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_http_url_blocks_cloud_metadata_and_embedded_credentials() {
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://[::169.254.169.254]/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata.aliyuncs.com/latest/",
+            "http://user:pass@192.168.1.10:5244/movie.mkv",
+            "https://token@cdn.example.com/movie.mkv",
+            "file:///etc/passwd",
+            "ftp://example.com/movie.mkv",
+        ] {
+            assert!(
+                validate_http_url(blocked).is_err(),
+                "expected URL to be rejected: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_http_url_preserves_lan_media_origins_and_signed_cdns() {
+        for allowed in [
+            "http://127.0.0.1:5244/d/115/movie.mkv",
+            "http://192.168.1.50:19798/static/movie.mkv",
+            "http://10.0.0.10:5244/d/show.mkv",
+            "http://100.64.0.12:5244/d/tailscale.mkv",
+            "https://cdn.example.com/path/movie.mkv?sign=abc123&t=999",
+        ] {
+            let parsed = validate_http_url(allowed).expect("expected URL to be allowed");
+            assert!(validate_http_redirect(&parsed, 0).is_ok());
+            assert!(validate_http_redirect(&parsed, MAX_HTTP_REDIRECTS - 1).is_ok());
+            assert!(validate_http_redirect(&parsed, MAX_HTTP_REDIRECTS).is_err());
+        }
+    }
 }

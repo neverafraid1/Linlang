@@ -1,7 +1,7 @@
 use super::*;
 
 impl TranscodeManager {
-    /// Start an HLS transcode. Returns the playlist path and a process-exit watch receiver.
+    /// Start an HLS transcode. Returns the playlist path and a process-outcome watch receiver.
     pub async fn start_hls(
         &self,
         params: TranscodeParams,
@@ -19,6 +19,7 @@ impl TranscodeManager {
             user_id,
             request_meta,
             false,
+            None,
         )
         .await
     }
@@ -37,6 +38,7 @@ impl TranscodeManager {
         request_meta: HlsRequestMetadata,
     ) -> MediaResult<HlsSessionHandle> {
         params.hw_accel = None;
+        params.hw_gpu_scale = None;
         self.start_hls_inner(
             params,
             session_id,
@@ -45,6 +47,35 @@ impl TranscodeManager {
             user_id,
             request_meta,
             true,
+            None,
+        )
+        .await
+    }
+
+    /// Verified single-attempt software fallback that checks under the session
+    /// lock that `expected` has not been superseded by a newer request or stop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_hls_software_fallback_for(
+        &self,
+        mut params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: String,
+        request_meta: HlsRequestMetadata,
+        expected: HlsFallbackTarget,
+    ) -> MediaResult<HlsSessionHandle> {
+        params.hw_accel = None;
+        params.hw_gpu_scale = None;
+        self.start_hls_inner(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            request_meta,
+            true,
+            Some(expected),
         )
         .await
     }
@@ -59,8 +90,10 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
+        expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
         self.ensure_hls_reaper();
+        let _launch = self.try_begin_launch()?;
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
         self.start_hls_locked(
@@ -71,6 +104,7 @@ impl TranscodeManager {
             user_id,
             request_meta,
             fell_back_to_software,
+            expected_fallback,
         )
         .await
     }
@@ -103,6 +137,7 @@ impl TranscodeManager {
         normalized.tracks = existing.params.tracks;
         if normalized.tracks == crate::playback::plan::TrackInventory::AudioOnly {
             normalized.hw_accel = None;
+            normalized.hw_gpu_scale = None;
         }
         if !existing.matches_params(normalized) {
             return None;
@@ -154,7 +189,20 @@ impl TranscodeManager {
         user_id: String,
         request_meta: HlsRequestMetadata,
         fell_back_to_software: bool,
+        expected_fallback: Option<HlsFallbackTarget>,
     ) -> MediaResult<HlsSessionHandle> {
+        if self.is_shutting_down() {
+            return Err(MediaError::ServiceUnavailable(
+                "Server is shutting down; new transcodes are not accepted".into(),
+            ));
+        }
+        if let Some(expected) = expected_fallback
+            && self.hls_fallback_superseded(&session_id, &expected)
+        {
+            return Err(MediaError::TranscodeError(
+                "Hardware transcode fallback superseded by a newer HLS request".into(),
+            ));
+        }
         let parsed_user_id = Uuid::parse_str(&user_id).ok();
         let caller_uid = parsed_user_id.unwrap_or_else(Uuid::nil);
         let non_uuid_user_mismatch = parsed_user_id.is_none()
@@ -223,13 +271,19 @@ impl TranscodeManager {
             }
         };
 
-        // Stderr monitor
-        if let Some(stderr) = child.stderr.take() {
-            spawn_stderr_monitor(stderr, session_id.clone(), "HLS");
-        }
+        let stderr = child.stderr.take();
 
         let generation = Uuid::new_v4();
-        let _registration = self.lock_registry();
+        let registration = self.lock_registry();
+        if self.shutting_down.load(Ordering::Acquire) {
+            drop(registration);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            let _ = tokio::fs::remove_dir_all(&output_dir).await;
+            return Err(MediaError::ServiceUnavailable(
+                "Server is shutting down; HLS transcode cancelled".into(),
+            ));
+        }
         let access =
             HlsAccessContext::new(device_id.clone(), item_id.clone(), user_id, request_meta);
         self.hls_outputs.insert(
@@ -248,24 +302,25 @@ impl TranscodeManager {
         self.hls_reaper_notify.notify_one();
 
         let playlist = output_dir.join(format!("{storage_id}.m3u8"));
-        let (exit_tx, exit_rx) = watch::channel(false);
-        let exit_failed = Arc::new(AtomicBool::new(false));
+        let (outcome_tx, outcome_rx) = watch::channel(ProcessOutcome::Running);
         self.hls_sessions.insert(
             session_id.clone(),
             HlsSessionInfo {
                 storage_id: storage_id.clone(),
+                generation,
                 access,
                 params,
                 fell_back_to_software,
                 playlist_path: playlist.clone(),
-                exit_tx: exit_tx.clone(),
-                exit_failed: Arc::clone(&exit_failed),
+                outcome_tx: outcome_tx.clone(),
             },
         );
 
-        let hardware = plan.hardware.is_some();
+        let handle_plan = plan.clone();
         self.track_child(
             child,
+            stderr,
+            "HLS",
             TranscodeTaskInfo {
                 session_id: session_id.clone(),
                 user_id: parsed_user_id,
@@ -275,16 +330,34 @@ impl TranscodeManager {
                 generation,
             },
             Some(storage_id.clone()),
-            Some(exit_tx),
-            Some(Arc::clone(&exit_failed)),
+            Some(outcome_tx),
             permit,
         );
+        drop(registration);
 
         Ok(HlsSessionHandle {
-            hardware,
+            plan: handle_plan,
+            generation,
+            storage_id,
             playlist_path: playlist,
-            exit_rx,
-            exit_failed,
+            outcome_rx,
         })
+    }
+
+    fn hls_fallback_superseded(&self, session_id: &str, expected: &HlsFallbackTarget) -> bool {
+        let output_still_current = self
+            .hls_outputs
+            .get(&expected.storage_id)
+            .is_some_and(|o| o.generation == expected.generation && o.session_id == session_id);
+        if !output_still_current {
+            return true;
+        }
+        self.active_tasks
+            .get(session_id)
+            .is_some_and(|task| task.generation != expected.generation)
+            || self
+                .hls_sessions
+                .get(session_id)
+                .is_some_and(|session| session.storage_id != expected.storage_id)
     }
 }

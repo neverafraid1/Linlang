@@ -178,15 +178,9 @@ impl HlsSegments {
         meta: &HlsSegmentOwnerMeta,
     ) -> emby_db::DbResult<Option<emby_db::models::MediaItemRow>> {
         let access = self.catalog_access();
-        use emby_media::playback::plan::TrackPlan;
         let permissions = emby_catalog::access::MediaPermissions::load(access, user_id).await?;
         if !permissions.allows("EnableMediaPlayback")
-            || super::denied_transcode_feature(
-                &permissions,
-                matches!(meta.plan.video, TrackPlan::Encode(_)),
-                matches!(meta.plan.audio, TrackPlan::Encode(_)),
-            )
-            .is_some()
+            || super::denied_plan_feature(&permissions, &meta.plan).is_some()
         {
             return Ok(None);
         }

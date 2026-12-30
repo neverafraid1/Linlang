@@ -99,11 +99,16 @@ async fn attachment_cache_separates_indices_without_changing_download_names() {
         for index in [2, 3] {
             let path = root.join(attachment_cache_name(index, name));
             let response = serve_attachment_file(path.to_str().unwrap(), name).await;
+            assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 response.headers()[header::CONTENT_DISPOSITION]
                     .to_str()
                     .unwrap(),
                 format!("attachment; filename=\"{name}\"")
+            );
+            assert_eq!(
+                response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                "nosniff"
             );
             let data = axum::body::to_bytes(response.into_body(), 16)
                 .await
@@ -111,6 +116,27 @@ async fn attachment_cache_separates_indices_without_changing_download_names() {
             assert_eq!(data.as_ref(), &[index as u8]);
         }
     }
+
+    // Non-ASCII CJK font filenames must emit a valid RFC 6266 HTTP 200 header
+    // instead of failing HeaderValue construction into HTTP 500.
+    let cjk_name = sanitize_attachment_filename("思源黑体.otf");
+    let cjk_path = root.join(attachment_cache_name(4, &cjk_name));
+    tokio::fs::write(&cjk_path, b"OTTO").await.unwrap();
+    let cjk_resp = serve_attachment_file(cjk_path.to_str().unwrap(), &cjk_name).await;
+    assert_eq!(cjk_resp.status(), StatusCode::OK);
+    let cjk_disp = cjk_resp.headers()[header::CONTENT_DISPOSITION]
+        .to_str()
+        .unwrap();
+    assert!(cjk_disp.starts_with(r#"attachment; filename="attachment.otf"; filename*=UTF-8''"#));
+    assert!(cjk_disp.contains("%E6%80%9D%E6%BA%90%E9%BB%91%E4%BD%93.otf"));
+    assert_eq!(
+        cjk_resp.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let cjk_bytes = axum::body::to_bytes(cjk_resp.into_body(), 16)
+        .await
+        .unwrap();
+    assert_eq!(cjk_bytes.as_ref(), b"OTTO");
     tokio::fs::remove_dir_all(root).await.unwrap();
 }
 

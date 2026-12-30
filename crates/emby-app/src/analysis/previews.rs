@@ -187,7 +187,11 @@ pub async fn extract_video_preview_thumbnails(analysis: &Analysis, task_key: &st
                         if *cancel_rx.borrow() {
                             return;
                         }
-                        match extract_item_preview(analysis, &row, mode, Some(&cancel_rx)).await {
+                        let outcome = extract_item_preview(analysis, &row, mode, Some(&cancel_rx)).await;
+                        if *cancel_rx.borrow() {
+                            return;
+                        }
+                        match outcome {
                             Ok(chapters_changed) => {
                                 succeeded.fetch_add(1, Ordering::Relaxed);
                                 if chapters_changed
@@ -302,7 +306,11 @@ pub async fn extract_new_video_previews(
                     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return;
                     }
-                    match extract_item_preview(analysis, &row, mode, cancel_rx.as_ref()).await {
+                    let outcome = extract_item_preview(analysis, &row, mode, cancel_rx.as_ref()).await;
+                    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return;
+                    }
+                    match outcome {
                         Ok(true) => {
                             if let Some(due_ids) = chapter_flush_ref.record_and_take_if_due(row.id)
                             {
@@ -354,6 +362,26 @@ async fn extract_item_preview(
         );
         return Ok(false);
     }
+    let input = if is_remote {
+        input
+    } else {
+        let is_local_strm = row.strm_target().is_some()
+            || row
+                .path
+                .as_deref()
+                .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p)));
+        let verified = crate::delivery::authorize_local_media_target(
+            &analysis.db,
+            analysis.cloud.as_deref(),
+            None,
+            row.library_id,
+            is_local_strm,
+            &input,
+        )
+        .await
+        .map_err(|error| anyhow!(error.to_string()))?;
+        verified.to_string_lossy().into_owned()
+    };
     if mode == PreviewMode::Bif
         && emby_media::bif::cached_bif_asset_for_item(
             &analysis.config.cache_dir,

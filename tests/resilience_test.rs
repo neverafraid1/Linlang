@@ -17,9 +17,15 @@ async fn segmented_subtitle_playlist_serves_its_urls_and_rejects_missing_segment
     let pool = test_pool().await;
     let name = format!("hls-subs-{}", uuid::Uuid::new_v4().simple());
     let (_, token, _) = app.create_and_login_user(&pool, &name, false).await;
-    let library = insert_test_library(&pool, &name, "movies").await;
     let dir = std::env::temp_dir().join(&name);
     tokio::fs::create_dir_all(&dir).await.unwrap();
+    let library = insert_test_library(&pool, &name, "movies").await;
+    sqlx::query("UPDATE libraries SET paths = $1 WHERE id = $2")
+        .bind(json!([&dir]))
+        .bind(library)
+        .execute(&pool)
+        .await
+        .unwrap();
     let file = dir.join("movie.srt");
     tokio::fs::write(
         &file,

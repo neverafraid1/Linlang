@@ -5,10 +5,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 pub(crate) use emby_app::subtitles::SubtitleRequest;
-use emby_app::{
-    AppError,
-    subtitles::{read_subtitle_payload, resolve_subtitle_path},
-};
+#[cfg(test)]
+use emby_app::subtitles::read_subtitle_payload;
+use emby_app::{AppError, subtitles::read_resolved_subtitle};
 use serde_json::Value;
 pub(crate) fn subtitle_io_error_response(
     path: &str,
@@ -32,13 +31,21 @@ pub(crate) async fn serve_resolved_subtitle(
     request: SubtitleRequest,
     include_body: bool,
 ) -> Response {
-    let path = match resolve_subtitle_path(state, row, source, index, request.format()).await {
-        Ok(path) => path,
+    let (data, mime) = match read_resolved_subtitle(state, row, source, index, request).await {
+        Ok(payload) => payload,
+        Err(AppError::IoError(error)) => {
+            return subtitle_io_error_response(
+                row.play_path().unwrap_or("<subtitle>"),
+                "Subtitle file not found",
+                error,
+            );
+        }
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
-    serve_subtitle_file(&path, request, include_body).await
+    subtitle_bytes_response(data, mime, include_body)
 }
 
+#[cfg(test)]
 pub(crate) async fn serve_subtitle_file(
     path: &str,
     request: SubtitleRequest,
@@ -51,10 +58,15 @@ pub(crate) async fn serve_subtitle_file(
         }
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
+    subtitle_bytes_response(data, mime, include_body)
+}
+
+fn subtitle_bytes_response(data: Vec<u8>, mime: &'static str, include_body: bool) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::CONTENT_LENGTH, data.len())
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(if include_body {
             Body::from(data)
         } else {

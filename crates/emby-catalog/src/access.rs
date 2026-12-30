@@ -360,6 +360,12 @@ impl MediaPermissions {
             .map_or(0, |policy| policy.simultaneous_stream_limit))
     }
 
+    pub fn remote_client_bitrate_limit(&self) -> u64 {
+        self.0
+            .as_ref()
+            .map_or(0, |policy| policy.remote_client_bitrate_limit)
+    }
+
     pub async fn load(service: AccessService<'_>, user_id: Uuid) -> DbResult<Self> {
         if user_id.is_nil() {
             return Ok(Self(None));

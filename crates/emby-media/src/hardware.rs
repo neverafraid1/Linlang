@@ -23,21 +23,38 @@ pub enum HardwareAcceleration {
     VideoToolbox,
 }
 
-/// A backend together with the encoders that succeeded on the host GPU.
+/// A backend together with the encoders and filter-chain capabilities that
+/// succeeded on the host GPU.
 ///
 /// Encoder support is hardware- and driver-dependent (notably HEVC and AV1),
-/// so a successful H.264 smoke test must not imply that every compiled FFmpeg
-/// encoder is usable.  Keeping the result of individual self-tests lets the
-/// request path fall back to software for unsupported target codecs.
+/// and CUDA filter support (`scale_cuda`) depends on how FFmpeg was compiled.
+/// Keeping the result of individual self-tests lets the request path fall back
+/// cleanly to software encoding or CPU scaling instead of failing every job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HardwareAccelerationCapabilities {
     pub backend: HardwareAcceleration,
     pub video_codecs: Vec<String>,
+    pub supports_gpu_scale: bool,
+}
+
+/// Resolved hardware acceleration settings for a single transcode command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareSelection {
+    pub backend: HardwareAcceleration,
+    pub gpu_scale: bool,
 }
 
 impl HardwareAccelerationCapabilities {
     pub fn supports_video_codec(&self, codec: &str) -> bool {
         self.video_codecs.iter().any(|candidate| candidate == codec)
+    }
+
+    pub fn selection_for_codec(&self, codec: &str) -> Option<HardwareSelection> {
+        self.supports_video_codec(codec)
+            .then_some(HardwareSelection {
+                backend: self.backend,
+                gpu_scale: self.supports_gpu_scale,
+            })
     }
 }
 
@@ -134,13 +151,39 @@ pub async fn detect_hardware_acceleration(
             }
         }
         if !video_codecs.is_empty() {
+            let supports_gpu_scale = match backend {
+                HardwareAcceleration::Nvenc => {
+                    nvenc_gpu_scale_self_test(ffmpeg_path, &video_codecs[0]).await
+                }
+                HardwareAcceleration::Vaapi | HardwareAcceleration::Qsv => true,
+                HardwareAcceleration::VideoToolbox => false,
+            };
             return Some(HardwareAccelerationCapabilities {
                 backend: *backend,
                 video_codecs,
+                supports_gpu_scale,
             });
         }
     }
     None
+}
+
+async fn nvenc_gpu_scale_self_test(ffmpeg_path: &Path, codec: &str) -> bool {
+    let Some(encoder) = HardwareAcceleration::Nvenc.encoder_for(codec) else {
+        return false;
+    };
+    run_self_test(
+        ffmpeg_path,
+        HardwareAcceleration::Nvenc,
+        codec,
+        &[
+            "-vf",
+            "format=nv12,hwupload_cuda,scale_cuda=format=nv12",
+            "-c:v",
+            encoder,
+        ],
+    )
+    .await
 }
 
 async fn hardware_encode_self_test(
@@ -151,6 +194,35 @@ async fn hardware_encode_self_test(
     let Some(encoder) = backend.encoder_for(codec) else {
         return false;
     };
+    let backend_args: &[&str] = match backend {
+        HardwareAcceleration::Nvenc => &["-vf", "format=nv12", "-c:v", encoder],
+        HardwareAcceleration::Vaapi => &[
+            "-vaapi_device",
+            "/dev/dri/renderD128",
+            "-vf",
+            "format=nv12,hwupload,scale_vaapi=format=nv12",
+            "-c:v",
+            encoder,
+        ],
+        HardwareAcceleration::Qsv => &[
+            "-qsv_device",
+            "/dev/dri/renderD128",
+            "-vf",
+            "format=nv12,hwupload=extra_hw_frames=16",
+            "-c:v",
+            encoder,
+        ],
+        HardwareAcceleration::VideoToolbox => &["-c:v", encoder],
+    };
+    run_self_test(ffmpeg_path, backend, codec, backend_args).await
+}
+
+async fn run_self_test(
+    ffmpeg_path: &Path,
+    backend: HardwareAcceleration,
+    codec: &str,
+    backend_args: &[&str],
+) -> bool {
     let mut args = vec![
         "-hide_banner",
         "-loglevel",
@@ -162,26 +234,7 @@ async fn hardware_encode_self_test(
         "-frames:v",
         "1",
     ];
-    match backend {
-        HardwareAcceleration::Nvenc => args.extend(["-c:v", encoder]),
-        HardwareAcceleration::Vaapi => args.extend([
-            "-vaapi_device",
-            "/dev/dri/renderD128",
-            "-vf",
-            "format=nv12,hwupload,scale_vaapi=format=nv12",
-            "-c:v",
-            encoder,
-        ]),
-        HardwareAcceleration::Qsv => args.extend([
-            "-qsv_device",
-            "/dev/dri/renderD128",
-            "-vf",
-            "format=nv12,hwupload=extra_hw_frames=16",
-            "-c:v",
-            encoder,
-        ]),
-        HardwareAcceleration::VideoToolbox => args.extend(["-c:v", encoder]),
-    }
+    args.extend_from_slice(backend_args);
     args.extend(["-f", "null", "-"]);
 
     let mut command = media_command(ffmpeg_path);
@@ -238,8 +291,74 @@ mod tests {
         let capabilities = HardwareAccelerationCapabilities {
             backend: HardwareAcceleration::Qsv,
             video_codecs: vec!["h264".into()],
+            supports_gpu_scale: true,
         };
         assert!(capabilities.supports_video_codec("h264"));
         assert!(!capabilities.supports_video_codec("hevc"));
+        assert_eq!(
+            capabilities.selection_for_codec("h264"),
+            Some(HardwareSelection {
+                backend: HardwareAcceleration::Qsv,
+                gpu_scale: true,
+            })
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn nvenc_detection_records_scale_cuda_capability_accurately() {
+        use std::os::unix::fs::PermissionsExt;
+
+        async fn make_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+            let path = dir.join(name);
+            tokio::fs::write(&path, body).await.unwrap();
+            let mut perms = tokio::fs::metadata(&path).await.unwrap().permissions();
+            perms.set_mode(0o755);
+            tokio::fs::set_permissions(&path, perms).await.unwrap();
+            path
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: FFmpeg has h264_nvenc but lacks `scale_cuda` filter.
+        let no_scale_cuda = make_script(
+            dir.path(),
+            "ffmpeg-no-scale-cuda.sh",
+            r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *scale_cuda*) echo "No such filter: 'scale_cuda'" >&2; exit 1 ;;
+  *h264_nvenc*) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .await;
+        let caps = detect_hardware_acceleration(&no_scale_cuda, "nvenc")
+            .await
+            .expect("NVENC encoder without scale_cuda should still succeed with CPU scaling");
+        assert_eq!(caps.backend, HardwareAcceleration::Nvenc);
+        assert_eq!(caps.video_codecs, vec!["h264"]);
+        assert!(!caps.supports_gpu_scale);
+
+        // Case 2: FFmpeg has both h264_nvenc and scale_cuda.
+        let with_scale_cuda = make_script(
+            dir.path(),
+            "ffmpeg-with-scale-cuda.sh",
+            r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *h264_nvenc*) exit 0 ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .await;
+        let caps = detect_hardware_acceleration(&with_scale_cuda, "nvenc")
+            .await
+            .expect("NVENC with scale_cuda should advertise GPU scaling");
+        assert_eq!(caps.backend, HardwareAcceleration::Nvenc);
+        assert_eq!(caps.video_codecs, vec!["h264"]);
+        assert!(caps.supports_gpu_scale);
     }
 }

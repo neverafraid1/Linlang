@@ -73,7 +73,11 @@ pub(super) async fn prepare(
         return Ok(None);
     };
     let streams = &source.media_streams;
-    let path = source.path.as_deref();
+    let path = item
+        .path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .or(source.path.as_deref());
     // A player's first report usually echoes the defaults from PlaybackInfo.
     // Only a later explicit switch, or a different first choice, is a preference.
     if first_audio && selection.audio_index.is_some()

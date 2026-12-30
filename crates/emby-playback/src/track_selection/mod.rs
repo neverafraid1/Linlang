@@ -50,6 +50,8 @@ pub struct TrackFingerprint {
     pub is_external: bool,
     pub is_forced: bool,
     pub is_hearing_impaired: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_commentary: bool,
     pub stream_index: Option<i32>,
 }
 
@@ -72,6 +74,7 @@ impl TrackFingerprint {
             is_external: stream.is_external,
             is_forced: stream.is_forced,
             is_hearing_impaired: info.is_hearing_impaired,
+            is_commentary: info.is_commentary,
             stream_index: Some(stream.index),
         }
     }

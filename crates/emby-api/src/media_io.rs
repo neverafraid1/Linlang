@@ -22,9 +22,138 @@ use emby_app::delivery::Delivery;
 
 use axum::{
     body::Body,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+
+const INLINE_RELAY_CSP: &str = "default-src 'none'; sandbox";
+
+/// Sanitize an upstream `Content-Type` for relayed media streams so an
+/// attacker-controlled STRM target can never serve active web content
+/// (`text/html`, `image/svg+xml`, XML, JavaScript) inline on our origin.
+pub(crate) fn sanitize_relayed_media_content_type(upstream: &str, fallback: &str) -> String {
+    if let Some(allowed) = allowed_media_mime_essence(upstream) {
+        return allowed;
+    }
+    if let Some(allowed) = allowed_media_mime_essence(fallback) {
+        return allowed;
+    }
+    "application/octet-stream".to_string()
+}
+
+fn allowed_media_mime_essence(raw: &str) -> Option<String> {
+    let essence = raw.split(';').next()?.trim().to_ascii_lowercase();
+    let (ty, sub) = essence.split_once('/')?;
+    if ty.is_empty()
+        || sub.is_empty()
+        || !sub.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-')
+        })
+    {
+        return None;
+    }
+    if sub.contains("xml") || sub.contains("html") || sub.contains("script") {
+        return None;
+    }
+    let allowed = match ty {
+        "video" | "audio" => true,
+        "application" => matches!(
+            sub,
+            "octet-stream"
+                | "mp4"
+                | "ogg"
+                | "mxf"
+                | "vnd.apple.mpegurl"
+                | "x-mpegurl"
+                | "matroska"
+                | "x-matroska"
+        ),
+        _ => false,
+    };
+    allowed.then_some(essence)
+}
+
+/// Build an RFC 6266 §4.3 `Content-Disposition: attachment` header value that
+/// is always valid ASCII for HTTP headers:
+/// - Clean ASCII filenames emit exact `attachment; filename="<name>"`
+///   (preserving existing client and test expectations).
+/// - Filenames containing non-ASCII characters (e.g. CJK fonts/subtitles) emit
+///   an ASCII fallback plus RFC 5987 `filename*=UTF-8''<percent-encoded>`.
+pub(crate) fn content_disposition_attachment(filename: &str) -> String {
+    let cleaned: String = filename
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\'))
+        .map(|ch| if ch == '"' { '_' } else { ch })
+        .collect();
+    let cleaned = cleaned.trim();
+    let effective = if cleaned.is_empty() {
+        "attachment.bin"
+    } else {
+        cleaned
+    };
+
+    if effective
+        .bytes()
+        .all(|b| (0x20..=0x7E).contains(&b) && !matches!(b, b'"' | b'\\'))
+    {
+        return format!("attachment; filename=\"{effective}\"");
+    }
+
+    let ascii_fallback = build_ascii_filename_fallback(effective);
+    let encoded = encode_rfc5987_value(effective);
+    format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+fn build_ascii_filename_fallback(name: &str) -> String {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e))
+            if !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            (s, Some(e))
+        }
+        _ => (name, None),
+    };
+    let mut ascii_stem = String::with_capacity(stem.len());
+    let mut prev_underscore = false;
+    for ch in stem.chars() {
+        let safe = ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.');
+        if safe {
+            ascii_stem.push(ch);
+            prev_underscore = ch == '_';
+        } else if !prev_underscore {
+            ascii_stem.push('_');
+            prev_underscore = true;
+        }
+    }
+    let trimmed = ascii_stem.trim_matches(['_', '.']);
+    let base = if trimmed.is_empty() {
+        "attachment"
+    } else {
+        trimmed
+    };
+    match ext {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base.to_string(),
+    }
+}
+
+fn encode_rfc5987_value(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let is_attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
 
 /// Read buffer capacity for high-throughput media streaming, downloads, HLS
 /// segments, and backup transfers. Using 256 KiB instead of `ReaderStream`'s
@@ -137,8 +266,9 @@ pub(crate) fn image_render_error_response(path: &str, error: image::ImageError) 
     }
 }
 
-pub(crate) async fn serve_local_media(
-    path: &str,
+async fn serve_opened_local_file(
+    mut file: tokio::fs::File,
+    total_len: u64,
     content_type: &str,
     headers: HeaderMap,
     disposition: Option<String>,
@@ -146,21 +276,7 @@ pub(crate) async fn serve_local_media(
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     use tokio_util::io::ReaderStream;
 
-    // Derive the response length from the opened file. A scanner or another
-    // process can replace the directory entry while the request is in flight.
-    let mut options = tokio::fs::File::options();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-    let mut file = options.open(path).await.map_err(|e| ("open", e))?;
-    let metadata = file.metadata().await.map_err(|e| ("metadata", e))?;
-    if !metadata.is_file() {
-        return Err((
-            "open",
-            std::io::Error::new(ErrorKind::NotFound, "No regular media file"),
-        ));
-    }
-    let plan = match RangePlan::from_headers(&headers, metadata.len()) {
+    let plan = match RangePlan::from_headers(&headers, total_len) {
         Ok(plan) => plan,
         Err(error) => return Ok(error.into_response()),
     };
@@ -174,6 +290,10 @@ pub(crate) async fn serve_local_media(
         MEDIA_STREAM_BUFFER_BYTES,
     ));
     let mut response = plan.response(content_type, body);
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if let Some(value) = disposition {
         response.headers_mut().insert(
             header::CONTENT_DISPOSITION,
@@ -186,6 +306,41 @@ pub(crate) async fn serve_local_media(
         );
     }
     Ok(response)
+}
+
+/// Serve a local media file directly from an already opened and FD-verified
+/// [`emby_app::delivery::VerifiedLocalFile`] without reopening the path.
+pub(crate) async fn serve_verified_local_media(
+    verified: emby_app::delivery::VerifiedLocalFile,
+    content_type: &str,
+    headers: HeaderMap,
+    disposition: Option<String>,
+) -> Result<Response, (&'static str, std::io::Error)> {
+    let total_len = verified.metadata.len();
+    serve_opened_local_file(verified.file, total_len, content_type, headers, disposition).await
+}
+
+pub(crate) async fn serve_local_media(
+    path: &str,
+    content_type: &str,
+    headers: HeaderMap,
+    disposition: Option<String>,
+) -> Result<Response, (&'static str, std::io::Error)> {
+    // Derive the response length from the opened file. A scanner or another
+    // process can replace the directory entry while the request is in flight.
+    let mut options = tokio::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(|e| ("open", e))?;
+    let metadata = file.metadata().await.map_err(|e| ("metadata", e))?;
+    if !metadata.is_file() {
+        return Err((
+            "open",
+            std::io::Error::new(ErrorKind::NotFound, "No regular media file"),
+        ));
+    }
+    serve_opened_local_file(file, metadata.len(), content_type, headers, disposition).await
 }
 
 pub(crate) async fn relay_remote_media(
@@ -202,7 +357,9 @@ pub(crate) async fn relay_remote_media(
             let status = StatusCode::from_u16(remote.status).unwrap_or(StatusCode::BAD_GATEWAY);
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
                 // Preserve the authoritative length without echoing a provider error document.
-                let mut response = Response::builder().status(status);
+                let mut response = Response::builder()
+                    .status(status)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
                 if let Some(range) = remote.content_range {
                     response = response.header(header::CONTENT_RANGE, range);
                 }
@@ -210,17 +367,17 @@ pub(crate) async fn relay_remote_media(
                     .body(Body::empty())
                     .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
             }
-            let content_type = if remote.content_type.trim().is_empty() {
-                fallback_content_type.to_string()
-            } else {
-                remote.content_type
-            };
+            let content_type =
+                sanitize_relayed_media_content_type(&remote.content_type, fallback_content_type);
             let mut builder = Response::builder()
                 .status(status)
                 .header(header::CONTENT_TYPE, content_type)
-                .header(header::ACCEPT_RANGES, "bytes");
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
             if let Some(value) = disposition {
                 builder = builder.header(header::CONTENT_DISPOSITION, value);
+            } else {
+                builder = builder.header(header::CONTENT_SECURITY_POLICY, INLINE_RELAY_CSP);
             }
             if let Some(len) = remote.content_length {
                 builder = builder.header(header::CONTENT_LENGTH, len.to_string());
@@ -342,5 +499,77 @@ mod tests {
             media_mime_type(Some("matroska,webm"), None),
             Some("video/x-matroska")
         );
+    }
+
+    #[test]
+    fn relayed_media_mime_allowlist_blocks_active_web_types_and_preserves_media() {
+        use super::sanitize_relayed_media_content_type;
+
+        assert_eq!(
+            sanitize_relayed_media_content_type(
+                "video/mp4; charset=binary",
+                "application/octet-stream"
+            ),
+            "video/mp4"
+        );
+        assert_eq!(
+            sanitize_relayed_media_content_type("VIDEO/X-MATROSKA", "application/octet-stream"),
+            "video/x-matroska"
+        );
+        assert_eq!(
+            sanitize_relayed_media_content_type("audio/flac", "application/octet-stream"),
+            "audio/flac"
+        );
+        for unsafe_mime in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "application/javascript",
+            "text/xml",
+            "video/svg+xml",
+            "",
+        ] {
+            assert_eq!(
+                sanitize_relayed_media_content_type(unsafe_mime, "video/x-matroska"),
+                "video/x-matroska",
+                "unsafe upstream mime {unsafe_mime:?} must fall back to safe media mime"
+            );
+            assert_eq!(
+                sanitize_relayed_media_content_type(unsafe_mime, "text/html"),
+                "application/octet-stream",
+                "unsafe fallback must downgrade to application/octet-stream"
+            );
+        }
+    }
+
+    #[test]
+    fn rfc6266_content_disposition_preserves_ascii_and_encodes_cjk_safely() {
+        use super::content_disposition_attachment;
+        use axum::http::HeaderValue;
+
+        assert_eq!(
+            content_disposition_attachment("guide.txt"),
+            r#"attachment; filename="guide.txt""#
+        );
+        assert_eq!(
+            content_disposition_attachment("font.ttf"),
+            r#"attachment; filename="font.ttf""#
+        );
+
+        let cjk = content_disposition_attachment("思源黑体.otf");
+        assert!(cjk.is_ascii(), "header must be pure ASCII: {cjk}");
+        assert!(
+            HeaderValue::from_str(&cjk).is_ok(),
+            "CJK disposition must be a valid HTTP HeaderValue: {cjk}"
+        );
+        assert_eq!(
+            cjk,
+            "attachment; filename=\"attachment.otf\"; filename*=UTF-8''%E6%80%9D%E6%BA%90%E9%BB%91%E4%BD%93.otf"
+        );
+
+        let injected = content_disposition_attachment("evil\r\n\"name.srt");
+        assert!(HeaderValue::from_str(&injected).is_ok());
+        assert!(!injected.contains('\r') && !injected.contains('\n'));
     }
 }

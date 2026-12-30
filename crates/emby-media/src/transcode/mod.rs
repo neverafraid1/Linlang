@@ -21,7 +21,7 @@ use reaper::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -39,10 +39,41 @@ use tracing::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::command::{TranscodeParams, build_hls_output_args, build_stream_output_args};
-use crate::hardware::HardwareAccelerationCapabilities;
+use crate::hardware::{HardwareAccelerationCapabilities, HardwareSelection};
 use crate::playback::plan::PlaybackPlan;
 use crate::process::media_command;
 use crate::strm::{redact_media_url, redact_media_urls_in_text};
+
+/// Authoritative lifecycle outcome of an FFmpeg child process, published
+/// atomically by its owner task in `track_child`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOutcome {
+    Running,
+    Succeeded,
+    Cancelled,
+    Failed(String),
+}
+
+impl ProcessOutcome {
+    pub fn is_finished(&self) -> bool {
+        !matches!(self, Self::Running)
+    }
+
+    pub fn failed_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Identifies the exact failed hardware HLS generation so a delayed software
+/// fallback can verify under the session lock that it was not superseded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsFallbackTarget {
+    pub(crate) generation: Uuid,
+    pub(crate) storage_id: String,
+}
 
 /// Metadata about an active transcode task.
 #[derive(Debug, Clone)]
@@ -70,7 +101,7 @@ fn caller_mismatch(
 struct ProcessControl {
     generation: Uuid,
     cancel_tx: watch::Sender<bool>,
-    exit_rx: watch::Receiver<bool>,
+    outcome_rx: watch::Receiver<ProcessOutcome>,
 }
 
 /// The live process and retained HLS directories can belong to different
@@ -194,24 +225,57 @@ struct HlsOutputInfo {
     completed_successfully: Arc<AtomicBool>,
 }
 
+enum DirectStreamState {
+    Streaming,
+    AwaitingExit(Pin<Box<dyn std::future::Future<Output = ProcessOutcome> + Send>>),
+    Finished,
+}
+
+async fn wait_for_final_outcome(mut rx: watch::Receiver<ProcessOutcome>) -> ProcessOutcome {
+    let waited = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(ProcessOutcome::is_finished),
+    )
+    .await
+    .map(|res| res.map(|outcome| outcome.clone()));
+    match waited {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => rx.borrow().clone(),
+        Err(_) => ProcessOutcome::Failed("Timed out waiting for FFmpeg exit status".into()),
+    }
+}
+
 /// Byte stream backed by a direct-transcode FFmpeg child's stdout.
-/// Dropping the stream cancels the child; `wait_for_unexpected_failure` lets
-/// callers detect an early non-zero exit (excluding cancellation) before
-/// returning HTTP 200 headers.
+/// Dropping the stream cancels the child. On stdout EOF, the stream checks the
+/// process owner's authoritative `ProcessOutcome` and yields an `io::Error` if
+/// FFmpeg exited non-zero without cancellation so HTTP chunked transfer aborts
+/// cleanly instead of emitting a valid `0\r\n\r\n` terminator.
 pub struct DirectTranscodeStream {
     first: Option<std::io::Result<Bytes>>,
     inner: CancelOnDropStream<ReaderStream<tokio::process::ChildStdout>>,
-    exit_rx: watch::Receiver<bool>,
-    exit_failed: Arc<AtomicBool>,
+    outcome_rx: watch::Receiver<ProcessOutcome>,
+    state: DirectStreamState,
 }
 
 impl DirectTranscodeStream {
-    /// Wait briefly for the backing FFmpeg process to finish reaping after
-    /// stdout closes and return `true` only when it exited non-zero without
-    /// being cancelled.
+    /// Wait briefly for the backing FFmpeg process to publish its final
+    /// `ProcessOutcome`.
+    pub async fn wait_for_outcome(&mut self, timeout: Duration) -> ProcessOutcome {
+        let _ = tokio::time::timeout(
+            timeout,
+            self.outcome_rx.wait_for(ProcessOutcome::is_finished),
+        )
+        .await;
+        self.outcome_rx.borrow().clone()
+    }
+
+    /// Wait briefly for the backing FFmpeg process to finish reaping and
+    /// return `true` only when it exited non-zero without being cancelled.
     pub async fn wait_for_unexpected_failure(&mut self, timeout: Duration) -> bool {
-        let _ = tokio::time::timeout(timeout, self.exit_rx.wait_for(|done| *done)).await;
-        self.exit_failed.load(Ordering::Acquire)
+        self.wait_for_outcome(timeout)
+            .await
+            .failed_reason()
+            .is_some()
     }
 }
 
@@ -222,7 +286,48 @@ impl Stream for DirectTranscodeStream {
         if let Some(first) = self.first.take() {
             return Poll::Ready(Some(first));
         }
-        Pin::new(&mut self.inner).poll_next(cx)
+        loop {
+            match &mut self.state {
+                DirectStreamState::Finished => return Poll::Ready(None),
+                DirectStreamState::Streaming => match Pin::new(&mut self.inner).poll_next(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+                    Poll::Ready(None) => {
+                        let outcome = self.outcome_rx.borrow().clone();
+                        match outcome {
+                            ProcessOutcome::Failed(reason) => {
+                                self.state = DirectStreamState::Finished;
+                                return Poll::Ready(Some(Err(std::io::Error::other(reason))));
+                            }
+                            ProcessOutcome::Succeeded | ProcessOutcome::Cancelled => {
+                                self.state = DirectStreamState::Finished;
+                                return Poll::Ready(None);
+                            }
+                            ProcessOutcome::Running => {
+                                let rx = self.outcome_rx.clone();
+                                self.state = DirectStreamState::AwaitingExit(Box::pin(
+                                    wait_for_final_outcome(rx),
+                                ));
+                            }
+                        }
+                    }
+                },
+                DirectStreamState::AwaitingExit(fut) => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(outcome) => {
+                        self.state = DirectStreamState::Finished;
+                        return match outcome {
+                            ProcessOutcome::Failed(reason) => {
+                                Poll::Ready(Some(Err(std::io::Error::other(reason))))
+                            }
+                            ProcessOutcome::Succeeded
+                            | ProcessOutcome::Cancelled
+                            | ProcessOutcome::Running => Poll::Ready(None),
+                        };
+                    }
+                },
+            }
+        }
     }
 }
 
@@ -240,6 +345,7 @@ pub struct HlsSegmentOwnerMeta {
 #[derive(Clone)]
 struct HlsSessionInfo {
     storage_id: String,
+    generation: Uuid,
     access: Arc<HlsAccessContext>,
     params: TranscodeParams,
     /// True when this session was started via runtime HW-to-software fallback.
@@ -247,40 +353,49 @@ struct HlsSessionInfo {
     /// while global hardware acceleration remains enabled.
     fell_back_to_software: bool,
     playlist_path: PathBuf,
-    exit_tx: watch::Sender<bool>,
-    exit_failed: Arc<AtomicBool>,
+    outcome_tx: watch::Sender<ProcessOutcome>,
 }
 
 impl HlsSessionInfo {
     fn handle(&self, plan: &PlaybackPlan) -> HlsSessionHandle {
         HlsSessionHandle {
-            hardware: plan.hardware.is_some(),
+            plan: plan.clone(),
+            generation: self.generation,
+            storage_id: self.storage_id.clone(),
             playlist_path: self.playlist_path.clone(),
-            exit_rx: self.exit_tx.subscribe(),
-            exit_failed: Arc::clone(&self.exit_failed),
+            outcome_rx: self.outcome_tx.subscribe(),
         }
     }
 
     fn matches_params(&self, mut candidate: TranscodeParams) -> bool {
         if self.fell_back_to_software {
             candidate.hw_accel = self.params.hw_accel;
+            candidate.hw_gpu_scale = self.params.hw_gpu_scale;
         }
         self.params == candidate
     }
 }
 
 /// Handle returned when an HLS transcode session starts or is reused.
-/// `exit_rx` transitions to `true` as soon as the backing FFmpeg process exits
-/// so callers waiting for the playlist fail fast instead of polling until timeout.
+/// `outcome_rx` transitions away from `ProcessOutcome::Running` as soon as the
+/// backing FFmpeg process exits so callers waiting for the playlist fail fast.
 #[derive(Debug, Clone)]
 pub struct HlsSessionHandle {
     // A refresh may request hardware but reuse a software or audio-only plan.
-    hardware: bool,
+    pub plan: PlaybackPlan,
+    pub(super) generation: Uuid,
+    pub(super) storage_id: String,
     pub playlist_path: PathBuf,
-    pub exit_rx: watch::Receiver<bool>,
-    /// Set to `true` before `exit_rx` flips when FFmpeg exits non-zero without
-    /// being cancelled.
-    pub exit_failed: Arc<AtomicBool>,
+    pub outcome_rx: watch::Receiver<ProcessOutcome>,
+}
+
+impl HlsSessionHandle {
+    pub fn fallback_target(&self) -> HlsFallbackTarget {
+        HlsFallbackTarget {
+            generation: self.generation,
+            storage_id: self.storage_id.clone(),
+        }
+    }
 }
 
 const HLS_IDLE_RETENTION: Duration = Duration::from_secs(30 * 60);
@@ -311,6 +426,14 @@ pub struct TranscodeManager {
     /// Keep snapshots from observing a partially published generation across
     /// the process and HLS maps. Held only for synchronous registry updates.
     registry_lock: Mutex<()>,
+    /// Admission gate closed at the start of `shutdown_all()`. Checked inside
+    /// `registry_lock` both when reserving a launch and before publishing a child.
+    shutting_down: AtomicBool,
+    /// Count of launches that passed admission and have not yet either
+    /// published their child or exited/cleaned up.
+    in_flight_launches: AtomicUsize,
+    /// Wakes `shutdown_all()` once `in_flight_launches` drains to zero.
+    launches_drained: Notify,
     /// Starts a single output reaper lazily from the first HLS request.
     hls_reaper_started: Arc<AtomicBool>,
     /// Wakes the HLS reaper whenever a new output directory is tracked, so
@@ -344,6 +467,9 @@ impl TranscodeManager {
             hls_sessions: Arc::new(DashMap::new()),
             session_locks: Arc::new(KeyedAsyncLocks::default()),
             registry_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            in_flight_launches: AtomicUsize::new(0),
+            launches_drained: Notify::new(),
             hls_reaper_started: Arc::new(AtomicBool::new(false)),
             hls_reaper_notify: Arc::new(Notify::new()),
             transcode_slots: Arc::new(DynamicGate::new(max_concurrent_transcodes)),
@@ -363,6 +489,38 @@ impl TranscodeManager {
         self.registry_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn try_begin_launch(&self) -> MediaResult<LaunchGuard<'_>> {
+        let _reg = self.lock_registry();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(MediaError::ServiceUnavailable(
+                "Server is shutting down; new transcodes are not accepted".into(),
+            ));
+        }
+        self.in_flight_launches.fetch_add(1, Ordering::AcqRel);
+        Ok(LaunchGuard { manager: self })
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Return the effective `PlaybackPlan` of a tracked HLS session owned by
+    /// `(user_id, device_id)` so fast-path playlist reuse enforces policy using
+    /// the exact plan rather than raw query strings.
+    pub fn hls_session_plan(
+        &self,
+        session_id: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> Option<PlaybackPlan> {
+        let session = self.hls_sessions.get(session_id)?;
+        if session.access.user_id != user_id {
+            return None;
+        }
+        let output = self.hls_outputs.get(&session.storage_id)?;
+        (output.access.device_id == device_id).then(|| output.plan.clone())
     }
 
     async fn acquire_replacement_transcode_slot(&self) -> MediaResult<DynamicGatePermit> {
@@ -452,6 +610,7 @@ impl TranscodeManager {
             Some(ref caps) => tracing::info!(
                 backend = caps.backend.as_str(),
                 codecs = ?caps.video_codecs,
+                supports_gpu_scale = caps.supports_gpu_scale,
                 "Hardware transcoding updated"
             ),
             None if preference == "none" => {
@@ -481,8 +640,31 @@ impl TranscodeManager {
         caps.supports_video_codec(codec).then_some(caps.backend)
     }
 
+    pub async fn hardware_selection_for_codec(&self, codec: &str) -> Option<HardwareSelection> {
+        let guard = self.hardware_acceleration.read().await;
+        let caps = guard.as_ref()?;
+        caps.selection_for_codec(codec)
+    }
+
     pub async fn hardware_acceleration(&self) -> Option<HardwareAccelerationCapabilities> {
         self.hardware_acceleration.read().await.clone()
+    }
+}
+
+pub(super) struct LaunchGuard<'a> {
+    manager: &'a TranscodeManager,
+}
+
+impl Drop for LaunchGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .manager
+            .in_flight_launches
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.manager.launches_drained.notify_waiters();
+        }
     }
 }
 

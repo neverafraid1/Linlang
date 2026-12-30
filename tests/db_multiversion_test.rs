@@ -15,6 +15,12 @@ async fn shared_subtitle_file_survives_until_last_reference(pool: &sqlx::PgPool,
         .create_and_login_user(pool, &Uuid::new_v4().to_string(), true)
         .await;
     let dir = tempfile::tempdir().unwrap();
+    sqlx::query("UPDATE libraries SET paths = $1 WHERE id = $2")
+        .bind(json!([dir.path()]))
+        .bind(library)
+        .execute(pool)
+        .await
+        .unwrap();
     let sub = dir.path().join("Movie.en.srt");
     tokio::fs::write(&sub, b"shared").await.unwrap();
     let mut ids = Vec::new();

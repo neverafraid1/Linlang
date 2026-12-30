@@ -575,7 +575,6 @@ fn stage_plain_settings(
     }
     for (field, key) in [
         ("PublicPort", "public_port"),
-        ("RemoteClientBitrateLimit", "remote_client_bitrate_limit"),
         (
             "LibraryMonitorDelaySeconds",
             "library_monitor_delay_seconds",
@@ -766,6 +765,14 @@ fn stage_configuration_updates(
 
     stage_network_url_settings(body, &mut db_updates)?;
 
+    stage_bounded_i64(
+        body,
+        &mut db_updates,
+        "remote_client_bitrate_limit",
+        "RemoteClientBitrateLimit",
+        0,
+        i32::MAX as i64,
+    )?;
     stage_bounded_i64(
         body,
         &mut db_updates,

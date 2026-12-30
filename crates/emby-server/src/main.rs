@@ -779,6 +779,10 @@ async fn main() {
     )
     .await;
 
+    // Final sweep after the HTTP listener and background jobs have stopped,
+    // ensuring no FFmpeg child survives across `System/Restart` `exec()`.
+    transcode_manager.shutdown_all().await;
+
     match *server_control_rx.borrow() {
         ServerControl::Restart => {
             info!("Restart requested through System/Restart");

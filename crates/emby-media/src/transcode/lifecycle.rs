@@ -71,19 +71,23 @@ impl TranscodeManager {
         &self,
         session_id: &str,
         generation: Option<Uuid>,
-    ) -> Option<watch::Receiver<bool>> {
+    ) -> Option<watch::Receiver<ProcessOutcome>> {
         self.process_controls.get(session_id).and_then(|control| {
             if Some(control.generation) != generation {
                 return None;
             }
             let _ = control.cancel_tx.send(true);
-            Some(control.exit_rx.clone())
+            Some(control.outcome_rx.clone())
         })
     }
 
-    pub(super) async fn wait_for_process_exit(exit_rx: Option<watch::Receiver<bool>>) {
-        if let Some(mut rx) = exit_rx {
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|done| *done)).await;
+    pub(super) async fn wait_for_process_exit(outcome_rx: Option<watch::Receiver<ProcessOutcome>>) {
+        if let Some(mut rx) = outcome_rx {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                rx.wait_for(ProcessOutcome::is_finished),
+            )
+            .await;
         }
     }
 
@@ -115,23 +119,50 @@ impl TranscodeManager {
         }
     }
 
-    /// Cancel every active FFmpeg transcode, wait briefly for processes to exit
-    /// (preventing orphaned children across `System/Restart` `exec()`), and
-    /// clean up all tracked HLS temp directories.
+    /// Close new transcode admission, cancel every active FFmpeg child, drain
+    /// any concurrent in-flight spawns racing with shutdown (preventing
+    /// orphaned children across `System/Restart` `exec()`), and clean up all
+    /// tracked HLS temp directories.
     pub async fn shutdown_all(&self) {
-        let mut exit_receivers = Vec::new();
+        {
+            let _reg = self.lock_registry();
+            self.shutting_down.store(true, Ordering::Release);
+        }
+        self.cancel_and_wait_registered().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.launches_drained.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.in_flight_launches.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        // Final sweep for any launch that published right before observing `shutting_down`.
+        self.cancel_and_wait_registered().await;
+        self.clear_all_hls_outputs().await;
+    }
+
+    async fn cancel_and_wait_registered(&self) {
+        let mut outcome_receivers = Vec::new();
         for entry in self.process_controls.iter() {
             let _ = entry.value().cancel_tx.send(true);
-            exit_receivers.push(entry.value().exit_rx.clone());
+            outcome_receivers.push(entry.value().outcome_rx.clone());
         }
-        if !exit_receivers.is_empty() {
+        if !outcome_receivers.is_empty() {
             let wait_all = async {
-                for mut rx in exit_receivers {
-                    let _ = rx.wait_for(|done| *done).await;
+                for mut rx in outcome_receivers {
+                    let _ = rx.wait_for(ProcessOutcome::is_finished).await;
                 }
             };
             let _ = tokio::time::timeout(Duration::from_secs(3), wait_all).await;
         }
+    }
+
+    async fn clear_all_hls_outputs(&self) {
         self.hls_sessions.clear();
         let dirs: Vec<(String, PathBuf)> = self
             .hls_outputs
@@ -181,7 +212,8 @@ impl TranscodeManager {
         if snapshot.is_empty() {
             return;
         }
-        let mut cleanup_work: Vec<(Option<watch::Receiver<bool>>, Vec<PathBuf>)> = Vec::new();
+        let mut cleanup_work: Vec<(Option<watch::Receiver<ProcessOutcome>>, Vec<PathBuf>)> =
+            Vec::new();
         for (session_id, targets) in snapshot {
             let exit_rx = self.signal_matching_process(&session_id, targets.active_generation);
             let dirs_to_remove: Vec<_> = targets

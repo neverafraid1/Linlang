@@ -45,7 +45,7 @@ pub(super) fn configure_media_source_for_playback(
     ctx: &PlaybackSourceConfigContext<'_>,
     allow_embedded_extraction: bool,
     selected: emby_playback::track_selection::SelectedTracks,
-) {
+) -> profile::SourcePlaybackPlan {
     let source_item_id = source
         .item_id
         .clone()
@@ -69,14 +69,28 @@ pub(super) fn configure_media_source_for_playback(
             allow_embedded_extraction,
         );
     }
-    let exceeds_max_bitrate = ctx
+    let profiles = ctx
         .query
-        .max_streaming_bitrate
-        .filter(|&limit| limit > 0)
-        .is_some_and(|limit| source.bitrate.is_some_and(|br| i64::from(br) > limit));
-    source.supports_transcoding &= ctx.allow_transcoding;
-    source.supports_direct_play &= ctx.allow_direct_play && !exceeds_max_bitrate;
-    source.supports_direct_stream &= ctx.allow_direct_stream && !exceeds_max_bitrate;
+        .device_profile
+        .as_ref()
+        .map_or(&[][..], |profile| profile.direct_play_profiles.as_slice());
+    let plan = profile::plan_source_playback(
+        source,
+        selected.audio_index,
+        profiles,
+        profile::SourcePlanPolicy {
+            allow_direct_play: ctx.allow_direct_play,
+            allow_direct_stream: ctx.allow_direct_stream,
+            allow_transcoding: ctx.allow_transcoding,
+            video_transcoding_allowed: ctx.video_transcoding_allowed,
+            audio_transcoding_allowed: ctx.audio_transcoding_allowed,
+            remuxing_allowed: ctx.remuxing_allowed,
+            effective_max_bitrate: ctx.effective_max_bitrate,
+        },
+    );
+    source.supports_transcoding = plan.supports_transcoding;
+    source.supports_direct_play = plan.supports_direct_play;
+    source.supports_direct_stream = plan.supports_direct_stream;
 
     source.video_type = None;
     source.add_api_key_to_direct_stream_url = Some(false);
@@ -104,12 +118,14 @@ pub(super) fn configure_media_source_for_playback(
             ctx.query
                 .subtitle_stream_index
                 .and(source.default_subtitle_stream_index),
-            ctx.video_transcoding_allowed,
-            ctx.audio_transcoding_allowed,
+            plan.transcode_video_codec,
+            plan.transcode_audio_codec,
+            ctx.effective_max_bitrate,
         )
     });
     source.transcoding_sub_protocol = source.supports_transcoding.then(|| "hls".into());
     source.transcoding_container = source.supports_transcoding.then(|| "ts".into());
+    plan
 }
 
 pub(super) fn configure_subtitle_delivery(

@@ -941,3 +941,104 @@ fn track_overrides_must_not_lose_invalid_values() {
         .is_ok()
     );
 }
+
+#[test]
+fn untagged_external_subtitle_matches_only_in_same_version_and_commentary_flag_persists() {
+    // Untagged external subtitle matching the media filename stem (`Movie.srt`) has
+    // neither language nor signature_label.
+    let media_path = Some("/media/Movie (2024).strm");
+    let untagged = subtitle_stream(
+        4,
+        None,
+        None,
+        "srt",
+        true,
+        Some("/media/Movie (2024).srt"),
+        false,
+        false,
+        None,
+    );
+    let fp = TrackFingerprint::from_stream(&untagged, media_path);
+    assert_eq!(fp.language, None);
+    assert_eq!(fp.signature_label, None);
+    assert!(fp.is_external);
+    assert_eq!(fp.stream_index, Some(4));
+
+    let streams = vec![
+        audio_stream(1, Some("jpn"), Some("Japanese"), true),
+        subtitle_stream(
+            2,
+            Some("eng"),
+            Some("English"),
+            "subrip",
+            false,
+            None,
+            true,
+            false,
+            None,
+        ),
+        untagged.clone(),
+    ];
+    let mut prefs = default_effective_prefs();
+    prefs.subtitle_mode = "None".into();
+
+    // Item scope (same physical version) restores the untagged external subtitle.
+    let item_remembered = RememberedTracks {
+        item_subtitle: Some(fp.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_default_tracks(&streams, media_path, &prefs, &item_remembered, None, None)
+            .subtitle_index,
+        Some(4)
+    );
+
+    // Series scope must NOT match by index alone across episodes.
+    let series_remembered = RememberedTracks {
+        series_subtitle: Some(fp),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_default_tracks(&streams, media_path, &prefs, &series_remembered, None, None)
+            .subtitle_index,
+        None
+    );
+
+    // Local wrapper path lets STRM sibling subtitles match their suffix cleanly.
+    let strm_sub = subtitle_stream(
+        5,
+        None,
+        None,
+        "ass",
+        true,
+        Some("/media/Movie (2024).custom-fansub.ass"),
+        false,
+        false,
+        None,
+    );
+    let fp_strm = TrackFingerprint::from_stream(&strm_sub, media_path);
+    assert_eq!(fp_strm.signature_label.as_deref(), Some("custom-fansub"));
+
+    // Audio commentary detected via `comment` field persists `is_commentary` consistently.
+    let mut commentary = audio_stream(2, Some("eng"), None, false);
+    commentary.comment = Some("Director Commentary".into());
+    let main_eng = audio_stream(1, Some("eng"), None, true);
+    let commentary_fp = TrackFingerprint::from_stream(&commentary, None);
+    assert!(commentary_fp.is_commentary);
+    let remembered_audio = RememberedTracks {
+        item_audio: Some(commentary_fp),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_default_tracks(
+            &[main_eng, commentary],
+            None,
+            &prefs,
+            &remembered_audio,
+            None,
+            None,
+        )
+        .audio_index,
+        Some(2)
+    );
+}

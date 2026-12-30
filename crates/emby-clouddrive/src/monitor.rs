@@ -21,6 +21,18 @@ pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const DEFAULT_STABLE_CONNECTION_DURATION: Duration = Duration::from_secs(30);
 const MAX_RECENT_ENTRIES: usize = 20;
+const MAX_RECENT_ENTRY_BYTES: usize = 512;
+
+fn truncate_recent_entry(entry: &str) -> String {
+    if entry.len() <= MAX_RECENT_ENTRY_BYTES {
+        return entry.to_owned();
+    }
+    let mut end = MAX_RECENT_ENTRY_BYTES.saturating_sub(3);
+    while end > 0 && !entry.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &entry[..end])
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudFsChangeKind {
@@ -72,7 +84,11 @@ struct MonitorState {
 
 impl MonitorState {
     fn record(&mut self, entry: String) {
-        let stamped = format!("{}  {entry}", Utc::now().format("%H:%M:%S"));
+        let stamped = format!(
+            "{}  {}",
+            Utc::now().format("%H:%M:%S"),
+            truncate_recent_entry(&entry)
+        );
         self.recent.push_back(stamped);
         while self.recent.len() > MAX_RECENT_ENTRIES {
             self.recent.pop_front();
@@ -197,7 +213,7 @@ impl FileSystemChangeMonitor {
                     return;
                 }
             };
-            client.invalidate_mount_cache().await;
+            client.mark_mount_cache_stale().await;
             let result = self
                 .monitor_stream(client, tx, &mut delay, &mut refreshed)
                 .await;
@@ -223,6 +239,9 @@ impl FileSystemChangeMonitor {
     ) -> Result<(), GrpcWebError> {
         let (mut stream, used_token) = client.open_push_stream().await?;
         self.set_connected();
+        if let Err(error) = client.get_mount_points_cached().await {
+            debug!(%error, "Initial mount refresh after CloudDrive2 push connect failed");
+        }
         info!("Connected to CloudDrive2 file-system change stream");
         let connected_at = Instant::now();
         loop {

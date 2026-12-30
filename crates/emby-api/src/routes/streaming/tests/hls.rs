@@ -75,6 +75,7 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     let playlist = "/Videos/42/main.m3u8?PlaySessionId=ps-hot&MediaSourceId=mediasource_99&VideoCodec=h264&AudioCodec=aac";
     for suffix in [
         "",
+        "&VideoStreamIndex=-1&AudioStreamIndex=-1",
         "&SubtitleStreamIndex=3",
         "&SubtitleStreamIndex=4",
         "&SubtitleStreamIndex=-1",
@@ -87,6 +88,25 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         let body =
             String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec()).unwrap();
         assert!(body.contains(&format!("hls1/main/{seg_name}")));
+    }
+    // Unsupported codecs, containers, and invalid negative stream indices fail
+    // fast with 400 Bad Request before touching the database or spawning FFmpeg.
+    for invalid_url in [
+        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&VideoCodec=h264_nvenc&AudioCodec=aac",
+        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&VideoCodec=h264&AudioCodec=pcm_s16le",
+        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&VideoStreamIndex=-2",
+        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&SubtitleStreamIndex=-2",
+        "/Videos/42/main.m3u8?PlaySessionId=ps-hot&MaxWidth=1",
+        "/Videos/42/stream.tee?VideoCodec=h264&AudioCodec=aac",
+    ] {
+        let req = axum::http::Request::get(invalid_url)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            routes.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {invalid_url}"
+        );
     }
     // An audio change must miss reuse and try the closed database.
     let audio = axum::http::Request::get(format!("{playlist}&AudioStreamIndex=2"))
@@ -196,13 +216,13 @@ esac
 
     let fixture = emby_app::test_support::HardwareStreams::new(&fake_ffmpeg, &root);
     let auth = hls_auth();
-    let body_disabled = fixture.progressive(false).await.unwrap();
+    let err_disabled =
+        fixture.progressive(false).await.err().expect(
+            "disabled fallback must fail startup instead of committing an empty 200 OK stream",
+        );
     assert!(
-        to_bytes(Body::from_stream(body_disabled), 4096)
-            .await
-            .unwrap()
-            .is_empty(),
-        "disabled fallback must not retry software transcode"
+        matches!(err_disabled, emby_app::AppError::TranscodeError(_)),
+        "expected TranscodeError, got {err_disabled:?}"
     );
     let body_enabled = fixture.progressive(true).await.unwrap();
     assert_eq!(
@@ -212,9 +232,12 @@ esac
         b"software-stream-ok"
     );
 
-    // 2. HLS: disabled -> 503; enabled -> retries once with software and returns 200 #EXTM3U.
+    // 2. HLS: disabled -> 500 permanent failure (not retryable 503); enabled -> retries once with software and returns 200 #EXTM3U.
     let resp_disabled = playlist_response(fixture.playlist(auth.user_id, false).await, &auth, None);
-    assert_eq!(resp_disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp_disabled.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let resp_not_ready =
+        playlist_response(Ok(emby_core::hls::PlaylistOutcome::NotReady), &auth, None);
+    assert_eq!(resp_not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     let resp_enabled = playlist_response(fixture.playlist(auth.user_id, true).await, &auth, None);
     assert_eq!(resp_enabled.status(), StatusCode::OK);
     let playlist = String::from_utf8(
@@ -315,8 +338,17 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     let permissions = MediaPermissions::load(state.catalog_access(), auth.user_id)
         .await
         .unwrap();
+    let copy_copy_plan = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            tracks: emby_app::streaming::TrackInventory::AudioVideo,
+            video_codec: Some("copy".into()),
+            audio_codec: Some("copy".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
     let denied =
-        transcode_policy_denial(&permissions, state.catalog_access(), &auth, "copy", "copy")
+        transcode_plan_policy_denial(&permissions, state.catalog_access(), &auth, &copy_copy_plan)
             .await
             .expect("copy/copy remux must be denied when EnablePlaybackRemuxing is false");
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -328,10 +360,84 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     );
 
     // Video transcoding (`h264/copy`) remains allowed when `EnableVideoPlaybackTranscoding` is true.
+    let video_encode_plan = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            tracks: emby_app::streaming::TrackInventory::AudioVideo,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("copy".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
     assert!(
-        transcode_policy_denial(&permissions, state.catalog_access(), &auth, "h264", "copy")
-            .await
-            .is_none()
+        transcode_plan_policy_denial(
+            &permissions,
+            state.catalog_access(),
+            &auth,
+            &video_encode_plan,
+        )
+        .await
+        .is_none()
+    );
+
+    // Audio-only items must be authorized from the effective `PlaybackPlan`
+    // (where video is `Absent`), so `VideoCodec=h264&AudioCodec=aac` succeeds
+    // even when `EnableVideoPlaybackTranscoding == false`.
+    state
+        .authorization
+        .cache_user_policy(
+            user_id,
+            json!({
+                "EnableMediaPlayback": true,
+                "EnableVideoPlaybackTranscoding": false,
+                "EnableAudioPlaybackTranscoding": true,
+                "EnablePlaybackRemuxing": false,
+            }),
+        )
+        .await;
+    let audio_only_perms = MediaPermissions::load(state.catalog_access(), auth.user_id)
+        .await
+        .unwrap();
+    let audio_only_encode = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            tracks: emby_app::streaming::TrackInventory::AudioOnly,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
+    assert!(
+        transcode_plan_policy_denial(
+            &audio_only_perms,
+            state.catalog_access(),
+            &auth,
+            &audio_only_encode,
+        )
+        .await
+        .is_none(),
+        "audio-only plan must not require EnableVideoPlaybackTranscoding"
+    );
+    let audio_only_copy = PlaybackPlan::new(
+        &emby_app::streaming::TranscodeParams {
+            tracks: emby_app::streaming::TrackInventory::AudioOnly,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("copy".into()),
+            ..Default::default()
+        },
+        PlaybackOutput::Hls,
+    );
+    assert_eq!(
+        transcode_plan_policy_denial(
+            &audio_only_perms,
+            state.catalog_access(),
+            &auth,
+            &audio_only_copy,
+        )
+        .await
+        .expect("audio-only copy must require EnablePlaybackRemuxing")
+        .status(),
+        StatusCode::FORBIDDEN
     );
 
     // 2. Seed an active HLS session and verify `HEAD /Videos/{id}/main.m3u8` and

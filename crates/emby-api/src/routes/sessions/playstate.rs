@@ -11,6 +11,7 @@ fn caller(auth: &AuthenticatedUser) -> PlaybackCaller {
         session_id: auth.session_id.clone(),
         device_id: auth.device_id.clone(),
         client_name: auth.client_name.clone(),
+        is_api_key: auth.is_api_key,
     }
 }
 async fn extract_request_ip(

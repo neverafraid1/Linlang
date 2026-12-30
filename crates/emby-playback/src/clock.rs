@@ -26,6 +26,7 @@ pub struct PlaybackClock {
     baseline: Option<PositionObservation>,
     // Zero is a real display sample but is not a resumable seek.
     resume: Option<PositionObservation>,
+    last_received_at: Option<DateTime<Utc>>,
     paused: bool,
     completed: bool,
     owns_now_playing: bool,
@@ -35,6 +36,7 @@ impl PlaybackClock {
     pub fn start(&mut self, ticks: Option<i64>, paused: bool, at: DateTime<Utc>) {
         self.paused = paused;
         self.owns_now_playing = true;
+        self.last_received_at = Some(at);
         self.baseline = Some(PositionObservation {
             ticks: ticks.unwrap_or(0).max(0),
             observed_at: at,
@@ -48,6 +50,17 @@ impl PlaybackClock {
 
     pub fn completed(&self) -> bool {
         self.completed
+    }
+
+    /// Reject out-of-order observations received before a newer report for the
+    /// same playback instance. Never compares playback positions, because
+    /// seeking backwards is valid.
+    pub fn is_stale_observation(&self, at: DateTime<Utc>) -> bool {
+        self.last_received_at.is_some_and(|last| at < last)
+    }
+
+    pub fn record_received_at(&mut self, at: DateTime<Utc>) {
+        self.last_received_at = Some(self.last_received_at.map_or(at, |last| last.max(at)));
     }
 
     pub fn needs_now_playing(&self, reported: Option<i64>) -> bool {
@@ -79,6 +92,7 @@ impl PlaybackClock {
         paused: Option<bool>,
         at: DateTime<Utc>,
     ) -> Option<PauseTransition> {
+        self.record_received_at(at);
         if self.completed {
             return None;
         }
@@ -139,8 +153,10 @@ impl PlaybackClock {
         if self.completed {
             return false;
         }
+        let last_received_at = self.last_received_at;
         self.reset();
         self.completed = true;
+        self.last_received_at = last_received_at;
         true
     }
 
@@ -230,5 +246,31 @@ mod tests {
                 .effective,
             None
         );
+    }
+
+    #[test]
+    fn monotonic_receive_time_rejects_out_of_order_progress_but_allows_seek_backward() {
+        let mut clock = PlaybackClock::default();
+        let t1 = DateTime::UNIX_EPOCH + Duration::seconds(10);
+        let t2 = DateTime::UNIX_EPOCH + Duration::seconds(20);
+        let t3 = DateTime::UNIX_EPOCH + Duration::seconds(30);
+
+        clock.start(Some(100), false, t2);
+        assert!(clock.is_stale_observation(t1));
+        assert!(!clock.is_stale_observation(t2));
+        assert!(!clock.is_stale_observation(t3));
+
+        // Seeking backwards (position 100 -> 50) at a newer timestamp t3 is valid.
+        let backward_seek = clock.positions(Some(50), 42, None);
+        clock.progress(backward_seek, Some(true), t3);
+        assert!(clock.paused());
+        assert_eq!(clock.positions(None, 42, None).effective, Some(50));
+        assert!(clock.is_stale_observation(t2));
+        assert!(!clock.is_stale_observation(t3));
+
+        // Completion preserves last_received_at so delayed pre-completion heartbeats stay stale.
+        assert!(clock.complete());
+        assert!(clock.is_stale_observation(t2));
+        assert!(!clock.is_stale_observation(t3));
     }
 }

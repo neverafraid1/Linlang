@@ -85,6 +85,14 @@ struct Batch {
 
 impl Buffer {
     fn push(&mut self, update: PlaybackProgressUpdate) {
+        if let Some(existing) = self.0.get(&update.session_id)
+            && existing.update.item_id == update.item_id
+            && existing.update.version_id == update.version_id
+            && Arc::ptr_eq(&existing.update.write.revoked, &update.write.revoked)
+            && update.reported_at < existing.update.reported_at
+        {
+            return;
+        }
         let slot = slot_for(&update.session_id);
         self.0.insert(
             update.session_id.clone(),
@@ -419,5 +427,36 @@ mod tests {
         permit.send(update("a", 2).into());
         drain.await;
         assert_eq!(pending.batch(None).sessions, [("a".to_string(), 10, 2)]);
+    }
+
+    #[test]
+    fn buffer_drops_older_timestamp_for_same_instance_but_allows_backward_seek() {
+        let runtime = crate::PlaybackRuntime::default();
+        let write = runtime.progress_write("s");
+        let t1 = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(10);
+        let t2 = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(20);
+        let t3 = chrono::DateTime::UNIX_EPOCH + chrono::Duration::seconds(30);
+        let mut pending = Buffer::default();
+
+        pending.accept(PlaybackProgress {
+            write: write.clone(),
+            reported_at: t2,
+            ..update("s", 500)
+        });
+        // Out-of-order older heartbeat (t1 < t2) is ignored.
+        pending.accept(PlaybackProgress {
+            write: write.clone(),
+            reported_at: t1,
+            ..update("s", 900)
+        });
+        assert_eq!(pending.batch(None).sessions[0].2, 500);
+
+        // Seeking backward (500 -> 100) with newer timestamp t3 is accepted.
+        pending.accept(PlaybackProgress {
+            write,
+            reported_at: t3,
+            ..update("s", 100)
+        });
+        assert_eq!(pending.batch(None).sessions[0].2, 100);
     }
 }

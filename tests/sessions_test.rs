@@ -1702,7 +1702,13 @@ async fn delegated_playback_keeps_its_user_on_omitted_progress_and_stop() {
         )
         .await
         .unwrap();
-    assert!(handle.exit_rx.wait_for(|done| *done).await.is_ok());
+    assert!(
+        handle
+            .outcome_rx
+            .wait_for(emby_media::transcode::ProcessOutcome::is_finished)
+            .await
+            .is_ok()
+    );
     assert!(manager.session_owned_by_other_caller(play_session, f.user_id, &device));
 
     // Delegation changes who owns the history, never who may stop a stream.

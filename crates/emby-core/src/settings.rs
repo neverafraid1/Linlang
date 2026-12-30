@@ -1,6 +1,50 @@
 //! Shared media enhancement policy and strict decoding for persisted settings.
 
 use serde::{Deserialize, Serialize};
+use std::path::{Component, PathBuf};
+
+/// Optional environment variable specifying additional absolute host roots
+/// authorized as local `.strm` playback targets (using the OS path-list
+/// separator, e.g. `:/mnt/fuse:/mnt/cd2` on Unix).
+pub const ALLOWED_LOCAL_STRM_ROOTS_ENV: &str = "ALLOWED_LOCAL_STRM_ROOTS";
+
+/// Parse and fail-closed validate an OS path-list of allowed local STRM roots.
+/// Every non-empty entry must be an absolute path without `..` segments.
+pub fn parse_allowed_local_strm_roots(raw: &str) -> Result<Vec<PathBuf>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut roots = Vec::new();
+    for entry in std::env::split_paths(trimmed) {
+        if entry.as_os_str().is_empty() {
+            continue;
+        }
+        if !entry.is_absolute()
+            || entry
+                .components()
+                .any(|component| component == Component::ParentDir)
+        {
+            return Err("ALLOWED_LOCAL_STRM_ROOTS entries must be absolute paths without '..'");
+        }
+        if !roots.contains(&entry) {
+            roots.push(entry);
+        }
+    }
+    Ok(roots)
+}
+
+/// Read configured allowed local STRM target roots from the process environment.
+/// Missing or blank values yield an empty list; malformed entries fail closed.
+pub fn allowed_local_strm_roots_from_env() -> Result<Vec<PathBuf>, &'static str> {
+    match std::env::var(ALLOWED_LOCAL_STRM_ROOTS_ENV) {
+        Ok(raw) => parse_allowed_local_strm_roots(&raw),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("ALLOWED_LOCAL_STRM_ROOTS must be valid UTF-8")
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,5 +173,25 @@ mod tests {
             assert!(EnhancementConfig::parse_persisted(Some(invalid)).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn allowed_local_strm_roots_rejects_relative_and_parent_traversal() {
+        assert_eq!(
+            parse_allowed_local_strm_roots("").unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            parse_allowed_local_strm_roots("   ").unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        let parsed = parse_allowed_local_strm_roots("/mnt/cd2:/mnt/fuse:/mnt/cd2").unwrap();
+        assert_eq!(
+            parsed,
+            vec![PathBuf::from("/mnt/cd2"), PathBuf::from("/mnt/fuse")]
+        );
+        assert!(parse_allowed_local_strm_roots("relative/path").is_err());
+        assert!(parse_allowed_local_strm_roots("/mnt/cd2:../escape").is_err());
+        assert!(parse_allowed_local_strm_roots("/mnt/cd2/../etc").is_err());
     }
 }

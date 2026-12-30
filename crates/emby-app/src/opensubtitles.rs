@@ -15,6 +15,21 @@ use std::time::Duration;
 const OPENSUBTITLES_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPENSUBTITLES_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn opensubtitles_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if let Err(reason) = emby_core::outbound::validate_http_redirect_url(
+            attempt.url().as_str(),
+            attempt.previous().len(),
+        ) {
+            return attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            ));
+        }
+        attempt.follow()
+    })
+}
+
 fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::Client> {
     static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
     let cache_key = proxy
@@ -30,7 +45,8 @@ fn shared_opensubtitles_http_client(proxy: Option<&str>) -> AppResult<reqwest::C
     }
     let mut builder = reqwest::Client::builder()
         .connect_timeout(OPENSUBTITLES_CONNECT_TIMEOUT)
-        .timeout(OPENSUBTITLES_REQUEST_TIMEOUT);
+        .timeout(OPENSUBTITLES_REQUEST_TIMEOUT)
+        .redirect(opensubtitles_redirect_policy());
     if let Some(proxy_url) = cache_key.as_deref() {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|e| {
             AppError::ValidationError(format!("OpenSubtitles HTTP 代理地址无效: {e}"))
@@ -77,6 +93,34 @@ pub fn classify_opensubtitles_http_status(
     AppError::BadGateway(format!(
         "OpenSubtitles {operation} 返回异常状态（HTTP {status}）"
     ))
+}
+
+/// Classify an OpenSubtitles XML-RPC `status` field (e.g. `"200 OK"`,
+/// `"401 Unauthorized"`, `"407 Download limit reached"`, `"429 Too Many Requests"`).
+/// Returns `None` only on a `200*` success status.
+pub fn classify_opensubtitles_xmlrpc_status(operation: &str, status: &str) -> Option<AppError> {
+    let trimmed = status.trim();
+    if trimmed.starts_with("200") {
+        return None;
+    }
+    if trimmed.starts_with("401") || trimmed.starts_with("403") {
+        return Some(AppError::ValidationError(format!(
+            "OpenSubtitles {operation} 认证失败（{trimmed}），请检查账号密码"
+        )));
+    }
+    if trimmed.starts_with("407") || trimmed.starts_with("429") {
+        return Some(AppError::ServiceUnavailable(format!(
+            "OpenSubtitles {operation} 触发限流（{trimmed}），请稍后重试"
+        )));
+    }
+    let label = if trimmed.is_empty() {
+        "missing status"
+    } else {
+        trimmed
+    };
+    Some(opensubtitles_error(format!(
+        "OpenSubtitles {operation} returned {label}"
+    )))
 }
 
 fn classify_opensubtitles_request_error(operation: &str, error: reqwest::Error) -> AppError {
@@ -301,6 +345,9 @@ impl OpenSubtitlesClient {
             .headers(self.base_headers(token.as_deref())?)
             .json(&json!({ "file_id": file_id }));
         let dl: DownloadResponse = send_json("download", req).await?;
+        emby_core::outbound::validate_http_url(&dl.link).map_err(|reason| {
+            opensubtitles_error(format!("OpenSubtitles download link rejected: {reason}"))
+        })?;
         let response = self
             .http
             .get(&dl.link)
@@ -327,14 +374,26 @@ impl OpenSubtitlesClient {
     }
 
     async fn post_xmlrpc(&self, operation: &str, body: String) -> AppResult<String> {
+        self.post_xmlrpc_to(XMLRPC_API, operation, body).await
+    }
+
+    async fn post_xmlrpc_to(&self, url: &str, operation: &str, body: String) -> AppResult<String> {
         let response = self
             .http
-            .post(XMLRPC_API)
+            .post(url)
             .header(reqwest::header::CONTENT_TYPE, "text/xml")
             .body(body)
             .send()
             .await
             .map_err(|error| classify_opensubtitles_request_error(operation, error))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response_text_limited(response, MAX_ERROR_RESPONSE_BYTES)
+                .await
+                .unwrap_or_else(|_| "<response body omitted>".into());
+            tracing::warn!(%status, body = %text, "OpenSubtitles {operation} returned error");
+            return Err(classify_opensubtitles_http_status(operation, status));
+        }
         response_text_limited(response, MAX_PROVIDER_RESPONSE_BYTES).await
     }
 
@@ -362,27 +421,12 @@ impl OpenSubtitlesClient {
         let login_text = self.post_xmlrpc("XML-RPC login", login_body).await?;
         let login_values = parse_xmlrpc_fields(login_text, &["token", "status"]).await?;
         let status = login_values.get("status").cloned().unwrap_or_default();
-        if status.starts_with("401") || status.starts_with("403") {
-            return Err(AppError::ValidationError(format!(
-                "OpenSubtitles XML-RPC 登录认证失败（{status}），请检查账号密码"
-            )));
+        if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC login", &status) {
+            return Err(error);
         }
-        let token = login_values.get("token").cloned().ok_or_else(|| {
-            opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC login response invalid: {}",
-                if status.is_empty() {
-                    "missing token"
-                } else {
-                    &status
-                }
-            ))
-        })?;
-        if !status.starts_with("200") {
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC login returned {status}"
-            )));
-        }
-        Ok(token)
+        login_values.get("token").cloned().ok_or_else(|| {
+            opensubtitles_error("OpenSubtitles XML-RPC login response invalid: missing token")
+        })
     }
 
     async fn download_xmlrpc(&self, subtitle_id: &str) -> AppResult<DownloadedSubtitle> {
@@ -395,10 +439,8 @@ impl OpenSubtitlesClient {
         let download_text = self.post_xmlrpc("XML-RPC download", download_body).await?;
         let download_values = parse_xmlrpc_fields(download_text, &["status", "data"]).await?;
         let status = download_values.get("status").cloned().unwrap_or_default();
-        if !status.starts_with("200") {
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC download returned {status}"
-            )));
+        if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC download", &status) {
+            return Err(error);
         }
         let encoded = download_values.get("data").cloned().ok_or_else(|| {
             opensubtitles_error("OpenSubtitles XML-RPC download response missing subtitle data")
@@ -434,10 +476,8 @@ impl OpenSubtitlesClient {
         let search_body = xmlrpc_search_call(&token, &criteria);
         let search_text = self.post_xmlrpc("XML-RPC search", search_body).await?;
         let (status, subtitles) = parse_xmlrpc_search(search_text).await?;
-        if !status.starts_with("200") {
-            return Err(opensubtitles_error(format!(
-                "OpenSubtitles XML-RPC search returned {status}"
-            )));
+        if let Some(error) = classify_opensubtitles_xmlrpc_status("XML-RPC search", &status) {
+            return Err(error);
         }
 
         Ok(subtitles)
@@ -900,5 +940,86 @@ mod tests {
             reqwest::StatusCode::INTERNAL_SERVER_ERROR,
         );
         assert!(matches!(bad_gw, AppError::BadGateway(_)));
+    }
+
+    #[test]
+    fn opensubtitles_xmlrpc_status_codes_classify_auth_rate_limit_and_gateway_errors() {
+        use super::classify_opensubtitles_xmlrpc_status;
+        use crate::error::AppError;
+
+        assert!(classify_opensubtitles_xmlrpc_status("XML-RPC login", "200 OK").is_none());
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC login", "401 Unauthorized"),
+            Some(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC search", "403 Forbidden"),
+            Some(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC download", "407 Download limit reached"),
+            Some(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC search", "429 Too Many Requests"),
+            Some(AppError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC download", "500 Internal Error"),
+            Some(AppError::BadGateway(_))
+        ));
+        assert!(matches!(
+            classify_opensubtitles_xmlrpc_status("XML-RPC login", ""),
+            Some(AppError::BadGateway(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn post_xmlrpc_rejects_non_2xx_http_statuses() {
+        use crate::error::AppError;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cases = [
+            ("401 Unauthorized", "auth"),
+            ("429 Too Many Requests", "rate"),
+            ("502 Bad Gateway", "gw"),
+            ("200 OK", "ok"),
+        ];
+        let client = super::OpenSubtitlesClient::new(super::OpenSubtitlesConfig {
+            api_key: String::new(),
+            username: None,
+            password: None,
+            http_proxy: None,
+        })
+        .unwrap();
+
+        for (status_line, kind) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_payload = "<methodResponse/>";
+            let status_line = status_line.to_string();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_payload}",
+                    body_payload.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+            let url = format!("http://{addr}/xml-rpc");
+            let result = client
+                .post_xmlrpc_to(&url, "XML-RPC test", "<methodCall/>".into())
+                .await;
+            server.await.unwrap();
+            match kind {
+                "auth" => assert!(matches!(result, Err(AppError::ValidationError(_)))),
+                "rate" => assert!(matches!(result, Err(AppError::ServiceUnavailable(_)))),
+                "gw" => assert!(matches!(result, Err(AppError::BadGateway(_)))),
+                "ok" => assert_eq!(result.unwrap(), body_payload),
+                _ => unreachable!(),
+            }
+        }
     }
 }

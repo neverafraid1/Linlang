@@ -67,6 +67,136 @@ pub fn bitrate_kbps(bits_per_second: Option<u32>) -> Option<u32> {
     bits_per_second.map(|value| value.div_ceil(1_000))
 }
 
+pub fn resolve_allowed_video_codec(raw: Option<&str>, default: &str) -> crate::AppResult<String> {
+    emby_media::playback::plan::resolve_allowed_video_codec(raw, default)
+        .map_err(crate::AppError::ValidationError)
+}
+
+pub fn resolve_allowed_audio_codec(raw: Option<&str>, default: &str) -> crate::AppResult<String> {
+    emby_media::playback::plan::resolve_allowed_audio_codec(raw, default)
+        .map_err(crate::AppError::ValidationError)
+}
+
+pub fn resolve_allowed_progressive_container(raw: &str) -> crate::AppResult<String> {
+    emby_media::playback::plan::resolve_allowed_progressive_container(raw)
+        .map_err(crate::AppError::ValidationError)
+}
+
+pub fn validate_transcode_source_path(
+    row: &crate::delivery::DeliverySource,
+    path: &str,
+) -> crate::AppResult<()> {
+    if row.remote() && !emby_media::strm::is_remote_media_url(path) {
+        return Err(crate::AppError::ValidationError(
+            "Unsupported remote media URL protocol for transcoding".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_optional_stream_index(index: &mut Option<i32>, field: &str) -> crate::AppResult<()> {
+    match *index {
+        Some(-1) => {
+            *index = None;
+            Ok(())
+        }
+        Some(idx) if idx < -1 => Err(crate::AppError::ValidationError(format!(
+            "{field} must be >= -1"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+fn require_u32_range(value: Option<u32>, min: u32, max: u32, field: &str) -> crate::AppResult<()> {
+    if let Some(v) = value
+        && !(min..=max).contains(&v)
+    {
+        return Err(crate::AppError::ValidationError(format!(
+            "{field} must be between {min} and {max}"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalize Emby `-1` auto-selection sentinels for video/audio stream indices
+/// while preserving `SubtitleStreamIndex == -1` (explicitly disabled) and
+/// rejecting invalid negative indices or non-positive/out-of-range encoding parameters.
+pub fn validate_and_normalize_stream_query(q: &mut StreamQuery) -> crate::AppResult<()> {
+    normalize_optional_stream_index(&mut q.video_stream_index, "VideoStreamIndex")?;
+    normalize_optional_stream_index(&mut q.audio_stream_index, "AudioStreamIndex")?;
+    if q.subtitle_stream_index.is_some_and(|idx| idx < -1) {
+        return Err(crate::AppError::ValidationError(
+            "SubtitleStreamIndex must be >= -1".into(),
+        ));
+    }
+    require_u32_range(q.max_width, 2, 16_384, "MaxWidth")?;
+    require_u32_range(q.max_height, 2, 16_384, "MaxHeight")?;
+    require_u32_range(q.video_bit_rate, 1, u32::MAX, "VideoBitRate")?;
+    require_u32_range(q.audio_bit_rate, 1, u32::MAX, "AudioBitRate")?;
+    require_u32_range(q.audio_channels, 1, 32, "AudioChannels")?;
+    require_u32_range(q.audio_sample_rate, 8_000, 384_000, "AudioSampleRate")?;
+    Ok(())
+}
+
+pub fn source_bitrate_bps(row: &crate::delivery::DeliverySource) -> Option<u64> {
+    if let Some(sources) = row.media_sources.as_array() {
+        for source in sources {
+            if let Some(br) = source
+                .get("Bitrate")
+                .and_then(|v| v.as_u64())
+                .filter(|&b| b > 0)
+            {
+                return Some(br);
+            }
+        }
+    }
+    if let Some(streams) = row.media_streams.as_array() {
+        let sum = streams
+            .iter()
+            .filter_map(|s| s.get("BitRate").and_then(|v| v.as_u64()).filter(|&b| b > 0))
+            .fold(0u64, u64::saturating_add);
+        if sum > 0 {
+            return Some(sum);
+        }
+    }
+    let size = u64::try_from(row.size?).ok().filter(|&s| s > 0)?;
+    let duration_secs = row.run_time_ticks? as f64 / 10_000_000.0;
+    if duration_secs > 0.0 && duration_secs.is_finite() {
+        let estimated = ((size as f64 * 8.0) / duration_secs).round();
+        if estimated.is_finite() && estimated > 0.0 && estimated <= u64::MAX as f64 {
+            return Some(estimated as u64);
+        }
+    }
+    None
+}
+
+pub fn clamp_query_bitrates(q: &mut StreamQuery, remote_cap_bps: Option<u64>) {
+    let Some(cap) = remote_cap_bps.filter(|&limit| limit > 0) else {
+        return;
+    };
+    let cap_u32 = u32::try_from(cap).unwrap_or(u32::MAX);
+    q.video_bit_rate = Some(match q.video_bit_rate {
+        Some(requested) => requested.min(cap_u32),
+        None => cap_u32,
+    });
+    if let Some(requested_audio) = q.audio_bit_rate {
+        q.audio_bit_rate = Some(requested_audio.min(cap_u32));
+    } else if cap_u32 < 128_000 {
+        q.audio_bit_rate = Some(cap_u32);
+    }
+}
+
+pub fn exceeds_remote_copy_bitrate(
+    row: &crate::delivery::DeliverySource,
+    plan: &PlaybackPlan,
+    remote_cap_bps: Option<u64>,
+) -> bool {
+    let Some(cap) = remote_cap_bps.filter(|&limit| limit > 0) else {
+        return false;
+    };
+    plan.copies_primary_track() && source_bitrate_bps(row).is_some_and(|br| br > cap)
+}
+
 #[derive(Clone)]
 pub struct StreamState {
     access: emby_catalog::access::CatalogAccess,
@@ -117,9 +247,9 @@ pub async fn build_transcode_params_without_item(
             &video_codec,
         )
         .await?;
-    let hw_accel = state
+    let hw_selection = state
         .execution
-        .configured_hardware_acceleration(&video_codec)
+        .configured_hardware_selection(&video_codec)
         .await;
     let (start_time_secs, hls_timestamp_map) = if hls_segment_duration.is_some() {
         let clock = q.timing.hls_clock();
@@ -145,7 +275,8 @@ pub async fn build_transcode_params_without_item(
         hls_segment_duration,
         play_session_id,
         source_video_codec: None,
-        hw_accel,
+        hw_accel: hw_selection.map(|s| s.backend),
+        hw_gpu_scale: hw_selection.map(|s| s.gpu_scale),
         ..Default::default()
     };
     if let Some(settings) = encoder_settings {
@@ -185,6 +316,7 @@ pub async fn build_transcode_params(
     );
     if params.tracks == emby_media::playback::plan::TrackInventory::AudioOnly {
         params.hw_accel = None;
+        params.hw_gpu_scale = None;
     }
     params.input = input;
     params.content_revision = row.content_revision;
@@ -192,13 +324,38 @@ pub async fn build_transcode_params(
     Ok(params)
 }
 
+pub struct ReusableHlsSession {
+    handle: HlsSessionHandle,
+    retry_hw: bool,
+}
+
+impl ReusableHlsSession {
+    pub fn plan(&self) -> &PlaybackPlan {
+        &self.handle.plan
+    }
+
+    pub fn head_path(self) -> std::path::PathBuf {
+        self.handle.playlist_path
+    }
+
+    pub async fn resolve_body(self) -> (PlaylistOutcome, HlsFallbackTarget) {
+        let fallback_target = self.handle.fallback_target();
+        let outcome = self.handle.playlist(self.retry_hw).await;
+        (outcome, fallback_target)
+    }
+}
+
 pub enum ReusedPlaylist {
     Head(std::path::PathBuf),
-    Body(PlaylistOutcome),
+    Body {
+        outcome: PlaylistOutcome,
+        fallback_target: HlsFallbackTarget,
+    },
 }
+
 impl StreamState {
     #[allow(clippy::too_many_arguments)]
-    pub async fn reuse_hls(
+    pub async fn match_reusable_hls(
         &self,
         q: &StreamQuery,
         video_codec: String,
@@ -207,8 +364,7 @@ impl StreamState {
         device_id: String,
         user_id_str: &str,
         request_meta: HlsRequestMetadata,
-        head: bool,
-    ) -> crate::AppResult<Option<ReusedPlaylist>> {
+    ) -> crate::AppResult<Option<ReusableHlsSession>> {
         let candidate_params = build_transcode_params_without_item(
             self,
             q,
@@ -237,14 +393,10 @@ impl StreamState {
         ) else {
             return Ok(None);
         };
-
-        if head {
-            return Ok(Some(ReusedPlaylist::Head(handle.playlist_path)));
-        }
-        let retry = self
+        let retry_hw = self
             .execution
             .retry_hardware(candidate_params.hw_accel.is_some())
             .await;
-        Ok(Some(ReusedPlaylist::Body(handle.playlist(retry).await)))
+        Ok(Some(ReusableHlsSession { handle, retry_hw }))
     }
 }

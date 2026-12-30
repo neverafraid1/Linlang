@@ -31,7 +31,7 @@ use emby_db::{
 use emby_dto::session::PlaybackProgressInfo;
 use emby_playback::{
     HeartbeatPositions, PauseTransition, PlaybackChange, PlaybackEvent, PlaybackRuntimeSnapshot,
-    PlaybackTarget, ReportedHeartbeat,
+    PlaybackTarget, ReportedHeartbeat, SessionBinding,
 };
 use emby_playback::{PlaybackReportKind, PlaybackRuntime, progress::PlaybackProgressUpdate};
 use plan::Action;
@@ -60,6 +60,16 @@ pub struct PlaybackCaller {
     pub session_id: String,
     pub device_id: String,
     pub client_name: Option<String>,
+    pub is_api_key: bool,
+}
+
+impl PlaybackCaller {
+    /// User-bound API keys without a known `DeviceId` (`device_id == "unknown"`)
+    /// do not persist a `sessions` row (`token.rs`). Their progress must bypass
+    /// the session-joined batch writer and commit directly.
+    pub(super) fn has_persisted_session(&self) -> bool {
+        !(self.is_api_key && self.device_id == "unknown")
+    }
 }
 
 #[derive(Default)]
@@ -165,12 +175,20 @@ impl PlaybackService {
             return Ok(());
         };
         let user = bind_playback_user(&mut target, kind, input.playback_user, input.inherit)?;
-        let starting = target.cached.is_none();
+        let fresh_start = target.binding == SessionBinding::Unbound;
+        let starting = target.binding != SessionBinding::Fresh;
         let reauthorize = input.legacy
             || kind == PlaybackReportKind::Start
             || (kind == PlaybackReportKind::Stop && input.item_id.is_some());
         let (mut runtime, resolved) =
-            resolve_runtime(&self, user, target, &input.report, reauthorize).await?;
+            resolve_runtime(&self, user, target, kind, &input.report, reauthorize).await?;
+        if matches!(
+            kind,
+            PlaybackReportKind::Progress | PlaybackReportKind::Completion
+        ) && runtime.clock.is_stale_observation(input.occurred_at)
+        {
+            return Ok(());
+        }
         if kind == PlaybackReportKind::Start {
             input.kind = plan::normalize_start(&runtime, &mut input.report, input.legacy);
         }
@@ -192,7 +210,7 @@ impl PlaybackService {
         };
         let tracks = tracks::prepare(&self, &mut runtime, &input.report, resolved).await?;
         let capabilities = self
-            .stage_player_update(&auth.session_id, &input, starting)
+            .stage_player_update(&auth.session_id, &input, fresh_start)
             .await?;
         // A time update only publishes in memory. Once a durable change can
         // begin, keep its session guard even if the HTTP future is cancelled.
@@ -404,6 +422,9 @@ fn bind_playback_user(
             .cached
             .take()
             .filter(|active| active.playback_user() == user && !active.clock.completed());
+        if target.cached.is_none() {
+            target.binding = SessionBinding::Unbound;
+        }
         return Ok(user);
     }
     match &target.cached {
@@ -413,16 +434,36 @@ fn bind_playback_user(
     }
 }
 
+fn should_refresh_missing_duration(
+    runtime: &PlaybackRuntimeSnapshot,
+    kind: PlaybackReportKind,
+    report: &PlaybackProgressInfo,
+) -> bool {
+    runtime.run_time_ticks.is_none()
+        && !runtime.clock.completed()
+        && match kind {
+            PlaybackReportKind::Stop => true,
+            PlaybackReportKind::Progress | PlaybackReportKind::Completion => {
+                report.position_ticks.is_some_and(|ticks| ticks > 0)
+                    || report.played_to_completion == Some(true)
+            }
+            PlaybackReportKind::Start => false,
+        }
+}
+
 /// Refreshing the physical version never resets instance-level state such
 /// as completion delivery or the last resume point.
 async fn resolve_runtime(
     state: &PlaybackService,
     user_id: Option<Uuid>,
     target: PlaybackTarget,
+    kind: PlaybackReportKind,
     report: &PlaybackProgressInfo,
     reauthorize: bool,
 ) -> AppResult<(PlaybackRuntimeSnapshot, Option<MediaItemRow>)> {
-    let PlaybackTarget { item_id, cached } = target;
+    let PlaybackTarget {
+        item_id, cached, ..
+    } = target;
     let source = report
         .media_source_id
         .as_deref()
@@ -454,7 +495,10 @@ async fn resolve_runtime(
         runtime.resolved_item_id = item.as_ref().map_or(item_id, |row| row.id);
         runtime.content_id = item.as_ref().map(|row| row.content_id);
         runtime.series_id = item.as_ref().and_then(|row| row.series_id);
-        runtime.run_time_ticks = item.as_ref().and_then(|row| row.run_time_ticks);
+        runtime.run_time_ticks = item
+            .as_ref()
+            .and_then(|row| row.run_time_ticks)
+            .filter(|&ticks| ticks > 0);
         runtime.library_id = item.as_ref().map(|row| row.library_id);
         runtime.item_path = item
             .as_ref()
@@ -465,14 +509,34 @@ async fn resolve_runtime(
         runtime.last_audio_stream_index = None;
         runtime.last_subtitle_stream_index = None;
         item
-    } else if reauthorize && let Some(user_id) = user_id {
-        Some(
-            require_item_with_permissions(state.catalog_access(), user_id, item_id)
-                .await?
-                .0,
-        )
     } else {
-        None
+        let resolved = if reauthorize && let Some(user_id) = user_id {
+            Some(
+                require_item_with_permissions(state.catalog_access(), user_id, item_id)
+                    .await?
+                    .0,
+            )
+        } else {
+            None
+        };
+        if should_refresh_missing_duration(&runtime, kind, report) {
+            let refreshed = if resolved
+                .as_ref()
+                .is_some_and(|row| row.id == runtime.resolved_item_id)
+            {
+                resolved.as_ref().and_then(|row| row.run_time_ticks)
+            } else {
+                items::get_by_id_projected(
+                    &state.db,
+                    runtime.resolved_item_id,
+                    items::MediaItemFields::ACCESS,
+                )
+                .await?
+                .and_then(|row| row.run_time_ticks)
+            };
+            runtime.run_time_ticks = refreshed.filter(|&ticks| ticks > 0);
+        }
+        resolved
     };
     runtime.play_session_id = runtime
         .play_session_id

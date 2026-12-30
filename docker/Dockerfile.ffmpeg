@@ -11,6 +11,7 @@ ARG TARGETARCH
 
 RUN apt-get update && apt-get install -y \
     ca-certificates \
+    clang \
     curl \
     git \
     make \
@@ -113,11 +114,14 @@ RUN test -n "$LIBPLACEBO_VERSION" \
         --enable-libzimg \
         --enable-libzmq \
         --enable-nvenc \
+        --enable-cuda-llvm \
         --enable-vaapi \
         --enable-vulkan \
         $ffmpeg_intel_flags \
     && make -j"$(nproc)" \
-    && make install
+    && make install \
+    && LD_LIBRARY_PATH=/opt/ffmpeg/lib /opt/ffmpeg/bin/ffmpeg -hide_banner -filters | grep -qE '\bscale_cuda\b' \
+    && LD_LIBRARY_PATH=/opt/ffmpeg/lib /opt/ffmpeg/bin/ffmpeg -hide_banner -encoders | grep -qE '\bh264_nvenc\b'
 
 FROM scratch
 

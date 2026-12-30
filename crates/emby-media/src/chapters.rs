@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::process::media_command;
-use crate::thumbnail::{self, ffprobe_json_has_hdr_video};
+use crate::thumbnail::{self, SubprocessOutcome, ffprobe_json_has_hdr_video};
 
 const FFPROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const CHAPTER_FRAME_TIMEOUT: Duration = Duration::from_secs(90);
@@ -36,8 +36,11 @@ pub struct ChapterInfo {
 async fn probe_chapters_and_hdr(
     ffprobe_path: &Path,
     media_path: &Path,
-) -> MediaResult<(Vec<ChapterInfo>, bool)> {
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> MediaResult<Option<(Vec<ChapterInfo>, bool)>> {
+    let media_input = media_path.to_string_lossy();
     let mut command = media_command(ffprobe_path);
+    thumbnail::apply_remote_input_timeout(&mut command, &media_input);
     command
         .args([
             "-v",
@@ -49,29 +52,33 @@ async fn probe_chapters_and_hdr(
             "-select_streams",
             "v:0",
         ])
-        .arg(media_path);
-    let output = tokio::time::timeout(FFPROBE_TIMEOUT, command.output())
+        .arg(media_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = match thumbnail::run_cancellable_output(command, FFPROBE_TIMEOUT, cancelled)
         .await
-        .map_err(|_| MediaError::InternalError("ffprobe chapter scan timed out".into()))?
-        .map_err(|e| MediaError::InternalError(format!("ffprobe failed: {e}")))?;
+        .map_err(|e| MediaError::InternalError(format!("ffprobe failed: {e}")))?
+    {
+        SubprocessOutcome::Exited(output) => output,
+        SubprocessOutcome::TimedOut => {
+            return Err(MediaError::GatewayTimeout(
+                "ffprobe chapter scan timed out".into(),
+            ));
+        }
+        SubprocessOutcome::Cancelled => return Ok(None),
+    };
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        let message = if detail.is_empty() {
-            format!(
-                "ffprobe chapter scan exited with status {} for {}",
-                output.status,
-                media_path.display()
-            )
-        } else {
-            format!(
-                "ffprobe chapter scan exited with status {} for {}: {detail}",
-                output.status,
-                media_path.display()
-            )
-        };
-        return Err(MediaError::InternalError(message));
+        let context = format!(
+            "ffprobe chapter scan for {}",
+            thumbnail::redact_input_for_error(&media_input)
+        );
+        return Err(thumbnail::format_redacted_process_error(
+            &context,
+            output.status,
+            &output.stderr,
+        ));
     }
 
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -115,9 +122,10 @@ async fn probe_chapters_and_hdr(
         })
         .collect();
 
-    Ok((result, is_hdr))
+    Ok(Some((result, is_hdr)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_chapter_ffmpeg_once(
     ffmpeg_path: &Path,
     media_path: &Path,
@@ -125,7 +133,10 @@ async fn run_chapter_ffmpeg_once(
     filter: &str,
     use_vulkan: bool,
     output_path: &Path,
-) -> Result<std::process::ExitStatus, String> {
+    timeout: Duration,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> std::io::Result<SubprocessOutcome> {
+    let media_input = media_path.to_string_lossy();
     let mut command = media_command(ffmpeg_path);
     command.args([
         "-nostdin",
@@ -138,6 +149,7 @@ async fn run_chapter_ffmpeg_once(
         "1",
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
+    thumbnail::apply_remote_input_timeout(&mut command, &media_input);
     command
         .args(["-ss", seek_time, "-i"])
         .arg(media_path)
@@ -145,25 +157,20 @@ async fn run_chapter_ffmpeg_once(
             "-vframes", "1", "-q:v", "5", "-vf", filter, "-y", "-f", "image2", "-c:v", "mjpeg",
         ])
         .arg(output_path)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
-    match tokio::time::timeout(CHAPTER_FRAME_TIMEOUT, command.status()).await {
-        Ok(Ok(status)) => Ok(status),
-        Ok(Err(err)) => Err(format!("ffmpeg error: {err}")),
-        Err(_) => Err(format!(
-            "ffmpeg timed out after {}s",
-            CHAPTER_FRAME_TIMEOUT.as_secs()
-        )),
-    }
+    thumbnail::run_cancellable_output(command, timeout, cancelled).await
 }
 
 async fn staged_frame_is_nonempty(path: &Path) -> bool {
     tokio::fs::metadata(path)
         .await
-        .is_ok_and(|meta| meta.len() > 0)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract_single_chapter_frame(
     ffmpeg_path: &Path,
     media_path: &Path,
@@ -171,12 +178,14 @@ async fn extract_single_chapter_frame(
     start_time_secs: f64,
     is_hdr: bool,
     img_path: &Path,
-) -> bool {
+    timeout: Duration,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> MediaResult<bool> {
     let seek_time = format!("{start_time_secs:.3}");
     let tmp_path = img_path.with_extension("jpg.tmp");
     let plain_filter = format!("scale={CHAPTER_THUMBNAIL_WIDTH}:-1");
 
-    let succeeded = thumbnail::extract(
+    let extract_res = thumbnail::extract(
         is_hdr,
         CHAPTER_THUMBNAIL_WIDTH,
         None,
@@ -185,38 +194,77 @@ async fn extract_single_chapter_frame(
             let seek_time = seek_time.clone();
             let tmp_path = tmp_path.clone();
             async move {
-                match run_chapter_ffmpeg_once(
+                let outcome = run_chapter_ffmpeg_once(
                     ffmpeg_path,
                     media_path,
                     &seek_time,
                     &filter,
                     vulkan,
                     &tmp_path,
+                    timeout,
+                    cancelled,
                 )
-                .await
-                {
-                    Ok(status) if status.success() && staged_frame_is_nonempty(&tmp_path).await => {
-                        return Ok(true);
+                .await;
+                match outcome {
+                    Ok(SubprocessOutcome::Exited(output)) => {
+                        if output.status.success() && staged_frame_is_nonempty(&tmp_path).await {
+                            return Ok(true);
+                        }
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        if last {
+                            let detail = thumbnail::format_redacted_process_error(
+                                &format!("Chapter {chapter_index} ffmpeg"),
+                                output.status,
+                                &output.stderr,
+                            );
+                            warn!("{detail}");
+                        }
+                        Ok(false)
                     }
-                    Ok(status) if last => {
-                        warn!("Chapter {chapter_index}: ffmpeg exited with {status}")
+                    Ok(SubprocessOutcome::TimedOut) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        Err(MediaError::GatewayTimeout(format!(
+                            "Chapter {chapter_index}: ffmpeg timed out after {}s",
+                            timeout.as_secs()
+                        )))
                     }
-                    Err(err) if last => warn!("Chapter {chapter_index}: {err}"),
-                    _ => {}
+                    Ok(SubprocessOutcome::Cancelled) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        Err(MediaError::InternalError(
+                            "Chapter image extraction cancelled".into(),
+                        ))
+                    }
+                    Err(err) => {
+                        let _ = tokio::fs::remove_file(&tmp_path).await;
+                        Err(MediaError::InternalError(format!(
+                            "Chapter {chapter_index}: ffmpeg failed: {err}"
+                        )))
+                    }
                 }
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                Ok(false)
             }
         },
     )
-    .await
-    .unwrap_or(false);
+    .await;
+
+    let succeeded = match extract_res {
+        Ok(ok) => ok,
+        Err(error) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(error);
+        }
+    };
     if succeeded && tokio::fs::rename(&tmp_path, img_path).await.is_ok() {
         debug!("Chapter {chapter_index}: extracted image at {start_time_secs}s");
-        return true;
+        return Ok(true);
     }
     let _ = tokio::fs::remove_file(&tmp_path).await;
-    false
+    Ok(false)
+}
+
+async fn cleanup_written_chapter_files(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 /// Extract thumbnail images for all chapters.
@@ -236,7 +284,54 @@ pub async fn extract_chapter_images(
     existing: &HashMap<i64, &Path>,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> MediaResult<Vec<ChapterInfo>> {
-    let (mut chapters, is_hdr) = probe_chapters_and_hdr(ffprobe_path, media_path).await?;
+    extract_chapter_images_with_timeout(
+        ffmpeg_path,
+        media_path,
+        ffprobe_path,
+        cache_dir,
+        item_id,
+        existing,
+        cancelled,
+        CHAPTER_FRAME_TIMEOUT,
+    )
+    .await
+}
+
+async fn try_reuse_existing_chapter_image(
+    chapter: &mut ChapterInfo,
+    existing: &HashMap<i64, &Path>,
+    out_dir: &Path,
+) -> MediaResult<bool> {
+    if let Some(&path) = existing.get(&chapter.start_position_ticks)
+        && path.parent() == Some(out_dir)
+        && tokio::fs::try_exists(path).await?
+    {
+        chapter.image_path = Some(path.to_owned());
+        chapter.image_tag = compute_file_tag(path).await;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_chapter_images_with_timeout(
+    ffmpeg_path: &Path,
+    media_path: &Path,
+    ffprobe_path: &Path,
+    cache_dir: &Path,
+    item_id: i64,
+    existing: &HashMap<i64, &Path>,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+    frame_timeout: Duration,
+) -> MediaResult<Vec<ChapterInfo>> {
+    let Some((mut chapters, is_hdr)) =
+        probe_chapters_and_hdr(ffprobe_path, media_path, cancelled).await?
+    else {
+        info!(
+            "Chapter image extraction cancelled during probe for item {item_id}; discarding partial chapter list"
+        );
+        return Ok(Vec::new());
+    };
 
     if chapters.is_empty() {
         return Ok(vec![]);
@@ -255,19 +350,19 @@ pub async fn extract_chapter_images(
         chapters.len()
     );
 
+    let mut newly_written = Vec::new();
+    let mut attempted_new = 0usize;
+    let mut extracted_new = 0usize;
+
     for chapter in &mut chapters {
         if cancelled.is_some_and(|rx| *rx.borrow()) {
+            cleanup_written_chapter_files(&newly_written).await;
             info!(
                 "Chapter image extraction cancelled for item {item_id}; discarding partial chapter list"
             );
             return Ok(Vec::new());
         }
-        if let Some(&path) = existing.get(&chapter.start_position_ticks)
-            && path.parent() == Some(out_dir.as_path())
-            && tokio::fs::try_exists(path).await?
-        {
-            chapter.image_path = Some(path.to_owned());
-            chapter.image_tag = compute_file_tag(path).await;
+        if try_reuse_existing_chapter_image(chapter, existing, &out_dir).await? {
             continue;
         }
         // Never recreate a path that an older database snapshot may still
@@ -277,20 +372,45 @@ pub async fn extract_chapter_images(
             chapter.index,
             Uuid::new_v4().simple()
         ));
+        attempted_new += 1;
 
-        if extract_single_chapter_frame(
+        match extract_single_chapter_frame(
             ffmpeg_path,
             media_path,
             chapter.index,
             chapter.start_time_secs,
             is_hdr,
             &img_path,
+            frame_timeout,
+            cancelled,
         )
         .await
         {
-            chapter.image_tag = compute_file_tag(&img_path).await;
-            chapter.image_path = Some(img_path);
+            Ok(true) => {
+                extracted_new += 1;
+                newly_written.push(img_path.clone());
+                chapter.image_tag = compute_file_tag(&img_path).await;
+                chapter.image_path = Some(img_path);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                cleanup_written_chapter_files(&newly_written).await;
+                if cancelled.is_some_and(|rx| *rx.borrow()) {
+                    info!(
+                        "Chapter image extraction cancelled for item {item_id}; discarding partial chapter list"
+                    );
+                    return Ok(Vec::new());
+                }
+                return Err(error);
+            }
         }
+    }
+
+    if attempted_new > 0 && extracted_new == 0 {
+        cleanup_written_chapter_files(&newly_written).await;
+        return Err(MediaError::InternalError(format!(
+            "Failed to extract any of {attempted_new} chapter images for item {item_id}"
+        )));
     }
 
     let extracted = chapters.iter().filter(|c| c.image_path.is_some()).count();
@@ -441,6 +561,212 @@ exit 0
         .unwrap();
         assert_ne!(retried[0].image_path.as_ref().unwrap(), current);
         assert!(!current.exists());
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[tokio::test]
+    async fn chapter_extraction_redacts_urls_passes_rw_timeout_fails_on_all_failed_and_aborts_on_timeout_and_cancel()
+     {
+        let root = std::env::temp_dir().join(format!("linlang-chapters-guard-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let cache_dir = root.join("cache");
+
+        // 1. ffprobe error must redact signed query tokens and credentials.
+        let fail_ffprobe = root.join("fail-ffprobe.sh");
+        tokio::fs::write(
+            &fail_ffprobe,
+            "#!/bin/sh\necho \"Cannot open https://user:secret@cdn.example.com/v.mkv?token=topsecret\" >&2\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&fail_ffprobe, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let err = extract_chapter_images(
+            Path::new("/bin/true"),
+            Path::new("https://user:secret@cdn.example.com/v.mkv?token=topsecret"),
+            &fail_ffprobe,
+            &cache_dir,
+            88,
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !err.contains("secret") && !err.contains("topsecret"),
+            "{err}"
+        );
+
+        // 2. Total chapter extraction failure returns Err (not Ok(imageless chapters))
+        //    and passes -rw_timeout for HTTP(S) inputs.
+        let args_log = root.join("args.log");
+        let two_chapters_ffprobe = root.join("two-chapters-ffprobe.sh");
+        tokio::fs::write(
+            &two_chapters_ffprobe,
+            format!(
+                r#"#!/bin/sh
+echo "probe: $@" >> "{}"
+printf '{{"chapters":[{{"start_time":"1.0"}},{{"start_time":"10.0"}}],"streams":[{{"color_transfer":"smpte2084"}}]}}'
+"#,
+                args_log.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(
+            &two_chapters_ffprobe,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .await
+        .unwrap();
+
+        let always_fail_ffmpeg = root.join("fail-ffmpeg.sh");
+        tokio::fs::write(
+            &always_fail_ffmpeg,
+            format!(
+                "#!/bin/sh\necho \"ffmpeg: $@\" >> \"{}\"\nexit 1\n",
+                args_log.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&always_fail_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let total_fail = extract_chapter_images(
+            &always_fail_ffmpeg,
+            Path::new("https://cdn.example.com/hdr.mkv?token=abc"),
+            &two_chapters_ffprobe,
+            &cache_dir,
+            89,
+            &HashMap::new(),
+            None,
+        )
+        .await;
+        assert!(total_fail.is_err(), "all-failed chapters must return Err");
+        let logged = tokio::fs::read_to_string(&args_log).await.unwrap();
+        assert!(logged.contains("-rw_timeout"), "{logged}");
+
+        // 3. Timeout on chapter 1 aborts immediately (does not retry remaining filters or chapter 2)
+        //    and cleans up staged temp files.
+        let timeout_log = root.join("timeout.log");
+        let fifo = root.join("stall.fifo");
+        assert!(
+            tokio::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let hang_ffmpeg = root.join("hang-ffmpeg.sh");
+        tokio::fs::write(
+            &hang_ffmpeg,
+            format!(
+                "#!/bin/sh\necho call >> \"{}\"\nexec cat \"{}\"\n",
+                timeout_log.display(),
+                fifo.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&hang_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let timed_out = extract_chapter_images_with_timeout(
+            &hang_ffmpeg,
+            &root.join("movie.mkv"),
+            &two_chapters_ffprobe,
+            &cache_dir,
+            90,
+            &HashMap::new(),
+            None,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(MediaError::GatewayTimeout(_))));
+        let timeout_calls = tokio::fs::read_to_string(&timeout_log).await.unwrap();
+        assert_eq!(
+            timeout_calls.lines().count(),
+            1,
+            "timeout must bail out on first attempt without retrying filters or later chapters"
+        );
+
+        // 4. Cancellation terminates running child immediately and discards newly written chapter images.
+        let cancel_ready_fifo = root.join("ready.fifo");
+        let cancel_block_fifo = root.join("block.fifo");
+        for path in [&cancel_ready_fifo, &cancel_block_fifo] {
+            assert!(
+                tokio::process::Command::new("mkfifo")
+                    .arg(path)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let cancel_ffmpeg = root.join("cancel-ffmpeg.sh");
+        tokio::fs::write(
+            &cancel_ffmpeg,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *1.000*)
+    for last in "$@"; do :; done
+    printf 'first-frame' > "$last"
+    exit 0
+    ;;
+esac
+printf 'started\n' > "{}"
+exec cat "{}"
+"#,
+                cancel_ready_fifo.display(),
+                cancel_block_fifo.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&cancel_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_task = {
+            let cancel_ffmpeg = cancel_ffmpeg.clone();
+            let media = root.join("movie.mkv");
+            let probe = two_chapters_ffprobe.clone();
+            let cache_dir = cache_dir.clone();
+            tokio::spawn(async move {
+                extract_chapter_images_with_timeout(
+                    &cancel_ffmpeg,
+                    &media,
+                    &probe,
+                    &cache_dir,
+                    91,
+                    &HashMap::new(),
+                    Some(&cancel_rx),
+                    Duration::from_secs(30),
+                )
+                .await
+            })
+        };
+        // Deterministically wait for chapter 2 ffmpeg to start (zero sleep!).
+        let _ready = tokio::fs::read_to_string(&cancel_ready_fifo).await.unwrap();
+        cancel_tx.send_replace(true);
+        let cancelled_res = cancel_task.await.unwrap().unwrap();
+        assert!(cancelled_res.is_empty());
+        let item_dir = cache_dir.join("chapters/91");
+        let mut remaining = tokio::fs::read_dir(&item_dir).await.unwrap();
+        assert!(
+            remaining.next_entry().await.unwrap().is_none(),
+            "newly written chapter 1 image must be cleaned up on cancellation"
+        );
 
         let _ = tokio::fs::remove_dir_all(&root).await;
     }

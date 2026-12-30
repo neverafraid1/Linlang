@@ -146,6 +146,8 @@ pub(crate) fn configure_vulkan(command: &mut tokio::process::Command, enabled: b
 }
 
 /// A failed Vulkan attempt only triggers cooldown if a fallback actually succeeds.
+/// Errors (such as timeouts, cancellation, or spawn failures) propagate
+/// immediately without retrying fallback filters or tripping Vulkan cooldown.
 pub(crate) async fn extract<F, Fut>(
     hdr: bool,
     width: i32,
@@ -168,4 +170,196 @@ where
         mark_vulkan_tonemap_disabled();
     }
     Ok(success)
+}
+
+/// Apply `-rw_timeout` before a remote HTTP(S)/TCP/TLS input so stalled network
+/// reads fail cleanly instead of hanging FFmpeg/FFprobe until the outer limit.
+pub(crate) fn apply_remote_input_timeout(command: &mut tokio::process::Command, input: &str) {
+    if crate::command::supports_rw_timeout(input) {
+        command.args(["-rw_timeout", crate::command::REMOTE_IO_TIMEOUT_MICROS]);
+    }
+}
+
+pub(crate) fn redact_input_for_error(input: &str) -> String {
+    if crate::strm::is_remote_target(input) {
+        crate::strm::redact_media_url(input)
+    } else {
+        input.to_owned()
+    }
+}
+
+pub(crate) fn format_redacted_process_error(
+    context: &str,
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+) -> crate::error::MediaError {
+    let raw = String::from_utf8_lossy(stderr);
+    let redacted = crate::strm::redact_media_urls_in_text(raw.trim());
+    let detail: String = redacted.chars().take(1_000).collect();
+    if detail.is_empty() {
+        crate::error::MediaError::InternalError(format!("{context} exited with {status}"))
+    } else {
+        crate::error::MediaError::InternalError(format!("{context} exited with {status}: {detail}"))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SubprocessOutcome {
+    Exited(std::process::Output),
+    TimedOut,
+    Cancelled,
+}
+
+enum WaitResult {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    IoError(std::io::Error),
+}
+
+const MAX_CAPTURED_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CAPTURED_STDERR_BYTES: usize = 64 * 1024;
+
+async fn read_pipe_bounded(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let Some(pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut limited = pipe.take(limit as u64);
+    limited.read_to_end(&mut buf).await?;
+    let mut rest = limited.into_inner();
+    let mut discard = [0_u8; 4096];
+    while rest.read(&mut discard).await? > 0 {}
+    Ok(buf)
+}
+
+async fn wait_child_with_timeout_and_cancel(
+    child: &mut tokio::process::Child,
+    timeout: std::time::Duration,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> WaitResult {
+    let wait_with_timeout = async {
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => WaitResult::Exited(status),
+            Ok(Err(err)) => WaitResult::IoError(err),
+            Err(_) => WaitResult::TimedOut,
+        }
+    };
+    let Some(rx) = cancel_rx else {
+        return wait_with_timeout.await;
+    };
+    let mut rx = rx.clone();
+    if *rx.borrow() {
+        return WaitResult::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        _ = rx.wait_for(|cancelled| *cancelled) => WaitResult::Cancelled,
+        outcome = wait_with_timeout => outcome,
+    }
+}
+
+/// Shared cancellable subprocess runner for chapter and BIF extraction.
+///
+/// Drains stdout/stderr concurrently to prevent pipe deadlocks and ALWAYS
+/// kills and reaps the child (`child.kill().await`) before returning on
+/// timeout, cancellation, or wait error so callers can safely clean up
+/// temporary files without racing a still-running FFmpeg process.
+pub(crate) async fn run_cancellable_output(
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> std::io::Result<SubprocessOutcome> {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Ok(SubprocessOutcome::Cancelled);
+    }
+    let mut child = command.spawn()?;
+    let stdout_task = tokio::spawn(read_pipe_bounded(
+        child.stdout.take(),
+        MAX_CAPTURED_STDOUT_BYTES,
+    ));
+    let stderr_task = tokio::spawn(read_pipe_bounded(
+        child.stderr.take(),
+        MAX_CAPTURED_STDERR_BYTES,
+    ));
+
+    match wait_child_with_timeout_and_cancel(&mut child, timeout, cancel_rx).await {
+        WaitResult::Exited(status) => {
+            let stdout = stdout_task
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr = stderr_task
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            Ok(SubprocessOutcome::Exited(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }))
+        }
+        WaitResult::TimedOut => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Ok(SubprocessOutcome::TimedOut)
+        }
+        WaitResult::Cancelled => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Ok(SubprocessOutcome::Cancelled)
+        }
+        WaitResult::IoError(err) => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extract_propagates_timeout_errors_immediately_without_retrying_filters() {
+        let mut attempts = 0usize;
+        let result = extract(
+            true,
+            320,
+            None,
+            "scale=320:-1".into(),
+            |_filter, _vulkan, _last| {
+                attempts += 1;
+                async { Err(crate::error::MediaError::GatewayTimeout("timed out".into())) }
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::error::MediaError::GatewayTimeout(_))
+        ));
+        assert_eq!(
+            attempts, 1,
+            "timeout must abort immediately instead of retrying fallback filters"
+        );
+    }
+
+    #[test]
+    fn redacted_process_error_strips_remote_credentials_and_tokens() {
+        assert_eq!(
+            redact_input_for_error("https://u:pw@cdn.example.com/v.mkv?token=secret"),
+            "https://***@cdn.example.com/v.mkv?***"
+        );
+        assert_eq!(redact_input_for_error("/media/v.mkv"), "/media/v.mkv");
+    }
 }

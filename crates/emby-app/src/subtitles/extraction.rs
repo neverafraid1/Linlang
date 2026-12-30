@@ -1,12 +1,16 @@
 use super::*;
+use crate::delivery::VerifiedLocalFile;
 
-pub async fn resolve_subtitle_path(
+/// Resolve and open a subtitle file (external, managed, or extracted-to-cache)
+/// via opened-FD canonical containment verification so callers read directly
+/// from the verified handle without symlink escape or TOCTOU.
+pub async fn open_resolved_subtitle(
     state: &SubtitleState,
     row: &DeliverySource,
     source: Option<&Value>,
     index: i32,
     requested_format: &str,
-) -> AppResult<String> {
+) -> AppResult<VerifiedLocalFile> {
     let streams = source
         .and_then(|source| source.get("MediaStreams"))
         .and_then(Value::as_array)
@@ -36,7 +40,10 @@ pub async fn resolve_subtitle_path(
                     "Unsupported subtitle file".into(),
                 ));
             }
-            return Ok(path.to_owned());
+            return state
+                .delivery
+                .open_item_subtitle(row.library_id, row.id, path)
+                .await;
         }
         (Some(true), None) => {
             return Err(AppError::NotFound("Subtitle file not found".into()));
@@ -50,7 +57,21 @@ pub async fn resolve_subtitle_path(
         ));
     }
     let path = extract_embedded_subtitle_to_cache(state, row, index, requested_format).await?;
-    Ok(path.to_string_lossy().into_owned())
+    state
+        .delivery
+        .open_item_subtitle(row.library_id, row.id, &path.to_string_lossy())
+        .await
+}
+
+pub async fn resolve_subtitle_path(
+    state: &SubtitleState,
+    row: &DeliverySource,
+    source: Option<&Value>,
+    index: i32,
+    requested_format: &str,
+) -> AppResult<String> {
+    let verified = open_resolved_subtitle(state, row, source, index, requested_format).await?;
+    Ok(verified.canonical_path.to_string_lossy().into_owned())
 }
 
 pub async fn extract_embedded_subtitle_to_cache(
@@ -123,23 +144,29 @@ pub async fn cached_extraction<F: Future<Output = AppResult<()>> + Send + 'stati
     let cache_lock = state.media_extraction_lock(output_path.to_string_lossy().into_owned());
     let cache_guard = cache_lock.lock_owned().await;
     match tokio::fs::metadata(&output_path).await {
-        Ok(metadata) if metadata.len() > 0 => return Ok(output_path),
+        Ok(metadata) if metadata.is_file() && metadata.len() > 0 => return Ok(output_path),
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(AppError::IoError(error)),
     }
 
-    if subtitle {
-        state
-            .delivery
-            .check_subtitle_extraction(row.library_id, input)
-            .await?;
-        if !tokio::fs::try_exists(input).await? {
-            return Err(AppError::NotFound("Subtitle source file not found".into()));
-        }
+    // Both embedded subtitles and embedded attachments share CloudDrive2/302
+    // mount protection and opened-FD root authorization on cache miss.
+    state
+        .delivery
+        .check_subtitle_extraction(row.library_id, input)
+        .await?;
+    let verified_input = state
+        .delivery
+        .authorize_local_media_path(row, input)
+        .await?;
+    if !tokio::fs::try_exists(&verified_input).await? {
+        return Err(AppError::NotFound(
+            "Extraction source file not found".into(),
+        ));
     }
     let permit = state.acquire_media_extraction_permit().await?;
-    let input = input.to_owned();
+    let input = verified_input.to_string_lossy().into_owned();
     // A disconnected client must not release the per-output lock while FFmpeg
     // or the blocking rename is still mutating files.
     state

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-use crate::{process::media_command, strm::redact_media_urls_in_text};
+use crate::process::media_command;
 
 const DEFAULT_WIDTH: i32 = 320;
 const MIN_WIDTH: i32 = 120;
@@ -204,20 +204,13 @@ async fn generate_bif_asset(
         .run_time_ticks
         .filter(|ticks| *ticks > 0)
         .map(|ticks| ticks as f64 / 10_000_000.0);
-    let (duration_secs, is_hdr) = match probe_duration_and_hdr(
+    let (duration_secs, is_hdr) = probe_duration_and_hdr(
         params.ffprobe_path,
         params.media_input,
         params.cancel_rx,
         known,
     )
-    .await
-    {
-        Ok(info) => info,
-        Err(error) => match known {
-            Some(secs) if !params.cancel_rx.is_some_and(|rx| *rx.borrow()) => (secs, false),
-            _ => return Err(error),
-        },
-    };
+    .await?;
     if duration_secs <= 0.0 {
         return Err(MediaError::NotFound(
             "Cannot determine video duration".into(),
@@ -346,13 +339,14 @@ async fn probe_duration_and_hdr(
         return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
     let mut command = media_command(ffprobe_path);
+    thumbnail::apply_remote_input_timeout(&mut command, input);
     if known.is_none() {
         command.arg("-show_format");
     }
     command
         .args([
             "-v",
-            "quiet",
+            "error",
             "-print_format",
             "json",
             "-select_streams",
@@ -360,18 +354,29 @@ async fn probe_duration_and_hdr(
             "-show_streams",
             input,
         ])
-        .stdin(std::process::Stdio::null());
-    let output = wait_command_output_cancelable(
-        command,
-        FFPROBE_DURATION_TIMEOUT,
-        cancel_rx,
-        "ffprobe timed out reading duration",
-        "ffprobe failed",
-    )
-    .await?;
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output =
+        match thumbnail::run_cancellable_output(command, FFPROBE_DURATION_TIMEOUT, cancel_rx)
+            .await
+            .map_err(|e| MediaError::InternalError(format!("ffprobe failed: {e}")))?
+        {
+            thumbnail::SubprocessOutcome::Exited(output) => output,
+            thumbnail::SubprocessOutcome::TimedOut => {
+                return Err(MediaError::GatewayTimeout(
+                    "ffprobe timed out reading duration".into(),
+                ));
+            }
+            thumbnail::SubprocessOutcome::Cancelled => {
+                return Err(MediaError::InternalError("BIF extraction cancelled".into()));
+            }
+        };
     if !output.status.success() {
-        return Err(MediaError::InternalError(
-            "ffprobe could not read duration".into(),
+        return Err(thumbnail::format_redacted_process_error(
+            "ffprobe duration/HDR probe",
+            output.status,
+            &output.stderr,
         ));
     }
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -409,6 +414,7 @@ async fn run_ffmpeg_thumbnail_extract_once(
         "1",
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
+    thumbnail::apply_remote_input_timeout(&mut command, input);
     command
         .args([
             "-y",
@@ -425,28 +431,19 @@ async fn run_ffmpeg_thumbnail_extract_once(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    wait_command_output_cancelable(
-        command,
-        FFMPEG_BIF_EXTRACT_TIMEOUT,
-        cancel_rx,
-        "ffmpeg thumbnail extraction timed out",
-        "ffmpeg thumbnail extraction failed",
-    )
-    .await
-}
-
-fn format_ffmpeg_extract_failure(output: &std::process::Output) -> MediaError {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let detail = redact_media_urls_in_text(stderr.trim())
-        .chars()
-        .take(1_000)
-        .collect::<String>();
-    let detail = (!detail.is_empty()).then(|| format!(": {detail}"));
-    MediaError::InternalError(format!(
-        "ffmpeg thumbnail extraction exited with {}{}",
-        output.status,
-        detail.unwrap_or_default(),
-    ))
+    match thumbnail::run_cancellable_output(command, FFMPEG_BIF_EXTRACT_TIMEOUT, cancel_rx)
+        .await
+        .map_err(|e| {
+            MediaError::InternalError(format!("ffmpeg thumbnail extraction failed: {e}"))
+        })? {
+        thumbnail::SubprocessOutcome::Exited(output) => Ok(output),
+        thumbnail::SubprocessOutcome::TimedOut => Err(MediaError::GatewayTimeout(
+            "ffmpeg thumbnail extraction timed out".into(),
+        )),
+        thumbnail::SubprocessOutcome::Cancelled => {
+            Err(MediaError::InternalError("BIF extraction cancelled".into()))
+        }
+    }
 }
 
 async fn run_ffmpeg_thumbnail_extract(
@@ -486,7 +483,11 @@ async fn run_ffmpeg_thumbnail_extract(
                     return Ok(true);
                 }
                 if last {
-                    return Err(format_ffmpeg_extract_failure(&output));
+                    return Err(thumbnail::format_redacted_process_error(
+                        "ffmpeg thumbnail extraction",
+                        output.status,
+                        &output.stderr,
+                    ));
                 }
                 clear_generated_frames(dir).await?;
                 Ok(false)
@@ -495,37 +496,6 @@ async fn run_ffmpeg_thumbnail_extract(
     )
     .await?;
     Ok(())
-}
-
-async fn wait_command_output_cancelable(
-    mut command: tokio::process::Command,
-    timeout: std::time::Duration,
-    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
-    timeout_msg: &str,
-    io_error_prefix: &str,
-) -> MediaResult<std::process::Output> {
-    if let Some(rx) = cancel_rx {
-        let mut rx = rx.clone();
-        if *rx.borrow() {
-            return Err(MediaError::InternalError("BIF extraction cancelled".into()));
-        }
-        tokio::select! {
-            res = tokio::time::timeout(timeout, command.output()) => {
-                res.map_err(|_| MediaError::InternalError(timeout_msg.into()))?
-                    .map_err(|e| MediaError::InternalError(format!("{io_error_prefix}: {e}")))
-            }
-            _ = rx.wait_for(|is_cancelled| *is_cancelled) => {
-                // Dropping `command.output()` drops the spawned child, whose
-                // `kill_on_drop(true)` terminates FFmpeg/FFprobe immediately.
-                Err(MediaError::InternalError("BIF extraction cancelled".into()))
-            }
-        }
-    } else {
-        tokio::time::timeout(timeout, command.output())
-            .await
-            .map_err(|_| MediaError::InternalError(timeout_msg.into()))?
-            .map_err(|e| MediaError::InternalError(format!("{io_error_prefix}: {e}")))
-    }
 }
 
 async fn collect_frames(dir: &Path, interval_secs: u32) -> MediaResult<(Vec<BifFrame>, Vec<u64>)> {
@@ -881,6 +851,111 @@ exit 0
             tokio::fs::read(&asset.bif_path).await.unwrap(),
             existing_bif,
             "existing index.bif must remain intact when staged extraction fails"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bif_propagates_ffprobe_failure_instead_of_degrading_hdr_and_passes_rw_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("linlang-bif-guard-{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let cache_dir = root.join("cache");
+
+        // Even when run_time_ticks is known, a failed ffprobe must fail instead of
+        // silently assuming SDR (is_hdr = false) and caching washed-out HDR thumbnails.
+        let fail_ffprobe = root.join("fail-ffprobe.sh");
+        tokio::fs::write(
+            &fail_ffprobe,
+            "#!/bin/sh\necho \"https://user:pw@cdn.example.com/hdr.mkv?token=leak failed\" >&2\nexit 1\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&fail_ffprobe, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let err = ensure_bif_asset_for_item(BifGenerateParams {
+            cache_dir: &cache_dir,
+            ffmpeg_path: Path::new("/bin/false"),
+            ffprobe_path: &fail_ffprobe,
+            item_id: 9002,
+            content_revision: 0,
+            media_input: "https://user:pw@cdn.example.com/hdr.mkv?token=leak",
+            run_time_ticks: Some(600_000_000),
+            width_px: Some(3840),
+            height_px: Some(2160),
+            requested_width: Some(320),
+            cancel_rx: None,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("leak") && !err.contains("pw"), "{err}");
+
+        // Remote HTTP(S) inputs receive -rw_timeout for both ffprobe and ffmpeg.
+        let log = root.join("remote-args.log");
+        let ok_ffprobe = root.join("ok-ffprobe.sh");
+        tokio::fs::write(
+            &ok_ffprobe,
+            format!(
+                r#"#!/bin/sh
+echo "probe: $@" >> "{}"
+printf '{{"format":{{"duration":"20.0"}},"streams":[{{"color_transfer":"bt709"}}]}}'
+"#,
+                log.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&ok_ffprobe, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let ok_ffmpeg = root.join("ok-ffmpeg.sh");
+        tokio::fs::write(
+            &ok_ffmpeg,
+            format!(
+                r#"#!/bin/sh
+echo "ffmpeg: $@" >> "{}"
+for last in "$@"; do :; done
+out_dir="$(dirname "$last")"
+printf 'jpeg-bytes' > "$out_dir/frame_00001.jpg"
+exit 0
+"#,
+                log.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&ok_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        ensure_bif_asset_for_item(BifGenerateParams {
+            cache_dir: &cache_dir,
+            ffmpeg_path: &ok_ffmpeg,
+            ffprobe_path: &ok_ffprobe,
+            item_id: 9003,
+            content_revision: 0,
+            media_input: "https://cdn.example.com/sdr.mkv?token=xyz",
+            run_time_ticks: Some(200_000_000),
+            width_px: Some(1920),
+            height_px: Some(1080),
+            requested_width: Some(320),
+            cancel_rx: None,
+        })
+        .await
+        .unwrap();
+
+        let args = tokio::fs::read_to_string(&log).await.unwrap();
+        assert_eq!(
+            args.matches("-rw_timeout").count(),
+            2,
+            "expected -rw_timeout on both ffprobe and ffmpeg: {args}"
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;

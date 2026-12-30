@@ -34,4 +34,7 @@ pub enum MediaError {
     IoError(#[from] std::io::Error),
     #[error("Transcode capacity reached. Please try again shortly.")]
     TranscodeCapacity,
+
+    #[error("{0}")]
+    ServiceUnavailable(String),
 }

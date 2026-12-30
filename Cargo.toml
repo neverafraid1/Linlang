@@ -147,7 +147,12 @@ codegen-units = 4
 
 [profile.dev]
 opt-level = 0
-debug = true
+# Tests inherit this profile. Keep source locations for workspace backtraces.
+debug = 1
+
+# Avoid embedding third-party debug information in every test binary.
+[profile.dev.package."*"]
+debug = 0
 
 # Keep application crates easy to debug while avoiding multi-second image
 # decoding and resizing on the server's normal debug image.

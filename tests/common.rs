@@ -255,7 +255,11 @@ impl TestApp {
     ) -> Self {
         let db_url = db_url_override.unwrap_or_else(test_database_url);
         let pool = migrated_test_pool(&db_url, 5).await;
-        let config = test_config(db_url.clone(), uuid::Uuid::new_v4());
+        let test_data = tempfile::Builder::new()
+            .prefix("linlang-integration-")
+            .tempdir()
+            .expect("Cannot create integration test directory");
+        let config = test_config(db_url.clone(), test_data.path());
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, activity_rx, progress_rx) =
@@ -358,6 +362,9 @@ impl TestApp {
         let base_url = format!("http://{addr}");
 
         tokio::spawn(async move {
+            // The listener can outlive the TestApp handle. Clean up when the
+            // server exits or the test runtime drops the task.
+            let _test_data = test_data;
             axum::serve(listener, service.into_make_service())
                 .await
                 .expect("Test server failed");
@@ -838,8 +845,7 @@ pub fn emby_auth_header(token: &str) -> String {
 }
 
 /// Build an `AppConfig` suitable for tests (uses temp dirs, random server ID).
-fn test_config(database_url: String, instance_id: uuid::Uuid) -> AppConfig {
-    let test_data = std::env::temp_dir().join(format!("linlang-integration-{instance_id}"));
+fn test_config(database_url: String, test_data: &std::path::Path) -> AppConfig {
     AppConfig {
         database_url,
         database_max_connections: 20,
@@ -847,11 +853,11 @@ fn test_config(database_url: String, instance_id: uuid::Uuid) -> AppConfig {
         redis_key_prefix: "linlang:test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
-        server_id: instance_id.to_string(),
+        server_id: uuid::Uuid::new_v4().to_string(),
         transcode_dir: test_data.join("transcodes"),
         cache_dir: test_data.join("cache"),
         config_dir: test_data.join("config"),
-        data_dir: test_data,
+        data_dir: test_data.to_path_buf(),
         ffmpeg_path: std::path::PathBuf::from("/usr/bin/ffmpeg"),
         ffprobe_path: std::path::PathBuf::from("/usr/bin/ffprobe"),
         web_dir: None,

@@ -21,11 +21,20 @@ services:
       SERVER_PORT: ${SERVER_PORT:-8096}
       POSTGRES_HOST: db
       DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
-      # 启用下方可选 Redis 缓存时取消此行注释（或在 .env 中设置 REDIS_URL=redis://redis:6379）
+      MEDIA_CACHE_MEMORY_MB: ${MEDIA_CACHE_MEMORY_MB:-64}
+      MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
+      # 如需限制渲染缩略图的磁盘占用，取消下一行注释。容量单位为 MiB。
+      # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
+      # 可选的共享媒体详情二级缓存
       # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - ${MEDIA_PATH:-./media}:/media:ro
-      - linlang-data:/data
+      # 启动前为容器用户创建可写目录。已有命名卷的部署请先按部署指南迁出数据。
+      - type: bind
+        source: "${LINLANG_DATA_PATH:-./data}"
+        target: /data
+        bind:
+          create_host_path: false
     # 开启硬件转码时取消下方注释，映射宿主机显卡设备后再到 Web 管理端开启
     # devices:
     #   - /dev/dri:/dev/dri
@@ -60,7 +69,7 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 可选：共享 Redis 缓存（单机小库无需开启；大库或高并发时取消下方整段注释，并同步取消 app 中 REDIS_URL 与 depends_on 的注释）
+  # 启用 Redis 时取消下方整段注释，并同步启用 app 的 REDIS_URL 和 depends_on.redis
   # redis:
   #   container_name: linlang-redis
   #   image: redis:8-alpine
@@ -70,5 +79,4 @@ services:
   #   restart: unless-stopped
 
 volumes:
-  linlang-data:
   linlang-postgres19-data:

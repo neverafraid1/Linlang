@@ -68,11 +68,19 @@ services:
     environment:
       <<: [*common-env, *db-auth]
       POSTGRES_HOST: db
-      # 启用下方可选 Redis 缓存时取消这一行注释
-      # REDIS_URL: redis://redis:6379
+      MEDIA_CACHE_MEMORY_MB: ${MEDIA_CACHE_MEMORY_MB:-64}
+      MEDIA_CACHE_ENTRY_KB: ${MEDIA_CACHE_ENTRY_KB:-512}
+      # 如需限制磁盘上的缩略图，取消下一行注释并按 MiB 设置上限
+      # RENDERED_IMAGE_DISK_CACHE_MB: ${RENDERED_IMAGE_DISK_CACHE_MB:-2048}
+      # 可选的共享媒体详情二级缓存
+      # REDIS_URL: ${REDIS_URL:-redis://redis:6379}
     volumes:
       - /path/to/your/media:/media:ro   # 宿主机媒体目录（只读挂载；网盘挂载建议改为 :ro,rslave）
-      - linlang-data:/data
+      - type: bind
+        source: "${LINLANG_DATA_PATH:-./data}"
+        target: /data
+        bind:
+          create_host_path: false
     # 开启硬件转码时取消下方注释，映射宿主机显卡设备后再到 Web 管理端开启
     # devices:
     #   - /dev/dri:/dev/dri
@@ -104,25 +112,33 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # 可选：共享 Redis 缓存（单机小库无需开启；大库或高并发时取消下方整段注释，并同步取消 app 中 REDIS_URL 与 depends_on 的注释）
+  # 启用 Redis 时取消下方整段注释，并同步启用 app 的 REDIS_URL 和 depends_on.redis
   # redis:
   #   container_name: linlang-redis
   #   image: redis:8-alpine
   #   environment:
   #     <<: *common-env
-  #   command: redis-server --save "" --appendonly no --maxmemory 512mb --maxmemory-policy allkeys-lru
+  #   command: redis-server --save "" --appendonly no --maxmemory ${REDIS_MAXMEMORY:-512mb} --maxmemory-policy allkeys-lru
   #   restart: unless-stopped
 
 volumes:
-  linlang-data:
   linlang-postgres19-data:
 ```
 
+单实例可供多用户同时访问，默认使用 PostgreSQL 和进程内缓存。媒体缓存默认总量 64 MiB、单项 512 KiB，同时受条目数限制。可选 Redis 只缓存可在用户间共享的默认媒体详情。渲染缩略图的磁盘空间可另设上限，详见[缓存配置](docs/guide/deployment.md#缓存与持久化图片)。
+
 ### 2. 启动与初始化
 
+Compose 要求宿主机目录已存在。若数据库引用了受管原图，服务启动前会确认挂载中至少能找到一份对应文件。无法匹配时会停止启动。请检查挂载并补齐原目录后再启动。
+
+新部署将应用数据保存在 Compose 文件旁的 `./data`，PostgreSQL 继续使用独立命名卷。NAS 可在 `.env` 设置 `LINLANG_DATA_PATH=/volume1/docker/linlang/data`。请在空间充足的磁盘上创建目录，确保容器用户可读写。以下命令适用于 Linux 新部署和镜像默认用户，改过路径或 UID/GID 时请同步替换。
+
 ```bash
+sudo install -d -m 0750 -o 1000 -g 1000 ./data
 docker compose up -d
 ```
+
+> **已有部署切换前请先[迁出原应用卷](docs/guide/deployment.md#切换应用数据目录)**。直接挂载空目录会丢失原服务器标识和图片访问路径。请保留数据库引用的原图（`data/cache/images/blobs`）和章节图（`data/cache/chapters`），不要整体清空 `data/cache`。
 
 1. **打开管理端**：访问 `http://<服务器IP>:8096/`（自动跳转到 `/web/`），按引导创建首个管理员账号。
 2. **导入或新建媒体库**：在 **「管理 → 媒体库」** 添加目录，或通过 **「系统 → Emby 迁移」** 一键迁移现有 Emby；如需在线刮削，在 **「系统 → 系统设置 → 元数据与字幕」** 填写 TMDB / TVDB / Fanart API Key。
@@ -185,8 +201,10 @@ docker compose pull && docker compose up -d
 - **保护 NAS 上行带宽**：如果外网希望严格走 302、绝不偷偷回落到 NAS 流量，请关闭 **「允许回退到本机直出」**；302 解析网关只需监听内网地址供 Linlang 调用，无需直接暴露公网或在前面再套一层媒体反代。
 
 ### 4. 数据库与日常更新
-- **更新切勿执行 `docker compose down -v`**：`-v` 会删除数据库与 `/data` 持久化卷；平滑升级只需 `docker compose pull && docker compose up -d`。
+- **更新切勿执行 `docker compose down -v`**，该命令会删除 PostgreSQL 数据卷。兼容版本升级使用 `docker compose pull && docker compose up -d`。
+- v1 [备份归档](docs/backup-and-restore.md)按数据库导出时的同一快照，收录清单中引用的受管原图和章节图。可再生的缩略图和 Redis 缓存不打包，原始媒体文件需另行备份。
 - **升级数据库大版本前先做完整备份**：PostgreSQL 数据卷不跨主版本兼容，升级镜像前请先在 **「系统 → 备份与恢复」** 导出完整归档留底。
+- 在隔离库中核对目录查询的字段、索引和扫描范围，参见 [PG19 目录 SQL 与执行计划回归](docs/pg19-query-plans.md)。
 
 ---
 

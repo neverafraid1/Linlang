@@ -87,7 +87,9 @@ if [[ "$("${db[@]}" -Atc 'SELECT current_database()')" != "$TEMP_DB" ]]; then
   exit 1
 fi
 
-"${db[@]}" -1 -f migrations/pg19/001_initial_schema.sql >/dev/null
+for migration in migrations/pg19/[0-9]*.sql; do
+    "${db[@]}" -1 -f "$migration" >/dev/null
+done
 "${db[@]}" -Atc "SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename COLLATE \"C\"" > "$work/tables"
 [[ $(wc -l < "$work/tables") == 45 ]] || { echo "Expected 45 target tables" >&2; exit 1; }
 # Stage and validate before changing any checked-in entity.

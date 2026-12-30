@@ -1,6 +1,6 @@
 # Isolated local development, regression test, and benchmark environment.
 # Uses non-default host ports to avoid colliding with production services on
-# the NAS (8096 Emby, 5432 PostgreSQL, 6379 Redis, 19798 CloudDrive2).
+# the NAS (8096 Emby, 5432 PostgreSQL, 19798 CloudDrive2).
 name: linlang-eval
 
 services:
@@ -21,20 +21,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 15
-    restart: unless-stopped
-
-  redis:
-    profiles: ["with-redis"]
-    image: amd64/redis:8
-    container_name: linlang-eval-redis
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
-    ports:
-      - "127.0.0.1:16379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
     restart: unless-stopped
 
   dev:

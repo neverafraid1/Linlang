@@ -1,4 +1,4 @@
-# 开发环境：启动 PostgreSQL 和 Redis，应用在本地运行
+# 开发环境：启动 PostgreSQL，应用在本地运行
 services:
   db:
     image: postgres:19-trixie
@@ -15,19 +15,6 @@ services:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U linlang -d linlang"]
       interval: 5s
       timeout: 5s
-      retries: 10
-    restart: unless-stopped
-
-  redis:
-    image: redis:8-alpine
-    container_name: linlang-redis-dev
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
-    ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
       retries: 10
     restart: unless-stopped
 

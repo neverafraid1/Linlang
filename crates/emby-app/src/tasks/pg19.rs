@@ -31,7 +31,7 @@ async fn task_app_state() -> anyhow::Result<(ServiceFactory, mpsc::Receiver<FsEv
     super::ensure_builtin_tasks(&pool).await?;
     let config = task_test_config(url);
     let (fs_tx, fs_events) = mpsc::channel(1);
-    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx);
     Ok((state, fs_events))
 }
 
@@ -1988,7 +1988,7 @@ async fn with_lock_test_tasks(
     let url = std::env::var("TEST_DATABASE_URL")?;
     let pool = emby_db::pool::scheduled_task_multi_conn_test_pool(&url, max_connections).await?;
     let (fs_tx, _fs_events) = mpsc::channel(1);
-    let (state, _, _) = ServiceFactory::new(pool.clone(), task_test_config(url), fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool.clone(), task_test_config(url), fs_tx);
     // TaskDefinition requires static IDs and keys. The prefix fixes the retry order.
     let suffix = uuid::Uuid::new_v4();
     let key_a: &'static str = format!("a-{suffix}").leak();
@@ -2643,7 +2643,6 @@ fn restart_after_shutdown(
         state.db.clone(),
         (*state.config).clone(),
         state.indexing.fs_event_tx.clone(),
-        None,
     );
     let restarted = restarted.with_webhook_sender(
         state

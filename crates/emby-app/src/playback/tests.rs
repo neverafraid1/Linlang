@@ -6,6 +6,59 @@ use super::{
 use crate::playback_reporting::PlaybackReportingQueue;
 
 #[test]
+fn repeated_player_fields_skip_the_queue_but_preserve_explicit_changes() {
+    use serde_json::json;
+    let mut caps = json!({"LinlangSessionState": {
+        "PlayQueue": {"ItemIds": ["42", "43"]},
+        "CurrentPlaylistItemId": "entry",
+        "PlayerState": {"CanSeek": true, "IsPaused": false, "VolumeLevel": 20}
+    }});
+    let mut report = PlaybackProgressInfo {
+        playlist_item_id: Some("entry".into()),
+        can_seek: Some(true),
+        is_paused: Some(false),
+        position_ticks: Some(500),
+        ..Default::default()
+    };
+    for kind in [
+        PlaybackReportKind::Progress,
+        PlaybackReportKind::Start,
+        PlaybackReportKind::Stop,
+    ] {
+        let update = PlayerUpdate::from_report(&report, kind).unwrap();
+        assert_eq!(
+            update.repeats_state(&caps),
+            kind == PlaybackReportKind::Progress
+        );
+    }
+
+    report.playlist_item_id = Some("next".into());
+    let update = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress).unwrap();
+    assert!(!update.repeats_state(&caps));
+    update.apply(&mut caps).unwrap();
+    report.playlist_item_id = None;
+    report.volume_level = Some(0);
+    let update = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress).unwrap();
+    assert!(!update.repeats_state(&caps));
+    update.apply(&mut caps).unwrap();
+    let state = &caps["LinlangSessionState"];
+    assert_eq!(state["CurrentPlaylistItemId"], "next");
+    assert_eq!(state["PlayerState"]["VolumeLevel"], 0);
+    assert_eq!(state["PlayQueue"]["ItemIds"], json!(["42", "43"]));
+
+    report.playlist_index = Some(1);
+    let update = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress).unwrap();
+    assert!(!update.repeats_state(&caps));
+    update.apply(&mut caps).unwrap();
+    assert_eq!(caps["LinlangSessionState"]["PlayQueue"]["PlaylistIndex"], 1);
+    report.playlist_index = None;
+    caps["LinlangSessionState"]["PlayerState"] = json!(null);
+    let update = PlayerUpdate::from_report(&report, PlaybackReportKind::Progress).unwrap();
+    assert!(!update.repeats_state(&caps));
+    assert!(update.apply(&mut caps).is_err());
+}
+
+#[test]
 fn start_with_only_a_cursor_keeps_the_queue_only_for_a_matching_item() {
     use serde_json::json;
     for (item, index, length, preserve) in [

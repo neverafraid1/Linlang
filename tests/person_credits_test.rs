@@ -124,6 +124,15 @@ fn response_names(body: &Value) -> Vec<String> {
         .collect()
 }
 
+fn response_person_ids(body: &Value) -> Vec<&str> {
+    body["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap())
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn virtual_person_fallback_pages_filtered_profiles_and_merges_media() -> anyhow::Result<()> {
@@ -605,14 +614,16 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     movie_1.path = Some(format!("/media/pf_{suffix}/m1.mkv"));
     movie_1.people = json!([
         {"Id": key_charlie, "Name": "Charlie", "Type": "Actor"},
-        {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"}
+        {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"},
+        {"Id": key_alice_1, "Name": "Alice", "Type": "Director"}
     ]);
     items::insert(&pool, &movie_1).await.unwrap();
 
-    // Separate identities with different ASCII and Unicode casing for case-insensitive dedup.
+    // A repeat credit and a different person whose name differs only in case.
     let mut movie_2 = empty_media_insert(format!("MovieTwo_{suffix}"), "Movie", lib_a);
     movie_2.path = Some(format!("/media/pf_{suffix}/m2.mkv"));
     movie_2.people = json!([
+        {"Id": key_alice_1, "Name": "Alice", "Type": "Actor"},
         {"Id": key_alice_2, "Name": "alice", "Type": "Actor"},
         {"Id": key_edith_1, "Name": "Édith Piaf", "Type": "Actor"},
         {"Id": key_edith_2, "Name": "édith piaf", "Type": "Actor"}
@@ -627,7 +638,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     ]);
     items::insert(&pool, &trailer_1).await.unwrap();
 
-    // Second visible library with a shared actor and a library-exclusive actor.
+    // The second library has another person with the exact same display name.
     let mut series_1 = empty_media_insert(format!("SeriesOne_{suffix}"), "Series", lib_b);
     series_1.is_folder = true;
     series_1.path = Some(format!("/media/pf_{suffix}/series_one"));
@@ -685,21 +696,49 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         }
     };
 
-    let expected_asc = vec![
-        "Alice".to_string(),
-        "Bravo".to_string(),
-        "Charlie".to_string(),
-        "Delta".to_string(),
-        "Édith Piaf".to_string(),
+    let expected_asc = [
+        "Alice",
+        "alice",
+        "Alice",
+        "Bravo",
+        "Charlie",
+        "Delta",
+        "Édith Piaf",
+        "édith piaf",
     ];
-    let mut expected_desc = expected_asc.clone();
-    expected_desc.reverse();
+    let ordered_keys = [
+        &key_alice_1,
+        &key_alice_2,
+        &series_key,
+        &key_bravo,
+        &key_charlie,
+        &key_delta,
+        &key_edith_1,
+        &key_edith_2,
+    ];
+    let expected_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id::text FROM people WHERE identity_key = ANY($1::text[])
+         ORDER BY array_position($1::text[], identity_key)",
+    )
+    .bind(ordered_keys.map(String::as_str).as_slice())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(expected_ids.len(), expected_asc.len());
+    let credits: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT entity_id)
+           FROM person_credits WHERE person_id = (SELECT id FROM people WHERE identity_key = $1)",
+    )
+    .bind(&key_alice_1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(credits, (3, 2));
 
-    // 1. Cold-cache EnableTotalRecordCount=false must return items with TotalRecordCount=0
-    //    and must not poison the cached total count for subsequent requests.
+    // 1. Skipping the total must leave the page and requested profile fields intact.
     let no_total = fetch_persons("&StartIndex=0&Limit=2&EnableTotalRecordCount=false").await;
     assert_eq!(no_total["TotalRecordCount"], 0);
-    assert_eq!(response_names(&no_total), vec!["Alice", "Bravo"]);
+    assert_eq!(response_person_ids(&no_total), expected_ids[..2]);
     assert!(no_total["Items"][0].get("UserData").is_some());
     let anonymous =
         fetch_persons("&Limit=2&EnableTotalRecordCount=false&EnableUserData=false").await;
@@ -760,53 +799,61 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
 
     let no_total_mixed = fetch_persons("&StartIndex=2&Limit=2&EnableTotalRecordCount=False").await;
     assert_eq!(no_total_mixed["TotalRecordCount"], 0);
-    assert_eq!(response_names(&no_total_mixed), vec!["Charlie", "Delta"]);
+    assert_eq!(response_person_ids(&no_total_mixed), expected_ids[2..4]);
 
-    // 2. Unfiltered ASC and DESC ordering, dedup, and multi-library visibility isolation.
+    // 2. Each visible identity appears once regardless of credit count or name collisions.
     let asc = fetch_persons("&SortOrder=Ascending").await;
-    assert_eq!(asc["TotalRecordCount"], 5);
+    assert_eq!(asc["TotalRecordCount"], 8);
     assert_eq!(response_names(&asc), expected_asc);
+    assert_eq!(response_person_ids(&asc), expected_ids);
+    assert_eq!(asc["Items"][2]["UserData"]["IsFavorite"], true);
 
     let desc = fetch_persons("&SortOrder=Descending").await;
-    assert_eq!(desc["TotalRecordCount"], 5);
-    assert_eq!(response_names(&desc), expected_desc);
+    assert_eq!(desc["TotalRecordCount"], 8);
+    let mut reversed = asc["Items"].as_array().unwrap().clone();
+    reversed.reverse();
+    assert_eq!(desc["Items"], Value::Array(reversed));
 
-    // 3. Pagination across pages shares TotalRecordCount and returns exact slices.
-    let page_1 = fetch_persons("&StartIndex=0&Limit=2").await;
-    assert_eq!(page_1["TotalRecordCount"], 5);
-    assert_eq!(response_names(&page_1), vec!["Alice", "Bravo"]);
-
-    let page_2 = fetch_persons("&StartIndex=2&Limit=2").await;
-    assert_eq!(page_2["TotalRecordCount"], 5);
-    assert_eq!(response_names(&page_2), vec!["Charlie", "Delta"]);
-
-    let page_3 = fetch_persons("&StartIndex=4&Limit=2").await;
-    assert_eq!(page_3["TotalRecordCount"], 5);
-    assert_eq!(response_names(&page_3), vec!["Édith Piaf"]);
-
-    let past_end = fetch_persons("&StartIndex=10&Limit=2").await;
-    assert_eq!(past_end["TotalRecordCount"], 5);
-    assert!(response_names(&past_end).is_empty());
+    // 3. A name tie spans pages in both directions, with or without a count.
+    for (direction, full) in [("Ascending", &asc), ("Descending", &desc)] {
+        let items = full["Items"].as_array().unwrap();
+        for count in [true, false] {
+            for start in (0..=items.len()).step_by(2) {
+                let query = format!(
+                    "&SortOrder={direction}&StartIndex={start}&Limit=2&EnableTotalRecordCount={count}"
+                );
+                let page = fetch_persons(&query).await;
+                assert_eq!(
+                    page["TotalRecordCount"],
+                    if count { 8 } else { 0 },
+                    "{query}"
+                );
+                assert_eq!(
+                    page["Items"].as_array().unwrap(),
+                    &items[start..(start + 2).min(items.len())],
+                    "{query}"
+                );
+            }
+        }
+    }
 
     let zero_limit = fetch_persons("&Limit=0").await;
-    assert_eq!(zero_limit["TotalRecordCount"], 5);
+    assert_eq!(zero_limit["TotalRecordCount"], 8);
     assert!(response_names(&zero_limit).is_empty());
-
-    let desc_page_1 = fetch_persons("&SortOrder=Descending&StartIndex=0&Limit=2").await;
-    assert_eq!(desc_page_1["TotalRecordCount"], 5);
-    assert_eq!(response_names(&desc_page_1), vec!["Édith Piaf", "Delta"]);
-
-    // Warm-cache EnableTotalRecordCount=false must still report 0.
-    let no_total_warm = fetch_persons("&StartIndex=0&Limit=2&EnableTotalRecordCount=false").await;
-    assert_eq!(no_total_warm["TotalRecordCount"], 0);
-    assert_eq!(response_names(&no_total_warm), vec!["Alice", "Bravo"]);
 
     // 4. Filtered fallbacks: ParentId, SearchTerm, and IncludeItemTypes.
     let parent_a = fetch_persons(&format!("&ParentId={lib_a}")).await;
-    assert_eq!(parent_a["TotalRecordCount"], 4);
+    assert_eq!(parent_a["TotalRecordCount"], 6);
     assert_eq!(
         response_names(&parent_a),
-        vec!["Alice", "Bravo", "Charlie", "Édith Piaf"]
+        vec![
+            "Alice",
+            "alice",
+            "Bravo",
+            "Charlie",
+            "Édith Piaf",
+            "édith piaf"
+        ]
     );
 
     let parent_b = fetch_persons(&format!("&ParentId={lib_b}")).await;
@@ -816,20 +863,23 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     let searched = fetch_persons("&SearchTerm=charl").await;
     assert_eq!(searched["TotalRecordCount"], 1);
     assert_eq!(response_names(&searched), vec!["Charlie"]);
+    let alices = fetch_persons("&SearchTerm=Alice").await;
+    assert_eq!(alices["TotalRecordCount"], 3);
+    assert_eq!(response_person_ids(&alices), expected_ids[..3]);
 
     let movies_only = fetch_persons("&IncludeItemTypes=Movie").await;
-    assert_eq!(movies_only["TotalRecordCount"], 3);
+    assert_eq!(movies_only["TotalRecordCount"], 5);
     assert_eq!(
         response_names(&movies_only),
-        vec!["Alice", "Charlie", "Édith Piaf"]
+        vec!["Alice", "alice", "Charlie", "Édith Piaf", "édith piaf"]
     );
 
     let movie_page =
-        fetch_persons("&IncludeItemTypes=mOvIe&Limit=3&EnableTotalRecordCount=false").await;
+        fetch_persons("&IncludeItemTypes=mOvIe&Limit=5&EnableTotalRecordCount=false").await;
     assert_eq!(movie_page["Items"], movies_only["Items"]);
     assert_eq!(movie_page["TotalRecordCount"], 0);
     let movie_count = fetch_persons("&IncludeItemTypes=Movie&Limit=0").await;
-    assert_eq!(movie_count["TotalRecordCount"], 3);
+    assert_eq!(movie_count["TotalRecordCount"], 5);
     assert!(response_names(&movie_count).is_empty());
     let no_matches = fetch_persons("&IncludeItemTypes=Audio&Limit=3").await;
     assert_eq!(no_matches["TotalRecordCount"], 0);
@@ -855,8 +905,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
         assert_ne!(page["Items"][0]["Id"], alice_id);
         assert_eq!(page["Items"][0]["UserData"]["IsFavorite"], false);
     }
-    // A requested identity must survive another visible Alice winning the
-    // unfiltered name tie. A matching name alone cannot satisfy the scope.
+    // ID filters must not match another person with the same name.
     let selected = fetch_persons(&format!("&Ids={alice_id}")).await;
     assert_eq!(selected["TotalRecordCount"], 1);
     assert_eq!(selected["Items"], json!([series_only["Items"][0]]));
@@ -883,7 +932,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     }
     let favorite = fetch_persons(&format!("&Ids={alice_id}&IsFavorite=true")).await;
     assert_eq!(favorite, selected);
-    let read_person = async |path: &str| {
+    let read_json = async |path: &str| {
         app.get(path)
             .header("X-Emby-Token", &token)
             .send()
@@ -895,10 +944,32 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
             .await
             .unwrap()
     };
+    // Clients may send both the public person ID and its display label.
+    let works = format!(
+        "/Items?UserId={user_id}&Recursive=true&IncludeItemTypes=Movie,Series&SortBy=Name&Person=Alice"
+    );
+    let by_credit = read_json(&works).await;
+    assert_eq!(by_credit["TotalRecordCount"], 3);
+    assert_eq!(
+        response_names(&by_credit),
+        [&movie_1.name, &movie_2.name, &series_1.name].map(String::as_str)
+    );
+    for (id, expected) in [
+        (alice_id.as_str(), vec![series_1.name.as_str()]),
+        (expected_ids[1].as_str(), vec![movie_2.name.as_str()]),
+        ("9223372036854775807", vec![]),
+    ] {
+        let by_person = read_json(&format!("{works}&PersonIds={id}")).await;
+        assert_eq!(by_person["TotalRecordCount"], expected.len(), "{by_person}");
+        assert_eq!(response_names(&by_person), expected, "{by_person}");
+    }
     let by_name = format!("/Persons/Alice?UserId={user_id}&ParentId={lib_b}");
     let by_id = format!("/Users/{user_id}/Items/{alice_id}");
-    let detail = read_person(&by_name).await;
-    let item = read_person(&by_id).await;
+    // The singular legacy lookup still picks one deterministic visible profile.
+    let unscoped = read_json(&format!("/Persons/Alice?UserId={user_id}")).await;
+    assert_eq!(unscoped["Id"], first_id);
+    let detail = read_json(&by_name).await;
+    let item = read_json(&by_id).await;
     assert_eq!(detail["Id"], alice_id);
     assert_eq!(detail["DateModified"], item["DateModified"]);
     assert_eq!(detail["Etag"], item["Etag"]);
@@ -919,8 +990,8 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     )
     .await
     .unwrap();
-    let refreshed = read_person(&by_name).await;
-    let refreshed_item = read_person(&by_id).await;
+    let refreshed = read_json(&by_name).await;
+    let refreshed_item = read_json(&by_id).await;
     assert_eq!(refreshed["DateCreated"], detail["DateCreated"]);
     assert_eq!(refreshed_item["DateCreated"], item["DateCreated"]);
     assert_ne!(refreshed["DateModified"], detail["DateModified"]);
@@ -990,12 +1061,12 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     assert_eq!(uncounted["TotalRecordCount"], 0);
     assert_eq!(uncounted["Items"], series_only["Items"]);
 
-    // 5. Fast and scoped pages agree on the number of distinct names.
+    // 5. Fast and scoped pages agree on the number of visible people.
     let visible = [lib_a, lib_b];
     let fast_total = taxonomy::count_person_taxonomy_fast(&pool, &visible)
         .await
         .unwrap();
-    assert_eq!(fast_total, 5);
+    assert_eq!(fast_total, 8);
     let fast_page =
         taxonomy::list_person_page_fast(&pool, &visible, false, 1, 2, Default::default())
             .await
@@ -1004,9 +1075,9 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     assert_eq!(
         fast_page
             .iter()
-            .map(|r| r.name.as_str())
+            .map(|r| r.identity_key.as_str())
             .collect::<Vec<_>>(),
-        ["Bravo", "Charlie"]
+        [key_alice_2.as_str(), series_key.as_str()]
     );
     let video_types = ["Movie", "Series", "Season", "Episode", "Video", "Trailer"];
     let scoped_empty_page = taxonomy::list_person_page_scoped(
@@ -1031,17 +1102,41 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     .await
     .unwrap();
     assert!(scoped_empty_page.items.is_empty());
-    assert_eq!(scoped_empty_page.total_count, 5);
+    assert_eq!(scoped_empty_page.total_count, 8);
 
-    // 6. Refreshed localized people.name differing from person_credits.name must stay
+    // Renaming Charlie to Bravo must preserve both identities and their count.
+    assert_eq!(fetch_persons("&Limit=2").await["TotalRecordCount"], 8);
+    people::complete_metadata_refresh(
+        &pool,
+        &key_charlie,
+        "Bravo",
+        None,
+        &json!({}),
+        &json!([]),
+        None,
+        &json!([]),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for limit in [2, 0] {
+        let page = fetch_persons(&format!("&Limit={limit}")).await;
+        assert_eq!(page["TotalRecordCount"], 8);
+    }
+    let renamed = fetch_persons("&StartIndex=3&Limit=2").await;
+    assert_eq!(response_names(&renamed), ["Bravo", "Bravo"]);
+    assert_eq!(response_person_ids(&renamed), expected_ids[3..5]);
+
+    // 6. Refreshed localized people.name differing from person_credits.credited_name must stay
     //    aligned across TotalRecordCount, Items, and GET /Persons/{name}.
     sqlx::query("UPDATE people SET name = 'Tom Cruise' WHERE identity_key = $1")
         .bind(&key_charlie)
         .execute(&pool)
         .await
         .unwrap();
-    // Bust taxonomy cache via a quick direct query + uncached route check:
-    // Use a fresh restricted user with identical library scope to bypass any cached key.
+    assert_eq!(fetch_persons("&Limit=2").await["TotalRecordCount"], 8);
     let username_2 = format!("persons_fast_loc_{suffix}");
     let user_id_2 = users::insert(&pool, &username_2, "", &policy, &json!({}))
         .await
@@ -1062,7 +1157,16 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     assert_eq!(loc_body["TotalRecordCount"], loc_names.len() as i64);
     assert_eq!(
         loc_names,
-        vec!["Alice", "Bravo", "Delta", "Tom Cruise", "Édith Piaf"]
+        vec![
+            "Alice",
+            "alice",
+            "Alice",
+            "Bravo",
+            "Delta",
+            "Tom Cruise",
+            "Édith Piaf",
+            "édith piaf"
+        ]
     );
     let detail_resp = app
         .client
@@ -1081,6 +1185,7 @@ async fn persons_fast_path_ordering_dedup_visibility_paging_and_fallbacks() {
     );
     let detail_body: Value = detail_resp.json().await.unwrap();
     assert_eq!(detail_body["Name"], "Tom Cruise");
+    assert_eq!(detail_body["Id"], expected_ids[4]);
 
     // A credit can still carry the old name after a profile refresh. It
     // resolves to the same person even if the old name is no longer canonical.
@@ -1195,7 +1300,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
         .await
         .unwrap();
 
-        // Seed 2,000 visible and 500 archive-only profiles with non-trivial biographies.
+        // Pairs share a name. All 2,000 visible and 500 archive-only IDs remain distinct.
         let (_, first, _) =
             items::insert_with_status(&pool, &empty_media_insert("First".into(), "Movie", movies))
                 .await
@@ -1209,7 +1314,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
         sqlx::query(
             "WITH actors AS (
                INSERT INTO people (identity_key,name,overview)
-               SELECT 'person-'||n, 'Actor '||n, repeat('biography ',60)
+               SELECT 'person-'||n, 'Actor '||(n - (n-1)%2), repeat('biography ',60)
                FROM generate_series(1,2500) n RETURNING id,name
              ), numbered AS (SELECT *, row_number() OVER (ORDER BY id)::int AS ordinal FROM actors)
              INSERT INTO person_credits (entity_id,ordinal,person_id,credited_name,person_type)
@@ -1236,12 +1341,14 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .await
             .unwrap()
         };
-        for (label, descending, skip_total_count, skip_images) in [
-            ("Persons ASC", false, false, false),
-            ("Persons DESC", true, false, false),
-            ("Persons ASC without total", false, true, false),
-            ("Persons DESC without total", true, true, false),
-            ("Persons without images", false, true, true),
+        for (label, descending, skip_total_count, skip_images, offset) in [
+            ("Persons ASC", false, false, false, 0),
+            ("Persons DESC", true, false, false, 0),
+            ("Persons ASC without total", false, true, false, 0),
+            ("Persons DESC without total", true, true, false, 0),
+            ("Persons without images", false, true, true, 0),
+            ("Persons second page", false, true, false, 50),
+            ("Persons second page DESC", true, true, false, 50),
         ] {
             {
                 let mut conn = capture.acquire().await.unwrap();
@@ -1261,7 +1368,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 None,
                 false,
                 descending,
-                0,
+                offset,
                 50,
                 emby_db::repo::people::PersonListFields {
                     skip_total_count,
@@ -1273,7 +1380,9 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
             .await
             .unwrap();
             assert_eq!(page.total_count, if skip_total_count { 0 } else { 2000 });
-            assert_eq!(page.items.len(), 50, "{label} must return 50 names");
+            assert_eq!(page.items.len(), 50, "{label} must return 50 people");
+            let ids: std::collections::HashSet<_> = page.items.iter().map(|p| p.id).collect();
+            assert_eq!(ids.len(), 50, "{label} repeated a person ID");
 
             let statements = credit_statements().await;
             assert_eq!(statements.len(), 1, "{label} SQL: {statements:#?}");
@@ -1293,14 +1402,12 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                 "{label}: {sql}"
             );
             assert_eq!(sql.contains("COUNT(*)"), !skip_total_count);
-            let mut explain = sqlx::query(sqlx::AssertSqlSafe(format!(
+            let explain = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {}",
                 statements[0]
             )))
-            .bind(&visible);
-            if !skip_total_count {
-                explain = explain.bind(0_i64);
-            }
+            .bind(&visible)
+            .bind(offset);
             let explain_row = explain.bind(50_i64).fetch_one(&pool).await.unwrap();
             let plan: Value = explain_row.get(0);
             crate::common::report_query_plan(label, &statements[0], &plan);
@@ -1333,13 +1440,7 @@ async fn persons_explain_reads_visible_credits_without_version_or_profile_expans
                     .find(|n| n["Index Name"] == "people_display_order_idx")
                     .unwrap_or_else(|| panic!("{label} needs ordered, bounded access: {plan:#}"));
                 assert!(
-                    ordered["Actual Rows"].as_f64().unwrap() <= 50.0,
-                    "{label}: {plan:#}"
-                );
-                assert!(
-                    nodes
-                        .iter()
-                        .any(|n| n["Index Name"] == "people_display_name_idx"),
+                    ordered["Actual Rows"].as_f64().unwrap() <= (offset + 50) as f64,
                     "{label}: {plan:#}"
                 );
             }
@@ -1416,9 +1517,9 @@ async fn person_counts_distinguish_identities_and_names_across_visible_libraries
         items::insert(&pool, &a).await.unwrap();
         let mut b = empty_media_insert("Second".into(), "Movie", lib_b);
         let ikey_b1 = "other";
-        b.people = json!([{"Id":ikey_b1, "Name":"shared name"}, {"Id":"unique","Name":"B Actor"}]);
+        b.people = json!([{"Id":ikey_b1, "Name":"Shared Name"}, {"Id":"unique","Name":"B Actor"}]);
         items::insert(&pool, &b).await.unwrap();
-        for (visible, expected) in [(vec![lib_a], 1), (vec![lib_b], 2), (vec![lib_a, lib_b], 2)] {
+        for (visible, expected) in [(vec![lib_a], 1), (vec![lib_b], 2), (vec![lib_a, lib_b], 3)] {
             assert_eq!(
                 taxonomy::count_person_taxonomy_fast(&pool, &visible)
                     .await
@@ -1448,7 +1549,7 @@ async fn person_counts_distinguish_identities_and_names_across_visible_libraries
             "identity-keyed people_page count must return 3 distinct identities"
         );
 
-        // Distinct names change as soon as the profile rename commits.
+        // Renaming one of the two people leaves the identity count unchanged.
         sqlx::query("UPDATE people SET name = 'Renamed Distinct Actor' WHERE identity_key = $1")
             .bind(ikey_b1)
             .execute(&pool)

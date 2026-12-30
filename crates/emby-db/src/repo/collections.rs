@@ -889,6 +889,7 @@ fn sample_entity(scope: &PublicCollectionSampleScope<'_>) -> SelectStatement {
             parental_rating_limit: scope.max_parental_rating,
             blocked_tags: Some(scope.blocked_tags),
             tag_blocking_mode_inclusive: false,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
         },
     ));
     if let Some(ids) = scope.allowed_library_ids {
@@ -1379,6 +1380,7 @@ fn visible_members(
         "policy.inclusive",
         tags.is_some(),
         q.policy.tag_blocking_mode_inclusive,
+        q.policy.block_unrated,
     );
     let policy = Query::select()
         .expr_as(Expr::val(q.policy.parental_rating_limit), "rating")

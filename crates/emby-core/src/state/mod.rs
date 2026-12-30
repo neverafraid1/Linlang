@@ -9,6 +9,7 @@ pub enum MediaResourceKind {
     Collection,
     Person,
     Genre,
+    ExternalListItem,
 }
 
 /// 文件系统事件（用于触发扫描）

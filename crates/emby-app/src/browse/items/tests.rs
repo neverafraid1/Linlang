@@ -784,6 +784,7 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
             tags: vec!["z".into(), "A".into(), "A".into()],
             inclusive: true,
         }),
+        block_unrated: emby_db::repo::BlockedUnratedItems::NONE,
     };
     let types = ["series".into(), "movie".into(), "movie".into()];
     let scope = catalog_cache_key_fragment(&access, None, false, Some(&types));
@@ -791,7 +792,7 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
     assert_eq!(
         scope,
         format!(
-            r#"v2:libraries={libraries}:parent=:recursive=false:types=["movie","movie","series"]:rating=Some(12):tags=["A","A","z"]:inc=true"#
+            r#"libraries={libraries}:parent=:recursive=false:types=["movie","movie","series"]:rating=Some(12):tags=["A","A","z"]:inc=true:unrated=0"#
         )
     );
     let scope_for = |tags: Vec<String>| {

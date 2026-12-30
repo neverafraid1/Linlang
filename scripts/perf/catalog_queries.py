@@ -55,17 +55,26 @@ LIMIT 50
 """
 
 PEOPLE_SEARCH = r"""
-SELECT person.id, person.name, COUNT(*) OVER () AS total
-FROM person_profiles person
-WHERE EXISTS (
-    SELECT 1 FROM person_credits credit
-    JOIN catalog_entries entity ON entity.id = credit.entity_id
-    WHERE credit.person_id = person.id AND entity.primary_version_id IS NOT NULL
-      AND entity.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+WITH paged_people AS (
+    SELECT person.id AS _page_person_id, COUNT(*) OVER () AS total
+    FROM people person
+    WHERE EXISTS (
+        SELECT 1 FROM person_credits credit
+        JOIN catalog_entries entity ON entity.id = credit.entity_id
+        WHERE credit.person_id = person.id AND entity.primary_version_id IS NOT NULL
+          AND entity.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+    )
+      AND person.search_text <> ''
+      AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
+      AND person.search_text LIKE '%周星驰%' ESCAPE '\'
+    ORDER BY lower(btrim(person.name)), person.identity_key
+    LIMIT 30
+), ordered_people AS (
+    SELECT _page_person_id, total, ROW_NUMBER() OVER () AS _page_ord
+    FROM paged_people
 )
-  AND person.search_text <> ''
-  AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
-  AND person.search_text LIKE '%周星驰%' ESCAPE '\'
-ORDER BY lower(person.name), person.identity_key
-LIMIT 30
+SELECT person.id, person.name, ordered_people.total
+FROM ordered_people
+JOIN person_profiles person ON person.id = ordered_people._page_person_id
+ORDER BY ordered_people._page_ord
 """

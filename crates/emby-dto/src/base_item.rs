@@ -76,6 +76,7 @@ pub struct BaseItemDto {
     pub play_access: Option<String>,
     pub production_year: Option<i32>,
     pub index_number: Option<i32>,
+    pub index_number_end: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub remote_trailers: Vec<MediaUrl>,
     pub provider_ids: Option<ProviderIdDictionary>,

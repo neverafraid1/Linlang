@@ -36,8 +36,6 @@ pub(super) fn task_test_config(database_url: String) -> AppConfig {
     AppConfig {
         database_url,
         database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: "ffmpeg".into(),
@@ -59,7 +57,7 @@ pub(super) async fn closed_lazy_task_service(
     pool.close().await;
     let config = task_test_config(url.into());
     let (fs_tx, _fs_events) = mpsc::channel(1);
-    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, fs_tx);
     let (service, commands) = TaskService::channel(state.task_context(), capacity);
     Ok((state, service, commands))
 }

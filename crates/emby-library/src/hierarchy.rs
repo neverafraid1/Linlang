@@ -31,8 +31,6 @@ pub fn tv_display_names(series_name: &str, season_name: &str) -> serde_json::Val
     })
 }
 
-pub const SERIES_SEARCH_IDENTITY_VERSION: i64 = 1;
-
 async fn local_series_provider_ids(
     folder_path: Option<&Path>,
     series_nfo_path: Option<&Path>,
@@ -236,7 +234,6 @@ pub async fn ensure_series_item(
         let mut fields = serde_json::json!({
             "ParsedName": name,
             "ParsedSearchName": search_name,
-            "ParsedSearchVersion": SERIES_SEARCH_IDENTITY_VERSION,
         });
         if let Some(year) = year {
             fields["ParsedYear"] = serde_json::json!(year);
@@ -265,12 +262,13 @@ pub async fn ensure_series_item(
             .get("ParsedSearchName")
             .and_then(serde_json::Value::as_str)
             .is_none_or(|previous| !previous.eq_ignore_ascii_case(search_name));
-        let search_changed = search_name_changed
-            || row
+        let parsed_year_changed = year.is_some()
+            && row
                 .extra_data
-                .get("ParsedSearchVersion")
+                .get("ParsedYear")
                 .and_then(serde_json::Value::as_i64)
-                != Some(SERIES_SEARCH_IDENTITY_VERSION);
+                != year.map(i64::from);
+        let search_changed = search_name_changed || parsed_year_changed;
         let patch = parsed_identity();
         let parsed_changed = patch.as_object().is_some_and(|fields| {
             fields

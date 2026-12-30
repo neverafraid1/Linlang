@@ -1918,11 +1918,7 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
             .json()
             .await?)
     };
-    let cached = |id| {
-        app.state
-            .media_cache
-            .cached_item_detail_locally(&format!("item-detail:shared:{id}"))
-    };
+    let cached = |id| app.state.media_cache.cached_shared_detail(id);
     // The first two HTTP details race on a separate, fully probed movie.
     // Only the winning request should issue the wide and sibling projections.
     let title = format!("ready-{name}");
@@ -1957,45 +1953,42 @@ async fn cached_detail_retry_updates_both_views_of_one_file() -> anyhow::Result<
     assert_eq!(second["Name"], title);
     assert_eq!(first["UserData"]["IsFavorite"], true);
     assert_eq!(second["UserData"]["IsFavorite"], false);
-    let shared = cached(ready_id).unwrap();
-    assert!(shared["payload"].get("UserData").is_none());
+    let shared = app
+        .state
+        .media_cache
+        .cached_shared_detail(ready_id)
+        .unwrap();
+    assert!(shared.dto.user_data.is_none());
+    assert!(shared.dto.can_download.is_none());
     let after = detail_load_counts(pool, &sql).await?;
     assert_eq!(after, before.into_iter().map(|n| n + 1).collect::<Vec<_>>());
 
-    // Evict the personal response and expire the process-local projection.
-    // A full catalog invalidation would discard the Redis namespace too.
+    // A second viewer requesting explicit `?Fields=Overview,Guid` reuses the
+    // typed in-process `SharedDetail` cache without re-querying PostgreSQL.
     let cache = &app.state.media_cache;
     cache.invalidate_user_media_read_cache(other).await;
-    cache.cache_item_detail_locally(
-        format!("item-detail:shared:{ready_id}"),
-        shared.clone(),
-        std::time::Duration::ZERO,
-    );
-    assert!(cached(ready_id).is_none());
-    let reloaded = detail(other, &other_token, ready_id).await?;
-    assert_eq!(reloaded["Name"], title);
-    assert_eq!(reloaded["UserData"]["IsFavorite"], false);
-    assert_eq!(cached(ready_id).unwrap(), shared);
-    let after_eviction = detail_load_counts(pool, &sql).await?;
-    let shared_cache_enabled = std::env::var_os("LINLANG_TEST_REDIS_URL").is_some();
-    let expected = if shared_cache_enabled {
-        after
-    } else {
-        after.into_iter().map(|n| n + 1).collect()
-    };
-    assert_eq!(after_eviction, expected);
+    let with_fields: Value = app
+        .get_auth(
+            &format!("/Users/{other}/Items/{ready_id}?Fields=Overview,Guid"),
+            &other_token,
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(with_fields["Name"], title);
+    assert_eq!(with_fields["UserData"]["IsFavorite"], false);
+    assert_eq!(detail_load_counts(pool, &sql).await?, after);
 
     cache.invalidate_media_versions(&[ready_id]).await;
-    assert!(cached(ready_id).is_none());
+    assert!(cache.cached_shared_detail(ready_id).is_none());
     let refreshed = detail(viewer, &token, ready_id).await?;
     assert_eq!(refreshed["UserData"]["IsFavorite"], true);
     let after_revocation = detail_load_counts(pool, &sql).await?;
     assert_eq!(
         after_revocation,
-        after_eviction
-            .into_iter()
-            .map(|n| n + 1)
-            .collect::<Vec<_>>()
+        after.into_iter().map(|n| n + 1).collect::<Vec<_>>()
     );
 
     // Files have not arrived yet. Let the initial probes finish before the

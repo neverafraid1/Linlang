@@ -60,7 +60,7 @@ async fn probe_only(state: Metadata, item_id: i64) -> AppResult<()> {
             }
             state
                 .media_cache
-                .invalidate_media_versions(&[item_id])
+                .invalidate_media_entities_and_versions(&[row.entity_id], &[item_id])
                 .await;
             crate::runtime::broadcast_library_changed(
                 &state.ws,

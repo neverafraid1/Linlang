@@ -256,6 +256,30 @@ def parse_index_predicate(indexdef: str) -> str | None:
     return indexdef[idx + len(" WHERE ") :].strip()
 
 
+def latest_series_sql(*, scoped: bool) -> str:
+    libraries = "= {tv_lib}" if scoped else "IN ({movie_lib}, {tv_lib})"
+    kinds = "= 'Series'" if scoped else "IN ('Movie', 'Series')"
+    return f"""
+        SELECT m.id, COALESCE(d.latest, m.date_created) AS added
+        FROM media_entities m
+        LEFT JOIN (
+            SELECT COALESCE(folder.tv_parent_id, folder.id) AS folder_id,
+                   max(newest.date_created) AS latest
+            FROM media_entities folder
+            INNER JOIN LATERAL (
+                SELECT ep.date_created FROM media_entities ep
+                WHERE ep.type='Episode' AND ep.tv_parent_id=folder.id
+                ORDER BY ep.date_created DESC LIMIT 1
+            ) newest ON TRUE
+            WHERE folder.type IN ('Series', 'Season') AND folder.library_id {libraries}
+            GROUP BY folder_id
+        ) d ON d.folder_id=m.id
+        WHERE m.primary_version_id IS NOT NULL AND m.type {kinds}
+          AND m.library_id {libraries}
+        ORDER BY added DESC NULLS LAST, m.date_created DESC, m.id DESC LIMIT 20
+    """
+
+
 # Curated corpus of real emby-db queries + FK delete checks.
 # Placeholders: {movie_lib}, {tv_lib}, {movie_ver}, {series_ver}, {season_ver},
 # {movie_path}, {user_id}, {person_key}, {person_name}, {emby_server}, {emby_item}
@@ -438,47 +462,14 @@ CORPUS: list[CorpusEntry] = [
     CorpusEntry(
         name="latest_movies_and_shows",
         source_file="crates/emby-db/src/repo/items/query/pagination.rs",
-        sql_anchor="fn latest_per_series()",
-        sql="""
-            SELECT m.id, COALESCE(d.latest, m.date_created) AS added
-            FROM media_entities m
-            LEFT JOIN (
-                SELECT COALESCE(season.tv_parent_id, parents.tv_parent_id) AS series_id,
-                       max(parents.latest) AS latest
-                FROM (
-                    SELECT ep.tv_parent_id, max(ep.date_created) AS latest
-                    FROM media_entities ep
-                    WHERE ep.type='Episode' AND ep.tv_parent_id IS NOT NULL
-                    GROUP BY ep.tv_parent_id
-                ) parents
-                LEFT JOIN media_entities season ON season.id=parents.tv_parent_id
-                    AND season.tv_parent_id IS NOT NULL
-                GROUP BY COALESCE(season.tv_parent_id, parents.tv_parent_id)
-            ) d ON d.series_id=m.id
-            WHERE m.primary_version_id IS NOT NULL AND m.type IN ('Movie', 'Series')
-              AND m.library_id IN ({movie_lib}, {tv_lib})
-            ORDER BY added DESC NULLS LAST, m.date_created DESC, m.id DESC LIMIT 20
-        """,
+        sql_anchor="fn latest_per_series(",
+        sql=latest_series_sql(scoped=False),
     ),
     CorpusEntry(
         name="latest_scoped_shows",
         source_file="crates/emby-db/src/repo/items/query/pagination.rs",
-        sql_anchor='.from_as("tv_folder_scope", "scope")',
-        sql="""
-            SELECT m.id, COALESCE(d.latest, m.date_created) AS added
-            FROM media_entities m
-            LEFT JOIN (
-                SELECT scope.folder_id, max(ep.date_created) AS latest
-                FROM tv_folder_scope scope
-                JOIN media_entities ep ON ep.tv_parent_id = scope.parent_entity_id
-                WHERE ep.type = 'Episode' AND scope.folder_type = 'Series'
-                  AND scope.library_id = {tv_lib}
-                GROUP BY scope.folder_id
-            ) d ON d.folder_id = m.primary_version_id
-            WHERE m.primary_version_id IS NOT NULL AND m.type='Series'
-              AND m.library_id = {tv_lib}
-            ORDER BY added DESC NULLS LAST, m.date_created DESC, m.id DESC LIMIT 20
-        """,
+        sql_anchor="fn latest_per_series(",
+        sql=latest_series_sql(scoped=True),
     ),
     CorpusEntry(
         name="season_latest_episode",
@@ -689,31 +680,53 @@ CORPUS: list[CorpusEntry] = [
         source_file="crates/emby-db/src/repo/playstate/read.rs",
         sql_anchor="hide_from_resume = FALSE",
         sql="""
-            SELECT version.id, media_items.name, ud.last_played_date
-            FROM user_item_data ud
-            JOIN media_entities media_items ON media_items.content_id = ud.content_id
-            JOIN media_versions version ON version.id = media_items.primary_version_id
-            WHERE ud.user_id = '{user_id}'::uuid
-              AND ud.playback_position_ticks > 0
-              AND ud.played = FALSE
-              AND ud.hide_from_resume = FALSE
-              AND ud.last_played_date IS NOT NULL
-            ORDER BY ud.last_played_date DESC, ud.content_id
-            LIMIT 20
+            WITH paged AS (
+                SELECT resolved.entity_id, resolved.version_id,
+                       ROW_NUMBER() OVER (
+                           ORDER BY ud.last_played_date DESC, ud.content_id ASC
+                       ) AS ord
+                FROM user_item_data ud
+                JOIN LATERAL (
+                    SELECT candidate.id AS entity_id,
+                           COALESCE(preferred.id, candidate.primary_version_id) AS version_id
+                    FROM media_entities candidate
+                    LEFT JOIN media_versions preferred
+                      ON preferred.id = ud.resume_version_id
+                     AND preferred.entity_id = candidate.id
+                    WHERE candidate.content_id = ud.content_id
+                      AND candidate.primary_version_id IS NOT NULL
+                      AND candidate.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
+                    ORDER BY (preferred.id IS NOT NULL) DESC, candidate.date_created ASC, candidate.id ASC
+                    LIMIT 1
+                ) resolved ON TRUE
+                WHERE ud.user_id = '{user_id}'::uuid
+                  AND ud.playback_position_ticks > 0
+                  AND ud.played = FALSE
+                  AND ud.hide_from_resume = FALSE
+                  AND ud.last_played_date IS NOT NULL
+                ORDER BY ud.last_played_date DESC, ud.content_id ASC
+                LIMIT 20
+            )
+            SELECT version.id, media_items.name
+            FROM paged
+            JOIN catalog_entries media_items ON media_items.id = paged.entity_id
+            JOIN media_versions version ON version.id = paged.version_id
+                                       AND version.entity_id = paged.entity_id
+            ORDER BY paged.ord
         """,
     ),
     CorpusEntry(
         name="taxonomy_people_search",
         source_file="crates/emby-db/src/repo/taxonomy.rs",
-        sql_anchor="WITH distinct_people AS MATERIALIZED",
+        sql_anchor="WITH visible_people AS (",
         sql=r"""
-            WITH distinct_people AS MATERIALIZED (
-                SELECT DISTINCT ON (LOWER(BTRIM(person.name)) COLLATE "C")
-                       person.id, BTRIM(person.name) AS taxonomy_name, person.identity_key
+            WITH visible_people AS (
+                SELECT person.id, person.identity_key,
+                       translate(btrim(person.name), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
                 FROM people person
                 WHERE EXISTS (
                     SELECT 1 FROM person_credits credit
-                    JOIN catalog_entries e ON e.id = credit.entity_id
+                    JOIN media_entities e ON e.id = credit.entity_id
                     WHERE credit.person_id = person.id AND e.primary_version_id IS NOT NULL
                       AND e.library_id = ANY(ARRAY[{movie_lib}, {tv_lib}]::bigint[])
                       AND e.type IN ('Movie', 'Series', 'Season', 'Episode', 'Video', 'Trailer')
@@ -721,16 +734,13 @@ CORPUS: list[CorpusEntry] = [
                   AND person.search_text <> ''
                   AND linlang_search_bigrams(person.search_text) @> linlang_search_bigrams('周星驰')
                   AND person.search_text LIKE '%周星驰%' ESCAPE '\'
-                ORDER BY LOWER(BTRIM(person.name)) COLLATE "C", person.identity_key
             ), page AS MATERIALIZED (
-                SELECT id, identity_key,
-                       translate(taxonomy_name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C" AS sort_key
-                FROM distinct_people
+                SELECT id, sort_key, identity_key FROM visible_people
                 ORDER BY sort_key, identity_key
                 LIMIT 30
             )
             SELECT totals.total, person.id, person.name, person.primary_image_tag
-            FROM (SELECT COUNT(*) AS total FROM distinct_people) totals
+            FROM (SELECT COUNT(*) AS total FROM visible_people) totals
             LEFT JOIN page ON TRUE
             LEFT JOIN person_profiles person ON person.id = page.id
             ORDER BY page.sort_key, page.identity_key
@@ -754,8 +764,8 @@ CORPUS: list[CorpusEntry] = [
         sql="""
             SELECT entity_id
             FROM media_entity_provider_ids
-            WHERE lower(provider) = 'tmdb'
-              AND lower(external_id) = '100010'
+            WHERE provider = 'tmdb'
+              AND external_id = '100010'
         """,
     ),
     CorpusEntry(

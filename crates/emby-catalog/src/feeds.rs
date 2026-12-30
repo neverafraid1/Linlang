@@ -30,6 +30,32 @@ pub async fn next_up_episode_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn next_up_episode_rows_with_policy(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    series_id: i64,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    fields: emby_db::repo::items::MediaItemFields,
+) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    emby_db::repo::items::get_next_up_for_series_with_policy(
+        pool,
+        user_id,
+        series_id,
+        visible_library_ids,
+        policy,
+        start_index,
+        limit,
+        include_total_count,
+        fields,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn next_up_episode_rows_projected(
     pool: &emby_db::PgPool,
     user_id: Uuid,
@@ -115,6 +141,32 @@ pub async fn next_up_global_scoped_episode_rows(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn next_up_global_scoped_episode_rows_with_policy(
+    pool: &emby_db::PgPool,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    policy: emby_db::repo::VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    fields: emby_db::repo::items::MediaItemFields,
+) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    emby_db::repo::items::get_next_up_global_with_policy(
+        pool,
+        user_id,
+        visible_library_ids,
+        allowed_series_ids,
+        policy,
+        start_index,
+        limit,
+        include_total_count,
+        fields,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn next_up_global_scoped_episode_rows_projected(
     pool: &emby_db::PgPool,
     user_id: Uuid,
@@ -146,6 +198,7 @@ pub async fn next_up_global_scoped_episode_rows_projected(
 pub struct ResumePage<'a> {
     pub library_ids: &'a [i64],
     pub parent_id: Option<i64>,
+    pub scoped_entity_ids: Option<&'a [i64]>,
     pub include_types: Option<&'a [String]>,
     pub start: i64,
     pub limit: i64,
@@ -159,15 +212,15 @@ pub async fn resume_item_page(
     access: &UserAccessContext,
     page: ResumePage<'_>,
 ) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
-    let rows = emby_db::repo::playstate::get_resume_item_page_projected(
+    let policy = access.visibility_policy();
+    let rows = emby_db::repo::playstate::get_resume_item_page_with_policy(
         pool,
         user_id,
         page.library_ids,
         page.parent_id,
+        page.scoped_entity_ids,
         page.include_types,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        policy,
         page.start,
         page.limit,
         page.fields,
@@ -180,15 +233,14 @@ pub async fn resume_item_page(
     {
         derived as i32
     } else {
-        emby_db::repo::playstate::count_resume_items(
+        emby_db::repo::playstate::count_resume_items_with_policy(
             pool,
             user_id,
             page.library_ids,
             page.parent_id,
+            page.scoped_entity_ids,
             page.include_types,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            policy,
         )
         .await? as i32
     };

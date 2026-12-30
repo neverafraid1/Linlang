@@ -1654,6 +1654,15 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
     )
     .await
     .unwrap();
+    let archive = emby_db::repo::libraries::insert(
+        &pool,
+        &format!("Sort Archive {suffix}"),
+        "tvshows",
+        &json!([format!("/media/archive_{suffix}")]),
+        &json!({}),
+    )
+    .await
+    .unwrap();
     let mv_lib_pub = mv_lib.to_string();
     let tv_lib_pub = tv_lib.to_string();
 
@@ -2315,24 +2324,30 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
         .unwrap();
         seasons.push(season);
     }
-    emby_db::repo::items::insert(
-        &pool,
-        &emby_db::repo::items::MediaItemInsert {
-            name: "Nested episode".into(),
-            item_type: "Episode".into(),
-            library_id: tv_lib,
-            parent_id: Some(seasons[0]),
-            season_id: Some(seasons[0]),
-            series_id: Some(new_series),
-            index_number: Some(1),
-            parent_index_number: Some(3),
-            path: Some(format!("/media/sort_tv_{suffix}/ns_s03e01.mkv")),
-            date_created: chrono::Utc.with_ymd_and_hms(2025, 4, 1, 0, 0, 0).unwrap(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    // Only the April episode makes this season outrank the empty March
+    // season and the other series' February episode. Insert January last.
+    for (index, month) in [(1, 4), (2, 1)] {
+        emby_db::repo::items::insert(
+            &pool,
+            &emby_db::repo::items::MediaItemInsert {
+                name: format!("Nested episode {index}"),
+                item_type: "Episode".into(),
+                library_id: tv_lib,
+                parent_id: Some(seasons[0]),
+                season_id: Some(seasons[0]),
+                series_id: Some(new_series),
+                index_number: Some(index),
+                parent_index_number: Some(3),
+                path: Some(format!("/media/sort_tv_{suffix}/ns_s03e{index:02}.mkv")),
+                date_created: chrono::Utc
+                    .with_ymd_and_hms(2025, month, 1, 0, 0, 0)
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
     let series_order = vec!["Newer Series Static", "Older Series Updated"];
     let scope = format!("ParentId={tv_lib_pub}&");
     for (parent, kind, expected) in [
@@ -2342,6 +2357,16 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             vec!["Season with episode", "Empty season"],
         ),
         (scope.as_str(), "Series", series_order.clone()),
+        (
+            scope.as_str(),
+            "Series,Season",
+            vec![
+                "Season with episode",
+                "Newer Series Static",
+                "Empty season",
+                "Older Series Updated",
+            ],
+        ),
         ("", "Series", series_order),
     ] {
         let result = app
@@ -2362,10 +2387,51 @@ async fn emby_sorting_filters_and_case_insensitive_query_semantics() {
             // Other tests may create series in the same database.
             names.retain(|name| expected.contains(&name.as_str()));
         } else {
-            assert_eq!(result["TotalRecordCount"], 2);
+            assert_eq!(result["TotalRecordCount"], expected.len());
         }
         assert_eq!(names, expected, "latest content for {parent}{kind}");
     }
+
+    // Global Latest must keep a namesake in another library separate.
+    // Its own March date falls between April's nested episode and February's
+    // direct episode because this series has no episodes.
+    let namesake = emby_db::repo::items::insert(
+        &pool,
+        &emby_db::repo::items::MediaItemInsert {
+            name: "Older Series Updated".into(),
+            item_type: "Series".into(),
+            library_id: archive,
+            is_folder: true,
+            is_synthetic: true,
+            date_created: chrono::Utc.with_ymd_and_hms(2025, 3, 1, 0, 0, 0).unwrap(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let latest = app
+        .get(&format!(
+            "/Users/{user_id}/Items/Latest?EnableUserData=false"
+        ))
+        .header("X-Emby-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Vec<serde_json::Value>>()
+        .await
+        .unwrap();
+    let expected = [new_series, namesake, old_series].map(|id| id.to_string());
+    let actual: Vec<_> = latest
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap())
+        .filter(|id| expected.iter().any(|target| target == *id))
+        .collect();
+    assert_eq!(actual, expected.each_ref().map(String::as_str));
+    emby_db::repo::libraries::delete(&pool, archive)
+        .await
+        .unwrap();
 
     emby_db::repo::libraries::delete(&pool, mv_lib)
         .await
@@ -2900,8 +2966,6 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     let config = emby_core::config::AppConfig {
         database_url: crate::common::test_database_url(),
         database_max_connections: 10,
-        redis_url: None,
-        redis_key_prefix: "linlang:test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         server_id: instance_id.to_string(),
@@ -2915,7 +2979,7 @@ async fn refactor_regressions_lock_data_cache_hot_reload_and_sql_dictionaries() 
     };
     let (fs_event_tx, _fs_event_rx) = tokio::sync::mpsc::channel(16);
     let (app_state, _activity_rx, _playback_rx) =
-        emby_app::runtime::ServiceFactory::new(pool.clone(), config.clone(), fs_event_tx, None);
+        emby_app::runtime::ServiceFactory::new(pool.clone(), config.clone(), fs_event_tx);
     let transcode_manager = std::sync::Arc::new(emby_media::transcode::TranscodeManager::new(
         config.ffmpeg_path.clone(),
         config.transcode_dir.clone(),

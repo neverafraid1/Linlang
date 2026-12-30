@@ -32,7 +32,7 @@ impl LibraryAdmin {
     }
     /// Publish deletion only after the catalog transaction has committed.
     pub async fn library_removed(&self, removed: emby_catalog::library_admin::DeletedLibrary) {
-        self.media_cache.invalidate_media_resource_kind(removed.id);
+        self.media_cache.clear_media_resource_kinds();
         self.invalidate_all_visible_library_ids().await;
         self.indexing.notify_library_watchers();
         crate::image_store::remove_unreferenced_image_paths(&self.images, &removed.image_paths)

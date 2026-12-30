@@ -915,33 +915,77 @@ async fn db_transaction_rolls_back_settings_and_tasks_when_library_patch_fails()
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn system_boxsets_requires_a_json_boolean() -> anyhow::Result<()> {
-    use emby_db::repo::libraries;
+async fn system_boxsets_requires_a_json_boolean() {
+    use crate::common::{empty_media_insert, insert_test_library, with_isolated_app};
+    use emby_db::repo::{collections, items, libraries};
 
-    // These boxsets must not affect other tests' lazy system library creation.
-    let (pool, admin, database) = create_isolated_test_pool("boxsets").await;
-    let mut expected = Vec::new();
-    for (name, options, system) in [
-        ("boolean", json!({"LinlangSystemBoxsets": true}), true),
-        ("string", json!({"LinlangSystemBoxsets": "true"}), false),
-        ("number", json!({"LinlangSystemBoxsets": 1}), false),
-        (
-            "malformed",
-            json!({"LinlangSystemBoxsets": "invalid"}),
-            false,
-        ),
-        ("missing", json!({}), false),
-    ] {
-        let id = libraries::insert(&pool, name, "boxsets", &json!([]), &options).await?;
-        expected.push((id, system));
-    }
-    let actual = libraries::list_ids_and_types(&pool).await;
-    drop_isolated_test_pool(pool, admin, &database).await;
-    let actual = actual?;
-    for entry in expected {
-        assert!(actual.contains(&entry), "missing {entry:?} in {actual:?}");
-    }
-    Ok(())
+    // Exercise lazy creation on the same HTTP service whose grants were cached before it.
+    with_isolated_app(|app, pool| async move {
+        let movies = insert_test_library(&pool, "Movies", "movies").await;
+        let (user, token, _) = app.create_and_login_user(&pool, "viewer", false).await;
+        let views = async || {
+            app.get_auth(&format!("/Users/{user}/Views"), &token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let original = views().await;
+        assert_eq!(original["TotalRecordCount"], 1);
+        assert_eq!(original["Items"][0]["Id"], movies.to_string());
+        assert!(original["Items"][0]["ImageTags"]["Primary"].is_string());
+        assert_eq!(libraries::list_ids(&pool).await.unwrap(), [movies]);
+
+        let mut movie = empty_media_insert("Film".into(), "Movie", movies);
+        movie.path = Some("/media/film.mkv".into());
+        let item = items::insert(&pool, &movie).await.unwrap();
+        let collection = collections::insert_with_items(&pool, "Films", None, &[item], false)
+            .await
+            .unwrap();
+        let first = views().await;
+        assert_eq!(first["TotalRecordCount"], 2);
+        assert_eq!(first, views().await);
+        let all = libraries::list_views(&pool, false).await.unwrap();
+        assert_eq!(all.len(), 2);
+        let system = all.iter().find(|lib| lib.is_system_boxsets).unwrap();
+        let system_id = system.id.to_string();
+        assert!(
+            first["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|lib| lib["Id"] == system_id && lib["CollectionType"] == "boxsets")
+        );
+        collections::delete(&pool, collection).await.unwrap();
+        assert_eq!(views().await, original);
+        assert_eq!(libraries::list_ids(&pool).await.unwrap().len(), 2);
+
+        // Manual boxsets must not be hidden merely because there are no collections.
+        for (name, options) in [
+            ("string", json!({"LinlangSystemBoxsets": "true"})),
+            ("number", json!({"LinlangSystemBoxsets": 1})),
+            ("malformed", json!({"LinlangSystemBoxsets": "invalid"})),
+            ("missing", json!({})),
+        ] {
+            libraries::insert(&pool, name, "boxsets", &json!([]), &options)
+                .await
+                .unwrap();
+        }
+        let typed = libraries::list_ids_and_types(&pool).await.unwrap();
+        assert_eq!(typed.len(), 6);
+        let projected = libraries::list_views(&pool, true).await.unwrap();
+        assert_eq!(projected.len(), typed.len());
+        for (lib, (id, is_system)) in projected.iter().zip(typed) {
+            assert_eq!(id, lib.id);
+            assert_eq!(is_system, id == system.id);
+            assert_eq!(lib.is_system_boxsets, is_system);
+        }
+    })
+    .await;
 }
 
 #[tokio::test]

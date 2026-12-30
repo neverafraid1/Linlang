@@ -24,8 +24,6 @@ async fn migration_router(
     let config = AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 2,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: "ffmpeg".into(),

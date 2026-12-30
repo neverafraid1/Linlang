@@ -305,6 +305,9 @@ pub(super) async fn run_database_restore(
         // Startup rejects malformed schedules. Check them while the previous
         // database can still be recovered, before replacing any live files.
         crate::tasks::list_scheduled_tasks(&verify_pool, None).await?;
+        // Verify all 7 public-ID tables have no reserved (<10) or duplicate IDs
+        // and that emby_public_media_id_seq is strictly ahead of persisted IDs.
+        emby_db::repo::resource_ids::verify_public_resource_ids_integrity(&verify_pool).await?;
         if let Some((config, data)) = incoming_files {
             let paths = emby_db::repo::images::restored_image_paths(&verify_pool).await?;
             artwork::verify(config, data, paths).await?;

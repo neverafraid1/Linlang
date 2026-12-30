@@ -904,7 +904,7 @@ async fn assert_login_audits_atomic(app: &TestApp, pool: &sqlx::PgPool) {
         assert!(
             app.state
                 .authorization
-                .cached_user_policy(uid)
+                .cached_parsed_policy(uid)
                 .await
                 .is_none()
         );

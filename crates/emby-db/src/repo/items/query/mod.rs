@@ -160,6 +160,8 @@ pub struct ItemQuery {
     /// an inclusive policy only permits matching tags.
     pub policy_blocked_tags: Option<Vec<String>>,
     pub policy_tag_blocking_mode_inclusive: bool,
+    /// User-policy unrated item categories blocked when an item has no effective rating.
+    pub policy_block_unrated: crate::repo::BlockedUnratedItems,
     /// Restrict items to those premiering on or after this instant.
     pub min_premiere_date: Option<chrono::DateTime<chrono::Utc>>,
     /// Restrict items to those premiering on or before this instant.
@@ -346,7 +348,9 @@ impl<'a> QueryPlan<'a> {
                 _ => true,
             });
         }
-        if !filters::item_query_can_include_tv_folder(q) {
+        if !filters::item_query_can_include_tv_folder(q)
+            || q.ids.as_deref().is_some_and(|ids| ids.len() <= 1)
+        {
             for clause in &mut sort.clauses {
                 if clause.key == SortKey::DateLastContentAdded {
                     clause.key = SortKey::DateCreated;

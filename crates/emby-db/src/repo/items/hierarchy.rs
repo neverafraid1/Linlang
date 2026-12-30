@@ -77,6 +77,7 @@ fn tv_child_filter(mut params: Vec<Value>, policy: VisibilityPolicy<'_>) -> (Str
         params.len() + 1,
         policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
     );
     params.extend([
         policy.parental_rating_limit.into(),
@@ -414,6 +415,39 @@ pub async fn get_next_up_for_series_projected(
     include_total_count: bool,
     fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<(Vec<MediaItemRow>, i32)> {
+    get_next_up_for_series_with_policy(
+        pool,
+        user_id,
+        series_id,
+        visible_library_ids,
+        VisibilityPolicy {
+            parental_rating_limit: rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+        start_index,
+        limit,
+        include_total_count,
+        fields,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`get_next_up_for_series_projected`], enforcing
+/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_next_up_for_series_with_policy(
+    pool: &PgPool,
+    user_id: Uuid,
+    series_id: i64,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    fields: crate::repo::items::MediaItemFields,
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
@@ -423,8 +457,15 @@ pub async fn get_next_up_for_series_projected(
     } else {
         "0::bigint"
     };
-    let (normalized_tags, policy_filter) =
-        positional_policy_filter("media_items", 4, policy_tags, policy_inclusive);
+    let (normalized_tags, policy_filter) = positional_policy_filter(
+        "media_items",
+        4,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
+    let rating_limit = policy.parental_rating_limit;
+    let policy_inclusive = policy.tag_blocking_mode_inclusive;
     let series_query = |projection: &str| {
         format!(
             include_str!("next_up_series.sql"),
@@ -538,6 +579,39 @@ pub async fn get_next_up_global_scoped_projected(
     include_total_count: bool,
     fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<(Vec<MediaItemRow>, i32)> {
+    get_next_up_global_with_policy(
+        pool,
+        user_id,
+        visible_library_ids,
+        allowed_series_ids,
+        VisibilityPolicy {
+            parental_rating_limit: rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+        start_index,
+        limit,
+        include_total_count,
+        fields,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`get_next_up_global_scoped_projected`], enforcing
+/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_next_up_global_with_policy(
+    pool: &PgPool,
+    user_id: Uuid,
+    visible_library_ids: &[i64],
+    allowed_series_ids: Option<&[i64]>,
+    policy: VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+    include_total_count: bool,
+    fields: crate::repo::items::MediaItemFields,
+) -> DbResult<(Vec<MediaItemRow>, i32)> {
     if !include_total_count && limit <= 0 {
         return Ok((Vec::new(), 0));
     }
@@ -550,8 +624,15 @@ pub async fn get_next_up_global_scoped_projected(
     if visible_library_ids.is_empty() || allowed_series_ids.is_some_and(|ids| ids.is_empty()) {
         return Ok((Vec::new(), 0));
     }
-    let (normalized_tags, policy_filter) =
-        positional_policy_filter("m", 4, policy_tags, policy_inclusive);
+    let (normalized_tags, policy_filter) = positional_policy_filter(
+        "m",
+        4,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
+    let rating_limit = policy.parental_rating_limit;
+    let policy_inclusive = policy.tag_blocking_mode_inclusive;
     let candidates_cte = format!(
         include_str!("next_up_candidates.sql"),
         policy_filter = policy_filter,

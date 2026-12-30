@@ -42,7 +42,8 @@ pub fn user_data_json(
 
 pub fn played_percentage(position_ticks: i64, runtime_ticks: Option<i64>) -> Option<f64> {
     let runtime_ticks = runtime_ticks.filter(|ticks| *ticks > 0)?;
-    (position_ticks > 0).then_some(position_ticks as f64 / runtime_ticks as f64 * 100.0)
+    (position_ticks > 0)
+        .then(|| (position_ticks as f64 / runtime_ticks as f64 * 100.0).clamp(0.0, 100.0))
 }
 
 pub async fn build_user_item_data_json(
@@ -176,6 +177,7 @@ mod tests {
             Some(5.0)
         );
         assert_eq!(played_percentage(10, None), None);
+        assert_eq!(played_percentage(150, Some(100)), Some(100.0));
     }
 
     #[test]
@@ -196,5 +198,13 @@ mod tests {
             user_data_json(&user_data, Some(100))["PlayedPercentage"],
             50
         );
+
+        let longer_cut_progress = UserItemDataRow {
+            playback_position_ticks: 150,
+            ..user_data
+        };
+        let rendered = user_data_json(&longer_cut_progress, Some(100));
+        assert_eq!(rendered["PlayedPercentage"], 100);
+        assert_eq!(rendered["PlaybackPositionTicks"], 150);
     }
 }

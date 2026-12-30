@@ -732,7 +732,7 @@ async fn test_pg19_short_search_across_repositories() {
     }
 
     // list_values supplies the unfiltered, library-scoped names. The searchable
-    // people taxonomy applies the same search before grouping display names.
+    // people taxonomy applies the same search to individual profiles.
     let mut values = taxonomy::list_values(
         &pool,
         taxonomy::TaxonomyKind::People,
@@ -847,7 +847,7 @@ async fn test_pg19_short_search_across_repositories() {
         assert_eq!(statements.len(), 4, "{case}: {statements:#?}");
         let mut items_sql_count = 0_usize;
         for sql in statements {
-            let is_items_sql = sql.contains("\"catalog_entries\" AS \"media_items\"");
+            let is_items_sql = sql.contains("\"media_entities\" AS \"media_items\"");
             // Each indexed branch calls the function on both the column and the term.
             assert_eq!(
                 sql.matches("linlang_search_bigrams(").count(),
@@ -1055,7 +1055,7 @@ async fn assert_catalog_search_plans(
         items::query_items(pool, &query).await.unwrap();
         let sql: String = sqlx::query_scalar(
             "SELECT statement FROM pg_prepared_statements
-             WHERE statement LIKE 'SELECT COUNT(*) FROM \"catalog_entries\" AS \"media_items\" %'",
+             WHERE statement LIKE 'SELECT COUNT(*) FROM \"media_entities\" AS \"media_items\" %'",
         )
         .fetch_one(pool)
         .await
@@ -1485,8 +1485,8 @@ async fn seed_core_plan_media(
              ), c AS (
                  INSERT INTO content_identities(type) SELECT $4 FROM children RETURNING id
              )
-             INSERT INTO media_entities (library_id, type, name, is_folder, tv_parent_id,tv_parent_type,index_number,content_id,overview)
-             SELECT $1,$4,x.name||' '||$4||' '||x.i,($4='Season'),x.id,$2,x.i,y.id,
+             INSERT INTO media_entities (library_id, type, name, is_folder, tv_parent_id,tv_parent_type,index_number,date_created,content_id,overview)
+             SELECT $1,$4,x.name||' '||$4||' '||x.i,($4='Season'),x.id,$2,x.i,now()-x.k*interval '1 minute',y.id,
                     CASE WHEN x.k%5<>0 THEN repeat('Episode synopsis. ', 22) END
              FROM children x JOIN (SELECT id,row_number() OVER () AS k FROM c) y USING (k)",
         ).bind(tv).bind(parent).bind(n).bind(kind).execute(&mut **tx).await.unwrap();
@@ -1549,30 +1549,35 @@ async fn captured_page_sql(capture: &sqlx::PgPool, case: &str) -> String {
     statements.remove(0)
 }
 
-fn assert_latest_episode_reads(sql: &str, plan: &serde_json::Value, max_rows: i64) {
+fn assert_latest_episode_reads(sql: &str, plan: &serde_json::Value, max_parents: i64) {
     let mut pending = vec![&plan[0]["Plan"]];
-    let mut reads = 0.0;
-    let mut rounding = 0.0;
-    let mut indexed = false;
+    let mut probes = 0.0;
+    let mut found_episode = false;
     while let Some(node) = pending.pop() {
         if node["Alias"] == "ep" && node["Relation Name"] == "media_entities" {
+            assert_eq!(
+                node["Index Name"], "media_entities_episode_parent_created_idx",
+                "{plan:#}"
+            );
             let loops = node["Actual Loops"].as_f64().unwrap();
             let rows = node["Actual Rows"].as_f64().unwrap()
                 + node["Rows Removed by Filter"].as_f64().unwrap_or(0.0);
-            // PG reports averages per loop. A parallel scan or a separate probe for
-            // each parent is fine. Scanning the catalog per parent is not.
-            reads += rows * loops;
-            rounding += loops * 0.005;
-            indexed |=
-                loops > 0.0 && node["Index Name"] == "media_entities_episode_parent_created_idx";
+            // PG reports averages per loop. An empty series with all episodes
+            // under seasons still needs one probe for directly linked episodes.
+            assert!(
+                rows <= 1.0,
+                "more than one episode read per parent\n{sql}\n{plan:#}"
+            );
+            probes += loops;
+            found_episode |= loops > 0.0 && rows > 0.0;
         }
         if let Some(children) = node["Plans"].as_array() {
             pending.extend(children);
         }
     }
     assert!(
-        indexed && reads > 0.0 && reads <= max_rows as f64 + rounding,
-        "expected indexed episode reads within {max_rows}, got {reads}\n{sql}\n{plan:#}"
+        found_episode && probes <= max_parents as f64,
+        "expected at most {max_parents} indexed parent probes, got {probes}\n{sql}\n{plan:#}"
     );
 }
 
@@ -1615,23 +1620,27 @@ fn assert_core_page_plan(
                 "{case} should only visit shows with played episodes: {node:#}"
             );
         }
-        if matches!(
+        let mixed = matches!(
             case,
             "Mixed movie and person page" | "Mixed movie and person pinyin page"
-        ) {
-            // Unique fixture titles need only the first two pages and an
-            // incremental sort may inspect the next title to end a group.
-            if matches!(
+        );
+        if (mixed || matches!(case, "Movie page" | "Movie pinyin page"))
+            && matches!(
                 node["Index Name"].as_str(),
                 Some(
                     "media_entities_library_type_sort_name_idx" | "media_entities_pinyin_sort_idx"
                 )
-            ) {
-                assert!(
-                    node["Actual Rows"].as_f64().unwrap() <= (rows * 2 + 1) as f64,
-                    "{case} read beyond its candidate prefix: {node:#}"
-                );
-            }
+            )
+        {
+            // The mixed fixture skips one page. An incremental sort can
+            // inspect the next unique title to end its last group.
+            let prefix = if mixed { rows * 2 } else { rows };
+            assert!(
+                node["Actual Rows"].as_f64().unwrap() <= (prefix + 1) as f64,
+                "{case} read beyond its candidate prefix: {node:#}"
+            );
+        }
+        if mixed {
             // Every fixture profile is visible. This page skips one page and
             // returns one, so at most two pages need a credit existence probe.
             let bound = match node["Index Name"].as_str() {
@@ -2006,10 +2015,31 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         assert!(!sql.contains(omitted), "unrequested {omitted}: {sql}");
     }
 
-    // The bound comes from the data, independently of page size. Seasons
-    // have different lengths and may have more episodes than the page limit.
-    let all_episodes: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM catalog_entries WHERE library_id = $1 AND type = 'Episode'"
+    for (case, enable_pinyin_sort, index) in [
+        ("Movie page", false, "media_entities_library_type_sort_name_idx"),
+        ("Movie pinyin page", true, "media_entities_pinyin_sort_idx"),
+    ] {
+        let movie_page = ItemQuery {
+            sort_by: Some("SortName".into()),
+            sort_order: Some("Ascending".into()),
+            limit: Some(50),
+            enable_pinyin_sort,
+            ..latest.clone()
+        };
+        check_page!(
+            case,
+            items::query_items(&capture, &movie_page),
+            [movies, 50_i64, 0_i64],
+            50,
+            &[&[index]],
+        );
+    }
+
+    // The visible libraries contain one TV library. Count every possible
+    // direct parent, including series with only season-linked episodes.
+    let parent_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM media_entities
+         WHERE library_id = $1 AND type IN ('Series', 'Season')"
     ).bind(tv).fetch_one(&pool).await.unwrap();
     let mixed = ItemQuery {
         library_ids: Some(visible.clone()),
@@ -2023,28 +2053,58 @@ async fn test_pg19_core_home_and_credits_explain_plans() {
         item_types: Some(vec!["Series".into()]),
         ..mixed.clone()
     };
-    for (case, query, group) in [
-        ("Grouped Latest", &mixed, "GROUP BY ep.tv_parent_id"),
-        ("Single library Latest", &scoped, "GROUP BY scope.folder_id"),
-    ] {
+    {
+        let case = "Grouped Latest";
         clear_search_statements(&capture).await;
-        items::query_items(&capture, query).await.unwrap();
+        items::query_items(&capture, &mixed).await.unwrap();
         let sql = captured_page_sql(&capture, case).await;
         let normalized = sql.replace('"', "");
-        assert_eq!(normalized.matches(group).count(), 1, "{sql}");
+        assert_eq!(normalized.matches("JOIN LATERAL").count(), 1, "{sql}");
+        assert!(normalized.contains("ep.tv_parent_id = folder.id"), "{sql}");
+        assert!(normalized.contains("ORDER BY ep.date_created DESC LIMIT $1"), "{sql}");
         assert!(!normalized.contains("FROM catalog_entries ep"), "{sql}");
-        let explain = sqlx::query_scalar::<_, serde_json::Value>(sqlx::AssertSqlSafe(format!(
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
-        )));
-        let explain = match query.library_id {
-            Some(id) => explain.bind(id).bind(id),
-            None => explain.bind(&visible),
-        };
-        let plan = explain.bind(20_i64).bind(0_i64).fetch_one(&pool).await.unwrap();
+        )))
+        .bind(1_i64)
+        .bind(&visible)
+        .bind(&visible)
+        .bind(20_i64)
+        .bind(0_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(20.0));
         crate::common::report_query_plan(case, &sql, &plan);
-        assert_latest_episode_reads(&sql, &plan, all_episodes);
-        assert_core_page_plan(case, &plan, 20, &indexes, &[]);
+        assert_latest_episode_reads(&sql, &plan, parent_count);
+        assert_core_page_plan(case, &plan, 20, &indexes, &[&["media_entities_tv_parents_idx"]]);
+    }
+    {
+        let case = "Single library Latest";
+        clear_search_statements(&capture).await;
+        items::query_items(&capture, &scoped).await.unwrap();
+        let sql = captured_page_sql(&capture, case).await;
+        let normalized = sql.replace('"', "");
+        assert!(normalized.contains("recent_episodes AS MATERIALIZED"), "{sql}");
+        assert!(normalized.contains("__linlang_reverse_proven"), "{sql}");
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, FORMAT JSON) {sql}"
+        )))
+        .bind(tv)
+        .bind(2048_i64)
+        .bind(20_i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(plan[0]["Plan"]["Actual Rows"].as_f64(), Some(20.0));
+        crate::common::report_query_plan(case, &sql, &plan);
+        assert_core_page_plan(
+            case,
+            &plan,
+            20,
+            &indexes,
+            &[&["media_entities_recent_episodes_idx"]],
+        );
     }
 
     let season_latest = ItemQuery {
@@ -3059,7 +3119,7 @@ async fn test_pg19_catalog_cjk_unigram_index_and_single_pass_count() {
         let capture_statements = |pool: sqlx::PgPool| async move {
             sqlx::query_scalar::<_, String>(
                 "SELECT statement FROM pg_prepared_statements
-                 WHERE statement LIKE '%catalog_entries%'
+                 WHERE statement LIKE '%\"media_entities\" AS \"media_items\"%'
                    AND statement NOT LIKE '%pg_prepared_statements%'",
             )
             .fetch_all(&pool)
@@ -3658,22 +3718,21 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_b])
             .await
             .unwrap(),
-        1,
-        "case-insensitive duplicate names in lib_b collapse to 1 taxonomy entry"
+        2,
+        "people with matching display names in lib_b retain separate IDs"
     );
     assert_eq!(
         emby_db::repo::taxonomy::count_person_taxonomy_fast(&pool, &[lib_a, lib_b])
             .await
             .unwrap(),
-        2
+        3
     );
 
     let mut tx = pool.begin().await.unwrap();
     let count_plan = explain_plan(
         &mut tx,
         &format!(
-            "SELECT COUNT(DISTINCT LOWER(BTRIM(p.name)) COLLATE \"C\")
-             FROM people p WHERE EXISTS (SELECT 1 FROM person_credits pc
+            "SELECT COUNT(*) FROM people p WHERE EXISTS (SELECT 1 FROM person_credits pc
              JOIN media_entities e ON e.id=pc.entity_id WHERE pc.person_id=p.id
              AND e.primary_version_id IS NOT NULL AND e.library_id=ANY(ARRAY[{lib_a},{lib_b}]::bigint[]))"
         ),
@@ -3684,7 +3743,7 @@ async fn test_lite_projection_pushdown_and_person_library_presence_read_model() 
     );
     tx.rollback().await.unwrap();
 
-    // Rename `actor_b1` and `actor_b2` to distinct names -> count in `lib_b` updates to 2!
+    // Renaming one of the two people leaves the count unchanged.
     let renamed_b2 = format!("Maggie Cheung {suffix}");
     sqlx::query("UPDATE people SET name = $1 WHERE identity_key = $2")
         .bind(&renamed_b2)

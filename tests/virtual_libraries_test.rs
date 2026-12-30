@@ -2409,6 +2409,23 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
     );
 
     // 2. Top-level /Users/{uid}/Views exposes "合集" (CollectionType="boxsets"), HomeSections omits latestmedia for boxsets
+    for (kind, tag) in [("Primary", "movies-cover"), ("Backdrop", "other")] {
+        emby_db::repo::images::upsert_owner_image(
+            &pool,
+            "Library",
+            movie_lib,
+            kind,
+            0,
+            &format!("/media/{suffix}/{tag}.jpg"),
+            tag,
+            None,
+            None,
+            None,
+            "jpg",
+        )
+        .await
+        .unwrap();
+    }
     let views: Value = app
         .get_auth(&format!("/Users/{member_id}/Views"), &member_token)
         .send()
@@ -2417,6 +2434,16 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
         .json()
         .await
         .unwrap();
+    let folders = views["Items"].as_array().unwrap();
+    let movie_id = movie_lib.to_string();
+    let movie_folders: Vec<_> = folders.iter().filter(|row| row["Id"] == movie_id).collect();
+    assert_eq!(movie_folders.len(), 1);
+    assert_eq!(
+        movie_folders[0]["ImageTags"],
+        json!({"Primary": "movies-cover"})
+    );
+    let hidden_id = copy_lib.to_string();
+    assert!(folders.iter().all(|row| row["Id"] != hidden_id));
     let boxsets_view = views["Items"]
         .as_array()
         .unwrap()
@@ -2474,6 +2501,27 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
             .await
             .unwrap();
     };
+    // An imported full editor order does not override the default visible order.
+    let default_ids: Vec<_> = folders.iter().map(|folder| folder["Id"].clone()).collect();
+    let reversed: Vec<_> = default_ids.iter().rev().cloned().collect();
+    set_config(json!({
+        "OrderedViews": [],
+        "LinlangLibraryDisplayOrder": reversed,
+    }))
+    .await;
+    let legacy: Value = app
+        .get_auth(&path, &member_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(legacy["OrderedViews"], json!(default_ids));
+    assert_eq!(legacy["DisplayOrder"], json!(reversed));
+
     let mut damaged = original.0.clone();
     damaged["OrderedViews"] = json!([movie_lib, "broken"]);
     set_config(damaged).await;
@@ -2609,6 +2657,37 @@ async fn smart_collection_adopt_external_ids_boxsets_view_library_scope_and_date
             .any(|sec| sec["ParentId"].as_str() == Some(boxsets_view_id)),
         "HomeSections must not emit a latestmedia row for boxsets"
     );
+    let sections = home_sections.as_array().unwrap();
+    let movies = sections
+        .iter()
+        .find(|sec| sec["ParentId"] == movie_id)
+        .unwrap();
+    assert_eq!(&movies["ParentItem"], movie_folders[0]);
+    let views_id = sections
+        .iter()
+        .find(|sec| sec["SectionType"] == "userviews")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    let section_page = async |images: bool| {
+        app.get_auth(
+            &format!("/Users/{member_id}/Sections/{views_id}/Items?Limit=1&EnableImages={images}"),
+            &member_token,
+        )
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    };
+    let page = section_page(true).await;
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Items"][0]["ImageTags"], movie_folders[0]["ImageTags"]);
+    let disabled = section_page(false).await;
+    assert!(disabled["Items"][0]["ImageTags"].get("Primary").is_none());
 
     // Per-library ParentId={movie_lib}&IncludeItemTypes=BoxSet excludes TV-only collection!
     let movie_lib_boxsets: Value = app

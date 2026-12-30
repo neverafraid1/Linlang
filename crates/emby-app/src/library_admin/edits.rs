@@ -131,6 +131,16 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
                 .find(|s| !s.trim().is_empty())
                 .unwrap_or_default()
         }));
+    let raw_official_rating: Option<String> = field(body, "OfficialRating")?;
+    let clear_official_rating = body.get("OfficialRating").is_some_and(Value::is_null)
+        || raw_official_rating
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty());
+    let official_rating = raw_official_rating
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
     Ok(emby_db::repo::items::MediaItemUpdate {
         original_title: field(body, "OriginalTitle")?,
         sort_name: field(body, "SortName")?,
@@ -139,7 +149,8 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
         clear_production_year: body.get("ProductionYear").is_some_and(Value::is_null),
         community_rating,
         clear_community_rating: body.get("CommunityRating").is_some_and(Value::is_null),
-        official_rating: field(body, "OfficialRating")?,
+        official_rating,
+        clear_official_rating,
         premiere_date: date_field(body, "PremiereDate")?,
         end_date: date_field(body, "EndDate")?,
         run_time_ticks: field(body, "RunTimeTicks")?,

@@ -82,3 +82,5 @@ mod seaorm_batch3_query_test;
 mod seaorm_batch3_taxonomy_test;
 // SeaORM 2.0 foundation, 42-table entity coverage, and Batch 1 repository regressions
 mod seaorm_foundation_test;
+// PG19 storage, visibility, Latest/NextUp/Resume, multi-episode, and 7-table public ID hardening
+mod storage_cache_hardening_test;

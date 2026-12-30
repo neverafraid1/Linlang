@@ -32,9 +32,10 @@ async fn process(
 ) -> AppResult<()> {
     let cache = config.cache_dir.clone();
     let legacy = config.data_dir.join("images");
+    let subtitles = config.data_dir.join("subtitles");
     let data = data.to_owned();
     tokio::task::spawn_blocking(move || {
-        let selected = managed_files(&cache, &legacy, paths)?;
+        let selected = managed_files(&cache, &legacy, &subtitles, paths)?;
         process_files(&cache, &data, selected, limits)
     })
     .await
@@ -92,6 +93,7 @@ fn create_parent_dirs(root: &Path, parent: &Path, budget: &mut ArchiveLimits) ->
 fn managed_files(
     cache: &Path,
     legacy: &Path,
+    subtitles: &Path,
     paths: BackupImagePaths,
 ) -> AppResult<BTreeSet<PathBuf>> {
     let mut files = BTreeSet::new();
@@ -132,6 +134,20 @@ fn managed_files(
                 AppError::ValidationError(format!("Invalid chapter image path for version {id}"))
             })?;
         files.insert(Path::new("cache").join(checked_path(relative)?));
+    }
+    for (id, path) in paths.managed_subtitles {
+        let expected_dir = PathBuf::from(id.to_string());
+        let relative = Path::new(&path)
+            .strip_prefix(subtitles)
+            .ok()
+            .filter(|p| p.parent() == Some(expected_dir.as_path()))
+            .ok_or_else(|| {
+                AppError::ValidationError(format!(
+                    "Managed subtitle path for version {id} is outside the configured subtitle root {}",
+                    subtitles.display()
+                ))
+            })?;
+        files.insert(Path::new("subtitles").join(checked_path(relative)?));
     }
     Ok(files)
 }

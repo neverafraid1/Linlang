@@ -176,6 +176,7 @@ pub(crate) async fn apply_parent_or_library_filter_detailed<'a>(
                 | MediaResourceKind::Playlist
                 | MediaResourceKind::Person
                 | MediaResourceKind::Genre
+                | MediaResourceKind::ExternalListItem
         )
     ) && let Some(kind) = emby_db::repo::items::item_type_for_version(&state.db, parsed).await?
     {

@@ -29,6 +29,7 @@ struct EpisodeQueryRow {
     browse_parent_id: Option<i64>,
     tv_parent_id: Option<i64>,
     index_number: Option<i32>,
+    index_number_end: Option<i32>,
     observed_season_number: Option<i32>,
     name: String,
     original_title: Option<String>,
@@ -63,15 +64,19 @@ pub struct ScannedEpisode {
     pub series_id: i64,
     pub season_id: i64,
     pub index_number: Option<i32>,
+    pub index_number_end: Option<i32>,
     pub parent_index_number: Option<i32>,
     pub managed_extra_patch: JsonValue,
 }
 
 impl ScannedEpisode {
     pub(super) fn differs_from(&self, row: &super::super::ScannerMediaItemRow) -> bool {
+        let normalized_end =
+            insertion::normalized_episode_end("Episode", self.index_number, self.index_number_end);
         row.series_id != Some(self.series_id)
             || row.season_id != Some(self.season_id)
             || row.index_number != self.index_number
+            || row.index_number_end != normalized_end
             || row.parent_index_number != self.parent_index_number
             // Imported labels opt into parent-title search. A rename is not
             // a change to any of the files we are reconciling.
@@ -99,6 +104,7 @@ pub async fn update_tv_episode_structure(
         series_id,
         season_id,
         index_number,
+        index_number_end: None,
         parent_index_number,
         managed_extra_patch: managed_extra_patch.clone(),
     };
@@ -118,9 +124,12 @@ pub(super) async fn apply_episode(
         series_id,
         season_id,
         index_number,
+        index_number_end,
         parent_index_number,
         managed_extra_patch,
     } = episode;
+    let normalized_end =
+        insertion::normalized_episode_end("Episode", index_number, index_number_end);
     const MANAGED_HIERARCHY_KEYS: [&str; 2] = ["SeriesName", "SeasonName"];
     let patch = JsonValue::Object(
         MANAGED_HIERARCHY_KEYS
@@ -195,6 +204,7 @@ pub(super) async fn apply_episode(
         let coords_changed = current.r#type != "Episode"
             || current.tv_parent_id != parents.tv
             || current.index_number != index_number
+            || current.index_number_end != normalized_end
             || current.observed_season_number != parent_index_number;
 
         let (entity_id, base_extra, original_title) = if coords_changed && siblings.len() > 1 {
@@ -243,6 +253,7 @@ pub(super) async fn apply_episode(
             .value(EntCol::TvParentId, parents.tv)
             .value(EntCol::TvParentType, parents.kind)
             .value(EntCol::IndexNumber, index_number)
+            .value(EntCol::IndexNumberEnd, normalized_end)
             .value(EntCol::ObservedSeasonNumber, parent_index_number)
             .value(EntCol::ExtraData, extra_data)
             .value(EntCol::SearchText, search_text)

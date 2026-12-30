@@ -174,12 +174,12 @@ fn require_binding(affected: u64) -> Result<(), BindingWriteError> {
     }
 }
 
-const EPISODE_END_NUMBER_SQL: &str = "CASE \
+const EPISODE_END_NUMBER_SQL: &str = "COALESCE(media_entities.index_number_end, CASE \
     WHEN length(media_entities.extra_data->>'IndexNumberEnd') BETWEEN 1 AND 6 \
      AND (media_entities.extra_data->>'IndexNumberEnd') ~ '^[0-9]+$' \
     THEN (media_entities.extra_data->>'IndexNumberEnd')::int4 \
     ELSE NULL \
-END";
+END)";
 
 const NEXTVAL_BINDING_SEQ_SQL: &str =
     "nextval('public.user_scrobble_accounts_binding_version_seq')";

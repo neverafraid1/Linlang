@@ -226,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_missing_episode_pages_keep_the_same_browse_error() {
-        let cache = emby_catalog::MediaReadCache::new(None);
+        let cache = emby_catalog::MediaReadCache::new();
         let release = tokio::sync::Notify::new();
         let read = |owner: bool| {
             let release = &release;

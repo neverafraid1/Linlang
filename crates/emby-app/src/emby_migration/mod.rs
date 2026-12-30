@@ -597,6 +597,11 @@ pub async fn start_import_job(
             tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
             fail_job_and_broadcast(&supervisor_state, job_id, reason).await;
         }
+        // Single authoritative invalidation covering normal completion,
+        // cancellation, terminal error, and worker panic without duplicating
+        // cache clears on the happy path.
+        supervisor_state.invalidate_all_visible_library_ids().await;
+        supervisor_state.media_cache.clear_media_resource_kinds();
     })?;
     acknowledgement.await.map_err(|_| {
         AppError::InternalError(

@@ -373,6 +373,7 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
         visible_library_ids: vec![10, 20],
         parental_rating_limit: None,
         tag_visibility_policy: None,
+        block_unrated: Default::default(),
     };
     let base_query = BrowseQuery {
         fields: Some("Overview,PrimaryImageAspectRatio".into()),

@@ -1,7 +1,8 @@
 //! Build the player/queue change without touching storage on ordinary heartbeats.
 use super::*;
 use crate::sessions::{
-    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY, session_state_object_mut,
+    CURRENT_PLAYLIST_ITEM_ID_KEY, PLAY_QUEUE_STATE_KEY, PLAYER_STATE_KEY, session_state_object,
+    session_state_object_mut,
 };
 use serde_json::{Map, Value, json};
 
@@ -16,60 +17,55 @@ pub(super) fn effective_is_paused(report: &PlaybackProgressInfo) -> Option<bool>
     }
 }
 
-pub(super) fn write_player_state_runtime(
-    session_state: &mut Map<String, Value>,
-    report: &PlaybackProgressInfo,
-) -> AppResult<()> {
-    let player_state = session_state
-        .entry(PLAYER_STATE_KEY.to_string())
-        .or_insert_with(|| json!({}));
-    let player_state = player_state
-        .as_object_mut()
-        .ok_or_else(|| AppError::InternalError("Invalid stored player state".into()))?;
+// Project each supplied field once. Missing fields must leave the last
+// observation alone, including a remote-control update between heartbeats.
+fn player_fields(report: &PlaybackProgressInfo) -> Vec<(&'static str, Value)> {
+    let mut fields = Vec::new();
     if let Some(value) = report.can_seek {
-        player_state.insert("CanSeek".into(), json!(value));
+        fields.push(("CanSeek", json!(value)));
     }
     if let Some(value) = effective_is_paused(report) {
-        player_state.insert("IsPaused".into(), json!(value));
+        fields.push(("IsPaused", json!(value)));
     }
     if let Some(value) = report.is_muted {
-        player_state.insert("IsMuted".into(), json!(value));
+        fields.push(("IsMuted", json!(value)));
     }
     if let Some(value) = report.volume_level {
-        player_state.insert("VolumeLevel".into(), json!(value));
+        fields.push(("VolumeLevel", json!(value)));
     }
     if let Some(value) = report.audio_stream_index {
-        player_state.insert("AudioStreamIndex".into(), json!(value));
+        fields.push(("AudioStreamIndex", json!(value)));
     }
     if let Some(value) = report.subtitle_stream_index {
-        player_state.insert("SubtitleStreamIndex".into(), json!(value));
+        fields.push(("SubtitleStreamIndex", json!(value)));
     }
     if let Some(value) = report.media_source_id.as_deref() {
-        player_state.insert("MediaSourceId".into(), json!(value));
+        fields.push(("MediaSourceId", json!(value)));
     }
     if let Some(value) = report.play_method.as_ref() {
-        player_state.insert("PlayMethod".into(), json!(value));
+        fields.push(("PlayMethod", json!(value)));
     }
     if let Some(value) = report.repeat_mode.as_ref() {
-        player_state.insert("RepeatMode".into(), json!(value));
+        fields.push(("RepeatMode", json!(value)));
     }
     if let Some(value) = report.sleep_timer_mode.as_deref() {
-        player_state.insert("SleepTimerMode".into(), json!(value));
+        fields.push(("SleepTimerMode", json!(value)));
     }
     if let Some(value) = report.shuffle {
-        player_state.insert("Shuffle".into(), json!(value));
+        fields.push(("Shuffle", json!(value)));
     }
     if let Some(value) = report.subtitle_offset {
-        player_state.insert("SubtitleOffset".into(), json!(value));
+        fields.push(("SubtitleOffset", json!(value)));
     }
     if let Some(value) = report.playback_rate {
-        player_state.insert("PlaybackRate".into(), json!(value));
+        fields.push(("PlaybackRate", json!(value)));
     }
-    Ok(())
+    fields
 }
 
 pub struct PlayerUpdate<'a> {
-    report: &'a PlaybackProgressInfo,
+    item_id: Option<&'a str>,
+    player: Vec<(&'static str, Value)>,
     pub queue: Option<PlayQueueUpdate>,
     playlist_item_id: Option<&'a str>,
     kind: PlaybackReportKind,
@@ -79,7 +75,8 @@ impl<'a> PlayerUpdate<'a> {
     pub fn from_report(report: &'a PlaybackProgressInfo, kind: PlaybackReportKind) -> Option<Self> {
         if kind == PlaybackReportKind::Stop {
             return Some(Self {
-                report,
+                item_id: None,
+                player: Vec::new(),
                 queue: None,
                 playlist_item_id: None,
                 kind,
@@ -93,19 +90,44 @@ impl<'a> PlayerUpdate<'a> {
             .playlist_item_id
             .as_deref()
             .filter(|value| !value.is_empty());
+        let player = player_fields(report);
         if kind != PlaybackReportKind::Start
             && queue.is_none()
             && playlist_item_id.is_none()
-            && !has_player_state_update(report)
+            && player.is_empty()
         {
             return None;
         }
         Some(Self {
-            report,
+            item_id: report.item_id.as_deref(),
+            player,
             queue,
             playlist_item_id,
             kind,
         })
+    }
+
+    // A progress heartbeat normally repeats a few player fields. Check only
+    // those fields before cloning the whole document, including the play queue.
+    pub(super) fn repeats_state(&self, caps: &Value) -> bool {
+        if self.kind != PlaybackReportKind::Progress || self.queue.is_some() {
+            return false;
+        }
+        let Some(state) = session_state_object(caps) else {
+            return false;
+        };
+        let Some(player) = state.get(PLAYER_STATE_KEY).and_then(Value::as_object) else {
+            return false;
+        };
+        self.playlist_item_id.is_none_or(|id| {
+            state
+                .get(CURRENT_PLAYLIST_ITEM_ID_KEY)
+                .and_then(Value::as_str)
+                == Some(id)
+        }) && self
+            .player
+            .iter()
+            .all(|(key, value)| player.get(*key) == Some(value))
     }
 
     pub fn apply(self, caps: &mut Value) -> AppResult<()> {
@@ -143,7 +165,15 @@ impl<'a> PlayerUpdate<'a> {
         if let Some(id) = self.playlist_item_id {
             session_state.insert(CURRENT_PLAYLIST_ITEM_ID_KEY.into(), json!(id));
         }
-        write_player_state_runtime(session_state, self.report)
+        let player = session_state
+            .entry(PLAYER_STATE_KEY)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| AppError::InternalError("Invalid stored player state".into()))?;
+        for (key, value) in self.player {
+            player.insert(key.into(), value);
+        }
+        Ok(())
     }
 
     fn continues_queue(&self, stored: &Value) -> bool {
@@ -165,7 +195,7 @@ impl<'a> PlayerUpdate<'a> {
             .or_else(|| stored["PlaylistIndex"].as_i64())
             .unwrap_or(0)
             .max(0) as usize;
-        let Some(current) = self.report.item_id.as_deref().and_then(parse_media_id) else {
+        let Some(current) = self.item_id.and_then(parse_media_id) else {
             return false;
         };
         items
@@ -239,22 +269,6 @@ pub(super) fn play_queue_from_report(
         playlist_index: report.playlist_index,
         playlist_length: report.playlist_length,
     })
-}
-
-pub(super) fn has_player_state_update(report: &PlaybackProgressInfo) -> bool {
-    report.can_seek.is_some()
-        || effective_is_paused(report).is_some()
-        || report.is_muted.is_some()
-        || report.volume_level.is_some()
-        || report.audio_stream_index.is_some()
-        || report.subtitle_stream_index.is_some()
-        || report.media_source_id.is_some()
-        || report.play_method.is_some()
-        || report.repeat_mode.is_some()
-        || report.sleep_timer_mode.is_some()
-        || report.shuffle.is_some()
-        || report.subtitle_offset.is_some()
-        || report.playback_rate.is_some()
 }
 
 pub(super) fn write_play_queue_runtime(

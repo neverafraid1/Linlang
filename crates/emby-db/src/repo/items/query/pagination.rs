@@ -13,12 +13,15 @@ use crate::{
     models::MediaItemRow,
     orm::{fetch_values, orm_err},
     projections::media_item::{
-        apply_media_item_projection, fetch_counted_media_items_from_select,
+        apply_media_item_projection, decode_media_item_row, fetch_counted_media_items_from_select,
         fetch_counted_media_items_from_statement, fetch_media_items_from_select,
         fetch_media_items_from_statement, media_item_select_list_sql,
     },
-    repo::items::sort::{
-        SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders, projected_sort_order_parts,
+    repo::{
+        items::sort::{
+            SortKey, SortSpec, SqlSortTerm, apply_projected_sort_orders, projected_sort_order_parts,
+        },
+        visibility::seaorm_visibility_condition,
     },
 };
 use sea_orm::{
@@ -122,12 +125,31 @@ impl QueryPlan<'_> {
 
     fn source(&self) -> SelectStatement {
         let mut select = Query::select();
+        // Expand the view before paging only for predicates or sorting on
+        // derived columns. Planning the parent joins twice is costly even
+        // when PostgreSQL ultimately eliminates them from the count.
+        let needs_catalog = self.q.parent_id.is_some()
+            || self.q.parent_index_number.is_some()
+            || self.q.any_provider_id_equals.is_some()
+            || self.q.issue_filter.is_some()
+            || self.q.virtual_rule.is_some()
+            || self.sort.clauses.iter().any(|clause| {
+                matches!(
+                    clause.key,
+                    SortKey::ParentIndexNumber
+                        | SortKey::SeriesPresentation
+                        | SortKey::SeriesSortName
+                )
+            });
+        if needs_catalog {
+            select.from_as(Catalog::Table, "media_items");
+        } else {
+            select.from_as(MediaEntities, "media_items");
+        }
         // The version trigger keeps this key present for every entity that
         // can join to a version. State it on both paths so PostgreSQL can
         // use the partial catalog indexes even when listing all versions.
-        select
-            .from_as(Catalog::Table, "media_items")
-            .and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
+        select.and_where(Expr::cust("media_items.primary_version_id IS NOT NULL"));
         if !self.entity {
             select.join_as(
                 JoinType::InnerJoin,
@@ -170,13 +192,19 @@ impl QueryPlan<'_> {
     fn join_episode_dates(&self, select: &mut SelectStatement) {
         if !self.q.can_include_type("Series") {
             // A season owns its episodes directly. The parent FK includes the
-            // library. MAX can read the first entry for each selected season.
+            // library. MAX can read the first visible, playable entry for each
+            // selected season.
             let mut dates = Query::select();
             dates
                 .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
                 .from_as(MediaEntities, "ep")
                 .and_where(Expr::cust("ep.type = 'Episode'"))
-                .and_where(Expr::col(("ep", "tv_parent_id")).equals(("media_items", "id")));
+                .and_where(Expr::col(("ep", "tv_parent_id")).equals(("media_items", "id")))
+                .and_where(Expr::cust("ep.primary_version_id IS NOT NULL"))
+                .cond_where(seaorm_visibility_condition(
+                    "ep",
+                    filters::visibility(self.q),
+                ));
             select.join_lateral(
                 JoinType::LeftJoin,
                 dates,
@@ -186,47 +214,11 @@ impl QueryPlan<'_> {
             return;
         }
 
-        let include_seasons = self.q.can_include_type("Season");
-        let single_library = self.q.library_id.is_some()
-            || self
-                .q
-                .library_ids
-                .as_ref()
-                .is_some_and(|ids| ids.len() <= 1);
-        if !single_library && !include_seasons {
-            select.join_subquery(
-                JoinType::LeftJoin,
-                latest_per_series(),
-                "episode_dates",
-                Expr::col(("episode_dates", "series_id")).equals(("media_items", "id")),
-            );
-            return;
-        }
-
-        // A single library can seek its own folders. The same scope also
-        // supports pages that must return both season and series dates.
-        let mut dates = Query::select();
-        dates
-            .column(("scope", "folder_id"))
-            .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
-            .from_as("tv_folder_scope", "scope")
-            .join_as(
-                JoinType::InnerJoin,
-                MediaEntities,
-                "ep",
-                Expr::col(("ep", "tv_parent_id")).equals(("scope", "parent_entity_id")),
-            )
-            .and_where(Expr::cust("ep.type = 'Episode'"))
-            .cond_where(filters::library_scope("scope", self.q))
-            .group_by_col(("scope", "folder_id"));
-        if !include_seasons {
-            dates.and_where(Expr::cust("scope.folder_type = 'Series'"));
-        }
         select.join_subquery(
             JoinType::LeftJoin,
-            dates,
+            latest_per_series(self.q),
             "episode_dates",
-            Expr::col(("episode_dates", "folder_id")).equals(("media_items", "primary_version_id")),
+            Expr::col(("episode_dates", "folder_id")).equals(("media_items", "id")),
         );
     }
 
@@ -347,18 +339,25 @@ impl QueryPlan<'_> {
             }
             Projection::Mixed => unreachable!("mixed page uses a single cross-type order"),
             Projection::Rows => {
+                // Entity pages choose their representative through the owner's
+                // FK. Version pages must retain the explicitly selected source.
+                let version = if self.entity {
+                    ("media_items", "primary_version_id")
+                } else {
+                    ("page", VERSION)
+                };
                 select
-                    .join_as(
-                        JoinType::InnerJoin,
-                        MediaVersions,
-                        "version",
-                        Expr::col(("version", "id")).equals(("page", VERSION)),
-                    )
                     .join_as(
                         JoinType::InnerJoin,
                         Catalog::Table,
                         "media_items",
                         Expr::col(("media_items", "id")).equals(("page", ENTITY)),
+                    )
+                    .join_as(
+                        JoinType::InnerJoin,
+                        MediaVersions,
+                        "version",
+                        Expr::col(("version", "id")).equals(version),
                     );
                 apply_media_item_projection(
                     &mut select,
@@ -428,6 +427,12 @@ pub(super) async fn fetch_page(
     plan: &QueryPlan<'_>,
 ) -> DbResult<(Vec<MediaItemRow>, Option<i64>)> {
     let q = plan.q;
+    if let Some((library_id, limit)) = can_use_latest_series_reverse_scan(q, &plan.sort, plan)
+        && let Some(rows) =
+            try_query_latest_series_reverse_scan(db, plan, library_id, limit).await?
+    {
+        return Ok((rows, None));
+    }
     if can_use_date_played_desc_top_n(q, &plan.sort)
         && let (Some(uid), Some(limit)) = (q.user_id, plan.limit)
         && let Some(rows) = try_query_date_played_desc_top_n(db, plan, uid, limit).await?
@@ -537,6 +542,14 @@ fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral
     };
     select
         .expr_as(Expr::col(("media_items", "id")), ENTITY)
+        .expr_as(
+            Expr::col(("media_items", "date_created")),
+            "_entity_date_created",
+        )
+        .expr_as(
+            Expr::cust("CASE WHEN version.id = media_items.primary_version_id THEN 0 ELSE 1 END"),
+            "_primary_rank",
+        )
         .expr_as(Expr::col(("version", "id")), VERSION)
         .column(("version", "run_time_ticks"))
         .expr_as(Expr::cust(group), "_version_group");
@@ -550,13 +563,27 @@ fn candidate_columns(select: &mut SelectStatement, plan: &QueryPlan<'_>, lateral
 
 const VERSION_PRIORITY: &str = "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END";
 
-/// One representative per entity before any list sorting, count or union.
-pub(super) fn version_representatives(candidates: SelectStatement) -> SelectStatement {
-    Query::select()
+/// One representative per entity (or per content_id for collections) before any
+/// list sorting, count or union. Content-grouped lists align with collections,
+/// playlists, and resume by selecting the earliest created entity first and
+/// preferring its primary version.
+pub(super) fn version_representatives(
+    candidates: SelectStatement,
+    group_by_content: bool,
+) -> SelectStatement {
+    let mut select = Query::select();
+    select
         .distinct_on(["_version_group"])
         .column(sea_orm::sea_query::Asterisk)
         .from_subquery(candidates, "version_candidates")
-        .order_by("_version_group", sea_orm::Order::Asc)
+        .order_by("_version_group", sea_orm::Order::Asc);
+    if group_by_content {
+        select
+            .order_by("_entity_date_created", sea_orm::Order::Asc)
+            .order_by(ENTITY, sea_orm::Order::Asc);
+    }
+    select
+        .order_by("_primary_rank", sea_orm::Order::Asc)
         .order_by_expr(Expr::cust(VERSION_PRIORITY), sea_orm::Order::Asc)
         .order_by(VERSION, sea_orm::Order::Asc)
         .take()
@@ -582,7 +609,7 @@ pub(in crate::repo::items) fn ranked_episodes(q: &ItemQuery) -> SelectStatement 
     let candidates = if plan.entity {
         plan.ordered_page()
     } else {
-        version_representatives(version_candidates(&plan))
+        version_representatives(version_candidates(&plan), q.collection_id.is_some())
     };
     let order = projected_sort_order_parts(
         &plan.terms,
@@ -612,7 +639,7 @@ fn collapsed_statement(plan: &QueryPlan<'_>) -> Statement {
     if let Some(vr) = pool {
         project_pool(&mut candidates, vr);
     } else {
-        candidates = version_representatives(candidates);
+        candidates = version_representatives(candidates, plan.q.collection_id.is_some());
     }
     let (sql, mut values) = candidates.build(PostgresQueryBuilder);
     let direction = plan.sort.primary_direction.sql();
@@ -724,7 +751,8 @@ fn build_date_played_desc_top_n_query(plan: &QueryPlan<'_>, uid: Uuid, limit: i6
     if q.is_played == Some(true) && folders {
         candidates.and_where(filters::played_condition(plan, uid));
     }
-    let (matched, mut values) = version_representatives(candidates).build(PostgresQueryBuilder);
+    let (matched, mut values) =
+        version_representatives(candidates, q.collection_id.is_some()).build(PostgresQueryBuilder);
     let user = bind(&mut values, uid);
     let mut flags = String::new();
     if q.is_played == Some(true) && !folders {
@@ -795,44 +823,348 @@ async fn try_query_date_played_desc_top_n(
     Ok(None)
 }
 
-// Across libraries, group indexed episode dates before resolving parents.
-// The TV foreign key includes the library. An episode's parent is either a
-// series (no TV parent of its own) or a season whose parent is the series.
-// The outer page applies library visibility and joins by unique entity ID.
-fn latest_per_series() -> SelectStatement {
-    let parents = Query::select()
-        .column(("ep", "tv_parent_id"))
-        .expr_as(Func::max(Expr::col(("ep", "date_created"))), "latest")
-        .from_as(MediaEntities, "ep")
-        .and_where(Expr::cust(
-            "ep.type = 'Episode' AND ep.tv_parent_id IS NOT NULL",
-        ))
-        .group_by_col(("ep", "tv_parent_id"))
-        .take();
-    let series = Expr::from(Func::coalesce([
-        Expr::col(("season", "tv_parent_id")),
-        Expr::col(("parents", "tv_parent_id")),
-    ]));
-    Query::select()
-        .expr_as(series.clone(), "series_id")
-        .expr_as(Func::max(Expr::col(("parents", "latest"))), "latest")
-        .from_subquery(parents, "parents")
-        .join_as(
-            JoinType::LeftJoin,
-            MediaEntities,
-            "season",
-            Expr::col(("season", "id"))
-                .equals(("parents", "tv_parent_id"))
-                .and(Expr::col(("season", "tv_parent_id")).is_not_null()),
+const LATEST_SERIES_REVERSE_MAX_LIMIT: i64 = 64;
+const LATEST_SERIES_REVERSE_EPISODE_WINDOW: i64 = 2048;
+
+fn single_library_id(q: &ItemQuery) -> Option<i64> {
+    match (q.library_id, q.library_ids.as_deref()) {
+        (Some(id), Some(visible)) if visible.contains(&id) => Some(id),
+        (Some(id), None) => Some(id),
+        (None, Some([id])) => Some(*id),
+        _ => None,
+    }
+}
+
+fn is_series_only_query(q: &ItemQuery) -> bool {
+    if q.exclude_item_types
+        .as_deref()
+        .is_some_and(|ex| ex.iter().any(|t| t == "Series"))
+    {
+        return false;
+    }
+    match (q.item_types.as_deref(), q.item_type.as_deref()) {
+        (Some([only]), _) => only == "Series",
+        (None, Some("Series")) => true,
+        _ => false,
+    }
+}
+
+/// Returns `(library_id, limit)` when a Latest Series query can safely try a
+/// bounded reverse scan over `media_entities_recent_episodes_idx` (plus an
+/// exact check for empty Series via `media_entities_library_type_created_idx`),
+/// falling back cleanly to the dynamic `latest_per_series` query whenever the
+/// bounded window cannot mathematically prove completeness.
+pub(super) fn can_use_latest_series_reverse_scan(
+    q: &ItemQuery,
+    sort_spec: &SortSpec,
+    plan: &QueryPlan<'_>,
+) -> Option<(i64, i64)> {
+    if q.force_empty
+        || !q.skip_total_count
+        || !plan.collapse
+        || plan.start != 0
+        || !is_series_only_query(q)
+        || filters::has_extra_filters(q)
+        || q.series_id.is_some()
+        || q.season_id.is_some()
+        || q.parent_index_number.is_some()
+        || q.is_folder.is_some()
+        || filters::visibility(q).is_restricted()
+    {
+        return None;
+    }
+    let limit = plan
+        .limit
+        .filter(|&lim| (1..=LATEST_SERIES_REVERSE_MAX_LIMIT).contains(&lim))?;
+    let library_id = single_library_id(q)?;
+    let valid_sort = match sort_spec.clauses.as_slice() {
+        [first] => first.key == SortKey::DateLastContentAdded && first.direction.is_descending(),
+        [first, second] => {
+            first.key == SortKey::DateLastContentAdded
+                && first.direction.is_descending()
+                && second.key == SortKey::DateCreated
+                && second.direction.is_descending()
+        }
+        _ => false,
+    };
+    valid_sort.then_some((library_id, limit))
+}
+
+fn build_latest_series_reverse_scan_query(
+    plan: &QueryPlan<'_>,
+    library_id: i64,
+    limit: i64,
+    episode_window: i64,
+) -> Statement {
+    let (inner_order, outer_order) = if plan.sort.clauses.len() == 2 {
+        (
+            "effective_date DESC, own_date_created DESC, entity_id DESC",
+            "page.effective_date DESC, page.own_date_created DESC, page.entity_id DESC",
         )
-        .add_group_by([series])
-        .take()
+    } else {
+        (
+            "effective_date DESC, entity_id DESC",
+            "page.effective_date DESC, page.entity_id DESC",
+        )
+    };
+    let cols = media_item_select_list_sql("media_items", "version", plan.q.fields);
+    let sql = format!(
+        r#"WITH recent_episodes AS MATERIALIZED (
+               SELECT ep.date_created, ep.tv_parent_id, ep.tv_parent_type
+                 FROM media_entities ep
+                WHERE ep.library_id = $1
+                  AND ep.type = 'Episode'
+                  AND ep.primary_version_id IS NOT NULL
+                ORDER BY ep.date_created DESC, ep.primary_version_id DESC
+                LIMIT $2
+           ),
+           ep_stats AS (
+               SELECT COUNT(*)::BIGINT AS scanned_count,
+                      MIN(date_created) AS oldest_ep_date
+                 FROM recent_episodes
+           ),
+           parent_latest AS (
+               SELECT ep.tv_parent_type,
+                      ep.tv_parent_id,
+                      MAX(ep.date_created) AS latest_ep_date
+                 FROM recent_episodes ep
+                GROUP BY ep.tv_parent_type, ep.tv_parent_id
+           ),
+           series_from_eps AS (
+               SELECT CASE pl.tv_parent_type
+                          WHEN 'Series' THEN pl.tv_parent_id
+                          WHEN 'Season' THEN season.tv_parent_id
+                      END AS series_entity_id,
+                      MAX(pl.latest_ep_date) AS latest_ep_date
+                 FROM parent_latest pl
+                 LEFT JOIN media_entities season
+                   ON pl.tv_parent_type = 'Season'
+                  AND season.id = pl.tv_parent_id
+                  AND season.library_id = $1
+                  AND season.type = 'Season'
+                GROUP BY 1
+           ),
+           ep_series AS MATERIALIZED (
+               SELECT s.id AS entity_id,
+                      s.primary_version_id,
+                      s.date_created AS own_date_created,
+                      se.latest_ep_date AS effective_date
+                 FROM series_from_eps se
+                 JOIN media_entities s
+                   ON s.id = se.series_entity_id
+                  AND s.library_id = $1
+                  AND s.type = 'Series'
+                  AND s.primary_version_id IS NOT NULL
+           ),
+           ep_cutoff AS (
+               SELECT (
+                   SELECT effective_date
+                     FROM ep_series
+                    ORDER BY {inner_order}
+                    OFFSET ($3 - 1)
+                    LIMIT 1
+               ) AS min_needed_date
+           ),
+           empty_series_candidates AS MATERIALIZED (
+               SELECT s.id AS entity_id,
+                      s.primary_version_id,
+                      s.date_created AS own_date_created,
+                      s.date_created AS effective_date
+                 FROM media_entities s
+                 CROSS JOIN ep_stats
+                 CROSS JOIN ep_cutoff
+                WHERE s.library_id = $1
+                  AND s.type = 'Series'
+                  AND s.primary_version_id IS NOT NULL
+                  AND s.date_created >= GREATEST(
+                      COALESCE(ep_cutoff.min_needed_date, '-infinity'::timestamptz),
+                      CASE WHEN ep_stats.scanned_count < $2
+                           THEN '-infinity'::timestamptz
+                           ELSE ep_stats.oldest_ep_date
+                      END
+                  )
+                  AND (ep_stats.scanned_count < $2 OR s.date_created > ep_stats.oldest_ep_date)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ep_series es WHERE es.entity_id = s.id
+                  )
+                ORDER BY s.date_created DESC, s.id DESC
+           ),
+           empty_series AS (
+               SELECT c.entity_id,
+                      c.primary_version_id,
+                      c.own_date_created,
+                      c.effective_date
+                 FROM empty_series_candidates c
+                 CROSS JOIN ep_stats
+                 LEFT JOIN LATERAL (
+                     SELECT 1 AS has_ep
+                       FROM media_entities ep
+                      WHERE ep_stats.scanned_count >= $2
+                        AND ep.type = 'Episode'
+                        AND ep.primary_version_id IS NOT NULL
+                        AND ep.tv_parent_id = c.entity_id
+                      LIMIT 1
+                 ) direct_ep ON TRUE
+                 LEFT JOIN LATERAL (
+                     SELECT 1 AS has_ep
+                       FROM media_entities sn
+                       JOIN LATERAL (
+                           SELECT 1
+                             FROM media_entities ep
+                            WHERE ep.type = 'Episode'
+                              AND ep.primary_version_id IS NOT NULL
+                              AND ep.tv_parent_id = sn.id
+                            LIMIT 1
+                       ) sep ON TRUE
+                      WHERE ep_stats.scanned_count >= $2
+                        AND direct_ep.has_ep IS NULL
+                        AND sn.tv_parent_id = c.entity_id
+                        AND sn.type = 'Season'
+                      LIMIT 1
+                 ) season_ep ON TRUE
+                WHERE direct_ep.has_ep IS NULL
+                  AND season_ep.has_ep IS NULL
+                ORDER BY c.own_date_created DESC, c.entity_id DESC
+                LIMIT $3
+           ),
+           merged AS (
+               SELECT entity_id, primary_version_id, own_date_created, effective_date
+                 FROM ep_series
+               UNION ALL
+               SELECT entity_id, primary_version_id, own_date_created, effective_date
+                 FROM empty_series
+           ),
+           page AS (
+               SELECT entity_id, primary_version_id, own_date_created, effective_date
+                 FROM merged
+                ORDER BY {inner_order}
+                LIMIT $3
+           )
+           SELECT {cols},
+                  (ep_stats.scanned_count < $2
+                   OR (COUNT(*) OVER () >= $3
+                       AND MIN(page.effective_date) OVER () > ep_stats.oldest_ep_date)) AS __linlang_reverse_proven
+             FROM page
+             CROSS JOIN ep_stats
+             JOIN catalog_entries media_items ON media_items.id = page.entity_id
+             JOIN media_versions version ON version.id = page.primary_version_id
+            ORDER BY {outer_order}"#
+    );
+    // arch-guard: allow-raw-sql(Bounded reverse episode scan for single-library unrestricted Series Latest with exactness proof)
+    Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        [library_id.into(), episode_window.into(), limit.into()],
+    )
+}
+
+async fn try_query_latest_series_reverse_scan(
+    db: &DatabaseConnection,
+    plan: &QueryPlan<'_>,
+    library_id: i64,
+    limit: i64,
+) -> DbResult<Option<Vec<MediaItemRow>>> {
+    let stmt = build_latest_series_reverse_scan_query(
+        plan,
+        library_id,
+        limit,
+        LATEST_SERIES_REVERSE_EPISODE_WINDOW,
+    );
+    let rows = db.query_all_raw(stmt).await.map_err(orm_err)?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let proven: bool = first
+        .try_get("", "__linlang_reverse_proven")
+        .map_err(orm_err)?;
+    if !proven {
+        return Ok(None);
+    }
+    let decoded = rows
+        .iter()
+        .map(|row| decode_media_item_row(row, plan.q.fields))
+        .collect::<DbResult<Vec<_>>>()?;
+    Ok(Some(decoded))
+}
+
+// A show can own episodes directly and through its seasons. The latest
+// visible, playable episode per direct parent suffices for both the show and
+// the season.
+fn latest_per_series(q: &ItemQuery) -> SelectStatement {
+    let newest = Query::select()
+        .column(("ep", "date_created"))
+        .from_as(MediaEntities, "ep")
+        .and_where(Expr::cust("ep.type = 'Episode'"))
+        .and_where(Expr::col(("ep", "tv_parent_id")).equals(("folder", "id")))
+        .and_where(Expr::cust("ep.primary_version_id IS NOT NULL"))
+        .cond_where(seaorm_visibility_condition("ep", filters::visibility(q)))
+        .order_by(("ep", "date_created"), sea_orm::Order::Desc)
+        .limit(1)
+        .take();
+    let target = if q.can_include_type("Season") {
+        Expr::cust("unnest(array_remove(ARRAY[folder.id, folder.tv_parent_id], NULL))")
+    } else {
+        Func::coalesce([
+            Expr::col(("folder", "tv_parent_id")),
+            Expr::col(("folder", "id")),
+        ])
+        .into()
+    };
+    let mut query = Query::select();
+    query
+        .expr_as(target, "folder_id")
+        .expr_as(Func::max(Expr::col(("newest", "date_created"))), "latest")
+        .from_as(MediaEntities, "folder")
+        .join_lateral(JoinType::InnerJoin, newest, "newest", Expr::cust("TRUE"))
+        .and_where(Expr::cust("folder.type IN ('Series', 'Season')"))
+        .cond_where(filters::library_scope("folder", q));
+    if let Some(series_id) = q.series_id {
+        query.and_where(Expr::cust_with_values(
+            "folder.id IN (SELECT parent_entity_id FROM tv_folder_scope WHERE folder_id = $1 AND folder_type = 'Series')",
+            [series_id],
+        ));
+    }
+    if q.virtual_rule.is_none()
+        && let Some(ids) = q.ids.as_deref().filter(|ids| !ids.is_empty())
+    {
+        query.and_where(Expr::cust_with_values(
+            "(folder.primary_version_id = ANY($1) OR folder.tv_parent_id IN (SELECT v.entity_id FROM media_versions v WHERE v.id = ANY($2)))",
+            [ids.to_vec(), ids.to_vec()],
+        ));
+    }
+    query.group_by_col("folder_id").take()
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::version_group_sql;
     use super::*;
+
+    #[test]
+    fn ordinary_catalog_pages_expand_profiles_only_after_selecting_ids() {
+        let q = ItemQuery {
+            item_type: Some("Movie".into()),
+            library_id: Some(12),
+            collapse_media_versions: true,
+            sort_by: Some("SortName".into()),
+            ..Default::default()
+        };
+        let source = |q: &ItemQuery, sort| {
+            let plan = QueryPlan::new(q, Projection::Rows);
+            DbBackend::Postgres
+                .build(&plan.filtered_select(sort))
+                .sql
+                .replace('"', "")
+        };
+        for sort in [false, true] {
+            assert!(source(&q, sort).contains("FROM media_entities AS media_items"));
+            let parent = ItemQuery {
+                parent_id: Some(10),
+                ..q.clone()
+            };
+            assert!(source(&parent, sort).contains("FROM catalog_entries AS media_items"));
+        }
+    }
 
     #[test]
     fn latest_groups_episodes_once_only_for_ordered_tv_pages() {
@@ -845,29 +1177,22 @@ mod tests {
             limit: Some(20),
             ..Default::default()
         };
-        let plan = QueryPlan::new(&q, Projection::Rows);
         let build =
             |select: SelectStatement| DbBackend::Postgres.build(&select).sql.replace('"', "");
-        let sql = build(plan.ordered_page());
-        assert_eq!(sql.matches("GROUP BY ep.tv_parent_id").count(), 1, "{sql}");
-        assert!(sql.contains("COALESCE(season.tv_parent_id, parents.tv_parent_id)"));
-        assert!(sql.contains("COALESCE(episode_dates.latest, media_items.date_created)"));
-        assert!(!build(plan.filtered_select(false)).contains("episode_dates"));
-
-        q.library_id = Some(14);
-        let sql = build(QueryPlan::new(&q, Projection::Rows).ordered_page());
-        assert_eq!(sql.matches("GROUP BY scope.folder_id").count(), 1, "{sql}");
-        assert!(
-            sql.contains("ep.tv_parent_id = scope.parent_entity_id"),
-            "{sql}"
-        );
-        assert!(sql.contains("COALESCE(episode_dates.latest, media_items.date_created)"));
-        assert!(sql.contains("scope.folder_type = 'Series'"));
-        assert!(!sql.contains("FROM catalog_entries ep"));
+        for library in [None, Some(14)] {
+            q.library_id = library;
+            let plan = QueryPlan::new(&q, Projection::Rows);
+            let sql = build(plan.ordered_page());
+            assert!(sql.contains("ep.tv_parent_id = folder.id"), "{sql}");
+            assert!(sql.contains("ORDER BY ep.date_created DESC LIMIT"), "{sql}");
+            assert!(sql.contains("GROUP BY folder_id"));
+            assert!(sql.contains("COALESCE(episode_dates.latest, media_items.date_created)"));
+            assert!(!build(plan.filtered_select(false)).contains("episode_dates"));
+        }
 
         q.item_types = Some(vec!["Movie".into(), "Episode".into()]);
         let flat = build(QueryPlan::new(&q, Projection::Rows).ordered_page());
-        assert!(!flat.contains("tv_folder_scope"));
+        assert!(!flat.contains("episode_dates"));
         assert!(flat.contains("media_items.date_created DESC"));
 
         q.item_types = Some(vec!["Season".into()]);

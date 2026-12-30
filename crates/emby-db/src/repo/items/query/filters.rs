@@ -279,6 +279,7 @@ pub(in crate::repo::items) fn visibility(q: &ItemQuery) -> VisibilityPolicy<'_> 
         parental_rating_limit: q.parental_rating_limit,
         blocked_tags: q.policy_blocked_tags.as_deref(),
         tag_blocking_mode_inclusive: q.policy_tag_blocking_mode_inclusive,
+        block_unrated: q.policy_block_unrated,
     }
 }
 
@@ -614,11 +615,19 @@ fn provider_condition(pairs: &[(String, String)]) -> Expr {
     };
     let mut alternatives = Condition::any();
     for (name, id) in pairs {
-        alternatives = alternatives.add(
-            Condition::all()
-                .add(Func::lower(Expr::col(("provider", key))).eq(name.to_lowercase()))
-                .add(Func::lower(Expr::col(("provider", value))).eq(id.to_lowercase())),
-        );
+        if indexed {
+            alternatives = alternatives.add(
+                Condition::all()
+                    .add(Expr::col(("provider", key)).eq(name.trim().to_ascii_lowercase()))
+                    .add(Expr::col(("provider", value)).eq(id.trim().to_ascii_lowercase())),
+            );
+        } else {
+            alternatives = alternatives.add(
+                Condition::all()
+                    .add(Func::lower(Expr::col(("provider", key))).eq(name.to_lowercase()))
+                    .add(Func::lower(Expr::col(("provider", value))).eq(id.to_lowercase())),
+            );
+        }
     }
     Expr::exists(query.cond_where(alternatives).take())
 }
@@ -671,8 +680,7 @@ fn metadata_condition(q: &ItemQuery) -> Condition {
             .expr(Expr::cust("1"))
             .from_as(ProviderIds, "provider")
             .and_where(Expr::col(("provider", "entity_id")).equals(("media_items", "id")))
-            .and_where(Func::lower(Expr::col(("provider", "provider"))).eq(name.to_lowercase()))
-            .and_where(Expr::cust("BTRIM(provider.external_id) <> ''"))
+            .and_where(Expr::col(("provider", "provider")).eq(name.trim().to_ascii_lowercase()))
             .take();
         cond = cond.add(expected(Expr::exists(provider), *present));
     }

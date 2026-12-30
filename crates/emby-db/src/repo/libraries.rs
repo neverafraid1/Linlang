@@ -10,8 +10,10 @@ pub(super) use deletion::{delete_checked_on, delete_unbound_target, lock_library
 use crate::error::DbResult;
 use chrono::Utc;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, JoinType, QueryFilter, QueryOrder,
-    QuerySelect, RelationTrait, SelectExt, TransactionTrait, sea_query::Expr,
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, ExprTrait, JoinType, Order, QueryFilter,
+    QueryOrder, QuerySelect, RelationTrait, SelectExt, TransactionTrait,
+    sea_query::{Expr, Query},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -20,16 +22,20 @@ use crate::{
     DbTransaction,
     entities::{
         collections,
+        images::{Column as ImageCol, Entity as Images},
         libraries::{ActiveModel, Column, Entity as Libraries, Model},
         media_entities, media_versions,
     },
     models::LibraryRow,
-    orm::{orm_db, orm_err},
+    orm::{fetch_rows, orm_db, orm_err},
     repo::images,
 };
 
 pub const SYSTEM_BOXSETS_OPTION_KEY: &str = "LinlangSystemBoxsets";
 const SYSTEM_BOXSETS_ADVISORY_LOCK_KEY: i64 = 781_920_451;
+const IS_SYSTEM_BOXSETS: &str = "LOWER(libraries.type) = 'boxsets' \
+    AND (libraries.options->'LinlangSystemBoxsets' = 'true'::jsonb) IS TRUE \
+    AND libraries.paths = '[]'::jsonb";
 
 #[derive(sea_orm::FromQueryResult)]
 struct LibrarySnapshot {
@@ -153,6 +159,57 @@ pub async fn get_all(pool: &PgPool) -> DbResult<Vec<LibraryRow>> {
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().map(snapshot_row).collect())
+}
+
+query_result! {
+    /// Displaying a library does not require its mounts, settings or external list binding.
+    #[derive(Clone, Debug)]
+    pub struct LibraryView {
+        pub id: i64,
+        pub name: String,
+        pub collection_type: String,
+        pub created_at: chrono::DateTime<Utc>,
+        pub is_system_boxsets: bool,
+        pub primary_tag: Option<String>,
+    }
+    #[derive(sea_orm::FromQueryResult)]
+    struct LibraryViewRow;
+}
+
+impl LibraryView {
+    pub fn is_boxsets(&self) -> bool {
+        self.collection_type.eq_ignore_ascii_case("boxsets")
+    }
+}
+
+pub async fn list_views(pool: &PgPool, load_primary: bool) -> DbResult<Vec<LibraryView>> {
+    let mut query = Query::select();
+    query
+        .column((Libraries, Column::Id))
+        .column((Libraries, Column::Name))
+        .expr_as(Expr::col((Libraries, Column::Type)), "collection_type")
+        .column((Libraries, Column::CreatedAt))
+        .expr_as(Expr::cust(IS_SYSTEM_BOXSETS), "is_system_boxsets")
+        .from(Libraries)
+        .order_by((Libraries, Column::Name), Order::Asc)
+        .order_by((Libraries, Column::Id), Order::Asc);
+    if load_primary {
+        // images_library_slot guarantees at most one match. Keep libraries without art.
+        query
+            .expr_as(Expr::col((Images, ImageCol::Tag)), "primary_tag")
+            .join(
+                JoinType::LeftJoin,
+                Images,
+                Condition::all()
+                    .add(Expr::col((Images, ImageCol::LibraryId)).equals((Libraries, Column::Id)))
+                    .add(ImageCol::ImageType.eq("Primary"))
+                    .add(ImageCol::ImageIndex.eq(0)),
+            );
+    } else {
+        query.expr_as(Expr::cust("NULL::text"), "primary_tag");
+    }
+    let rows = fetch_rows::<LibraryViewRow>(&orm_db(pool), &query).await?;
+    Ok(rows.into_iter().map(Into::into).collect())
 }
 
 /// Cover listings only need the target identity and display fields.
@@ -300,14 +357,7 @@ pub async fn list_ids_and_types(pool: &PgPool) -> DbResult<Vec<(i64, bool)>> {
     Libraries::find()
         .select_only()
         .column(Column::Id)
-        .column_as(
-            Expr::cust(
-                "LOWER(type) = 'boxsets' \
-                 AND (options->'LinlangSystemBoxsets' = 'true'::jsonb) IS TRUE \
-                 AND paths = '[]'::jsonb",
-            ),
-            "is_system_boxsets",
-        )
+        .column_as(Expr::cust(IS_SYSTEM_BOXSETS), "is_system_boxsets")
         .order_by_asc(Column::Name)
         .order_by_asc(Column::Id)
         .into_tuple::<(i64, bool)>()

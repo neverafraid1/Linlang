@@ -166,19 +166,30 @@ struct BackupManifest {
     cache_image_root: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_image_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    managed_subtitle_root: Option<PathBuf>,
 }
 
 impl BackupManifest {
     fn check_image_roots(&self, config: &AppConfig) -> AppResult<()> {
-        for (source, target) in [
-            (&self.cache_image_root, config.cache_dir.clone()),
-            (&self.legacy_image_root, config.data_dir.join("images")),
+        for (label, source, target) in [
+            ("image", &self.cache_image_root, config.cache_dir.clone()),
+            (
+                "image",
+                &self.legacy_image_root,
+                config.data_dir.join("images"),
+            ),
+            (
+                "subtitle",
+                &self.managed_subtitle_root,
+                config.data_dir.join("subtitles"),
+            ),
         ] {
             if let Some(source) = source
                 && source != &target
             {
                 return Err(AppError::ValidationError(format!(
-                    "Backup requires managed image root {} but the server uses {}",
+                    "Backup requires managed {label} root {} but the server uses {}",
                     source.display(),
                     target.display()
                 )));
@@ -392,6 +403,7 @@ pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
 
 async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths) -> AppResult<()> {
     let legacy = config.data_dir.join("images");
+    let subtitles = config.data_dir.join("subtitles");
     let references = |root: &Path| {
         paths
             .originals
@@ -405,6 +417,7 @@ async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths
         cache_image_root: (!paths.chapters.is_empty() || references(&config.cache_dir))
             .then(|| config.cache_dir.clone()),
         legacy_image_root: references(&legacy).then_some(legacy),
+        managed_subtitle_root: (!paths.managed_subtitles.is_empty()).then_some(subtitles),
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         AppError::InternalError(format!("Cannot encode backup manifest: {error}"))

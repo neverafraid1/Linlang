@@ -95,8 +95,7 @@ async fn admin_health_reports_failures_without_mutating_rules() {
         for (kind, status) in [("Tmdb", "Skipped"), ("Mount", "Error"), ("Database", "Ok")] {
             assert!(initial.iter().any(|row| row["Kind"] == kind && row["Status"] == status), "{initial:?}");
         }
-        let cache = if std::env::var_os("LINLANG_TEST_REDIS_URL").is_some() { "Ok" } else { "Skipped" };
-        assert!(initial.iter().any(|row| row["Kind"] == "Cache" && row["Status"] == cache));
+        assert!(!initial.iter().any(|row| row["Kind"] == "Cache"));
         assert!(!initial.iter().any(|row| row["Kind"] == "SmartCollection" && row["Status"] == "Error"));
         assert!(!root.path().join(".mounted").exists());
         tokio::fs::write(root.path().join(".mounted"), b"ready").await.unwrap();

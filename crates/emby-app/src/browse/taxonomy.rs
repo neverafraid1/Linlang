@@ -245,7 +245,7 @@ async fn taxonomy_values_for_query(
         return Ok(Vec::new());
     }
     let recursive = q.recursive.unwrap_or(true);
-    emby_db::repo::taxonomy::list_values_scoped(
+    emby_db::repo::taxonomy::list_values_scoped_with_policy(
         &state.db,
         kind,
         VIDEO_ITEM_TYPES,
@@ -253,9 +253,7 @@ async fn taxonomy_values_for_query(
         resolved.include_types.as_deref(),
         resolved.parent_id,
         recursive,
-        resolved.access.parental_rating_limit,
-        resolved.access.policy_tags(),
-        resolved.access.policy_inclusive(),
+        resolved.access.visibility_policy(),
         resolved.scoped_entity_ids.as_deref(),
         match kind {
             TaxonomyKind::Genres => q.numeric_ids(),
@@ -457,7 +455,7 @@ async fn visible_taxonomy_value(
     if resolved.force_empty {
         return Err(AppError::MissingObject);
     }
-    let found = emby_db::repo::taxonomy::find_visible_value_scoped(
+    let found = emby_db::repo::taxonomy::find_visible_value_scoped_with_policy(
         &state.db,
         kind,
         &resolved.access.visible_library_ids,
@@ -466,9 +464,7 @@ async fn visible_taxonomy_value(
         resolved.parent_id,
         q.recursive.unwrap_or(true),
         requested_name,
-        resolved.access.parental_rating_limit,
-        resolved.access.policy_tags(),
-        resolved.access.policy_inclusive(),
+        resolved.access.visibility_policy(),
         resolved.scoped_entity_ids.as_deref(),
     )
     .await?
@@ -577,7 +573,7 @@ async fn person_taxonomy_page_for_query(
     let person_ids = q.numeric_ids();
     if let Some(is_favorite) = favorite {
         // Favorites are identity-based and user-specific. Never cache them
-        // as a shared, name-deduplicated taxonomy page.
+        // as a shared directory page.
         let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
         let filter = emby_db::repo::people::PeopleFavoriteFilter {
             person_ids,
@@ -606,16 +602,42 @@ async fn person_taxonomy_page_for_query(
         .await?);
     }
     let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
-    let page = emby_db::repo::taxonomy::list_person_page_scoped(
+    if include_total
+        && limit < i64::MAX
+        && person_ids.include.is_none()
+        && person_ids.exclude.is_empty()
+        && resolved.access.block_unrated.is_empty()
+        && emby_db::repo::taxonomy::can_use_fast_person_taxonomy(
+            VIDEO_ITEM_TYPES,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
+            resolved.access.parental_rating_limit,
+            resolved.access.policy_tags(),
+            resolved.scoped_entity_ids.as_deref(),
+            search,
+        )
+    {
+        let page = state
+            .media_cache
+            .person_directory_page(
+                &state.db,
+                &resolved.access.visible_library_ids,
+                descending,
+                start,
+                limit,
+                fields,
+            )
+            .await?;
+        return Ok((page.items, page.total_count));
+    }
+    let page = emby_db::repo::taxonomy::list_person_page_scoped_with_policy(
         &state.db,
         VIDEO_ITEM_TYPES,
         &resolved.access.visible_library_ids,
         resolved.include_types.as_deref(),
         resolved.parent_id,
         recursive,
-        resolved.access.parental_rating_limit,
-        resolved.access.policy_tags(),
-        resolved.access.policy_inclusive(),
+        resolved.access.visibility_policy(),
         resolved.scoped_entity_ids.as_deref(),
         search,
         enable_chinese_search,
@@ -820,15 +842,13 @@ pub async fn list_official_ratings(
     if resolved.force_empty {
         return Ok(empty_items_value());
     }
-    let rows = emby_db::repo::taxonomy::list_official_ratings_scoped(
+    let rows = emby_db::repo::taxonomy::list_official_ratings_scoped_with_policy(
         &state.db,
         &resolved.access.visible_library_ids,
         resolved.include_types.as_deref(),
         resolved.parent_id,
         q.recursive.unwrap_or(true),
-        resolved.access.parental_rating_limit,
-        resolved.access.policy_tags(),
-        resolved.access.policy_inclusive(),
+        resolved.access.visibility_policy(),
         resolved.scoped_entity_ids.as_deref(),
     )
     .await?;
@@ -863,7 +883,7 @@ pub async fn list_tag_dictionary(
     if resolved.force_empty {
         return Ok(empty_items_value());
     }
-    let values = emby_db::repo::taxonomy::list_dictionary_values_scoped(
+    let values = emby_db::repo::taxonomy::list_dictionary_values_scoped_with_policy(
         &state.db,
         kind,
         VIDEO_ITEM_TYPES,
@@ -871,9 +891,7 @@ pub async fn list_tag_dictionary(
         resolved.include_types.as_deref(),
         resolved.parent_id,
         q.recursive.unwrap_or(true),
-        resolved.access.parental_rating_limit,
-        resolved.access.policy_tags(),
-        resolved.access.policy_inclusive(),
+        resolved.access.visibility_policy(),
         resolved.scoped_entity_ids.as_deref(),
     )
     .await?;

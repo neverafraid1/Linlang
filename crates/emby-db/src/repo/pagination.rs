@@ -8,7 +8,7 @@
 //! eligibility, and non-media list routes never drift apart.
 
 /// Result of a paginated query.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PagedResult<T> {
     pub items: Vec<T>,
     pub total_count: i64,

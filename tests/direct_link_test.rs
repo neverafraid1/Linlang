@@ -804,6 +804,8 @@ async fn stream_limit_covers_hls_reuse_segments_and_progressive_transcoding() {
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL test database"]
 async fn local_strm_uses_mounted_target_for_redirect_start_progress_and_stop() {
+    use emby_api::access::{MediaSourceProjection, require_media_source_with_permissions};
+
     with_app(|f| async move {
         f.enable().await;
         f.enable_prefetch().await;
@@ -817,8 +819,42 @@ async fn local_strm_uses_mounted_target_for_redirect_start_progress_and_stop() {
         movie.path = Some(wrapper.clone());
         movie.strm_target = Some(target.clone());
         movie.run_time_ticks = Some(1_000_000);
+        movie.media_sources = json!([{"Id":"mounted-source","Path":target}]);
+        movie.media_streams = json!([{"Index":0,"Type":"Video","Codec":"h264"}]);
         let id = items::insert(&f.pool, &movie).await.unwrap();
-        let path = format!("/Videos/{id}/stream?static=true&PlaySessionId=mounted");
+        // Source aliases still participate in the lookup when file delivery
+        // omits the two track documents from the result.
+        for (projection, tracks) in [
+            (MediaSourceProjection::File, false),
+            (MediaSourceProjection::Tracks, true),
+        ] {
+            let (row, _) = require_media_source_with_permissions(
+                f.app.state.catalog_access(),
+                f.viewer_id,
+                id,
+                Some("mounted-source"),
+                projection,
+            )
+            .await
+            .unwrap();
+            assert_eq!(row.play_path(), Some(target.as_str()));
+            assert_eq!(
+                row.media_sources.as_array().unwrap().len(),
+                usize::from(tracks)
+            );
+            assert_eq!(
+                row.media_streams.as_array().unwrap().len(),
+                usize::from(tracks)
+            );
+        }
+        let path = format!(
+            "/Videos/{id}/stream?static=true&PlaySessionId=mounted&MediaSourceId=mounted-source"
+        );
+        let range = f
+            .request(Method::GET, &path, &f.viewer, LAN)
+            .header(header::RANGE, "bytes=2-5");
+        let response = send(range, StatusCode::PARTIAL_CONTENT).await;
+        assert_eq!(response.bytes().await.unwrap().as_ref(), &MEDIA[2..=5]);
         assert_redirect(f.request(Method::GET, &path, &f.viewer, WAN)).await;
         let call = f.resolver.call(0);
         assert_eq!(call.body["path"], target);

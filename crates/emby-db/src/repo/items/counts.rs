@@ -27,8 +27,34 @@ pub async fn count_by_type_for_user_in_libraries(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> DbResult<Vec<(String, i64)>> {
+    count_by_type_for_user_in_libraries_with_policy(
+        pool,
+        library_id,
+        library_ids,
+        user_id,
+        is_favorite,
+        VisibilityPolicy {
+            parental_rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+    )
+    .await
+}
+
+/// Policy-aware variant of [`count_by_type_for_user_in_libraries`] enforcing
+/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+pub async fn count_by_type_for_user_in_libraries_with_policy(
+    pool: &PgPool,
+    library_id: Option<i64>,
+    library_ids: Option<&[i64]>,
+    user_id: Option<Uuid>,
+    is_favorite: Option<bool>,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<(String, i64)>> {
     if (is_favorite == Some(true) && user_id.is_none())
-        || parental_rating_limit.is_some_and(|limit| limit < 0)
+        || policy.parental_rating_limit.is_some_and(|limit| limit < 0)
         || library_ids.is_some_and(<[i64]>::is_empty)
     {
         return Ok(Vec::new());
@@ -36,16 +62,7 @@ pub async fn count_by_type_for_user_in_libraries(
 
     let favorite = user_id.zip(is_favorite);
     let db = orm_db(pool);
-    let query = live_counts(
-        library_id,
-        library_ids,
-        favorite,
-        VisibilityPolicy {
-            parental_rating_limit,
-            blocked_tags: policy_tags,
-            tag_blocking_mode_inclusive: policy_inclusive,
-        },
-    );
+    let query = live_counts(library_id, library_ids, favorite, policy);
     fetch_values(&db, &query).await
 }
 

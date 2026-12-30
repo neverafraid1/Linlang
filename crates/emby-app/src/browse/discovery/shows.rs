@@ -81,19 +81,17 @@ pub async fn get_next_up(
     {
         return Ok(empty_items_value());
     }
-    let rating_limit = access.parental_rating_limit;
-    let tag_policy = access.tag_visibility_policy.as_ref();
+    let policy = access.visibility_policy();
     let options = q.list_options(ItemProjection::Suggestions, false);
     let fields = options.media_fields(None);
     let (next_up_rows, total) = match selected_series_id {
         Some(series_id) => {
-            next_up_episode_rows_projected(
+            next_up_episode_rows_with_policy(
                 pool,
                 user_id,
                 &effective_library_ids,
-                tag_policy,
                 series_id,
-                rating_limit,
+                policy,
                 start,
                 limit,
                 q.enable_total_record_count != Some(false),
@@ -102,13 +100,12 @@ pub async fn get_next_up(
             .await?
         }
         None => {
-            next_up_global_scoped_episode_rows_projected(
+            next_up_global_scoped_episode_rows_with_policy(
                 pool,
                 user_id,
                 &effective_library_ids,
                 allowed_series_ids.as_deref(),
-                tag_policy,
-                rating_limit,
+                policy,
                 start,
                 limit,
                 q.enable_total_record_count != Some(false),

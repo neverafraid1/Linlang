@@ -37,13 +37,12 @@ fn issue(kind: Kind, id: impl ToString, name: &str, message: &str) -> Item {
 impl Configuration {
     pub async fn system_health(&self) -> SystemHealthReport {
         let cfg = &self.config;
-        let (db, tasks, rules, mounts, directories, cache, tmdb, ffmpeg, ffprobe) = tokio::join!(
+        let (db, tasks, rules, mounts, directories, tmdb, ffmpeg, ffprobe) = tokio::join!(
             emby_db::pool::ping(&self.db),
             check_tasks(&self.db),
             check_rules(&self.db),
             check_mounts(&self.db),
             check_directories(cfg),
-            self.check_cache(),
             self.check_tmdb(),
             check_tool(&cfg.ffmpeg_path, "ffmpeg"),
             check_tool(&cfg.ffprobe_path, "ffprobe"),
@@ -61,31 +60,8 @@ impl Configuration {
         items.extend(rules);
         items.extend(mounts);
         items.extend(directories);
-        items.extend([database, cache, tmdb, ffmpeg, ffprobe]);
+        items.extend([database, tmdb, ffmpeg, ffprobe]);
         SystemHealthReport { items }
-    }
-
-    async fn check_cache(&self) -> Item {
-        let Some(cache) = &self.redis else {
-            return match self.config.redis_url.as_deref().map(str::trim) {
-                None | Some("") => item(Kind::Cache, Skipped, "Redis", "未配置共享缓存"),
-                Some(_) => item(
-                    Kind::Cache,
-                    Error,
-                    "Redis",
-                    "已配置共享缓存，但服务未建立连接",
-                ),
-            };
-        };
-        match cache.ping().await {
-            Ok(()) => item(Kind::Cache, HealthStatus::Ok, "Redis", "共享缓存连接正常"),
-            Err(_) => item(
-                Kind::Cache,
-                Error,
-                "Redis",
-                "共享缓存未响应，请检查 Redis 连接",
-            ),
-        }
     }
 
     async fn check_tmdb(&self) -> Item {

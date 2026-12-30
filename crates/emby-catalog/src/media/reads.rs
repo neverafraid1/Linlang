@@ -1,7 +1,9 @@
-use super::{MediaReadCache, flights::Claim};
+use super::{LocalItemDetailCacheValue, MediaReadCache, PersonPage, flights::Claim};
+use crate::detail::SharedDetail;
 use bytes::Bytes;
 use emby_db::{DbError, DbResult};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Business failures shared by concurrent reads. Keep the original driver or
@@ -40,21 +42,54 @@ impl From<MediaReadFailure> for DbError {
 }
 
 impl MediaReadCache {
-    /// Only default, viewer-independent detail metadata may reach Redis.
-    pub(crate) async fn shared_detail_bytes(
+    /// Readers of the same directory page can share one SQL snapshot. Do not
+    /// retain the result: profile edits and credits can change between requests.
+    pub async fn person_directory_page(
+        &self,
+        pool: &emby_db::PgPool,
+        libraries: &[i64],
+        descending: bool,
+        start: i64,
+        limit: i64,
+        fields: emby_db::repo::people::PersonListFields,
+    ) -> DbResult<PersonPage> {
+        let mut scope = libraries.to_vec();
+        scope.sort_unstable();
+        scope.dedup();
+        let owner = loop {
+            let epoch = self.catalog_media_cache_epoch();
+            let key = format!("{epoch}:{scope:?}:{descending}:{start}:{limit}:{fields:?}");
+            match self.person_pages.claim(key) {
+                Claim::Load(owner) => break owner,
+                Claim::Wait(wait) => {
+                    if let Some(result) = wait.result().await {
+                        return Ok(Arc::unwrap_or_clone(result?));
+                    }
+                }
+            }
+        };
+        let result = emby_db::repo::taxonomy::list_person_page_fast(
+            pool, &scope, descending, start, limit, fields,
+        )
+        .await
+        .map(Arc::new);
+        owner.publish(result.as_ref().map(Arc::clone).map_err(Into::into));
+        result.map(Arc::unwrap_or_clone)
+    }
+
+    /// Single-flight, observer-independent typed shared detail lookup.
+    pub(crate) async fn shared_detail(
         &self,
         id: i64,
         epoch: u64,
-        validate: impl Fn(&[u8]) -> bool,
-        load: impl Future<Output = DbResult<Bytes>>,
-    ) -> DbResult<(Bytes, bool)> {
+        load: impl Future<Output = DbResult<Arc<SharedDetail>>>,
+    ) -> DbResult<(Arc<SharedDetail>, bool)> {
         use crate::detail::{ITEM_DETAIL_SHARED_CACHE_TTL as ttl, shared_item_detail_cache_key};
-        let key = shared_item_detail_cache_key(id);
-        if let Some(bytes) = self.cached_item_detail_response_locally(&key) {
-            return Ok((bytes, true));
+        if let Some(detail) = self.cached_shared_detail(id) {
+            return Ok((detail, true));
         }
         let owner = loop {
-            match self.details.claim(format!("{epoch}:{id}")) {
+            match self.shared_details.claim(format!("{epoch}:{id}")) {
                 Claim::Load(owner) => break owner,
                 Claim::Wait(wait) => {
                     // The owner was cancelled. Claim again only when no result
@@ -66,52 +101,28 @@ impl MediaReadCache {
                 }
             }
         };
-        let local = self.cached_item_detail_response_locally(&key);
-        let remote = if local.is_none() {
-            self.readable_detail(id, epoch)
-        } else {
-            None
+        if let Some(detail) = self.cached_shared_detail(id) {
+            owner.publish(Ok(Arc::clone(&detail)));
+            return Ok((detail, true));
+        }
+        let detail = match load.await {
+            Ok(detail) => detail,
+            Err(err) => {
+                owner.publish(Err((&err).into()));
+                return Err(err);
+            }
         };
-        let cached = match &remote {
-            Some((store, remote_key)) => store.get_encoded_json(remote_key).await.filter(|value| {
-                let valid = validate(value);
-                if !valid {
-                    tracing::warn!(id, "Discarding mismatched or malformed shared media");
-                }
-                valid
-            }),
-            None => local,
-        };
-        let hit = cached.is_some();
-        let bytes = match cached {
-            Some(value) => value,
-            None => match load.await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    owner.publish(Err((&err).into()));
-                    return Err(err);
-                }
-            },
-        };
-        if self.admits(bytes.len()) {
+        if self.admits(detail.estimated_bytes) {
             self.insert_local_item_detail_cache(
-                key,
-                super::LocalItemDetailCacheValue::Encoded(bytes.clone()),
+                shared_item_detail_cache_key(id),
+                LocalItemDetailCacheValue::SharedDetail(Arc::clone(&detail)),
                 ttl,
                 Some(epoch),
                 None,
             );
-            if !hit && let Some((store, remote_key)) = remote {
-                let fill = emby_core::concurrency::lock_unpoisoned(&self.transitions).admit_fill();
-                if let Some(_ticket) = fill
-                    && self.media_read_cache_epoch() == epoch
-                {
-                    store.set_encoded(&remote_key, &bytes, ttl).await;
-                }
-            }
         }
-        owner.publish(Ok(bytes.clone()));
-        Ok((bytes, hit))
+        owner.publish(Ok(Arc::clone(&detail)));
+        Ok((detail, false))
     }
 
     pub async fn user_media_bytes<E>(
@@ -133,7 +144,7 @@ impl MediaReadCache {
         }
         let owner = loop {
             match self
-                .details
+                .responses
                 .claim(format!("response:{}:{}:{local_key}", epoch.0, epoch.1))
             {
                 Claim::Load(owner) => break owner,
@@ -176,28 +187,37 @@ impl MediaReadCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CatalogCacheError, CatalogCacheStore};
-    use emby_core::concurrency::lock_unpoisoned;
     use std::{
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Waker},
     };
     use tokio::sync::Notify;
 
+    fn sample_detail(id: i64, bytes: usize) -> Arc<SharedDetail> {
+        Arc::new(SharedDetail {
+            item_id: id,
+            entity_id: id * 10,
+            library_id: 10,
+            content_id: id * 100,
+            item_type: "Movie".into(),
+            retry_probe: false,
+            sibling_version_ids: vec![id],
+            dto: Default::default(),
+            estimated_bytes: bytes,
+        })
+    }
+
     #[tokio::test]
     async fn one_load_for_a_hundred_viewers_even_when_the_payload_is_too_large() -> DbResult<()> {
-        let mut cache = MediaReadCache::new(None);
+        let mut cache = MediaReadCache::new();
         cache.set_byte_limits(8, 2);
         let loads = AtomicUsize::new(0);
         let release = Notify::new();
         let read = || {
-            cache.shared_detail_bytes(1, 0, |_| true, async {
+            cache.shared_detail(1, 0, async {
                 loads.fetch_add(1, Ordering::Relaxed);
                 release.notified().await;
-                Ok(Bytes::from_static(b"movie"))
+                Ok(sample_detail(1, 64))
             })
         };
         let mut requests: Vec<_> = (0..100).map(|_| Box::pin(read())).collect();
@@ -212,27 +232,22 @@ mod tests {
         assert_eq!(loads.load(Ordering::Relaxed), 1);
         release.notify_one();
         for request in requests {
-            assert_eq!(request.await?.0.as_ref(), b"movie");
+            assert_eq!(request.await?.0.item_id, 1);
         }
-        assert!(
-            cache
-                .cached_item_detail_response_locally("item-detail:shared:1")
-                .is_none()
-        );
+        assert!(cache.cached_shared_detail(1).is_none());
         Ok(())
     }
 
     #[tokio::test]
     async fn failed_read_releases_followers_and_allows_new_load() -> DbResult<()> {
-        let cache = MediaReadCache::new(None);
+        let cache = MediaReadCache::new();
         let release = Notify::new();
-        let mut first = std::pin::pin!(cache.shared_detail_bytes(7, 0, |_| true, async {
+        let mut first = std::pin::pin!(cache.shared_detail(7, 0, async {
             release.notified().await;
             Err(emby_db::DbError::InternalError("failed".into()))
         }));
-        let mut other = std::pin::pin!(
-            cache.shared_detail_bytes(7, 0, |_| true, async { panic!("duplicate load") })
-        );
+        let mut other =
+            std::pin::pin!(cache.shared_detail(7, 0, async { panic!("duplicate load") }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(first.as_mut().poll(&mut cx).is_pending());
         assert!(other.as_mut().poll(&mut cx).is_pending());
@@ -240,15 +255,15 @@ mod tests {
         assert!(first.await.is_err());
         assert!(other.await.is_err());
         let fresh = cache
-            .shared_detail_bytes(7, 0, |_| true, async { Ok(Bytes::from_static(b"fresh")) })
+            .shared_detail(7, 0, async { Ok(sample_detail(7, 64)) })
             .await?;
-        assert_eq!(fresh.0.as_ref(), b"fresh");
+        assert_eq!(fresh.0.item_id, 7);
         Ok(())
     }
 
     #[tokio::test]
     async fn dropped_owner_hands_off_the_uncached_response() -> DbResult<()> {
-        let mut cache = MediaReadCache::new(None);
+        let mut cache = MediaReadCache::new();
         cache.set_byte_limits(4, 2);
         let read = |first: bool| {
             cache.user_media_bytes(
@@ -281,84 +296,9 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Default)]
-    struct DelayedStore {
-        written: Mutex<Vec<String>>,
-        release: Notify,
-        deleted: Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl CatalogCacheStore for DelayedStore {
-        async fn get_encoded_json(&self, _: &str) -> Option<Bytes> {
-            None
-        }
-        async fn set_encoded(&self, key: &str, _: &[u8], _: Duration) {
-            self.release.notified().await;
-            lock_unpoisoned(&self.written).push(key.into());
-        }
-        async fn unlink_many(&self, keys: &[String]) -> Result<(), CatalogCacheError> {
-            lock_unpoisoned(&self.deleted).extend_from_slice(keys);
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn probe_waits_for_earlier_shared_writes_and_cancellation_isolates_old_keys()
-    -> DbResult<()> {
-        let store = Arc::new(DelayedStore::default());
-        let cache = MediaReadCache::new(Some(store.clone()));
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut fill = std::pin::pin!(
-            cache.shared_detail_bytes(7, 0, |_| true, async { Ok(Bytes::from_static(b"old")) })
-        );
-        assert!(fill.as_mut().poll(&mut cx).is_pending());
-        {
-            let mut cancelled = std::pin::pin!(cache.invalidate_media_versions(&[7]));
-            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
-        }
-        assert_ne!(cache.remote_detail_key(7), "detail:0:7");
-        assert_eq!(cache.catalog_media_cache_epoch(), 0);
-        let mut purge = std::pin::pin!(cache.invalidate_media_versions(&[7, 8]));
-        assert!(purge.as_mut().poll(&mut cx).is_pending());
-        assert!(lock_unpoisoned(&store.deleted).is_empty());
-        store.release.notify_one();
-        fill.await?;
-        purge.await;
-        assert_eq!(lock_unpoisoned(&store.written).as_slice(), ["detail:0:7"]);
-        assert_eq!(
-            lock_unpoisoned(&store.deleted).as_slice(),
-            ["detail:1:7", "detail:1:8"]
-        );
-        assert!(
-            cache
-                .cached_item_detail_response_locally("item-detail:shared:7")
-                .is_none()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn revocation_does_not_admit_old_keys_before_or_after_cancellation() {
-        let cache = MediaReadCache::new(Some(Arc::new(DelayedStore::default())));
-        let remote = |epoch| cache.readable_detail(9, epoch).map(|(_, key)| key);
-        assert_eq!(remote(0).as_deref(), Some("detail:0:9"));
-        let _fill = lock_unpoisoned(&cache.transitions).admit_fill();
-        {
-            let mut purge = std::pin::pin!(cache.invalidate_media_versions(&[9]));
-            let mut cx = Context::from_waker(Waker::noop());
-            assert!(purge.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(cache.media_read_cache_epoch(), 1);
-            assert_eq!(remote(1), None);
-        }
-        // Cancellation rotated Redis without changing the new local epoch.
-        assert_eq!(remote(0), None);
-        assert_eq!(remote(1).as_deref(), Some("detail:1:9"));
-    }
-
     #[test]
     fn bytes_are_counted_on_replace_evict_and_clear() {
-        let mut cache = MediaReadCache::new(None);
+        let mut cache = MediaReadCache::new();
         cache.set_byte_limits(7, 5);
         let put = |key: &str, value: &'static [u8], ttl| {
             cache.cache_item_detail_response_locally(

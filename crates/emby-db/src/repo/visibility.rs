@@ -1,23 +1,173 @@
 //! Leaf visibility & parental-rating filter builders shared across `emby-db`
 //! repositories without upward dependencies on `repo::items`.
 
-/// Per-user visibility policy (`MaxParentalRating` + `BlockedTags`) enforced
-/// consistently across items, people, taxonomy, TV folder counts, scrobble
-/// sync, and library root counts.
+/// Bitset of Emby `UnratedItem` categories blocked by `UserPolicy.BlockUnratedItems`.
+///
+/// Kept as a compact `Copy` bitmask so `VisibilityPolicy` needs no heap allocation
+/// and emits static SQL predicates without shifting positional `$N` parameters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct BlockedUnratedItems(u16);
+
+impl BlockedUnratedItems {
+    pub const NONE: Self = Self(0);
+    pub const MOVIE: Self = Self(1 << 0);
+    pub const TRAILER: Self = Self(1 << 1);
+    pub const SERIES: Self = Self(1 << 2);
+    pub const MUSIC: Self = Self(1 << 3);
+    pub const GAME: Self = Self(1 << 4);
+    pub const BOOK: Self = Self(1 << 5);
+    pub const LIVE_TV_CHANNEL: Self = Self(1 << 6);
+    pub const LIVE_TV_PROGRAM: Self = Self(1 << 7);
+    pub const CHANNEL_CONTENT: Self = Self(1 << 8);
+    pub const OTHER: Self = Self(1 << 9);
+    pub const ALL: Self = Self((1 << 10) - 1);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn from_emby_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "movie" => Some(Self::MOVIE),
+            "trailer" => Some(Self::TRAILER),
+            "series" => Some(Self::SERIES),
+            "music" => Some(Self::MUSIC),
+            "game" => Some(Self::GAME),
+            "book" => Some(Self::BOOK),
+            "livetvchannel" => Some(Self::LIVE_TV_CHANNEL),
+            "livetvprogram" => Some(Self::LIVE_TV_PROGRAM),
+            "channelcontent" => Some(Self::CHANNEL_CONTENT),
+            "other" => Some(Self::OTHER),
+            _ => None,
+        }
+    }
+
+    pub fn blocks_item_type(self, item_type: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if self.0 == Self::ALL.0 {
+            return true;
+        }
+        match item_type.trim().to_ascii_lowercase().as_str() {
+            "movie" => self.contains(Self::MOVIE),
+            "trailer" => self.contains(Self::TRAILER),
+            "series" | "season" | "episode" => self.contains(Self::SERIES),
+            "audio" | "musicvideo" | "musicalbum" | "musicartist" => self.contains(Self::MUSIC),
+            "game" => self.contains(Self::GAME),
+            "book" => self.contains(Self::BOOK),
+            "livetvchannel" => self.contains(Self::LIVE_TV_CHANNEL),
+            "livetvprogram" => self.contains(Self::LIVE_TV_PROGRAM),
+            "channelcontent" => self.contains(Self::CHANNEL_CONTENT),
+            _ => self.contains(Self::OTHER),
+        }
+    }
+
+    pub(crate) fn sql_predicate(self, alias: &str) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let effective = inherited_official_rating_sql(alias);
+        if self.0 == Self::ALL.0 {
+            return Some(format!("(({effective}) IS NOT NULL)"));
+        }
+        const CATEGORY_TYPES: &[(BlockedUnratedItems, &[&str])] = &[
+            (BlockedUnratedItems::MOVIE, &["'Movie'"]),
+            (BlockedUnratedItems::TRAILER, &["'Trailer'"]),
+            (
+                BlockedUnratedItems::SERIES,
+                &["'Series'", "'Season'", "'Episode'"],
+            ),
+            (
+                BlockedUnratedItems::MUSIC,
+                &["'Audio'", "'MusicVideo'", "'MusicAlbum'", "'MusicArtist'"],
+            ),
+            (BlockedUnratedItems::GAME, &["'Game'"]),
+            (BlockedUnratedItems::BOOK, &["'Book'"]),
+            (BlockedUnratedItems::LIVE_TV_CHANNEL, &["'LiveTvChannel'"]),
+            (BlockedUnratedItems::LIVE_TV_PROGRAM, &["'LiveTvProgram'"]),
+            (BlockedUnratedItems::CHANNEL_CONTENT, &["'ChannelContent'"]),
+        ];
+        if !self.contains(Self::OTHER) {
+            let mut blocked = Vec::new();
+            for &(flag, types) in CATEGORY_TYPES {
+                if self.contains(flag) {
+                    blocked.extend_from_slice(types);
+                }
+            }
+            if blocked.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "NOT ({alias}.type IN ({}) AND ({effective}) IS NULL)",
+                blocked.join(", ")
+            ))
+        } else {
+            let mut allowed = Vec::new();
+            for &(flag, types) in CATEGORY_TYPES {
+                if !self.contains(flag) {
+                    allowed.extend_from_slice(types);
+                }
+            }
+            if allowed.is_empty() {
+                Some(format!("(({effective}) IS NOT NULL)"))
+            } else {
+                Some(format!(
+                    "({alias}.type IN ({}) OR ({effective}) IS NOT NULL)",
+                    allowed.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// Per-user visibility policy (`MaxParentalRating` + `BlockedTags` + `BlockUnratedItems`)
+/// enforced consistently across items, people, taxonomy, TV folder counts,
+/// scrobble sync, and library root counts.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VisibilityPolicy<'a> {
     pub parental_rating_limit: Option<i32>,
     pub blocked_tags: Option<&'a [String]>,
     pub tag_blocking_mode_inclusive: bool,
+    pub block_unrated: BlockedUnratedItems,
 }
 
 impl VisibilityPolicy<'_> {
     pub fn is_restricted(self) -> bool {
         self.parental_rating_limit.is_some()
+            || !self.block_unrated.is_empty()
             || self
                 .blocked_tags
                 .is_some_and(|tags| tags.iter().any(|tag| !tag.trim().is_empty()))
     }
+}
+
+/// Normalizes an `official_rating` value by treating blank/whitespace-only
+/// strings identically to `None` so empty ratings never short-circuit parent
+/// series inheritance.
+pub fn non_empty_official_rating(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Resolves an item's effective official rating using its own non-blank rating
+/// first and falling back to its containing series rating.
+pub fn effective_official_rating<'a>(
+    own: Option<&'a str>,
+    inherited: Option<&'a str>,
+) -> Option<&'a str> {
+    non_empty_official_rating(own).or_else(|| non_empty_official_rating(inherited))
 }
 
 /// Normalizes user policy tags (`BlockedTags`) to match
@@ -54,18 +204,11 @@ END
 "#;
 
 /// Builds the SQL used for Emby's inherited official-rating check. Seasons and
-/// episodes commonly have no own rating, so Emby falls back to their series
-/// rating before applying the user's browse limit.
+/// episodes commonly have no own rating (or a blank rating), so Emby falls back
+/// to their series rating before applying the user's browse limit.
 pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
-    let effective_rating = format!(
-        "COALESCE({item_alias}.official_rating, (SELECT series_entity.official_rating \
-         FROM media_entities series_entity WHERE series_entity.type = 'Series' \
-           AND series_entity.id = CASE {item_alias}.tv_parent_type \
-              WHEN 'Series' THEN {item_alias}.tv_parent_id \
-              WHEN 'Season' THEN (SELECT s.tv_parent_id FROM media_entities s WHERE s.id={item_alias}.tv_parent_id) END))"
-    );
-    // Preserve the NULL-only fallback used by direct item access. OFFSET 0
-    // prevents PostgreSQL from inlining the series lookup into every CASE arm.
+    let effective_rating = inherited_official_rating_sql(item_alias);
+    // OFFSET 0 prevents PostgreSQL from inlining the series lookup into every CASE arm.
     format!(
         "(SELECT {PARENTAL_RATING_VALUE_SQL} FROM \
          (SELECT {effective_rating} AS official_rating OFFSET 0) AS media_items)"
@@ -73,8 +216,7 @@ pub fn inherited_parental_rating_value_sql(item_alias: &str) -> String {
 }
 
 /// Return the item's own official rating, falling back to the containing
-/// series. Emby applies this inheritance to `HasParentalRating`, including
-/// seasons and episodes whose own metadata deliberately omits the rating.
+/// series. Blank ratings are normalized to NULL before inheritance.
 pub(crate) fn inherited_official_rating_sql(item_alias: &str) -> String {
     format!(
         "COALESCE(NULLIF(BTRIM({item_alias}.official_rating), ''), \
@@ -89,10 +231,9 @@ pub(crate) fn inherited_official_rating_sql(item_alias: &str) -> String {
 /// In-memory counterpart of [`PARENTAL_RATING_VALUE_SQL`] for routes that
 /// assemble a user-specific list outside `query_items`.
 pub fn parental_rating_value(official_rating: Option<&str>) -> i32 {
-    let value = official_rating.map(str::trim).unwrap_or("");
-    if value.is_empty() {
+    let Some(value) = non_empty_official_rating(official_rating) else {
         return 0;
-    }
+    };
 
     match value.to_ascii_uppercase().as_str() {
         "TV-Y" | "APPROVED" | "G" | "E" | "EC" | "TV-G" => 1,
@@ -124,7 +265,10 @@ pub fn matches_inherited_parental_rating_limit(
     inherited_rating: Option<&str>,
     limit: Option<i32>,
 ) -> bool {
-    matches_parental_rating_limit(official_rating.or(inherited_rating), limit)
+    matches_parental_rating_limit(
+        effective_official_rating(official_rating, inherited_rating),
+        limit,
+    )
 }
 
 // A tag-free item cannot intersect an exclusion list. Skip the JSON
@@ -166,9 +310,9 @@ fn tag_policy_filter_sql(
     }
 }
 
-/// Builds a parameterized SQL visibility predicate enforcing `MaxParentalRating`
-/// and `BlockedTags` (absent, inclusive, or exclusive) on a `media_entities`
-/// table alias.
+/// Builds a parameterized SQL visibility predicate enforcing `MaxParentalRating`,
+/// `BlockedTags` (absent, inclusive, or exclusive), and `BlockUnratedItems` on a
+/// `media_entities` table alias.
 pub(crate) fn policy_filter_sql(
     alias: &str,
     rating_param: &str,
@@ -176,12 +320,17 @@ pub(crate) fn policy_filter_sql(
     inclusive_param: &str,
     has_tags: bool,
     inclusive: bool,
+    block_unrated: BlockedUnratedItems,
 ) -> String {
     let rating_expression = inherited_parental_rating_value_sql(alias);
     let tag_filter = tag_policy_filter_sql(alias, tags_param, inclusive_param, has_tags, inclusive);
+    let unrated_suffix = block_unrated
+        .sql_predicate(alias)
+        .map(|pred| format!(" AND {pred}"))
+        .unwrap_or_default();
     format!(
         "({rating_param}::INTEGER IS NULL OR ({rating_param}::INTEGER >= 0 AND ({rating_expression}) <= {rating_param})) \
-         AND {tag_filter}"
+         AND {tag_filter}{unrated_suffix}"
     )
 }
 
@@ -191,6 +340,7 @@ pub(crate) fn positional_policy_filter(
     first_param: usize,
     tags: Option<&[String]>,
     inclusive: bool,
+    block_unrated: BlockedUnratedItems,
 ) -> (Option<Vec<String>>, String) {
     let tags = normalize_policy_tags(tags);
     let predicate = policy_filter_sql(
@@ -200,13 +350,15 @@ pub(crate) fn positional_policy_filter(
         &format!("${}", first_param + 2),
         tags.is_some(),
         inclusive,
+        block_unrated,
     );
     (tags, predicate)
 }
 
-/// Builds a composable SeaORM `Condition` enforcing `MaxParentalRating` and
+/// Builds a composable SeaORM `Condition` enforcing `MaxParentalRating`,
 /// `BlockedTags` (inclusive or exclusive, preserving the partial GIN predicate
-/// on `media_entities.tags`) for the given static SQL table/alias name.
+/// on `media_entities.tags`), and `BlockUnratedItems` for the given static SQL
+/// table/alias name.
 pub(crate) fn seaorm_visibility_condition(
     alias: &'static str,
     policy: VisibilityPolicy<'_>,
@@ -241,6 +393,9 @@ pub(crate) fn seaorm_visibility_condition(
             ));
         }
     }
+    if let Some(unrated_pred) = policy.block_unrated.sql_predicate(alias) {
+        cond = cond.add(Expr::cust(unrated_pred));
+    }
     cond
 }
 
@@ -252,10 +407,45 @@ mod tests {
     fn inherited_rating_uses_one_series_lookup_and_bounded_digits() {
         let sql = inherited_parental_rating_value_sql("media_items");
         assert_eq!(sql.matches("FROM media_entities series_entity").count(), 1);
+        assert!(sql.contains("NULLIF(BTRIM(media_items.official_rating), '')"));
         assert!(sql.contains("~ '^[0-9]{1,4}$'"));
         assert_eq!(parental_rating_value(Some(" 9999 ")), 9999);
         for invalid in ["00001", "999999999999999", "+1", "-5", "１２"] {
             assert_eq!(parental_rating_value(Some(invalid)), 1000);
         }
+        // Blank own rating must inherit parent series rating rather than short-circuiting to 0.
+        assert!(!matches_inherited_parental_rating_limit(
+            Some("  "),
+            Some("TV-MA"),
+            Some(7)
+        ));
+        assert!(matches_inherited_parental_rating_limit(
+            Some(""),
+            Some("TV-PG"),
+            Some(7)
+        ));
+    }
+
+    #[test]
+    fn blocked_unrated_items_match_in_memory_and_sql() {
+        let movie = BlockedUnratedItems::MOVIE;
+        assert!(movie.blocks_item_type("Movie"));
+        assert!(!movie.blocks_item_type("Episode"));
+        let sql = movie.sql_predicate("m").unwrap();
+        assert!(sql.contains("m.type IN ('Movie')"));
+        assert!(sql.contains("NULLIF(BTRIM(m.official_rating), '')"));
+
+        let series = BlockedUnratedItems::SERIES;
+        assert!(series.blocks_item_type("Series"));
+        assert!(series.blocks_item_type("Season"));
+        assert!(series.blocks_item_type("Episode"));
+        assert!(!series.blocks_item_type("Movie"));
+
+        let other = BlockedUnratedItems::OTHER;
+        assert!(other.blocks_item_type("Video"));
+        assert!(!other.blocks_item_type("Movie"));
+        let other_sql = other.sql_predicate("m").unwrap();
+        assert!(other_sql.contains("m.type IN ("));
+        assert!(other_sql.contains("IS NOT NULL"));
     }
 }

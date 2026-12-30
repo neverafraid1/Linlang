@@ -894,19 +894,14 @@ pub async fn get_item_counts(
     let visibility_user_id = user_id.unwrap_or(auth.user_id);
     let access = UserAccessContext::load(state.catalog_access(), visibility_user_id).await?;
     let visible_libraries = access.visible_library_ids.clone();
-    let rating_limit = access.parental_rating_limit;
-    let policy_tags = access.policy_tags();
-    let policy_inclusive = access.policy_inclusive();
     let admin_bypass = auth.is_admin && user_id.is_none();
-    let counts = emby_db::repo::items::count_by_type_for_user_in_libraries(
+    let counts = emby_db::repo::items::count_by_type_for_user_in_libraries_with_policy(
         &state.db,
         None,
         Some(&visible_libraries),
         user_id,
         q.is_favorite,
-        rating_limit,
-        policy_tags,
-        policy_inclusive,
+        access.visibility_policy(),
     )
     .await?;
     let mut result = ItemCounts::default();
@@ -968,16 +963,14 @@ pub async fn get_item_prefixes(
         ResolvedScope::Physical => {}
         ResolvedScope::Empty => return Ok(Value::Array(Vec::new())),
         ResolvedScope::Matched(vscope) => {
-            let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped(
+            let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped_with_policy(
                 pool,
                 &vscope.effective_library_ids,
                 Some(&vscope.allowed_lowercase_types),
                 None,
                 recursive,
                 use_pinyin_sort,
-                access.parental_rating_limit,
-                access.policy_tags(),
-                access.policy_inclusive(),
+                access.visibility_policy(),
                 Some(&vscope.matched_entity_ids),
             )
             .await?;
@@ -989,16 +982,15 @@ pub async fn get_item_prefixes(
             return Ok(Value::Array(items));
         }
     }
-    let rows = emby_db::repo::taxonomy::list_name_prefixes(
+    let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped_with_policy(
         pool,
         &access.visible_library_ids,
         include_types.as_deref(),
         parent_id,
         recursive,
         use_pinyin_sort,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
+        None,
     )
     .await?;
     let items: Vec<Value> = rows

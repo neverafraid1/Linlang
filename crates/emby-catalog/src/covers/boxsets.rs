@@ -1,4 +1,5 @@
 use super::*;
+use crate::user_policy::ParsedUserPolicy;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UniversalBoxsetScope {
@@ -9,20 +10,10 @@ pub(super) struct UniversalBoxsetScope {
     pub(super) inclusive_tag_allowlists: Vec<Vec<String>>,
 }
 
-fn policy_blocks_unrated_items(policy: &serde_json::Value) -> bool {
-    match policy.get("BlockUnratedItems") {
-        Some(serde_json::Value::Bool(flag)) => *flag,
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .any(|entry| !entry.trim().is_empty()),
-        _ => false,
-    }
-}
-
 /// Computes the universally safe visibility intersection across all active
 /// non-admin users for the single shared system `boxsets` library cover.
-/// Returns `None` if no libraries or ratings remain universally accessible.
+/// Returns `None` if no libraries or ratings remain universally accessible, or
+/// if any persisted active user policy is malformed (Fail-Closed).
 pub(super) fn compute_universal_boxset_scope(
     all_content_library_ids: &[i64],
     active_policies: &[serde_json::Value],
@@ -40,30 +31,23 @@ pub(super) fn compute_universal_boxset_scope(
         std::collections::BTreeSet::new();
     let mut inclusive_tag_allowlists: Vec<Vec<String>> = Vec::new();
 
-    for policy in active_policies {
-        let is_admin = policy
-            .get("IsAdministrator")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        if is_admin {
+    for raw in active_policies {
+        let Ok(policy) = ParsedUserPolicy::parse(raw) else {
+            return None;
+        };
+        if policy.is_administrator {
             continue;
         }
 
-        let enable_all = policy
-            .get("EnableAllFolders")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        if !enable_all {
-            let enabled: HashSet<_> = crate::access::policy_ids(policy, "EnabledFolders")
-                .into_iter()
-                .collect();
+        if !policy.enable_all_folders {
+            let enabled: HashSet<_> = policy.enabled_folders.iter().copied().collect();
             allowed.retain(|id| enabled.contains(id));
             if allowed.is_empty() {
                 return None;
             }
         }
 
-        if let Some(rating) = crate::access::policy_parental_rating_limit(policy) {
+        if let Some(rating) = policy.effective_parental_rating_limit() {
             if rating < 0 {
                 return None;
             }
@@ -73,11 +57,11 @@ pub(super) fn compute_universal_boxset_scope(
             });
         }
 
-        if policy_blocks_unrated_items(policy) {
+        if !policy.effective_block_unrated().is_empty() {
             exclude_unrated = true;
         }
 
-        if let Some(tags) = crate::access::extract_tag_visibility_policy(policy) {
+        if let Some(tags) = policy.effective_tag_visibility() {
             if tags.inclusive {
                 let mut allowed_tags = tags.tags;
                 allowed_tags.sort();

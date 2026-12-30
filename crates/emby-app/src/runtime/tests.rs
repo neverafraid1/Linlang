@@ -234,8 +234,6 @@ pub(crate) fn test_state() -> super::ServiceFactory {
     let config = emby_core::config::AppConfig {
         database_url: "postgres://postgres:postgres@127.0.0.1:1/unused".into(),
         database_max_connections: 2,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 8096,
         ffmpeg_path: std::path::PathBuf::from("ffmpeg"),
@@ -248,22 +246,31 @@ pub(crate) fn test_state() -> super::ServiceFactory {
         web_dir: None,
     };
     let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
-    super::ServiceFactory::new(pool, config, fs_tx, None).0
+    super::ServiceFactory::new(pool, config, fs_tx).0
 }
 
 #[tokio::test]
 async fn visible_library_ids_reject_fills_started_before_invalidation() {
+    use emby_catalog::UserAccessSnapshot;
+    use std::sync::Arc;
     let state = test_state();
     let reader = state.clone();
     let user_id = Uuid::nil();
-    let epoch = reader.authorization.visible_library_ids_epoch();
+    let epochs = reader.authorization.snapshot_epochs();
     state
         .library_admin()
         .invalidate_all_visible_library_ids()
         .await;
     reader
         .authorization
-        .cache_visible_library_ids_if_current(user_id, vec![10], epoch)
+        .cache_access_snapshot_if_current(
+            user_id,
+            Arc::new(UserAccessSnapshot {
+                policy: None,
+                visible_library_ids: Arc::from([10_i64]),
+            }),
+            epochs,
+        )
         .await;
     assert_eq!(
         state
@@ -273,10 +280,17 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
         None
     );
 
-    let current = reader.authorization.visible_library_ids_epoch();
+    let current = reader.authorization.snapshot_epochs();
     reader
         .authorization
-        .cache_visible_library_ids_if_current(user_id, vec![20], current)
+        .cache_access_snapshot_if_current(
+            user_id,
+            Arc::new(UserAccessSnapshot {
+                policy: None,
+                visible_library_ids: Arc::from([20_i64]),
+            }),
+            current,
+        )
         .await;
     assert_eq!(
         state
@@ -286,18 +300,25 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
         Some(vec![20])
     );
 
-    let before_user_policy_invalidation = reader.authorization.visible_library_ids_epoch();
+    let before_user_policy_invalidation = reader.authorization.snapshot_epochs();
     state
         .accounts()
         .invalidate_user_authorization_cache(user_id)
         .await;
     assert!(
-        reader.authorization.visible_library_ids_epoch() > before_user_policy_invalidation,
+        reader.authorization.visible_library_ids_epoch() > before_user_policy_invalidation.1,
         "per-user policy invalidation must advance visible_library_ids_epoch for active HLS checks"
     );
     reader
         .authorization
-        .cache_visible_library_ids_if_current(user_id, vec![30], before_user_policy_invalidation)
+        .cache_access_snapshot_if_current(
+            user_id,
+            Arc::new(UserAccessSnapshot {
+                policy: None,
+                visible_library_ids: Arc::from([30_i64]),
+            }),
+            before_user_policy_invalidation,
+        )
         .await;
     assert_eq!(
         state
@@ -312,7 +333,14 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     assert!(reader.authorization.global_cache_epoch() > before_global_invalidation);
     reader
         .authorization
-        .cache_visible_library_ids_if_current(user_id, vec![20], current)
+        .cache_access_snapshot_if_current(
+            user_id,
+            Arc::new(UserAccessSnapshot {
+                policy: None,
+                visible_library_ids: Arc::from([20_i64]),
+            }),
+            current,
+        )
         .await;
     assert_eq!(
         state
@@ -494,7 +522,7 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
     assert!(
         state
             .authorization
-            .cached_user_policy(user_b)
+            .cached_parsed_policy(user_b)
             .await
             .is_none()
     );
@@ -508,9 +536,12 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
             cur_auth_epoch,
         )
         .await;
-    assert_eq!(
-        state.authorization.cached_user_policy(user_b).await,
-        Some(serde_json::json!({"IsAdministrator": false}))
+    assert!(
+        state
+            .authorization
+            .cached_parsed_policy(user_b)
+            .await
+            .is_some_and(|policy| !policy.is_administrator)
     );
 
     // User-scoped local item-detail response fill rejects stale user_epoch

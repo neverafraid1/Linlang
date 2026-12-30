@@ -30,7 +30,10 @@ use crate::{
         apply_media_item_projection, decode_media_item_row, fetch_media_items_from_select,
         fetch_media_items_from_statement, media_item_select_list_sql,
     },
-    repo::{VisibilityPolicy, directory_like_pattern, seaorm_visibility_condition},
+    repo::{
+        VisibilityPolicy, directory_like_pattern,
+        visibility::{positional_policy_filter, seaorm_visibility_condition},
+    },
 };
 
 fn versions() -> SelectStatement {
@@ -283,6 +286,7 @@ pub async fn get_visible_ancestors_projected(
         3,
         policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
     );
     // arch-guard: allow-raw-sql(Recursive ancestor CTE tracks the visited version IDs and traversal depth)
     let stmt = Statement::from_sql_and_values(
@@ -883,6 +887,7 @@ query_result! {
         pub series_id: Option<i64>,
         pub season_id: Option<i64>,
         pub index_number: Option<i32>,
+        pub index_number_end: Option<i32>,
         pub parent_index_number: Option<i32>,
         pub production_year: Option<i32>,
         pub path: String,
@@ -930,6 +935,7 @@ pub async fn get_scanner_items_by_paths(
         .column((MediaEntities, Catalog::SeriesId))
         .column((MediaEntities, Catalog::SeasonId))
         .column((MediaEntities, EntCol::IndexNumber))
+        .column((MediaEntities, EntCol::IndexNumberEnd))
         .column((MediaEntities, Catalog::ParentIndexNumber))
         .column((MediaEntities, EntCol::ProductionYear))
         .column((MediaEntities, Catalog::ProviderIds))
@@ -1261,7 +1267,7 @@ async fn ordered_episode_ids(
 const EPISODE_ORDER: &str =
     "season_number NULLS LAST, index_number NULLS LAST, sort_name NULLS LAST, name, id";
 
-fn logical_episodes_sql(predicate: &'static str) -> String {
+fn logical_episodes_sql(predicate: &str) -> String {
     format!(
         r#"WITH logical_episodes AS (
                SELECT DISTINCT ON (scope.folder_id, entity.content_id)
@@ -1278,7 +1284,7 @@ fn logical_episodes_sql(predicate: &'static str) -> String {
     )
 }
 
-fn episode_groups_sql(predicate: &'static str) -> String {
+fn episode_groups_sql(predicate: &str) -> String {
     let episodes = logical_episodes_sql(predicate);
     format!(
         r#"{episodes}
@@ -1351,6 +1357,113 @@ pub async fn playlist_targets(
     Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
 }
 
+/// Policy-aware variant of [`playlist_targets`] that filters expanded TV folder
+/// episodes by library membership and visibility policy BEFORE `DISTINCT ON`
+/// picks one representative per logical episode `content_id`.
+pub async fn playlist_targets_with_policy(
+    pool: &PgPool,
+    ids: &[i64],
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<HashMap<i64, PlaylistTarget>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (normalized_tags, policy_filter) = positional_policy_filter(
+        "entity",
+        3,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
+    let predicate = format!(
+        "scope.folder_id IN (SELECT id FROM targets) AND entity.library_id = ANY($2) AND {policy_filter}"
+    );
+    let children = episode_groups_sql(&predicate);
+    // arch-guard: allow-raw-sql(Playlist expansion applies visibility policy before DISTINCT ON logical episode selection)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            r#"WITH targets AS (
+               SELECT version.id, media_items.type, media_items.library_id
+               FROM media_versions version JOIN catalog_entries media_items ON media_items.id = version.entity_id
+               WHERE version.id = ANY($1)
+           ), children AS ({children})
+           SELECT t.id, t.library_id,
+                  CASE WHEN t.type IN ('Series', 'Season')
+                       THEN COALESCE(c.episode_ids, ARRAY[]::bigint[])
+                       ELSE ARRAY[t.id] END AS item_ids
+           FROM targets t LEFT JOIN children c ON c.parent_id = t.id"#
+        ),
+        [
+            ids.to_vec().into(),
+            visible_library_ids.to_vec().into(),
+            policy.parental_rating_limit.into(),
+            normalized_tags.into(),
+            policy.tag_blocking_mode_inclusive.into(),
+        ],
+    );
+    let rows = fetch_all::<PlaylistTargetQueryRow>(&orm_db(pool), stmt).await?;
+    Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
+}
+
+/// Expands a virtual library's matched catalog entity IDs (Movies, Series, etc.)
+/// into the visible playable entity IDs eligible for Resume: directly matched
+/// non-folder items plus every visible playable Episode under matched Series or
+/// Seasons (including versionless intermediate seasons).
+pub async fn expand_playable_scope_entity_ids(
+    pool: &PgPool,
+    matched_entity_ids: &[i64],
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<i64>> {
+    if matched_entity_ids.is_empty() || visible_library_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut direct = Query::select();
+    direct
+        .column(("e", EntCol::Id))
+        .from_as(MediaEntities, "e")
+        .and_where(Expr::col(("e", EntCol::Id)).eq(PgFunc::any(matched_entity_ids.to_vec())))
+        .and_where(Expr::cust("e.type NOT IN ('Series', 'Season')"))
+        .and_where(Expr::col(("e", EntCol::PrimaryVersionId)).is_not_null())
+        .and_where(
+            Expr::col(("e", EntCol::LibraryId)).eq(PgFunc::any(visible_library_ids.to_vec())),
+        )
+        .cond_where(seaorm_visibility_condition("e", policy));
+
+    let seasons = Query::select()
+        .column(("sn", EntCol::Id))
+        .from_as(MediaEntities, "sn")
+        .and_where(Expr::cust("sn.type = 'Season'"))
+        .and_where(
+            Expr::col(("sn", EntCol::TvParentId)).eq(PgFunc::any(matched_entity_ids.to_vec())),
+        )
+        .take();
+
+    let mut episodes = Query::select();
+    episodes
+        .column(("ep", EntCol::Id))
+        .from_as(MediaEntities, "ep")
+        .and_where(Expr::cust("ep.type = 'Episode'"))
+        .and_where(Expr::col(("ep", EntCol::PrimaryVersionId)).is_not_null())
+        .and_where(
+            Expr::col(("ep", EntCol::LibraryId)).eq(PgFunc::any(visible_library_ids.to_vec())),
+        )
+        .cond_where(
+            Condition::any()
+                .add(
+                    Expr::col(("ep", EntCol::TvParentId))
+                        .eq(PgFunc::any(matched_entity_ids.to_vec())),
+                )
+                .add(Expr::col(("ep", EntCol::TvParentId)).in_subquery(seasons)),
+        )
+        .cond_where(seaorm_visibility_condition("ep", policy));
+
+    direct.union(sea_orm::sea_query::UnionType::Distinct, episodes);
+    fetch_values(&orm_db(pool), &direct).await
+}
+
 /// Find non-folder items of the same type sharing at least one genre with `item_id`,
 /// ordered by community rating and creation date.
 #[allow(clippy::too_many_arguments)]
@@ -1378,6 +1491,28 @@ pub async fn get_similar_items(
     .await
 }
 
+/// Read the persisted official rating of a canonical series entity directly by
+/// its internal `media_entities.id`, independent of whether the series has a
+/// public `primary_version_id`.
+pub async fn get_entity_official_rating(pool: &PgPool, entity_id: i64) -> DbResult<Option<String>> {
+    let query = Query::select()
+        .column(EntCol::OfficialRating)
+        .from(MediaEntities)
+        .and_where(EntCol::Id.eq(entity_id))
+        .and_where(EntCol::Type.eq("Series"))
+        .to_owned();
+    let row = orm_db(pool).query_one(&query).await.map_err(orm_err)?;
+    let rating: Option<String> = row
+        .map(|r| r.try_get("", "official_rating"))
+        .transpose()
+        .map_err(orm_err)?
+        .flatten();
+    Ok(rating
+        .as_deref()
+        .and_then(|value| crate::repo::non_empty_official_rating(Some(value)))
+        .map(str::to_owned))
+}
+
 /// Read only the requested payload columns for [`get_similar_items`].
 #[allow(clippy::too_many_arguments)]
 pub async fn get_similar_items_projected(
@@ -1391,12 +1526,47 @@ pub async fn get_similar_items_projected(
     limit: i64,
     fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
+    get_similar_items_with_policy(
+        pool,
+        item_id,
+        item_type,
+        visible_libraries,
+        VisibilityPolicy {
+            parental_rating_limit: rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+        limit,
+        fields,
+    )
+    .await
+}
+
+/// Policy-aware variant of [`get_similar_items_projected`], enforcing
+/// `MaxParentalRating`, `BlockedTags`, and `BlockUnratedItems`.
+pub async fn get_similar_items_with_policy(
+    pool: &PgPool,
+    item_id: i64,
+    item_type: &str,
+    visible_libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+    limit: i64,
+    fields: crate::repo::items::MediaItemFields,
+) -> DbResult<Vec<MediaItemRow>> {
     if visible_libraries.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
     let select_cols = media_item_select_list_sql("media_items", "version", fields);
-    let (normalized_tags, policy_filter) =
-        crate::repo::positional_policy_filter("media_items", 5, policy_tags, policy_inclusive);
+    let (normalized_tags, policy_filter) = crate::repo::positional_policy_filter(
+        "media_items",
+        5,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
+    let rating_limit = policy.parental_rating_limit;
+    let policy_inclusive = policy.tag_blocking_mode_inclusive;
     let partial_genres_guard = if matches!(item_type, "Movie" | "Series") {
         "AND media_items.type = ANY(ARRAY['Movie'::text, 'Series'::text]) \
          AND jsonb_typeof(media_items.genres) = 'array' \

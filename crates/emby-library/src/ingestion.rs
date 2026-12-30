@@ -326,6 +326,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 series_id: tv.series.id,
                 season_id: tv.season.id,
                 index_number: tv.episode.episode_number,
+                index_number_end: tv.episode.episode_number_end,
                 parent_index_number: tv.episode.season_number,
                 managed_extra_patch: tv_display_names(
                     &tv.series_display_name,
@@ -421,12 +422,14 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         let mut series_id = None;
         let mut season_id = None;
         let mut index_number = None;
+        let mut index_number_end = None;
         let mut parent_index_number = None;
         let (name, year, item_type, extra_data) = if let Some(tv) = tv {
             parent_id = Some(tv.season.id);
             series_id = Some(tv.series.id);
             season_id = Some(tv.season.id);
             index_number = tv.episode.episode_number;
+            index_number_end = tv.episode.episode_number_end;
             parent_index_number = tv.episode.season_number;
             (
                 tv.episode
@@ -459,6 +462,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             series_id,
             season_id,
             index_number,
+            index_number_end,
             parent_index_number,
             // path 始终存文件系统路径（strm 文件路径 / 普通媒体文件路径）
             // 用于去重检测和删除检测，保证与 scanned_paths 一致

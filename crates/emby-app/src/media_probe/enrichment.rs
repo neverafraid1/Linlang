@@ -49,11 +49,18 @@ impl PlaybackProbes {
         };
         let (checked, pending) = read_sidecars(self, &versions[range.clone()]).await;
         let affected: Arc<[i64]> = versions.iter().map(|v| v.id).collect();
+        let entity_ids: Vec<i64> = versions
+            .iter()
+            .map(|v| v.entity_id)
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
         if !pending.is_empty() {
             // Sidecar reads are cancellable. Once the first DB mutation starts,
             // the same owner must finish the batch and invalidate every sibling.
             let state = self.clone();
             let ids = affected.clone();
+            let entities = entity_ids.clone();
             let start = range.start;
             let (rows, hydrated) = self.jobs.run_owned(async move {
                 let mut hydrated = Vec::new();
@@ -68,7 +75,10 @@ impl PlaybackProbes {
                     }
                 }
                 if !hydrated.is_empty() {
-                    state.media_cache.invalidate_media_versions(&ids).await;
+                    state
+                        .media_cache
+                        .invalidate_media_entities_and_versions(&entities, &ids)
+                        .await;
                 }
                 Ok::<_, crate::AppError>((versions, hydrated))
             }).await?;
@@ -77,7 +87,7 @@ impl PlaybackProbes {
                 refresh_versions(self, &mut versions[range.clone()], &hydrated).await?;
             }
         }
-        queue_probes(self, &versions[range], checked, || affected);
+        queue_probes(self, &versions[range], checked);
         Ok(versions)
     }
 }
@@ -88,33 +98,15 @@ impl PlaybackProbes {
 /// on a cloud drive.
 impl emby_catalog::detail::MediaProbeQueue for PlaybackProbes {
     fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]) {
-        queue_probes(self, rows, Default::default(), || {
-            rows.iter().map(|row| row.id).collect()
-        });
+        queue_probes(self, rows, Default::default());
     }
 
     fn needs_probe(&self, row: &emby_db::models::MediaItemRow) -> bool {
         media_info_is_missing(row)
     }
 
-    fn retry_cached(&self, item_id: i64, sources: &[Value]) {
-        let mut ids = vec![item_id];
-        extend_cached_version_ids(&mut ids, sources);
-        spawn_probe(self, item_id, None, ids.into());
-    }
-}
-
-// A cache hit retries only the requested file, but its technical data also
-// appears in every sibling detail. ItemId was set from the physical version.
-fn extend_cached_version_ids(ids: &mut Vec<i64>, sources: &[Value]) {
-    if sources.len() > 1 {
-        ids.extend(
-            sources
-                .iter()
-                .filter_map(|source| source.get("ItemId")?.as_str()?.parse::<i64>().ok()),
-        );
-        ids.sort_unstable();
-        ids.dedup();
+    fn retry_cached(&self, _entity_id: i64, item_id: i64, _sibling_ids: &[i64]) {
+        spawn_probe(self, item_id, None);
     }
 }
 
@@ -124,10 +116,7 @@ fn queue_probes(
     state: &PlaybackProbes,
     rows: &[emby_db::models::MediaItemRow],
     mut checked: CheckedSidecars,
-    affected: impl FnOnce() -> Arc<[i64]>,
 ) {
-    // Avoid walking cached sources unless a probe is actually queued.
-    let affected = std::cell::LazyCell::new(affected);
     for row in rows {
         let item_id = row.id;
         if !media_info_is_missing(row) {
@@ -140,16 +129,11 @@ fn queue_probes(
                 target,
             ))
         });
-        spawn_probe(state, item_id, checked, Arc::clone(&affected));
+        spawn_probe(state, item_id, checked);
     }
 }
 
-fn spawn_probe(
-    state: &PlaybackProbes,
-    item_id: i64,
-    checked: Option<(i64, String, String)>,
-    affected_ids: Arc<[i64]>,
-) {
+fn spawn_probe(state: &PlaybackProbes, item_id: i64, checked: Option<(i64, String, String)>) {
     let Some(probe_claim) = state.pending.try_claim(item_id) else {
         return;
     };
@@ -158,13 +142,13 @@ fn spawn_probe(
     if let Err(error) = jobs.spawn_owned(async move {
         let _probe_claim = probe_claim;
         match probe_media_info_on_demand(&state, item_id, checked).await {
-            Ok(true) => {
+            Ok(Some(entity_id)) => {
                 state
                     .media_cache
-                    .invalidate_media_versions(&affected_ids)
+                    .invalidate_media_entities_and_versions(&[entity_id], &[item_id])
                     .await;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(item_id = %item_id, error = %error, "Background media probe failed")
             }
@@ -338,7 +322,7 @@ async fn probe_media_info_on_demand(
     state: &PlaybackProbes,
     item_id: i64,
     checked: Option<(i64, String, String)>,
-) -> AppResult<bool> {
+) -> AppResult<Option<i64>> {
     // PlaybackInfo is commonly requested more than once while a client opens
     // an item.  Serialize probes for this item, then re-read after waiting so
     // followers reuse the first request's persisted result instead of opening
@@ -353,14 +337,14 @@ async fn probe_media_info_on_demand(
     )
     .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if !media_info_is_missing(&current) {
-        return Ok(false);
+        return Ok(None);
     }
 
     let Some(source) = media_source_for_probe(&current).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (prefer_sidecar, persist_mode) = {
         let rt = state.runtime_config.read().await;
@@ -396,12 +380,14 @@ async fn probe_media_info_on_demand(
         })
         .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if !resolved.is_complete_for_playback() {
-        return Ok(false);
+        return Ok(None);
     }
-    persist_probe_result(state, &current, &resolved).await
+    Ok(persist_probe_result(state, &current, &resolved)
+        .await?
+        .then_some(current.entity_id))
 }
 
 #[test]
@@ -411,19 +397,4 @@ fn media_info_completeness_allows_remote_av_without_size() {
     assert!(!media_info_facts_are_complete(false, 1024, false));
     assert!(media_info_facts_are_complete(true, 0, true));
     assert!(!media_info_facts_are_complete(true, 0, false));
-}
-
-#[test]
-fn cached_probe_retry_invalidates_the_entire_shared_detail_once() {
-    use serde_json::json;
-    let mut ids = vec![42];
-    extend_cached_version_ids(
-        &mut ids,
-        &[
-            json!({"ItemId":"17"}),
-            json!({"ItemId":"42"}),
-            json!({"ItemId":"17"}),
-        ],
-    );
-    assert_eq!(ids, [17, 42]);
 }

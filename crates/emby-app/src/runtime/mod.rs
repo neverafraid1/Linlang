@@ -1,12 +1,6 @@
+use dashmap::DashMap;
 use emby_core::settings::EnhancementConfig;
 use emby_core::state::FsEvent;
-use emby_playback::progress::PlaybackProgressUpdate;
-use emby_playback::track_selection::{
-    PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences,
-};
-pub mod cache;
-use cache::RedisCache;
-use dashmap::DashMap;
 use emby_core::{
     concurrency::{DynamicGate, RemoteStrmThrottle},
     config::{
@@ -18,6 +12,10 @@ use emby_core::{
     },
 };
 use emby_db::PgPool;
+use emby_playback::progress::PlaybackProgressUpdate;
+use emby_playback::track_selection::{
+    PLAYBACK_TRACK_PREFERENCES_SETTING_KEY, PlaybackTrackPreferences,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -240,7 +238,6 @@ pub struct JobRuntime {
 pub struct ServiceFactory {
     /// PostgreSQL 连接池
     pub db: PgPool,
-    pub(crate) redis: Option<RedisCache>,
 
     /// 应用配置（只读，Arc 共享）
     pub config: Arc<AppConfig>,
@@ -310,7 +307,6 @@ impl ServiceFactory {
         db: PgPool,
         config: AppConfig,
         fs_event_tx: mpsc::Sender<FsEvent>,
-        redis: Option<RedisCache>,
     ) -> (
         Self,
         mpsc::Receiver<String>,
@@ -324,13 +320,9 @@ impl ServiceFactory {
         let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
         let defaults = EnhancementConfig::default();
         let runtime_config = Arc::new(RuntimeConfigStore::default());
-        let store = redis
-            .clone()
-            .map(|r| Arc::new(r) as Arc<dyn emby_catalog::CatalogCacheStore>);
         let auth_cache_epoch = Arc::new(AtomicU64::new(0));
         let state = Self {
-            redis,
-            media_cache: emby_catalog::MediaReadCache::new(store),
+            media_cache: emby_catalog::MediaReadCache::new(),
             authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
             providers: emby_metadata::provider::ProviderResources::default(),
             session_cache: SessionRegistry {

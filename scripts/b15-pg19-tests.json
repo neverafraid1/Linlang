@@ -497,21 +497,6 @@
       "test": "backup::tests::postgres_dump_restore_and_automatic_rollback"
     },
     {
-      "environment": "REDIS_TEST_URL",
-      "package": "emby-app",
-      "test": "runtime::cache::tests::shared_cache_isolates_restarts_and_old_session_keys"
-    },
-    {
-      "environment": "REDIS_TEST_URL",
-      "package": "emby-app",
-      "test": "runtime::cache::tests::shared_cache_sets_payload_ttl_and_rejects_invalid_json"
-    },
-    {
-      "environment": "REDIS_TEST_URL",
-      "package": "emby-app",
-      "test": "runtime::cache::tests::shared_cache_unlinks_only_requested_versions"
-    },
-    {
       "environment": "CLOUDDRIVE_LIVE_URL",
       "package": "emby-clouddrive",
       "test": "client::tests::live_clouddrive2_readonly_system_info_and_auth_probe"
@@ -536,6 +521,10 @@
     "scrape_governance_test::scrape_sidecar_write_failures_recover_without_repeating_downloads",
     "search_and_index_regression_test::test_pg19_episode_scan_batch_sql_and_writes",
     "sessions_test::session_additional_users_follow_rename_and_deletion",
+    "storage_cache_hardening_test::p0_p1_latest_next_up_virtual_resume_and_playlist_visibility",
+    "storage_cache_hardening_test::p0_rating_inheritance_block_unrated_and_fail_closed_policy",
+    "storage_cache_hardening_test::p1_multi_episode_single_file_grouping_missing_nextup_and_keys",
+    "storage_cache_hardening_test::p1_seven_table_public_ids_and_provider_names",
     "system_test::admin_health_reports_failures_without_mutating_rules",
     "system_test::full_scan_reports_offline_mount_and_acknowledges_only_healthy_libraries",
     "virtual_libraries_test::smart_collection_rating_roundtrips_and_refreshes_after_scan"

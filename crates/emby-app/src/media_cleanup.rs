@@ -230,7 +230,7 @@ impl RemovalEffects {
         cleanup: &items::DeletedMediaCleanup,
         summaries: Vec<DeletedItemSummary>,
     ) {
-        invalidate(cache, &cleanup.version_ids).await;
+        cache.invalidate_deleted_media(&cleanup.version_ids, &cleanup.entity_ids);
         if cleanup.version_ids.is_empty() {
             return;
         }
@@ -455,9 +455,20 @@ async fn commit_removal(
     for path in &files.wrappers {
         pending.remove(path, "item file").await?;
     }
-    let cleanup = staged.commit().await.inspect_err(|error| {
-        tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
-    })?;
+    let cleanup = match staged.commit().await {
+        Ok(cleanup) => cleanup,
+        Err(error) => {
+            tracing::error!(%library_id, %error, "Catalog commit failed after file removal");
+            if !pending.paths.is_empty() {
+                // Physical files were already removed on disk and the database
+                // commit outcome may be uncertain (e.g. lost acknowledgement).
+                // Conservatively invalidate local caches without retrying file deletion.
+                state.media_cache.invalidate_media_read_cache().await;
+                state.media_cache.clear_media_resource_kinds();
+            }
+            return Err(error.into());
+        }
+    };
     pending.paths.clear();
     state
         .removals

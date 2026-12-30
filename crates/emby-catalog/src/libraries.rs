@@ -94,20 +94,62 @@ pub fn collection_folder_base_item(
     primary_tag: Option<String>,
     include_user_data: bool,
 ) -> Value {
-    let id = lib.id.to_string();
+    folder_item(
+        server_id,
+        lib.id,
+        &lib.name,
+        &lib.r#type,
+        lib.created_at,
+        primary_tag,
+        include_user_data,
+    )
+}
+
+pub fn library_view_item(
+    server_id: &str,
+    lib: &emby_db::repo::libraries::LibraryView,
+    include_user_data: bool,
+    load_primary: bool,
+) -> Value {
+    let tag = load_primary.then(|| {
+        lib.primary_tag
+            .clone()
+            .unwrap_or_else(|| library_fallback_primary_image_tag(lib.id))
+    });
+    folder_item(
+        server_id,
+        lib.id,
+        &lib.name,
+        &lib.collection_type,
+        lib.created_at,
+        tag,
+        include_user_data,
+    )
+}
+
+fn folder_item(
+    server_id: &str,
+    library_id: i64,
+    name: &str,
+    collection_type: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+    primary_tag: Option<String>,
+    include_user_data: bool,
+) -> Value {
+    let id = library_id.to_string();
     let mut item = serde_json::Map::new();
-    item.insert("Name".into(), json!(lib.name));
+    item.insert("Name".into(), json!(name));
     item.insert("ServerId".into(), json!(server_id));
     item.insert("Id".into(), json!(id));
     item.insert("Guid".into(), json!(id));
     item.insert("Etag".into(), json!(stable_tag(&format!("library:{id}"))));
-    item.insert("DateCreated".into(), json!(emby_date(lib.created_at)));
+    item.insert("DateCreated".into(), json!(emby_date(created_at)));
     item.insert("DateModified".into(), json!("0001-01-01T00:00:00.0000000Z"));
     item.insert("CanDelete".into(), json!(false));
     item.insert("CanDownload".into(), json!(false));
     item.insert("PresentationUniqueKey".into(), json!(id));
-    item.insert("SortName".into(), json!(lib.name));
-    item.insert("ForcedSortName".into(), json!(lib.name));
+    item.insert("SortName".into(), json!(name));
+    item.insert("ForcedSortName".into(), json!(name));
     item.insert("ExternalUrls".into(), json!([]));
     item.insert("Taglines".into(), json!([]));
     item.insert("RemoteTrailers".into(), json!([]));
@@ -127,8 +169,8 @@ pub fn collection_folder_base_item(
     }
     item.insert("DisplayPreferencesId".into(), json!(id));
     item.insert("PrimaryImageAspectRatio".into(), json!(16.0 / 9.0));
-    if !lib.r#type.is_empty() && lib.r#type != "mixed" {
-        item.insert("CollectionType".into(), json!(lib.r#type));
+    if !collection_type.is_empty() && collection_type != "mixed" {
+        item.insert("CollectionType".into(), json!(collection_type));
     }
     item.insert(
         "ImageTags".into(),

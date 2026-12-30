@@ -27,7 +27,9 @@ const NEXT_MODIFIED: &str = "GREATEST(clock_timestamp(), date_modified + INTERVA
 
 pub(crate) mod visibility;
 pub use pagination::{PagedResult, SortClause, SortDirection, SortKey, SortSpec};
-pub use visibility::VisibilityPolicy;
+pub use visibility::{
+    BlockedUnratedItems, VisibilityPolicy, effective_official_rating, non_empty_official_rating,
+};
 pub(crate) use visibility::{
     normalize_policy_tags, policy_filter_sql, positional_policy_filter, seaorm_visibility_condition,
 };

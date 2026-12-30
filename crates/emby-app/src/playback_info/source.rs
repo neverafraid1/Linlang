@@ -99,6 +99,7 @@ pub(super) fn configure_media_source_for_playback(
             ctx.play_session_id,
             ctx.token,
             ctx.query,
+            source.run_time_ticks,
             source.default_audio_stream_index,
             ctx.query
                 .subtitle_stream_index

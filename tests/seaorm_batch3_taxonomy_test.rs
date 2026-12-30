@@ -174,6 +174,7 @@ async fn check_facets(pool: PgPool) -> Result<()> {
             parental_rating_limit: Some(5),
             blocked_tags: Some(tags),
             tag_blocking_mode_inclusive: true,
+            ..Default::default()
         },
     )
     .await?;
@@ -346,20 +347,23 @@ async fn check_facets(pool: PgPool) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL with ICU"]
-async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Result<()> {
+async fn fast_person_pages_keep_distinct_ids_with_equal_turkish_names() -> Result<()> {
     with_taxonomy_db(Locale::Turkish, |pool| async move {
         let library = insert_test_library(&pool, "Turkish", "movies").await;
         let mut film = empty_media_insert("Film".into(), "Movie", library);
         film.people = json!([{"Id":"a","Name":"Irmak"},{"Id":"b","Name":"ırmak"}]);
         items::insert(&pool, &film).await?;
 
-        // Turkish LOWER maps both names to ırmak. Names and rows must select the same identity.
+        // Turkish LOWER maps both names to ırmak, but they belong to two people.
         let libraries = &[library];
         assert_eq!(
             taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-            1
+            2
         );
-        for descending in [false, true] {
+        for (descending, expected) in [
+            (false, [("a", "Irmak"), ("b", "ırmak")]),
+            (true, [("b", "ırmak"), ("a", "Irmak")]),
+        ] {
             for skip_total_count in [false, true] {
                 let page = taxonomy::list_person_page_fast(
                     &pool,
@@ -373,17 +377,21 @@ async fn fast_person_pages_deduplicate_turkish_dotless_i_before_paging() -> Resu
                     },
                 )
                 .await?;
-                assert_eq!(page.total_count, i64::from(!skip_total_count));
-                assert_eq!(page.items.len(), 1);
-                assert_eq!(page.items[0].identity_key, "a");
-                assert_eq!(page.items[0].name, "Irmak");
+                assert_eq!(page.total_count, if skip_total_count { 0 } else { 2 });
+                assert_eq!(
+                    page.items
+                        .iter()
+                        .map(|row| (row.identity_key.as_str(), row.name.as_str()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
             }
             assert!(
                 taxonomy::list_person_page_fast(
                     &pool,
                     libraries,
                     descending,
-                    1,
+                    2,
                     1,
                     Default::default()
                 )
@@ -461,7 +469,7 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
     items::insert(&pool, &two).await?;
     assert_eq!(
         taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        3
+        4
     );
     sqlx::query("DELETE FROM person_credits WHERE entity_id=$1 AND ordinal=2")
         .bind(first)
@@ -469,12 +477,20 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
         .await?;
     assert_eq!(
         taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        3
+        4
     );
     assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, &[a]).await?, 2);
     for (descending, keys, names) in [
-        (false, ["a1", "a2", "b2"], ["Alice", "bravo", "Charlie"]),
-        (true, ["b2", "a2", "a1"], ["Charlie", "bravo", "Alice"]),
+        (
+            false,
+            ["a1", "b1", "a2", "b2"],
+            ["Alice", "alice", "bravo", "Charlie"],
+        ),
+        (
+            true,
+            ["b2", "a2", "b1", "a1"],
+            ["Charlie", "bravo", "alice", "Alice"],
+        ),
     ] {
         let rows = taxonomy::list_person_page_fast(
             &pool,
@@ -501,9 +517,9 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
                 .await?
                 .items
                 .into_iter()
-                .map(|r| r.name)
+                .map(|r| r.identity_key)
                 .collect::<Vec<_>>(),
-            ["bravo"]
+            [keys[1]]
         );
     }
     // A new credit is visible in the first statement after commit.
@@ -517,7 +533,7 @@ async fn check_person_visibility(pool: PgPool) -> Result<()> {
     .await?;
     assert_eq!(
         taxonomy::count_person_taxonomy_fast(&pool, libraries).await?,
-        4
+        5
     );
     assert_eq!(taxonomy::count_person_taxonomy_fast(&pool, &[b]).await?, 2);
     check_person_row_plans(&pool, a, first).await

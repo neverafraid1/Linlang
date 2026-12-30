@@ -219,6 +219,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
             "session",
             "",
             &query,
+            source.run_time_ticks,
             audio_index(source, query.audio_stream_index),
             None,
             true,
@@ -244,12 +245,49 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
             subtitle_stream_index: Some(-1),
             ..Default::default()
         },
+        None,
         Some(2),
         Some(-1),
         true,
         true,
     );
     assert!(!disabled_sub_url.contains("SubtitleStreamIndex="));
+
+    let clamped_start_url = build_transcoding_url(
+        "1",
+        "device",
+        "source",
+        "session",
+        "",
+        &PlaybackInfoQuery {
+            start_time_ticks: Some(120_000_000),
+            ..Default::default()
+        },
+        Some(100_000_000),
+        None,
+        None,
+        true,
+        true,
+    );
+    assert!(!clamped_start_url.contains("StartTimeTicks="));
+
+    let valid_start_url = build_transcoding_url(
+        "1",
+        "device",
+        "source",
+        "session",
+        "",
+        &PlaybackInfoQuery {
+            start_time_ticks: Some(50_000_000),
+            ..Default::default()
+        },
+        Some(100_000_000),
+        None,
+        None,
+        true,
+        true,
+    );
+    assert!(valid_start_url.contains("StartTimeTicks=50000000"));
 }
 
 #[test]

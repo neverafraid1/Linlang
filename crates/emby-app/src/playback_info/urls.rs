@@ -81,6 +81,7 @@ pub(super) fn build_transcoding_url(
     play_session_id: &str,
     token: &str,
     q: &PlaybackInfoQuery,
+    source_run_time_ticks: Option<i64>,
     resolved_audio_index: Option<i32>,
     resolved_subtitle_index: Option<i32>,
     video_transcoding_allowed: bool,
@@ -120,7 +121,10 @@ pub(super) fn build_transcoding_url(
     if let Some(sub_index) = resolved_subtitle_index.filter(|&index| index >= 0) {
         params.push(format!("SubtitleStreamIndex={sub_index}"));
     }
-    if let Some(start_ticks) = q.start_time_ticks.filter(|&ticks| ticks > 0) {
+    if let Some(start_ticks) = q
+        .start_time_ticks
+        .filter(|&ticks| ticks > 0 && source_run_time_ticks.is_none_or(|rt| rt <= 0 || ticks < rt))
+    {
         params.push(format!("StartTimeTicks={start_ticks}"));
     }
     if let Some(max_bitrate) = q.max_streaming_bitrate.filter(|&br| br > 0) {

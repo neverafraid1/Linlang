@@ -239,7 +239,13 @@ const SEASON_KEYS: &[&str] = &[
     "ParentThumbItemId",
 ];
 
-const EPISODE_EXTRA_KEYS: &[&str] = &["MediaType", "ParentIndexNumber", "SeasonId", "SeasonName"];
+const EPISODE_EXTRA_KEYS: &[&str] = &[
+    "MediaType",
+    "IndexNumberEnd",
+    "ParentIndexNumber",
+    "SeasonId",
+    "SeasonName",
+];
 
 const ANCESTOR_KEYS: &[&str] = &[
     "Name",
@@ -300,6 +306,7 @@ const DETAIL_EXTRA_KEYS: &[&str] = &[
     "OfficialRating",
     "ProductionLocations",
     "RunTimeTicks",
+    "IndexNumberEnd",
     "ParentIndexNumber",
     "People",
     "Studios",

@@ -112,12 +112,29 @@ pub(super) fn apply(existing: &str, generated: &str) -> Option<String> {
     let generated_meta = parse_str(generated).ok()?;
     let identity_changed =
         managed_provider_identity_changed(&local.provider_ids, &generated_meta.provider_ids);
+    let mut actor_names = HashMap::<String, usize>::new();
+    for actor in local.actors.iter().chain(&generated_meta.actors) {
+        *actor_names
+            .entry(actor.name.to_ascii_lowercase())
+            .or_default() += 1;
+    }
+    // A namesake must not consume a later exact match under another spelling.
+    for actor in &generated_meta.actors {
+        if local
+            .actors
+            .iter()
+            .any(|old| actor_ids_match(actor, old) == Some(true))
+        {
+            actor_names.remove(&actor.name.to_ascii_lowercase());
+        }
+    }
     patch(
         original,
         generated,
         &local.locked_fields,
         false,
         identity_changed,
+        &actor_names,
     )
 }
 
@@ -163,6 +180,7 @@ fn patch(
     locks: &[String],
     actor: bool,
     identity_changed: bool,
+    actor_names: &HashMap<String, usize>,
 ) -> Option<String> {
     let mut fields = BTreeMap::<String, VecDeque<&str>>::new();
     let mut actors = Vec::new();
@@ -197,7 +215,7 @@ fn patch(
         cursor = item.start + item.xml.len();
         let after = original.xml.get(cursor..).unwrap_or_default();
         if item.name == "actor" && replace_actors {
-            match patch_actor(item.xml, &mut actors)? {
+            match patch_actor(item.xml, &mut actors, actor_names)? {
                 Some(patched_actor) => out.push_str(&patched_actor),
                 None => remove_element(&mut out, item.xml, after),
             }
@@ -271,34 +289,110 @@ fn read_actor(xml: &str) -> Option<NfoActor> {
         .pop()
 }
 
-fn patch_actor(existing: &str, actors: &mut Vec<(NfoActor, &str)>) -> Option<Option<String>> {
+// None means there is no shared provider to compare.
+fn actor_ids_match(actor: &NfoActor, other: &NfoActor) -> Option<bool> {
+    let mut matched = None;
+    for (key, id) in &actor.provider_ids {
+        if let Some(other_id) = other.provider_ids.get(key) {
+            if !id.eq_ignore_ascii_case(other_id) {
+                return Some(false);
+            }
+            matched = Some(true);
+        }
+    }
+    matched
+}
+
+fn actor_match(
+    actor: &NfoActor,
+    actors: &[(NfoActor, &str)],
+    names: &HashMap<String, usize>,
+) -> Option<usize> {
+    // Only a name occurring once in each document can identify a pair.
+    let unique = names.get(&actor.name.to_ascii_lowercase()) == Some(&2);
+    let mut by_name = None;
+    for (index, (other, _)) in actors.iter().enumerate() {
+        match actor_ids_match(actor, other) {
+            Some(true) => return Some(index),
+            Some(false) => continue,
+            None => {}
+        }
+        if unique && actor.name.eq_ignore_ascii_case(&other.name) {
+            by_name = Some(index);
+        }
+    }
+    by_name
+}
+
+fn patch_actor(
+    existing: &str,
+    actors: &mut Vec<(NfoActor, &str)>,
+    names: &HashMap<String, usize>,
+) -> Option<Option<String>> {
     let parsed = parse_str(&format!("<movie>{existing}</movie>")).ok()?;
     let Some(actor) = parsed.actors.into_iter().next() else {
         return Some(None);
     };
-    let index = actors
-        .iter()
-        .position(|(other, _)| {
-            actor
-                .provider_ids
-                .iter()
-                .any(|(key, id)| other.provider_ids.get(key) == Some(id))
-        })
-        .or_else(|| {
-            actors
-                .iter()
-                .position(|(other, _)| actor.name.eq_ignore_ascii_case(&other.name))
-        });
-    let Some(index) = index else {
+    let Some(index) = actor_match(&actor, actors, names) else {
         return Some(None);
     };
     let (_, updated) = actors.remove(index);
-    patch(Document::parse(existing)?, updated, &[], true, false).map(Some)
+    patch(Document::parse(existing)?, updated, &[], true, false, names).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_actor_ids_never_inherit_the_previous_portrait() {
+        let existing = "<movie><actor><name>Pat</name><tmdbid>1</tmdbid><imdbid>nm1</imdbid><thumb>old</thumb></actor></movie>";
+        for alias in ["", "<imdbid>nm1</imdbid>"] {
+            let generated = format!(
+                "<movie><actor><name>Pat</name><tmdbid>2</tmdbid>{alias}<thumb>new</thumb></actor></movie>"
+            );
+            let xml = apply(existing, &generated).unwrap();
+            let cast = parse_str(&xml).unwrap().actors;
+            assert_eq!(cast.len(), 1);
+            assert_eq!(cast[0].provider_ids["Tmdb"], "2");
+            assert_eq!(cast[0].thumb.as_deref(), Some("new"));
+        }
+    }
+
+    #[test]
+    fn ambiguous_actor_names_do_not_steal_an_exact_match_or_drop_roles() {
+        let existing = r#"<movie>
+            <actor><name>Pat</name><thumb>unidentified</thumb></actor>
+            <actor><name>Pat</name><tmdbid>2</tmdbid><thumb>second</thumb></actor>
+        </movie>"#;
+        let generated = r#"<movie>
+            <actor><name>Pat</name><tmdbid>2</tmdbid><role>Host</role></actor>
+            <actor><name>Pat</name><tmdbid>1</tmdbid><role>Guest</role></actor>
+        </movie>"#;
+        let xml = apply(existing, generated).unwrap();
+        let cast = parse_str(&xml).unwrap().actors;
+        assert_eq!(cast.len(), 2);
+        assert_eq!(cast[0].provider_ids["Tmdb"], "2");
+        assert_eq!(cast[0].role.as_deref(), Some("Host"));
+        assert_eq!(cast[0].thumb.as_deref(), Some("second"));
+        assert_eq!(cast[1].provider_ids["Tmdb"], "1");
+        assert_eq!(cast[1].role.as_deref(), Some("Guest"));
+        assert!(cast[1].thumb.is_none());
+    }
+
+    #[test]
+    fn a_later_renamed_actor_keeps_their_own_portrait() {
+        let existing = r#"<movie>
+            <actor><name>Pat</name><thumb>other</thumb></actor>
+            <actor><name>Patrick</name><tmdbid>2</tmdbid><thumb>correct</thumb></actor>
+        </movie>"#;
+        let generated = "<movie><actor><name>Pat</name><tmdbid>2</tmdbid></actor></movie>";
+        let xml = apply(existing, generated).unwrap();
+        let cast = parse_str(&xml).unwrap().actors;
+        assert_eq!(cast.len(), 1);
+        assert_eq!(cast[0].name, "Pat");
+        assert_eq!(cast[0].thumb.as_deref(), Some("correct"));
+    }
 
     #[test]
     fn nameless_actor_is_dropped_without_aborting_patch_or_clobbering_locks() {
@@ -340,7 +434,14 @@ mod tests {
         assert_eq!(parsed.actors[0].role.as_deref(), Some("Bruce Wayne"));
 
         // Malformed actor XML still returns None.
-        assert!(patch_actor("<actor><name>Broken</actor>", &mut Vec::new()).is_none());
+        assert!(
+            patch_actor(
+                "<actor><name>Broken</actor>",
+                &mut Vec::new(),
+                &HashMap::new()
+            )
+            .is_none()
+        );
     }
 
     #[test]

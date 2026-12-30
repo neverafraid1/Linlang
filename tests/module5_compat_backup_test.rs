@@ -522,11 +522,13 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
     assert_eq!(rec_resp.status(), 200);
     let rec_body: Value = rec_resp.json().await.unwrap();
     assert_eq!(rec_body.as_array().unwrap().len(), 2);
+    let mut person_ids = Vec::new();
     for (key, film) in [(&actor_id_str, movie_a2), (&other_key, other_movie)] {
         let actor = emby_db::repo::people::get_by_identity(&pool, key)
             .await
             .unwrap()
             .unwrap();
+        person_ids.push(actor.id.to_string());
         let category = rec_body
             .as_array()
             .unwrap()
@@ -616,20 +618,8 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         }
     }
 
-    // 2. Favorite person and fetch via GET /Persons/{name}?UserId=...
-    let person_list: Value = app
-        .get(&format!(
-            "/Persons?UserId={}&SearchTerm={shared_actor}",
-            admin_id.simple(),
-        ))
-        .header("X-Emby-Token", &token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let person_id = person_list["Items"][0]["Id"].as_str().unwrap();
+    // 2. The two people share a name. Only the first person's ID is a favorite.
+    let person_id = &person_ids[0];
     let fav_resp = app
         .post(&format!(
             "/Users/{}/FavoriteItems/{person_id}",
@@ -640,6 +630,39 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .await
         .unwrap();
     assert_eq!(fav_resp.status(), 200);
+
+    let persons = format!("/Persons?UserId={admin_id}&SearchTerm={shared_actor}");
+    for (query, total, expected) in [
+        ("StartIndex=0&Limit=1", 2, Some(&person_ids[0])),
+        ("StartIndex=1&Limit=1", 2, Some(&person_ids[1])),
+        ("StartIndex=2&Limit=1", 2, None),
+        ("IsFavorite=true", 1, Some(&person_ids[0])),
+        ("IsFavorite=false", 1, Some(&person_ids[1])),
+    ] {
+        let response = app
+            .get_auth(&format!("{persons}&{query}"), &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{query}");
+        let page: Value = response.json().await.unwrap();
+        assert_eq!(page["TotalRecordCount"], total, "{query}: {page}");
+        let rows = page["Items"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            usize::from(expected.is_some()),
+            "{query}: {page}"
+        );
+        if let Some(id) = expected {
+            assert_eq!(rows[0]["Id"], id.as_str(), "{query}");
+            assert_eq!(rows[0]["Name"], shared_actor, "{query}");
+            assert_eq!(
+                rows[0]["UserData"]["IsFavorite"],
+                id == person_id,
+                "{query}"
+            );
+        }
+    }
 
     let person_by_name: Value = app
         .get(&format!(
@@ -653,6 +676,7 @@ async fn person_favorite_recommendations_parent_id_env_json_download_and_capabil
         .json()
         .await
         .unwrap();
+    assert_eq!(person_by_name["Id"], person_id.as_str());
     assert_eq!(
         person_by_name["UserData"]["IsFavorite"],
         json!(true),

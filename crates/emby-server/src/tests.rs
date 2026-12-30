@@ -1318,8 +1318,6 @@ fn server_test_config(data_dir: &Path, database_url: String) -> AppConfig {
     AppConfig {
         database_url,
         database_max_connections: 8,
-        redis_url: None,
-        redis_key_prefix: "linlang:server-test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: PathBuf::from("/usr/bin/ffmpeg"),
@@ -1357,7 +1355,7 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     let (fs_event_tx, fs_event_rx) = mpsc::channel(64);
     let watcher_input = fs_event_tx.clone();
     let (state, _activity_rx, _progress_rx) =
-        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx);
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1524,7 +1522,7 @@ pub(super) async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, Ser
     let temp = tempfile::tempdir()?;
     let config = server_test_config(&temp.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
-    let (state, _activity_rx, _progress_rx) = ServiceFactory::new(pool, config, fs_event_tx, None);
+    let (state, _activity_rx, _progress_rx) = ServiceFactory::new(pool, config, fs_event_tx);
     Ok((temp, state))
 }
 
@@ -2569,7 +2567,7 @@ pub(super) fn shutdown_test_state() -> anyhow::Result<ServiceFactory> {
     let url = "postgres://localhost:1/unused";
     let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy(url)?;
     let config = server_test_config(Path::new("."), url.into());
-    let (state, _, _) = ServiceFactory::new(pool, config, mpsc::channel(1).0, None);
+    let (state, _, _) = ServiceFactory::new(pool, config, mpsc::channel(1).0);
     Ok(state)
 }
 
@@ -2880,8 +2878,7 @@ async fn graceful_shutdown_flushes_buffered_playback_progress_and_activity() {
     let temp_dir = tempfile::tempdir().unwrap();
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
-    let (state, activity_rx, progress_rx) =
-        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
+    let (state, activity_rx, progress_rx) = ServiceFactory::new(pool.clone(), config, fs_event_tx);
 
     let user_id = emby_db::repo::users::insert(
         &pool,
@@ -3105,7 +3102,7 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
 
     let config = server_test_config(temp.path(), db_url);
     let (fs_tx, _fs_rx) = mpsc::channel(16);
-    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx, None);
+    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx);
     let (del_tx, mut del_rx) = mpsc::channel(256);
     let mut retries = std::collections::VecDeque::new();
 
@@ -3185,7 +3182,7 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
 
     let config = server_test_config(&temp.path().join("data"), db_url.clone());
     let (fs_tx, _fs_rx) = mpsc::channel(16);
-    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx, None);
+    let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx);
 
     // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
     run_library_scan(
@@ -3401,7 +3398,7 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (webhook_tx, mut webhook_rx) = mpsc::channel(128);
     let (state, _activity_rx, _progress_rx) =
-        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx);
     let state = state.with_webhook_sender(webhook_tx);
     state.library_events().set_deleted_webhook_subscribers(true);
 
@@ -3737,7 +3734,7 @@ async fn check_interrupted_scan(database_url: String, pool: emby_db::PgPool) -> 
     let service = || {
         let config = server_test_config(&temp.path().join("data"), database_url.clone());
         let (tx, rx) = mpsc::channel(1);
-        let (state, _, _) = ServiceFactory::new(pool.clone(), config, tx.clone(), None);
+        let (state, _, _) = ServiceFactory::new(pool.clone(), config, tx.clone());
         (state, tx, rx)
     };
     let (state, tx, rx) = service();
@@ -3836,7 +3833,7 @@ async fn check_watcher_sidecar_recovery(
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) =
-        ServiceFactory::new(pool.clone(), config, fs_event_tx, None);
+        ServiceFactory::new(pool.clone(), config, fs_event_tx);
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,

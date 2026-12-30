@@ -305,6 +305,7 @@ mod tests {
             visible_library_ids: vec![11],
             parental_rating_limit: Some(7),
             tag_visibility_policy: None,
+            block_unrated: Default::default(),
         };
         let credits = MediaItemFields {
             images: false,

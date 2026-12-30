@@ -157,12 +157,13 @@ pub fn catalog_cache_key_fragment(
     let mut tags = access.policy_tags().unwrap_or_default().to_vec();
     tags.sort();
     format!(
-        "v2:libraries={}:parent={}:recursive={recursive}:types={}:rating={:?}:tags={}:inc={}",
+        "libraries={}:parent={}:recursive={recursive}:types={}:rating={:?}:tags={}:inc={}:unrated={}",
         crate::browse::hash_sorted_id_list(&access.visible_library_ids),
         parent_id.map(|id| id.to_string()).unwrap_or_default(),
         json!(types),
         access.parental_rating_limit,
         json!(tags),
         access.policy_inclusive(),
+        access.block_unrated.bits(),
     )
 }

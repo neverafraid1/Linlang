@@ -133,12 +133,22 @@ fn representatives(plan: &QueryPlan<'_>, mut media: SelectStatement) -> SelectSt
     }
     // Pick the same representative as a plain catalog page before counting.
     media
+        .expr_as(Expr::col(("media_items", "id")), "_selected_entity_id")
+        .expr_as(
+            Expr::col(("media_items", "date_created")),
+            "_entity_date_created",
+        )
+        .expr_as(
+            Expr::cust("CASE WHEN version.id = media_items.primary_version_id THEN 0 ELSE 1 END"),
+            "_primary_rank",
+        )
         .expr_as(Expr::cust(plan.version_group()), "_version_group")
         .column(("version", "run_time_ticks"));
     let mut grouped = Query::select();
-    grouped
-        .columns([PROFILE_KEY, VERSION])
-        .from_subquery(version_representatives(media), "representatives");
+    grouped.columns([PROFILE_KEY, VERSION]).from_subquery(
+        version_representatives(media, plan.q.collection_id.is_some()),
+        "representatives",
+    );
     for i in 0..plan.terms.len() {
         grouped.column(Alias::new(SqlSortTerm::alias(i)));
     }

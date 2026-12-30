@@ -268,34 +268,43 @@ impl Cache {
         config: &DirectLinkConfig,
         request: impl Future<Output = ResolverResult>,
     ) -> ResolverResult {
-        match self.lookup(key) {
-            Lookup::Hit(cached) => cached,
-            Lookup::Follow(mut receiver) => {
-                let _ = receiver.changed().await;
-                receiver
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| Err("Direct-link resolver request cancelled".into()))
-            }
-            Lookup::Lead(leader) => {
-                let result = request.await;
-                let now = Instant::now();
-                {
-                    let mut state = lock_unpoisoned(leader.state);
-                    match &result {
-                        Ok(Some(redirect)) => {
-                            state.insert(leader.key.clone(), redirect.clone(), now);
-                        }
-                        Ok(None) => {
-                            state.insert_fallback(leader.key.clone(), config, now);
-                        }
-                        Err(message) => {
-                            state.record_failure(leader.key.clone(), config, message.clone(), now);
+        loop {
+            match self.lookup(key.clone()) {
+                Lookup::Hit(cached) => return cached,
+                Lookup::Follow(mut receiver) => {
+                    let _ = receiver.changed().await;
+                    if let Some(result) = receiver.borrow().clone() {
+                        return result;
+                    }
+                    // The previous leader dropped without publishing a result
+                    // (cancelled or panicked). Re-enter leader election so a
+                    // live follower seamlessly takes over instead of failing.
+                }
+                Lookup::Lead(leader) => {
+                    let result = request.await;
+                    let now = Instant::now();
+                    {
+                        let mut state = lock_unpoisoned(leader.state);
+                        match &result {
+                            Ok(Some(redirect)) => {
+                                state.insert(leader.key.clone(), redirect.clone(), now);
+                            }
+                            Ok(None) => {
+                                state.insert_fallback(leader.key.clone(), config, now);
+                            }
+                            Err(message) => {
+                                state.record_failure(
+                                    leader.key.clone(),
+                                    config,
+                                    message.clone(),
+                                    now,
+                                );
+                            }
                         }
                     }
+                    let _ = leader.sender.send(Some(result.clone()));
+                    return result;
                 }
-                let _ = leader.sender.send(Some(result.clone()));
-                result
             }
         }
     }
@@ -420,20 +429,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelling_the_leader_wakes_followers_and_allows_a_retry() {
+    async fn cancelling_the_leader_hands_leadership_to_live_follower() {
         let cache = Cache::default();
         let mut leader = Box::pin(cache.resolve(key(1), pending()));
-        let mut follower = Box::pin(cache.resolve(key(1), pending()));
+        let mut follower = Box::pin(cache.resolve(key(1), async { Ok(Some(redirect(60))) }));
         assert!(poll!(&mut leader).is_pending());
         assert!(poll!(&mut follower).is_pending());
         drop(leader);
-        assert!(matches!(
-            poll!(&mut follower),
-            std::task::Poll::Ready(Err(_))
-        ));
+        // The live follower seamlessly takes over leadership and populates the cache.
+        assert!(matches!(follower.await, Ok(Some(_))));
         assert!(lock_unpoisoned(&cache.state).in_flight.is_empty());
-        let retry = cache.resolve(key(1), async { Ok(Some(redirect(60))) });
-        assert!(matches!(retry.await, Ok(Some(_))));
+        assert_eq!(cache.entry_count(), 1);
     }
 
     #[tokio::test]

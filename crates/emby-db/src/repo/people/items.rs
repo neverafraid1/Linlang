@@ -245,21 +245,19 @@ pub async fn filtered_people_page(
         });
     }
     let mut page = scope;
-    apply_person_projection(&mut page, Alias::new("person"), fields);
-    page.expr_as(
-        Expr::cust(if include_total {
-            "COUNT(*) OVER ()"
-        } else {
-            "0::bigint"
-        }),
-        "page_total",
-    );
     order_profiles(&mut page, query, global);
     if let Some(limit) = query.limit {
         page.limit(Ord::max(limit, 0) as u64);
     }
     page.offset(Ord::max(query.start_index, 0) as u64);
-    let rows = fetch_rows::<PageRow>(&db, &page).await?;
+    let query = if include_total {
+        project_deferred_person_page(page, fields, Some("page_total"))
+    } else {
+        let mut query = project_deferred_person_page(page, fields, None);
+        query.expr_as(Expr::cust("0::bigint"), "page_total");
+        query
+    };
+    let rows = fetch_rows::<PageRow>(&db, &query).await?;
     // /Items reports zero on a positive-limit page beyond the last match.
     let total_count = rows.first().map_or(0, |first| first.page_total);
     let items = rows.into_iter().map(|row| row.person.into()).collect();

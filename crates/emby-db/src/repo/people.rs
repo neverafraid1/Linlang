@@ -20,8 +20,8 @@ use sea_orm::{
     ExprTrait, FromQueryResult, JoinType, Order, QueryFilter, QuerySelect, SelectExt, Statement,
     TransactionTrait,
     sea_query::{
-        Alias, Asterisk, Expr, Func, OnConflict, Query, SelectStatement,
-        extension::postgres::PgFunc,
+        Alias, Asterisk, CommonTableExpression, Expr, Func, OnConflict, Query, SelectStatement,
+        WithClause, extension::postgres::PgFunc,
     },
 };
 use serde_json::Value;
@@ -206,9 +206,63 @@ fn visible_people(
 ) -> SelectStatement {
     let credit = visible_credits(library_ids, policy, entity_filter, person_col(Col::Id));
     Query::select()
-        .from_as("person_profiles", Alias::new("person"))
+        .from_as(People, Alias::new("person"))
         .and_where(Expr::exists(credit))
         .take()
+}
+
+/// Defer `person_profiles` provider-ID aggregation until after `ORDER BY` +
+/// `LIMIT`/`OFFSET` whenever `ProviderIds` are requested. Callers that omit
+/// `ProviderIds` read directly from the `people` base table.
+pub(super) fn project_deferred_person_page(
+    mut page: SelectStatement,
+    fields: Option<PersonListFields>,
+    total_alias: Option<&'static str>,
+) -> SelectStatement {
+    if fields.is_some_and(|f| !f.provider_ids) {
+        apply_person_projection(&mut page, Alias::new("person"), fields);
+        if let Some(alias) = total_alias {
+            page.expr_as(Expr::cust("COUNT(*) OVER ()"), alias);
+        }
+        return page;
+    }
+    page.expr_as(person_col(Col::Id), "_page_person_id");
+    if let Some(alias) = total_alias {
+        page.expr_as(Expr::cust("COUNT(*) OVER ()"), alias);
+    }
+    let paged_cte = CommonTableExpression::new()
+        .table_name("paged_people")
+        .query(page)
+        .to_owned();
+    let mut numbered = Query::select();
+    numbered
+        .column(("paged_people", "_page_person_id"))
+        .expr_as(Expr::cust("ROW_NUMBER() OVER ()"), "_page_ord")
+        .from("paged_people");
+    if let Some(alias) = total_alias {
+        numbered.column(("paged_people", alias));
+    }
+    let ordered_cte = CommonTableExpression::new()
+        .table_name("ordered_people")
+        .query(numbered)
+        .to_owned();
+    let mut select = Query::select();
+    select
+        .with_cte(WithClause::new().cte(paged_cte).cte(ordered_cte).to_owned())
+        .from("ordered_people")
+        .join_as(
+            JoinType::InnerJoin,
+            "person_profiles",
+            Alias::new("person"),
+            Expr::col((Alias::new("person"), Col::Id))
+                .equals(("ordered_people", "_page_person_id")),
+        );
+    apply_person_projection(&mut select, Alias::new("person"), fields);
+    if let Some(alias) = total_alias {
+        select.column(("ordered_people", alias));
+    }
+    select.order_by(("ordered_people", "_page_ord"), Order::Asc);
+    select
 }
 
 pub(super) fn person_search(term: &str, chinese: bool) -> Condition {
@@ -285,7 +339,7 @@ fn person_sort_name() -> Expr {
     Expr::cust("lower(btrim(person.name))")
 }
 
-fn person_display_name() -> Expr {
+pub(super) fn person_display_name() -> Expr {
     Expr::cust(
         r#"translate(btrim(person.name), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') COLLATE "C""#,
     )
@@ -326,7 +380,10 @@ fn identity_count(library_ids: &[i64]) -> SelectStatement {
         .take()
 }
 
-async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> DbResult<i64> {
+pub(super) async fn count_people(
+    db: &DatabaseConnection,
+    count: &SelectStatement,
+) -> DbResult<i64> {
     fetch_optional_value(db, count)
         .await?
         .ok_or_else(|| orm_err(DbErr::RecordNotFound("missing person count".into())))
@@ -334,11 +391,11 @@ async fn count_people(db: &DatabaseConnection, count: &SelectStatement) -> DbRes
 
 async fn person_rows(
     db: &DatabaseConnection,
-    mut select: SelectStatement,
+    select: SelectStatement,
     fields: Option<PersonListFields>,
 ) -> DbResult<Vec<PersonRow>> {
-    apply_person_projection(&mut select, Alias::new("person"), fields);
-    Ok(fetch_rows::<PersonQueryRow>(db, &select)
+    let query = project_deferred_person_page(select, fields, None);
+    Ok(fetch_rows::<PersonQueryRow>(db, &query)
         .await?
         .into_iter()
         .map(Into::into)
@@ -408,9 +465,14 @@ pub async fn people_page(
                 person: PersonQueryRow,
                 total: i64,
             }
-            apply_person_projection(&mut page, Alias::new("person"), fields);
-            page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
-            let rows = fetch_rows::<CountedPerson>(&db, &page).await?;
+            let query = if fields.is_some_and(|f| !f.provider_ids) {
+                apply_person_projection(&mut page, Alias::new("person"), fields);
+                page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
+                page
+            } else {
+                project_deferred_person_page(page, fields, Some("total"))
+            };
+            let rows = fetch_rows::<CountedPerson>(&db, &query).await?;
             if let Some(total) = rows.first().map(|row| row.total) {
                 return Ok((
                     rows.into_iter().map(|row| row.person.into()).collect(),

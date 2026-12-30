@@ -21,14 +21,24 @@ struct Mapping {
     columns: BTreeSet<(String, String, bool, bool)>,
     primary: BTreeSet<(String, Vec<String>)>,
     foreign: BTreeSet<(String, Vec<String>, String, Vec<String>)>,
+    // Single-column unique attributes declared on SeaORM models (excluding PKs).
+    unique_columns: BTreeSet<(String, String)>,
 }
 
 impl Mapping {
     fn add<E: EntityTrait>(&mut self, entity: E) {
         let name = entity.table_name();
+        let pk_cols: BTreeSet<String> = E::PrimaryKey::iter()
+            .map(|pk| pk.into_column().to_string())
+            .collect();
         for col in E::Column::iter() {
+            let def = col.def();
+            let col_name = col.to_string();
             self.columns
-                .insert((name.into(), col.to_string(), col.def().is_null(), false));
+                .insert((name.into(), col_name.clone(), def.is_null(), false));
+            if def.is_unique() && !pk_cols.contains(&col_name) {
+                self.unique_columns.insert((name.into(), col_name));
+            }
         }
         self.primary.insert((
             name.into(),
@@ -146,10 +156,26 @@ impl Mapping {
              FROM pg_constraint c JOIN pg_class s ON c.conrelid=s.oid JOIN pg_class t ON c.confrelid=t.oid
              WHERE c.connamespace='public'::regnamespace AND c.contype='f'"
         ).fetch_all(pool).await?;
+        let unique_columns = sqlx::query_as(
+            "SELECT t.relname::text, a.attname::text
+             FROM pg_index i
+             JOIN pg_class t ON i.indrelid = t.oid
+             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = i.indkey[0]
+             WHERE t.relnamespace = 'public'::regnamespace
+               AND t.relname <> '_sqlx_migrations'
+               AND i.indisunique
+               AND NOT i.indisprimary
+               AND i.indnkeyatts = 1
+               AND i.indpred IS NULL
+               AND i.indexprs IS NULL",
+        )
+        .fetch_all(pool)
+        .await?;
         Ok(Self {
             columns: columns.into_iter().collect(),
             primary: primary.into_iter().collect(),
             foreign: foreign.into_iter().collect(),
+            unique_columns: unique_columns.into_iter().collect(),
         })
     }
 }
@@ -158,8 +184,14 @@ impl Mapping {
 fn target_mapping_cardinality() {
     let graph = Mapping::entities();
     assert_eq!(graph.primary.len(), 45);
-    assert_eq!(graph.columns.len(), 441);
+    assert_eq!(graph.columns.len(), 442);
     assert_eq!(graph.foreign.len(), 57);
+    assert!(
+        !graph
+            .unique_columns
+            .contains(&("taxonomy_items".into(), "item_type".into())),
+        "taxonomy_items.item_type must not be marked single-column unique"
+    );
 }
 
 async fn check_catalog(db: &DatabaseConnection) -> TestResult {
@@ -336,6 +368,8 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     const SORT: &str = include_str!("../../../../migrations/pg19/004_catalog_sort_name.sql");
     const CONFIRMATION: &str =
         include_str!("../../../../migrations/pg19/005_scrape_needs_confirmation.sql");
+    const PARENTS: &str = include_str!("../../../../migrations/pg19/006_tv_episode_parents.sql");
+    const HARDENING: &str = include_str!("../../../../migrations/pg19/007_schema_hardening.sql");
     const CATALOG: &str = "SELECT c.relname::text, c.oid::bigint, pg_get_indexdef(c.oid)
         FROM pg_index i JOIN pg_class c ON i.indexrelid = c.oid
         WHERE c.relnamespace = 'public'::regnamespace AND i.indisvalid AND i.indisready
@@ -344,10 +378,11 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
                             'people_cjk_unigram_idx', 'media_entities_facets_idx',
                             'people_display_order_idx', 'people_display_name_idx',
                             'media_versions_stream_paths_idx', 'media_entities_library_type_sort_name_idx',
-                            'media_entities_catalog_type_sort_name_idx', 'media_entities_scrape_issues_idx')
+                            'media_entities_catalog_type_sort_name_idx', 'media_entities_scrape_issues_idx',
+                            'media_entities_tv_parents_idx', 'media_entities_library_id_idx')
         ORDER BY c.relname";
     let installed: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
-    assert_eq!(installed.len(), 11);
+    assert_eq!(installed.len(), 13);
     for (name, _, definition) in &installed {
         if name == "media_entities_scrape_issues_idx" {
             assert!(definition.contains("needs_confirmation"), "{definition}");
@@ -365,6 +400,8 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(PATHS).execute(pool).await?;
     sqlx::raw_sql(SORT).execute(pool).await?;
     sqlx::raw_sql(CONFIRMATION).execute(pool).await?;
+    sqlx::raw_sql(PARENTS).execute(pool).await?;
+    sqlx::raw_sql(HARDENING).execute(pool).await?;
     let reapplied: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
     assert_eq!(installed, reapplied);
     Ok(())
@@ -425,7 +462,15 @@ async fn target_schema_roundtrip() -> TestResult {
                 .await?;
         assert_eq!(
             installed,
-            [(1, true), (2, true), (3, true), (4, true), (5, true)]
+            [
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (5, true),
+                (6, true),
+                (7, true)
+            ]
         );
         check_repeatable_catalog_indexes(&pool).await?;
         let mapping = Mapping::entities();
@@ -433,6 +478,15 @@ async fn target_schema_roundtrip() -> TestResult {
         assert_eq!(mapping.primary, catalog.primary);
         assert_eq!(mapping.foreign, catalog.foreign);
         assert_eq!(mapping.columns, catalog.columns);
+        // Every SeaORM model single-column unique must match an actual PG single-column unique.
+        assert!(
+            mapping.unique_columns.is_subset(&catalog.unique_columns),
+            "SeaORM declared single-column unique(s) missing from PostgreSQL: {:?}",
+            mapping
+                .unique_columns
+                .difference(&catalog.unique_columns)
+                .collect::<Vec<_>>()
+        );
         check_catalog(&super::orm_db(&pool)).await?;
         pool.close().await;
         Ok(())

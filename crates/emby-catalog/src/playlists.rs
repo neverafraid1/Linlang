@@ -138,13 +138,12 @@ impl Playlist<'_> {
             ));
         }
         let access = UserAccessContext::load(self.actor.service, visibility_user_id).await?;
-        let entries = playlists::get_visible_items_page(
+        let policy = access.visibility_policy();
+        let entries = playlists::get_visible_items_page_with_policy(
             pool,
             self.id,
             &access.visible_library_ids,
-            access.parental_rating_limit,
-            access.policy_tags(),
-            access.policy_inclusive(),
+            policy,
             start,
             limit,
         )
@@ -156,20 +155,17 @@ impl Playlist<'_> {
         } else if start == 0 && limit > 0 {
             0
         } else {
-            playlists::get_visible_item_count(
+            playlists::get_visible_item_count_with_policy(
                 pool,
                 self.id,
                 &access.visible_library_ids,
-                access.parental_rating_limit,
-                access.policy_tags(),
-                access.policy_inclusive(),
+                policy,
             )
             .await?
         };
         let total = i32::try_from(total).unwrap_or(i32::MAX);
         let item_ids: Vec<i64> = entries.iter().map(|entry| entry.item_id).collect();
         let columns = media_fields_for(ItemProjection::Browse, fields, enable_images, None);
-        let policy = access.visibility_policy();
         let rows_by_id: HashMap<i64, _> =
             emby_db::repo::items::get_visible_by_ids_projected(pool, &item_ids, columns, policy)
                 .await?
@@ -237,15 +233,20 @@ async fn expand_playlist_item_ids(
         return Ok(Vec::new());
     }
 
-    // Playlist writes often add many selected items at once.  Validate that
-    // batch with one item lookup and one visibility lookup instead of doing
-    // the same two reads for every requested ID.  Keep input order and the
-    // single-item NotFound wording exactly as before.
-    let rows_by_id = emby_db::repo::items::playlist_targets(service.db, item_ids).await?;
+    // Load access first so TV folder expansion filters logical episode copies
+    // by visibility policy BEFORE DISTINCT ON selects a representative, and so
+    // an inaccessible earlier copy can never shadow a visible copy.
+    let access = UserAccessContext::load(service, user_id).await?;
+    let rows_by_id = emby_db::repo::items::playlist_targets_with_policy(
+        service.db,
+        item_ids,
+        &access.visible_library_ids,
+        access.visibility_policy(),
+    )
+    .await?;
     if rows_by_id.is_empty() {
         return Ok(Vec::new());
     }
-    let access = UserAccessContext::load(service, user_id).await?;
     let visible_libraries: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut expanded = Vec::with_capacity(item_ids.len());
     for item_id in item_ids {
@@ -257,12 +258,8 @@ async fn expand_playlist_item_ids(
         }
         expanded.extend_from_slice(&item.item_ids);
     }
-    if access.parental_rating_limit.is_some() || access.tag_visibility_policy.is_some() {
-        let mut checked: Vec<_> = rows_by_id
-            .keys()
-            .copied()
-            .chain(expanded.iter().copied())
-            .collect();
+    if access.visibility_policy().is_restricted() {
+        let mut checked: Vec<_> = rows_by_id.keys().copied().collect();
         checked.sort_unstable();
         checked.dedup();
         crate::access::require_items_access_with_context(service.db, &access, &checked).await?;
@@ -284,13 +281,11 @@ pub async fn playlist_detail_item(
         return Ok(None);
     }
     let access = crate::access::UserAccessContext::load(service, viewer_user_id).await?;
-    let child_count = emby_db::repo::playlists::get_visible_item_count(
+    let child_count = emby_db::repo::playlists::get_visible_item_count_with_policy(
         service.db,
         playlist.id,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
     )
     .await?;
     let dto = BaseItemDto {
@@ -414,7 +409,7 @@ mod tests {
     async fn empty_edits_and_denied_creation_do_not_invalidate_playlist_pages() {
         let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
         let authorization = crate::AuthorizationCache::new(std::sync::Arc::default());
-        let media_cache = crate::MediaReadCache::new(None);
+        let media_cache = crate::MediaReadCache::new();
         let actor = ListActor {
             service: AccessService {
                 db: &pool,

@@ -34,8 +34,6 @@ pub async fn until_cancelled<T>(
 async fn finish_cancelled(reporter: &mut ProgressReporter<'_>, reason: CancelReason) {
     let state = reporter.state;
     reporter.pending_hierarchy.cleanup(&state.db).await;
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
     reporter.progress.cancel(reason);
     reporter.report_progress(true).await;
 }
@@ -271,12 +269,10 @@ async fn prepare_import_job<'a>(
 }
 
 async fn finish_import_job(
-    state: &MigrationService,
+    _state: &MigrationService,
     cancel_rx: &ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
-    state.invalidate_all_visible_library_ids().await;
-    state.media_cache.invalidate_media_read_cache().await;
     if is_cancelled(cancel_rx) {
         return;
     }

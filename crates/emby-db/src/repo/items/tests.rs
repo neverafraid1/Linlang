@@ -44,10 +44,11 @@ fn raw_search_keeps_bigrams_verbatim_and_escapes_each_like_pattern() {
 
 #[test]
 fn positional_policy_keeps_slots_and_inclusive_index_guards() {
-    use crate::repo::positional_policy_filter;
+    use crate::repo::{BlockedUnratedItems, positional_policy_filter};
 
     let input = ["  Family ".to_owned(), " ".to_owned()];
-    let (tags, inclusive) = positional_policy_filter("ep", 8, Some(&input), true);
+    let (tags, inclusive) =
+        positional_policy_filter("ep", 8, Some(&input), true, BlockedUnratedItems::NONE);
     assert_eq!(tags, Some(vec!["family".to_owned()]));
     assert!(inclusive.contains("$8::INTEGER"));
     assert!(inclusive.contains("$10::BOOLEAN"));
@@ -55,13 +56,15 @@ fn positional_policy_keeps_slots_and_inclusive_index_guards() {
     assert!(inclusive.contains("ep.tags <> '[]'::jsonb"));
     assert!(inclusive.contains("linlang_normalized_text_array(ep.tags) ?| $9"));
 
-    let (_, exclusive) = positional_policy_filter("ep", 8, Some(&input), false);
+    let (_, exclusive) =
+        positional_policy_filter("ep", 8, Some(&input), false, BlockedUnratedItems::NONE);
     assert!(
         exclusive.contains(
             "ep.tags = '[]'::jsonb OR NOT (linlang_normalized_text_array(ep.tags) ?| $9)"
         )
     );
-    let (tags, absent) = positional_policy_filter("ep", 8, Some(&input[1..]), true);
+    let (tags, absent) =
+        positional_policy_filter("ep", 8, Some(&input[1..]), true, BlockedUnratedItems::NONE);
     assert!(tags.is_none());
     assert!(absent.contains("$9::TEXT[] IS NULL"));
     assert!(absent.contains("$10::BOOLEAN"));

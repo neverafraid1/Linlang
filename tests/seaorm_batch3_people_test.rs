@@ -556,11 +556,15 @@ async fn check_reads(pool: PgPool) -> Result<()> {
     let fast = taxonomy::list_person_page_fast(&pool, libraries, false, 0, 10, Default::default())
         .await?
         .items;
-    assert_eq!(keys(&fast), ["alice-1", "beta", "rated", "zhang", "li"]);
+    assert_eq!(
+        keys(&fast),
+        ["alice-1", "alice-2", "beta", "rated", "zhang", "li"]
+    );
     let policy = VisibilityPolicy {
         parental_rating_limit: Some(5),
         blocked_tags: Some(&[" HIDDEN ".into()]),
         tag_blocking_mode_inclusive: false,
+        ..Default::default()
     };
     let filtered = taxonomy::list_person_page_scoped(
         &pool,
@@ -628,7 +632,11 @@ async fn check_reads(pool: PgPool) -> Result<()> {
         assert_eq!(identities[&row.id], row.identity_key);
     }
 
-    for person in &fast {
+    // Only the first Alice is a favorite. The other Alice is in the visible movie.
+    for person in fast
+        .iter()
+        .filter(|person| person.identity_key != "alice-2")
+    {
         people::set_favorite(&pool, user, person.id, true).await?;
     }
     let favorite = PeopleFavoriteFilter {

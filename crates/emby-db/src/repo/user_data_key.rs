@@ -125,6 +125,30 @@ pub fn derive_entity_user_data_keys(
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
 ) -> EntityUserDataKeys {
+    derive_entity_user_data_keys_with_range(
+        entity_id,
+        item_type,
+        provider_ids,
+        series_provider_ids,
+        parent_index_number,
+        index_number,
+        None,
+    )
+}
+
+/// Multi-episode-aware variant of [`derive_entity_user_data_keys`]. When an
+/// `Episode` spans `index_number..=index_number_end` (`end > start`), its
+/// coordinate key uses `s{season}:e{start}-e{end}` so a multi-episode file
+/// never collides on cross-library playback state with a single-episode copy.
+pub fn derive_entity_user_data_keys_with_range(
+    entity_id: i64,
+    item_type: &str,
+    provider_ids: &JsonValue,
+    series_provider_ids: Option<&JsonValue>,
+    parent_index_number: Option<i32>,
+    index_number: Option<i32>,
+    index_number_end: Option<i32>,
+) -> EntityUserDataKeys {
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
 
@@ -139,6 +163,10 @@ pub fn derive_entity_user_data_keys(
             }
         }
         "Season" | "Episode" => {
+            let valid_end = (item_type == "Episode")
+                .then(|| index_number.zip(index_number_end).filter(|(s, e)| e > s))
+                .flatten()
+                .map(|(_, e)| e);
             let (prefix, suffix) = if item_type == "Season" {
                 ("season", index_number.map(|season| format!("s{season}")))
             } else {
@@ -146,7 +174,13 @@ pub fn derive_entity_user_data_keys(
                     "episode",
                     parent_index_number
                         .zip(index_number)
-                        .map(|(season, episode)| format!("s{season}:e{episode}")),
+                        .map(|(season, episode)| {
+                            if let Some(end) = valid_end {
+                                format!("s{season}:e{episode}-e{end}")
+                            } else {
+                                format!("s{season}:e{episode}")
+                            }
+                        }),
                 )
             };
             if let Some(suffix) = suffix {
@@ -170,12 +204,14 @@ pub fn derive_entity_user_data_keys(
                     );
                 }
             }
-            for (provider, id) in trusted_provider_ids(provider_ids) {
-                push_unique(
-                    &mut candidates,
-                    &mut seen,
-                    format!("{prefix}:{provider}_id:{id}"),
-                );
+            if valid_end.is_none() {
+                for (provider, id) in trusted_provider_ids(provider_ids) {
+                    push_unique(
+                        &mut candidates,
+                        &mut seen,
+                        format!("{prefix}:{provider}_id:{id}"),
+                    );
+                }
             }
         }
         other => {
@@ -417,7 +453,14 @@ query_result! {
 /// Use the same relation for optimistic checks and locked reconciliation.
 pub(crate) fn entity_identity_query() -> SelectStatement {
     Query::select()
-        .columns([EntCol::ContentId, EntCol::IndexNumber].map(|col| (MediaEntities, col)))
+        .columns(
+            [
+                EntCol::ContentId,
+                EntCol::IndexNumber,
+                EntCol::IndexNumberEnd,
+            ]
+            .map(|col| (MediaEntities, col)),
+        )
         .columns(
             [
                 Catalog::ProviderIds,
@@ -1246,6 +1289,7 @@ struct EntityIdentityQueryRow {
     content_id: i64,
     parent_index_number: Option<i32>,
     index_number: Option<i32>,
+    index_number_end: Option<i32>,
     series_provider_ids: Option<JsonValue>,
 }
 
@@ -1285,13 +1329,14 @@ pub(crate) async fn sync_locked_entities_user_data_keys_orm(
     let candidates: Vec<_> = rows
         .iter()
         .map(|row| {
-            derive_entity_user_data_keys(
+            derive_entity_user_data_keys_with_range(
                 row.id,
                 &row.media_type,
                 &row.provider_ids,
                 row.series_provider_ids.as_ref(),
                 row.parent_index_number,
                 row.index_number,
+                row.index_number_end,
             )
         })
         .collect();

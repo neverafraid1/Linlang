@@ -32,6 +32,7 @@ pub(super) async fn hls_subtitles_playlist(
         &auth,
         &id,
         Some(media_source_id.as_str()),
+        MediaSourceProjection::Tracks,
     )
     .await
     {
@@ -205,7 +206,15 @@ pub(super) async fn serve_hls_subtitle_segment(
             .into_response();
     };
     let source = q.media_source_id.as_deref();
-    let (_, row, _) = match resolve_streaming_item(state.catalog_access(), auth, id, source).await {
+    let (_, row, _) = match resolve_streaming_item(
+        state.catalog_access(),
+        auth,
+        id,
+        source,
+        MediaSourceProjection::Tracks,
+    )
+    .await
+    {
         Ok(item) => item,
         Err(response) => return response,
     };

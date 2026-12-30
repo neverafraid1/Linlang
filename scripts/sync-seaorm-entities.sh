@@ -96,6 +96,20 @@ done
 unset DATABASE_SCHEMA
 sea-orm-cli generate entity --output-dir "$work/entities" \
   --ignore-tables "catalog_entries,person_profiles,tv_folder_scope" --with-prelude none --with-serde none --date-time-crate chrono >/dev/null
+# sea-orm-codegen 2.0.4 maps the expression composite unique index
+# `(item_type, lower(name))` on `taxonomy_items` as a single-column `unique`
+# attribute on `item_type`. Strip that erroneous attribute before syncing.
+python3 - "$work/entities/taxonomy_items.rs" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+text = p.read_text(encoding="utf-8")
+updated = text.replace(
+    '    #[sea_orm(column_type = "Text", unique)]\n    pub item_type: String,',
+    '    #[sea_orm(column_type = "Text")]\n    pub item_type: String,',
+)
+p.write_text(updated, encoding="utf-8")
+PY
 generated=("$work/entities"/*.rs)
 rustfmt --edition 2024 "$work/entities/mod.rs"
 sed -n 's/^pub mod \([a-z0-9_]*\);$/\1/p' "$work/entities/mod.rs" | LC_ALL=C sort > "$work/modules"

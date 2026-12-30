@@ -258,6 +258,7 @@ pub async fn virtual_episode_page(
         3,
         policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
     );
     let comparison = match query.kind {
         VirtualEpisodeKind::Missing => "<=",
@@ -296,7 +297,8 @@ pub async fn virtual_episode_page(
                      WHERE scope.folder_type = 'Series' AND scope.folder_id = series.primary_version_id
                        AND episode.type = 'Episode' AND episode.primary_version_id IS NOT NULL
                        AND episode.parent_index_number = remote.season_number
-                       AND episode.index_number = remote.episode_number
+                       AND remote.episode_number BETWEEN episode.index_number
+                           AND COALESCE(episode.index_number_end, episode.index_number)
                  )
            ), page AS (
                SELECT * FROM candidates

@@ -1626,13 +1626,16 @@ fn referenced_paths_query() -> sea_orm::sea_query::SelectStatement {
         .to_owned()
 }
 
-/// References required alongside a logical dump. A chapter image belongs to
-/// one physical version and is recorded in its chapter JSON, outside images.
+/// References required alongside a logical dump. Chapter images and managed
+/// subtitle files belong to physical versions and are recorded inside JSONB
+/// columns rather than the `images` table.
 #[derive(Default)]
 pub struct BackupImagePaths {
     pub originals: Vec<String>,
     /// (physical item ID, exact path) from the same snapshot as the dump.
     pub chapters: Vec<(i64, String)>,
+    /// (physical item ID, exact path) of `LinlangManaged: true` external subtitles.
+    pub managed_subtitles: Vec<(i64, String)>,
 }
 
 async fn backup_image_paths_on(db: &impl ConnectionTrait) -> DbResult<BackupImagePaths> {
@@ -1648,9 +1651,23 @@ async fn backup_image_paths_on(db: &impl ConnectionTrait) -> DbResult<BackupImag
             .and_where(Expr::cust("chapters <> '[]'::jsonb")),
     )
     .await?;
+    let managed_subtitles = crate::orm::fetch_values(
+        db,
+        Query::select()
+            .column(VerCol::Id)
+            .expr(Expr::cust(
+                "jsonb_path_query(media_streams, '$[*] ? (@.LinlangManaged == true && @.Path != null).Path') #>> '{}'",
+            ))
+            .from(MediaVersions)
+            .and_where(Expr::cust(
+                "jsonb_typeof(media_streams) = 'array' AND media_streams <> '[]'::jsonb",
+            )),
+    )
+    .await?;
     Ok(BackupImagePaths {
         originals,
         chapters,
+        managed_subtitles,
     })
 }
 

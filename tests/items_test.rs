@@ -3552,6 +3552,7 @@ async fn seaorm_episode_structure_split_tag_edits_and_metadata_reset_contracts()
             series_id: series,
             season_id: second,
             index_number: Some(3),
+            index_number_end: None,
             parent_index_number: Some(2),
             managed_extra_patch: json!({"SeriesName": "三体"}),
         }),

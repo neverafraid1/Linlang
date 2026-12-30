@@ -285,6 +285,7 @@ pub async fn virtual_people_page(
         parental_rating_limit: query.parental_rating_limit,
         blocked_tags: query.policy_blocked_tags.as_deref(),
         tag_blocking_mode_inclusive: query.policy_tag_blocking_mode_inclusive,
+        block_unrated: query.policy_block_unrated,
     };
     let search_term = query
         .name_contains

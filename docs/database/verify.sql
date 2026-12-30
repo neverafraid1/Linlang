@@ -4,7 +4,7 @@ SET LOCAL search_path = public, pg_catalog;
 DO $$
 BEGIN
     IF current_database() !~ '_test$' OR EXISTS (SELECT FROM libraries)
-       OR (SELECT count(*) FROM pg_tables WHERE schemaname='public') <> 45
+       OR (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tablename <> '_sqlx_migrations') <> 45
        OR EXISTS (SELECT FROM pg_constraint WHERE connamespace='public'::regnamespace AND NOT convalidated)
     THEN RAISE EXCEPTION 'Unexpected database or unvalidated schema'; END IF;
 END $$;
@@ -125,6 +125,20 @@ SELECT pg_temp.require((SELECT count(*)=2 AND bool_and(d.playback_position_ticks
     WHERE e.library_id=10),'visible library only');
 
 -- 除预期错误外，语法、字段、触发器等其他错误一律向外抛出。
+SELECT pg_temp.reject($q$UPDATE media_entities SET official_rating = '   ' WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET tags = '{}'::jsonb WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET tags = '["ok", 1]'::jsonb WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET index_number_end = 2 WHERE id=1$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_entities SET index_number = 2, index_number_end = 2 WHERE id=6$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE media_versions SET media_sources = '{}'::jsonb WHERE id=101$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO libraries(id,name,type) VALUES (9,'bad','movies')$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO people(id,name) VALUES (9,'bad')$q$,'23514');
+SELECT pg_temp.reject($q$INSERT INTO external_list_items(id,list_id,"position",media_type,title) VALUES (9,1,0,'Movie','bad')$q$,'23514');
+SELECT pg_temp.require(
+    public.emby_provider_name('tmdbeg') = 'TmdbEg'
+    AND public.emby_provider_name('zap2it') = 'Zap2It',
+    'canonical provider casing preserves TmdbEg and Zap2It'
+);
 SELECT pg_temp.reject('UPDATE media_versions SET content_revision = -1 WHERE id=101','23514');
 SELECT pg_temp.reject($q$UPDATE media_versions SET path='/same/乙.mkv' WHERE id=101$q$,'23505');
 SELECT pg_temp.reject('UPDATE media_versions SET library_id=11 WHERE id=103','23503');

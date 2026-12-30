@@ -6,13 +6,20 @@
 //! apply them to library visibility. Keep the evaluation in one place so
 //! browse, detail and streaming routes cannot drift apart.
 
-use crate::AuthorizationCache;
-use emby_db::{DbError, DbResult, PgPool, repo::items::MediaItemFields};
+use crate::{
+    AuthorizationCache, authorization_cache::UserAccessSnapshot, user_policy::ParsedUserPolicy,
+};
+use emby_db::{
+    DbError, DbResult, PgPool,
+    repo::{
+        BlockedUnratedItems, effective_official_rating, items::MediaItemFields,
+        non_empty_official_rating,
+    },
+};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
-
-use crate::resource_ids::parse_media_id;
 
 /// Owned catalog resources for read and list endpoints.
 #[derive(Clone)]
@@ -58,29 +65,35 @@ pub async fn find_person_record_for_user(
     .await
 }
 
-async fn user_policy(service: AccessService<'_>, user_id: Uuid) -> DbResult<Value> {
-    if let Some(policy) = service.authorization.cached_user_policy(user_id).await {
+async fn load_parsed_policy(
+    service: AccessService<'_>,
+    user_id: Uuid,
+    expected_auth_epoch: u64,
+) -> DbResult<Arc<ParsedUserPolicy>> {
+    if let Some(policy) = service.authorization.cached_parsed_policy(user_id).await
+        && service.authorization.auth_cache_epoch() == expected_auth_epoch
+    {
         return Ok(policy);
     }
-    let epoch = service.authorization.auth_cache_epoch();
-    let policy = emby_db::repo::users::get_policy(service.db, user_id)
+    let raw = emby_db::repo::users::get_policy(service.db, user_id)
         .await?
-        .ok_or_else(|| emby_db::DbError::NotFound(format!("User {user_id} not found")))?;
+        .ok_or_else(|| DbError::NotFound(format!("User {user_id} not found")))?;
+    let parsed = Arc::new(ParsedUserPolicy::parse(&raw)?);
     service
         .authorization
-        .cache_user_policy_if_current(user_id, policy.clone(), epoch)
+        .cache_parsed_policy_if_current(user_id, Arc::clone(&parsed), expected_auth_epoch)
         .await;
-    Ok(policy)
+    Ok(parsed)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagVisibilityPolicy {
     pub tags: Vec<String>,
     pub inclusive: bool,
 }
 
 /// Request-scoped snapshot of a user's access constraints so browse routes
-/// fetch `UserPolicy` and visible libraries at most once per request.
+/// fetch `UserPolicy` and visible libraries atomically from a single snapshot.
 #[derive(Clone, Debug)]
 pub struct UserAccessContext {
     pub is_admin: bool,
@@ -89,9 +102,35 @@ pub struct UserAccessContext {
     pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
     pub tag_visibility_policy: Option<TagVisibilityPolicy>,
+    pub block_unrated: BlockedUnratedItems,
 }
 
 impl UserAccessContext {
+    fn from_snapshot(snapshot: &UserAccessSnapshot) -> (Self, MediaPermissions) {
+        let Some(policy) = snapshot.policy.as_ref() else {
+            let ctx = Self {
+                is_admin: false,
+                can_download: true,
+                stream_limited: false,
+                visible_library_ids: snapshot.visible_library_ids.to_vec(),
+                parental_rating_limit: None,
+                tag_visibility_policy: None,
+                block_unrated: BlockedUnratedItems::NONE,
+            };
+            return (ctx, MediaPermissions(None));
+        };
+        let ctx = Self {
+            is_admin: policy.is_administrator,
+            can_download: policy.allows("EnableContentDownloading"),
+            stream_limited: policy.simultaneous_stream_limit > 0,
+            visible_library_ids: snapshot.visible_library_ids.to_vec(),
+            parental_rating_limit: policy.effective_parental_rating_limit(),
+            tag_visibility_policy: policy.effective_tag_visibility(),
+            block_unrated: policy.effective_block_unrated(),
+        };
+        (ctx, MediaPermissions(Some(Arc::clone(policy))))
+    }
+
     pub async fn load(service: AccessService<'_>, user_id: Uuid) -> DbResult<Self> {
         Self::load_with_permissions(service, user_id)
             .await
@@ -102,40 +141,40 @@ impl UserAccessContext {
         service: AccessService<'_>,
         user_id: Uuid,
     ) -> DbResult<(Self, MediaPermissions)> {
-        let visible_epoch = service.authorization.visible_library_ids_epoch();
-        let permissions = MediaPermissions::load(service, user_id).await?;
-        let Some(policy) = permissions.0.as_ref() else {
-            let ctx = Self {
-                is_admin: false,
-                can_download: true,
-                stream_limited: false,
-                visible_library_ids: visible_library_ids(service, user_id).await?,
-                parental_rating_limit: None,
-                tag_visibility_policy: None,
+        // Attempt once, retrying at most once if an administrative revocation
+        // occurred mid-load so we never mix policy and visible libraries across
+        // different snapshots.
+        for attempt in 0..2 {
+            if let Some(snapshot) = service.authorization.cached_access_snapshot(user_id).await {
+                return Ok(Self::from_snapshot(&snapshot));
+            }
+            let expected_epochs = service.authorization.snapshot_epochs();
+            let policy = if user_id.is_nil() {
+                None
+            } else {
+                Some(load_parsed_policy(service, user_id, expected_epochs.0).await?)
             };
-            return Ok((ctx, permissions));
-        };
-        let is_admin = policy
-            .get("IsAdministrator")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let visible_library_ids =
-            visible_library_ids_with_policy_at_epoch(service, user_id, policy, visible_epoch)
-                .await?;
-        let ctx = Self {
-            is_admin,
-            can_download: permissions.allows("EnableContentDownloading"),
-            stream_limited: permissions.stream_limit()? > 0,
-            visible_library_ids,
-            parental_rating_limit: policy_parental_rating_limit(policy),
-            tag_visibility_policy: extract_tag_visibility_policy(policy),
-        };
-        Ok((ctx, permissions))
+            let rows = emby_db::repo::libraries::list_ids_and_types(service.db).await?;
+            let snapshot = build_and_cache_access_snapshot(
+                service.authorization,
+                user_id,
+                policy,
+                &rows,
+                expected_epochs,
+            )
+            .await;
+            if attempt == 0 && service.authorization.snapshot_epochs() != expected_epochs {
+                continue;
+            }
+            return Ok(Self::from_snapshot(&snapshot));
+        }
+        unreachable!("loop returns on attempt 1")
     }
 
     pub fn apply_to_item_query(&self, query: &mut emby_db::repo::items::ItemQuery) {
         query.library_ids = Some(self.visible_library_ids.clone());
         query.parental_rating_limit = self.parental_rating_limit;
+        query.policy_block_unrated = self.block_unrated;
         if let Some(policy) = &self.tag_visibility_policy {
             query.policy_tag_blocking_mode_inclusive = policy.inclusive;
             query.policy_blocked_tags = Some(policy.tags.clone());
@@ -159,21 +198,29 @@ impl UserAccessContext {
             parental_rating_limit: self.parental_rating_limit,
             blocked_tags: self.policy_tags(),
             tag_blocking_mode_inclusive: self.policy_inclusive(),
+            block_unrated: self.block_unrated,
         }
     }
 
-    /// Evaluates library visibility, `MaxParentalRating`, and `BlockedTags`
-    /// (both exclusive and `IsTagBlockingModeInclusive` modes) in memory using
-    /// the exact same rating table and trimmed case-insensitive tag semantics
-    /// as PostgreSQL `apply_to_item_query` / `policy_filter_sql`.
+    /// Evaluates library visibility, `MaxParentalRating`, `BlockUnratedItems`,
+    /// and `BlockedTags` (both exclusive and `IsTagBlockingModeInclusive` modes)
+    /// in memory using the exact same rating table and trimmed case-insensitive
+    /// tag semantics as PostgreSQL `apply_to_item_query` / `policy_filter_sql`.
     pub fn can_view_item_fields(
         &self,
         library_id: i64,
+        item_type: &str,
         official_rating: Option<&str>,
         tags: &Value,
     ) -> bool {
-        self.visible_library_ids.contains(&library_id)
-            && matches_sql_parental_rating_limit(official_rating, self.parental_rating_limit)
+        if !self.visible_library_ids.contains(&library_id) {
+            return false;
+        }
+        let normalized_rating = non_empty_official_rating(official_rating);
+        if normalized_rating.is_none() && self.block_unrated.blocks_item_type(item_type) {
+            return false;
+        }
+        matches_sql_parental_rating_limit(normalized_rating, self.parental_rating_limit)
             && self.matches_tag_visibility_policy(tags)
     }
 
@@ -232,133 +279,33 @@ fn matches_sql_parental_rating_limit(official_rating: Option<&str>, limit: Optio
     emby_db::repo::items::matches_parental_rating_limit(official_rating, Some(limit))
 }
 
-pub(crate) fn extract_tag_visibility_policy(policy: &Value) -> Option<TagVisibilityPolicy> {
-    if policy
-        .get("IsAdministrator")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let blocked_tags = policy
-        .get("BlockedTags")
-        .and_then(Value::as_array)
-        .map(|tags| {
-            tags.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|tag| !tag.is_empty())
-                .map(str::to_lowercase)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if blocked_tags.is_empty() {
-        return None;
-    }
-    let inclusive = policy
-        .get("IsTagBlockingModeInclusive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Some(TagVisibilityPolicy {
-        tags: blocked_tags,
-        inclusive,
-    })
-}
-
-pub(crate) fn policy_ids(policy: &Value, key: &str) -> Vec<i64> {
-    policy
-        .get(key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| match value {
-            Value::String(s) => parse_media_id(s),
-            Value::Number(n) => n.as_i64().filter(|id| *id > 3),
-            _ => None,
-        })
-        .collect()
+async fn build_and_cache_access_snapshot(
+    authorization: &AuthorizationCache,
+    user_id: Uuid,
+    policy: Option<Arc<ParsedUserPolicy>>,
+    library_rows: &[(i64, bool)],
+    expected_epochs: (u64, u64),
+) -> Arc<UserAccessSnapshot> {
+    let visible: Vec<i64> = match policy.as_deref() {
+        Some(parsed) => parsed.visible_library_ids(library_rows),
+        None => library_rows.iter().map(|&(id, _)| id).collect(),
+    };
+    let snapshot = Arc::new(UserAccessSnapshot {
+        policy,
+        visible_library_ids: visible.into(),
+    });
+    authorization
+        .cache_access_snapshot_if_current(user_id, Arc::clone(&snapshot), expected_epochs)
+        .await;
+    snapshot
 }
 
 /// Returns every library the user may browse. Administrators always retain
 /// access to all libraries, matching the server-side policy behavior.
 pub async fn visible_library_ids(service: AccessService<'_>, user_id: Uuid) -> DbResult<Vec<i64>> {
-    if let Some(library_ids) = service
-        .authorization
-        .cached_visible_library_ids(user_id)
-        .await
-    {
-        return Ok(library_ids);
-    }
-
-    let epoch = service.authorization.visible_library_ids_epoch();
-    if user_id.is_nil() {
-        let ids = emby_db::repo::libraries::list_ids(service.db).await?;
-        service
-            .authorization
-            .cache_visible_library_ids_if_current(user_id, ids.clone(), epoch)
-            .await;
-        return Ok(ids);
-    }
-
-    let policy = user_policy(service, user_id).await?;
-    visible_library_ids_with_policy_at_epoch(service, user_id, &policy, epoch).await
-}
-
-async fn visible_library_ids_with_policy_at_epoch(
-    service: AccessService<'_>,
-    user_id: Uuid,
-    policy: &Value,
-    expected_epoch: u64,
-) -> DbResult<Vec<i64>> {
-    if let Some(library_ids) = service
-        .authorization
-        .cached_visible_library_ids(user_id)
-        .await
-    {
-        return Ok(library_ids);
-    }
-
-    let rows = emby_db::repo::libraries::list_ids_and_types(service.db).await?;
-    Ok(resolve_and_cache_visible_library_ids_at_epoch(
-        service,
-        user_id,
-        policy,
-        rows,
-        expected_epoch,
-    )
-    .await)
-}
-
-async fn resolve_and_cache_visible_library_ids_at_epoch(
-    service: AccessService<'_>,
-    user_id: Uuid,
-    policy: &Value,
-    rows: Vec<(i64, bool)>,
-    expected_epoch: u64,
-) -> Vec<i64> {
-    let is_admin = policy
-        .get("IsAdministrator")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let enable_all = policy
-        .get("EnableAllFolders")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let ids: Vec<i64> = if !is_admin && !enable_all {
-        let enabled: HashSet<i64> = policy_ids(policy, "EnabledFolders").into_iter().collect();
-        rows.into_iter()
-            .filter_map(|(id, is_system_boxsets)| {
-                (enabled.contains(&id) || is_system_boxsets).then_some(id)
-            })
-            .collect()
-    } else {
-        rows.into_iter().map(|(id, _)| id).collect()
-    };
-    service
-        .authorization
-        .cache_visible_library_ids_if_current(user_id, ids.clone(), expected_epoch)
-        .await;
-    ids
+    Ok(UserAccessContext::load(service, user_id)
+        .await?
+        .visible_library_ids)
 }
 
 pub async fn can_access_library(
@@ -370,20 +317,6 @@ pub async fn can_access_library(
         .await?
         .into_iter()
         .any(|id| id == library_id))
-}
-
-pub(crate) fn policy_parental_rating_limit(policy: &Value) -> Option<i32> {
-    if policy
-        .get("IsAdministrator")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    policy
-        .get("MaxParentalRating")
-        .and_then(Value::as_i64)
-        .and_then(|value| i32::try_from(value).ok())
 }
 
 /// Read a single capability without constructing a complete effective policy.
@@ -405,26 +338,29 @@ pub fn policy_flag_enabled(policy: &Value, flag: &str) -> bool {
 
 /// An unbound API key has no user policy. Callers requiring a real user
 /// (such as content deletion) must check that separately.
-pub struct MediaPermissions(Option<Value>);
+#[derive(Clone, Debug)]
+pub struct MediaPermissions(Option<Arc<ParsedUserPolicy>>);
 
 impl MediaPermissions {
     pub fn stream_limit(&self) -> DbResult<u32> {
-        self.0
+        Ok(self
+            .0
             .as_ref()
-            .map_or(Ok(0), crate::user_policy::stream_limit)
+            .map_or(0, |policy| policy.simultaneous_stream_limit))
     }
 
     pub async fn load(service: AccessService<'_>, user_id: Uuid) -> DbResult<Self> {
         if user_id.is_nil() {
             return Ok(Self(None));
         }
-        Ok(Self(Some(user_policy(service, user_id).await?)))
+        let auth_epoch = service.authorization.auth_cache_epoch();
+        Ok(Self(Some(
+            load_parsed_policy(service, user_id, auth_epoch).await?,
+        )))
     }
 
     pub fn allows(&self, flag: &str) -> bool {
-        self.0
-            .as_ref()
-            .is_none_or(|policy| policy_flag_enabled(policy, flag))
+        self.0.as_ref().is_none_or(|policy| policy.allows(flag))
     }
 
     pub async fn denied_user_name(
@@ -470,8 +406,14 @@ async fn inherited_series_official_rating(
     item: &emby_db::models::MediaItemRow,
     ctx: &UserAccessContext,
 ) -> DbResult<Option<String>> {
-    if ctx.parental_rating_limit.is_none() || item.official_rating.is_some() {
+    let needs_rating =
+        ctx.parental_rating_limit.is_some() || ctx.block_unrated.blocks_item_type(&item.r#type);
+    if !needs_rating || non_empty_official_rating(item.official_rating.as_deref()).is_some() {
         return Ok(None);
+    }
+    if let Some(series_entity_id) = item.series_entity_id {
+        return emby_db::repo::items::get_entity_official_rating(service.db, series_entity_id)
+            .await;
     }
     let Some(series_id) = item.series_id else {
         return Ok(None);
@@ -485,9 +427,9 @@ async fn inherited_series_official_rating(
         },
     )
     .await?;
-    Ok(series
-        .filter(|row| row.r#type == "Series")
-        .and_then(|row| row.official_rating))
+    Ok(series.filter(|row| row.r#type == "Series").and_then(|row| {
+        non_empty_official_rating(row.official_rating.as_deref()).map(str::to_owned)
+    }))
 }
 
 pub async fn require_item_row_access(
@@ -505,8 +447,9 @@ pub async fn require_item_row_access_with_context(
     item: &emby_db::models::MediaItemRow,
 ) -> DbResult<()> {
     let inherited = inherited_series_official_rating(service, item, ctx).await?;
-    let effective_rating = item.official_rating.as_deref().or(inherited.as_deref());
-    if !ctx.can_view_item_fields(item.library_id, effective_rating, &item.tags) {
+    let effective_rating =
+        effective_official_rating(item.official_rating.as_deref(), inherited.as_deref());
+    if !ctx.can_view_item_fields(item.library_id, &item.r#type, effective_rating, &item.tags) {
         return Err(DbError::NotFound(format!("Item {} not found", item.id)));
     }
     Ok(())
@@ -651,23 +594,28 @@ pub async fn require_item_media_source_access(
         .map(|(row, _)| row)
 }
 
+/// File delivery uses the version path (including STRM targets), size and
+/// container. Only track selection needs the source and stream documents.
+pub enum MediaSourceProjection {
+    File,
+    Tracks,
+}
+
 pub async fn require_media_source_with_permissions(
     service: AccessService<'_>,
     user_id: Uuid,
     item_id: i64,
     media_source_id: Option<&str>,
+    projection: MediaSourceProjection,
 ) -> DbResult<(emby_db::models::MediaItemRow, MediaPermissions)> {
-    resolve_media_source(
-        service,
-        user_id,
-        item_id,
-        media_source_id,
-        MediaItemFields {
+    let fields = match projection {
+        MediaSourceProjection::File => MediaItemFields::ACCESS,
+        MediaSourceProjection::Tracks => MediaItemFields {
             chapters: false,
             ..MediaItemFields::PLAYBACK
         },
-    )
-    .await
+    };
+    resolve_media_source(service, user_id, item_id, media_source_id, fields).await
 }
 
 async fn resolve_media_source(
@@ -739,12 +687,12 @@ mod tests {
     fn media_permissions_match_effective_policy_for_stored_overrides() {
         let policy = json!({
             "EnableMediaPlayback": null,
-            "EnableVideoPlaybackTranscoding": "true",
             "EnableLiveTvAccess": true,
             "UnknownFutureCapability": true,
         });
         let effective = crate::user_policy::effective_user_policy(&policy);
-        let permissions = MediaPermissions(Some(policy));
+        let permissions =
+            MediaPermissions(Some(Arc::new(ParsedUserPolicy::parse(&policy).unwrap())));
         for flag in [
             "EnableMediaPlayback",
             "EnableVideoPlaybackTranscoding",
@@ -761,50 +709,44 @@ mod tests {
             );
         }
         assert!(MediaPermissions(None).allows("EnableContentDownloading"));
-    }
-
-    #[test]
-    fn enabled_folder_policy_accepts_decimal_library_ids() {
-        let ids = policy_ids(&json!({ "EnabledFolders": ["10", "42"] }), "EnabledFolders");
-        assert_eq!(ids, vec![10, 42]);
-    }
-
-    #[test]
-    fn enabled_folder_policy_rejects_system_and_non_numeric_formats() {
-        let ids = policy_ids(
-            &json!({
-                "EnabledFolders": [
-                    "1",
-                    "2",
-                    "0",
-                    "-5",
-                    "0e2a5770-617b-4ba2-ae98-1f2462c14076",
-                    "0E2A5770617B4BA2AE981F2462C14076",
-                    "25"
-                ]
-            }),
-            "EnabledFolders",
+        // Malformed boolean flag must fail closed rather than silently defaulting.
+        assert!(
+            ParsedUserPolicy::parse(&json!({"EnableVideoPlaybackTranscoding": "true"})).is_err()
         );
-        assert_eq!(ids, vec![25]);
+    }
+
+    #[test]
+    fn enabled_folder_policy_accepts_decimal_library_ids_and_rejects_malformed_entries() {
+        let parsed = ParsedUserPolicy::parse(&json!({ "EnabledFolders": ["10", "42"] })).unwrap();
+        assert_eq!(parsed.enabled_folders, vec![10, 42]);
+        for bad in [
+            json!("1"),
+            json!("2"),
+            json!("0"),
+            json!("-5"),
+            json!("0e2a5770-617b-4ba2-ae98-1f2462c14076"),
+            json!("0E2A5770617B4BA2AE981F2462C14076"),
+        ] {
+            assert!(
+                ParsedUserPolicy::parse(&json!({ "EnabledFolders": [bad, "25"] })).is_err(),
+                "invalid EnabledFolders entry must fail closed"
+            );
+        }
     }
 
     #[test]
     fn parental_rating_policy_distinguishes_null_zero_and_negative_values() {
-        assert_eq!(policy_parental_rating_limit(&json!({})), None);
+        let limit = |raw: Value| {
+            ParsedUserPolicy::parse(&raw)
+                .unwrap()
+                .effective_parental_rating_limit()
+        };
+        assert_eq!(limit(json!({})), None);
+        assert_eq!(limit(json!({ "MaxParentalRating": null })), None);
+        assert_eq!(limit(json!({ "MaxParentalRating": 0 })), Some(0));
+        assert_eq!(limit(json!({ "MaxParentalRating": -1 })), Some(-1));
         assert_eq!(
-            policy_parental_rating_limit(&json!({ "MaxParentalRating": null })),
-            None
-        );
-        assert_eq!(
-            policy_parental_rating_limit(&json!({ "MaxParentalRating": 0 })),
-            Some(0)
-        );
-        assert_eq!(
-            policy_parental_rating_limit(&json!({ "MaxParentalRating": -1 })),
-            Some(-1)
-        );
-        assert_eq!(
-            policy_parental_rating_limit(&json!({
+            limit(json!({
                 "IsAdministrator": true,
                 "MaxParentalRating": 0
             })),
@@ -824,25 +766,38 @@ mod tests {
                 tags: vec![" NSFW ".into(), "儿童不宜".into()],
                 inclusive: false,
             }),
+            block_unrated: BlockedUnratedItems::NONE,
         };
 
         // Library check comes first.
-        assert!(!base.can_view_item_fields(99, Some("G"), &json!([])));
-        assert!(base.can_view_item_fields(10, None, &json!([])));
-        assert!(base.can_view_item_fields(10, Some("  "), &json!([])));
-        assert!(base.can_view_item_fields(10, Some("pg-13"), &json!(["Family"])));
-        assert!(!base.can_view_item_fields(10, Some("R"), &json!([])));
-        assert!(!base.can_view_item_fields(10, Some("TV-MA"), &json!([])));
+        assert!(!base.can_view_item_fields(99, "Movie", Some("G"), &json!([])));
+        assert!(base.can_view_item_fields(10, "Movie", None, &json!([])));
+        assert!(base.can_view_item_fields(10, "Movie", Some("  "), &json!([])));
+        assert!(base.can_view_item_fields(10, "Movie", Some("pg-13"), &json!(["Family"])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("R"), &json!([])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("TV-MA"), &json!([])));
         // Unrecognized non-numeric ratings map to 1000 in SQL and must be blocked.
-        assert!(!base.can_view_item_fields(10, Some("UNRECOGNIZED"), &json!([])));
-        assert!(!base.can_view_item_fields(10, Some("-5"), &json!([])));
-        assert!(base.can_view_item_fields(10, Some("7"), &json!([])));
-        assert!(!base.can_view_item_fields(10, Some("8"), &json!([])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("UNRECOGNIZED"), &json!([])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("-5"), &json!([])));
+        assert!(base.can_view_item_fields(10, "Movie", Some("7"), &json!([])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("8"), &json!([])));
+
+        // BlockUnratedItems blocks blank/unrated items of matching categories only.
+        let unrated_movie = UserAccessContext {
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+            block_unrated: BlockedUnratedItems::MOVIE,
+            ..base.clone()
+        };
+        assert!(!unrated_movie.can_view_item_fields(10, "Movie", None, &json!([])));
+        assert!(!unrated_movie.can_view_item_fields(10, "Movie", Some("   "), &json!([])));
+        assert!(unrated_movie.can_view_item_fields(10, "Movie", Some("G"), &json!([])));
+        assert!(unrated_movie.can_view_item_fields(10, "Episode", None, &json!([])));
 
         // Exclusive BlockedTags: trimmed & case-insensitive matching.
-        assert!(!base.can_view_item_fields(10, Some("G"), &json!(["  nsfw  "])));
-        assert!(!base.can_view_item_fields(10, Some("G"), &json!(["儿童不宜"])));
-        assert!(base.can_view_item_fields(10, Some("G"), &json!(["Sci-Fi"])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("G"), &json!(["  nsfw  "])));
+        assert!(!base.can_view_item_fields(10, "Movie", Some("G"), &json!(["儿童不宜"])));
+        assert!(base.can_view_item_fields(10, "Movie", Some("G"), &json!(["Sci-Fi"])));
 
         // Negative MaxParentalRating blocks even unrated items (matching SQL `$limit >= 0`).
         let negative_rating = UserAccessContext {
@@ -850,8 +805,8 @@ mod tests {
             tag_visibility_policy: None,
             ..base.clone()
         };
-        assert!(!negative_rating.can_view_item_fields(10, None, &json!([])));
-        assert!(!negative_rating.can_view_item_fields(10, Some(""), &json!([])));
+        assert!(!negative_rating.can_view_item_fields(10, "Movie", None, &json!([])));
+        assert!(!negative_rating.can_view_item_fields(10, "Movie", Some(""), &json!([])));
 
         // Inclusive tag mode (`IsTagBlockingModeInclusive: true`) requires at least one match.
         let inclusive = UserAccessContext {
@@ -862,96 +817,103 @@ mod tests {
             }),
             ..base
         };
-        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!([])));
-        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!(null)));
-        assert!(!inclusive.can_view_item_fields(10, Some("R"), &json!(["Drama"])));
-        assert!(inclusive.can_view_item_fields(10, Some("R"), &json!(["  kIdS "])));
-        assert!(inclusive.can_view_item_fields(10, Some("R"), &json!(["动画"])));
+        assert!(!inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!([])));
+        assert!(!inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(null)));
+        assert!(!inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(["Drama"])));
+        assert!(inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(["  kIdS "])));
+        assert!(inclusive.can_view_item_fields(10, "Movie", Some("R"), &json!(["动画"])));
 
         // Whitespace-only BlockedTags in UserPolicy must be ignored rather than blocking everything.
         assert!(
-            extract_tag_visibility_policy(&json!({
+            ParsedUserPolicy::parse(&json!({
                 "BlockedTags": ["   ", ""],
                 "IsTagBlockingModeInclusive": true
             }))
+            .unwrap()
+            .effective_tag_visibility()
             .is_none()
         );
-        let extracted = extract_tag_visibility_policy(&json!({
+        let extracted = ParsedUserPolicy::parse(&json!({
             "BlockedTags": ["  NSFW ", "兒童不宜", "Sci-Fi"],
             "IsTagBlockingModeInclusive": false
         }))
+        .unwrap()
+        .effective_tag_visibility()
         .unwrap();
         assert_eq!(extracted.tags, vec!["nsfw", "兒童不宜", "sci-fi"]);
         assert!(!extracted.inclusive);
     }
 
     #[tokio::test]
-    async fn pre_policy_epoch_prevents_caching_stale_visible_library_ids_after_revocation() {
-        let db = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
-        let authorization = AuthorizationCache::new(std::sync::Arc::default());
-        let service = AccessService {
-            db: &db,
-            authorization: &authorization,
-        };
-
+    async fn atomic_snapshot_prevents_combining_old_policy_with_new_visible_libraries() {
+        let authorization = Arc::new(AuthorizationCache::new(Arc::default()));
         let user_id = Uuid::new_v4();
-        service
-            .authorization
-            .cache_user_policy(
-                user_id,
-                json!({
-                    "IsAdministrator": false,
-                    "EnableAllFolders": true
-                }),
-            )
-            .await;
+        let all_libraries = vec![(10_i64, false), (20_i64, false)];
 
-        // Reader captures epoch BEFORE reading `user_policy`, then an admin
-        // revokes library access before visible_library_ids finishes caching.
-        let epoch_before_policy = service.authorization.visible_library_ids_epoch();
-        let stale_policy = user_policy(service, user_id).await.unwrap();
-        authorization.invalidate_user(user_id);
-
-        let computed = resolve_and_cache_visible_library_ids_at_epoch(
-            service,
-            user_id,
-            &stale_policy,
-            vec![(10, false), (20, false)],
-            epoch_before_policy,
-        )
-        .await;
-        assert_eq!(computed, vec![10, 20]);
-        assert_eq!(
-            service
-                .authorization
-                .cached_visible_library_ids(user_id)
-                .await,
-            None,
-            "stale policy read before invalidation must not poison visible_library_ids cache"
+        // Deterministic Barrier/oneshot interleaving matching N1:
+        // T1: Request A reads old policy (lib 10 only, no blocked tags).
+        // T2: Admin revokes user and updates policy to (lib 20 only, BlockedTags=["T"]).
+        // T3: Request B publishes the new atomic snapshot (lib 20, BlockedTags=["T"]).
+        // T4: Request A finishes building from its own old policy and attempts to publish.
+        let old_policy = Arc::new(
+            ParsedUserPolicy::parse(&json!({
+                "IsAdministrator": false,
+                "EnableAllFolders": false,
+                "EnabledFolders": ["10"]
+            }))
+            .unwrap(),
+        );
+        let new_policy = Arc::new(
+            ParsedUserPolicy::parse(&json!({
+                "IsAdministrator": false,
+                "EnableAllFolders": false,
+                "EnabledFolders": ["20"],
+                "BlockedTags": ["T"]
+            }))
+            .unwrap(),
         );
 
-        // Once the epoch is current and stable, the restricted policy caches cleanly.
-        let current_epoch = service.authorization.visible_library_ids_epoch();
-        let fresh_policy = json!({
-            "IsAdministrator": false,
-            "EnableAllFolders": false,
-            "EnabledFolders": ["10"]
+        let (req_a_loaded_tx, req_a_loaded_rx) = tokio::sync::oneshot::channel();
+        let (req_b_published_tx, req_b_published_rx) = tokio::sync::oneshot::channel();
+
+        let auth_a = Arc::clone(&authorization);
+        let libs_a = all_libraries.clone();
+        let old_policy_a = Arc::clone(&old_policy);
+        let task_a = tokio::spawn(async move {
+            let epochs_a = auth_a.snapshot_epochs();
+            let _ = req_a_loaded_tx.send(());
+            let _ = req_b_published_rx.await;
+            build_and_cache_access_snapshot(&auth_a, user_id, Some(old_policy_a), &libs_a, epochs_a)
+                .await
         });
-        let fresh_ids = resolve_and_cache_visible_library_ids_at_epoch(
-            service,
+
+        req_a_loaded_rx.await.unwrap();
+        authorization.invalidate_user(user_id);
+        let epochs_b = authorization.snapshot_epochs();
+        let snap_b = build_and_cache_access_snapshot(
+            &authorization,
             user_id,
-            &fresh_policy,
-            vec![(10, false), (20, false), (30, true)],
-            current_epoch,
+            Some(Arc::clone(&new_policy)),
+            &all_libraries,
+            epochs_b,
         )
         .await;
-        assert_eq!(fresh_ids, vec![10, 30]);
-        assert_eq!(
-            service
-                .authorization
-                .cached_visible_library_ids(user_id)
-                .await,
-            Some(vec![10, 30])
-        );
+        let _ = req_b_published_tx.send(());
+
+        let snap_a = task_a.await.unwrap();
+        let (ctx_a, _) = UserAccessContext::from_snapshot(&snap_a);
+        let (ctx_b, _) = UserAccessContext::from_snapshot(&snap_b);
+
+        // Request A never sees library 20 combined with unrestricted tags.
+        assert_eq!(ctx_a.visible_library_ids, vec![10]);
+        assert!(ctx_a.tag_visibility_policy.is_none());
+        // Request B sees library 20 with BlockedTags=["t"].
+        assert_eq!(ctx_b.visible_library_ids, vec![20]);
+        assert_eq!(ctx_b.policy_tags(), Some(&["t".to_string()][..]));
+        // Cache retains Request B's consistent snapshot; Request A could not overwrite it.
+        let cached = authorization.cached_access_snapshot(user_id).await.unwrap();
+        let (ctx_cached, _) = UserAccessContext::from_snapshot(&cached);
+        assert_eq!(ctx_cached.visible_library_ids, vec![20]);
+        assert_eq!(ctx_cached.policy_tags(), Some(&["t".to_string()][..]));
     }
 }

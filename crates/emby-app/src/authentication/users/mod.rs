@@ -239,6 +239,12 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             // A lost commit acknowledgement can also mean the user is already gone.
             let committed = tx.commit().await;
             evict_cached_user_sessions(&state, uid).await;
+            state.accounts.media_cache.clear_media_resource_kinds();
+            state
+                .accounts
+                .media_cache
+                .invalidate_media_read_cache()
+                .await;
             committed?;
             if reset_removed {
                 reset::remove_password_reset_file(&state).await;
@@ -489,7 +495,7 @@ pub async fn update_policy(
     user_id: String,
     mut body: Value,
 ) -> AppResult<()> {
-    emby_catalog::user_policy::stream_limit(&body)?;
+    emby_catalog::user_policy::ParsedUserPolicy::parse(&body)?;
     if let Some(policy) = body.as_object_mut() {
         policy.insert("EnableLiveTvManagement".into(), Value::Bool(false));
         policy.insert("EnableLiveTvAccess".into(), Value::Bool(false));

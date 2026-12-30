@@ -81,8 +81,7 @@ reqwest = { version = "0.13.5", features = ["json", "query", "stream", "multipar
 # Concurrent data structures
 dashmap = "6"
 
-# Shared cache
-redis = { version = "1.8.6", default-features = false, features = ["connection-manager", "tokio-comp"] }
+# Hashing
 sha2 = "0.11.3"
 hex = "0.4"
 

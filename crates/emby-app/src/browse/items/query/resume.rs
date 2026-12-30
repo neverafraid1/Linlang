@@ -19,6 +19,32 @@ pub async fn get_resume_items(
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let (effective_library_ids, effective_parent_id, scoped_entity_ids) =
+        match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+            &state.db, parent_id, &access, user_id, None,
+        )
+        .await?
+        {
+            emby_catalog::virtual_libraries::ResolvedScope::Physical => {
+                (access.visible_library_ids.clone(), parent_id, None)
+            }
+            emby_catalog::virtual_libraries::ResolvedScope::Empty => {
+                return Ok(empty_items_value());
+            }
+            emby_catalog::virtual_libraries::ResolvedScope::Matched(scope) => {
+                let playable_ids = emby_db::repo::items::expand_playable_scope_entity_ids(
+                    &state.db,
+                    &scope.matched_entity_ids,
+                    &scope.effective_library_ids,
+                    access.visibility_policy(),
+                )
+                .await?;
+                if playable_ids.is_empty() {
+                    return Ok(empty_items_value());
+                }
+                (scope.effective_library_ids, None, Some(playable_ids))
+            }
+        };
     // Resume membership and positions follow the last committed progress.
     let options = ItemListOptions {
         projection: ItemProjection::Browse,
@@ -34,8 +60,9 @@ pub async fn get_resume_items(
         user_id,
         &access,
         ResumePage {
-            library_ids: &access.visible_library_ids,
-            parent_id,
+            library_ids: &effective_library_ids,
+            parent_id: effective_parent_id,
+            scoped_entity_ids: scoped_entity_ids.as_deref(),
             include_types: include_types_opt.as_deref(),
             start,
             limit: take,

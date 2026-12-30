@@ -12,8 +12,6 @@ fn test_config(root: &Path) -> AppConfig {
     AppConfig {
         database_url: String::new(),
         database_max_connections: 2,
-        redis_url: None,
-        redis_key_prefix: String::new(),
         server_host: "localhost".into(),
         server_port: 0,
         ffmpeg_path: "ffmpeg".into(),
@@ -215,6 +213,7 @@ fn backup_copies_only_referenced_originals_and_chapters_and_checks_blob_integrit
             .chain([path(&blob), "/media/outside.jpg".into()])
             .collect(),
         chapters: vec![(42, path(chapter))],
+        managed_subtitles: vec![],
     };
     let runtime = test_runtime();
     let data = runtime.block_on(round_trip_archive(root.path(), &config, paths()));
@@ -260,6 +259,7 @@ fn originals_only_restore_rejects_different_cache_root_before_maintenance() {
     let paths = || BackupImagePaths {
         originals: vec![blob.display().to_string()],
         chapters: vec![],
+        managed_subtitles: vec![],
     };
     test_runtime().block_on(async {
         let data = round_trip_archive(dir.path(), &source, paths()).await;
@@ -288,6 +288,7 @@ fn originals_only_restore_rejects_different_cache_root_before_maintenance() {
         let external = BackupImagePaths {
             originals: vec!["/media/films/images/poster.jpg".into()],
             chapters: vec![],
+            managed_subtitles: vec![],
         };
         artwork::verify(&state.config, &data, external)
             .await
@@ -317,6 +318,7 @@ fn missing_unsafe_and_replaced_managed_images_abort_the_snapshot() {
             BackupImagePaths {
                 originals,
                 chapters,
+                managed_subtitles: vec![],
             },
             ArchiveLimits::default(),
         ));
@@ -659,6 +661,7 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
         BackupImagePaths {
             originals: vec![source.cache_dir.join("poster.jpg").display().to_string()],
             chapters: vec![],
+            managed_subtitles: vec![],
         },
     ));
     assert_eq!(
@@ -670,6 +673,33 @@ fn managed_subtitles_and_fonts_round_trip_and_restore_previous_contents_on_rollb
         .block_on(point.replace_directories(&target, &data))
         .unwrap();
     assert_eq!(std::fs::read(&live).unwrap(), b"archived");
+
+    // Managed subtitles recorded in the DB must verify against the archive and
+    // reject mismatched subtitle roots or missing subtitle files.
+    let sub_root = tempfile::tempdir().unwrap();
+    let sub_path = source.data_dir.join("subtitles/42/sub.srt");
+    let sub_paths = || BackupImagePaths {
+        originals: vec![],
+        chapters: vec![],
+        managed_subtitles: vec![(42, sub_path.display().to_string())],
+    };
+    let sub_data = runtime.block_on(round_trip_archive(sub_root.path(), &source, sub_paths()));
+    runtime
+        .block_on(artwork::verify(&source, &sub_data, sub_paths()))
+        .unwrap();
+    // Different target data_dir rejects mismatched managed subtitle root.
+    assert!(
+        runtime
+            .block_on(artwork::verify(&target, &sub_data, sub_paths()))
+            .is_err()
+    );
+    // Deleting the staged subtitle file aborts verification.
+    std::fs::remove_file(sub_data.join("subtitles/42/sub.srt")).unwrap();
+    assert!(
+        runtime
+            .block_on(artwork::verify(&source, &sub_data, sub_paths()))
+            .is_err()
+    );
     assert!(!target.data_dir.join("subtitles/42/old.srt").exists());
     assert!(target.config_dir.join("server-id").exists());
     assert!(target.cache_dir.join("poster.jpg").exists());
@@ -1317,8 +1347,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
             "MarkerType":"Chapter","StartPositionTicks":0,"ImageTag":"marker","ImagePath":chapter_path,
         })]).await.unwrap();
         let (app, _, _) = ServiceFactory::new(
-            pool.clone(), config.clone(), tokio::sync::mpsc::channel(1).0, None,
-        );
+            pool.clone(), config.clone(), tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
         create_backup(&state).await.unwrap();
         let name = state.status_snapshot().backup_name.unwrap();
@@ -1405,7 +1434,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
         emby_db::repo::images::delete_user_images(&pool,user,"Primary",None).await.unwrap();
         items::merge_chapter_images(&pool, primary, 0, &[]).await.unwrap();
         settings::set(&pool, key, "before failure").await.unwrap();
-        let (app, _, _) = ServiceFactory::new(pool, config, tokio::sync::mpsc::channel(1).0, None);
+        let (app, _, _) = ServiceFactory::new(pool, config, tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
         assert_corrupt_dump_fails_before_maintenance(&state, dir.path()).await;
         assert_partial_dump_rejected(&state, &params, dir.path()).await;
@@ -1415,16 +1444,13 @@ fn postgres_dump_restore_and_automatic_rollback() {
         let (app, _, _) = ServiceFactory::new(
             pool,
             (*state.config).clone(),
-            tokio::sync::mpsc::channel(1).0,
-            None,
-        );
+            tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
         assert_invalid_schedule_rolls_back(&state, &params, dir.path()).await;
 
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         let (app, _, _) = ServiceFactory::new(
-            pool, (*state.config).clone(),tokio::sync::mpsc::channel(1).0,None,
-        );
+            pool, (*state.config).clone(),tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
         assert_missing_image_rolls_back(&state,dir.path(),&dump_path).await;
         check_interrupted_restore(&state.config).await.unwrap();

@@ -1,8 +1,10 @@
-//! Media item projections, version selection, and detail payload caching.
+//! Media item projections, version selection, and typed observer-independent
+//! in-process detail caching.
 
 use emby_db::{DbError, DbResult, repo::items};
 use emby_dto::{base_item::BaseItemDto, enums::MediaStreamType, media_source::MediaSourceInfo};
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -16,7 +18,7 @@ use crate::tv_metadata::attach_tv_folder_metadata;
 pub trait MediaProbeQueue: Sync {
     fn queue_missing(&self, rows: &[emby_db::models::MediaItemRow]);
     fn needs_probe(&self, row: &emby_db::models::MediaItemRow) -> bool;
-    fn retry_cached(&self, item_id: i64, sources: &[Value]);
+    fn retry_cached(&self, entity_id: i64, item_id: i64, sibling_ids: &[i64]);
 }
 
 pub struct DetailContext<'a> {
@@ -86,9 +88,9 @@ pub const ITEM_DETAIL_SHARED_CACHE_TTL: Duration = Duration::from_secs(120);
 pub const ITEM_DETAIL_USER_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// A detail page consists mostly of immutable catalogue metadata. Cache that
-/// common payload by physical version, then add the user's play state below.
-/// This keeps one hot title cheap for hundreds of users without ever sharing
-/// favourites, resume position, or download policy between them.
+/// common typed DTO by physical version (indexed by canonical entity so
+/// sibling mutations invalidate every copy), then project per request with the
+/// caller's `Fields`, policy, and user play state.
 pub fn shared_item_detail_cache_key(item_id: i64) -> String {
     format!("item-detail:shared:{item_id}")
 }
@@ -101,89 +103,142 @@ pub fn supports_shared_item_detail_cache(item_type: &str) -> bool {
     matches!(item_type, "Movie" | "Video" | "Trailer" | "Episode")
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SharedDetail {
-    library_id: i64,
-    content_id: i64,
-    retry_probe: bool,
-    payload: Value,
+/// Observer-independent, typed catalog detail shared across unrestricted
+/// viewers regardless of their requested `?Fields=` projection.
+#[derive(Clone, Debug)]
+pub struct SharedDetail {
+    pub item_id: i64,
+    pub entity_id: i64,
+    pub library_id: i64,
+    pub content_id: i64,
+    pub item_type: String,
+    pub retry_probe: bool,
+    pub sibling_version_ids: Vec<i64>,
+    pub dto: BaseItemDto,
+    pub estimated_bytes: usize,
 }
 
 impl SharedDetail {
-    fn matches(&self, id: i64, content_id: i64, kind: &str, libraries: &[i64]) -> bool {
-        libraries.contains(&self.library_id)
+    pub fn matches(&self, id: i64, content_id: i64, kind: &str, libraries: &[i64]) -> bool {
+        self.item_id == id
+            && libraries.contains(&self.library_id)
             && self.content_id == content_id
-            && self.payload.get("Id").and_then(Value::as_str) == Some(id.to_string().as_str())
-            && self.payload.get("Type").and_then(Value::as_str) == Some(kind)
-            && self.payload.get("UserData").is_none()
-            && self.payload.get("CanDownload").is_none()
+            && self.item_type == kind
+            && self.dto.user_data.is_none()
+            && self.dto.can_download.is_none()
     }
 }
 
-/// Each viewer resolves the current authorized identity before joining this read.
-/// The owner alone fetches the wide projection, versions, and parent metadata.
-pub async fn item_detail_payload(
+/// Conservative heap + struct footprint estimate for dual-bounded in-process
+/// caching of typed [`BaseItemDto`] values (avoids JSON serialization solely
+/// for sizing while accounting for Rust heap allocations).
+pub(crate) fn estimate_dto_bytes(dto: &BaseItemDto) -> usize {
+    let opt_str = |s: &Option<String>| s.as_ref().map_or(0, |v| v.len() + 24);
+    let mut bytes = std::mem::size_of::<SharedDetail>() + 512;
+    bytes += opt_str(&dto.name)
+        + opt_str(&dto.original_title)
+        + opt_str(&dto.sort_name)
+        + opt_str(&dto.overview)
+        + opt_str(&dto.path)
+        + opt_str(&dto.series_name)
+        + opt_str(&dto.season_name)
+        + opt_str(&dto.guid);
+    bytes += dto.genres.iter().map(|s| s.len() + 24).sum::<usize>();
+    bytes += dto.tags.iter().map(|s| s.len() + 24).sum::<usize>();
+    bytes += dto.studios.len() * 96;
+    bytes += dto.people.len() * 192;
+    bytes += dto.chapters.len() * 128;
+    bytes += dto.media_streams.len() * 256;
+    bytes += dto
+        .media_sources
+        .iter()
+        .map(|s| 384 + s.path.as_ref().map_or(0, String::len) + s.media_streams.len() * 256)
+        .sum::<usize>();
+    bytes += dto.provider_ids.as_ref().map_or(0, |m| m.len() * 64);
+    bytes += dto.image_tags.len() * 64;
+    bytes += dto.backdrop_image_tags.len() * 48;
+    bytes
+}
+
+fn collect_sibling_version_ids(item_id: i64, dto: &BaseItemDto) -> Vec<i64> {
+    let mut ids = vec![item_id];
+    for source in &dto.media_sources {
+        if let Some(id) = source
+            .item_id
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Loads (or reuses) the observer-independent typed [`SharedDetail`] for `id`.
+///
+/// The shared singleflight loader intentionally does NOT capture the initiating
+/// caller's `libraries` list so a single caller's scope cannot poison other
+/// concurrent viewers. Each caller verifies its own library membership and
+/// content identity independently after the shared load resolves.
+pub async fn item_detail_shared(
     state: &DetailContext<'_>,
     cache_epoch: u64,
     id: i64,
     content_id: i64,
     kind: &str,
     libraries: &[i64],
-) -> DbResult<Value> {
+) -> DbResult<Arc<SharedDetail>> {
     let not_found = || DbError::NotFound(format!("Item {id} not found"));
-    let (bytes, hit) = state
+    let (detail, hit) = state
         .media_cache
-        .shared_detail_bytes(
-            id,
-            cache_epoch,
-            |bytes| {
-                serde_json::from_slice::<SharedDetail>(bytes)
-                    .is_ok_and(|value| value.matches(id, content_id, kind, libraries))
-            },
-            async {
-                let row = items::get_by_id(state.db, id)
-                    .await?
-                    .filter(|row| row.content_id == content_id && row.r#type == kind)
-                    .ok_or_else(not_found)?;
-                let library_id = row.library_id;
-                if !libraries.contains(&library_id) {
-                    return Err(not_found());
-                }
-                let retry_probe = state.probes.needs_probe(&row);
-                let mut payload = build_item_detail_payload(state, row).await?;
-                let fields = payload
-                    .as_object_mut()
-                    .ok_or_else(|| DbError::InternalError("Expected detail object".into()))?;
-                fields.remove("UserData");
-                fields.remove("CanDownload");
-                let detail = SharedDetail {
-                    library_id,
-                    content_id,
-                    retry_probe,
-                    payload,
-                };
-                serde_json::to_vec(&detail)
-                    .map(bytes::Bytes::from)
-                    .map_err(|e| {
-                        DbError::InternalError(format!("Cannot encode shared detail: {e}"))
-                    })
-            },
-        )
+        .shared_detail(id, cache_epoch, async {
+            let row = items::get_by_id(state.db, id)
+                .await?
+                .ok_or_else(not_found)?;
+            if !supports_shared_item_detail_cache(&row.r#type) {
+                return Err(not_found());
+            }
+            let entity_id = row.entity_id;
+            let library_id = row.library_id;
+            let row_content_id = row.content_id;
+            let item_type = row.r#type.clone();
+            let retry_probe = state.probes.needs_probe(&row);
+            let mut dto = dto_with_playable_versions(state, row, Some(state.server_id)).await?;
+            attach_tv_folder_metadata(
+                state.db,
+                state.media_cache,
+                std::slice::from_mut(&mut dto),
+                emby_db::repo::VisibilityPolicy::default(),
+            )
+            .await?;
+            dto.user_data = None;
+            dto.can_download = None;
+            let sibling_version_ids = collect_sibling_version_ids(id, &dto);
+            let estimated_bytes = estimate_dto_bytes(&dto);
+            Ok(Arc::new(SharedDetail {
+                item_id: id,
+                entity_id,
+                library_id,
+                content_id: row_content_id,
+                item_type,
+                retry_probe,
+                sibling_version_ids,
+                dto,
+                estimated_bytes,
+            }))
+        })
         .await?;
-    let detail: SharedDetail = serde_json::from_slice(&bytes)
-        .map_err(|e| DbError::InternalError(format!("Cannot decode shared detail: {e}")))?;
     if !detail.matches(id, content_id, kind, libraries) {
         return Err(not_found());
     }
     if hit && detail.retry_probe {
-        let sources = detail
-            .payload
-            .get("MediaSources")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        state.probes.retry_cached(id, sources);
+        state
+            .probes
+            .retry_cached(detail.entity_id, id, &detail.sibling_version_ids);
     }
-    Ok(detail.payload)
+    Ok(detail)
 }
 
 pub async fn build_item_detail_payload(
@@ -230,18 +285,28 @@ mod tests {
     use super::*;
     #[test]
     fn shared_projection_must_match_the_requested_version_and_exclude_personal_state() {
+        let dto = BaseItemDto {
+            id: Some("11".into()),
+            item_type: Some("Movie".into()),
+            ..Default::default()
+        };
         let mut value = SharedDetail {
+            item_id: 11,
+            entity_id: 100,
             library_id: 37,
             content_id: 23,
+            item_type: "Movie".into(),
             retry_probe: false,
-            payload: serde_json::json!({"Id":"11","Type":"Movie"}),
+            sibling_version_ids: vec![11],
+            estimated_bytes: estimate_dto_bytes(&dto),
+            dto,
         };
         assert!(value.matches(11, 23, "Movie", &[37]));
         assert!(!value.matches(11, 23, "Movie", &[38]));
         assert!(!value.matches(12, 23, "Movie", &[37]));
         assert!(!value.matches(11, 42, "Movie", &[37]));
         assert!(!value.matches(11, 23, "Episode", &[37]));
-        value.payload["UserData"] = serde_json::json!({"Played":true});
+        value.dto.user_data = Some(Default::default());
         assert!(!value.matches(11, 23, "Movie", &[37]));
     }
 

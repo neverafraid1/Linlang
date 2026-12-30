@@ -13,9 +13,11 @@ case "${2:-}" in
   *) echo "Unknown option: $2" >&2; exit 2 ;;
 esac
 {
-  echo 'BEGIN;'
-  cat ../../migrations/pg19/001_initial_schema.sql
-  echo 'COMMIT;'
+  for migration in ../../migrations/pg19/[0-9]*.sql; do
+    echo 'BEGIN;'
+    cat "$migration"
+    echo 'COMMIT;'
+  done
   cat "${files[@]}"
 } | docker run --rm -i --network none --user postgres \
   --tmpfs /var/lib/postgresql --tmpfs /tmp:rw,mode=1777,size=512m \

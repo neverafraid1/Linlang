@@ -1,9 +1,8 @@
 use super::*;
 use emby_catalog::{
     detail::{
-        DetailContext, ITEM_DETAIL_USER_CACHE_TTL, attach_user_data_to_detail_payload,
-        dto_with_playable_versions, item_detail_payload, local_user_item_detail_cache_key,
-        supports_shared_item_detail_cache,
+        DetailContext, ITEM_DETAIL_USER_CACHE_TTL, dto_with_playable_versions, item_detail_shared,
+        local_user_item_detail_cache_key, supports_shared_item_detail_cache,
     },
     tv_metadata::{attach_tv_counts, attach_tv_folder_metadata},
     user_data::attach_user_data_for_content_id,
@@ -42,21 +41,22 @@ pub async fn get_user_item(
     };
     let Some(kind) = resolve_media_resource_kind_cached(&state.resources, resource_id).await?
     else {
-        if let Some(virtual_item) = emby_catalog::charts::virtual_item_detail_json(
-            state.catalog_access(),
-            server_id,
-            user_id,
-            auth.is_admin,
-            resource_id,
-        )
-        .await?
-        {
-            return crate::browse::encode(virtual_item);
-        }
         return Err(AppError::NotFound(format!("Item {id_str} not found")));
     };
     let item_id = match kind {
         MediaResourceKind::MediaVersion => resource_id,
+        MediaResourceKind::ExternalListItem => {
+            let virtual_item = emby_catalog::charts::virtual_item_detail_json(
+                state.catalog_access(),
+                server_id,
+                user_id,
+                auth.is_admin,
+                resource_id,
+            )
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("Item {id_str} not found")))?;
+            return crate::browse::encode(virtual_item);
+        }
         MediaResourceKind::Collection => {
             let collection = collection_detail_item(&state, user_id, auth.is_admin, resource_id)
                 .await?
@@ -151,13 +151,13 @@ pub async fn get_user_item(
             |error| AppError::InternalError(format!("Cannot encode media response: {error}")),
             || async {
                 let downloads_allowed = access.can_download;
-                // Tags and ratings may change without changing content_id. For
-                // restricted viewers the projection below must enforce policy
-                // in the same statement that reads the actual metadata.
-                if requested_fields.is_none() && !detail.policy.is_restricted() {
+                // Unrestricted viewers reuse the observer-independent typed
+                // `Arc<SharedDetail>` regardless of `?Fields=`, then project
+                // once per request after attaching per-user state.
+                if !detail.policy.is_restricted() {
                     let (content_id, kind) = visible_identity().await?;
                     if supports_shared_item_detail_cache(&kind) {
-                        let mut payload = item_detail_payload(
+                        let shared = item_detail_shared(
                             &detail,
                             cache_epoch,
                             item_id,
@@ -166,16 +166,24 @@ pub async fn get_user_item(
                             &access.visible_library_ids,
                         )
                         .await?;
-                        access.apply_stream_limit_to_detail(&mut payload);
-                        attach_user_data_to_detail_payload(
-                            &detail,
-                            &mut payload,
+                        let mut dto = shared.dto.clone();
+                        access.apply_stream_limit(std::slice::from_mut(&mut dto));
+                        attach_user_data_for_content_id(
+                            pool,
+                            &mut dto,
                             user_id,
                             content_id,
                             downloads_allowed,
                         )
                         .await?;
-                        return Ok(payload);
+                        return Ok(project_item_dto_with_image_options(
+                            dto,
+                            ItemProjection::Detail,
+                            requested_fields,
+                            None,
+                            None,
+                            None,
+                        ));
                     }
                 }
                 let row = emby_db::repo::items::get_visible_by_ids_projected(

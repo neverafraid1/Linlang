@@ -1,8 +1,13 @@
-//! Defaults and effective permissions shared by all catalog consumers.
+//! Defaults, strict Fail-Closed policy parsing, and effective permissions
+//! shared by all catalog consumers.
+use crate::resource_ids::parse_media_id;
+use emby_db::{DbError, DbResult, repo::BlockedUnratedItems};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Missing means unlimited. A malformed limit must never grant unlimited playback.
-pub fn stream_limit(policy: &Value) -> emby_db::DbResult<u32> {
+pub fn stream_limit(policy: &Value) -> DbResult<u32> {
     let Some(value) = policy.get("SimultaneousStreamLimit") else {
         return Ok(0);
     };
@@ -11,10 +16,240 @@ pub fn stream_limit(policy: &Value) -> emby_db::DbResult<u32> {
         .filter(|&n| n <= i32::MAX as u64)
         .map(|n| n as u32)
         .ok_or_else(|| {
-            emby_db::DbError::ValidationError(
-                "SimultaneousStreamLimit 必须为非负的 32 位整数".into(),
-            )
+            DbError::ValidationError("SimultaneousStreamLimit 必须为非负的 32 位整数".into())
         })
+}
+
+/// Strictly validated, immutable view of a persisted Emby `UserPolicy` JSONB document.
+///
+/// Follows Fail-Closed discipline: absent or explicitly permitted `null` fields
+/// take their Emby protocol default, while any present security/access field
+/// with an invalid type, out-of-range value, or unparseable member returns a
+/// validation error instead of silently falling back to an unrestricted default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUserPolicy {
+    pub is_administrator: bool,
+    pub enable_all_folders: bool,
+    pub enabled_folders: Vec<i64>,
+    pub max_parental_rating: Option<i32>,
+    pub blocked_tags: Vec<String>,
+    pub tag_blocking_mode_inclusive: bool,
+    pub block_unrated: BlockedUnratedItems,
+    pub simultaneous_stream_limit: u32,
+    capabilities: HashMap<String, bool>,
+}
+
+fn default_boolean_capabilities() -> &'static HashMap<String, bool> {
+    static DEFAULTS: OnceLock<HashMap<String, bool>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| {
+        default_user_policy()
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_bool()?)))
+            .collect()
+    })
+}
+
+fn parse_optional_bool(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> DbResult<bool> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(_) => Err(DbError::ValidationError(format!(
+            "Invalid user policy field {key}: expected boolean"
+        ))),
+    }
+}
+
+fn parse_enabled_folders(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<i64>> {
+    let Some(raw) = obj.get("EnabledFolders").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err(DbError::ValidationError(
+            "Invalid user policy field EnabledFolders: expected array".into(),
+        ));
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for entry in items {
+        let parsed = match entry {
+            Value::String(s) => parse_media_id(s),
+            Value::Number(n) => n.as_i64().filter(|id| *id > 3),
+            _ => None,
+        };
+        let Some(id) = parsed else {
+            return Err(DbError::ValidationError(
+                "Invalid user policy field EnabledFolders: contains malformed library ID".into(),
+            ));
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn parse_max_parental_rating(obj: &serde_json::Map<String, Value>) -> DbResult<Option<i32>> {
+    match obj.get("MaxParentalRating") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                DbError::ValidationError(
+                    "Invalid user policy field MaxParentalRating: expected 32-bit integer".into(),
+                )
+            }),
+        Some(_) => Err(DbError::ValidationError(
+            "Invalid user policy field MaxParentalRating: expected integer or null".into(),
+        )),
+    }
+}
+
+fn parse_blocked_tags(obj: &serde_json::Map<String, Value>) -> DbResult<Vec<String>> {
+    let Some(raw) = obj.get("BlockedTags").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = raw.as_array() else {
+        return Err(DbError::ValidationError(
+            "Invalid user policy field BlockedTags: expected array".into(),
+        ));
+    };
+    let mut tags = Vec::new();
+    for entry in entries {
+        let Some(text) = entry.as_str() else {
+            return Err(DbError::ValidationError(
+                "Invalid user policy field BlockedTags: entries must be strings".into(),
+            ));
+        };
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            tags.push(trimmed.to_lowercase());
+        }
+    }
+    Ok(tags)
+}
+
+fn parse_block_unrated_items(
+    obj: &serde_json::Map<String, Value>,
+) -> DbResult<BlockedUnratedItems> {
+    match obj.get("BlockUnratedItems") {
+        None | Some(Value::Null) => Ok(BlockedUnratedItems::NONE),
+        Some(Value::Bool(false)) => Ok(BlockedUnratedItems::NONE),
+        Some(Value::Bool(true)) => Ok(BlockedUnratedItems::ALL),
+        Some(Value::Array(entries)) => {
+            let mut mask = BlockedUnratedItems::NONE;
+            for entry in entries {
+                let Some(text) = entry.as_str() else {
+                    return Err(DbError::ValidationError(
+                        "Invalid user policy field BlockUnratedItems: entries must be strings"
+                            .into(),
+                    ));
+                };
+                let Some(flag) = BlockedUnratedItems::from_emby_name(text) else {
+                    return Err(DbError::ValidationError(format!(
+                        "Invalid user policy field BlockUnratedItems: unknown item category {text:?}"
+                    )));
+                };
+                mask = mask.union(flag);
+            }
+            Ok(mask)
+        }
+        Some(_) => Err(DbError::ValidationError(
+            "Invalid user policy field BlockUnratedItems: expected array or boolean".into(),
+        )),
+    }
+}
+
+impl ParsedUserPolicy {
+    pub fn parse(raw: &Value) -> DbResult<Self> {
+        let Some(obj) = raw.as_object() else {
+            return Err(DbError::ValidationError(
+                "Invalid user policy: expected JSON object".into(),
+            ));
+        };
+        let is_administrator = parse_optional_bool(obj, "IsAdministrator", false)?;
+        let enable_all_folders = parse_optional_bool(obj, "EnableAllFolders", true)?;
+        let enabled_folders = parse_enabled_folders(obj)?;
+        let max_parental_rating = parse_max_parental_rating(obj)?;
+        let blocked_tags = parse_blocked_tags(obj)?;
+        let tag_blocking_mode_inclusive =
+            parse_optional_bool(obj, "IsTagBlockingModeInclusive", false)?;
+        let block_unrated = parse_block_unrated_items(obj)?;
+        let simultaneous_stream_limit = stream_limit(raw)?;
+
+        let mut capabilities = HashMap::new();
+        for (flag, &default) in default_boolean_capabilities() {
+            if matches!(
+                flag.as_str(),
+                "EnableLiveTvManagement" | "EnableLiveTvAccess"
+            ) {
+                capabilities.insert(flag.clone(), false);
+                continue;
+            }
+            let enabled = parse_optional_bool(obj, flag, default)?;
+            capabilities.insert(flag.clone(), enabled);
+        }
+
+        Ok(Self {
+            is_administrator,
+            enable_all_folders,
+            enabled_folders,
+            max_parental_rating,
+            blocked_tags,
+            tag_blocking_mode_inclusive,
+            block_unrated,
+            simultaneous_stream_limit,
+            capabilities,
+        })
+    }
+
+    pub fn allows(&self, flag: &str) -> bool {
+        if matches!(flag, "EnableLiveTvManagement" | "EnableLiveTvAccess") {
+            return false;
+        }
+        self.capabilities.get(flag).copied().unwrap_or(false)
+    }
+
+    pub fn effective_parental_rating_limit(&self) -> Option<i32> {
+        (!self.is_administrator)
+            .then_some(self.max_parental_rating)
+            .flatten()
+    }
+
+    pub fn effective_block_unrated(&self) -> BlockedUnratedItems {
+        if self.is_administrator {
+            BlockedUnratedItems::NONE
+        } else {
+            self.block_unrated
+        }
+    }
+
+    pub fn effective_tag_visibility(&self) -> Option<crate::access::TagVisibilityPolicy> {
+        if self.is_administrator || self.blocked_tags.is_empty() {
+            return None;
+        }
+        Some(crate::access::TagVisibilityPolicy {
+            tags: self.blocked_tags.clone(),
+            inclusive: self.tag_blocking_mode_inclusive,
+        })
+    }
+
+    pub fn visible_library_ids(&self, rows: &[(i64, bool)]) -> Vec<i64> {
+        if !self.is_administrator && !self.enable_all_folders {
+            let enabled: HashSet<i64> = self.enabled_folders.iter().copied().collect();
+            rows.iter()
+                .filter_map(|&(id, is_system_boxsets)| {
+                    (enabled.contains(&id) || is_system_boxsets).then_some(id)
+                })
+                .collect()
+        } else {
+            rows.iter().map(|&(id, _)| id).collect()
+        }
+    }
 }
 
 pub fn default_user_policy() -> Value {
@@ -124,6 +359,55 @@ mod tests {
             json!("1"),
         ] {
             assert!(stream_limit(&json!({"SimultaneousStreamLimit": value})).is_err());
+        }
+    }
+
+    #[test]
+    fn parsed_user_policy_fails_closed_on_corrupted_security_fields() {
+        // Missing fields get defaults; null MaxParentalRating means unrestricted.
+        let empty = ParsedUserPolicy::parse(&json!({})).unwrap();
+        assert!(!empty.is_administrator);
+        assert!(empty.enable_all_folders);
+        assert_eq!(empty.effective_parental_rating_limit(), None);
+        assert_eq!(empty.effective_block_unrated(), BlockedUnratedItems::NONE);
+        assert!(empty.allows("EnableMediaPlayback"));
+        assert!(!empty.allows("EnableContentDownloading"));
+        assert!(!empty.allows("EnableLiveTvAccess"));
+
+        // Valid BlockUnratedItems categories parse cleanly.
+        let unrated =
+            ParsedUserPolicy::parse(&json!({"BlockUnratedItems": ["Movie", "Series"]})).unwrap();
+        assert!(unrated.effective_block_unrated().blocks_item_type("Movie"));
+        assert!(
+            unrated
+                .effective_block_unrated()
+                .blocks_item_type("Episode")
+        );
+        assert!(
+            !unrated
+                .effective_block_unrated()
+                .blocks_item_type("Trailer")
+        );
+
+        // Corrupted security fields must fail closed instead of falling back.
+        for bad in [
+            json!([]),
+            json!({"MaxParentalRating": "7"}),
+            json!({"MaxParentalRating": 9_999_999_999_i64}),
+            json!({"BlockedTags": "NSFW"}),
+            json!({"BlockedTags": ["ok", 42]}),
+            json!({"IsTagBlockingModeInclusive": "true"}),
+            json!({"EnabledFolders": "10"}),
+            json!({"EnabledFolders": ["1", "25"]}),
+            json!({"EnabledFolders": ["not-an-id"]}),
+            json!({"BlockUnratedItems": ["NotACategory"]}),
+            json!({"BlockUnratedItems": [123]}),
+            json!({"EnableMediaPlayback": "true"}),
+        ] {
+            assert!(
+                ParsedUserPolicy::parse(&bad).is_err(),
+                "expected fail-closed error for {bad}"
+            );
         }
     }
 }

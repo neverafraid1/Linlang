@@ -111,18 +111,31 @@ pub(super) async fn resolve_parents(
     })
 }
 
+pub(super) fn normalized_episode_end(
+    item_type: &str,
+    index_number: Option<i32>,
+    index_number_end: Option<i32>,
+) -> Option<i32> {
+    if item_type != "Episode" {
+        return None;
+    }
+    let start = index_number?;
+    index_number_end.filter(|&end| end > start)
+}
+
 pub(super) fn insert_keys(
     row: &MediaItemInsert,
     provider_ids: &JsonValue,
     series_providers: Option<&JsonValue>,
 ) -> EntityUserDataKeys {
-    user_data_key::derive_entity_user_data_keys(
+    user_data_key::derive_entity_user_data_keys_with_range(
         0,
         &row.item_type,
         provider_ids,
         series_providers,
         row.parent_index_number,
         row.index_number,
+        normalized_episode_end(&row.item_type, row.index_number, row.index_number_end),
     )
 }
 
@@ -414,6 +427,14 @@ async fn insert_destination(
                 Expr::col((Catalog::Table, EntCol::TvParentId)).in_subquery(version_entity(parent)),
             )
             .and_where(Expr::col((Catalog::Table, EntCol::IndexNumber)).eq(number));
+        match normalized_episode_end(&row.item_type, row.index_number, row.index_number_end) {
+            Some(end) => {
+                query.and_where(Expr::col((Catalog::Table, EntCol::IndexNumberEnd)).eq(end));
+            }
+            None => {
+                query.and_where(Expr::col((Catalog::Table, EntCol::IndexNumberEnd)).is_null());
+            }
+        }
         if let Some(season) = row.parent_index_number {
             query.and_where(Expr::col((Catalog::Table, Catalog::ParentIndexNumber)).eq(season));
         } else if row.season_id.is_none() {
@@ -474,10 +495,15 @@ fn entity_model(
         tv_parent_id: Set(parents.tv),
         tv_parent_type: Set(parents.kind.map(str::to_owned)),
         index_number: Set(row.index_number),
+        index_number_end: Set(normalized_episode_end(
+            &row.item_type,
+            row.index_number,
+            row.index_number_end,
+        )),
         observed_season_number: Set(row.parent_index_number),
         production_year: Set(row.production_year),
         community_rating: Set(normalized_community_rating(row.community_rating)),
-        official_rating: Set(row.official_rating.clone()),
+        official_rating: Set(non_empty_trimmed(row.official_rating.as_deref())),
         date_created: Set(row.date_created.fixed_offset()),
         date_modified: Set(row.date_modified.map(|dt| dt.fixed_offset())),
         premiere_date: Set(row.premiere_date.map(|dt| dt.fixed_offset())),

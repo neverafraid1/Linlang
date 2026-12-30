@@ -205,6 +205,7 @@ impl HlsSegments {
             user_id,
             original_id,
             meta.request_meta.media_source_id.as_deref(),
+            emby_catalog::access::MediaSourceProjection::File,
         )
         .await?;
         if !owner.is_playable() || owner.id != owner_id {

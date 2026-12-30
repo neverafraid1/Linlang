@@ -301,6 +301,7 @@ pub fn row_to_dto_with_server_id(
         series_name,
         season_name,
         index_number: row.index_number,
+        index_number_end: row.index_number_end,
         parent_index_number: row.parent_index_number,
         production_year: row.production_year,
         community_rating: row.community_rating,
@@ -1183,6 +1184,7 @@ mod tests {
             visible_library_ids: vec![row.library_id],
             parental_rating_limit: None,
             tag_visibility_policy: None,
+            block_unrated: Default::default(),
         };
         let unrestricted = access.item_dto(row.clone(), "server");
         assert!(unrestricted.media_sources[1].supports_direct_play);

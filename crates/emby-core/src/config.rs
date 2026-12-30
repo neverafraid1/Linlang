@@ -105,12 +105,6 @@ pub struct AppConfig {
     /// Maximum connections in the PostgreSQL pool
     pub database_max_connections: u32,
 
-    /// Optional shared Redis cache. When empty, only local in-memory and disk caches are used.
-    pub redis_url: Option<String>,
-
-    /// Redis key namespace prefix for sharing one Redis instance across deployments.
-    pub redis_key_prefix: String,
-
     /// HTTP listen host
     pub server_host: String,
 
@@ -220,9 +214,6 @@ impl AppConfig {
         let database_max_connections =
             env_parsed("DATABASE_MAX_CONNECTIONS", DEFAULT_DATABASE_MAX_CONNECTIONS)?
                 .clamp(MIN_DATABASE_MAX_CONNECTIONS, MAX_DATABASE_MAX_CONNECTIONS);
-        let redis_url = env_string("REDIS_URL");
-        let redis_key_prefix =
-            env_string("REDIS_KEY_PREFIX").unwrap_or_else(|| "linlang:v1".into());
         let server_host = env_string("SERVER_HOST").unwrap_or_else(|| "0.0.0.0".into());
         let server_port = env_parsed("SERVER_PORT", 8096)?;
         let ffmpeg_path = env_path_or_else("FFMPEG_PATH", || resolve_default_binary("ffmpeg"));
@@ -240,8 +231,6 @@ impl AppConfig {
         Ok(Self {
             database_url,
             database_max_connections,
-            redis_url,
-            redis_key_prefix,
             server_host,
             server_port,
             ffmpeg_path,

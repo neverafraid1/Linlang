@@ -29,7 +29,6 @@ use emby_api::router::build_service;
 use emby_app::assembly::ServiceWiring;
 use emby_app::configuration::RuntimeLimit;
 use emby_app::runtime::ServiceFactory;
-use emby_app::runtime::cache::RedisCache;
 use emby_app::tasks::{TaskScheduler, TaskSupervisor};
 use emby_app::types::ServerControl;
 use emby_core::{
@@ -429,32 +428,13 @@ async fn main() {
     let settings = persisted_settings.unwrap_or_default();
 
     // 8. Build ServiceFactory
-    let redis_cache = match config.redis_url.as_deref().map(str::trim) {
-        Some(url) if !url.is_empty() => {
-            match RedisCache::connect(url, &config.redis_key_prefix).await {
-                Ok(cache) => {
-                    info!(key_prefix = %config.redis_key_prefix, "Connected to Redis shared cache");
-                    Some(cache)
-                }
-                Err(error) => {
-                    warn!(%error, "Cannot connect to Redis; continuing with local and PostgreSQL caches");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
     let (fs_event_tx, fs_event_rx) = mpsc::channel::<FsEvent>(DEFAULT_FS_WATCHER_CHANNEL_BUFFER);
     let (webhook_tx, webhook_rx) = mpsc::channel::<emby_core::webhook::WebhookEvent>(1024);
     let (poster_tx, poster_rx) = mpsc::channel(2048);
     let (scrobble_tx, scrobble_rx) = mpsc::channel::<emby_core::scrobble::ScrobbleEvent>(512);
     let playback_reporting_queue = emby_app::playback_reporting::PlaybackReportingQueue::default();
-    let (mut app_state, activity_rx, playback_progress_rx) = ServiceFactory::new(
-        pool.clone(),
-        config.clone(),
-        fs_event_tx.clone(),
-        redis_cache,
-    );
+    let (mut app_state, activity_rx, playback_progress_rx) =
+        ServiceFactory::new(pool.clone(), config.clone(), fs_event_tx.clone());
     app_state
         .media_cache
         .set_byte_limits(media_bytes, media_entry_bytes);

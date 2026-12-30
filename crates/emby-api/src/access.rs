@@ -53,8 +53,11 @@ pub(crate) async fn feature_policy_denial(
         Ok(None) => None,
         Err(error) => {
             if !auth.user_id.is_nil()
-                && let Some(cached) = access.authorization.cached_user_policy(auth.user_id).await
-                && !crate::access::policy_flag_enabled(&cached, policy_field)
+                && let Some(cached) = access
+                    .authorization
+                    .cached_parsed_policy(auth.user_id)
+                    .await
+                && !cached.allows(policy_field)
             {
                 let name = auth
                     .user_name
@@ -519,8 +522,6 @@ mod tests {
         let config = AppConfig {
             database_url: "postgres://localhost/unused".into(),
             database_max_connections: 1,
-            redis_url: None,
-            redis_key_prefix: "test".into(),
             server_host: "127.0.0.1".into(),
             server_port: 0,
             ffmpeg_path: "ffmpeg".into(),

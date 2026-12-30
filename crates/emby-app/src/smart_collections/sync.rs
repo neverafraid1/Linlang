@@ -124,7 +124,7 @@ mod tests {
     async fn cancelling_while_a_manual_sync_owns_the_rule_skips_scheduled_work() {
         let pool = emby_db::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
         pool.close().await;
-        let cache = emby_catalog::MediaReadCache::new(None);
+        let cache = emby_catalog::MediaReadCache::new();
         let (stop, cancel) = tokio::sync::watch::channel(false);
         let _manual = lock_smart_collection_sync(-1).await;
         let mut refresh = std::pin::pin!(super::super::service::sync_rule(

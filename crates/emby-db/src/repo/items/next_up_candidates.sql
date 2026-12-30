@@ -2,7 +2,7 @@ WITH latest_watched AS (
     SELECT DISTINCT ON (series_entity.content_id)
         series_entity.content_id AS series_key,
         COALESCE(m.parent_index_number, 0) AS watched_season,
-        COALESCE(m.index_number, 0) AS watched_episode,
+        COALESCE(m.index_number_end, m.index_number, 0) AS watched_episode,
         uid.last_played_date
     FROM user_item_data uid
     JOIN catalog_entries m ON m.content_id = uid.content_id
@@ -16,11 +16,11 @@ WITH latest_watched AS (
       AND m.primary_version_id IS NOT NULL
       AND m.library_id = ANY($2)
       AND {policy_filter}
-      AND m.parent_index_number > 0
+      AND (m.parent_index_number IS NULL OR m.parent_index_number > 0)
     ORDER BY series_entity.content_id,
              uid.last_played_date DESC,
              COALESCE(m.parent_index_number, 0) DESC,
-             COALESCE(m.index_number, 0) DESC,
+             COALESCE(m.index_number_end, m.index_number, 0) DESC,
              m.primary_version_id ASC
 ),
 -- Resolve watched shows and their episode parents once. Inlining this join
@@ -43,8 +43,8 @@ candidates AS (
      AND m.type = 'Episode'
     WHERE m.primary_version_id IS NOT NULL
       AND m.library_id = ANY($2)
-      AND m.parent_index_number > 0
-      AND m.parent_index_number >= matched_series.watched_season
+      AND (m.parent_index_number IS NULL OR m.parent_index_number > 0)
+      AND COALESCE(m.parent_index_number, 0) >= matched_series.watched_season
       AND (
           COALESCE(m.parent_index_number, 0),
           COALESCE(m.index_number, 0)

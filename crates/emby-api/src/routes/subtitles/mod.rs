@@ -218,6 +218,7 @@ async fn subtitle_source(
         auth.user_id,
         item_id,
         Some(media_source_id),
+        crate::access::MediaSourceProjection::Tracks,
     )
     .await
     .map_err(|e| ApiError::from(emby_app::AppError::from(e)).into_response())?;

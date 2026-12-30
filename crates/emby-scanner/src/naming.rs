@@ -121,6 +121,7 @@ pub struct ParsedEpisodeName {
     pub year: Option<i32>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
+    pub episode_number_end: Option<i32>,
     pub episode_title: Option<String>,
     pub series_dir: Option<PathBuf>,
     pub season_dir: Option<PathBuf>,
@@ -149,10 +150,21 @@ impl ParsedEpisodeName {
             year,
             season_number: None,
             episode_number: None,
+            episode_number_end: None,
             episode_title: None,
             series_dir: None,
             season_dir: None,
         }
+    }
+
+    fn resolve_range_end(&mut self, stem: &str) {
+        self.episode_number_end = self.episode_number.and_then(|start| {
+            emby_core::episode_range::parse_episode_range_end_for_stem(
+                stem,
+                self.season_number,
+                start,
+            )
+        });
     }
 }
 
@@ -162,7 +174,7 @@ pub fn parse_episode_name_for_path(
     library_paths: &[PathBuf],
 ) -> ParsedEpisodeName {
     let path_context = episode_path_context(media_path, library_paths);
-    if let Some(mut parsed) = parse_episode_name(stem) {
+    let mut parsed = if let Some(mut parsed) = parse_episode_name(stem) {
         if let Some(context) = path_context {
             // TV layouts use the directory above `Season N`
             // as the stable series identity. Filenames commonly use an
@@ -174,9 +186,12 @@ pub fn parse_episode_name_for_path(
             parsed.series_dir = context.series_dir;
             parsed.season_dir = context.season_dir;
         }
-        return parsed;
-    }
-    ParsedEpisodeName::fallback_with_context(stem, path_context)
+        parsed
+    } else {
+        ParsedEpisodeName::fallback_with_context(stem, path_context)
+    };
+    parsed.resolve_range_end(stem);
+    parsed
 }
 
 impl ParsedEpisodeName {
@@ -193,6 +208,7 @@ impl ParsedEpisodeName {
                 season_number: explicit_season.or(context.season_number),
                 episode_number: explicit_episode
                     .or_else(|| contextual_episode_number(stem, context.season_number.is_some())),
+                episode_number_end: None,
                 episode_title: None,
                 series_dir: context.series_dir,
                 season_dir: context.season_dir,
@@ -394,7 +410,10 @@ fn contextual_episode_number(stem: &str, has_season_context: bool) -> Option<i32
         regex::Regex::new(r"(?ix)(?:^|[\s._\-\[])EP?(?P<episode>\d{1,4})(?:$|[\s._\-\]])").ok()
     });
     static CHINESE_EPISODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
-        regex::Regex::new(r"第[\s._-]*(?P<episode>\d{1,4})[\s._-]*(?:集|话|話|期)").ok()
+        regex::Regex::new(
+            r"第[\s._-]*(?P<episode>\d{1,4})(?:[\s._-]*(?:[-~至到])[\s._-]*\d{1,4})?[\s._-]*(?:集|话|話|期)",
+        )
+        .ok()
     });
     static DASH_EPISODE: LazyLock<Option<regex::Regex>> = LazyLock::new(|| {
         regex::Regex::new(r"(?:^|[\s._])-[\s._]*(?P<episode>\d{1,4})(?:$|[\s._\-\[\(（「])").ok()
@@ -470,16 +489,19 @@ pub fn parse_episode_name(stem: &str) -> Option<ParsedEpisodeName> {
         .map(|m| normalize_episode_tail(m.as_str()))
         .filter(|s| !s.is_empty());
 
-    Some(ParsedEpisodeName {
+    let mut parsed = ParsedEpisodeName {
         series_name: series_name.clone(),
         series_search_name: series_name,
         year,
         season_number,
         episode_number,
+        episode_number_end: None,
         episode_title,
         series_dir: None,
         season_dir: None,
-    })
+    };
+    parsed.resolve_range_end(stem);
+    Some(parsed)
 }
 
 /// Replace scene-release separator dots with spaces while preserving decimal

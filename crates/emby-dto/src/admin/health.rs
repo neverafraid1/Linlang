@@ -8,7 +8,6 @@ pub enum HealthKind {
     Mount,
     Directory,
     Database,
-    Cache,
     Tmdb,
     Probe,
 }

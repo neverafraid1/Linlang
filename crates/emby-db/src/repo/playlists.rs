@@ -521,11 +521,42 @@ pub async fn get_visible_items_page(
     start_index: i64,
     limit: i64,
 ) -> DbResult<Vec<VisiblePlaylistItemPageRow>> {
+    get_visible_items_page_with_policy(
+        pool,
+        playlist_id,
+        visible_library_ids,
+        VisibilityPolicy {
+            parental_rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+        start_index,
+        limit,
+    )
+    .await
+}
+
+pub async fn get_visible_items_page_with_policy(
+    pool: &PgPool,
+    playlist_id: i64,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+) -> DbResult<Vec<VisiblePlaylistItemPageRow>> {
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let (normalized_tags, policy_filter) =
-        positional_policy_filter("entity", 5, policy_tags, policy_inclusive);
+    let (normalized_tags, policy_filter) = positional_policy_filter(
+        "entity",
+        5,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
+    let parental_rating_limit = policy.parental_rating_limit;
+    let policy_inclusive = policy.tag_blocking_mode_inclusive;
     let sql = format!(
         r#"SELECT entry.entry_id,
                   resolved.primary_version_id AS item_id,
@@ -594,17 +625,30 @@ pub async fn get_visible_item_count(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> DbResult<i64> {
-    if visible_library_ids.is_empty() {
-        return Ok(0);
-    }
-    let visible = visible_entry_select(
+    get_visible_item_count_with_policy(
+        pool,
+        playlist_id,
         visible_library_ids,
         VisibilityPolicy {
             parental_rating_limit,
             blocked_tags: policy_tags,
             tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
         },
-    );
+    )
+    .await
+}
+
+pub async fn get_visible_item_count_with_policy(
+    pool: &PgPool,
+    playlist_id: i64,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<i64> {
+    if visible_library_ids.is_empty() {
+        return Ok(0);
+    }
+    let visible = visible_entry_select(visible_library_ids, policy);
     let count = PlaylistItems::find()
         .filter(ItemCol::PlaylistId.eq(playlist_id))
         .filter(Expr::exists(visible))

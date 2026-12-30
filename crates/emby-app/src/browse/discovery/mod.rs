@@ -31,7 +31,7 @@ use crate::resource_ids::{
 use emby_catalog::SearchSortFlags;
 use emby_catalog::{
     access::find_person_record_for_user,
-    feeds::{next_up_episode_rows_projected, next_up_global_scoped_episode_rows_projected},
+    feeds::{next_up_episode_rows_with_policy, next_up_global_scoped_episode_rows_with_policy},
     projection::{
         ItemProjection, project_items_with_image_options, rows_to_list_dtos_with_server_id,
     },
@@ -336,14 +336,12 @@ pub async fn get_similar_items(
     let limit = q.limit.unwrap_or(i64::MAX).max(0);
     // The source is checked on every request. Read the projected matches and current user data together.
     let options = q.list_options(ItemProjection::Browse, true);
-    let rows = emby_db::repo::items::get_similar_items_projected(
+    let rows = emby_db::repo::items::get_similar_items_with_policy(
         &state.db,
         uid,
         &item.r#type,
         &access.visible_library_ids,
-        access.parental_rating_limit,
-        access.policy_tags(),
-        access.policy_inclusive(),
+        access.visibility_policy(),
         limit,
         options.media_fields(None),
     )

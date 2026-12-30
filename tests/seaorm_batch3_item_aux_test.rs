@@ -138,6 +138,7 @@ async fn series_and_season_renames_keep_episode_search_keys_local() -> Result<()
             series_id,
             season_id,
             index_number: Some(2),
+            index_number_end: None,
             parent_index_number: Some(1),
             managed_extra_patch: json!({"SeriesName": "远方", "SeasonName": "第一季·特别篇"}),
         }),

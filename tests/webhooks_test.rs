@@ -388,7 +388,7 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
     let (fs, _fs_rx) = tokio::sync::mpsc::channel(1);
     let (webhook, _webhook_rx) = tokio::sync::mpsc::channel(1);
     let (restarted, _, _) =
-        emby_app::runtime::ServiceFactory::new(pool.clone(), (*app.state.config).clone(), fs, None);
+        emby_app::runtime::ServiceFactory::new(pool.clone(), (*app.state.config).clone(), fs);
     let restarted = restarted.with_webhook_sender(webhook);
     let fresh = Arc::new(restarted.webhooks());
     let events = restarted.library_events();

@@ -10,8 +10,6 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
     let config = emby_core::config::AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: "/bin/true".into(),
@@ -265,8 +263,6 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     let config = emby_core::config::AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: sentinel_ffmpeg.clone(),

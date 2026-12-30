@@ -9,8 +9,6 @@ fn test_api_state_for_subtitles(
     let config = emby_core::config::AppConfig {
         database_url: "postgres://localhost/unused".into(),
         database_max_connections: 1,
-        redis_url: None,
-        redis_key_prefix: "test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         ffmpeg_path: std::path::PathBuf::from("/nonexistent/ffmpeg"),
@@ -24,7 +22,7 @@ fn test_api_state_for_subtitles(
     };
     let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let (app, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx, None);
+    let (app, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx);
     let cloud = emby_clouddrive::CloudDriveService::from_initial_config(cloud_config);
     let delivery = app.delivery(Default::default(), cloud.clone());
     (app.subtitles(delivery), cloud)

@@ -309,6 +309,9 @@ impl PlaybackService {
         let Some(previous) = self.capabilities(id).await? else {
             return Ok(None);
         };
+        if update.repeats_state(&previous) {
+            return Ok(None);
+        }
         let mut value = (*previous).clone();
         update.apply(&mut value)?;
         Ok((value != *previous).then_some(PendingCapabilities {

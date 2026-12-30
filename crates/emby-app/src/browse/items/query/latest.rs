@@ -90,7 +90,9 @@ fn configure_latest_physical_query(
     if item_types.is_empty() {
         return false;
     }
-    if item_types.iter().any(|item_type| item_type == "Series") {
+    if !(group_items && parent.is_some())
+        && item_types.iter().any(|item_type| item_type == "Series")
+    {
         query.sort_by = Some("DateLastContentAdded,DateCreated".into());
     }
     if item_types.len() == 1 {

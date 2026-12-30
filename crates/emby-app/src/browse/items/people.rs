@@ -10,12 +10,15 @@ pub(super) fn apply_person_filters(
     person_types: Option<&str>,
 ) {
     let requested_ids = csv_values(person_ids);
-    let names = csv_values(persons);
-    if !requested_ids.is_empty() {
+    // Some clients send the display label along with the selected person.
+    // A name-only filter must never broaden an explicit identity selection.
+    if requested_ids.is_empty() {
+        let names = csv_values(persons);
+        if !names.is_empty() {
+            query.person_names = Some(names);
+        }
+    } else {
         query.person_ids = Some(requested_ids);
-    }
-    if !names.is_empty() {
-        query.person_names = Some(names);
     }
     let types = person_type_filter_values(person_types);
     if !types.is_empty() {

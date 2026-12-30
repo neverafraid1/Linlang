@@ -156,21 +156,49 @@ fn person_ids(person: &PersonInfo) -> HashMap<String, String> {
     ids
 }
 
-fn person_match(primary: &[PersonInfo], other: &PersonInfo) -> Option<usize> {
-    let ids = person_ids(other);
-    let name = normalized_search_key(&other.name);
-    let mut by_name = None;
-    for (index, person) in primary.iter().enumerate() {
-        match compare_identity(&person_ids(person), &ids) {
-            IdentityMatch::Corroborated => return Some(index),
-            IdentityMatch::Conflict => continue,
-            IdentityMatch::Unrelated => {}
+// Match explicit IDs across the entire cast before consulting names. Each
+// credit is used at most once, even for people with multiple roles.
+fn match_credits(primary: &[PersonInfo], incoming: &[PersonInfo]) -> Vec<Option<usize>> {
+    let known: Vec<_> = primary.iter().map(person_ids).collect();
+    let ids: Vec<_> = incoming.iter().map(person_ids).collect();
+    let mut used = vec![false; primary.len()];
+    let mut matches = vec![None; incoming.len()];
+    for (i, candidate) in ids.iter().enumerate() {
+        if candidate.is_empty() || incoming[i].name.trim().is_empty() {
+            continue;
         }
-        if by_name.is_none() && !name.is_empty() && normalized_search_key(&person.name) == name {
-            by_name = Some(index);
+        if let Some(j) = (0..known.len()).find(|&j| {
+            !used[j] && compare_identity(&known[j], candidate) == IdentityMatch::Corroborated
+        }) {
+            matches[i] = Some(j);
+            used[j] = true;
         }
     }
-    by_name
+
+    let names: Vec<_> = primary
+        .iter()
+        .chain(incoming)
+        .map(|p| normalized_search_key(&p.name))
+        .collect();
+    let mut counts = HashMap::<&str, usize>::new();
+    for name in &names {
+        *counts.entry(name).or_default() += 1;
+    }
+    let (previous, next) = names.split_at(primary.len());
+    for (i, name) in next.iter().enumerate() {
+        // One occurrence on each side. Repeated names stay ambiguous even
+        // when a different credit with the same name was matched by ID.
+        if matches[i].is_none()
+            && !name.is_empty()
+            && counts.get(name.as_str()) == Some(&2)
+            && let Some(j) = previous.iter().position(|n| n == name)
+            && !used[j]
+            && compare_identity(&known[j], &ids[i]) == IdentityMatch::Unrelated
+        {
+            matches[i] = Some(j);
+        }
+    }
+    matches
 }
 
 fn backfill_text(primary: &mut Option<String>, other: &Option<String>) {
@@ -186,15 +214,30 @@ fn backfill_text(primary: &mut Option<String>, other: &Option<String>) {
 }
 
 fn merge_people(primary: &mut Vec<PersonInfo>, incoming: &[PersonInfo]) {
-    let first_source = primary.is_empty();
-    for person in incoming.iter().filter(|p| !p.name.trim().is_empty()) {
-        if !first_source && let Some(index) = person_match(primary, person) {
+    if incoming.is_empty() {
+        return;
+    }
+    if primary.is_empty() {
+        primary.extend(
+            incoming
+                .iter()
+                .filter(|p| !p.name.trim().is_empty())
+                .cloned(),
+        );
+        return;
+    }
+    let matches = match_credits(primary, incoming);
+    for (person, index) in incoming.iter().zip(matches) {
+        if person.name.trim().is_empty() {
+            continue;
+        }
+        if let Some(index) = index {
             let target = &mut primary[index];
             target.provider_ids.retain(|_, id| !id.trim().is_empty());
             merge_provider_ids(&mut target.provider_ids, &person.provider_ids);
             backfill_text(&mut target.image_url, &person.image_url);
             backfill_text(&mut target.role, &person.role);
-        } else if first_source || primary.len() < PEOPLE_CAP {
+        } else if primary.len() < PEOPLE_CAP {
             primary.push(person.clone());
         }
     }
@@ -386,6 +429,60 @@ mod tests {
         let merged = merge(&[(1, primary), (2, secondary)]);
         assert_eq!(merged.actors.len(), PEOPLE_CAP);
         assert_eq!(merged.actors[0].role.as_deref(), Some("Right"));
+    }
+
+    #[test]
+    fn ambiguous_names_never_transfer_portraits_or_provider_ids() {
+        let mut cast = vec![actor("Pat", "Tmdb", "1"), actor("Pat", "Tmdb", "2")];
+        let unknown = PersonInfo {
+            image_url: Some("unknown.jpg".into()),
+            ..actor("PAT", "Tvdb", "3")
+        };
+        merge_people(&mut cast, &[unknown]);
+        assert_eq!(cast.len(), 3);
+        assert!(cast[..2].iter().all(|person| person.image_url.is_none()));
+        assert!(cast[..2].iter().all(|p| p.provider_ids.len() == 1));
+        assert_eq!(cast[2].image_url.as_deref(), Some("unknown.jpg"));
+
+        let exact = PersonInfo {
+            image_url: Some("second.jpg".into()),
+            ..actor("Pat", "Tmdb", "2")
+        };
+        merge_people(&mut cast, &[exact]);
+        assert_eq!(cast.len(), 3);
+        assert_eq!(cast[1].image_url.as_deref(), Some("second.jpg"));
+    }
+
+    #[test]
+    fn one_unidentified_credit_cannot_absorb_two_roles_from_another_source() {
+        let mut cast = vec![PersonInfo {
+            name: "Pat".into(),
+            ..Default::default()
+        }];
+        let roles = ["Host", "Guest"].map(|role| PersonInfo {
+            role: Some(role.into()),
+            ..actor("Pat", "Tmdb", "2")
+        });
+        merge_people(&mut cast, &roles);
+        assert_eq!(cast.len(), 3);
+        assert!(cast[0].provider_ids.is_empty());
+        assert_eq!(cast[1].role.as_deref(), Some("Host"));
+        assert_eq!(cast[2].role.as_deref(), Some("Guest"));
+    }
+
+    #[test]
+    fn a_later_provider_match_takes_precedence_over_an_earlier_name() {
+        let mut cast = vec![actor("Pat", "Tmdb", "2")];
+        let other = actor("Pat", "Tvdb", "3");
+        let renamed = PersonInfo {
+            role: Some("Host".into()),
+            ..actor("Patrick", "Tmdb", "2")
+        };
+        merge_people(&mut cast, &[other, renamed]);
+        assert_eq!(cast.len(), 2);
+        assert_eq!(cast[0].role.as_deref(), Some("Host"));
+        assert_eq!(cast[0].provider_ids.len(), 1);
+        assert_eq!(cast[1].provider_ids["Tvdb"], "3");
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub(super) async fn hls_master(
         &auth,
         &id,
         q.media_source_id.as_deref(),
+        MediaSourceProjection::Tracks,
     )
     .await
     {
@@ -233,6 +234,7 @@ pub(super) async fn hls_media_playlist(
         &auth,
         &id,
         q.media_source_id.as_deref(),
+        MediaSourceProjection::Tracks,
     )
     .await
     {

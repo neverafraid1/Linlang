@@ -1,52 +1,45 @@
 mod flights;
 mod reads;
 pub use reads::MediaReadFailure;
+type PersonPage = emby_db::repo::PagedResult<emby_db::repo::people::PersonRow>;
 type SharedRead<T> = Result<T, MediaReadFailure>;
-use crate::{
-    CatalogCacheStore,
-    cache_transitions::{Revocation, Transitions},
-};
+use crate::detail::SharedDetail;
 use bytes::Bytes;
 use dashmap::DashMap;
-use emby_core::concurrency::lock_unpoisoned;
 use emby_core::{
     config::{
-        DEFAULT_ITEM_DETAIL_CACHE_LIMIT, MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT,
+        DEFAULT_ITEM_DETAIL_CACHE_LIMIT, DEFAULT_MEDIA_CACHE_BYTES, DEFAULT_MEDIA_ENTRY_BYTES,
+        MAX_ITEM_DETAIL_CACHE_LIMIT, MIN_ITEM_DETAIL_CACHE_LIMIT,
     },
     state::MediaResourceKind,
 };
 use emby_db::repo::items::TvFolder;
 use flights::{Claim, Flights};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, RwLock as StdRwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
-use std::sync::{RwLock as StdRwLock, atomic::AtomicUsize};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
 const LOCAL_MEDIA_RESOURCE_KIND_CACHE_LIMIT: usize = 262_144;
-use emby_core::config::{DEFAULT_MEDIA_CACHE_BYTES, DEFAULT_MEDIA_ENTRY_BYTES};
 
 #[derive(Clone)]
 pub struct MediaReadCache {
-    store: Option<Arc<dyn CatalogCacheStore>>,
-    transitions: Arc<Mutex<Transitions>>,
-    details: Arc<Flights<SharedRead<Bytes>>>,
+    shared_details: Arc<Flights<SharedRead<Arc<SharedDetail>>>>,
+    responses: Arc<Flights<SharedRead<Bytes>>>,
     folders: Arc<Flights<SharedRead<Option<Arc<TvFolder>>>>>,
+    person_pages: Arc<Flights<SharedRead<Arc<PersonPage>>>>,
     max_bytes: usize,
     max_entry_bytes: usize,
-    redis_epoch: Arc<AtomicU64>,
-    /// Resource IDs are allocated from `emby_public_media_id_seq` and never
-    /// remap to another table. Cache positive kind lookups so polymorphic item
-    /// and image endpoints dispatch directly without repeating multi-table
-    /// probes.
+    /// Routing hint mapping public numeric IDs to their backing table.
+    /// Cleared on deleted/bulk removals; callers still enforce existence and
+    /// authorization on the resolved resource.
     media_resource_kinds: Arc<DashMap<i64, MediaResourceKind>>,
 
-    /// A bounded first-level cache for hot item detail payloads owned by
-    /// MediaReadCache so every caller (API routes, scanner, background workers)
-    /// invalidates it coherently with Redis.
+    /// Bounded in-process cache for typed shared catalog details, TV folders,
+    /// and short-lived per-user encoded detail/episode responses.
     item_detail_local_cache: Arc<StdRwLock<LocalItemDetailCache>>,
     media_read_cache_epoch: Arc<AtomicU64>,
     /// Advances only on catalog/artwork/global invalidations (never on per-user
@@ -56,16 +49,21 @@ pub struct MediaReadCache {
     item_detail_cache_limit: Arc<AtomicUsize>,
 }
 
+impl Default for MediaReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MediaReadCache {
-    pub fn new(store: Option<Arc<dyn CatalogCacheStore>>) -> Self {
+    pub fn new() -> Self {
         Self {
-            store,
-            transitions: Arc::default(),
-            details: Arc::default(),
+            shared_details: Arc::default(),
+            responses: Arc::default(),
             folders: Arc::default(),
+            person_pages: Arc::default(),
             max_bytes: DEFAULT_MEDIA_CACHE_BYTES,
             max_entry_bytes: DEFAULT_MEDIA_ENTRY_BYTES,
-            redis_epoch: Arc::default(),
             media_resource_kinds: Arc::new(DashMap::new()),
             item_detail_local_cache: Arc::default(),
             media_read_cache_epoch: Arc::new(AtomicU64::new(0)),
@@ -95,6 +93,7 @@ struct LocalItemDetailCacheEntry {
     expires_at: Instant,
     user: Option<Uuid>,
     item: Option<i64>,
+    entity: Option<i64>,
 }
 
 // Evict by the keys that actually exist. A hit only checks the expiry time.
@@ -106,6 +105,11 @@ struct LocalItemDetailCache {
     users: HashMap<Uuid, HashSet<Arc<str>>>,
     // None groups episode pages, whose results can include any changed episode.
     items: HashMap<Option<i64>, HashSet<Arc<str>>>,
+    // Entity-level index so mutating/probing/deleting any version invalidates
+    // every sibling detail belonging to the same canonical entity.
+    entities: HashMap<i64, HashSet<Arc<str>>>,
+    // Maps cached version IDs (including siblings seen in SharedDetail) to their entity ID.
+    version_entities: HashMap<i64, i64>,
     // Only a pending read needs to detect a concurrent playstate change.
     user_writes: HashMap<Uuid, u64>,
 }
@@ -125,8 +129,33 @@ impl LocalItemDetailCache {
         }
     }
 
-    fn invalidate_items(&mut self, ids: &[i64]) {
-        for item in std::iter::once(None).chain(ids.iter().copied().map(Some)) {
+    fn invalidate_entities_and_items(&mut self, entity_ids: &[i64], version_ids: &[i64]) {
+        let mut target_entities: HashSet<i64> = entity_ids.iter().copied().collect();
+        for &vid in version_ids {
+            if let Some(&eid) = self.version_entities.get(&vid) {
+                target_entities.insert(eid);
+            }
+        }
+        let mut target_items: HashSet<i64> = version_ids.iter().copied().collect();
+        if !target_entities.is_empty() {
+            let sibling_versions: Vec<i64> = self
+                .version_entities
+                .iter()
+                .filter_map(|(&vid, &eid)| target_entities.contains(&eid).then_some(vid))
+                .collect();
+            for vid in sibling_versions {
+                target_items.insert(vid);
+                self.version_entities.remove(&vid);
+            }
+            for eid in target_entities {
+                if let Some(keys) = self.entities.remove(&eid) {
+                    for key in keys {
+                        self.remove(&key);
+                    }
+                }
+            }
+        }
+        for item in std::iter::once(None).chain(target_items.into_iter().map(Some)) {
             if let Some(keys) = self.items.remove(&item) {
                 for key in keys {
                     self.remove(&key);
@@ -154,6 +183,17 @@ impl LocalItemDetailCache {
         {
             return;
         }
+        let entity = match &value {
+            LocalItemDetailCacheValue::SharedDetail(detail) => {
+                for &vid in &detail.sibling_version_ids {
+                    self.version_entities.insert(vid, detail.entity_id);
+                }
+                self.version_entities
+                    .insert(detail.item_id, detail.entity_id);
+                Some(detail.entity_id)
+            }
+            _ => item.and_then(|vid| self.version_entities.get(&vid).copied()),
+        };
         self.remove(&key);
         self.trim_to(limit.saturating_sub(1), max_bytes - bytes);
         let key: Arc<str> = key.into();
@@ -162,6 +202,9 @@ impl LocalItemDetailCache {
             self.users.entry(id).or_default().insert(key.clone());
         }
         self.items.entry(item).or_default().insert(key.clone());
+        if let Some(eid) = entity {
+            self.entities.entry(eid).or_default().insert(key.clone());
+        }
         let expires_at = Instant::now() + ttl;
         self.expiry.insert((expires_at, key.clone()));
         self.entries.insert(
@@ -172,6 +215,7 @@ impl LocalItemDetailCache {
                 expires_at,
                 user,
                 item,
+                entity,
             },
         );
     }
@@ -195,6 +239,12 @@ impl LocalItemDetailCache {
             unlink_key(&mut self.users, id, &key);
         }
         unlink_key(&mut self.items, entry.item, &key);
+        if let Some(eid) = entry.entity {
+            unlink_key(&mut self.entities, eid, &key);
+            if !self.entities.contains_key(&eid) {
+                self.version_entities.retain(|_, &mut mapped| mapped != eid);
+            }
+        }
         self.expiry.remove(&(entry.expires_at, key));
     }
 }
@@ -242,7 +292,7 @@ fn item_detail_scopes(key: &str) -> (Option<Uuid>, Option<i64>) {
 
 enum LocalItemDetailCacheValue {
     TvFolder(Arc<emby_db::repo::items::TvFolder>),
-
+    SharedDetail(Arc<SharedDetail>),
     Encoded(Bytes),
 }
 
@@ -336,6 +386,18 @@ impl MediaReadCache {
             }
         }
         Ok(found)
+    }
+
+    pub fn cached_shared_detail(&self, item_id: i64) -> Option<Arc<SharedDetail>> {
+        let key = crate::detail::shared_item_detail_cache_key(item_id);
+        let cache = self
+            .item_detail_local_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match cache.get(&key)? {
+            LocalItemDetailCacheValue::SharedDetail(detail) => Some(Arc::clone(detail)),
+            _ => None,
+        }
     }
 
     pub fn cached_item_detail_locally(&self, cache_key: &str) -> Option<serde_json::Value> {
@@ -444,6 +506,7 @@ impl MediaReadCache {
     ) {
         let bytes = match &value {
             LocalItemDetailCacheValue::Encoded(bytes) => bytes.len(),
+            LocalItemDetailCacheValue::SharedDetail(detail) => detail.estimated_bytes,
             LocalItemDetailCacheValue::TvFolder(folder) => {
                 std::mem::size_of::<TvFolder>()
                     + folder.name.len()
@@ -503,7 +566,6 @@ impl MediaReadCache {
     }
 
     fn advance_catalog_media_cache_epoch(&self) {
-        self.redis_epoch.fetch_add(1, Ordering::AcqRel);
         self.catalog_media_cache_epoch
             .fetch_add(1, Ordering::AcqRel);
     }
@@ -518,40 +580,46 @@ impl MediaReadCache {
         drop(old);
     }
 
-    // Failed revocation changes the namespace before releasing this same guard.
-    // A reader cannot pair an old key with a newly opened admission window.
-    fn readable_detail(&self, id: i64, epoch: u64) -> Option<(&dyn CatalogCacheStore, String)> {
-        let store = self.store.as_deref()?;
-        let state = lock_unpoisoned(&self.transitions);
-        if state.bypass_shared() || self.media_read_cache_epoch() != epoch {
-            return None;
+    /// Invalidate every cached detail belonging to `entity_ids` or `item_ids`
+    /// (including sibling versions sharing any resolved entity and all episode
+    /// list pages).
+    pub async fn invalidate_media_entities_and_versions(
+        &self,
+        entity_ids: &[i64],
+        item_ids: &[i64],
+    ) {
+        if entity_ids.is_empty() && item_ids.is_empty() {
+            return;
         }
-        Some((store, self.remote_detail_key(id)))
+        let mut cache = self.local_item_cache_mut();
+        self.advance_media_read_cache_epoch();
+        cache.invalidate_entities_and_items(entity_ids, item_ids);
     }
 
-    fn remote_detail_key(&self, id: i64) -> String {
-        format!("detail:{}:{id}", self.redis_epoch.load(Ordering::Acquire))
+    pub async fn invalidate_media_entities(&self, entity_ids: &[i64]) {
+        self.invalidate_media_entities_and_versions(entity_ids, &[])
+            .await;
     }
 
     pub async fn invalidate_media_versions(&self, item_ids: &[i64]) {
-        if item_ids.is_empty() {
+        self.invalidate_media_entities_and_versions(&[], item_ids)
+            .await;
+    }
+
+    /// Atomically invalidates resource-kind hints, sibling details, episode
+    /// list pages, and catalog image-target epochs after real-time or manual
+    /// media deletion commits.
+    pub fn invalidate_deleted_media(&self, version_ids: &[i64], entity_ids: &[i64]) {
+        if version_ids.is_empty() && entity_ids.is_empty() {
             return;
         }
-        let clear = || {
-            let mut cache = self.local_item_cache_mut();
-            self.advance_media_read_cache_epoch();
-            cache.invalidate_items(item_ids);
-        };
-        let Some(store) = &self.store else {
-            return clear();
-        };
-        let revoke = Revocation::begin(&self.transitions, &self.redis_epoch, clear);
-        revoke.drain().await;
-        let keys: Vec<_> = item_ids
-            .iter()
-            .map(|id| self.remote_detail_key(*id))
-            .collect();
-        revoke.finish(store.unlink_many(&keys).await.is_ok());
+        for &id in version_ids {
+            self.media_resource_kinds.remove(&id);
+        }
+        let mut cache = self.local_item_cache_mut();
+        self.advance_media_read_cache_epoch();
+        self.advance_catalog_media_cache_epoch();
+        cache.invalidate_entities_and_items(entity_ids, version_ids);
     }
 
     /// Library membership changes affect both visible roots and derived item responses.
@@ -588,10 +656,16 @@ impl MediaReadCache {
         self.media_resource_kinds.insert(id, kind);
     }
 
+    pub fn clear_media_resource_kinds(&self) {
+        self.media_resource_kinds.clear();
+    }
+
     pub fn invalidate_media_resource_kind(&self, id: i64) {
+        self.media_resource_kinds.remove(&id);
+        let mut cache = self.local_item_cache_mut();
         self.advance_media_read_cache_epoch();
         self.advance_catalog_media_cache_epoch();
-        self.media_resource_kinds.remove(&id);
+        cache.invalidate_entities_and_items(&[], &[id]);
     }
 }
 
@@ -600,7 +674,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn media_epoch_and_scope_generations_are_shared_across_clones() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         let reader = state.clone();
         let ttl = std::time::Duration::from_secs(60);
         let users = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
@@ -655,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_eviction_retires_scope_and_expiry_metadata_on_replacement() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         state.set_item_detail_cache_limit(256);
         let ttl = std::time::Duration::from_secs(60);
         let short = std::time::Duration::from_secs(10);
@@ -689,7 +763,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalidation_removes_only_affected_keys_and_releases_capacity_immediately() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         state.set_item_detail_cache_limit(256);
         let user = Uuid::new_v4();
         let page = format!("show-episodes:{}:42:page", Uuid::new_v4());
@@ -745,8 +819,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entity_and_delete_invalidation_evict_sibling_versions_and_episode_pages() {
+        let state = MediaReadCache::new();
+        let user_id = Uuid::new_v4();
+        let entity_id = 500_i64;
+        let primary_v = 501_i64;
+        let sibling_v = 502_i64;
+        let unrelated_v = 601_i64;
+        let ttl = Duration::from_secs(120);
+
+        let mk_detail = |item_id: i64, eid: i64, siblings: Vec<i64>| {
+            Arc::new(SharedDetail {
+                item_id,
+                entity_id: eid,
+                library_id: 10,
+                content_id: eid,
+                item_type: "Movie".into(),
+                retry_probe: false,
+                sibling_version_ids: siblings,
+                dto: Default::default(),
+                estimated_bytes: 128,
+            })
+        };
+
+        state.insert_local_item_detail_cache(
+            crate::detail::shared_item_detail_cache_key(primary_v),
+            LocalItemDetailCacheValue::SharedDetail(mk_detail(
+                primary_v,
+                entity_id,
+                vec![primary_v, sibling_v],
+            )),
+            ttl,
+            None,
+            None,
+        );
+        state.insert_local_item_detail_cache(
+            crate::detail::shared_item_detail_cache_key(unrelated_v),
+            LocalItemDetailCacheValue::SharedDetail(mk_detail(unrelated_v, 600, vec![unrelated_v])),
+            ttl,
+            None,
+            None,
+        );
+        let user_primary_key = crate::detail::local_user_item_detail_cache_key(user_id, primary_v);
+        let ep_page_key = format!("show-episodes:{user_id}:900:abc");
+        state.cache_item_detail_response_locally(
+            user_primary_key.clone(),
+            Bytes::from_static(b"{}"),
+            ttl,
+        );
+        state.cache_item_detail_response_locally(
+            ep_page_key.clone(),
+            Bytes::from_static(b"{}"),
+            ttl,
+        );
+
+        // Probing or deleting only the sibling version must immediately evict
+        // the primary version's shared detail, per-user detail, and episode pages.
+        state.invalidate_deleted_media(&[sibling_v], &[entity_id]);
+        assert!(state.cached_shared_detail(primary_v).is_none());
+        assert!(
+            state
+                .cached_item_detail_response_locally(&user_primary_key)
+                .is_none()
+        );
+        assert!(
+            state
+                .cached_item_detail_response_locally(&ep_page_key)
+                .is_none()
+        );
+        assert!(state.cached_shared_detail(unrelated_v).is_some());
+    }
+
+    #[tokio::test]
     async fn item_detail_cache_limit_and_scoped_invalidation_preserve_unrelated_items() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         let user_id = Uuid::new_v4();
         let item_a = 100_i64;
         let item_b = 101_i64;
@@ -808,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_episodes_local_cache_invalidates_per_user_and_globally() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         let user_a = Uuid::new_v4();
         let user_b = Uuid::new_v4();
         let series_id = 4242_i64;
@@ -851,7 +997,7 @@ mod tests {
     #[tokio::test]
     async fn catalog_media_cache_epoch_survives_user_playstate_but_advances_on_catalog_invalidation()
      {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         let user_id = Uuid::new_v4();
         let start = state.catalog_media_cache_epoch();
 
@@ -897,7 +1043,7 @@ mod tests {
 
     #[tokio::test]
     async fn item_detail_if_current_guards_stale_fills_and_trim_prunes_invalidated_before_live() {
-        let state = MediaReadCache::new(None);
+        let state = MediaReadCache::new();
         state.set_item_detail_cache_limit(256);
         let user_id = Uuid::new_v4();
         let long_ttl = std::time::Duration::from_secs(120);

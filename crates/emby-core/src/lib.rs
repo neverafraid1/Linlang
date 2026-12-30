@@ -3,6 +3,7 @@
 pub mod chinese;
 pub mod concurrency;
 pub mod config;
+pub mod episode_range;
 pub mod error;
 pub use error::{DomainError, DomainResult};
 pub mod jobs;

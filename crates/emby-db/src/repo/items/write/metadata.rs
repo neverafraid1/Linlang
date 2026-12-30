@@ -42,6 +42,7 @@ impl MediaItemUpdate {
     fn affects_identity(&self) -> bool {
         self.provider_ids.is_some()
             || self.index_number.is_some()
+            || self.index_number_end.is_some()
             || self.parent_index_number.is_some()
     }
 
@@ -128,6 +129,10 @@ impl MediaItemUpdate {
                 *field = None;
             }
         }
+        if locked("OfficialRating") {
+            self.official_rating = None;
+            self.clear_official_rating = false;
+        }
         if locked("ProductionYear") {
             self.production_year = None;
             self.clear_production_year = false;
@@ -139,6 +144,7 @@ impl MediaItemUpdate {
         self.premiere_date = self.premiere_date.filter(|_| !locked("PremiereDate"));
         self.end_date = self.end_date.filter(|_| !locked("EndDate"));
         self.index_number = self.index_number.filter(|_| !locked("IndexNumber"));
+        self.index_number_end = self.index_number_end.filter(|_| !locked("IndexNumber"));
         self.parent_index_number = self
             .parent_index_number
             .filter(|_| !locked("ParentIndexNumber"));
@@ -391,13 +397,17 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
         (EntCol::SortName, &row.sort_name),
         (EntCol::Overview, &row.overview),
         (EntCol::Tagline, &row.tagline),
-        (EntCol::OfficialRating, &row.official_rating),
         (EntCol::TmdbCollectionId, &tmdb_collection_id),
         (EntCol::TmdbCollectionName, &tmdb_collection_name),
     ] {
         if let Some(value) = value {
             update.value(column, value.clone());
         }
+    }
+    if row.clear_official_rating {
+        update.value(EntCol::OfficialRating, None::<String>);
+    } else if let Some(rating) = row.official_rating.as_deref() {
+        update.value(EntCol::OfficialRating, non_empty_trimmed(Some(rating)));
     }
     for (column, value) in [
         (EntCol::Genres, &row.genres),
@@ -429,6 +439,11 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     }
     if let Some(value) = row.index_number {
         update.value(EntCol::IndexNumber, value);
+    }
+    if let Some(value) = row.index_number_end
+        && row.index_number.is_none_or(|start| value > start)
+    {
+        update.value(EntCol::IndexNumberEnd, value);
     }
     if let Some(value) = row.parent_index_number {
         update.value(EntCol::ObservedSeasonNumber, value);

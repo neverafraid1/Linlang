@@ -199,11 +199,18 @@ async fn stream_item(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     explicit_container: bool,
 ) -> Response {
+    let direct = is_direct_stream_request(&q);
+    let projection = if direct || method == Method::HEAD {
+        MediaSourceProjection::File
+    } else {
+        MediaSourceProjection::Tracks
+    };
     let (item_id, row, permissions) = match resolve_streaming_item(
         state.catalog_access(),
         auth,
         id,
         q.media_source_id.as_deref(),
+        projection,
     )
     .await
     {
@@ -229,7 +236,7 @@ async fn stream_item(
         }
     };
 
-    if is_direct_stream_request(&q) {
+    if direct {
         let direct_content_type =
             direct_stream_content_type(&row, &path, content_type, explicit_container);
         if method == Method::HEAD {

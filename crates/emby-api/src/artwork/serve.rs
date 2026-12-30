@@ -210,7 +210,7 @@ pub(super) async fn serve_image(
             )
             .await;
         }
-        Ok(None) => {
+        Ok(Some(MediaResourceKind::ExternalListItem)) => {
             let canonical_type = canonical_image_type(image_type);
             if let Some(response) = serve_external_list_item_image(
                 state,
@@ -227,6 +227,17 @@ pub(super) async fn serve_image(
             {
                 return response;
             }
+            return serve_unresolved_item_image(
+                state,
+                user_id,
+                id,
+                include_body,
+                &q,
+                request_headers,
+            )
+            .await;
+        }
+        Ok(None) => {
             return serve_unresolved_item_image(
                 state,
                 user_id,
@@ -325,6 +336,7 @@ impl ItemImageRequest<'_> {
             .map_err(emby_app::AppError::from)?;
             if !access.can_view_item_fields(
                 target.library_id,
+                &target.item_type,
                 target.official_rating.as_deref(),
                 &target.tags,
             ) {

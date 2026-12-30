@@ -146,7 +146,11 @@ pub async fn resolve_image_owner_result(state: &Artwork, id: i64) -> AppResult<I
             storage_type: "Person",
             storage_id: id,
         }),
-        Some(emby_core::state::MediaResourceKind::Playlist) | None => Err(not_found()),
+        Some(
+            emby_core::state::MediaResourceKind::Playlist
+            | emby_core::state::MediaResourceKind::ExternalListItem,
+        )
+        | None => Err(not_found()),
     }
 }
 
@@ -318,7 +322,8 @@ pub async fn require_image_owner_access_for_kind(
         }
         Some(
             emby_core::state::MediaResourceKind::Playlist
-            | emby_core::state::MediaResourceKind::Person,
+            | emby_core::state::MediaResourceKind::Person
+            | emby_core::state::MediaResourceKind::ExternalListItem,
         )
         | None => Err(not_found()),
     }

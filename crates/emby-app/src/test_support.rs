@@ -37,7 +37,7 @@ impl ServiceFactory {
         let pool =
             emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        Ok(Self::new(pool, config, tx, None).0)
+        Ok(Self::new(pool, config, tx).0)
     }
     pub fn isolated_wiring(&self) -> ServiceWiring<'_> {
         ServiceWiring::new(

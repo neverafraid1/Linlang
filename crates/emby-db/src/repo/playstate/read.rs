@@ -70,13 +70,22 @@ pub async fn get_by_content_ids(
 
 /// Filter before choosing a copy, so an inaccessible earlier copy cannot shadow
 /// the first visible one. The same correlated query backs the resume count.
-fn visible_candidates(library_ids: &[i64], policy: VisibilityPolicy<'_>) -> SelectStatement {
-    Query::select()
-        .columns([
-            (MediaEntities, EntCol::Id),
-            (MediaEntities, EntCol::PrimaryVersionId),
-        ])
-        .from_as(Catalog::Table, MediaEntities)
+fn visible_candidates(
+    library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    needs_hierarchy_view: bool,
+) -> SelectStatement {
+    let mut select = Query::select();
+    select.columns([
+        (MediaEntities, EntCol::Id),
+        (MediaEntities, EntCol::PrimaryVersionId),
+    ]);
+    if needs_hierarchy_view {
+        select.from_as(Catalog::Table, MediaEntities);
+    } else {
+        select.from(MediaEntities);
+    }
+    select
         .and_where(
             Expr::col((MediaEntities, EntCol::ContentId)).equals((UserItemData, Column::ContentId)),
         )
@@ -118,7 +127,7 @@ pub async fn get_recently_played_item_ids_for_user(
     if visible_library_ids.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
-    let mut candidates = visible_candidates(visible_library_ids, policy);
+    let mut candidates = visible_candidates(visible_library_ids, policy, false);
     if let Some(ids) = allowed_versions {
         candidates.and_where(col_in_scope(EntCol::PrimaryVersionId, ids.iter().copied()));
     }
@@ -293,14 +302,75 @@ pub async fn get_resume_item_page_projected(
     limit: i64,
     fields: crate::repo::items::MediaItemFields,
 ) -> DbResult<Vec<MediaItemRow>> {
-    if library_ids.is_empty() || limit <= 0 {
+    get_resume_item_page_with_policy(
+        pool,
+        user_id,
+        library_ids,
+        parent_id,
+        None,
+        include_item_types,
+        VisibilityPolicy {
+            parental_rating_limit,
+            blocked_tags: policy_tags,
+            tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
+        },
+        start_index,
+        limit,
+        fields,
+    )
+    .await
+}
+
+/// Policy- and virtual-library-scope-aware variant of [`get_resume_item_page_projected`].
+///
+/// When `scoped_entity_ids` is `Some`, only entities in that resolved scope
+/// (such as a virtual library's matching movies and episodes of matching series)
+/// are eligible. When `parent_id` is `None`, candidate selection reads
+/// `media_entities` directly instead of the full `catalog_entries` view.
+#[allow(clippy::too_many_arguments)]
+pub async fn get_resume_item_page_with_policy(
+    pool: &PgPool,
+    user_id: Uuid,
+    library_ids: &[i64],
+    parent_id: Option<i64>,
+    scoped_entity_ids: Option<&[i64]>,
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+    start_index: i64,
+    limit: i64,
+    fields: crate::repo::items::MediaItemFields,
+) -> DbResult<Vec<MediaItemRow>> {
+    if library_ids.is_empty() || limit <= 0 || scoped_entity_ids.is_some_and(<[i64]>::is_empty) {
         return Ok(Vec::new());
     }
 
-    // Preserve the nine positional bindings used by the Home Resume plan probe.
-    let (normalized_tags, policy_filter) =
-        positional_policy_filter("candidate", 5, policy_tags, policy_inclusive);
+    // Preserve the nine positional bindings used by the Home Resume plan probe
+    // when no virtual-library entity scope is attached.
+    let (normalized_tags, policy_filter) = positional_policy_filter(
+        "candidate",
+        5,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
     let columns = media_item_select_list_sql("media_items", "version", fields);
+    let candidate_source = if parent_id.is_some() {
+        "catalog_entries candidate"
+    } else {
+        "media_entities candidate"
+    };
+    let parent_predicate = if parent_id.is_some() {
+        "AND ($3::bigint IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3 \
+         OR candidate.series_id = $3 OR candidate.season_id = $3)"
+    } else {
+        "AND ($3::bigint IS NULL OR candidate.library_id = $3)"
+    };
+    let scope_predicate = if scoped_entity_ids.is_some() {
+        "AND candidate.id = ANY($10)"
+    } else {
+        ""
+    };
     let sql = format!(
         r#"WITH paged AS (
                SELECT resolved.entity_id, resolved.version_id,
@@ -311,15 +381,15 @@ pub async fn get_resume_item_page_projected(
                  JOIN LATERAL (
                      SELECT candidate.id AS entity_id,
                             COALESCE(preferred.id, candidate.primary_version_id) AS version_id
-                       FROM catalog_entries candidate
+                       FROM {candidate_source}
                        LEFT JOIN media_versions preferred
                          ON preferred.id = user_item_data.resume_version_id
                         AND preferred.entity_id = candidate.id
                       WHERE candidate.content_id = user_item_data.content_id
                         AND candidate.primary_version_id IS NOT NULL
                         AND candidate.library_id = ANY($2)
-                        AND ($3::bigint IS NULL OR candidate.library_id = $3 OR candidate.parent_id = $3
-                             OR candidate.series_id = $3 OR candidate.season_id = $3)
+                        {parent_predicate}
+                        {scope_predicate}
                         AND ($4::text[] IS NULL OR LOWER(candidate.type) = ANY($4))
                         AND {policy_filter}
                       ORDER BY (preferred.id IS NOT NULL) DESC, candidate.date_created ASC, candidate.id ASC
@@ -336,22 +406,22 @@ pub async fn get_resume_item_page_projected(
                                         AND version.entity_id = paged.entity_id
             ORDER BY paged.ord"#
     );
+    let mut values: Vec<sea_orm::Value> = vec![
+        user_id.into(),
+        library_ids.to_vec().into(),
+        parent_id.into(),
+        include_item_types.map(|types| types.to_vec()).into(),
+        policy.parental_rating_limit.into(),
+        normalized_tags.into(),
+        policy.tag_blocking_mode_inclusive.into(),
+        Ord::max(start_index, 0).into(),
+        limit.into(),
+    ];
+    if let Some(ids) = scoped_entity_ids {
+        values.push(ids.to_vec().into());
+    }
     // arch-guard: allow-raw-sql(LATERAL top-1 visible copy per key with fixed positional policy and pagination bindings)
-    let statement = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [
-            user_id.into(),
-            library_ids.to_vec().into(),
-            parent_id.into(),
-            include_item_types.map(|types| types.to_vec()).into(),
-            parental_rating_limit.into(),
-            normalized_tags.into(),
-            policy_inclusive.into(),
-            Ord::max(start_index, 0).into(),
-            limit.into(),
-        ],
-    );
+    let statement = Statement::from_sql_and_values(DbBackend::Postgres, sql, values);
 
     fetch_media_items_from_statement(&orm_db(pool), statement, fields).await
 }
@@ -368,18 +438,39 @@ pub async fn count_resume_items(
     policy_tags: Option<&[String]>,
     policy_inclusive: bool,
 ) -> DbResult<i64> {
-    if library_ids.is_empty() {
-        return Ok(0);
-    }
-
-    let mut candidates = visible_candidates(
+    count_resume_items_with_policy(
+        pool,
+        user_id,
         library_ids,
+        parent_id,
+        None,
+        include_item_types,
         VisibilityPolicy {
             parental_rating_limit,
             blocked_tags: policy_tags,
             tag_blocking_mode_inclusive: policy_inclusive,
+            block_unrated: crate::repo::BlockedUnratedItems::NONE,
         },
-    );
+    )
+    .await
+}
+
+/// Policy- and virtual-library-scope-aware variant of [`count_resume_items`].
+#[allow(clippy::too_many_arguments)]
+pub async fn count_resume_items_with_policy(
+    pool: &PgPool,
+    user_id: Uuid,
+    library_ids: &[i64],
+    parent_id: Option<i64>,
+    scoped_entity_ids: Option<&[i64]>,
+    include_item_types: Option<&[String]>,
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<i64> {
+    if library_ids.is_empty() || scoped_entity_ids.is_some_and(<[i64]>::is_empty) {
+        return Ok(0);
+    }
+
+    let mut candidates = visible_candidates(library_ids, policy, parent_id.is_some());
     if let Some(parent) = parent_id {
         candidates.cond_where(
             Condition::any()
@@ -388,6 +479,9 @@ pub async fn count_resume_items(
                 .add(Expr::col((MediaEntities, Catalog::SeriesId)).eq(parent))
                 .add(Expr::col((MediaEntities, Catalog::SeasonId)).eq(parent)),
         );
+    }
+    if let Some(ids) = scoped_entity_ids {
+        candidates.and_where(col_eq_any(EntCol::Id, ids.to_vec()));
     }
     if let Some(types) = include_item_types {
         candidates.and_where(

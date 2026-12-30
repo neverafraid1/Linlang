@@ -275,21 +275,8 @@ impl TestApp {
         let config = test_config(db_url.clone(), test_data.path());
 
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
-        // Redis-backed runs opt in explicitly. Every TestApp gets its own namespace.
-        let redis = match std::env::var("LINLANG_TEST_REDIS_URL") {
-            Ok(url) => Some(
-                emby_app::runtime::cache::RedisCache::connect(
-                    &url,
-                    &format!("{}:{}", config.redis_key_prefix, config.server_id),
-                )
-                .await
-                .expect("test Redis connection failed"),
-            ),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(_) => panic!("invalid LINLANG_TEST_REDIS_URL"),
-        };
         let (app_state, activity_rx, progress_rx) =
-            ServiceFactory::new(pool, config.clone(), fs_event_tx, redis);
+            ServiceFactory::new(pool, config.clone(), fs_event_tx);
         emby_app::tasks::ensure_builtin_tasks(&app_state.db)
             .await
             .expect("Failed to seed built-in scheduled tasks");
@@ -911,8 +898,6 @@ fn test_config(database_url: String, test_data: &std::path::Path) -> AppConfig {
     AppConfig {
         database_url,
         database_max_connections: 20,
-        redis_url: None,
-        redis_key_prefix: "linlang:test".into(),
         server_host: "127.0.0.1".into(),
         server_port: 0,
         server_id: uuid::Uuid::new_v4().to_string(),

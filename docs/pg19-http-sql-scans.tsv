@@ -1,0 +1,45 @@
+ref	handlers	preview_generic_seq_scan	scenario	review
+ca30a45ea9	admin_summary	media_versions	管理统计	管理端汇总目录与文件总量，显式全量聚合
+d40fb94601	admin_summary	media_entities,media_versions	管理统计	管理端汇总目录与文件总量，显式全量聚合
+91af2e187a	delete_subtitle,delete_subtitle_by_index	media_versions	待应用 003	预览库缺少媒体流路径索引。隔离库已检查命中、未命中和嵌套路径，未命中的实际计划和通用计划均用索引
+5812cce383	get_item_counts	media_entities	分类计数	分类型统计并应用用户状态条件。实际范围受授权库和收藏标志影响
+420f1e3a03	get_item_prefixes	media_entities	前缀词典	按库、父级或类型过滤后枚举全部排序首字母。参数组合会改变候选量
+8ef9ada693	get_item_prefixes	media_entities	前缀词典	按库、父级或类型过滤后枚举全部排序首字母。参数组合会改变候选量
+0292f4344c	get_latest_items,get_user_items	media_versions	虚拟库	固定条目与未看电影合并后按评分排序、合并版本。通用计划不知道库和固定编号集合的大小
+d8aa785f2b	get_latest_items,get_user_items	media_versions	虚拟库	对分辨率或视频制式筛选再合并版本、按评分排序。依赖文件或媒体流字段
+083915b8b7	get_missing_episodes	remote_episode_catalog	全局剧历	跨剧集汇总缺集或即将播出记录，远端剧历按日期、可见剧和本地已有集过滤
+5b176241ca	get_section_items	media_versions	虚拟库	对分辨率或视频制式筛选再合并版本、按评分排序。依赖文件或媒体流字段
+beb68737db	get_upcoming	remote_episode_catalog	全局剧历	跨剧集汇总缺集或即将播出记录，远端剧历按日期、可见剧和本地已有集过滤
+c96c2cfced	get_user_item	media_versions	虚拟库计数	虚拟库详情的精确条目数，需检查版本和视频制式。非单片详情的按编号读取
+1674f2fa18	get_user_items	people,person_credits	参数敏感	人物按姓名首屏。对可见物理库、50 条、偏移 0 另做带值规划，使用人物排序和署名索引
+c65c2edf7e	get_user_items	media_entities,media_versions	无分页上限	跨库按名称或年份排序，需返回筛选范围内的条目或版本。检查调用方是否确实需要完整结果
+551584ef0a	get_user_items	media_versions	版本过滤	单库按类型标签或制片厂匹配并合并版本，无分页上限
+ae8913ef12	get_user_items	media_versions	版本过滤	单库按类型标签或制片厂匹配并合并版本，无分页上限
+b8f150071e	get_user_items	media_versions	版本过滤	单库电影评分等条件与版本合并，无分页上限
+e2559191cb	get_user_items	media_versions	版本过滤	按容器格式筛选文件后合并版本，无分页上限
+78587e51bd	get_user_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+85661dabda	get_user_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+a6d5ce0888	get_user_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+4b39bd3a6b	list_genres	media_versions	虚拟库分类	先按分辨率或制式筛选可见版本，分类须覆盖整个命中集
+232eb03945	list_official_ratings	media_entities	分级词典	在可见库和父级范围去重全部非空分级
+076d5adc38	list_persons	media_entities	精确人数	人物名称词典按授权范围筛选署名、归并名称并计数，分页后才读取主页资料
+60f161ddd1	list_persons	media_entities	精确人数	人物名称词典按授权范围筛选署名、归并名称并计数，分页后才读取主页资料
+ca1e37060c	list_tag_dictionary	media_entities	元数据词典	可见范围的标签或年份去重
+fd019a4b8f	list_tag_dictionary	media_entities	元数据词典	可见范围的标签或年份去重
+321f38633d	list_tag_dictionary	media_entities	技术词典	按可见范围枚举字幕编码、语言、视频类型或编码。筛选依赖媒体流，须覆盖该范围内的文件
+4601442600	list_tag_dictionary	media_versions	技术词典	按可见范围枚举字幕编码、语言、视频类型或编码。筛选依赖媒体流，须覆盖该范围内的文件
+6b8025e2db	list_tag_dictionary	media_versions	技术词典	按可见范围枚举字幕编码、语言、视频类型或编码。筛选依赖媒体流，须覆盖该范围内的文件
+93c123aa9f	list_tag_dictionary	media_versions	技术词典	按可见范围枚举字幕编码、语言、视频类型或编码。筛选依赖媒体流，须覆盖该范围内的文件
+b19d67da68	query_items	media_entities,media_versions	个性化排序	跨库合并版本并按用户状态排序后分页，候选集取决于授权库和类型
+ed8cbdd067	query_items	people,person_credits	参数敏感	人物按姓名首屏。对可见物理库、50 条、偏移 0 另做带值规划，使用人物排序和署名索引
+5b01497cef	query_items	media_entities,media_versions	无分页上限	跨库按名称或年份排序，需返回筛选范围内的条目或版本。检查调用方是否确实需要完整结果
+07cc3e5c37	query_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+39626e1612	query_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+516877e0c4	query_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+6e8a9c5f62	query_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+886b66cab0	query_items	people,person_credits	精确人数或全局排序	窗口总数要求完整候选集。部分场景还有收藏排序或不指定页宽，资料投影在分页之后
+349bc6037a	query_items	media_versions	精确条目数	按授权库、条目类型和版本合并规则精确去重
+4a3f9f9ebf	query_items	media_entities,media_versions	通用分页	跨库按评分、名称或年份排序，版本与实体共同决定顺序。通用计划不知道页宽和库集合，候选集可能很大
+7966353554	query_items	media_entities,media_versions	通用分页	跨库按评分、名称或年份排序，版本与实体共同决定顺序。通用计划不知道页宽和库集合，候选集可能很大
+f8b2658252	query_items	media_entities,media_versions	通用分页	跨库按评分、名称或年份排序，版本与实体共同决定顺序。通用计划不知道页宽和库集合，候选集可能很大
+b3b885003b	trigger_import	media_entities,media_versions	同步全量范围	远端更改导入要找全部可匹配的单集。仅导出已看记录有独立的稀疏用户索引回归

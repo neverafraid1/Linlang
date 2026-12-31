@@ -25,8 +25,8 @@ use std::path::Path;
 use crate::error::{DbError, DbResult};
 use crate::repo::NEXT_MODIFIED;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder,
+    QuerySelect, TransactionTrait,
     sea_query::{Expr, LockType, Query, SelectStatement, UnionType},
 };
 use serde_json::Value as JsonValue;
@@ -311,7 +311,7 @@ fn merge_entity_extra_data(
 async fn version_reset_scope(
     tx: &sea_orm::DatabaseTransaction,
     item_ids: &[i64],
-) -> DbResult<(Vec<i64>, Vec<i64>)> {
+) -> DbResult<(Vec<i64>, Vec<i64>, Vec<i64>)> {
     let query = Query::select()
         .distinct()
         .column((MediaEntities, EntCol::Id))
@@ -331,33 +331,73 @@ async fn version_reset_scope(
         .filter_map(|(id, kind)| (kind == "Series").then_some(id))
         .collect();
     if series.is_empty() {
-        return Ok((targets.clone(), targets));
+        return Ok((targets.clone(), Vec::new(), targets));
     }
     let mut affected =
         fetch_values::<i64>(tx, &super::hierarchy::tv_descendant_ids(&series)).await?;
     affected.extend_from_slice(&targets);
     affected.sort_unstable();
     affected.dedup();
-    Ok((targets, affected))
+    Ok((targets, series, affected))
+}
+
+async fn clear_reset_scrape_queue_rows(
+    tx: &sea_orm::DatabaseTransaction,
+    entity_ids: &[i64],
+) -> DbResult<()> {
+    use crate::entities::metadata_scrape_queue::{
+        Column as QueueCol, Entity as MetadataScrapeQueue,
+    };
+
+    let reset_version_ids = MediaVersions::find()
+        .select_only()
+        .column(VerCol::Id)
+        .filter(col_eq_any(VerCol::EntityId, entity_ids.to_vec()))
+        .order_by_asc(VerCol::Id)
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    if reset_version_ids.is_empty() {
+        return Ok(());
+    }
+    let queued_ids = MetadataScrapeQueue::find()
+        .select_only()
+        .column(QueueCol::VersionId)
+        .filter(col_eq_any(QueueCol::VersionId, reset_version_ids))
+        .order_by_asc(QueueCol::VersionId)
+        .lock_exclusive()
+        .into_tuple::<i64>()
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    if !queued_ids.is_empty() {
+        MetadataScrapeQueue::delete_many()
+            .filter(col_eq_any(QueueCol::VersionId, queued_ids))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
 }
 
 /// Reset scraped metadata columns across all entities referenced by `item_ids`,
-/// clearing `media_entity_provider_ids` in the same transaction so reset items
-/// do not retain phantom provider identities or block future scrapes.
+/// clearing `media_entity_provider_ids`, scrape state, obsolete queued scrapes,
+/// and `remote_episode_catalog` for reset Series in the same transaction so
+/// reset items do not retain phantom provider identities or stale scrape blocks.
 pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64]) -> DbResult<()> {
     if item_ids.is_empty() {
         return Ok(());
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     pin_version_libraries(&tx, item_ids, None).await?;
-    let targets = version_reset_scope(&tx, item_ids).await?;
-    let (entity_ids, locked) = targets;
+    let (entity_ids, series_ids, locked) = version_reset_scope(&tx, item_ids).await?;
     if entity_ids.is_empty() {
         return tx.commit().await.map_err(orm_err);
     }
     lock_catalog(&tx, item_ids, &[], &locked, &[]).await?;
-    let (live, affected) = version_reset_scope(&tx, item_ids).await?;
-    if live != entity_ids || locked != affected {
+    let (live, live_series, affected) = version_reset_scope(&tx, item_ids).await?;
+    if live != entity_ids || live_series != series_ids || locked != affected {
         return Err(DbError::Conflict(
             "Hierarchy changed during metadata reset".into(),
         ));
@@ -379,6 +419,18 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         .exec(&tx)
         .await
         .map_err(orm_err)?;
+    if !series_ids.is_empty() {
+        use crate::entities::remote_episode_catalog;
+        remote_episode_catalog::Entity::delete_many()
+            .filter(col_eq_any(
+                remote_episode_catalog::Column::SeriesEntityId,
+                series_ids,
+            ))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    clear_reset_scrape_queue_rows(&tx, &entity_ids).await?;
     let update = Query::update()
         .table(MediaEntities)
         .value(EntCol::Overview, None::<String>)
@@ -394,6 +446,16 @@ pub async fn reset_metadata_fields_for_versions(pool: &PgPool, item_ids: &[i64])
         .value(EntCol::RemoteTrailers, serde_json::json!([]))
         .value(EntCol::LockedFields, serde_json::json!([]))
         .value(EntCol::IsLocked, false)
+        .value(EntCol::ScrapeStatus, None::<String>)
+        .value(EntCol::ScrapeError, None::<String>)
+        .value(
+            EntCol::ScrapeAttemptedAt,
+            None::<chrono::DateTime<chrono::Utc>>,
+        )
+        .value(
+            EntCol::ScrapeNextRetryAt,
+            None::<chrono::DateTime<chrono::Utc>>,
+        )
         .value(EntCol::DateModified, Expr::current_timestamp())
         .and_where(col_eq_any(EntCol::Id, entity_ids))
         .take();
@@ -644,6 +706,9 @@ pub struct MediaItemUpdate {
     pub provider_ids: Option<JsonValue>,
     /// Manual edits replace the object. Provider refreshes merge by default.
     pub replace_provider_ids: bool,
+    /// Clear `needs_confirmation` in the same commit when a manual edit
+    /// genuinely changes validated trusted `ProviderIds`.
+    pub clear_needs_confirmation_on_provider_change: bool,
     pub people: Option<JsonValue>,
     pub genres: Option<JsonValue>,
     pub studios: Option<JsonValue>,

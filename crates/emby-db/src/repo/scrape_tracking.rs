@@ -53,6 +53,12 @@ fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
             "decode metadata_scrape_queue.image_paths for item_id={item_id}: {e}"
         ))
     })?;
+    let replace_local_image_paths = serde_json::from_value::<Vec<String>>(m.replace_image_paths)
+        .map_err(|e| {
+            DbError::InternalError(format!(
+                "decode metadata_scrape_queue.replace_image_paths for item_id={item_id}: {e}"
+            ))
+        })?;
     Ok(ScrapeQueueItem {
         item_id,
         library_id: row.library_id,
@@ -63,6 +69,7 @@ fn queue_model_to_item(row: PendingVersion) -> DbResult<ScrapeQueueItem> {
         observed_version_path: row.version_path,
         nfo_path: m.nfo_path,
         image_paths,
+        replace_local_image_paths,
         force_title_search: m.force_title_search,
         is_new: m.is_new,
         attempts: m.attempts,
@@ -108,14 +115,28 @@ pub async fn record_scrape_outcome(
     record_scrape_outcome_on(&db, entity_id, status, error, next_retry_at).await
 }
 
-/// Check the version's current owner and retry window in the same snapshot.
-pub async fn can_catch_up(pool: &PgPool, version_id: i64) -> DbResult<bool> {
+fn can_catch_up_query(version_id: i64) -> sea_orm::Select<MediaVersions> {
     MediaVersions::find_by_id(version_id)
         .join(
             JoinType::InnerJoin,
             media_versions::Relation::MediaEntities.def(),
         )
+        .filter(EntCol::IsLocked.eq(false))
         .filter(scrape_due_condition())
+        .filter(Expr::cust(
+            "NOT EXISTS ( \
+                 SELECT 1 FROM metadata_scrape_queue q \
+                 JOIN media_versions qv ON qv.id = q.version_id \
+                 WHERE qv.entity_id = media_entities.id \
+                   AND q.observed_type = media_entities.type \
+             )",
+        ))
+}
+
+/// Check the version's current owner, lock state, pending scan queue, and
+/// retry window in the same snapshot.
+pub async fn can_catch_up(pool: &PgPool, version_id: i64) -> DbResult<bool> {
+    can_catch_up_query(version_id)
         .exists(&orm_db(pool))
         .await
         .map_err(orm_err)
@@ -276,6 +297,7 @@ pub async fn enqueue_scan_scrapes<'a>(
             item.media_path = path;
             item.nfo_path = None;
             item.image_paths.clear();
+            item.replace_local_image_paths.clear();
         } else if is_synthetic {
             // An unchanged primary folder can coexist with a secondary folder's assets.
             item.media_path = item.media_path.or(path);
@@ -293,18 +315,20 @@ pub async fn enqueue_scan_scrapes<'a>(
     let accepted = batch.len() as u64;
     let payload = serde_json::to_value(batch)
         .map_err(|e| DbError::InternalError(format!("serialize scrape queue items: {e}")))?;
-    // arch-guard: allow-raw-sql(PG19 ordered jsonb_to_recordset upsert preserves companions for stale scanner snapshots)
+    // arch-guard: allow-raw-sql(PG19 ordered jsonb_to_recordset upsert preserves companions and merges replacement paths)
     tx.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             r#"INSERT INTO metadata_scrape_queue AS q
                    (version_id, observed_type, name, production_year, media_path,
-                    nfo_path, image_paths, force_title_search, is_new)
+                    nfo_path, image_paths, replace_image_paths, force_title_search, is_new)
                SELECT i.item_id, i.item_type, i.name, i.production_year,
                       i.media_path, i.nfo_path, i.image_paths,
+                      COALESCE(i.replace_local_image_paths, '[]'::jsonb),
                       i.force_title_search, i.is_new
                FROM jsonb_to_recordset($1::jsonb) AS i(
                    item_id bigint, item_type text, name text, production_year int,
-                   media_path text, nfo_path text, image_paths jsonb, force_title_search bool, is_new bool
+                   media_path text, nfo_path text, image_paths jsonb,
+                   replace_local_image_paths jsonb, force_title_search bool, is_new bool
                )
                ORDER BY i.item_id
                ON CONFLICT (version_id) DO UPDATE SET
@@ -313,12 +337,33 @@ pub async fn enqueue_scan_scrapes<'a>(
                    media_path = CASE WHEN q.version_id = ANY($2::bigint[]) THEN COALESCE(q.media_path, EXCLUDED.media_path) ELSE EXCLUDED.media_path END,
                    nfo_path = CASE WHEN q.version_id = ANY($2::bigint[]) THEN q.nfo_path ELSE EXCLUDED.nfo_path END,
                    image_paths = CASE WHEN q.version_id = ANY($2::bigint[]) THEN q.image_paths ELSE EXCLUDED.image_paths END,
+                   replace_image_paths = CASE
+                       WHEN q.version_id = ANY($2::bigint[]) THEN q.replace_image_paths
+                       WHEN EXCLUDED.replace_image_paths = '[]'::jsonb THEN q.replace_image_paths
+                       WHEN q.replace_image_paths = '[]'::jsonb THEN EXCLUDED.replace_image_paths
+                       ELSE COALESCE((
+                           SELECT jsonb_agg(val ORDER BY src, ord)
+                           FROM (
+                               SELECT DISTINCT ON (val) val, src, ord
+                               FROM (
+                                   SELECT val, 0 AS src, ord
+                                   FROM jsonb_array_elements_text(q.replace_image_paths) WITH ORDINALITY AS a(val, ord)
+                                   UNION ALL
+                                   SELECT val, 1 AS src, ord
+                                   FROM jsonb_array_elements_text(EXCLUDED.replace_image_paths) WITH ORDINALITY AS b(val, ord)
+                               ) merged
+                               ORDER BY val, src, ord
+                           ) deduped
+                       ), '[]'::jsonb)
+                   END,
                    force_title_search = EXCLUDED.force_title_search OR q.force_title_search,
                    is_new = EXCLUDED.is_new OR q.is_new, updated_at = NOW()
                WHERE (q.name, q.observed_type, q.production_year) IS DISTINCT FROM
                      (EXCLUDED.name, EXCLUDED.observed_type, EXCLUDED.production_year)
                   OR (EXCLUDED.force_title_search AND NOT q.force_title_search)
                   OR (EXCLUDED.is_new AND NOT q.is_new)
+                  OR (NOT (q.version_id = ANY($2::bigint[]))
+                      AND NOT (q.replace_image_paths @> EXCLUDED.replace_image_paths))
                   OR CASE WHEN q.version_id = ANY($2::bigint[])
                           THEN q.media_path IS NULL AND EXCLUDED.media_path IS NOT NULL
                           ELSE (q.media_path, q.nfo_path, q.image_paths) IS DISTINCT FROM
@@ -337,25 +382,77 @@ pub async fn enqueue_scan_scrapes<'a>(
 // The queue, rescans and catch-up jobs must all respect this distinction.
 fn automatic_retry_allowed() -> Condition {
     Condition::any()
-        .add(EntCol::ScrapeStatus.is_null())
-        .add(EntCol::ScrapeStatus.is_in(["ok", "no_match"]))
+        .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).is_null())
+        .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).is_in(["ok", "no_match"]))
         .add(
             Condition::all()
-                .add(EntCol::ScrapeStatus.eq("failed"))
-                .add(EntCol::ScrapeNextRetryAt.is_not_null()),
+                .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).eq("failed"))
+                .add(Expr::col((MediaEntities, EntCol::ScrapeNextRetryAt)).is_not_null()),
         )
 }
 
 fn scrape_due_condition() -> Condition {
     Condition::all().add(automatic_retry_allowed()).add(
         Condition::any()
-            .add(EntCol::ScrapeNextRetryAt.is_null())
+            .add(Expr::col((MediaEntities, EntCol::ScrapeNextRetryAt)).is_null())
             .add(
                 Expr::col((MediaEntities, EntCol::ScrapeNextRetryAt))
                     .lte(Expr::current_timestamp()),
             ),
     )
 }
+
+const SCRAPE_TYPE_PRIORITY_SQL: &str = "\
+    CASE metadata_scrape_queue.observed_type \
+        WHEN 'Series' THEN 0 \
+        WHEN 'Season' THEN 1 \
+        WHEN 'Episode' THEN 2 \
+        ELSE 3 \
+    END";
+
+/// Defer a queued `Season`/`Episode` behind its parent `Series` queue row ONLY
+/// when the child lacks its own direct trusted provider ID AND the parent
+/// `Series` is actionable (unlocked, automatically retryable, and still lacks
+/// a trusted provider ID). Locked, terminal, or already-identified parents
+/// never starve children.
+const PARENT_SERIES_DEPENDENCY_SQL: &str = "\
+    NOT ( \
+        media_entities.type IN ('Season', 'Episode') \
+        AND NOT EXISTS ( \
+            SELECT 1 FROM media_entity_provider_ids cp \
+            WHERE cp.entity_id = media_entities.id \
+              AND cp.provider IN ('tmdb', 'tvdb', 'imdb', 'bangumi') \
+        ) \
+        AND EXISTS ( \
+            SELECT 1 \
+            FROM media_entities ps \
+            JOIN media_versions pv ON pv.entity_id = ps.id \
+            JOIN metadata_scrape_queue pq ON pq.version_id = pv.id \
+            WHERE ps.type = 'Series' \
+              AND pq.observed_type = 'Series' \
+              AND ps.id = CASE media_entities.tv_parent_type \
+                  WHEN 'Series' THEN media_entities.tv_parent_id \
+                  WHEN 'Season' THEN ( \
+                      SELECT s.tv_parent_id \
+                      FROM media_entities s \
+                      WHERE s.id = media_entities.tv_parent_id \
+                        AND s.tv_parent_type = 'Series' \
+                  ) \
+                  ELSE NULL \
+              END \
+              AND NOT ps.is_locked \
+              AND ( \
+                  ps.scrape_status IS NULL \
+                  OR ps.scrape_status IN ('ok', 'no_match') \
+                  OR (ps.scrape_status = 'failed' AND ps.scrape_next_retry_at IS NOT NULL) \
+              ) \
+              AND NOT EXISTS ( \
+                  SELECT 1 FROM media_entity_provider_ids pp \
+                  WHERE pp.entity_id = ps.id \
+                    AND pp.provider IN ('tmdb', 'tvdb', 'imdb', 'bangumi') \
+              ) \
+        ) \
+    )";
 
 pub async fn list_due_scrape_queue_items(
     pool: &PgPool,
@@ -380,6 +477,7 @@ pub async fn list_due_scrapes_excluding_libraries(
     }
 
     let rows = query
+        .order_by_asc(Expr::cust(SCRAPE_TYPE_PRIORITY_SQL))
         .order_by_asc(QueueCol::NextRetryAt)
         .order_by_asc(VerCol::LibraryId)
         .order_by_asc(QueueCol::VersionId)
@@ -408,6 +506,7 @@ fn due_scrapes() -> sea_orm::Select<MetadataScrapeQueue> {
                 .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
         )
         .filter(scrape_due_condition())
+        .filter(Expr::cust(PARENT_SERIES_DEPENDENCY_SQL))
         .column(VerCol::LibraryId)
         .column_as(VerCol::Path, "version_path")
 }
@@ -482,6 +581,7 @@ pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
                 .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
         )
         .cond_where(automatic_retry_allowed())
+        .and_where(Expr::cust(PARENT_SERIES_DEPENDENCY_SQL))
         .take();
     Ok(fetch_optional_value::<Option<f64>>(&orm_db(pool), &select)
         .await?
@@ -524,8 +624,66 @@ pub async fn finish_scrape_attempt(
     item_id: i64,
     result: ScrapeResult<'_>,
 ) -> DbResult<()> {
+    finish_scrape_attempt_inner(pool, item_id, result, true).await
+}
+
+/// Record catch-up entity scrape history without deleting or mutating any
+/// unconsumed row in `metadata_scrape_queue`.
+pub async fn finish_catch_up_attempt(
+    pool: &PgPool,
+    item_id: i64,
+    result: ScrapeResult<'_>,
+) -> DbResult<()> {
+    finish_scrape_attempt_inner(pool, item_id, result, false).await
+}
+
+async fn settle_retryable_failure_queue(
+    tx: &sea_orm::DatabaseTransaction,
+    item_id: i64,
+    now: DateTime<Utc>,
+    previous_minutes: Option<i64>,
+    error: &str,
+) -> DbResult<Option<DateTime<Utc>>> {
+    let attempts = MetadataScrapeQueue::find_by_id(item_id)
+        .lock_exclusive()
+        .select_only()
+        .column(QueueCol::Attempts)
+        .into_tuple::<i32>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?;
+    let retry = retry_delay(attempts, previous_minutes).map(|delay| now + delay);
+    if attempts.is_some() {
+        if let Some(at) = retry {
+            MetadataScrapeQueue::update_many()
+                .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
+                .col_expr(QueueCol::NextRetryAt, Expr::val(at))
+                .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
+                .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+                .filter(QueueCol::VersionId.eq(item_id))
+                .exec(tx)
+                .await
+                .map_err(orm_err)?;
+        } else {
+            complete_scrape_queue_item_on(tx, item_id).await?;
+        }
+    }
+    Ok(retry)
+}
+
+async fn finish_scrape_attempt_inner(
+    pool: &PgPool,
+    item_id: i64,
+    result: ScrapeResult<'_>,
+    settle_queue: bool,
+) -> DbResult<()> {
     let (status, error) = match result {
-        ScrapeResult::Locked => return complete_scrape_queue_item(pool, item_id).await,
+        ScrapeResult::Locked => {
+            if settle_queue {
+                complete_scrape_queue_item(pool, item_id).await?;
+            }
+            return Ok(());
+        }
         ScrapeResult::Ok => ("ok", None),
         ScrapeResult::NoMatch => ("no_match", None),
         ScrapeResult::NeedsConfirmation(reason) => ("needs_confirmation", Some(reason)),
@@ -557,33 +715,16 @@ pub async fn finish_scrape_attempt(
     };
     let now = target.now;
     let retry = if let ScrapeResult::RetryableFailure(error) = result {
-        let attempts = MetadataScrapeQueue::find_by_id(item_id)
-            .lock_exclusive()
-            .select_only()
-            .column(QueueCol::Attempts)
-            .into_tuple::<i32>()
-            .one(&tx)
-            .await
-            .map_err(orm_err)?;
-        let retry = retry_delay(attempts, target.previous_minutes).map(|delay| now + delay);
-        if attempts.is_some() {
-            if let Some(at) = retry {
-                MetadataScrapeQueue::update_many()
-                    .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
-                    .col_expr(QueueCol::NextRetryAt, Expr::val(at))
-                    .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
-                    .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-                    .filter(QueueCol::VersionId.eq(item_id))
-                    .exec(&tx)
-                    .await
-                    .map_err(orm_err)?;
-            } else {
-                complete_scrape_queue_item_on(&tx, item_id).await?;
-            }
+        if settle_queue {
+            settle_retryable_failure_queue(&tx, item_id, now, target.previous_minutes, error)
+                .await?
+        } else {
+            retry_delay(None, target.previous_minutes).map(|delay| now + delay)
         }
-        retry
     } else {
-        complete_scrape_queue_item_on(&tx, item_id).await?;
+        if settle_queue {
+            complete_scrape_queue_item_on(&tx, item_id).await?;
+        }
         matches!(result, ScrapeResult::NoMatch).then(|| now + Duration::hours(24))
     };
     record_scrape_outcome_on(&tx, target.entity_id, status, error, retry).await?;
@@ -628,21 +769,28 @@ fn retry_eligible(status: Option<&str>) -> Condition {
         .add_option(status.map(|status| EntCol::ScrapeStatus.eq(status)))
 }
 
-/// Counts use the same library scope as RetryFailed, independent of the page.
-/// Evaluated in a single PostgreSQL SELECT so queue, failed, and no_match share one MVCC snapshot.
-pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> DbResult<(i64, i64, i64)> {
+fn scrape_counts_query(library_id: Option<i64>) -> sea_orm::sea_query::SelectStatement {
     let mut queue_subquery = Query::select();
     queue_subquery
         .expr(Expr::cust("COUNT(*)"))
-        .from(MetadataScrapeQueue);
+        .from(MetadataScrapeQueue)
+        .inner_join(
+            MediaVersions,
+            Expr::col((MediaVersions, VerCol::Id))
+                .equals((MetadataScrapeQueue, QueueCol::VersionId)),
+        )
+        .inner_join(
+            MediaEntities,
+            Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
+        )
+        .and_where(Expr::col((MediaEntities, EntCol::IsLocked)).eq(false))
+        .and_where(
+            Expr::col((MediaEntities, EntCol::Type))
+                .equals((MetadataScrapeQueue, QueueCol::ObservedType)),
+        )
+        .cond_where(automatic_retry_allowed());
     if let Some(lid) = library_id {
-        queue_subquery
-            .inner_join(
-                MediaVersions,
-                Expr::col((MediaVersions, VerCol::Id))
-                    .equals((MetadataScrapeQueue, QueueCol::VersionId)),
-            )
-            .and_where(VerCol::LibraryId.eq(lid));
+        queue_subquery.and_where(Expr::col((MediaVersions, VerCol::LibraryId)).eq(lid));
     }
 
     let mut select = Query::select();
@@ -662,7 +810,15 @@ pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> DbResult<(
     if let Some(lid) = library_id {
         select.and_where(EntCol::LibraryId.eq(lid));
     }
+    select
+}
 
+/// Counts use the same library scope as RetryFailed, independent of the page.
+/// Evaluated in a single PostgreSQL SELECT so queue, failed, and no_match share one MVCC snapshot.
+/// Excludes locked, drifted, or terminal zombie rows from the pending queue count while
+/// keeping deferred retryable tasks counted and intact.
+pub async fn scrape_counts(pool: &PgPool, library_id: Option<i64>) -> DbResult<(i64, i64, i64)> {
+    let select = scrape_counts_query(library_id);
     Ok(fetch_optional_value(&orm_db(pool), &select)
         .await?
         .unwrap_or_default())
@@ -771,5 +927,108 @@ mod tests {
     #[test]
     fn unmatched_issue_predicate_recognizes_bangumi_provider_id() {
         assert!(MetadataIssue::Unmatched.predicate().contains("'bangumi'"));
+    }
+
+    #[test]
+    fn due_scrapes_query_orders_series_season_episode_before_limit_and_guards_parent() {
+        use sea_orm::QueryTrait;
+
+        let sql = due_scrapes()
+            .order_by_asc(Expr::cust(SCRAPE_TYPE_PRIORITY_SQL))
+            .order_by_asc(QueueCol::NextRetryAt)
+            .order_by_asc(VerCol::LibraryId)
+            .order_by_asc(QueueCol::VersionId)
+            .limit(64)
+            .build(DbBackend::Postgres)
+            .sql;
+        let order_pos = sql.find("ORDER BY");
+        let case_pos = sql.find("WHEN 'Series' THEN 0");
+        let limit_pos = sql.find("LIMIT");
+        assert!(
+            matches!((order_pos, case_pos, limit_pos), (Some(o), Some(c), Some(l)) if o < c && c < l),
+            "expected Series->Season->Episode CASE ordering before LIMIT: {sql}"
+        );
+        assert!(sql.contains("WHEN 'Season' THEN 1"));
+        assert!(sql.contains("WHEN 'Episode' THEN 2"));
+        assert!(sql.contains("NOT ps.is_locked"));
+        assert!(sql.contains("media_entity_provider_ids cp"));
+        assert!(sql.contains("media_entity_provider_ids pp"));
+    }
+
+    #[test]
+    fn can_catch_up_query_excludes_locked_and_queued_entities() {
+        use sea_orm::QueryTrait;
+
+        let sql = can_catch_up_query(42).build(DbBackend::Postgres).sql;
+        assert!(sql.contains("metadata_scrape_queue"), "{sql}");
+        assert!(sql.contains("NOT EXISTS"), "{sql}");
+        assert!(sql.contains("is_locked"), "{sql}");
+    }
+
+    #[test]
+    fn scrape_counts_query_filters_locked_drifted_and_terminal_queue_rows() {
+        use sea_orm::sea_query::PostgresQueryBuilder;
+
+        let sql = scrape_counts_query(Some(10)).to_string(PostgresQueryBuilder);
+        assert!(sql.contains("metadata_scrape_queue"), "{sql}");
+        assert!(sql.contains("observed_type"), "{sql}");
+        assert!(sql.contains("is_locked"), "{sql}");
+        assert!(sql.contains("scrape_next_retry_at"), "{sql}");
+    }
+
+    #[test]
+    fn queue_model_to_item_roundtrips_replace_image_paths_and_rejects_corrupt_json() -> DbResult<()>
+    {
+        let now: DateTimeWithTimeZone = Utc::now().into();
+        let row = PendingVersion {
+            job: QueueModel {
+                version_id: 99,
+                observed_type: "Movie".into(),
+                name: "Film".into(),
+                production_year: Some(2025),
+                media_path: Some("/movies/Film.mkv".into()),
+                nfo_path: Some("/movies/Film.nfo".into()),
+                image_paths: serde_json::json!(["/movies/poster.jpg", "/movies/fanart.jpg"]),
+                replace_image_paths: serde_json::json!(["/movies/poster.jpg"]),
+                force_title_search: false,
+                is_new: true,
+                attempts: 1,
+                next_retry_at: now,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            },
+            library_id: 10,
+            version_path: Some("/movies/Film.mkv".into()),
+        };
+        let decoded = queue_model_to_item(row)?;
+        assert_eq!(
+            decoded.replace_local_image_paths,
+            vec!["/movies/poster.jpg".to_string()]
+        );
+
+        let bad_row = PendingVersion {
+            job: QueueModel {
+                version_id: 100,
+                observed_type: "Movie".into(),
+                name: "Bad".into(),
+                production_year: None,
+                media_path: None,
+                nfo_path: None,
+                image_paths: serde_json::json!([]),
+                replace_image_paths: serde_json::json!([123]),
+                force_title_search: false,
+                is_new: false,
+                attempts: 0,
+                next_retry_at: now,
+                last_error: None,
+                created_at: now,
+                updated_at: now,
+            },
+            library_id: 10,
+            version_path: None,
+        };
+        assert!(queue_model_to_item(bad_row).is_err());
+        Ok(())
     }
 }

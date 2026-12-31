@@ -783,6 +783,7 @@ async fn resolve_without_provider_change(
         redirected_to_existing_entity: false,
         target_is_locked: false,
         source_conflicted: false,
+        source_trusted_bindings: Vec::new(),
     }))
 }
 
@@ -1219,6 +1220,14 @@ pub(super) async fn canonical_entity_for_version_with_options(
             return Ok(CanonicalResolution::StaleSnapshot);
         }
     }
+    let mut source_trusted_bindings: Vec<(String, String)> = source_snapshot
+        .normalized_identities
+        .iter()
+        .filter(|(provider, _)| user_data_key::TRUSTED_PROVIDERS.contains(&provider.as_str()))
+        .cloned()
+        .collect();
+    source_trusted_bindings.sort();
+
     let mut import_locks = locks.locked_fields(&source_snapshot.locked_fields)?;
     if locks != MetadataLocks::ManualEdit && source_snapshot.is_reset_or_item_locked(reset) {
         return Ok(CanonicalResolution::SourceLocked(
@@ -1380,6 +1389,7 @@ pub(super) async fn canonical_entity_for_version_with_options(
         redirected_to_existing_entity,
         target_is_locked,
         source_conflicted,
+        source_trusted_bindings,
     }))
 }
 
@@ -1394,6 +1404,7 @@ pub(super) struct CanonicalVersion {
     pub(super) redirected_to_existing_entity: bool,
     pub(super) target_is_locked: bool,
     pub(super) source_conflicted: bool,
+    pub(super) source_trusted_bindings: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -279,6 +279,7 @@ pub struct ServiceFactory {
     pub budget: ResourceBudget,
     pub indexing: IndexingState,
     pub jobs: JobRuntime,
+    pub actor_enrichment: emby_scraping::scraper::ActorEnrichmentRuntime,
     pub(crate) import_permit: Arc<tokio::sync::Semaphore>,
     pub providers: emby_metadata::provider::ProviderResources,
 
@@ -353,6 +354,9 @@ impl ServiceFactory {
         let defaults = EnhancementConfig::default();
         let runtime_config = Arc::new(RuntimeConfigStore::default());
         let auth_cache_epoch = Arc::new(AtomicU64::new(0));
+        let jobs = JobRuntime::default();
+        let actor_enrichment =
+            emby_scraping::scraper::ActorEnrichmentRuntime::new(jobs.subscribe_job_shutdown());
         let state = Self {
             media_cache: emby_catalog::MediaReadCache::new(),
             authorization: emby_catalog::AuthorizationCache::new(auth_cache_epoch.clone()),
@@ -395,7 +399,8 @@ impl ServiceFactory {
                 cloud_roots_tx,
                 scrape_queue_notify: Arc::new(Notify::new()),
             },
-            jobs: JobRuntime::default(),
+            jobs,
+            actor_enrichment,
             import_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             db,
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{MetadataError, ProviderResult};
-use emby_core::concurrency::lock_unpoisoned;
+use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use tokio::sync::watch;
@@ -18,6 +18,8 @@ use super::{
 
 const BUDGET: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+const TASK_CACHE_MAX_ENTRIES: usize = 128;
+const TASK_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 const NOT_FOUND_TTL: Duration = Duration::from_secs(10 * 60);
 const TRANSIENT_TTL: Duration = Duration::from_secs(60);
 
@@ -152,7 +154,11 @@ pub(crate) async fn get_artwork_response_with_policy(
     client: &reqwest::Client,
     url: &str,
     policy: OutboundPolicy,
+    cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> ProviderResult<reqwest::Response> {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Err(MetadataError::Cancelled("Artwork 请求已取消".into()));
+    }
     let validated =
         emby_core::outbound::validate_outbound_http_url(url, policy).map_err(|reason| {
             MetadataError::ValidationError(format!("Invalid artwork URL: {reason}"))
@@ -164,14 +170,18 @@ pub(crate) async fn get_artwork_response_with_policy(
         let _ = body.into_result()?;
         return Err(MetadataError::NotFound("Artwork HTTP 404 Not Found".into()));
     }
-    let response = match send_get_with_redirects(
-        "Artwork",
-        client,
-        validated.as_str(),
-        reqwest::header::HeaderMap::new(),
-        policy,
+    let response = match until_cancelled(
+        cancel_rx,
+        send_get_with_redirects(
+            "Artwork",
+            client,
+            validated.as_str(),
+            reqwest::header::HeaderMap::new(),
+            policy,
+        ),
     )
     .await
+    .ok_or_else(|| MetadataError::Cancelled("Artwork 请求已取消".into()))?
     {
         Ok(response) => response,
         Err(error) => {
@@ -261,8 +271,11 @@ impl State {
     }
 
     fn insert(&mut self, key: Arc<str>, body: Body, ttl: Duration) {
-        self.remove(&key);
-        self.oldest.retain(|old| old.as_ref() != key.as_ref());
+        let existed = self.entries.remove(&key);
+        if let Some(entry) = existed {
+            self.bytes -= entry.cost;
+            self.oldest.retain(|existing| existing != &key);
+        }
         let cost = key.len() + body.len() + size_of::<Entry>() + 2 * size_of::<Arc<str>>() + 64;
         if cost > MAX_CACHE_ENTRY_BYTES || cost > BUDGET {
             return;
@@ -286,8 +299,100 @@ impl State {
     }
 }
 
+#[derive(Clone)]
+enum TaskBody {
+    Json(Arc<[u8]>),
+    Missing,
+}
+
+impl TaskBody {
+    fn len(&self) -> usize {
+        match self {
+            Self::Json(bytes) => bytes.len(),
+            Self::Missing => 0,
+        }
+    }
+}
+
+struct TaskEntry {
+    body: TaskBody,
+    cost: usize,
+}
+
 #[derive(Default)]
-pub(super) struct ProviderResponseCache(Mutex<State>);
+struct TaskCacheState {
+    entries: HashMap<Arc<str>, TaskEntry>,
+    oldest: VecDeque<Arc<str>>,
+    bytes: usize,
+}
+
+/// Bounded read-only response reuse map scoped to a single batch Refresh /
+/// Identify / Catch-up task. Dropped automatically when the task's
+/// `ProviderBundle` is dropped and never written back to the shared cache.
+pub(super) struct TaskResponseCache {
+    state: Mutex<TaskCacheState>,
+    max_entries: usize,
+    budget: usize,
+    max_entry_bytes: usize,
+}
+
+impl Default for TaskResponseCache {
+    fn default() -> Self {
+        Self::with_limits(
+            TASK_CACHE_MAX_ENTRIES,
+            TASK_CACHE_BUDGET,
+            MAX_CACHE_ENTRY_BYTES,
+        )
+    }
+}
+
+impl TaskResponseCache {
+    fn with_limits(max_entries: usize, budget: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(TaskCacheState::default()),
+            max_entries: max_entries.max(1),
+            budget,
+            max_entry_bytes,
+        }
+    }
+
+    fn lookup(&self, key: &str) -> Option<TaskBody> {
+        lock_unpoisoned(&self.state)
+            .entries
+            .get(key)
+            .map(|entry| entry.body.clone())
+    }
+
+    fn insert(&self, key: Arc<str>, body: TaskBody) {
+        let mut state = lock_unpoisoned(&self.state);
+        let existed = state.entries.remove(&key);
+        if let Some(entry) = existed {
+            state.bytes -= entry.cost;
+            state.oldest.retain(|existing| existing != &key);
+        }
+        let cost = key.len() + body.len() + size_of::<TaskEntry>() + 2 * size_of::<Arc<str>>() + 64;
+        if cost > self.max_entry_bytes || cost > self.budget {
+            return;
+        }
+        while state.entries.len() >= self.max_entries || state.bytes + cost > self.budget {
+            let Some(old) = state.oldest.pop_front() else {
+                return;
+            };
+            if let Some(entry) = state.entries.remove(&old) {
+                state.bytes -= entry.cost;
+            }
+        }
+        state.oldest.push_back(key.clone());
+        state.bytes += cost;
+        state.entries.insert(key, TaskEntry { body, cost });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ProviderResponseCache {
+    shared: Arc<Mutex<State>>,
+    task: Option<Arc<TaskResponseCache>>,
+}
 
 enum Lookup<'a> {
     Hit(Body),
@@ -302,7 +407,7 @@ struct Inflight<'a> {
 
 impl Drop for Inflight<'_> {
     fn drop(&mut self) {
-        let mut state = lock_unpoisoned(&self.cache.0);
+        let mut state = lock_unpoisoned(&self.cache.shared);
         let sender = state.flights.remove(&self.key);
         if let Some((body, ttl)) = self.outcome.take() {
             // A transient failure during a forced refresh should be reported
@@ -321,18 +426,59 @@ impl Drop for Inflight<'_> {
 }
 
 impl ProviderResponseCache {
+    pub(super) fn with_task_cache(&self, task: Arc<TaskResponseCache>) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            task: Some(task),
+        }
+    }
+
+    pub(super) fn without_task_cache(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            task: None,
+        }
+    }
+
+    pub(super) fn has_task_cache(&self) -> bool {
+        self.task.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_backing_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    #[cfg(test)]
+    pub(super) fn shares_task_cache(&self, other: &Self) -> bool {
+        match (&self.task, &other.task) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    fn lookup_task(&self, key: &str) -> Option<TaskBody> {
+        self.task.as_ref()?.lookup(key)
+    }
+
+    fn store_task(&self, key: Arc<str>, body: TaskBody) {
+        if let Some(task) = &self.task {
+            task.insert(key, body);
+        }
+    }
+
     fn lookup_negative(&self, key: &str) -> Option<Body> {
-        lock_unpoisoned(&self.0).lookup(key)
+        lock_unpoisoned(&self.shared).lookup(key)
     }
 
     fn store_negative(&self, key: Arc<str>, body: Body, ttl: Duration) {
-        lock_unpoisoned(&self.0).insert(key, body, ttl);
+        lock_unpoisoned(&self.shared).insert(key, body, ttl);
     }
 
     async fn acquire(&self, key: Arc<str>, bypass: bool) -> Lookup<'_> {
         loop {
             let mut waiting = {
-                let mut state = lock_unpoisoned(&self.0);
+                let mut state = lock_unpoisoned(&self.shared);
                 if let Some(sender) = state.flights.get(&key) {
                     sender.subscribe()
                 } else {
@@ -389,22 +535,24 @@ impl ProviderHttp {
         fetch: impl Future<Output = ProviderResult<ProviderResponse<'a>>>,
     ) -> ProviderResult<T> {
         let key = cache_key(self, path, params)?;
+        if let Some(body) = self.cache.lookup_task(&key) {
+            if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(self.cancelled());
+            }
+            return self.decode_task_body(body);
+        }
         let mut flight = match self
-            .cancellable(self.cache.acquire(key, self.bypass_cache))
+            .cancellable(self.cache.acquire(Arc::clone(&key), self.bypass_cache))
             .await?
         {
-            Lookup::Hit(body) => {
-                return match body.into_result()? {
-                    Some(bytes) => self.parse_bytes(&bytes),
-                    None => Err(self.missing()),
-                };
-            }
+            Lookup::Hit(body) => return self.finish_shared_hit(key, body),
             Lookup::Leader(flight) => flight,
         };
         let response = fetch.await.inspect_err(|error| flight.cooldown(error))?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             flight.store(Body::Missing, NOT_FOUND_TTL);
+            self.cache.store_task(key, TaskBody::Missing);
             return Err(self.missing());
         }
         if !status.is_success() {
@@ -423,11 +571,38 @@ impl ProviderHttp {
         .await
         .inspect_err(|error| flight.cooldown(error))?;
         let parsed = self.parse_bytes(&bytes)?;
+        let shared_bytes: Arc<[u8]> = Arc::from(bytes);
         flight.store(
-            Body::Json(Arc::from(bytes)),
+            Body::Json(Arc::clone(&shared_bytes)),
             CacheKind::for_path(path).ttl(),
         );
+        self.cache.store_task(key, TaskBody::Json(shared_bytes));
         Ok(parsed)
+    }
+
+    fn decode_task_body<T: DeserializeOwned>(&self, body: TaskBody) -> ProviderResult<T> {
+        match body {
+            TaskBody::Json(bytes) => self.parse_bytes(&bytes),
+            TaskBody::Missing => Err(self.missing()),
+        }
+    }
+
+    fn finish_shared_hit<T: DeserializeOwned>(
+        &self,
+        key: Arc<str>,
+        body: Body,
+    ) -> ProviderResult<T> {
+        match body.into_result()? {
+            Some(bytes) => {
+                let parsed = self.parse_bytes(&bytes)?;
+                self.cache.store_task(key, TaskBody::Json(bytes));
+                Ok(parsed)
+            }
+            None => {
+                self.cache.store_task(key, TaskBody::Missing);
+                Err(self.missing())
+            }
+        }
     }
 
     fn parse_bytes<T: DeserializeOwned>(&self, bytes: &[u8]) -> ProviderResult<T> {
@@ -567,7 +742,7 @@ mod tests {
             matches!(cached, Err(MetadataError::GatewayTimeout(message)) if message == "upstream timeout")
         );
         {
-            let mut state = lock_unpoisoned(&http.cache.0);
+            let mut state = lock_unpoisoned(&http.cache.shared);
             let entry = state.entries.get_mut(&key).unwrap();
             assert!(entry.expires >= start + TRANSIENT_TTL);
             entry.expires = Instant::now();
@@ -578,7 +753,7 @@ mod tests {
             })
             .await;
         assert!(matches!(after, Err(MetadataError::ValidationError(_))));
-        assert!(lock_unpoisoned(&http.cache.0).entries.is_empty());
+        assert!(lock_unpoisoned(&http.cache.shared).entries.is_empty());
         Ok(())
     }
 
@@ -699,10 +874,175 @@ mod tests {
             assert!(!err.is_retryable());
         }
         assert!(
-            lock_unpoisoned(&http.cache.0).entries.is_empty(),
+            lock_unpoisoned(&http.cache.shared).entries.is_empty(),
             "oversized response must not poison transient cooldown cache"
         );
         server.await?;
         Ok(())
+    }
+
+    #[test]
+    fn provider_response_cache_new_key_overwrite_and_expiry_keep_exact_bytes_and_fifo_order() {
+        let mut state = State::default();
+        let p_a: Arc<[u8]> = vec![1; 200].into();
+        let p_b: Arc<[u8]> = vec![2; 300].into();
+        let p_c: Arc<[u8]> = vec![3; 400].into();
+        state.insert("a".into(), Body::Json(p_a), NOT_FOUND_TTL);
+        state.insert("b".into(), Body::Json(p_b), NOT_FOUND_TTL);
+        state.insert("c".into(), Body::Json(p_c), NOT_FOUND_TTL);
+        assert_eq!(state.entries.len(), 3);
+        let order: Vec<&str> = state.oldest.iter().map(std::ops::Deref::deref).collect();
+        assert_eq!(order, ["a", "b", "c"]);
+        let expected_sum: usize = state.entries.values().map(|e| e.cost).sum();
+        assert_eq!(state.bytes, expected_sum);
+
+        // Overwrite existing key "b": removes old cost, refreshes FIFO position.
+        let p_b_large: Arc<[u8]> = vec![4; 1300].into();
+        let before_overwrite = state.bytes;
+        state.insert("b".into(), Body::Json(p_b_large), NOT_FOUND_TTL);
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.oldest.len(), 3);
+        let order: Vec<&str> = state.oldest.iter().map(std::ops::Deref::deref).collect();
+        assert_eq!(order, ["a", "c", "b"]);
+        assert_eq!(state.bytes - before_overwrite, 1000);
+        assert_eq!(
+            state.bytes,
+            state.entries.values().map(|e| e.cost).sum::<usize>()
+        );
+
+        // Expire "a" and verify lookup cleans both entries, oldest, and byte accounting.
+        if let Some(entry) = state.entries.get_mut("a") {
+            entry.expires = Instant::now();
+        }
+        assert!(state.lookup("a").is_none());
+        let order: Vec<&str> = state.oldest.iter().map(std::ops::Deref::deref).collect();
+        assert_eq!(order, ["c", "b"]);
+        assert_eq!(
+            state.bytes,
+            state.entries.values().map(|e| e.cost).sum::<usize>()
+        );
+
+        // Fill budget so FIFO eviction drops "c" before the overwritten "b".
+        let big: Arc<[u8]> = vec![5; MAX_CACHE_ENTRY_BYTES - 512].into();
+        for key in ["big1", "big2", "big3", "big4"] {
+            state.insert(key.into(), Body::Json(Arc::clone(&big)), NOT_FOUND_TTL);
+        }
+        assert!(state.lookup("c").is_none());
+        assert!(state.bytes <= BUDGET);
+        assert_eq!(
+            state.bytes,
+            state.entries.values().map(|e| e.cost).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn task_response_cache_enforces_entry_and_byte_caps_with_fifo_eviction() {
+        let entry_capped = TaskResponseCache::with_limits(3, 1024 * 1024, 1024 * 1024);
+        entry_capped.insert("k1".into(), TaskBody::Json(Arc::from(&b"1"[..])));
+        entry_capped.insert("k2".into(), TaskBody::Missing);
+        entry_capped.insert("k3".into(), TaskBody::Json(Arc::from(&b"3"[..])));
+        // Overwriting "k1" refreshes FIFO order so "k2" becomes oldest.
+        entry_capped.insert("k1".into(), TaskBody::Json(Arc::from(&b"111"[..])));
+        entry_capped.insert("k4".into(), TaskBody::Json(Arc::from(&b"4"[..])));
+        assert!(entry_capped.lookup("k2").is_none());
+        assert!(matches!(
+            entry_capped.lookup("k1"),
+            Some(TaskBody::Json(bytes)) if bytes.as_ref() == b"111".as_slice()
+        ));
+        assert!(entry_capped.lookup("k3").is_some());
+        assert!(entry_capped.lookup("k4").is_some());
+        {
+            let state = lock_unpoisoned(&entry_capped.state);
+            assert_eq!(state.entries.len(), 3);
+            assert_eq!(state.oldest.len(), 3);
+            assert_eq!(
+                state.bytes,
+                state.entries.values().map(|e| e.cost).sum::<usize>()
+            );
+        }
+
+        // Byte cap evicts oldest entries and rejects oversized single entries without evicting.
+        let byte_capped = TaskResponseCache::with_limits(128, 1024, 600);
+        let chunk: Arc<[u8]> = vec![b'a'; 350].into();
+        byte_capped.insert("a".into(), TaskBody::Json(Arc::clone(&chunk)));
+        byte_capped.insert("b".into(), TaskBody::Json(Arc::clone(&chunk)));
+        assert!(byte_capped.lookup("a").is_some());
+        assert!(byte_capped.lookup("b").is_some());
+        let bytes_before_oversized = lock_unpoisoned(&byte_capped.state).bytes;
+
+        let giant: Arc<[u8]> = vec![b'z'; 601].into();
+        byte_capped.insert("giant".into(), TaskBody::Json(giant));
+        assert!(byte_capped.lookup("giant").is_none());
+        assert!(byte_capped.lookup("a").is_some());
+        assert!(byte_capped.lookup("b").is_some());
+        assert_eq!(
+            lock_unpoisoned(&byte_capped.state).bytes,
+            bytes_before_oversized
+        );
+
+        byte_capped.insert("c".into(), TaskBody::Json(chunk));
+        assert!(byte_capped.lookup("a").is_none());
+        assert!(byte_capped.lookup("b").is_some());
+        assert!(byte_capped.lookup("c").is_some());
+        let state = lock_unpoisoned(&byte_capped.state);
+        assert!(state.bytes <= 1024);
+        assert_eq!(
+            state.bytes,
+            state.entries.values().map(|e| e.cost).sum::<usize>()
+        );
+    }
+
+    #[tokio::test]
+    async fn task_scoped_cache_and_bypass_work_without_clock_dependence_or_clobbering_global() {
+        let global = ProviderResponseCache::default();
+        {
+            let mut state = lock_unpoisoned(&global.shared);
+            state.insert(
+                "season:1".into(),
+                Body::Json(Arc::from(&b"{\"v\":0}"[..])),
+                Duration::from_secs(3600),
+            );
+        }
+
+        let task_a = global.with_task_cache(Arc::new(TaskResponseCache::default()));
+        let task_b = global.with_task_cache(Arc::new(TaskResponseCache::default()));
+
+        // Task A misses task cache, bypasses global v0 under frozen clock, publishes v1.
+        assert!(task_a.lookup_task("season:1").is_none());
+        match task_a.acquire("season:1".into(), true).await {
+            Lookup::Leader(mut flight) => {
+                let v1: Arc<[u8]> = Arc::from(&b"{\"v\":1}"[..]);
+                flight.store(Body::Json(Arc::clone(&v1)), Duration::from_secs(3600));
+                task_a.store_task("season:1".into(), TaskBody::Json(v1));
+            }
+            Lookup::Hit(_) => panic!("task A bypass must not hit stale v0"),
+        }
+        for _ in 0..10 {
+            assert!(matches!(
+                task_a.lookup_task("season:1"),
+                Some(TaskBody::Json(bytes)) if bytes.as_ref() == b"{\"v\":1}".as_slice()
+            ));
+        }
+
+        // Independent Task B immediately bypasses global v1 at the exact same Instant and publishes v2.
+        assert!(task_b.lookup_task("season:1").is_none());
+        match task_b.acquire("season:1".into(), true).await {
+            Lookup::Leader(mut flight) => {
+                let v2: Arc<[u8]> = Arc::from(&b"{\"v\":2}"[..]);
+                flight.store(Body::Json(Arc::clone(&v2)), Duration::from_secs(3600));
+                task_b.store_task("season:1".into(), TaskBody::Json(v2));
+            }
+            Lookup::Hit(_) => panic!("task B bypass must refetch even under frozen clock"),
+        }
+
+        // Task A late read still sees v1 from its task map and NEVER overwrites global v2.
+        assert!(matches!(
+            task_a.lookup_task("season:1"),
+            Some(TaskBody::Json(bytes)) if bytes.as_ref() == b"{\"v\":1}".as_slice()
+        ));
+        assert!(matches!(
+            global.acquire("season:1".into(), false).await,
+            Lookup::Hit(Body::Json(bytes)) if bytes.as_ref() == b"{\"v\":2}".as_slice()
+        ));
     }
 }

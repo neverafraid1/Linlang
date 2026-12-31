@@ -54,6 +54,7 @@ impl ServiceFactory {
             gate: self.budget.metadata_scrape_gate.clone(),
             notify: self.indexing.scrape_queue_notify.clone(),
             shutdown: self.jobs.subscribe_job_shutdown(),
+            actor_enrichment: self.actor_enrichment.clone(),
             dispatch: self.posterizarr_dispatch_tx.clone(),
             artwork: &crate::artwork::ArtworkStore,
             probe: Arc::new(crate::media_probe::ManualProbe {

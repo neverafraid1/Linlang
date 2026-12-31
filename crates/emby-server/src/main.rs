@@ -678,10 +678,17 @@ async fn main() {
         app_state.scraping(),
         worker_shutdown_rx.clone(),
     ));
+    let actor_enrichment = tokio::spawn(
+        app_state
+            .actor_enrichment
+            .clone()
+            .run_until_shutdown(worker_shutdown_rx.clone()),
+    );
     let mut flush_handles = vec![
         ("clouddrive_bridge", cloud_bridge),
         ("clouddrive_prefetch", prefetch_worker),
         ("metadata_scrape_resume_worker", scrape_resume),
+        ("actor_enrichment", actor_enrichment),
         ("search_backfill", backfill),
         ("log_retention", logs),
         ("rendered_image_retention", rendered_images),

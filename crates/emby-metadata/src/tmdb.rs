@@ -403,6 +403,28 @@ impl TmdbProvider {
         self
     }
 
+    pub fn with_cancellation(mut self, cancel_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.http.cancel_rx = Some(cancel_rx);
+        self
+    }
+
+    /// Prepare a cloned TMDB provider for background person enrichment:
+    /// re-enable shared 24h response caching, detach any foreground
+    /// task-scoped cache so background fetches neither evict foreground
+    /// entries nor pin task memory, and bind the enrichment worker's
+    /// cancellation receiver.
+    pub fn for_background_enrichment(
+        mut self,
+        cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        self.http.for_background_enrichment(cancel_rx);
+        self
+    }
+
+    pub fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        self.http.cancel_rx.as_ref()
+    }
+
     async fn get<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
@@ -561,7 +583,7 @@ impl TmdbProvider {
         name: &mut Option<String>,
         overview: &mut Option<String>,
         mut tagline: Option<&mut Option<String>>,
-    ) {
+    ) -> ProviderResult<()> {
         let mut title = title;
         for fallback_lang in fallback_languages(language) {
             let current_title = title
@@ -576,32 +598,34 @@ impl TmdbProvider {
             if !needs_title && !needs_overview {
                 break;
             }
-            if let Ok(fallback) = self
+            let fallback = match self
                 .get::<TmdbFallbackText>(endpoint, &[("language", fallback_lang)])
                 .await
             {
-                if needs_title {
-                    if let Some(slot) = title.as_deref_mut()
-                        && let Some(t) = fallback.title.filter(|v| !v.trim().is_empty())
-                    {
-                        *slot = Some(t);
-                    } else if let Some(n) = fallback.name.filter(|v| !v.trim().is_empty()) {
-                        *name = Some(n);
-                    }
-                }
-                if needs_overview
-                    && let Some(ov) = fallback.overview.filter(|v| !v.trim().is_empty())
+                Ok(fallback) => fallback,
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(_) => continue,
+            };
+            if needs_title {
+                if let Some(slot) = title.as_deref_mut()
+                    && let Some(t) = fallback.title.filter(|v| !v.trim().is_empty())
                 {
-                    *overview = Some(ov);
-                }
-                if needs_tagline
-                    && let Some(slot) = tagline.as_deref_mut()
-                    && let Some(tl) = fallback.tagline.filter(|v| !v.trim().is_empty())
-                {
-                    *slot = Some(tl);
+                    *slot = Some(t);
+                } else if let Some(n) = fallback.name.filter(|v| !v.trim().is_empty()) {
+                    *name = Some(n);
                 }
             }
+            if needs_overview && let Some(ov) = fallback.overview.filter(|v| !v.trim().is_empty()) {
+                *overview = Some(ov);
+            }
+            if needs_tagline
+                && let Some(slot) = tagline.as_deref_mut()
+                && let Some(tl) = fallback.tagline.filter(|v| !v.trim().is_empty())
+            {
+                *slot = Some(tl);
+            }
         }
+        Ok(())
     }
 
     /// TMDB exposes movie collections through a separate API family. They are
@@ -777,7 +801,7 @@ impl TmdbProvider {
             &mut detail.overview,
             None,
         )
-        .await;
+        .await?;
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tmdb".into(), detail.id.to_string());
         provider_ids.insert("TmdbSeries".into(), series_id.to_string());
@@ -865,12 +889,14 @@ impl TmdbProvider {
             if !detail.needs_text() {
                 break;
             }
-            if let Ok(other) = self
+            match self
                 .get_episode_details(&endpoint, season, episode, lang)
                 .await
-                && other.id == detail.id
             {
-                detail.fill_text(other);
+                Ok(other) if other.id == detail.id => detail.fill_text(other),
+                Ok(_) => {}
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(_) => {}
             }
         }
         Ok(detail.into_metadata(series_id, season))
@@ -923,6 +949,10 @@ fn localize_tmdb_genre(id: i64, fallback: &str, language: &str) -> String {
 impl MetadataProvider for TmdbProvider {
     fn tmdb_collection_provider(&self) -> Option<&Self> {
         Some(self)
+    }
+
+    fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        self.http.cancel_rx.as_ref()
     }
 
     fn name(&self) -> &str {
@@ -1206,7 +1236,7 @@ impl MetadataProvider for TmdbProvider {
                 &mut detail.overview,
                 Some(&mut detail.tagline),
             )
-            .await;
+            .await?;
         }
 
         let title = detail.title.or(detail.name);
@@ -1784,6 +1814,80 @@ mod tests {
         assert!(!person.provider_ids.contains_key("Official Website"));
 
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fallback_text_and_episode_backfill_propagate_cancellation() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio::sync::{oneshot, watch};
+
+        async fn run_case(
+            media_type: MediaType,
+            external_id: &str,
+            first_body: &'static str,
+        ) -> anyhow::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let base_url = format!("http://{}", listener.local_addr()?);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                // Request 1: primary language returns empty overview so fallback triggers.
+                let (mut socket1, _) = listener.accept().await?;
+                let mut reader1 = BufReader::new(&mut socket1);
+                let mut headers1 = String::new();
+                while !headers1.ends_with("\r\n\r\n") {
+                    if reader1.read_line(&mut headers1).await? == 0 {
+                        break;
+                    }
+                }
+                drop(reader1);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{first_body}",
+                    first_body.len()
+                );
+                socket1.write_all(resp.as_bytes()).await?;
+                drop(socket1);
+
+                // Request 2: fallback language arrives -> cancel immediately and hold open.
+                let (_socket2, _) = listener.accept().await?;
+                let _ = cancel_tx.send(true);
+                let _ = release_rx.await;
+                Ok::<_, std::io::Error>(())
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let limiter = Arc::new(ProviderRateLimiter::new(4, std::time::Duration::ZERO));
+            let mut provider = TmdbProvider::new("key".into(), client.clone(), limiter.clone());
+            provider.http = crate::provider::ProviderHttp::new("TMDB", &base_url, client, limiter);
+            let provider = provider.with_cancellation(cancel_rx);
+
+            let Err(err) = provider
+                .get_metadata(external_id, media_type, Some("zh-CN"))
+                .await
+            else {
+                anyhow::bail!("cancelled fallback fetch must propagate MetadataError::Cancelled");
+            };
+            assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+            let _ = release_tx.send(());
+            let _ = server.await;
+            Ok(())
+        }
+
+        run_case(
+            MediaType::Movie,
+            "550",
+            r#"{"title":"Title Only","overview":""}"#,
+        )
+        .await?;
+        run_case(
+            MediaType::Episode,
+            "1396:1:1",
+            r#"{"season_number":1,"episodes":[{"id":62085,"episode_number":1,"season_number":1,"name":"Pilot","overview":""}]}"#,
+        )
+        .await?;
         Ok(())
     }
 }

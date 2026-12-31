@@ -1,6 +1,8 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn enqueue_person_enrichment(
+    runtime: &ActorEnrichmentRuntime,
     pool: &PgPool,
     item_id: i64,
     metadata: &MetadataResult,
@@ -53,9 +55,10 @@ pub(super) async fn enqueue_person_enrichment(
         cache_dir: cache_dir.to_path_buf(),
         language: language.to_owned(),
     };
-    ActorEnrichmentQueue::global().enqueue(batch, people).await;
+    runtime.enqueue(batch, people).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn refresh_person(
     pool: &PgPool,
     tmdb_source: &emby_metadata::tmdb::TmdbProvider,
@@ -64,30 +67,54 @@ pub(super) async fn refresh_person(
     language: &str,
     observed: PortraitSnapshot,
     credit: PersonInfo,
+    cancel_rx: &tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
 ) {
     let Some(tmdb_id) = credit.provider_ids.get("Tmdb") else {
         return;
     };
-    let detail = match tmdb_source
-        .get_metadata(tmdb_id, MediaType::Person, Some(language))
-        .await
-    {
+    if *cancel_rx.borrow() || *shutdown_rx.borrow() {
+        return;
+    }
+    // Only the read-only remote metadata fetch is cancellable on shutdown.
+    let Some(detail_result) = emby_core::concurrency::until_cancelled(
+        Some(shutdown_rx),
+        tmdb_source.get_metadata(tmdb_id, MediaType::Person, Some(language)),
+    )
+    .await
+    else {
+        return;
+    };
+    let detail = match detail_result {
         Ok(detail) => detail,
+        Err(error) if error.is_cancelled() => return,
         Err(error) => {
             warn!(%error, person = %credit.name, "Person metadata lookup failed");
             return;
         }
     };
+    if *cancel_rx.borrow() || *shutdown_rx.borrow() {
+        return;
+    }
     let image_url = detail
         .primary_image_url
         .clone()
         .or(credit.image_url.clone());
     let image = match image_url.as_deref() {
-        Some(url) => match download_image(client, url, cache_dir).await {
+        Some(url) => match emby_metadata::images::download_image_with_policy_cancelable(
+            client,
+            url,
+            cache_dir,
+            emby_metadata::provider::OutboundPolicy::PublicOnly,
+            Some(cancel_rx),
+        )
+        .await
+        {
             Ok(stored) => (
                 Some(stored.path.to_string_lossy().to_string()),
                 Some(stored.tag),
             ),
+            Err(error) if error.is_cancelled() => return,
             Err(error) => {
                 warn!(%error, person = %credit.name, "Person image download failed");
                 (None, None)

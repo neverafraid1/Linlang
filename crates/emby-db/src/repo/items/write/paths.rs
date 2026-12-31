@@ -504,6 +504,7 @@ struct QueuedPathQueryRow {
     media_path: Option<String>,
     nfo_path: Option<String>,
     image_paths: JsonValue,
+    replace_image_paths: JsonValue,
 }
 
 async fn edit_queued_paths(
@@ -522,6 +523,11 @@ async fn edit_queued_paths(
             .add(in_directory(QueueCol::NfoPath, old))
             .add(Expr::cust_with_values(
                 "EXISTS (SELECT 1 FROM jsonb_array_elements_text(image_paths) AS img(path)
+                          WHERE starts_with(img.path, $1))",
+                [format!("{}/", old.trim_end_matches('/'))],
+            ))
+            .add(Expr::cust_with_values(
+                "EXISTS (SELECT 1 FROM jsonb_array_elements_text(replace_image_paths) AS img(path)
                           WHERE starts_with(img.path, $1))",
                 [format!("{}/", old.trim_end_matches('/'))],
             ));
@@ -592,9 +598,11 @@ async fn edit_queued_paths(
                 "UPDATE metadata_scrape_queue AS q
                     SET media_path = r.media_path, nfo_path = r.nfo_path,
                         image_paths = r.image_paths,
+                        replace_image_paths = r.replace_image_paths,
                         updated_at = CURRENT_TIMESTAMP
                    FROM jsonb_to_recordset($1::jsonb) AS r(
-                       version_id bigint, media_path text, nfo_path text, image_paths jsonb
+                       version_id bigint, media_path text, nfo_path text,
+                       image_paths jsonb, replace_image_paths jsonb
                    )
                   WHERE q.version_id = r.version_id",
                 [payload.into()],
@@ -619,6 +627,11 @@ fn rewrite_queued_paths(row: &mut QueuedPathQueryRow, rename: Rename<'_>) {
         }
     }
     if let Some(images) = row.image_paths.as_array_mut() {
+        for image in images {
+            rename.rewrite_json_path(image);
+        }
+    }
+    if let Some(images) = row.replace_image_paths.as_array_mut() {
         for image in images {
             rename.rewrite_json_path(image);
         }
@@ -667,6 +680,9 @@ pub(super) async fn detach_directory_links(
             }
         }
         if let Some(images) = row.image_paths.as_array_mut() {
+            images.retain(|entry| !entry.as_str().is_some_and(removed));
+        }
+        if let Some(images) = row.replace_image_paths.as_array_mut() {
             images.retain(|entry| !entry.as_str().is_some_and(removed));
         }
     })

@@ -44,6 +44,7 @@ pub struct ScrapeService {
     pub gate: Arc<DynamicGate>,
     pub notify: Arc<tokio::sync::Notify>,
     pub shutdown: watch::Receiver<bool>,
+    pub actor_enrichment: crate::scraper::ActorEnrichmentRuntime,
     pub artwork: &'static dyn crate::artwork::ArtworkPort,
     pub probe: Arc<dyn crate::refresh::ManualProbePort>,
     pub hooks: Arc<dyn ScrapeHooks>,
@@ -67,6 +68,66 @@ pub enum ScrapeMode {
     CatchUp,
     Manual,
     LocalSidecarOnly,
+}
+
+fn is_cancelled_any(
+    cancel: Option<&watch::Receiver<bool>>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    *shutdown.borrow() || cancel.is_some_and(|rx| *rx.borrow())
+}
+
+async fn until_cancelled_any<T>(
+    cancel: Option<&watch::Receiver<bool>>,
+    shutdown: &watch::Receiver<bool>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let mut shutdown_rx = shutdown.clone();
+    match cancel.cloned() {
+        Some(mut cancel_rx) => tokio::select! {
+            biased;
+            Ok(_) = shutdown_rx.wait_for(|&cancelled| cancelled) => None,
+            Ok(_) = cancel_rx.wait_for(|&cancelled| cancelled) => None,
+            result = work => Some(result),
+        },
+        None => until_cancelled(Some(shutdown), work).await,
+    }
+}
+
+fn apply_queued_job_options(
+    options: &mut Cow<'_, crate::scraper::ScrapeOptions>,
+    job: &emby_db::models::ScrapeQueueItem,
+) -> Vec<PathBuf> {
+    let mut images = job
+        .image_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let mut replace_paths = job
+        .replace_local_image_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    for path in &options.replace_local_image_paths {
+        if !replace_paths.contains(path) {
+            replace_paths.push(path.clone());
+        }
+    }
+    for path in &replace_paths {
+        if !images.contains(path) {
+            images.push(path.clone());
+        }
+    }
+    if options.force_title_search != job.force_title_search {
+        options.to_mut().force_title_search = job.force_title_search;
+    }
+    if options.replace_local_image_paths != replace_paths {
+        options.to_mut().replace_local_image_paths = replace_paths;
+    }
+    if !options.replace_local_image_paths.is_empty() && options.reuse_existing_canonical {
+        options.to_mut().reuse_existing_canonical = false;
+    }
+    images
 }
 
 impl ScrapeService {
@@ -128,18 +189,20 @@ impl ScrapeService {
         cancel: Option<&watch::Receiver<bool>>,
         existing_guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
-        let cancel = Some(cancel.unwrap_or(&self.shutdown));
         let _guard = match existing_guard {
             Some(guard) => guard,
             None => {
                 let lock = VERSION_LOCKS.lock_for(request.item_id);
-                let Some(guard) = until_cancelled(cancel, lock.lock_owned()).await else {
+                let Some(guard) =
+                    until_cancelled_any(cancel, &self.shutdown, lock.lock_owned()).await
+                else {
                     return Ok(None);
                 };
                 guard
             }
         };
-        let Some(_permit) = until_cancelled(cancel, self.gate.acquire()).await else {
+        let Some(_permit) = until_cancelled_any(cancel, &self.shutdown, self.gate.acquire()).await
+        else {
             return Ok(None);
         };
         let item_id = request.item_id;
@@ -154,14 +217,7 @@ impl ScrapeService {
                     return Ok(None);
                 };
                 job = current;
-                images = job
-                    .image_paths
-                    .iter()
-                    .map(PathBuf::from)
-                    .collect::<Vec<_>>();
-                if options.force_title_search != job.force_title_search {
-                    options.to_mut().force_title_search = job.force_title_search;
-                }
+                images = apply_queued_job_options(&mut options, &job);
                 ScrapeRequest {
                     name: &job.name,
                     year: job.production_year,
@@ -189,7 +245,7 @@ impl ScrapeService {
         // Only admission and provider reads are cancellable. Once started, the
         // scrape retains its version guard until every DB write and acknowledgement
         // completes. Dropping this future could discard a commit acknowledgement.
-        if cancel.is_some_and(|rx| *rx.borrow()) {
+        if is_cancelled_any(cancel, &self.shutdown) {
             return Ok(None);
         }
         let mut catalog_written = false;
@@ -201,20 +257,23 @@ impl ScrapeService {
                 options: &options,
                 ..request
             },
+            Some(&self.actor_enrichment),
+            mode != ScrapeMode::CatchUp,
             &mut catalog_written,
         )
         .await;
         if result.is_err() && catalog_written {
             self.hooks.invalidate().await;
         }
-        if cancel.is_some_and(|rx| *rx.borrow())
-            && result.as_ref().is_err_and(|error| {
-                error
-                    .downcast_ref::<emby_metadata::MetadataError>()
-                    .is_some_and(emby_metadata::MetadataError::is_cancelled)
-            })
+        if result
+            .as_ref()
+            .is_err_and(crate::scraper::is_cancelled_anyhow)
         {
-            return Ok(None);
+            return if is_cancelled_any(cancel, &self.shutdown) {
+                Ok(None)
+            } else {
+                Err(ScrapeError::Cancelled)
+            };
         }
         let outcome = result.map_err(|error| {
             ScrapeError::Failed(scrape_tracking::sanitize_scrape_error(&error.to_string()))
@@ -237,5 +296,58 @@ mod tests {
         assert!(futures_util::poll!(&mut waiting).is_pending());
         drop(guard);
         assert!(futures_util::poll!(&mut waiting).is_ready());
+    }
+
+    #[tokio::test]
+    async fn until_cancelled_any_observes_both_caller_cancel_and_server_shutdown() {
+        let (_caller_tx, caller_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut fut = std::pin::pin!(until_cancelled_any(
+            Some(&caller_rx),
+            &shutdown_rx,
+            std::future::pending::<()>(),
+        ));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        let _ = shutdown_tx.send(true);
+        assert!(fut.await.is_none());
+
+        let (caller_tx, caller_rx) = watch::channel(false);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut fut = std::pin::pin!(until_cancelled_any(
+            Some(&caller_rx),
+            &shutdown_rx,
+            std::future::pending::<()>(),
+        ));
+        assert!(futures_util::poll!(&mut fut).is_pending());
+        let _ = caller_tx.send(true);
+        assert!(fut.await.is_none());
+    }
+
+    #[test]
+    fn queued_job_options_thread_replace_local_image_paths_without_replace_all_images() {
+        let base = crate::scraper::ScrapeOptions {
+            reuse_existing_canonical: true,
+            ..Default::default()
+        };
+        let mut opts = Cow::Borrowed(&base);
+        let job = emby_db::models::ScrapeQueueItem {
+            image_paths: vec!["/movies/A/fanart.jpg".into()],
+            replace_local_image_paths: vec!["/movies/A/poster.jpg".into()],
+            ..Default::default()
+        };
+        let images = apply_queued_job_options(&mut opts, &job);
+        assert_eq!(
+            images,
+            vec![
+                PathBuf::from("/movies/A/fanart.jpg"),
+                PathBuf::from("/movies/A/poster.jpg"),
+            ]
+        );
+        assert_eq!(
+            opts.replace_local_image_paths,
+            vec![PathBuf::from("/movies/A/poster.jpg")]
+        );
+        assert!(!opts.reuse_existing_canonical);
+        assert!(!opts.replace_images);
     }
 }

@@ -327,6 +327,7 @@ pub(super) async fn refresh_artwork(
         };
         let images = match src.provider.get_images(&ext_id, media_type).await {
             Ok(images) => images,
+            Err(error) if error.is_cancelled() => return Err(error.into()),
             Err(MetadataError::NotFound(message)) => {
                 debug!("{} has no images for {ext_id}: {message}", src.name);
                 continue;
@@ -367,19 +368,23 @@ impl<'a> ArtworkDownload<'a> {
         cache_dir: &Path,
         existing_backdrops: &[String],
         policy: emby_metadata::provider::OutboundPolicy,
+        cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> ProviderResult<Vec<(&'static str, StoredImageBlob, &'a RemoteImageResult)>> {
         let mut found = Vec::new();
         let mut tags = HashSet::new();
         for image in self.candidates {
-            let stored = match emby_metadata::images::download_image_with_policy(
-                client, &image.url, cache_dir, policy,
+            let stored = match emby_metadata::images::download_image_with_policy_cancelable(
+                client, &image.url, cache_dir, policy, cancel_rx,
             )
             .await
             {
                 Ok(blob) => blob,
-                // The remote bytes were valid. Trying another URL cannot
-                // repair a failed write to the local blob store.
-                Err(error @ MetadataError::IoError(_)) => return Err(error),
+                // The remote bytes were valid or the request was cancelled.
+                // Trying another URL cannot repair a local blob write failure
+                // and must never swallow cancellation.
+                Err(error @ (MetadataError::IoError(_) | MetadataError::Cancelled(_))) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     warn!(kind = self.kind, %error, "Artwork download failed");
                     continue;
@@ -433,6 +438,9 @@ impl ArtworkRefresh<'_> {
             {
                 PosterizarrFetchResult::Miss => {
                     dispatch |= dispatch_on_miss(kind, opts.replace_images)
+                }
+                PosterizarrFetchResult::Cancelled(reason) => {
+                    return Err(MetadataError::Cancelled(reason).into());
                 }
                 PosterizarrFetchResult::Error(error) => {
                     debug!(%error, kind, "Posterizarr unavailable")
@@ -600,7 +608,13 @@ impl ArtworkRefresh<'_> {
         let plans = self.plan(images, language, session.options);
         let mut downloads = Vec::with_capacity(plans.len());
         for plan in plans {
-            downloads.push(plan.fetch(&self.client, session.cache_dir, &self.backdrops, policy));
+            downloads.push(plan.fetch(
+                &self.client,
+                session.cache_dir,
+                &self.backdrops,
+                policy,
+                session.cancel_rx,
+            ));
         }
         // Buffered polls four independent types concurrently and emits them
         // in plan order. Workers only produce validated, content-addressed blobs.
@@ -608,8 +622,12 @@ impl ArtworkRefresh<'_> {
             .buffered(4)
             .collect::<Vec<_>>()
             .await;
+        let mut resolved = Vec::with_capacity(batches.len());
         for batch in batches {
-            for (kind, stored, image) in batch? {
+            resolved.push(batch?);
+        }
+        for batch in resolved {
+            for (kind, stored, image) in batch {
                 self.record(session, kind, stored, Some(image)).await?;
             }
         }

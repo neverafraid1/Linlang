@@ -110,7 +110,7 @@ pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResul
     let (lib_opts, mut provider_cfg) =
         refresh_library_config(&state.service, row.library_id).await?;
     if replace_metadata || replace_images {
-        provider_cfg.providers = provider_cfg.providers.without_response_cache();
+        provider_cfg.providers = provider_cfg.providers.with_task_scoped_refresh();
     }
 
     // Emby's clients commonly omit `Recursive` when refreshing a show from

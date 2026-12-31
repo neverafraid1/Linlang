@@ -1087,3 +1087,189 @@ async fn tvdb_login_rejects_oversized_64kib_response_body() -> anyhow::Result<()
     server.await?;
     Ok(())
 }
+
+fn season_json(version: &str) -> String {
+    let episodes: Vec<_> = (1..=10)
+        .map(|ep| {
+            serde_json::json!({
+                "id": 100 + ep,
+                "season_number": 1,
+                "episode_number": ep,
+                "name": format!("Ep{ep}-{version}"),
+                "overview": format!("Overview {ep} {version}")
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "season_number": 1,
+        "episodes": episodes,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn task_scoped_refresh_reuses_season_within_task_isolates_tasks_and_preserves_global_cache()
+-> ProviderResult<()> {
+    let server = MockServer::start([
+        (200, None, season_json("V1")),
+        (200, None, season_json("V2")),
+    ])
+    .await;
+    let bundle = ProviderBundle {
+        tmdb: Some(Arc::new(server.tmdb())),
+        ..Default::default()
+    };
+    let task_a = bundle.clone().with_task_scoped_refresh();
+    let task_b = bundle.clone().with_task_scoped_refresh();
+
+    let tmdb_a = task_a
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| MetadataError::InternalError("missing tmdb".into()))?;
+    let tmdb_b = task_b
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| MetadataError::InternalError("missing tmdb".into()))?;
+    let normal = bundle
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| MetadataError::InternalError("missing tmdb".into()))?;
+
+    // Task A fetches Season 1 once and reuses it across 10 sequential episode calls.
+    for ep in 1..=10 {
+        let detail = tmdb_a
+            .get_metadata(&format!("42:1:{ep}"), MediaType::Episode, Some("en"))
+            .await?;
+        assert_eq!(detail.title.as_deref(), Some(format!("Ep{ep}-V1").as_str()));
+    }
+
+    // Independent Task B immediately refetches fresh V2 without waiting for any clock advance.
+    for ep in 1..=2 {
+        let detail = tmdb_b
+            .get_metadata(&format!("42:1:{ep}"), MediaType::Episode, Some("en"))
+            .await?;
+        assert_eq!(detail.title.as_deref(), Some(format!("Ep{ep}-V2").as_str()));
+    }
+
+    // Task A's late read still sees V1 from its own task map and never overwrites global V2.
+    let late_a = tmdb_a
+        .get_metadata("42:1:1", MediaType::Episode, Some("en"))
+        .await?;
+    assert_eq!(late_a.title.as_deref(), Some("Ep1-V1"));
+
+    let global_normal = normal
+        .get_metadata("42:1:1", MediaType::Episode, Some("en"))
+        .await?;
+    assert_eq!(global_normal.title.as_deref(), Some("Ep1-V2"));
+
+    assert_eq!(server.finish().await.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_scoped_refresh_reuses_404_and_never_caches_502_or_cancelled() -> anyhow::Result<()> {
+    let server = MockServer::start([
+        (404, None, ""),
+        (502, None, ""),
+        (200, None, r#"{"id":502,"name":"Recovered"}"#),
+        (200, None, r#"{"id":999,"name":"AfterCancel"}"#),
+    ])
+    .await;
+    let bundle = ProviderBundle {
+        tmdb: Some(Arc::new(server.tmdb())),
+        ..Default::default()
+    };
+
+    // 404 Missing reuses within the same task; 502 never populates the task map.
+    let task_a = bundle.clone().with_task_scoped_refresh();
+    let tmdb_a = task_a
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing tmdb"))?;
+    for _ in 0..2 {
+        assert!(matches!(
+            tmdb_a.get_collection_metadata("404", None).await,
+            Err(MetadataError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        tmdb_a.get_collection_metadata("502", None).await,
+        Err(MetadataError::TransientGateway(_))
+    ));
+    for _ in 0..2 {
+        assert_eq!(
+            tmdb_a
+                .get_collection_metadata("502", None)
+                .await?
+                .title
+                .as_deref(),
+            Some("Recovered")
+        );
+    }
+
+    // Cancelled never populates task cache, and still aborts even after cache fill.
+    let (tx, rx) = watch::channel(true);
+    let task_cancel = bundle
+        .clone()
+        .with_cancellation(rx)
+        .with_task_scoped_refresh();
+    let tmdb_cancel = task_cancel
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing tmdb"))?;
+    assert!(matches!(
+        tmdb_cancel.get_collection_metadata("999", None).await,
+        Err(MetadataError::Cancelled(_))
+    ));
+    tx.send(false)?;
+    assert_eq!(
+        tmdb_cancel
+            .get_collection_metadata("999", None)
+            .await?
+            .title
+            .as_deref(),
+        Some("AfterCancel")
+    );
+    tx.send(true)?;
+    assert!(matches!(
+        tmdb_cancel.get_collection_metadata("999", None).await,
+        Err(MetadataError::Cancelled(_))
+    ));
+
+    assert_eq!(server.finish().await.len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_scoped_refresh_coalesces_concurrent_in_flight_requests_then_reuses_in_task()
+-> ProviderResult<()> {
+    let server = MockServer::start([(200, None, season_json("Coalesced"))]).await;
+    let bundle = ProviderBundle {
+        tmdb: Some(Arc::new(server.tmdb())),
+        ..Default::default()
+    };
+    let task = bundle.with_task_scoped_refresh();
+    let tmdb = task
+        .tmdb
+        .as_ref()
+        .ok_or_else(|| MetadataError::InternalError("missing tmdb".into()))?;
+
+    let permit = server.limiter.acquire(None).await;
+    let ep1 = tmdb.get_metadata("42:1:1", MediaType::Episode, Some("en"));
+    let ep2 = tmdb.get_metadata("42:1:2", MediaType::Episode, Some("en"));
+    tokio::pin!(ep1, ep2);
+    assert!(futures_util::poll!(&mut ep1).is_pending());
+    assert!(futures_util::poll!(&mut ep2).is_pending());
+    drop(permit);
+
+    let (first, second) = tokio::try_join!(ep1, ep2)?;
+    assert_eq!(first.title.as_deref(), Some("Ep1-Coalesced"));
+    assert_eq!(second.title.as_deref(), Some("Ep2-Coalesced"));
+
+    let third = tmdb
+        .get_metadata("42:1:3", MediaType::Episode, Some("en"))
+        .await?;
+    assert_eq!(third.title.as_deref(), Some("Ep3-Coalesced"));
+    assert_eq!(server.finish().await.len(), 1);
+    Ok(())
+}

@@ -98,6 +98,8 @@ SELECT pg_temp.reject($q$UPDATE media_entities SET locked_fields='{}' WHERE id=1
 SELECT pg_temp.reject($q$UPDATE media_entities SET locked_fields='["Name",["Cast"]]' WHERE id=1$q$,'23514');
 SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET image_paths='null' WHERE version_id=101$q$,'23514');
 SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET image_paths='["/a.jpg",1]' WHERE version_id=101$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET replace_image_paths='null' WHERE version_id=101$q$,'23514');
+SELECT pg_temp.reject($q$UPDATE metadata_scrape_queue SET replace_image_paths='["/a.jpg",1]' WHERE version_id=101$q$,'23514');
 SELECT pg_temp.require((SELECT locked_fields='["Name","CustomExtension"]' FROM media_entities WHERE id=1),'field locks survive bad writes');
 SET CONSTRAINTS ALL IMMEDIATE;
 

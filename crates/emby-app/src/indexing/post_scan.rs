@@ -870,7 +870,11 @@ impl PostScan {
         } else {
             Vec::new()
         };
-        if sources.is_empty() && nfo_path.is_none() && image_paths.is_empty() {
+        if sources.is_empty()
+            && nfo_path.is_none()
+            && image_paths.is_empty()
+            && edited_images.is_empty()
+        {
             debug!("No providers or local metadata configured, skipping scrape for '{name}'");
             return;
         }
@@ -1005,6 +1009,13 @@ impl PostScan {
             )
             .await
             {
+                if error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<emby_metadata::MetadataError>()
+                        .is_some_and(emby_metadata::MetadataError::is_cancelled)
+                }) {
+                    break;
+                }
                 warn!(
                     collection_tmdb_id,
                     "Failed to sync automatic TMDB collection for library '{}': {error}", lib.name

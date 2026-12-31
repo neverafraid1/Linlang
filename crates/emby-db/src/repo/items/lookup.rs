@@ -2185,6 +2185,7 @@ query_result! {
         pub name: String,
         pub overview: Option<String>,
         pub image_tags: JsonValue,
+        pub locked_fields: JsonValue,
         pub production_year: Option<i32>,
         pub index_number: Option<i32>,
         pub path: Option<String>,
@@ -2194,19 +2195,12 @@ query_result! {
     struct CatchUpEpisodeQueryRow;
 }
 
-/// Fetch one keyset-paginated slice of unlocked recent episodes in `library_id`
-/// that were either added or aired within the last `lookback_days` days.
-///
-/// Keyset pagination (`(date_created, primary_version_id) < cursor`) aligned
-/// with `media_entities_recent_episodes_idx` so large libraries never starve
-/// older incomplete episodes inside the lookback window.
-pub async fn list_recent_episodes_for_catch_up_page(
-    pool: &PgPool,
+fn recent_episodes_for_catch_up_query(
     library_id: i64,
     lookback_days: i32,
     cursor: Option<(chrono::DateTime<chrono::Utc>, i64)>,
     limit: i64,
-) -> DbResult<Vec<CatchUpEpisodeRow>> {
+) -> SelectStatement {
     let days = lookback_days.clamp(1, 365);
     let since = Expr::cust_with_values("NOW() - make_interval(days => $1)", [days]);
     let mut query = primary_versions();
@@ -2215,12 +2209,23 @@ pub async fn list_recent_episodes_for_catch_up_page(
         .column((MediaEntities, EntCol::Name))
         .column((MediaEntities, EntCol::Overview))
         .column((MediaEntities, Catalog::ImageTags))
+        .column((MediaEntities, EntCol::LockedFields))
         .column((MediaEntities, EntCol::ProductionYear))
         .column((MediaEntities, EntCol::IndexNumber))
         .column((MediaEntities, EntCol::DateCreated))
         .and_where(EntCol::LibraryId.eq(library_id))
         .and_where(Expr::col((MediaEntities, EntCol::Type)).eq(Expr::Constant("Episode".into())))
         .and_where(Expr::col((MediaEntities, EntCol::IsLocked)).eq(Expr::Constant(false.into())))
+        .cond_where(
+            Condition::any()
+                .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).is_null())
+                .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).is_in(["ok", "no_match"]))
+                .add(
+                    Condition::all()
+                        .add(Expr::col((MediaEntities, EntCol::ScrapeStatus)).eq("failed"))
+                        .add(Expr::col((MediaEntities, EntCol::ScrapeNextRetryAt)).is_not_null()),
+                ),
+        )
         .and_where(
             EntCol::ScrapeNextRetryAt.is_null().or(Expr::col((
                 MediaEntities,
@@ -2228,6 +2233,14 @@ pub async fn list_recent_episodes_for_catch_up_page(
             ))
             .lte(Expr::cust("NOW()"))),
         )
+        .and_where(Expr::cust(
+            "NOT EXISTS ( \
+                 SELECT 1 FROM metadata_scrape_queue q \
+                 JOIN media_versions qv ON qv.id = q.version_id \
+                 WHERE qv.entity_id = media_entities.id \
+                   AND q.observed_type = media_entities.type \
+             )",
+        ))
         .cond_where(
             Condition::any()
                 .add(Expr::col((MediaEntities, EntCol::DateCreated)).gte(since.clone()))
@@ -2254,6 +2267,23 @@ pub async fn list_recent_episodes_for_catch_up_page(
         .order_by((MediaEntities, EntCol::DateCreated), Order::Desc)
         .order_by((MediaEntities, EntCol::PrimaryVersionId), Order::Desc)
         .limit(limit.clamp(1, 2000) as u64);
+    query
+}
+
+/// Fetch one keyset-paginated slice of unlocked recent episodes in `library_id`
+/// that were either added or aired within the last `lookback_days` days.
+///
+/// Keyset pagination (`(date_created, primary_version_id) < cursor`) aligned
+/// with `media_entities_recent_episodes_idx` so large libraries never starve
+/// older incomplete episodes inside the lookback window.
+pub async fn list_recent_episodes_for_catch_up_page(
+    pool: &PgPool,
+    library_id: i64,
+    lookback_days: i32,
+    cursor: Option<(chrono::DateTime<chrono::Utc>, i64)>,
+    limit: i64,
+) -> DbResult<Vec<CatchUpEpisodeRow>> {
+    let query = recent_episodes_for_catch_up_query(library_id, lookback_days, cursor, limit);
     Ok(fetch_rows::<CatchUpEpisodeQueryRow>(&orm_db(pool), &query)
         .await?
         .into_iter()
@@ -2349,6 +2379,24 @@ mod prefix_tests {
         assert_eq!(
             directory_like_pattern(r"/media/100%_test\dir"),
             r"/media/100\%\_test\\dir/%"
+        );
+    }
+
+    #[test]
+    fn catch_up_query_pushes_retry_eligibility_queue_exclusion_and_locked_fields_before_limit() {
+        use sea_orm::sea_query::PostgresQueryBuilder;
+
+        let sql = super::recent_episodes_for_catch_up_query(10, 7, None, 500)
+            .to_string(PostgresQueryBuilder);
+        assert!(sql.contains("locked_fields"), "{sql}");
+        assert!(sql.contains("metadata_scrape_queue"), "{sql}");
+        assert!(sql.contains("NOT EXISTS"), "{sql}");
+        assert!(sql.contains("scrape_status"), "{sql}");
+        let queue_pos = sql.find("metadata_scrape_queue");
+        let limit_pos = sql.find("LIMIT");
+        assert!(
+            matches!((queue_pos, limit_pos), (Some(q), Some(l)) if q < l),
+            "queue exclusion must happen before LIMIT: {sql}"
         );
     }
 }

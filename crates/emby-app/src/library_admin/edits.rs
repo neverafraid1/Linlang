@@ -51,6 +51,72 @@ fn date_field(body: &Value, key: &str) -> AppResult<Option<chrono::DateTime<chro
         .transpose()
 }
 
+fn is_positive_decimal_provider_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<i64>().is_ok_and(|n| n > 0)
+}
+
+fn is_valid_numeric_or_hierarchy_provider_id(raw: &str) -> bool {
+    let mut parts = raw.split(':');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_positive_decimal_provider_id(first) {
+        return false;
+    }
+    let Some(second) = parts.next() else {
+        return true;
+    };
+    if second.is_empty()
+        || !second.bytes().all(|b| b.is_ascii_digit())
+        || second.parse::<i32>().is_err()
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(third) => {
+            parts.next().is_none()
+                && !third.is_empty()
+                && third.bytes().all(|b| b.is_ascii_digit())
+                && third.parse::<i32>().is_ok_and(|n| n > 0)
+        }
+    }
+}
+
+/// Returns `true` only when `provider_ids` is a JSON object containing at least
+/// one trusted provider ID (`Tmdb`, `Tvdb`, `Imdb`, `Bangumi`) and every trusted
+/// entry present is non-empty and structurally valid.
+fn has_validated_trusted_provider_id(provider_ids: &Value) -> bool {
+    let Some(obj) = provider_ids.as_object() else {
+        return false;
+    };
+    let mut found_trusted = false;
+    for (key, value) in obj {
+        let lower = key.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "tmdb" | "tvdb" | "imdb" | "bangumi") {
+            continue;
+        }
+        let Some(raw) = value.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        let valid = if lower == "imdb" {
+            let normalized = raw.to_ascii_lowercase();
+            normalized.strip_prefix("tt").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        } else {
+            is_valid_numeric_or_hierarchy_provider_id(raw)
+        };
+        if !valid {
+            return false;
+        }
+        found_trusted = true;
+    }
+    found_trusted
+}
+
 pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()> {
     use emby_core::state::MediaResourceKind;
     let kind = crate::resource_ids::resource_kind(&state.db, &state.media_cache, uid).await?;
@@ -94,6 +160,8 @@ pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()
             update.overview = overview.map(str::to_owned);
             update.provider_ids = provider_ids.cloned();
             update.replace_provider_ids = provider_ids.is_some();
+            update.clear_needs_confirmation_on_provider_change =
+                provider_ids.is_some_and(has_validated_trusted_provider_id);
             if let Some(incoming) = list_field(&body, "People")?.and_then(Value::as_array) {
                 let (item_type, current) = emby_db::repo::items::credits_for_edit(&state.db, uid)
                     .await?
@@ -433,5 +501,45 @@ mod tests {
 
         assert!(media_fields(&json!({"IndexNumberEnd": "2"})).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn validated_trusted_provider_ids_filter_for_confirmation_clearing() {
+        use super::has_validated_trusted_provider_id;
+
+        assert!(!has_validated_trusted_provider_id(&json!({})));
+        assert!(!has_validated_trusted_provider_id(
+            &json!({"Douban": "12345"})
+        ));
+        assert!(!has_validated_trusted_provider_id(
+            &json!({"Homepage": "https://example.org"})
+        ));
+        assert!(!has_validated_trusted_provider_id(
+            &json!({"Tmdb": "not-a-number"})
+        ));
+        assert!(!has_validated_trusted_provider_id(&json!({"Tmdb": "0"})));
+        assert!(!has_validated_trusted_provider_id(
+            &json!({"Imdb": "12345"})
+        ));
+        assert!(!has_validated_trusted_provider_id(
+            &json!({"Tmdb": "550", "Imdb": "bad"})
+        ));
+        assert!(!has_validated_trusted_provider_id(&json!({"Tmdb": ""})));
+
+        assert!(has_validated_trusted_provider_id(&json!({"Tmdb": "550"})));
+        assert!(has_validated_trusted_provider_id(&json!({"tmdb": " 550 "})));
+        assert!(has_validated_trusted_provider_id(
+            &json!({"Imdb": "TT0137523"})
+        ));
+        assert!(has_validated_trusted_provider_id(&json!({"Tvdb": "81189"})));
+        assert!(has_validated_trusted_provider_id(
+            &json!({"Bangumi": "400602"})
+        ));
+        assert!(has_validated_trusted_provider_id(
+            &json!({"Tmdb": "1396:1:1"})
+        ));
+        assert!(has_validated_trusted_provider_id(
+            &json!({"Tmdb": "550", "Douban": "1292000"})
+        ));
     }
 }

@@ -6,7 +6,7 @@ pub(super) async fn finish_collection(
     image_lang: &str,
     update: MediaItemUpdate,
     posterizarr_dispatch_needed: bool,
-) -> ScrapeOutcome {
+) -> anyhow::Result<ScrapeOutcome> {
     let pool = session.pool;
     let options = session.options;
     // ── Step 7: 电影自动合集（ImportCollections + MinCollectionItems）──
@@ -31,17 +31,20 @@ pub(super) async fn finish_collection(
         )
         .await
     {
+        if is_cancelled_anyhow(&error) {
+            return Err(error);
+        }
         warn!(
             collection_tmdb_id,
             "Failed to sync automatic TMDB collection for '{}': {error}", session.name
         );
     }
 
-    ScrapeOutcome::Updated {
+    Ok(ScrapeOutcome::Updated {
         tmdb_collection_id: touched_collection_id,
         posterizarr_dispatch_needed,
         tmdb_collection_name: touched_collection_name,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,6 +117,9 @@ pub async fn sync_library_tmdb_collection(
             refresh_collection_metadata(pool, collection_id, tmdb, tmdb_collection_id, language)
                 .await
     {
+        if is_cancelled_anyhow(&error) {
+            return Err(error);
+        }
         warn!(%collection_id, tmdb_collection_id, %error, "Failed to refresh automatic TMDB collection metadata");
     }
     let missing_images = [
@@ -136,6 +142,9 @@ pub async fn sync_library_tmdb_collection(
         )
         .await
     {
+        if is_cancelled_anyhow(&error) {
+            return Err(error);
+        }
         warn!(%collection_id, tmdb_collection_id, %error, "Failed to refresh TMDB collection images");
     }
     info!(
@@ -190,8 +199,17 @@ async fn refresh_collection_images(
         let Some(remote) = best_remote_image(&images, image_type, language, 0) else {
             continue;
         };
-        let stored = match download_image(&client, &remote.url, cache_dir).await {
+        let stored = match emby_metadata::images::download_image_with_policy_cancelable(
+            &client,
+            &remote.url,
+            cache_dir,
+            emby_metadata::provider::OutboundPolicy::PublicOnly,
+            tmdb.cancel_rx(),
+        )
+        .await
+        {
             Ok(stored) => stored,
+            Err(error) if error.is_cancelled() => return Err(error.into()),
             Err(error) => {
                 warn!(%collection_id, image_type, %error, "Failed to download TMDB collection image");
                 continue;

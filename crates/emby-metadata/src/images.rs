@@ -8,7 +8,7 @@ use std::time::SystemTime;
 
 use crate::error::{MetadataError, ProviderResult};
 use crate::provider::OutboundPolicy;
-use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
+use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned, until_cancelled};
 use image::GenericImageView;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
@@ -440,18 +440,27 @@ impl<'a> TaggedImage<'a> {
     }
 }
 
+fn artwork_cancelled() -> MetadataError {
+    MetadataError::Cancelled("Artwork 请求已取消".into())
+}
+
 async fn fetch_and_validate_artwork(
     client: &Client,
     url: &reqwest::Url,
     policy: OutboundPolicy,
+    cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> ProviderResult<Arc<DownloadedArtwork>> {
     let flight_key = artwork_flight_key(url, policy);
-    let mut flight = match ARTWORK_FLIGHTS.acquire(flight_key).await {
+    let mut flight = match until_cancelled(cancel_rx, ARTWORK_FLIGHTS.acquire(flight_key))
+        .await
+        .ok_or_else(artwork_cancelled)?
+    {
         ArtworkFlightLookup::Shared(artwork) => return Ok(artwork),
         ArtworkFlightLookup::Leader(guard) => guard,
     };
     let resp =
-        crate::provider::get_artwork_response_with_policy(client, url.as_str(), policy).await?;
+        crate::provider::get_artwork_response_with_policy(client, url.as_str(), policy, cancel_rx)
+            .await?;
     if !resp.status().is_success() {
         return Err(crate::provider::classify_upstream_http_status(
             "Artwork",
@@ -464,14 +473,14 @@ async fn fetch_and_validate_artwork(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let bytes =
-        crate::provider::read_bounded_bytes("Artwork", resp, MAX_IMAGE_BYTES, None, |limit| {
+        crate::provider::read_bounded_bytes("Artwork", resp, MAX_IMAGE_BYTES, cancel_rx, |limit| {
             MetadataError::ValidationError(format!(
                 "Remote image exceeds the {} MiB limit",
                 limit / 1024 / 1024
             ))
         })
         .await?;
-    let (bytes, dimensions) = validate_remote_image(bytes).await?;
+    let (bytes, dimensions) = validate_remote_image_cancelable(bytes, cancel_rx).await?;
     let artwork = Arc::new(DownloadedArtwork {
         bytes,
         content_type,
@@ -501,13 +510,34 @@ pub async fn download_image_with_policy(
     cache_dir: &Path,
     policy: OutboundPolicy,
 ) -> ProviderResult<StoredImageBlob> {
+    download_image_with_policy_cancelable(client, url, cache_dir, policy, None).await
+}
+
+/// Cancelable variant of [`download_image_with_policy`]. Cancellation is
+/// honoured while waiting on `ARTWORK_FLIGHTS`, during HTTP send/redirects,
+/// while streaming the response body, and while waiting on the decode
+/// semaphore. Once [`store_image_blob`] is entered, file publication always
+/// runs to completion so temporary files and path locks remain owned cleanly.
+pub async fn download_image_with_policy_cancelable(
+    client: &Client,
+    url: &str,
+    cache_dir: &Path,
+    policy: OutboundPolicy,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> ProviderResult<StoredImageBlob> {
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Err(artwork_cancelled());
+    }
     let validated =
         emby_core::outbound::validate_outbound_http_url(url, policy).map_err(|reason| {
             MetadataError::ValidationError(format!("Invalid artwork URL: {reason}"))
         })?;
     let parsed = reqwest::Url::parse(validated.as_str())
         .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
-    let downloaded = fetch_and_validate_artwork(client, &parsed, policy).await?;
+    let downloaded = fetch_and_validate_artwork(client, &parsed, policy, cancel_rx).await?;
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Err(artwork_cancelled());
+    }
     let format_hint = image_extension(parsed.as_str());
     let mut stored = store_image_blob(
         cache_dir,
@@ -522,6 +552,7 @@ pub async fn download_image_with_policy(
     Ok(stored)
 }
 
+#[cfg(test)]
 async fn run_bounded_image_decode<F>(
     bytes: Vec<u8>,
     semaphore: Arc<Semaphore>,
@@ -530,10 +561,25 @@ async fn run_bounded_image_decode<F>(
 where
     F: FnOnce(&[u8]) -> ProviderResult<(u32, u32)> + Send + 'static,
 {
-    let permit = semaphore
-        .acquire_owned()
+    run_bounded_image_decode_cancelable(bytes, semaphore, None, decode).await
+}
+
+async fn run_bounded_image_decode_cancelable<F>(
+    bytes: Vec<u8>,
+    semaphore: Arc<Semaphore>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    decode: F,
+) -> ProviderResult<(Vec<u8>, (u32, u32))>
+where
+    F: FnOnce(&[u8]) -> ProviderResult<(u32, u32)> + Send + 'static,
+{
+    let permit = until_cancelled(cancel_rx, semaphore.acquire_owned())
         .await
+        .ok_or_else(artwork_cancelled)?
         .map_err(|_| MetadataError::InternalError("Image decode limiter closed".into()))?;
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+        return Err(artwork_cancelled());
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let dimensions = decode(&bytes)?;
@@ -543,17 +589,31 @@ where
     .map_err(|error| MetadataError::InternalError(format!("Image validation failed: {error}")))?
 }
 
+async fn validate_remote_image_cancelable(
+    bytes: Vec<u8>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> ProviderResult<(Vec<u8>, (u32, u32))> {
+    run_bounded_image_decode_cancelable(
+        bytes,
+        Arc::clone(&IMAGE_DECODE_SEMAPHORE),
+        cancel_rx,
+        |raw| {
+            decode_image_with_limits(raw)
+                .map(|image| image.dimensions())
+                .map_err(|_| {
+                    MetadataError::ValidationError("Invalid or corrupt remote image".into())
+                })
+        },
+    )
+    .await
+}
+
 /// Decode downloaded artwork on the blocking pool before publishing its blob.
 /// A valid signature and dimensions do not guarantee a usable pixel stream.
 /// Acquires an owned permit from [`IMAGE_DECODE_SEMAPHORE`] before scheduling
 /// blocking work and holds it inside the blocking closure until decode finishes.
 pub async fn validate_remote_image(bytes: Vec<u8>) -> ProviderResult<(Vec<u8>, (u32, u32))> {
-    run_bounded_image_decode(bytes, Arc::clone(&IMAGE_DECODE_SEMAPHORE), |raw| {
-        decode_image_with_limits(raw)
-            .map(|image| image.dimensions())
-            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))
-    })
-    .await
+    validate_remote_image_cancelable(bytes, None).await
 }
 
 fn image_extension(url: &str) -> &'static str {
@@ -1301,6 +1361,329 @@ mod tests {
         let (_, dims) = tokio::time::timeout(std::time::Duration::from_secs(5), second).await??;
         assert_eq!(dims, (3, 5));
         assert_eq!(sem.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_cancelable_aborts_before_send_and_during_headers() -> anyhow::Result<()>
+    {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::{oneshot, watch};
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = std::sync::Arc::clone(&hits);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let _ = read_test_http_head(&mut stream).await;
+            let _ = seen_tx.send(());
+            let _ = release_rx.await;
+            drop(stream);
+        });
+
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_err = super::download_image_with_policy_cancelable(
+            &client,
+            &format!("http://{addr}/pre-cancel.png"),
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+            Some(&pre_rx),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(pre_err, MetadataError::Cancelled(_)),
+            "{pre_err:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let (hdr_tx, hdr_rx) = watch::channel(false);
+        let hdr_task = tokio::spawn({
+            let client = client.clone();
+            let dir = cache.path().to_path_buf();
+            let url = format!("http://{addr}/headers-stall.png");
+            async move {
+                super::download_image_with_policy_cancelable(
+                    &client,
+                    &url,
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                    Some(&hdr_rx),
+                )
+                .await
+            }
+        });
+        seen_rx.await?;
+        hdr_tx.send(true)?;
+        let hdr_err = tokio::time::timeout(Duration::from_secs(2), hdr_task)
+            .await??
+            .unwrap_err();
+        assert!(
+            matches!(hdr_err, MetadataError::Cancelled(_)),
+            "{hdr_err:?}"
+        );
+        let _ = release_tx.send(());
+
+        server.await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_cancelable_aborts_during_body_read() -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::{oneshot, watch};
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_test_http_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n",
+                )
+                .await;
+            let _ = stream.flush().await;
+            let _ = started_tx.send(());
+            let _ = release_rx.await;
+            drop(stream);
+        });
+
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn({
+            let client = client.clone();
+            let dir = cache.path().to_path_buf();
+            let url = format!("http://{addr}/body-stall.png");
+            async move {
+                super::download_image_with_policy_cancelable(
+                    &client,
+                    &url,
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                    Some(&rx),
+                )
+                .await
+            }
+        });
+        started_rx.await?;
+        tx.send(true)?;
+        let err = tokio::time::timeout(Duration::from_secs(2), task)
+            .await??
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::Cancelled(_)), "{err:?}");
+        let _ = release_tx.send(());
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_cancelable_aborts_while_waiting_on_decode_semaphore()
+    -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{Semaphore, watch};
+
+        let sem = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&sem).acquire_owned().await?;
+        let (tx, rx) = watch::channel(false);
+        let png = valid_test_png();
+
+        let waiter =
+            super::run_bounded_image_decode_cancelable(png, Arc::clone(&sem), Some(&rx), |_| {
+                panic!("cancelled waiter must not invoke blocking decode")
+            });
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+
+        tx.send(true)?;
+        let err = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await?
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::Cancelled(_)), "{err:?}");
+        drop(held);
+        assert_eq!(sem.available_permits(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_cancelable_follower_cancel_does_not_cancel_leader() -> anyhow::Result<()>
+    {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::{oneshot, watch};
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let png = valid_test_png();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = std::sync::Arc::clone(&hits);
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let _ = read_test_http_head(&mut stream).await;
+            let _ = seen_tx.send(());
+            let _ = release_rx.await;
+            write_png_response(&mut stream, &png).await;
+        });
+
+        let url = format!("http://{addr}/follower-cancel.png");
+        let leader = tokio::spawn({
+            let client = client.clone();
+            let url = url.clone();
+            let dir = cache.path().to_path_buf();
+            async move {
+                super::download_image_with_policy_cancelable(
+                    &client,
+                    &url,
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                    None,
+                )
+                .await
+            }
+        });
+        seen_rx.await?;
+
+        let (ftx, frx) = watch::channel(false);
+        let follower = super::download_image_with_policy_cancelable(
+            &client,
+            &url,
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+            Some(&frx),
+        );
+        tokio::pin!(follower);
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        ftx.send(true)?;
+        let follower_err = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await?
+            .unwrap_err();
+        assert!(matches!(follower_err, MetadataError::Cancelled(_)));
+
+        let _ = release_tx.send(());
+        let leader_blob = tokio::time::timeout(Duration::from_secs(2), leader).await???;
+        assert_eq!((leader_blob.width, leader_blob.height), (Some(3), Some(5)));
+        server.await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_cancelable_leader_cancel_hands_off_to_waiter() -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::{oneshot, watch};
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let png = valid_test_png();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (first_seen_tx, first_seen_rx) = oneshot::channel();
+        let (first_release_tx, first_release_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_test_http_head(&mut s1).await;
+            let _ = first_seen_tx.send(());
+            let _ = first_release_rx.await;
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_test_http_head(&mut s2).await;
+            write_png_response(&mut s2, &png).await;
+        });
+
+        let url = format!("http://{addr}/leader-cancel.png");
+        let (ltx, lrx) = watch::channel(false);
+        let leader = tokio::spawn({
+            let client = client.clone();
+            let url = url.clone();
+            let dir = cache.path().to_path_buf();
+            async move {
+                super::download_image_with_policy_cancelable(
+                    &client,
+                    &url,
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                    Some(&lrx),
+                )
+                .await
+            }
+        });
+        first_seen_rx.await?;
+
+        let follower = super::download_image_with_policy_cancelable(
+            &client,
+            &url,
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+            None,
+        );
+        tokio::pin!(follower);
+        assert!(futures_util::poll!(&mut follower).is_pending());
+
+        ltx.send(true)?;
+        let leader_err = tokio::time::timeout(Duration::from_secs(2), leader)
+            .await??
+            .unwrap_err();
+        assert!(matches!(leader_err, MetadataError::Cancelled(_)));
+        let _ = first_release_tx.send(());
+
+        let elected_blob = tokio::time::timeout(Duration::from_secs(2), follower).await??;
+        assert_eq!(
+            (elected_blob.width, elected_blob.height),
+            (Some(3), Some(5))
+        );
+        server.await?;
         Ok(())
     }
 }

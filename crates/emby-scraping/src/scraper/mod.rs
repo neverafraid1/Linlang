@@ -33,9 +33,12 @@ use emby_db::repo::{
     people::{
         PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh_with_primary,
     },
-    scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error, scrape_target},
+    scrape_tracking::{
+        ScrapeResult, finish_catch_up_attempt, finish_scrape_attempt, sanitize_scrape_error,
+        scrape_target,
+    },
 };
-use emby_metadata::images::{StoredImageBlob, download_image};
+use emby_metadata::images::StoredImageBlob;
 use emby_metadata::merge::{
     HierarchyLookup, IdentityMatch, TRUSTED_PROVIDERS, compare_identity, insert_provider_id, merge,
     merge_provider_ids,
@@ -66,11 +69,12 @@ mod tests;
 
 pub use artwork::*;
 pub use collections::*;
+pub use enrichment::ActorEnrichmentRuntime;
 pub use identity::*;
 pub use local_artwork::*;
 pub use sources::*;
 
-use enrichment::{ActorBatch, ActorEnrichmentQueue};
+use enrichment::ActorBatch;
 use nfo::*;
 use people::*;
 
@@ -156,6 +160,8 @@ struct ScrapeSession<'a> {
     lang: &'a str,
     proxy_url: Option<&'a str>,
     options: &'a ScrapeOptions,
+    cancel_rx: Option<&'a tokio::sync::watch::Receiver<bool>>,
+    actor_enrichment: Option<&'a ActorEnrichmentRuntime>,
     collection_provider: Option<&'a emby_metadata::tmdb::TmdbProvider>,
     has_image_providers: bool,
     tvdb_available: bool,
@@ -185,6 +191,14 @@ pub struct ScrapeRequest<'a> {
     pub options: &'a ScrapeOptions,
 }
 
+pub(crate) fn is_cancelled_anyhow(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<MetadataError>()
+            .is_some_and(MetadataError::is_cancelled)
+    })
+}
+
 fn retryable_scrape_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<MetadataError>()
@@ -201,7 +215,7 @@ pub async fn scrape_item_full(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
 ) -> anyhow::Result<ScrapeOutcome> {
-    scrape_tracked(pool, cache_dir, artwork, request, &mut false).await
+    scrape_tracked(pool, cache_dir, artwork, request, None, true, &mut false).await
 }
 
 pub(crate) async fn scrape_tracked(
@@ -209,6 +223,8 @@ pub(crate) async fn scrape_tracked(
     cache_dir: &Path,
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
+    actor_enrichment: Option<&ActorEnrichmentRuntime>,
+    settle_queue: bool,
     catalog_written: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
     let mut version_id = request.item_id;
@@ -220,6 +236,7 @@ pub(crate) async fn scrape_tracked(
         cache_dir,
         artwork,
         request,
+        actor_enrichment,
         catalog_written,
         &mut stale_snapshot,
     )
@@ -234,10 +251,7 @@ pub(crate) async fn scrape_tracked(
             }
             Err(err) => {
                 // A cancelled request leaves the durable job and its budget intact.
-                if err
-                    .downcast_ref::<MetadataError>()
-                    .is_some_and(MetadataError::is_cancelled)
-                {
+                if is_cancelled_anyhow(err) {
                     return result;
                 }
                 error = err.to_string();
@@ -251,7 +265,11 @@ pub(crate) async fn scrape_tracked(
             }
         };
         *catalog_written |= result.as_ref().is_ok_and(ScrapeOutcome::catalog_changed);
-        finish_scrape_attempt(pool, version_id, status).await?;
+        if settle_queue {
+            finish_scrape_attempt(pool, version_id, status).await?;
+        } else {
+            finish_catch_up_attempt(pool, version_id, status).await?;
+        }
     }
     result
 }
@@ -290,12 +308,14 @@ fn drop_conflicting_locked_nfo(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn scrape_version(
     pool: &PgPool,
     version_id: &mut i64,
     cache_dir: &Path,
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
+    actor_enrichment: Option<&ActorEnrichmentRuntime>,
     catalog_written: &mut bool,
     stale_snapshot: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
@@ -404,6 +424,10 @@ async fn scrape_version(
         lang,
         proxy_url,
         options,
+        cancel_rx: providers
+            .iter()
+            .find_map(|source| source.provider.cancel_rx()),
+        actor_enrichment,
         collection_provider: providers
             .iter()
             .find_map(|source| source.provider.tmdb_collection_provider()),
@@ -472,12 +496,7 @@ async fn scrape_version(
     let unwritten_non_cancel_miss_or_err = !is_stale
         && !wrote_catalog
         && (matches!(result, Ok(ScrapeOutcome::NoMatch))
-            || matches!(
-                &result,
-                Err(err) if !err
-                    .downcast_ref::<MetadataError>()
-                    .is_some_and(MetadataError::is_cancelled)
-            ));
+            || matches!(&result, Err(err) if !is_cancelled_anyhow(err)));
     if unwritten_non_cancel_miss_or_err && observed_row_changed(pool, item_id, &current_row).await {
         info!(
             item_id = %item_id,
@@ -587,7 +606,7 @@ async fn persist_scrape(
                 || metadata_item_id != item_id,
         ));
     }
-    refresh_related_metadata(session, write, ordered_providers, merged, &update).await;
+    refresh_related_metadata(session, write, ordered_providers, merged, &update).await?;
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
     if !merged.lock_data {
         let nfo_data = build_effective_nfo_data(&existing_row, merged, &update, item_type);
@@ -595,14 +614,14 @@ async fn persist_scrape(
     }
     info!("Scraped '{}' successfully", name);
 
-    Ok(finish_collection(
+    finish_collection(
         session,
         existing_row.library_id,
         image_lang,
         update,
         dispatch,
     )
-    .await)
+    .await
 }
 
 async fn refresh_related_metadata(
@@ -611,13 +630,16 @@ async fn refresh_related_metadata(
     ordered_providers: &[&ScrapeSource<'_>],
     merged: &MetadataResult,
     update: &MediaItemUpdate,
-) {
+) -> anyhow::Result<()> {
     let pool = session.pool;
     let name = session.name;
     let item_type = session.item_type;
     let lang = session.lang;
-    if update.people.is_some() {
+    if update.people.is_some()
+        && let Some(actor_enrichment) = session.actor_enrichment
+    {
         enqueue_person_enrichment(
+            actor_enrichment,
             pool,
             write.version_id,
             merged,
@@ -634,8 +656,12 @@ async fn refresh_related_metadata(
             persist_series_episode_catalog(pool, write.entity_id, ordered_providers, merged, lang)
                 .await
     {
+        if is_cancelled_anyhow(&error) {
+            return Err(error);
+        }
         warn!("Failed to refresh remote episode catalogue for '{name}': {error}");
     }
+    Ok(())
 }
 
 fn resolve_sort_name(
@@ -905,6 +931,7 @@ async fn persist_series_episode_catalog(
                 );
                 return Ok(());
             }
+            Err(error) if error.is_cancelled() => return Err(error.into()),
             Err(error) => warn!(
                 "{} episode catalogue lookup failed for series {} (id={}): {error}",
                 source.name, series_entity_id, external_id

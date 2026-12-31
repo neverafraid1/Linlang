@@ -39,6 +39,7 @@ pub enum PosterizarrFetchResult {
         content_type: &'static str,
     },
     Miss,
+    Cancelled(String),
     Error(String),
 }
 
@@ -262,10 +263,11 @@ impl PosterizarrImageFetcher {
                 content_type,
             })
         };
-        until_cancelled(self.cancel_rx.as_ref(), work)
-            .await
-            .unwrap_or(Err("Cancelled"))
-            .unwrap_or_else(|e| Error(e.into()))
+        match until_cancelled(self.cancel_rx.as_ref(), work).await {
+            None => PosterizarrFetchResult::Cancelled("Posterizarr request cancelled".into()),
+            Some(Ok(result)) => result,
+            Some(Err(e)) => Error(e.into()),
+        }
     }
 }
 
@@ -284,6 +286,9 @@ impl MetadataProvider for PosterizarrImageFetcher {
     }
     fn posterizarr(&self) -> Option<&PosterizarrImageFetcher> {
         Some(self)
+    }
+    fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        self.cancel_rx.as_ref()
     }
     async fn search(&self, _: &MetadataSearchQuery) -> ProviderResult<Vec<MetadataSearchResult>> {
         Ok(Vec::new())
@@ -382,7 +387,40 @@ mod tests {
         let result = client
             .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
             .await;
-        assert!(matches!(result, PosterizarrFetchResult::Error(e) if e=="Cancelled"));
+        assert!(matches!(result, PosterizarrFetchResult::Cancelled(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_mid_flight_returns_cancelled_variant() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut client = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &format!("http://{}", listener.local_addr()?),
+            api_key: "",
+            timeout_ms: 5000,
+        })
+        .map_err(anyhow::Error::msg)?;
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        client.cancel_rx = Some(cancel_rx);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await?;
+            let _ = cancel_tx.send(true);
+            let _ = release_rx.await;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let ids = AssetIds {
+            tmdb: Some(12),
+            ..Default::default()
+        };
+        let result = client
+            .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
+            .await;
+        let _ = release_tx.send(());
+        let _ = server.await;
+        assert!(matches!(result, PosterizarrFetchResult::Cancelled(_)));
         Ok(())
     }
 

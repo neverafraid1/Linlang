@@ -39,6 +39,30 @@ fn backdrop_number(path: &Path) -> u32 {
     stem[prefix.len()..].parse().unwrap_or(0)
 }
 
+const ARTWORK_SIZE_CHANGED_MSG: &str = "Artwork size changed during read";
+
+enum LocalImageErrorDisposition {
+    Skip(&'static str),
+    Fail(MetadataError),
+}
+
+fn classify_local_image_error(path: &Path, error: std::io::Error) -> LocalImageErrorDisposition {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => LocalImageErrorDisposition::Skip("missing local artwork"),
+        std::io::ErrorKind::InvalidData => {
+            if error.to_string().contains(ARTWORK_SIZE_CHANGED_MSG) {
+                LocalImageErrorDisposition::Fail(MetadataError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    format!("{ARTWORK_SIZE_CHANGED_MSG}: {}", path.display()),
+                )))
+            } else {
+                LocalImageErrorDisposition::Skip("empty or invalid local artwork")
+            }
+        }
+        _ => LocalImageErrorDisposition::Fail(MetadataError::IoError(error)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_local_images(
     pool: &PgPool,
@@ -66,7 +90,22 @@ pub(super) async fn apply_local_images(
     };
     let mut staged = Vec::with_capacity(candidates.len());
     for (image_type, path) in candidates {
-        let (tag, size) = compute_tag(path).await?;
+        let (tag, size) = match compute_tag(path).await {
+            Ok(pair) => pair,
+            Err(error) => match classify_local_image_error(path, error) {
+                LocalImageErrorDisposition::Skip(reason) => {
+                    warn!(
+                        item_id,
+                        image_type,
+                        path = %path.display(),
+                        reason,
+                        "Skipping unusable local sidecar artwork"
+                    );
+                    continue;
+                }
+                LocalImageErrorDisposition::Fail(err) => return Err(err.into()),
+            },
+        };
         if image_type != "Backdrop" && image_tags.get(image_type) == Some(&tag) {
             continue;
         }
@@ -85,6 +124,9 @@ pub(super) async fn apply_local_images(
                 .unwrap_or("jpg")
                 .to_lowercase(),
         });
+    }
+    if staged.is_empty() {
+        return Ok(false);
     }
     // The suffix orders new files only. A user may have reordered existing images.
     staged.sort_by_key(|image| backdrop_number(Path::new(&image.path)));
@@ -296,8 +338,91 @@ pub(super) async fn compute_tag(path: &Path) -> std::io::Result<(String, u64)> {
     if total != meta.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "Artwork size changed during read",
+            ARTWORK_SIZE_CHANGED_MSG,
         ));
     }
     Ok((hex::encode(&hasher.finalize()[..8]), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_image_error_classification_skips_missing_and_empty_but_keeps_midwrite_and_permission_errors()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing.jpg");
+        let empty = dir.path().join("empty.jpg");
+        let subdir = dir.path().join("subdir.jpg");
+        tokio::fs::write(&empty, b"").await?;
+        tokio::fs::create_dir(&subdir).await?;
+
+        let Err(missing_err) = compute_tag(&missing).await else {
+            anyhow::bail!("missing sidecar must return NotFound from compute_tag");
+        };
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert!(matches!(
+            classify_local_image_error(&missing, missing_err),
+            LocalImageErrorDisposition::Skip(_)
+        ));
+
+        let Err(empty_err) = compute_tag(&empty).await else {
+            anyhow::bail!("empty sidecar must return InvalidData from compute_tag");
+        };
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            classify_local_image_error(&empty, empty_err),
+            LocalImageErrorDisposition::Skip(_)
+        ));
+
+        let Err(dir_err) = compute_tag(&subdir).await else {
+            anyhow::bail!("directory sidecar must return InvalidData from compute_tag");
+        };
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(matches!(
+            classify_local_image_error(&subdir, dir_err),
+            LocalImageErrorDisposition::Skip(_)
+        ));
+
+        let mid_write_err =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, ARTWORK_SIZE_CHANGED_MSG);
+        match classify_local_image_error(&empty, mid_write_err) {
+            LocalImageErrorDisposition::Fail(meta_err) => {
+                assert!(
+                    meta_err.is_retryable(),
+                    "mid-write size change must be classified as retryable"
+                );
+            }
+            _ => anyhow::bail!("mid-write size change must produce Fail disposition"),
+        }
+
+        let timed_out_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "fuse timeout");
+        match classify_local_image_error(&empty, timed_out_err) {
+            LocalImageErrorDisposition::Fail(meta_err) => {
+                assert!(
+                    meta_err.is_retryable(),
+                    "transient I/O timeout must be classified as retryable MetadataError::IoError"
+                );
+            }
+            _ => anyhow::bail!("transient timeout must produce Fail disposition"),
+        }
+
+        let perm_err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        match classify_local_image_error(&empty, perm_err) {
+            LocalImageErrorDisposition::Fail(meta_err) => {
+                assert!(
+                    !meta_err.is_retryable(),
+                    "permission denied must remain non-retryable"
+                );
+                assert!(matches!(
+                    meta_err,
+                    MetadataError::IoError(ref io_err)
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied
+                ));
+            }
+            _ => anyhow::bail!("permission error must produce Fail disposition"),
+        }
+        Ok(())
+    }
 }

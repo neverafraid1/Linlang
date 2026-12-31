@@ -471,6 +471,14 @@ impl ProviderHttp {
         }
     }
 
+    pub(crate) fn for_background_enrichment(&mut self, cancel_rx: watch::Receiver<bool>) {
+        self.bypass_cache = false;
+        if self.cache.has_task_cache() {
+            self.cache = Arc::new(self.cache.without_task_cache());
+        }
+        self.cancel_rx = Some(cancel_rx);
+    }
+
     fn cancelled(&self) -> MetadataError {
         MetadataError::Cancelled(format!("{} 请求已取消", self.name))
     }
@@ -868,6 +876,11 @@ pub trait MetadataProvider: Send + Sync {
 
     /// Reuse the originating client for TMDB's separate collection endpoints.
     fn tmdb_collection_provider(&self) -> Option<&crate::tmdb::TmdbProvider> {
+        None
+    }
+
+    /// Cooperative cancellation signal attached to this provider instance, if any.
+    fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
         None
     }
 

@@ -18,6 +18,8 @@ pub struct Model {
     pub nfo_path: Option<String>,
     #[sea_orm(column_type = "JsonBinary")]
     pub image_paths: Json,
+    #[sea_orm(column_type = "JsonBinary")]
+    pub replace_image_paths: Json,
     pub force_title_search: bool,
     pub is_new: bool,
     pub attempts: i32,

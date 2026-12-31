@@ -9,6 +9,39 @@ use std::{
 };
 type ScrapeResult<T> = Result<T, ScrapeError>;
 
+/// Lightweight projection for scraping, manual refresh children, and
+/// identification targets. Omits heavy playback-only JSONB columns
+/// (`media_sources`, `media_streams`, `chapters`, `remote_trailers`) while
+/// preserving every field needed for scraping, artwork, lock checks, and NFO.
+pub const SCRAPE_ITEM_FIELDS: emby_db::repo::items::MediaItemFields =
+    emby_db::repo::items::MediaItemFields {
+        images: true,
+        primary_image_only: false,
+        overview: true,
+        provider_ids: true,
+        people: true,
+        media_sources: false,
+        media_streams: false,
+        chapters: false,
+        genres: true,
+        studios: true,
+        tags: true,
+        external_urls: true,
+        remote_trailers: false,
+        locked_fields: true,
+    };
+
+/// Root-item refresh projection retains playback probe fields in addition to
+/// [`SCRAPE_ITEM_FIELDS`] so `ManualProbePort` can inspect and persist probed
+/// technical facts on the explicitly requested item.
+const ROOT_REFRESH_ITEM_FIELDS: emby_db::repo::items::MediaItemFields =
+    emby_db::repo::items::MediaItemFields {
+        media_sources: true,
+        media_streams: true,
+        chapters: true,
+        ..SCRAPE_ITEM_FIELDS
+    };
+
 #[async_trait::async_trait]
 pub trait ManualProbePort: Send + Sync {
     async fn probe(
@@ -103,7 +136,12 @@ async fn refresh_one_item_metadata(
     refresh_media_info: bool,
 ) -> ScrapeResult<()> {
     let pool = &service.db;
-    let Some(row) = emby_db::repo::items::get_by_id(pool, item_id).await? else {
+    let fields = if refresh_media_info {
+        ROOT_REFRESH_ITEM_FIELDS
+    } else {
+        SCRAPE_ITEM_FIELDS
+    };
+    let Some(row) = emby_db::repo::items::get_by_id_projected(pool, item_id, fields).await? else {
         return Ok(());
     };
     let name = row.name.clone();
@@ -296,4 +334,34 @@ pub async fn companion_metadata_files_cached(
         .await
         .map_err(ScrapeError::IoError)?;
     Ok(listing.refresh_metadata(&media_stem, item_type))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ROOT_REFRESH_ITEM_FIELDS, SCRAPE_ITEM_FIELDS};
+
+    #[test]
+    fn scrape_projection_omits_heavy_playback_columns_and_preserves_metadata_fields() {
+        const {
+            assert!(!SCRAPE_ITEM_FIELDS.media_sources);
+            assert!(!SCRAPE_ITEM_FIELDS.media_streams);
+            assert!(!SCRAPE_ITEM_FIELDS.chapters);
+            assert!(!SCRAPE_ITEM_FIELDS.remote_trailers);
+
+            assert!(SCRAPE_ITEM_FIELDS.images);
+            assert!(SCRAPE_ITEM_FIELDS.overview);
+            assert!(SCRAPE_ITEM_FIELDS.provider_ids);
+            assert!(SCRAPE_ITEM_FIELDS.people);
+            assert!(SCRAPE_ITEM_FIELDS.genres);
+            assert!(SCRAPE_ITEM_FIELDS.studios);
+            assert!(SCRAPE_ITEM_FIELDS.tags);
+            assert!(SCRAPE_ITEM_FIELDS.external_urls);
+            assert!(SCRAPE_ITEM_FIELDS.locked_fields);
+
+            assert!(ROOT_REFRESH_ITEM_FIELDS.media_sources);
+            assert!(ROOT_REFRESH_ITEM_FIELDS.media_streams);
+            assert!(ROOT_REFRESH_ITEM_FIELDS.chapters);
+            assert!(!ROOT_REFRESH_ITEM_FIELDS.remote_trailers);
+        }
+    }
 }

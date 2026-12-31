@@ -102,10 +102,28 @@ pub struct MetadataWork {
 impl QueuedMetadataItem {
     pub fn needs_durable_scrape(&self, has_sources: bool) -> bool {
         self.metadata == MetadataPlan::Scrape
-            && (has_sources || self.nfo_path.is_some() || !self.image_paths.is_empty())
+            && (has_sources
+                || self.nfo_path.is_some()
+                || !self.image_paths.is_empty()
+                || !self.replace_local_image_paths.is_empty())
     }
 
     fn durable_scrape(&self, library_id: i64) -> ScrapeQueueItem {
+        let mut image_paths: Vec<String> = self
+            .image_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let replace_local_image_paths: Vec<String> = self
+            .replace_local_image_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        for path in &replace_local_image_paths {
+            if !image_paths.contains(path) {
+                image_paths.push(path.clone());
+            }
+        }
         ScrapeQueueItem {
             item_id: self.id,
             library_id,
@@ -121,11 +139,8 @@ impl QueuedMetadataItem {
                 .nfo_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
-            image_paths: self
-                .image_paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
+            image_paths,
+            replace_local_image_paths,
             force_title_search: self.force_title_search,
             is_new: self.is_new,
             ..Default::default()
@@ -175,6 +190,7 @@ impl MetadataWork {
                     .nfo_path
                     .iter()
                     .chain(&item.image_paths)
+                    .chain(&item.replace_local_image_paths)
                     .any(|path| changed_sidecars.contains(Path::new(path)))
                 {
                     local_edits.insert(item.item_id);
@@ -649,6 +665,37 @@ mod tests {
         );
         let payload = serde_json::to_value(scrape).unwrap();
         assert!(payload.get("observed_version_path").is_none());
+    }
+
+    #[test]
+    fn durable_scrape_preserves_and_serializes_replace_local_image_paths() -> anyhow::Result<()> {
+        let item = QueuedMetadataItem {
+            id: 42,
+            name: "Movie".into(),
+            item_type: "Movie".into(),
+            image_paths: vec![PathBuf::from("/movies/A/fanart.jpg")],
+            replace_local_image_paths: vec![PathBuf::from("/movies/A/poster.jpg")],
+            ..Default::default()
+        };
+        assert!(item.needs_durable_scrape(false));
+        let scrape = item.durable_scrape(7);
+        assert_eq!(
+            scrape.replace_local_image_paths,
+            vec!["/movies/A/poster.jpg".to_string()]
+        );
+        assert_eq!(
+            scrape.image_paths,
+            vec![
+                "/movies/A/fanart.jpg".to_string(),
+                "/movies/A/poster.jpg".to_string(),
+            ]
+        );
+        let payload = serde_json::to_value(&scrape)?;
+        assert_eq!(
+            payload["replace_local_image_paths"],
+            serde_json::json!(["/movies/A/poster.jpg"])
+        );
+        Ok(())
     }
 
     #[test]

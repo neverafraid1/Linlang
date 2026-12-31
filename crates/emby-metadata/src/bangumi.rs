@@ -689,6 +689,10 @@ impl BangumiProvider {
 
 #[async_trait]
 impl MetadataProvider for BangumiProvider {
+    fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        self.http.cancel_rx.as_ref()
+    }
+
     fn name(&self) -> &str {
         "Bangumi"
     }

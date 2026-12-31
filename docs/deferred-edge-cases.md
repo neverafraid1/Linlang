@@ -62,6 +62,10 @@
 11. **禁止在 `sidecar::publish` 中引入可变父目录内存缓存（原 M3 `M3-OPT-9c`）**：外部进程或同步工具随时可能重建/替换目录，缓存可变父目录状态容易引入陈旧缓存与竞态误判，得不偿失。
 12. **禁止在 CloudDrive2 重连时自动触发全库云端扫描（原 M3 `M3-D3`）**：网络抖动或 CD2 进程重启在生产环境中高频发生，自动全库扫描会瞬间打满网盘 API 配额并引发风控限流/封禁；云端扫描必须保持显式触发或由增量变更事件驱动。
 13. **禁止将全局 4 并发 watcher 许可移入 `spawn_blocking` 持至 syscall 返回（原 M3 Codex `M3-R-P2-4` 建议）**：4 个卡死 FUSE 挂载将永久占满全部全局并发许可并彻底饿死健康本地库的 watcher 注册；现有 `in_flight_roots.try_claim((library_id, path))` 已严格保证每个配置根最多 1 个在途阻塞线程，足以防止耗尽阻塞线程池。
+14. **禁止在图片渲染中一刀切禁止精确盒 `Fill` 放大（原 M4 `M4-P0-1` 初稿建议）**：`emby-api/src/artwork/plan.rs:288-298` 及现有 Emby 布局契约显式要求预算内精确 `Fill` 放大（如 `MAX_RENDER_DIMENSION × 80`）；根因解法是引入独立输出像素/工作内存上限（4096×2160 / 64 MiB）与实时磁盘缓存字节预留，而非破坏合法 `Fill` 语义。
+15. **禁止以裸 `fresh_since: Instant` 或全局通用 version/revision/generation 计数器实现刮削任务刷新复用（原 M4 `M4-OPT-1` 初稿建议）**：任务级新鲜度应直接用随任务 `ProviderBundle` 生命周期自动释放的有界 `TaskResponseCache` 表达，不得引入通用版本/代际体系或把强刷瞬态结果写回污染全局缓存。
+16. **禁止在 `RemoteSearch/Apply` 返回 204 前放弃身份提交契约（原 M4 `M4-P2-13` 初稿建议）**：调用方依赖 `204` 时身份已完成绑定；应在身份变更之前执行有界 2s 信号量准入（超时 503），而非在身份落库前异步化返回。
+17. **禁止移除 `get_user_item` 详情缓存命中后的同步 PG `visible_identity()` 校验（原 M5 审查边缘项 #3 建议）**：`tests/access_policy_test.rs:780-793` 显式强制要求数据库带外修改标签/分级后立即返回 404，不得为省单次主键校验引入越权窗口。
 
 ---
 
@@ -87,3 +91,20 @@
 | **M3-DEFER-14**（原 `M3-OPT-10`） | 监控与增量入库批处理调度细节微调（Codex 降级） | `crates/emby-scanner/src/watcher.rs`、`crates/emby-library/src/realtime.rs` | 仅在短时突发数万个文件系统事件风暴下可能出现队列背压与合批延迟波动 | 现有有界队列与防抖已防止 OOM，无正确性回归 | 按库级背压信号在事件风暴溢流时自动折叠为受影响库的一次增量扫描 |
 | **M3-DEFER-15**（原 `M3-R-P2-4` 后半段） | 合法超大目录树首次递归 `notify::watch` 耗时超过 10s 触发超时与退避重试 | `crates/emby-scanner/src/watcher.rs`、`crates/emby-app/src/indexing/mod.rs` | 仅当单个本地/挂载目录树含数万级子目录导致 `inotify_add_watch` 递归遍历超过 10s 单根超时窗口时，注册调用超时并在下一轮重试（全局 4 并发许可不可移入 `spawn_blocking`，见第三节第 13 条） | 超大目录树递归加监控在极端场景罕见，拉长超时会拖慢卡死 FUSE 的故障隔离 | 将递归 `add_watch` 改为协作式可取消逐层遍历并在健康进度推进时刷新活跃心跳 |
 | **M3-DEFER-16**（原 `M3-R-P2-7`） | `LibraryEventBucket` 超过 512 个互异 `ManualDirectoryRefresh` 严格子目录时静默丢弃超额条目 | `crates/emby-app/src/indexing/mod.rs` | 仅当「活跃扫描长期持锁 + 同库前序含 `Rename/Delete` 阻塞 worker + API 跨防抖窗提交 >512 个互异严格子目录刷新」三重前提同时满足时触发 | 三重前提同时成立的概率极低，已有 512 有界保护防内存膨胀 | 超限时将同父目录下的严格子目录按公共祖先折叠或返回显式背压 `429` 提示 |
+
+---
+
+## 五、M4 模块（刮削编排、元数据 Provider 与封面/图片托管）
+
+基线提交：`4dea9ae`（来自 M4 深度审查与 Codex 6.3 Astra Ultra 交叉复审收敛）
+
+| ID | 问题简述 | 定位 | 触发前置 / 影响 | 暂缓原因 | 未来根因方向 |
+|---|---|---|---|---|---|
+| **M4-DEFER-1** | Keep-alive 干净 FIN 无内层 `io::Error` 分类偏差 | `crates/emby-metadata/src/provider.rs:124-133` | 仅在上游代理/CDN 无 `io::Error` 源头直接关闭空闲 keep-alive 连接且 `reqwest` 包装为顶层 body/request 错误时触发一次非重试失败 | 极端底层传输边界；常规 `io::Error` 断连已在瞬态白名单内重试 | 升级/核验 `hyper`/`reqwest` 连接关闭错误特征后再精确纳入瞬态白名单 |
+| **M4-DEFER-2** | API Key/Token 粘贴非 ASCII 控制字符与 Bangumi TTL 内切换不同权限账号 | `crates/emby-metadata/src/{tmdb.rs,bangumi.rs}` | 仅当管理员粘贴含非法控制字符凭据，或在 24h 共享缓存 TTL 内将 Bangumi token 更换为不同 NSFW/权限账号时短暂复用旧缓存 | 极低频管理端操作边界；保存配置时已有首尾裁剪与凭据校验 | 在配置保存入口拒绝控制字符，并将 Bangumi token 指纹（非明文）纳入共享缓存键 |
+| **M4-DEFER-3** | `ProviderIds: {"Imdb": ".."}` 路径规范化与 `normalized_search_key` 非 ASCII 大小写折叠 | `crates/emby-metadata/src/{tmdb.rs:997,provider.rs:334}` | 仅在恶意/异常 `Imdb` ID 或非 ASCII 大小写混合搜索键时影响缓存命中或路径段构造 | 已有上游 ID 校验护栏，非 ASCII 搜索键仅影响缓存命中率不影响正确性 | 对路径段统一做百分号编码，并在搜索缓存键使用 `to_lowercase()` 替代 ASCII 折叠 |
+| **M4-DEFER-4** | 管理员自托管 `PosterizarrConfig` 未拦截 IMDS IP | `crates/emby-app/src/posterizarr/config.rs:42` | 仅当管理员显式将 Posterizarr 服务地址填为云元数据 IP（`169.254.169.254`）时触发（Posterizarr 本身常部署于 LAN/Docker 内网） | 需保留 LAN/loopback 自托管 Posterizarr 可达性，禁止一刀切套 `PublicOnly` | 在 `PosterizarrConfig` 单独禁止云元数据链路本地地址段（`169.254.0.0/16`、`fe80::/10`）而保留私有 RFC1918/loopback |
+| **M4-DEFER-5** | TMDB 新增单集瞬间 CDN 短暂不一致导致目录计数漂移 | `crates/emby-metadata/src/tmdb.rs:55` | 仅在 TMDB 刚发布新集、各边缘节点 `number_of_episodes` 与剧集数组短暂不一致时拒绝用残缺目录覆盖旧目录 | 刻意 Fail-Closed 保护，避免残缺响应清空既有完整剧集目录，下轮重试自愈 | 保留 Fail-Closed 校验，无需放宽 |
+| **M4-DEFER-6** | 双合成剧集合并后 `emit_for_outcome` 用旧 `item_id`、覆盖模式替换悬空图片软链与淘汰图先落 blob | `crates/emby-scraping/src/{execution.rs:219,scraper/local_artwork.rs:240,scraper/artwork.rs:263}` | 仅在合并两份合成剧集瞬间派发 Posterizarr、或媒体目录存在悬空侧车软链、或远端候选因 `min_width`/去重淘汰时遗留孤立 blob 至每日维护清理 | 无数据损坏或越权；孤立 blob 由定期垃圾回收兜底 | 将存活 `version_id` 回传至 `emit_for_outcome`，在写盘前完成 `min_width`/去重判定 |
+| **M4-DEFER-7** | `emby-api`/`emby-app` 边缘图片运维项（DB 注入 `../` `chapter_image_asset`、`.gif`/`.bmp` 缩放、`SIGKILL` 残留 `.tmp`、`ExcludedTargetKeys` JSON 双源冗余、本地直出 `nosniff`、并发封面重传极窄窗口） | `crates/emby-app/src/{artwork/assets.rs:413,image_store.rs:387,cover_generator/}`、`crates/emby-api/src/artwork/serve.rs` | 需直接篡改 DB 路径字段、上传极少见 `.gif`/`.bmp` 缩略图、进程被 `SIGKILL` 强杀或微秒级并发覆盖同槽位封面时触发 | 常规路径受认证、路径归属锁与 `TempFileGuard` 保护；改造性价比低 | 后续维护中为章节图增加库根校验、启动清扫孤立 `.render-*.tmp`/`.image-*.tmp`、补齐本地直出 `X-Content-Type-Options: nosniff` |
+| **M4-DEFER-8**（原 `M4-OPT-5` / `M4-OPT-7` / `M4-OPT-11`） | Codex 复审降级的 3 项低收益/易过期微优化（4 处 TMDB/TVDB 键微对齐、刮削会话内目录 `read_dir` 缓存、`MAX_CACHED_FONTS` 4→6） | `crates/emby-metadata/src/{tmdb.rs,tvdb.rs}`、`crates/emby-scraping/src/scraper/local_artwork.rs`、`crates/emby-app/src/cover_generator/fonts.rs` | 仅在极端多语言/多字体或超大单目录刮削时存在微小重复开销 | Codex 独立复审证实缺乏实测收益证据，且目录 `read_dir` 缓存存在过期风险 | 待真实生产火焰图定位瓶颈后再按需实施 |

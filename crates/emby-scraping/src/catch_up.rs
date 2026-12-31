@@ -41,17 +41,26 @@ pub fn episode_needs_catch_up_refresh(
     needs_primary_image: bool,
     refresh_non_chinese_titles: bool,
 ) -> bool {
+    let locked: Vec<String> = row
+        .locked_fields
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(str::to_owned))
+        .collect();
+    let is_locked = |field: &str| emby_core::metadata_fields::field_locked(&locked, field);
+
     let missing_overview = row
         .overview
         .as_deref()
         .map(str::trim)
         .unwrap_or_default()
         .is_empty();
-    if missing_overview {
+    if missing_overview && !is_locked("Overview") {
         return true;
     }
 
-    if needs_primary_image {
+    if needs_primary_image && !is_locked("Images") {
         let has_primary = row
             .image_tags
             .get("Primary")
@@ -63,11 +72,12 @@ pub fn episode_needs_catch_up_refresh(
         }
     }
 
-    if is_placeholder_episode_title(&row.name) {
+    if !is_locked("Name") && is_placeholder_episode_title(&row.name) {
         return true;
     }
 
-    if refresh_non_chinese_titles
+    if !is_locked("Name")
+        && refresh_non_chinese_titles
         && preferred_lang.to_ascii_lowercase().starts_with("zh")
         && !emby_core::chinese::contains_hanzi(&row.name)
     {
@@ -119,7 +129,7 @@ pub async fn refresh_recent_episodes(
         }
 
         let (lang, providers) = crate::resume::scan_providers(&rt, options, cancel_rx.clone())?;
-        let providers = providers.without_response_cache();
+        let providers = providers.with_task_scoped_refresh();
         let mut scrape_opts = ScrapeOptions::from_library_options(options, "Episode");
         scrape_opts.library_name = Some(lib.name.clone());
         // Ignore stale local placeholder NFOs so newly published remote translations
@@ -388,6 +398,7 @@ mod tests {
             } else {
                 json!({})
             },
+            locked_fields: json!([]),
             production_year: Some(2026),
             index_number: Some(5),
             path: Some("/media/tv/Show/S01E05.mkv".into()),
@@ -487,6 +498,44 @@ mod tests {
         assert!(!episode_needs_catch_up_refresh(
             &english_title,
             "en-US",
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn catch_up_predicate_skips_episodes_whose_only_missing_fields_are_locked() {
+        let mut locked_all = sample_episode("Episode 5", None, false);
+        locked_all.locked_fields = json!(["Name", "Overview", "Images"]);
+        assert!(!episode_needs_catch_up_refresh(
+            &locked_all,
+            "zh-CN",
+            true,
+            true
+        ));
+
+        // Locking Overview only still allows catching up a missing Primary image.
+        let mut locked_overview = sample_episode("那美克星的决战", None, false);
+        locked_overview.locked_fields = json!(["Plot"]);
+        assert!(episode_needs_catch_up_refresh(
+            &locked_overview,
+            "zh-CN",
+            true,
+            true
+        ));
+        assert!(!episode_needs_catch_up_refresh(
+            &locked_overview,
+            "zh-CN",
+            false,
+            true
+        ));
+
+        // Locking Name protects an English/placeholder title from catch-up churn.
+        let mut locked_name = sample_episode("The Name of the Game", Some("有简介"), true);
+        locked_name.locked_fields = json!(["Title"]);
+        assert!(!episode_needs_catch_up_refresh(
+            &locked_name,
+            "zh-CN",
             true,
             true
         ));

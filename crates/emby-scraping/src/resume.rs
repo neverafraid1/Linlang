@@ -235,17 +235,13 @@ async fn drain_due(
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> ScrapeResult<()> {
-    let rt = service.hooks.settings().await;
-    let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
     let mut dirty = false;
     let mut last_flush = Instant::now();
     let mut busy = Vec::new();
     let outcome = drain_due_batches(
         service,
-        &rt,
         cancel,
         shutdown_rx,
-        &mut contexts,
         &mut dirty,
         &mut last_flush,
         &mut busy,
@@ -255,13 +251,10 @@ async fn drain_due(
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drain_due_batches(
     service: &ScrapeService,
-    rt: &ScrapeSettings,
     cancel: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
-    contexts: &mut HashMap<i64, Option<LibraryResumeContext>>,
     dirty: &mut bool,
     last_flush: &mut Instant,
     busy: &mut Vec<i64>,
@@ -275,6 +268,10 @@ async fn drain_due_batches(
         if due.is_empty() {
             break;
         }
+        // Refresh runtime settings and library options per page so long queues
+        // observe API key, proxy, language, and library option updates promptly.
+        let rt = service.hooks.settings().await;
+        let mut contexts = HashMap::<i64, Option<LibraryResumeContext>>::new();
         let mut batches = HashMap::<i64, Vec<ScrapeQueueItem>>::new();
         for item in due {
             batches.entry(item.library_id).or_default().push(item);
@@ -284,12 +281,13 @@ async fn drain_due_batches(
                 return Ok(());
             }
             let Some(ctx) =
-                load_or_build_resume_context(service, rt, cancel, contexts, library_id).await?
+                load_or_build_resume_context(service, &rt, cancel, &mut contexts, library_id)
+                    .await?
             else {
                 busy.push(library_id);
                 continue;
             };
-            match resume_library(service, ctx, rt, batch, cancel, shutdown_rx).await {
+            match resume_library(service, ctx, &rt, batch, cancel, shutdown_rx).await {
                 Ok((finished, changed)) => {
                     if changed {
                         *dirty = true;
@@ -317,6 +315,33 @@ async fn drain_due_batches(
     Ok(())
 }
 
+fn scrape_type_priority(item_type: &str) -> u8 {
+    match item_type {
+        "Series" => 0,
+        "Season" => 1,
+        "Episode" => 2,
+        _ => 3,
+    }
+}
+
+fn resume_scrape_options(
+    ctx_options: &Value,
+    library_name: &str,
+    item: &ScrapeQueueItem,
+) -> crate::scraper::ScrapeOptions {
+    let mut opts =
+        crate::scraper::ScrapeOptions::from_library_options(ctx_options, &item.item_type);
+    opts.library_name = Some(library_name.to_owned());
+    opts.force_title_search = item.force_title_search;
+    opts.replace_local_image_paths = item
+        .replace_local_image_paths
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    opts.reuse_existing_canonical = item.replace_local_image_paths.is_empty();
+    opts
+}
+
 async fn resume_library(
     service: &ScrapeService,
     ctx: &LibraryResumeContext,
@@ -329,11 +354,7 @@ async fn resume_library(
     let lock = LIBRARY_SCRAPES.lock_for(ctx.lib.id);
     let mut changed = false;
     let mut finished = true;
-    batch.sort_by_key(|item| match item.item_type.as_str() {
-        "Series" => 0,
-        "Season" => 1,
-        _ => 2,
-    });
+    batch.sort_by_key(|item| scrape_type_priority(&item.item_type));
     for item in batch {
         if should_stop_resume(cancel, shutdown_rx) {
             break;
@@ -342,11 +363,7 @@ async fn resume_library(
             finished = false;
             break;
         };
-        let mut opts =
-            crate::scraper::ScrapeOptions::from_library_options(&ctx.options, &item.item_type);
-        opts.library_name = Some(ctx.lib.name.clone());
-        opts.force_title_search = item.force_title_search;
-        opts.reuse_existing_canonical = true;
+        let opts = resume_scrape_options(&ctx.options, &ctx.lib.name, &item);
         let images: Vec<_> = item.image_paths.iter().map(PathBuf::from).collect();
         let request = ScrapeRequest {
             item_id: item.item_id,
@@ -403,5 +420,39 @@ mod tests {
         shutdown_tx.send_replace(false);
         cancel_tx.send_replace(true);
         assert!(should_stop_resume(&cancel_rx, &shutdown_rx));
+    }
+
+    #[test]
+    fn scrape_type_priority_orders_series_season_episode_before_other() {
+        let mut types = vec!["Movie", "Episode", "Season", "Series"];
+        types.sort_by_key(|&t| scrape_type_priority(t));
+        assert_eq!(types, vec!["Series", "Season", "Episode", "Movie"]);
+    }
+
+    #[test]
+    fn resume_scrape_options_threads_watcher_replacements_without_clobbering_other_slots() {
+        let lib_opts = serde_json::json!({});
+        let normal = ScrapeQueueItem {
+            item_type: "Movie".into(),
+            ..Default::default()
+        };
+        let normal_opts = resume_scrape_options(&lib_opts, "Movies", &normal);
+        assert!(normal_opts.reuse_existing_canonical);
+        assert!(normal_opts.replace_local_image_paths.is_empty());
+        assert!(!normal_opts.replace_images);
+
+        let watcher = ScrapeQueueItem {
+            item_type: "Movie".into(),
+            image_paths: vec!["/movies/A/poster.jpg".into(), "/movies/A/fanart.jpg".into()],
+            replace_local_image_paths: vec!["/movies/A/poster.jpg".into()],
+            ..Default::default()
+        };
+        let watcher_opts = resume_scrape_options(&lib_opts, "Movies", &watcher);
+        assert!(!watcher_opts.reuse_existing_canonical);
+        assert_eq!(
+            watcher_opts.replace_local_image_paths,
+            vec![PathBuf::from("/movies/A/poster.jpg")]
+        );
+        assert!(!watcher_opts.replace_images);
     }
 }

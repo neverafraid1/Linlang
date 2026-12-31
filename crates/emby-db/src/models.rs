@@ -440,6 +440,7 @@ pub struct ScrapeQueueItem {
     pub observed_version_path: Option<String>,
     pub nfo_path: Option<String>,
     pub image_paths: Vec<String>,
+    pub replace_local_image_paths: Vec<String>,
     pub force_title_search: bool,
     pub is_new: bool,
     // Only the repository advances retry state. Rescans cannot reset it.

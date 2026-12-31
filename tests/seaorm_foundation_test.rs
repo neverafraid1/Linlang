@@ -1703,7 +1703,8 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
             .unwrap(),
         1
     );
-    assert!(scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
+    // Pending scrape queue work takes precedence over catch-up until settled.
+    assert!(!scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
     assert!(
         scrape_tracking::scrape_queue_item_due(&pool, item_id)
             .await
@@ -1716,6 +1717,7 @@ async fn jobs_scrape_queue_and_activity_seaorm_lifecycle() {
     scrape_tracking::complete_scrape_queue_item(&pool, item_id)
         .await
         .unwrap();
+    assert!(scrape_tracking::can_catch_up(&pool, item_id).await.unwrap());
     assert!(
         !scrape_tracking::scrape_queue_item_due(&pool, item_id)
             .await

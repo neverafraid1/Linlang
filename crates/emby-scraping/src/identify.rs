@@ -1,11 +1,19 @@
 use crate::execution::{ScrapeError, ScrapeService, lock_version_scrape};
 use crate::refresh::{MetadataProviderConfig, refresh_library_config};
-use crate::scraper::{ScrapeOptions, ScrapeRequest, ScrapeSources, fetcher_matches};
+use crate::scraper::{ScrapeOptions, ScrapeRequest, ScrapeSource, ScrapeSources, fetcher_matches};
+use emby_core::concurrency::until_cancelled;
 use emby_db::{models::MediaItemRow, repo::items};
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::OwnedMutexGuard;
 type ScrapeResult<T> = Result<T, ScrapeError>;
 pub type ManualProviderIds = std::collections::BTreeMap<&'static str, String>;
+
+const DESCENDANT_BATCH_SIZE: usize = 500;
+const MAX_SEASON_PHASE_CONCURRENCY: usize = 4;
+const MAX_EPISODE_PHASE_CONCURRENCY: usize = 16;
 
 const IDENTIFICATION_FIELDS: items::MediaItemFields = items::MediaItemFields {
     images: false,
@@ -60,7 +68,7 @@ impl ScrapeService {
         };
 
         let (lib_opts, mut providers) = refresh_library_config(self, row.library_id).await?;
-        providers.providers = providers.providers.without_response_cache();
+        providers.providers = providers.providers.with_task_scoped_refresh();
         let Some((item_id, descendants)) =
             items::apply_manual_identification(&self.db, item_id, &provider_ids).await?
         else {
@@ -69,7 +77,13 @@ impl ScrapeService {
         if item_id != requested_item_id {
             drop(guard);
             guard = lock_version_scrape(item_id).await;
-            row.id = item_id;
+            let Some(surviving) =
+                items::get_by_id_projected(&self.db, item_id, IDENTIFICATION_FIELDS).await?
+            else {
+                self.hooks.invalidate().await;
+                return Err(ScrapeError::MissingTarget);
+            };
+            row = surviving;
         }
         self.hooks.invalidate().await;
         if matches!(row.r#type.as_str(), "Movie" | "Episode") {
@@ -102,6 +116,256 @@ impl ScrapeService {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IdentifyScrapeContext<'a> {
+    service: &'a ScrapeService,
+    lib_opts: &'a Value,
+    providers: &'a MetadataProviderConfig,
+    sources: &'a [ScrapeSource<'a>],
+    bangumi: bool,
+    replace_images: bool,
+}
+
+#[derive(Default)]
+struct IdentifyRunState {
+    updated: Vec<String>,
+    identified: Vec<i64>,
+    failure: Option<ScrapeError>,
+    cancelled: bool,
+}
+
+impl IdentifyRunState {
+    fn record_success(&mut self, id: i64, item_type: &str) {
+        self.updated.push(id.to_string());
+        if matches!(item_type, "Movie" | "Episode") {
+            self.identified.push(id);
+        }
+    }
+
+    fn record_failure(&mut self, id: i64, err: ScrapeError) {
+        tracing::warn!(id, %err, "Identification refresh failed");
+        if matches!(err, ScrapeError::Cancelled) {
+            self.cancelled = true;
+        }
+        self.failure.get_or_insert(err);
+    }
+}
+
+enum DescendantOutcome {
+    Updated { id: i64, item_type: String },
+    Skipped,
+}
+
+async fn scrape_identified_row(
+    ctx: IdentifyScrapeContext<'_>,
+    row: &MediaItemRow,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> ScrapeResult<()> {
+    let mut options = ScrapeOptions::from_library_options(ctx.lib_opts, &row.r#type);
+    options.library_name.clone_from(&ctx.providers.library_name);
+    options.read_local_metadata = false;
+    options.replace_metadata = true;
+    options.replace_images = ctx.replace_images;
+    if ctx.bangumi {
+        include_bangumi_in_scrape_options(&mut options, &row.r#type);
+    }
+    let request = ScrapeRequest {
+        item_id: row.id,
+        name: &row.name,
+        year: row.production_year,
+        item_type: &row.r#type,
+        sources: ctx.sources,
+        media_path: row.path.as_deref().map(std::path::Path::new),
+        nfo_path: None,
+        image_paths: &[],
+        language: &ctx.providers.language,
+        proxy_url: ctx.providers.proxy_url.as_deref(),
+        options: &options,
+    };
+    ctx.service.manual(request, guard).await.map(|_| ())
+}
+
+async fn load_descendants_batched(
+    db: &emby_db::PgPool,
+    ids: &[i64],
+    expected_series_entity_id: Option<i64>,
+    state: &mut IdentifyRunState,
+) -> Vec<MediaItemRow> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    let mut loaded = Vec::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(DESCENDANT_BATCH_SIZE) {
+        match items::get_by_ids_projected(db, chunk, IDENTIFICATION_FIELDS).await {
+            Ok(rows) => {
+                let mut by_id: HashMap<i64, MediaItemRow> =
+                    rows.into_iter().map(|row| (row.id, row)).collect();
+                for id in chunk {
+                    if let Some(child) = by_id.remove(id)
+                        && can_reidentify(&child)
+                        && expected_series_entity_id
+                            .is_none_or(|expected| child.series_entity_id == Some(expected))
+                    {
+                        loaded.push(child);
+                    }
+                }
+            }
+            Err(err) => {
+                state.failure.get_or_insert(ScrapeError::Database(err));
+            }
+        }
+    }
+    loaded
+}
+
+async fn scrape_descendant_row(
+    ctx: IdentifyScrapeContext<'_>,
+    child: MediaItemRow,
+    stop_new: &AtomicBool,
+) -> Result<DescendantOutcome, (i64, ScrapeError)> {
+    let child_id = child.id;
+    if stop_new.load(Ordering::Acquire) {
+        return Ok(DescendantOutcome::Skipped);
+    }
+    if *ctx.service.shutdown.borrow() {
+        stop_new.store(true, Ordering::Release);
+        return Err((child_id, ScrapeError::Cancelled));
+    }
+    let Some(guard) =
+        until_cancelled(Some(&ctx.service.shutdown), lock_version_scrape(child_id)).await
+    else {
+        stop_new.store(true, Ordering::Release);
+        return Err((child_id, ScrapeError::Cancelled));
+    };
+    // Re-check current entity, parent, and locks under the per-version lock
+    // before scraping so concurrent locks or reparenting are never overwritten.
+    let live =
+        match items::get_by_id_projected(&ctx.service.db, child_id, IDENTIFICATION_FIELDS).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(DescendantOutcome::Skipped),
+            Err(err) => return Err((child_id, ScrapeError::Database(err))),
+        };
+    if !can_reidentify(&live)
+        || live.entity_id != child.entity_id
+        || live.parent_id != child.parent_id
+        || live.series_entity_id != child.series_entity_id
+    {
+        return Ok(DescendantOutcome::Skipped);
+    }
+    let item_type = live.r#type.clone();
+    scrape_identified_row(ctx, &live, Some(guard))
+        .await
+        .map(|()| DescendantOutcome::Updated {
+            id: live.id,
+            item_type,
+        })
+        .map_err(|err| (live.id, err))
+}
+
+async fn run_descendant_phase(
+    ctx: IdentifyScrapeContext<'_>,
+    rows: Vec<MediaItemRow>,
+    concurrency: usize,
+    state: &mut IdentifyRunState,
+) {
+    if rows.is_empty() || state.cancelled {
+        return;
+    }
+    let stop_new = AtomicBool::new(false);
+    let mut results = stream::iter(rows)
+        .map(|child| scrape_descendant_row(ctx, child, &stop_new))
+        .buffer_unordered(concurrency);
+    // Drain every already-started scrape to completion so no version guard or
+    // DB acknowledgement is dropped mid-commit when cancellation triggers.
+    while let Some(result) = results.next().await {
+        match result {
+            Ok(DescendantOutcome::Updated { id, item_type }) => {
+                state.record_success(id, &item_type);
+            }
+            Ok(DescendantOutcome::Skipped) => {}
+            Err((id, err)) => {
+                if matches!(err, ScrapeError::Cancelled) {
+                    stop_new.store(true, Ordering::Release);
+                }
+                state.record_failure(id, err);
+            }
+        }
+    }
+}
+
+async fn complete_descendants(
+    ctx: IdentifyScrapeContext<'_>,
+    root_id: i64,
+    root_type: &str,
+    descendants: Vec<i64>,
+    state: &mut IdentifyRunState,
+) {
+    if *ctx.service.shutdown.borrow() {
+        state.record_failure(root_id, ScrapeError::Cancelled);
+        return;
+    }
+    let expected_series_entity_id = if root_type == "Series" {
+        match items::entity_id_for_version(&ctx.service.db, root_id).await {
+            Ok(entity_id) => entity_id,
+            Err(err) => {
+                state.failure.get_or_insert(ScrapeError::Database(err));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let loaded = load_descendants_batched(
+        &ctx.service.db,
+        &descendants,
+        expected_series_entity_id,
+        state,
+    )
+    .await;
+    let (seasons, other_rows): (Vec<_>, Vec<_>) = loaded
+        .into_iter()
+        .partition(|child| child.r#type == "Season");
+    let ran_seasons = !seasons.is_empty();
+    let other_ids: Vec<i64> = other_rows.iter().map(|child| child.id).collect();
+
+    // Phase 1: Seasons (bounded concurrency).
+    let season_concurrency = ctx
+        .service
+        .gate
+        .limit()
+        .clamp(1, MAX_SEASON_PHASE_CONCURRENCY);
+    run_descendant_phase(ctx, seasons, season_concurrency, state).await;
+
+    if state.cancelled || other_ids.is_empty() {
+        return;
+    }
+
+    // Phase 2: Episodes (re-batch after Phase 1 when seasons ran so any season
+    // merges or concurrent locks are reflected; reuses task-scoped season JSON).
+    let episodes = if ran_seasons {
+        load_descendants_batched(
+            &ctx.service.db,
+            &other_ids,
+            expected_series_entity_id,
+            state,
+        )
+        .await
+    } else {
+        other_rows
+    };
+    let episode_concurrency = ctx
+        .service
+        .gate
+        .limit()
+        .clamp(1, MAX_EPISODE_PHASE_CONCURRENCY);
+    run_descendant_phase(ctx, episodes, episode_concurrency, state).await;
+}
+
 impl Identification {
     pub async fn complete(self, service: &ScrapeService) -> ScrapeResult<Vec<String>> {
         let Self {
@@ -114,77 +378,37 @@ impl Identification {
             replace_images,
         } = self;
         let sources = providers.providers.manual_sources();
-        let mut updated = Vec::new();
-        let mut identified = Vec::new();
-        let mut failure = None;
+        let ctx = IdentifyScrapeContext {
+            service,
+            lib_opts: &lib_opts,
+            providers: &providers,
+            sources: &sources,
+            bangumi,
+            replace_images,
+        };
         let library_id = row.library_id;
-        let mut targets = descendants.into_iter();
-        let mut current = (row, Some(guard));
-        loop {
-            let (row, guard) = current;
-            let mut options = ScrapeOptions::from_library_options(&lib_opts, &row.r#type);
-            options.library_name.clone_from(&providers.library_name);
-            options.read_local_metadata = false;
-            options.replace_metadata = true;
-            options.replace_images = replace_images;
-            if bangumi {
-                include_bangumi_in_scrape_options(&mut options, &row.r#type);
-            }
-            let request = ScrapeRequest {
-                item_id: row.id,
-                name: &row.name,
-                year: row.production_year,
-                item_type: &row.r#type,
-                sources: &sources,
-                media_path: row.path.as_deref().map(std::path::Path::new),
-                nfo_path: None,
-                image_paths: &[],
-                language: &providers.language,
-                proxy_url: providers.proxy_url.as_deref(),
-                options: &options,
-            };
-            let root = guard.is_some();
-            match service.manual(request, guard).await {
-                Ok(_) => {
-                    updated.push(row.id.to_string());
-                    if matches!(row.r#type.as_str(), "Movie" | "Episode") {
-                        identified.push(row.id);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(id=row.id,%err,"Identification refresh failed");
-                    let cancelled = matches!(err, ScrapeError::Cancelled);
-                    failure.get_or_insert(err);
-                    if root || cancelled {
-                        break;
-                    }
-                }
-            }
-            let mut next = None;
-            for id in targets.by_ref() {
-                match items::get_by_id_projected(&service.db, id, IDENTIFICATION_FIELDS).await {
-                    Ok(Some(child)) if can_reidentify(&child) => {
-                        next = Some(child);
-                        break;
-                    }
-                    Ok(_) => continue,
-                    Err(err) => {
-                        failure.get_or_insert(ScrapeError::Database(err));
-                    }
-                }
-            }
-            let Some(child) = next else {
-                break;
-            };
-            current = (child, None);
+        let root_id = row.id;
+        let root_type = row.r#type.clone();
+        let mut state = IdentifyRunState::default();
+
+        match scrape_identified_row(ctx, &row, Some(guard)).await {
+            Ok(()) => state.record_success(root_id, &root_type),
+            Err(err) => state.record_failure(root_id, err),
         }
+
+        if state.failure.is_none() && !descendants.is_empty() {
+            complete_descendants(ctx, root_id, &root_type, descendants, &mut state).await;
+        }
+
         service.hooks.invalidate().await;
-        if !identified.is_empty() {
-            service.hooks.identified(library_id, identified, false);
+        if !state.identified.is_empty() {
+            service
+                .hooks
+                .identified(library_id, state.identified, false);
         }
-        match failure {
+        match state.failure {
             Some(err) => Err(err),
-            None => Ok(updated),
+            None => Ok(state.updated),
         }
     }
 }

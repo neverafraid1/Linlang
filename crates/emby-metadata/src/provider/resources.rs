@@ -159,20 +159,38 @@ impl ProviderBundle {
         self
     }
 
+    fn http_clients_mut(&mut self) -> impl Iterator<Item = &mut super::ProviderHttp> {
+        [
+            self.tmdb.as_mut().map(|p| &mut Arc::make_mut(p).http),
+            self.tvdb.as_mut().map(|p| &mut Arc::make_mut(p).http),
+            self.fanart.as_mut().map(|p| &mut Arc::make_mut(p).http),
+            self.bangumi.as_mut().map(|p| &mut Arc::make_mut(p).http),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     /// Bypass reads from the shared response cache on explicit refreshes and
     /// catch-up runs while still populating the cache with the fresh response.
     pub fn without_response_cache(mut self) -> Self {
-        if let Some(tmdb) = &mut self.tmdb {
-            Arc::make_mut(tmdb).http.bypass_cache = true;
+        for http in self.http_clients_mut() {
+            http.bypass_cache = true;
+            if http.cache.has_task_cache() {
+                http.cache = Arc::new(http.cache.without_task_cache());
+            }
         }
-        if let Some(tvdb) = &mut self.tvdb {
-            Arc::make_mut(tvdb).http.bypass_cache = true;
-        }
-        if let Some(fanart) = &mut self.fanart {
-            Arc::make_mut(fanart).http.bypass_cache = true;
-        }
-        if let Some(bangumi) = &mut self.bangumi {
-            Arc::make_mut(bangumi).http.bypass_cache = true;
+        self
+    }
+
+    /// Bypass stale shared-cache entries while reusing fresh read-only
+    /// responses fetched within this single task (e.g. sharing a freshly
+    /// fetched season JSON across episodes during one Refresh, Identify, or
+    /// Catch-up run). The task map is dropped automatically with this bundle.
+    pub fn with_task_scoped_refresh(mut self) -> Self {
+        let task_cache = Arc::new(super::cache::TaskResponseCache::default());
+        for http in self.http_clients_mut() {
+            http.bypass_cache = true;
+            http.cache = Arc::new(http.cache.with_task_cache(Arc::clone(&task_cache)));
         }
         self
     }
@@ -253,6 +271,90 @@ mod tests {
         check_provider!(bangumi);
         assert!(bundle.posterizarr.is_some_and(|p| p.cancel_rx.is_none()));
         assert!(job.posterizarr.is_some_and(|p| p.cancel_rx.is_some()));
+        Ok(())
+    }
+
+    fn assert_scoped_http(
+        orig: &super::super::ProviderHttp,
+        a: &super::super::ProviderHttp,
+        b: &super::super::ProviderHttp,
+        bypass: &super::super::ProviderHttp,
+        shared_with: &super::super::ProviderHttp,
+    ) {
+        assert!(!orig.bypass_cache && !orig.cache.has_task_cache());
+        assert!(a.bypass_cache && a.cache.has_task_cache());
+        assert!(b.bypass_cache && b.cache.has_task_cache());
+        assert!(bypass.bypass_cache && !bypass.cache.has_task_cache());
+        assert!(a.cache.shares_backing_store(&orig.cache));
+        assert!(b.cache.shares_backing_store(&orig.cache));
+        assert!(bypass.cache.shares_backing_store(&orig.cache));
+        assert!(a.cache.shares_task_cache(&shared_with.cache));
+        assert!(!a.cache.shares_task_cache(&b.cache));
+    }
+
+    fn bundle_http_clients(
+        bundle: &ProviderBundle,
+    ) -> anyhow::Result<[&super::super::ProviderHttp; 4]> {
+        Ok([
+            &bundle
+                .tmdb
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing tmdb"))?
+                .http,
+            &bundle
+                .tvdb
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing tvdb"))?
+                .http,
+            &bundle
+                .fanart
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing fanart"))?
+                .http,
+            &bundle
+                .bangumi
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing bangumi"))?
+                .http,
+        ])
+    }
+
+    #[test]
+    fn with_task_scoped_refresh_isolates_tasks_and_preserves_shared_store() -> anyhow::Result<()> {
+        let bundle = ProviderBundle::new(config(), resources())?;
+        let task_a = bundle.clone().with_task_scoped_refresh();
+        let task_b = bundle.clone().with_task_scoped_refresh();
+        let pure_bypass = task_a.clone().without_response_cache();
+
+        let tmdb_a = &task_a
+            .tmdb
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing tmdb"))?
+            .http;
+        let orig_list = bundle_http_clients(&bundle)?;
+        let a_list = bundle_http_clients(&task_a)?;
+        let b_list = bundle_http_clients(&task_b)?;
+        let bypass_list = bundle_http_clients(&pure_bypass)?;
+        for (((orig, a), b), bypass) in orig_list
+            .into_iter()
+            .zip(a_list)
+            .zip(b_list)
+            .zip(bypass_list)
+        {
+            assert_scoped_http(orig, a, b, bypass, tmdb_a);
+        }
+        let (_tx, cancel_rx) = watch::channel(false);
+        let bg = task_a
+            .tmdb
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing tmdb"))?
+            .as_ref()
+            .clone()
+            .for_background_enrichment(cancel_rx);
+        assert!(!bg.http.bypass_cache);
+        assert!(!bg.http.cache.has_task_cache());
+        assert!(bg.http.cache.shares_backing_store(&tmdb_a.cache));
+        assert!(bg.cancel_rx().is_some());
         Ok(())
     }
 

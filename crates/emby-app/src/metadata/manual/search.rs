@@ -280,6 +280,23 @@ pub(super) fn manual_ids_for_target(
     }
 }
 
+const APPLY_REFRESH_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn acquire_apply_refresh_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    wait: std::time::Duration,
+) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+        return Ok(permit);
+    }
+    match tokio::time::timeout(wait, Arc::clone(semaphore).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) | Err(_) => Err(AppError::ServiceUnavailable(
+            "Metadata refresh queue is busy; please retry".into(),
+        )),
+    }
+}
+
 pub async fn apply(
     state: Metadata,
     item_id: i64,
@@ -308,8 +325,11 @@ pub async fn apply(
     }
 
     // Acquire the same refresh budget before the per-version guard as in a
-    // recursive refresh. No identity change has happened while waiting.
-    let permit = state.acquire_metadata_refresh_permit().await?;
+    // recursive refresh, bounded so saturated background refreshes reject with
+    // 503 ServiceUnavailable before any identity mutation.
+    let permit =
+        acquire_apply_refresh_permit(&state.metadata_refresh_semaphore, APPLY_REFRESH_PERMIT_WAIT)
+            .await?;
     let service = state.service.clone();
     state
         .start_refresh(
@@ -332,4 +352,31 @@ pub async fn apply(
         )
         .await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn apply_refresh_permit_rejects_with_service_unavailable_when_saturated() -> AppResult<()>
+    {
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let p1 = acquire_apply_refresh_permit(&sem, Duration::ZERO).await?;
+        let p2 = acquire_apply_refresh_permit(&sem, Duration::ZERO).await?;
+
+        tokio::time::pause();
+        let err = acquire_apply_refresh_permit(&sem, APPLY_REFRESH_PERMIT_WAIT).await;
+        assert!(
+            matches!(err, Err(AppError::ServiceUnavailable(_))),
+            "expected ServiceUnavailable, got {err:?}"
+        );
+
+        drop(p1);
+        let p3 = acquire_apply_refresh_permit(&sem, Duration::ZERO).await?;
+        drop(p2);
+        drop(p3);
+        Ok(())
+    }
 }

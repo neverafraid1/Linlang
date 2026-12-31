@@ -1040,6 +1040,10 @@ fn emby_community_rating(score: Option<f32>) -> Option<f32> {
 
 #[async_trait]
 impl MetadataProvider for TvdbProvider {
+    fn cancel_rx(&self) -> Option<&tokio::sync::watch::Receiver<bool>> {
+        self.http.cancel_rx.as_ref()
+    }
+
     fn name(&self) -> &str {
         "TheTvDb"
     }

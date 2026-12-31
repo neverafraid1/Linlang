@@ -324,6 +324,146 @@ async fn update_metadata_with_status(
         .ok_or_else(|| DbError::Conflict("Observed entity snapshot changed unexpectedly".into()))
 }
 
+fn is_positive_decimal_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<i64>().is_ok_and(|n| n > 0)
+}
+
+fn is_valid_numeric_or_hierarchy_id(raw: &str) -> bool {
+    let mut parts = raw.split(':');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_positive_decimal_id(first) {
+        return false;
+    }
+    let Some(second) = parts.next() else {
+        return true;
+    };
+    if second.is_empty()
+        || !second.bytes().all(|b| b.is_ascii_digit())
+        || second.parse::<i32>().is_err()
+    {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(third) => {
+            parts.next().is_none()
+                && !third.is_empty()
+                && third.bytes().all(|b| b.is_ascii_digit())
+                && third.parse::<i32>().is_ok_and(|n| n > 0)
+        }
+    }
+}
+
+fn normalize_validated_trusted_id(provider: &str, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match provider {
+        "imdb" => {
+            let lower = trimmed.to_ascii_lowercase();
+            let digits = lower.strip_prefix("tt")?;
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(lower)
+        }
+        "tmdb" | "tvdb" | "bangumi" => {
+            if !is_valid_numeric_or_hierarchy_id(trimmed) {
+                return None;
+            }
+            let normalized = trimmed
+                .split(':')
+                .enumerate()
+                .map(|(idx, part)| {
+                    if idx == 1 {
+                        let stripped = part.trim_start_matches('0');
+                        if stripped.is_empty() { "0" } else { stripped }
+                    } else {
+                        part.trim_start_matches('0')
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(":");
+            Some(normalized)
+        }
+        _ => None,
+    }
+}
+
+async fn load_trusted_bindings_for_entity_raw(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+) -> DbResult<Vec<(String, String)>> {
+    media_entity_provider_ids::Entity::find()
+        .select_only()
+        .columns([
+            media_entity_provider_ids::Column::Provider,
+            media_entity_provider_ids::Column::ExternalId,
+        ])
+        .filter(media_entity_provider_ids::Column::EntityId.eq(entity_id))
+        .filter(media_entity_provider_ids::Column::Provider.is_in(user_data_key::TRUSTED_PROVIDERS))
+        .order_by_asc(media_entity_provider_ids::Column::Provider)
+        .into_tuple::<(String, String)>()
+        .all(tx)
+        .await
+        .map_err(orm_err)
+}
+
+async fn maybe_clear_needs_confirmation_on_manual_provider_change(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    before_trusted: &[(String, String)],
+    bindings_changed: bool,
+    redirected_to_existing_entity: bool,
+) -> DbResult<()> {
+    if !bindings_changed && !redirected_to_existing_entity {
+        return Ok(());
+    }
+    let post_rows = load_trusted_bindings_for_entity_raw(tx, entity_id).await?;
+    if post_rows.is_empty() {
+        return Ok(());
+    }
+    let mut post_trusted = Vec::with_capacity(post_rows.len());
+    for (provider, id) in post_rows {
+        let Some(normalized) = normalize_validated_trusted_id(&provider, &id) else {
+            return Ok(());
+        };
+        post_trusted.push((provider, normalized));
+    }
+    post_trusted.sort();
+    let mut before_normalized: Vec<(String, String)> = before_trusted
+        .iter()
+        .map(|(provider, id)| {
+            let normalized = normalize_validated_trusted_id(provider, id)
+                .unwrap_or_else(|| id.trim().to_ascii_lowercase());
+            (provider.clone(), normalized)
+        })
+        .collect();
+    before_normalized.sort();
+    if !redirected_to_existing_entity && before_normalized == post_trusted {
+        return Ok(());
+    }
+    MediaEntities::update_many()
+        .col_expr(EntCol::ScrapeStatus, Expr::val(Option::<String>::None))
+        .col_expr(EntCol::ScrapeError, Expr::val(Option::<String>::None))
+        .col_expr(
+            EntCol::ScrapeAttemptedAt,
+            Expr::val(Option::<chrono::DateTime<chrono::Utc>>::None),
+        )
+        .col_expr(
+            EntCol::ScrapeNextRetryAt,
+            Expr::val(Option::<chrono::DateTime<chrono::Utc>>::None),
+        )
+        .filter(EntCol::Id.eq(entity_id))
+        .filter(EntCol::ScrapeStatus.eq("needs_confirmation"))
+        .exec(tx)
+        .await
+        .map_err(orm_err)?;
+    Ok(())
+}
+
 async fn update_metadata_with_status_checked(
     db: &DatabaseConnection,
     id: i64,
@@ -351,6 +491,10 @@ async fn update_metadata_with_status_checked(
     let replace_provider_ids =
         (row.replace_provider_ids || title_search) && provider_ids_obj.is_some();
     let will_sync_key = row.affects_identity();
+
+    let track_manual_provider_confirmation = matches!(source, MetadataSource::Manual)
+        && row.clear_needs_confirmation_on_provider_change
+        && provider_ids_obj.is_some();
 
     for _attempt in 0..4 {
         let transaction = db.begin().await.map_err(orm_err)?;
@@ -451,6 +595,16 @@ async fn update_metadata_with_status_checked(
                 row.run_time_ticks,
                 source,
                 local,
+            )
+            .await?;
+        }
+        if track_manual_provider_confirmation && !preserved_locked_target {
+            maybe_clear_needs_confirmation_on_manual_provider_change(
+                &transaction,
+                entity_id,
+                &canonical.source_trusted_bindings,
+                canonical.bindings_changed,
+                canonical.redirected_to_existing_entity,
             )
             .await?;
         }
@@ -886,5 +1040,36 @@ mod tests {
                 "Cast"
             ]))
         );
+    }
+
+    #[test]
+    fn normalize_validated_trusted_id_canonicalizes_and_rejects_invalid_entries() {
+        assert_eq!(
+            normalize_validated_trusted_id("tmdb", " 00550 "),
+            Some("550".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_id("tmdb", "1396:00:01"),
+            Some("1396:0:1".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_id("imdb", " TT0137523 "),
+            Some("tt0137523".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_id("tvdb", "81189"),
+            Some("81189".into())
+        );
+        assert_eq!(
+            normalize_validated_trusted_id("bangumi", "400602"),
+            Some("400602".into())
+        );
+
+        assert_eq!(normalize_validated_trusted_id("tmdb", "0"), None);
+        assert_eq!(normalize_validated_trusted_id("tmdb", "abc"), None);
+        assert_eq!(normalize_validated_trusted_id("tmdb", "1396:1:0"), None);
+        assert_eq!(normalize_validated_trusted_id("imdb", "tt"), None);
+        assert_eq!(normalize_validated_trusted_id("imdb", "12345"), None);
+        assert_eq!(normalize_validated_trusted_id("douban", "12345"), None);
     }
 }

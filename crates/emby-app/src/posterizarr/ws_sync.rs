@@ -319,6 +319,7 @@ async fn download_asset(
             content_type,
         } => return Ok((bytes, content_type)),
         PosterizarrFetchResult::Miss => {}
+        PosterizarrFetchResult::Cancelled(_) => return Err("Provider asset download cancelled"),
         PosterizarrFetchResult::Error(_) => return Err("Provider asset download failed"),
     }
 

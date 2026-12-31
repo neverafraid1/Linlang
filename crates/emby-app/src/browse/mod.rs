@@ -19,7 +19,7 @@ use emby_catalog::{
         rows_to_list_dtos_with_server_id,
     },
     tv_metadata::{apply_tv_counts, attach_tv_folder_metadata_for_projection},
-    user_data::{ListUserData, apply_download_capability},
+    user_data::ListUserData,
 };
 use emby_dto::base_item::BaseItemDto;
 use serde_json::Value;
@@ -175,12 +175,8 @@ impl<'a> ItemListOptions<'a> {
                     apply_tv_counts(&mut items, &data.tv_counts);
                 }
             }
-        } else {
-            for item in &mut items {
-                apply_download_capability(item, access.can_download);
-            }
         }
-        access.apply_stream_limit(&mut items);
+        access.apply_viewer_capabilities(&mut items);
         Ok(project_items_with_image_options(
             items,
             self.projection,

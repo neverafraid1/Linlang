@@ -610,16 +610,26 @@ pub async fn configuration(pool: &PgPool, id: Uuid) -> DbResult<JsonValue> {
         .ok_or_else(|| crate::DbError::NotFound(format!("User {id} not found")))
 }
 
-/// Fetch a single client record. SQL NULL means the key is absent, while
-/// JSON null is an explicit value. A missing account is a separate error.
+/// Fetch a single configuration entry inside a JSON object section.
+/// SQL NULL means the section or key is absent, while JSON `null` is an
+/// explicit leaf value. A missing account returns `NotFound`, and a present
+/// non-object `configuration` or `section` container fails closed.
 pub async fn configuration_entry(
     pool: &PgPool,
     id: Uuid,
     section: &str,
     key: &str,
 ) -> DbResult<Option<JsonValue>> {
-    Users::find_by_id(id)
+    let Some((root_type, section_type, entry)) = Users::find_by_id(id)
         .select_only()
+        .column_as(Expr::cust("jsonb_typeof(configuration)"), "root_type")
+        .column_as(
+            Expr::cust_with_values(
+                "jsonb_typeof(configuration -> $1::text)",
+                [section.to_owned()],
+            ),
+            "section_type",
+        )
         .column_as(
             Expr::cust_with_values(
                 "configuration -> $1::text -> $2::text",
@@ -627,11 +637,39 @@ pub async fn configuration_entry(
             ),
             "entry",
         )
-        .into_tuple::<Option<JsonValue>>()
+        .into_tuple::<(Option<String>, Option<String>, Option<JsonValue>)>()
         .one(&orm_db(pool))
         .await
         .map_err(orm_err)?
-        .ok_or_else(|| crate::DbError::NotFound(format!("User {id} not found")))
+    else {
+        return Err(crate::DbError::NotFound(format!("User {id} not found")));
+    };
+    validate_configuration_container_types(
+        id,
+        section,
+        root_type.as_deref(),
+        section_type.as_deref(),
+    )?;
+    Ok(entry)
+}
+
+fn validate_configuration_container_types(
+    id: Uuid,
+    section: &str,
+    root_type: Option<&str>,
+    section_type: Option<&str>,
+) -> DbResult<()> {
+    if root_type != Some("object") {
+        return Err(crate::DbError::InternalError(format!(
+            "Invalid user configuration JSON for user {id}"
+        )));
+    }
+    match section_type {
+        None | Some("object") => Ok(()),
+        Some(_) => Err(crate::DbError::InternalError(format!(
+            "Invalid {section} configuration section for user {id}"
+        ))),
+    }
 }
 
 pub enum SettingChange {
@@ -641,9 +679,11 @@ pub enum SettingChange {
 }
 
 /// These independent field edits can be applied to the current document
-/// directly. Only a skipped write needs to disambiguate a missing account.
+/// directly. Only a skipped write needs to disambiguate a missing account
+/// or a malformed JSON container.
 pub async fn change_setting(pool: &PgPool, id: Uuid, change: SettingChange) -> DbResult<()> {
-    let (update, changed) = match change {
+    let section_guard = matches!(&change, SettingChange::SetTyped(_, _)).then_some("TypedSettings");
+    let (update, changed, container_guard) = match change {
         SettingChange::Link(link) => (
             Expr::cust_with_values(
                 "configuration || $1::jsonb",
@@ -653,12 +693,14 @@ pub async fn change_setting(pool: &PgPool, id: Uuid, change: SettingChange) -> D
                 "(configuration->'ConnectLink') IS DISTINCT FROM $1::jsonb",
                 [link],
             ),
+            Expr::cust("jsonb_typeof(configuration) = 'object'"),
         ),
         SettingChange::Unlink => (
             Expr::cust("configuration - ARRAY['ConnectLink','ConnectUserId','ConnectUserName']"),
             Expr::cust(
                 "jsonb_exists_any(configuration, ARRAY['ConnectLink','ConnectUserId','ConnectUserName'])",
             ),
+            Expr::cust("jsonb_typeof(configuration) = 'object'"),
         ),
         SettingChange::SetTyped(key, value) => (
             Expr::cust_with_values(
@@ -669,17 +711,48 @@ pub async fn change_setting(pool: &PgPool, id: Uuid, change: SettingChange) -> D
                 "(configuration->'TypedSettings'->$1::text) IS DISTINCT FROM $2::jsonb",
                 [key.into(), sea_orm::Value::from(value)],
             ),
+            Expr::cust(
+                "jsonb_typeof(configuration) = 'object' \
+                 AND (configuration -> 'TypedSettings' IS NULL \
+                      OR jsonb_typeof(configuration -> 'TypedSettings') = 'object')",
+            ),
         ),
     };
     let result = Users::update_many()
         .filter(Column::Id.eq(id))
+        .filter(container_guard)
         .filter(changed)
         .col_expr(Column::Configuration, update)
         .exec(&orm_db(pool))
         .await
         .map_err(orm_err)?;
-    if result.rows_affected == 0 && !exists(pool, id).await? {
-        return Err(crate::DbError::NotFound(format!("User {id} not found")));
+    if result.rows_affected == 0 {
+        let Some((root_type, section_type)) = Users::find_by_id(id)
+            .select_only()
+            .column_as(Expr::cust("jsonb_typeof(configuration)"), "root_type")
+            .column_as(
+                match section_guard {
+                    Some(section) => Expr::cust_with_values(
+                        "jsonb_typeof(configuration -> $1::text)",
+                        [section.to_owned()],
+                    ),
+                    None => Expr::cust("NULL::text"),
+                },
+                "section_type",
+            )
+            .into_tuple::<(Option<String>, Option<String>)>()
+            .one(&orm_db(pool))
+            .await
+            .map_err(orm_err)?
+        else {
+            return Err(crate::DbError::NotFound(format!("User {id} not found")));
+        };
+        validate_configuration_container_types(
+            id,
+            section_guard.unwrap_or("configuration"),
+            root_type.as_deref(),
+            section_type.as_deref(),
+        )?;
     }
     Ok(())
 }
@@ -726,8 +799,20 @@ where
         tx.rollback().await.map_err(orm_err)?;
         return Ok(ConfigurationWrite::Missing);
     };
+    if !current.is_object() {
+        tx.rollback().await.map_err(orm_err)?;
+        return Err(crate::DbError::InternalError(format!(
+            "Invalid user configuration JSON for user {id}"
+        )));
+    }
     let mut configuration = current.clone();
     mutate(&mut configuration)?;
+    if !configuration.is_object() {
+        tx.rollback().await.map_err(orm_err)?;
+        return Err(crate::DbError::InternalError(format!(
+            "User configuration mutation produced non-object JSON for user {id}"
+        )));
+    }
     let name = name.filter(|n| *n != current_name);
     if name.is_none() && configuration == current {
         tx.commit().await.map_err(orm_err)?;
@@ -1092,4 +1177,77 @@ pub async fn create_initial_admin(
     let id = insert_user_id(&tx, model).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::DbBackend;
+
+    #[test]
+    fn configuration_container_validation_distinguishes_missing_object_and_corrupt() {
+        let uid = Uuid::nil();
+        assert!(
+            validate_configuration_container_types(uid, "DisplayPreferences", Some("object"), None)
+                .is_ok()
+        );
+        assert!(
+            validate_configuration_container_types(
+                uid,
+                "DisplayPreferences",
+                Some("object"),
+                Some("object")
+            )
+            .is_ok()
+        );
+        for bad_root in [
+            None,
+            Some("null"),
+            Some("array"),
+            Some("string"),
+            Some("number"),
+        ] {
+            assert!(matches!(
+                validate_configuration_container_types(uid, "DisplayPreferences", bad_root, None),
+                Err(crate::DbError::InternalError(_))
+            ));
+        }
+        for bad_section in ["null", "array", "string", "number", "boolean"] {
+            assert!(matches!(
+                validate_configuration_container_types(
+                    uid,
+                    "DisplayPreferences",
+                    Some("object"),
+                    Some(bad_section)
+                ),
+                Err(crate::DbError::InternalError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn configuration_entry_query_binds_distinct_parameters_for_section_and_key() {
+        let id = Uuid::nil();
+        let stmt = Users::find_by_id(id)
+            .select_only()
+            .column_as(Expr::cust("jsonb_typeof(configuration)"), "root_type")
+            .column_as(
+                Expr::cust_with_values(
+                    "jsonb_typeof(configuration -> $1::text)",
+                    ["DisplayPreferences".to_owned()],
+                ),
+                "section_type",
+            )
+            .column_as(
+                Expr::cust_with_values(
+                    "configuration -> $1::text -> $2::text",
+                    ["DisplayPreferences".to_owned(), "__emby__".to_owned()],
+                ),
+                "entry",
+            )
+            .build(DbBackend::Postgres);
+        assert!(stmt.sql.contains("$1::text"), "{}", stmt.sql);
+        assert!(stmt.sql.contains("$2::text -> $3::text"), "{}", stmt.sql);
+        assert!(stmt.sql.contains("$4"), "{}", stmt.sql);
+    }
 }

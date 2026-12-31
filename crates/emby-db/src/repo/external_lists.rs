@@ -38,6 +38,51 @@ pub use targets::{
 };
 
 const INSERT_CHUNK_SIZE: usize = 200;
+const MAX_EXTERNAL_LIST_CAP: usize = 500;
+pub const PERMANENT_ERROR_PREFIX: &str = "[永久错误] ";
+
+pub fn is_permanent_sync_error(row: &ExternalListRow) -> bool {
+    row.last_sync_status == "error"
+        && row
+            .last_error
+            .as_deref()
+            .is_some_and(|msg| msg.starts_with(PERMANENT_ERROR_PREFIX))
+}
+
+fn effective_cap(max_items: Option<i32>) -> usize {
+    max_items
+        .filter(|&n| n > 0)
+        .map(|n| (n as usize).min(MAX_EXTERNAL_LIST_CAP))
+        .unwrap_or(MAX_EXTERNAL_LIST_CAP)
+}
+
+/// Returns `true` when a same-source edit widens the requested media type or
+/// item cap such that previously filtered/truncated upstream entries may now be
+/// eligible and should be scheduled for a bounded refresh without discarding
+/// the last successful snapshot.
+pub fn same_source_widens_scope(
+    existing: &ExternalListRow,
+    collection_type: &str,
+    max_items: Option<i32>,
+) -> bool {
+    if existing.last_synced_at.is_none() {
+        return false;
+    }
+    let old_type = existing.collection_type.trim().to_ascii_lowercase();
+    let new_type = collection_type.trim().to_ascii_lowercase();
+    let old_cap = effective_cap(existing.max_items);
+    let new_cap = effective_cap(max_items);
+    let type_widened = old_type != new_type
+        && match (old_type.as_str(), new_type.as_str()) {
+            ("movies", "tvshows" | "mixed") | ("tvshows", "movies" | "mixed") => true,
+            ("mixed", "movies" | "tvshows") => {
+                usize::try_from(existing.total_entries).unwrap_or(0) >= old_cap
+            }
+            _ => false,
+        };
+    let cap_widened = new_cap > old_cap;
+    type_widened || cap_widened
+}
 
 #[derive(Debug, Clone)]
 pub struct NewExternalList<'a> {
@@ -96,6 +141,7 @@ query_result! {
         pub poster_url: Option<String>,
         pub backdrop_url: Option<String>,
         pub genres: JsonValue,
+        pub enriched_language: Option<String>,
     }
 
     #[derive(Debug, PartialEq, FromQueryResult)]
@@ -177,6 +223,7 @@ fn item_row(model: external_list_items::Model) -> ExternalListItemRow {
         poster_url: model.poster_url,
         backdrop_url: model.backdrop_url,
         genres: model.genres,
+        enriched_language: model.enriched_language,
         updated_at: model.updated_at.into(),
     }
 }
@@ -295,6 +342,55 @@ async fn insert_on(
     scope::load(conn, row.id).await?.ok_or_else(missing_list)
 }
 
+fn resolve_enrichment_language(
+    incoming: Option<&str>,
+    matched: Option<&str>,
+) -> (Option<String>, bool) {
+    match (non_empty_opt(incoming), non_empty_opt(matched)) {
+        (Some(incoming_l), Some(prev_l)) if incoming_l.eq_ignore_ascii_case(&prev_l) => {
+            // Preserve exact stored casing on case-insensitive match to keep xmin stable.
+            (Some(prev_l), true)
+        }
+        (Some(incoming_l), None) => (Some(incoming_l), true),
+        (Some(incoming_l), Some(_)) => (Some(incoming_l), false),
+        (None, None) => (None, true),
+        (None, Some(_)) => (None, false),
+    }
+}
+
+fn apply_same_source_status_patch(
+    existing: &ExternalListRow,
+    input: &UpdateExternalList<'_>,
+    related_changed: bool,
+    patch: &mut external_lists::ActiveModel,
+) {
+    if let Some(counts) = &input.local_matches {
+        patch.total_entries = Set(counts.total);
+        patch.matched_entries = Set(counts.matched);
+    }
+    let widened = same_source_widens_scope(existing, input.collection_type, input.max_items);
+    let config_changed = related_changed
+        || existing.name != input.name
+        || existing.show_missing_items != input.show_missing_items
+        || existing.collection_type != input.collection_type
+        || existing.max_items != input.max_items
+        || existing.auto_refresh_hours != input.auto_refresh_hours
+        || existing.enabled != input.enabled;
+    if widened && input.enabled && input.auto_refresh_hours > 0 {
+        // Preserve the last successful snapshot (`external_list_items` &
+        // `last_synced_at`) while marking the list pending so the scheduled
+        // refresh fetches newly eligible upstream entries when enabled and
+        // not manual-only.
+        patch.last_sync_status = Set("pending".into());
+        if is_permanent_sync_error(existing) {
+            patch.last_error = Set(None);
+        }
+    } else if is_permanent_sync_error(existing) && config_changed {
+        patch.last_sync_status = Set("pending".into());
+        patch.last_error = Set(None);
+    }
+}
+
 async fn update_and_reset_on(
     tx: &sea_orm::DatabaseTransaction,
     existing: &ExternalListRow,
@@ -303,6 +399,11 @@ async fn update_and_reset_on(
     scope: ListScope,
     target_changed: bool,
 ) -> DbResult<ExternalListRow> {
+    if source_changed && input.local_matches.is_some() {
+        return Err(crate::DbError::Conflict(
+            "Cannot reuse entries from the previous list source".into(),
+        ));
+    }
     let id = existing.id;
     let mut patch = external_lists::ActiveModel {
         name: Set(input.name.to_owned()),
@@ -318,12 +419,10 @@ async fn update_and_reset_on(
         enabled: Set(input.enabled),
         ..Default::default()
     };
+    let selection_changed = scope
+        .save(tx, id, Some((existing, input.pinned_item_ids)))
+        .await?;
     if source_changed {
-        if input.local_matches.is_some() {
-            return Err(crate::DbError::Conflict(
-                "Cannot reuse entries from the previous list source".into(),
-            ));
-        }
         patch.last_synced_at = Set(None);
         patch.last_sync_status = Set("pending".into());
         patch.last_error = Set(None);
@@ -334,13 +433,14 @@ async fn update_and_reset_on(
             .exec(tx)
             .await
             .map_err(orm_err)?;
-    } else if let Some(counts) = &input.local_matches {
-        patch.total_entries = Set(counts.total);
-        patch.matched_entries = Set(counts.matched);
+    } else {
+        apply_same_source_status_patch(
+            existing,
+            input,
+            target_changed || selection_changed,
+            &mut patch,
+        );
     }
-    let selection_changed = scope
-        .save(tx, id, Some((existing, input.pinned_item_ids)))
-        .await?;
     update_on(tx, existing, patch, target_changed || selection_changed).await
 }
 
@@ -462,15 +562,24 @@ fn prepare_replacement_items(
             row.id
         });
         let matched = matched.map(|row| &row.item);
-        let overview = non_empty_opt(item.overview.as_deref())
-            .or_else(|| matched.and_then(|row| non_empty_opt(row.overview.as_deref())));
+        let (enriched_language, allow_text_fallback) = resolve_enrichment_language(
+            item.enriched_language.as_deref(),
+            matched.and_then(|row| row.enriched_language.as_deref()),
+        );
+        let overview = non_empty_opt(item.overview.as_deref()).or_else(|| {
+            allow_text_fallback
+                .then(|| matched.and_then(|row| non_empty_opt(row.overview.as_deref())))
+                .flatten()
+        });
         let poster_url = non_empty_opt(item.poster_url.as_deref())
             .or_else(|| matched.and_then(|row| non_empty_opt(row.poster_url.as_deref())));
         let backdrop_url = non_empty_opt(item.backdrop_url.as_deref())
             .or_else(|| matched.and_then(|row| non_empty_opt(row.backdrop_url.as_deref())));
         let genres = if has_non_empty_json_array(&item.genres) {
             item.genres.clone()
-        } else if let Some(row) = matched.filter(|row| has_non_empty_json_array(&row.genres)) {
+        } else if allow_text_fallback
+            && let Some(row) = matched.filter(|row| has_non_empty_json_array(&row.genres))
+        {
             row.genres.clone()
         } else if item.genres.is_array() {
             item.genres.clone()
@@ -491,6 +600,7 @@ fn prepare_replacement_items(
             poster_url,
             backdrop_url,
             genres,
+            enriched_language,
         };
         if matched == Some(&next) {
             continue;
@@ -558,6 +668,7 @@ async fn replace_items_on(
                     poster_url: Set(item.poster_url),
                     backdrop_url: Set(item.backdrop_url),
                     genres: Set(item.genres),
+                    enriched_language: Set(item.enriched_language),
                     ..Default::default()
                 }
             });
@@ -723,7 +834,7 @@ pub async fn filter_visible_pinned_targets(
     match collection_type.trim().to_ascii_lowercase().as_str() {
         "movies" => query = query.filter(EntCol::Type.eq("Movie")),
         "tvshows" => query = query.filter(EntCol::Type.eq("Series")),
-        _ => {}
+        _ => query = query.filter(EntCol::Type.is_in(["Movie", "Series"])),
     }
     let rows = query
         .into_model::<PinnedMatchTargetQueryRow>()
@@ -979,20 +1090,32 @@ pub async fn find_matched_provider_keys(
     Ok((tmdb, imdb))
 }
 
-fn due_at(now: DateTime<Utc>) -> Condition {
-    Condition::all()
+fn due_at(now: DateTime<Utc>, include_permanent: bool) -> Condition {
+    let mut cond = Condition::all()
         .add(Expr::cust("enabled = TRUE"))
-        .add(Col::AutoRefreshHours.gt(0))
-        .add(Condition::any().add(Col::LastSyncedAt.is_null()).add(Expr::cust_with_values(
-            "last_synced_at <= $1::timestamptz - make_interval(hours => auto_refresh_hours)", [now],
-        )))
+        .add(Col::AutoRefreshHours.gt(0));
+    if !include_permanent {
+        cond = cond.add(Expr::cust_with_values(
+            "NOT (last_sync_status = 'error' AND strpos(coalesce(last_error, ''), $1) = 1)",
+            [PERMANENT_ERROR_PREFIX],
+        ));
+    }
+    cond.add(
+        Condition::any()
+            .add(Col::LastSyncedAt.is_null())
+            .add(Col::LastSyncStatus.eq("pending"))
+            .add(Expr::cust_with_values(
+                "last_synced_at <= $1::timestamptz - make_interval(hours => auto_refresh_hours)",
+                [now],
+            )),
+    )
 }
 
 pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
     ExternalLists::find()
         .select_only()
         .column(Col::Id)
-        .filter(due_at(now))
+        .filter(due_at(now, false))
         .order_by_with_nulls(Col::LastSyncedAt, Order::Asc, NullOrdering::First)
         .order_by_asc(Col::Id)
         .into_tuple::<i64>()
@@ -1001,14 +1124,57 @@ pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
         .map_err(orm_err)
 }
 
+/// Clear persisted permanent-error suppression so lists whose global provider
+/// credentials or HTTP proxy changed resume scheduled syncs across restarts and
+/// multiple processes.
+pub async fn clear_permanent_sync_errors(
+    pool: &PgPool,
+    providers: Option<&[&str]>,
+) -> DbResult<u64> {
+    let mut update = ExternalLists::update_many()
+        .col_expr(Col::LastSyncStatus, Expr::val("pending"))
+        .col_expr(Col::LastError, Expr::val(Option::<String>::None))
+        .filter(Col::LastSyncStatus.eq("error"))
+        .filter(Expr::cust_with_values(
+            "strpos(coalesce(last_error, ''), $1) = 1",
+            [PERMANENT_ERROR_PREFIX],
+        ));
+    if let Some(providers) = providers {
+        if providers.is_empty() {
+            return Ok(0);
+        }
+        let values: Vec<String> = providers.iter().map(|p| (*p).to_owned()).collect();
+        update = update.filter(Col::Provider.is_in(values));
+    }
+    let result = update.exec(&orm_db(pool)).await.map_err(orm_err)?;
+    Ok(result.rows_affected)
+}
+
 pub async fn get_if_due(
     pool: &PgPool,
     id: i64,
     now: DateTime<Utc>,
 ) -> DbResult<Option<ExternalListRow>> {
+    get_if_due_with_policy(pool, id, now, false).await
+}
+
+pub async fn get_if_due_including_permanent(
+    pool: &PgPool,
+    id: i64,
+    now: DateTime<Utc>,
+) -> DbResult<Option<ExternalListRow>> {
+    get_if_due_with_policy(pool, id, now, true).await
+}
+
+async fn get_if_due_with_policy(
+    pool: &PgPool,
+    id: i64,
+    now: DateTime<Utc>,
+    include_permanent: bool,
+) -> DbResult<Option<ExternalListRow>> {
     list_query()
         .filter(Col::Id.eq(id))
-        .filter(due_at(now))
+        .filter(due_at(now, include_permanent))
         .into_model::<ListSnapshot>()
         .one(&orm_db(pool))
         .await
@@ -1039,6 +1205,7 @@ mod tests {
                     poster_url: Some("https://image.tmdb.org/t/p/w500/p1.jpg".into()),
                     backdrop_url: Some("https://image.tmdb.org/t/p/w1280/b1.jpg".into()),
                     genres: json!(["剧情", "犯罪"]),
+                    enriched_language: None,
                 },
             },
             ExistingItemSnapshot {
@@ -1056,6 +1223,7 @@ mod tests {
                     poster_url: Some("https://image.tmdb.org/t/p/w500/p2.jpg".into()),
                     backdrop_url: None,
                     genres: json!(["剧情"]),
+                    enriched_language: None,
                 },
             },
         ];
@@ -1074,6 +1242,7 @@ mod tests {
                 poster_url: None,
                 backdrop_url: None,
                 genres: json!([]),
+                enriched_language: None,
             },
             UpsertExternalListItem {
                 position: 2,
@@ -1088,6 +1257,7 @@ mod tests {
                 poster_url: None,
                 backdrop_url: Some("https://image.tmdb.org/t/p/w1280/b2.jpg".into()),
                 genres: json!(["犯罪"]),
+                enriched_language: None,
             },
             UpsertExternalListItem {
                 position: 3,
@@ -1102,6 +1272,7 @@ mod tests {
                 poster_url: None,
                 backdrop_url: None,
                 genres: json!([]),
+                enriched_language: None,
             },
         ];
 
@@ -1135,5 +1306,142 @@ mod tests {
         assert_eq!(prepared[1].1.genres, json!(["犯罪"]));
 
         assert_eq!(prepared[2].0, None);
+    }
+
+    #[test]
+    fn prepare_replacement_items_respects_enriched_language_provenance_and_xmin_idempotence() {
+        let existing = vec![ExistingItemSnapshot {
+            id: 2001,
+            item: ListItemFields {
+                position: 1,
+                media_type: "Movie".into(),
+                title: "沙丘2".into(),
+                original_title: Some("Dune: Part Two".into()),
+                production_year: Some(2024),
+                overview: Some("中文简介".into()),
+                community_rating: Some(8.6),
+                tmdb_id: Some("693134".into()),
+                imdb_id: Some("tt15239678".into()),
+                poster_url: Some("https://image.tmdb.org/t/p/w500/dune.jpg".into()),
+                backdrop_url: None,
+                genres: json!(["科幻", "冒险"]),
+                enriched_language: Some("zh-CN".into()),
+            },
+        }];
+
+        // Same language (case-insensitive) with identical fields keeps row untouched (no delete/reinsert).
+        let unchanged = vec![UpsertExternalListItem {
+            position: 1,
+            media_type: "Movie".into(),
+            title: "沙丘2".into(),
+            original_title: Some("Dune: Part Two".into()),
+            production_year: Some(2024),
+            overview: Some("中文简介".into()),
+            community_rating: Some(8.6),
+            tmdb_id: Some("693134".into()),
+            imdb_id: Some("tt15239678".into()),
+            poster_url: Some("https://image.tmdb.org/t/p/w500/dune.jpg".into()),
+            backdrop_url: None,
+            genres: json!(["科幻", "冒险"]),
+            enriched_language: Some("ZH-CN".into()),
+        }];
+        let same_changes = prepare_replacement_items(&existing, &unchanged);
+        assert!(same_changes.remove.is_empty());
+        assert!(same_changes.insert.is_empty());
+
+        // Switching language to en-US with empty overview/genres must NOT backfill old zh-CN text.
+        let switched = vec![UpsertExternalListItem {
+            position: 1,
+            media_type: "Movie".into(),
+            title: "Dune: Part Two".into(),
+            original_title: Some("Dune: Part Two".into()),
+            production_year: Some(2024),
+            overview: None,
+            community_rating: Some(8.6),
+            tmdb_id: Some("693134".into()),
+            imdb_id: Some("tt15239678".into()),
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!([]),
+            enriched_language: Some("en-US".into()),
+        }];
+        let switched_changes = prepare_replacement_items(&existing, &switched);
+        assert_eq!(switched_changes.remove, [2001]);
+        assert_eq!(switched_changes.insert.len(), 1);
+        let (preserved_id, fields) = &switched_changes.insert[0];
+        assert_eq!(*preserved_id, Some(2001));
+        assert_eq!(fields.enriched_language.as_deref(), Some("en-US"));
+        assert_eq!(fields.overview, None);
+        assert_eq!(fields.genres, json!([]));
+        assert_eq!(
+            fields.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/dune.jpg")
+        );
+
+        // Unenriched incoming after language change must NOT carry forward stale zh-CN provenance.
+        let unenriched = vec![UpsertExternalListItem {
+            enriched_language: None,
+            ..switched[0].clone()
+        }];
+        let unenriched_changes = prepare_replacement_items(&existing, &unenriched);
+        assert_eq!(unenriched_changes.insert[0].1.enriched_language, None);
+        assert_eq!(unenriched_changes.insert[0].1.overview, None);
+    }
+
+    #[test]
+    fn same_source_widens_scope_and_permanent_error_detection_are_exact() {
+        let now = Utc::now();
+        let make_row =
+            |collection_type: &str, max_items: Option<i32>, total_entries: i32| ExternalListRow {
+                id: 1,
+                name: "Chart".into(),
+                provider: "mdblist".into(),
+                source_url: "https://mdblist.com/lists/u/s/json".into(),
+                source_list_id: String::new(),
+                output_mode: "collection".into(),
+                target_library_id: None,
+                target_collection_id: Some(10),
+                show_missing_items: false,
+                collection_type: collection_type.into(),
+                source_library_ids: None,
+                pinned_item_ids: vec![],
+                max_items,
+                auto_refresh_hours: 24,
+                enabled: true,
+                last_synced_at: Some(now),
+                last_sync_status: "ok".into(),
+                last_error: None,
+                total_entries,
+                matched_entries: 0,
+                created_at: now,
+                updated_at: now,
+            };
+
+        let movies_10 = make_row("movies", Some(10), 10);
+        assert!(same_source_widens_scope(&movies_10, "tvshows", Some(10)));
+        assert!(same_source_widens_scope(&movies_10, "mixed", Some(10)));
+        assert!(same_source_widens_scope(&movies_10, "movies", Some(25)));
+        assert!(same_source_widens_scope(&movies_10, "movies", None));
+        assert!(!same_source_widens_scope(&movies_10, "movies", Some(10)));
+        assert!(!same_source_widens_scope(&movies_10, "movies", Some(5)));
+
+        let mixed_uncapped = make_row("mixed", None, 3);
+        assert!(!same_source_widens_scope(&mixed_uncapped, "movies", None));
+        let mixed_capped = make_row("mixed", Some(10), 10);
+        assert!(same_source_widens_scope(&mixed_capped, "movies", Some(10)));
+
+        let mut unsynced = make_row("movies", Some(10), 0);
+        unsynced.last_synced_at = None;
+        assert!(!same_source_widens_scope(&unsynced, "mixed", None));
+
+        let mut perm = make_row("movies", None, 0);
+        perm.last_sync_status = "error".into();
+        perm.last_error = Some(format!("{PERMANENT_ERROR_PREFIX}HTTP 401"));
+        assert!(is_permanent_sync_error(&perm));
+
+        let mut transient = make_row("movies", None, 0);
+        transient.last_sync_status = "error".into();
+        transient.last_error = Some("MDBList 返回错误: \"source unavailable\"".into());
+        assert!(!is_permanent_sync_error(&transient));
     }
 }

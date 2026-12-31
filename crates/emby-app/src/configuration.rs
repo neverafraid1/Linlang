@@ -825,8 +825,40 @@ impl Configuration {
             .run_owned(async move {
                 let _config_guard = state.runtime_config.lock_updates().await;
 
+                let (prev_proxy, prev_tmdb_key) = {
+                    let rt = state.runtime_config.read().await;
+                    (
+                        rt.http_proxy
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned),
+                        rt.tmdb_api_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(str::to_owned),
+                    )
+                };
                 let staged = stage_configuration_updates(&state, &body)?;
-
+                let staged_norm = |key: &str| {
+                    staged
+                        .db_updates
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, value)| {
+                            value
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .map(str::to_owned)
+                        })
+                };
+                let proxy_changed =
+                    staged_norm("http_proxy").is_some_and(|next| next != prev_proxy);
+                let tmdb_changed =
+                    staged_norm("tmdb_api_key").is_some_and(|next| next != prev_tmdb_key);
                 let batch_refs: Vec<(&str, Option<&str>)> = staged
                     .db_updates
                     .iter()
@@ -839,6 +871,34 @@ impl Configuration {
                     body.get("PlaybackTrackPreferences"),
                 )
                 .await?;
+                if proxy_changed {
+                    crate::external_lists::clear_permanent_failure_records_for_providers(None);
+                    if let Err(error) =
+                        emby_db::repo::external_lists::clear_permanent_sync_errors(&state.db, None)
+                            .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "Failed to clear external list permanent sync errors after proxy update"
+                        );
+                    }
+                } else if tmdb_changed {
+                    const TMDB_PROVIDERS: &[&str] = &["tmdb_list"];
+                    crate::external_lists::clear_permanent_failure_records_for_providers(Some(
+                        TMDB_PROVIDERS,
+                    ));
+                    if let Err(error) = emby_db::repo::external_lists::clear_permanent_sync_errors(
+                        &state.db,
+                        Some(TMDB_PROVIDERS),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "Failed to clear TMDB external list permanent sync errors after key update"
+                        );
+                    }
+                }
                 if staged.branding_updated {
                     state.branding.invalidate();
                 }

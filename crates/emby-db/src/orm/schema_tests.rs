@@ -184,7 +184,7 @@ impl Mapping {
 fn target_mapping_cardinality() {
     let graph = Mapping::entities();
     assert_eq!(graph.primary.len(), 45);
-    assert_eq!(graph.columns.len(), 443);
+    assert_eq!(graph.columns.len(), 444);
     assert_eq!(graph.foreign.len(), 57);
     assert!(
         !graph
@@ -374,6 +374,8 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
         include_str!("../../../../migrations/pg19/008_text_pattern_ops_indexes.sql");
     const REPLACE_IMAGE_PATHS: &str =
         include_str!("../../../../migrations/pg19/009_scrape_queue_replace_image_paths.sql");
+    const ENRICHED_LANGUAGE: &str =
+        include_str!("../../../../migrations/pg19/010_external_list_item_enriched_language.sql");
     const CATALOG: &str = "SELECT c.relname::text, c.oid::bigint, pg_get_indexdef(c.oid)
         FROM pg_index i JOIN pg_class c ON i.indexrelid = c.oid
         WHERE c.relnamespace = 'public'::regnamespace AND i.indisvalid AND i.indisready
@@ -418,6 +420,7 @@ async fn check_repeatable_catalog_indexes(pool: &PgPool) -> TestResult {
     sqlx::raw_sql(HARDENING).execute(pool).await?;
     sqlx::raw_sql(PATTERN_OPS).execute(pool).await?;
     sqlx::raw_sql(REPLACE_IMAGE_PATHS).execute(pool).await?;
+    sqlx::raw_sql(ENRICHED_LANGUAGE).execute(pool).await?;
     let reapplied: Vec<(String, i64, String)> = sqlx::query_as(CATALOG).fetch_all(pool).await?;
     assert_eq!(installed, reapplied);
     Ok(())
@@ -487,7 +490,8 @@ async fn target_schema_roundtrip() -> TestResult {
                 (6, true),
                 (7, true),
                 (8, true),
-                (9, true)
+                (9, true),
+                (10, true)
             ]
         );
         check_repeatable_catalog_indexes(&pool).await?;

@@ -26,6 +26,7 @@ impl From<ProxyClientBuildError> for AppError {
 pub struct HttpClientSnapshot {
     pub client: reqwest::Client,
     pub has_proxy: bool,
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -71,6 +72,7 @@ impl ProxyHttpClientCache {
                 return Ok(HttpClientSnapshot {
                     client: entry.client.clone(),
                     has_proxy,
+                    proxy_url: entry.proxy.clone(),
                 });
             }
         }
@@ -79,6 +81,7 @@ impl ProxyHttpClientCache {
             return Ok(HttpClientSnapshot {
                 client: entry.client.clone(),
                 has_proxy,
+                proxy_url: entry.proxy.clone(),
             });
         }
         let client = build_proxy_client(
@@ -86,10 +89,14 @@ impl ProxyHttpClientCache {
             configure(reqwest::Client::builder(), has_proxy),
         )?;
         *cached = Some(CachedHttpClient {
-            proxy,
+            proxy: proxy.clone(),
             client: client.clone(),
         });
-        Ok(HttpClientSnapshot { client, has_proxy })
+        Ok(HttpClientSnapshot {
+            client,
+            has_proxy,
+            proxy_url: proxy,
+        })
     }
 }
 
@@ -161,6 +168,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!direct.has_proxy);
+        assert!(direct.proxy_url.is_none());
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         // Whitespace-only proxy behaves identically to unset direct mode.
@@ -173,6 +181,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!still_direct.has_proxy);
+        assert!(still_direct.proxy_url.is_none());
         assert_eq!(builds.load(Ordering::SeqCst), 1);
 
         // Switching to an explicit proxy rebuilds atomically with has_proxy = true.
@@ -186,6 +195,7 @@ mod tests {
             .await
             .unwrap();
         assert!(proxied.has_proxy);
+        assert_eq!(proxied.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(builds.load(Ordering::SeqCst), 2);
 
         // Same trimmed proxy URL reuses the cached client.
@@ -198,6 +208,10 @@ mod tests {
             .await
             .unwrap();
         assert!(proxied_again.has_proxy);
+        assert_eq!(
+            proxied_again.proxy_url.as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
         assert_eq!(builds.load(Ordering::SeqCst), 2);
 
         // Clearing proxy switches atomically back to direct mode.
@@ -211,6 +225,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!back_to_direct.has_proxy);
+        assert!(back_to_direct.proxy_url.is_none());
         assert_eq!(builds.load(Ordering::SeqCst), 3);
     }
 }

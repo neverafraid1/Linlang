@@ -1,14 +1,20 @@
 use super::*;
 use emby_db::repo::items::{EpisodeAnchor, query_anchored_episode_page, query_episode_page};
 
+const NEXT_UP_MAX_LIMIT: i64 = 1_000;
+const VIRTUAL_EPISODES_MAX_LIMIT: i64 = 1_000;
+
 pub async fn get_next_up(
     state: Browse,
     auth: AuthenticatedUser,
     q: BrowseQuery,
 ) -> AppResult<Value> {
     let pool = &state.db;
-    let limit = q.limit.unwrap_or(i64::MAX);
-    let start = q.start_index.unwrap_or(0);
+    let limit = q
+        .limit
+        .unwrap_or(NEXT_UP_MAX_LIMIT)
+        .clamp(0, NEXT_UP_MAX_LIMIT);
+    let start = q.start_index.unwrap_or(0).max(0);
     let series_id = q
         .series_id
         .as_deref()
@@ -199,8 +205,12 @@ async fn virtual_episode_response(
         emby_db::repo::episode_catalog::VirtualEpisodeQuery {
             series_id,
             kind,
-            start_index: q.start_index.unwrap_or(0),
-            limit: q.limit,
+            start_index: q.start_index.unwrap_or(0).max(0),
+            limit: Some(
+                q.limit
+                    .unwrap_or(VIRTUAL_EPISODES_MAX_LIMIT)
+                    .clamp(0, VIRTUAL_EPISODES_MAX_LIMIT),
+            ),
             include_total: q.enable_total_record_count != Some(false),
             primary_image: image_requested("Primary"),
             thumb_image: image_requested("Thumb"),
@@ -329,7 +339,8 @@ pub(super) fn show_episodes_cache_key(
     enable_pinyin_sort: bool,
     access: &UserAccessContext,
 ) -> Option<String> {
-    if q.search_term.is_some()
+    if access.visibility_policy().is_restricted()
+        || q.search_term.is_some()
         || q.start_item_id.is_some()
         || q.adjacent_to.is_some()
         || q.parent_id
@@ -352,6 +363,7 @@ pub(super) fn show_episodes_cache_key(
     let key_payload = serde_json::to_vec(&(
         scope,
         access.can_download,
+        access.can_delete,
         access.stream_limited,
         enable_pinyin_sort,
         q,

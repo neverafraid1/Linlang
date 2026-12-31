@@ -530,6 +530,75 @@ fn latest_type_selection_matches_reference_grouping_rules() {
         latest_item_types(None, true, &["Movie".into()], false),
         Vec::<String>::new()
     );
+    // Unsupported or mismatched item types never silently fall back to defaults.
+    for unsupported in ["Audio", "BoxSet"] {
+        let req = [unsupported.to_string()];
+        assert_eq!(
+            latest_item_types(None, false, &req, true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(None, false, &req, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(Some("tvshows"), false, &req, true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(Some("tvshows"), false, &req, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(Some("movies"), false, &req, true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(Some("movies"), false, &req, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(None, true, &req, true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            latest_item_types(None, true, &req, false),
+            Vec::<String>::new()
+        );
+    }
+    // Series-only requests map strictly to Series when grouped and empty when ungrouped.
+    assert_eq!(
+        latest_item_types(None, false, &["Series".into()], true),
+        vec!["Series"]
+    );
+    assert_eq!(
+        latest_item_types(None, false, &["Series".into()], false),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        latest_item_types(Some("movies"), false, &["Series".into()], true),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        latest_item_types(Some("movies"), false, &["Episode".into()], true),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        latest_item_types(Some("tvshows"), false, &["Series".into()], true),
+        vec!["Series"]
+    );
+    assert_eq!(
+        latest_item_types(Some("tvshows"), false, &["Series".into()], false),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        latest_item_types(None, true, &["Series".into()], true),
+        vec!["Series"]
+    );
+    assert_eq!(
+        latest_item_types(None, true, &["Movie".into()], true),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -777,6 +846,7 @@ fn catalog_cache_scope_sorts_without_normalizing_or_deduplicating_tags() {
     let access = UserAccessContext {
         is_admin: false,
         can_download: true,
+        can_delete: false,
         stream_limited: false,
         visible_library_ids: vec![30, 10, 30],
         parental_rating_limit: Some(12),

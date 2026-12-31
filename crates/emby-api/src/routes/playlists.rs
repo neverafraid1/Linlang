@@ -16,7 +16,7 @@ use crate::access::{emby_guid_format_error, emby_object_ref_error};
 use crate::catalog::params::get_instant_mix;
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::browse::lists::ListState;
-use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
+use emby_app::resource_ids::{NONEXISTENT_MEDIA_ID, is_well_formed_media_id, parse_media_id};
 use emby_catalog::playlists::PlaylistEdit;
 use emby_catalog::projection::{ItemProjection, item_projector};
 use emby_dto::misc::{AddToPlaylistResult, PlaylistCreationResult};
@@ -291,9 +291,7 @@ fn parse_playlist_item_ids(value: Option<&str>) -> ApiResult<Vec<i64>> {
         if !is_well_formed_media_id(raw) {
             return Err(emby_guid_format_error());
         }
-        if let Some(id) = parse_media_id(raw) {
-            requested.push(id);
-        }
+        requested.push(parse_media_id(raw).unwrap_or(NONEXISTENT_MEDIA_ID));
     }
     Ok(requested)
 }
@@ -382,5 +380,31 @@ mod tests {
     fn playlist_entry_ids_are_numeric_and_keep_occurrences_distinct() {
         assert_eq!(parse_entry_id_list(Some("1,2,9")).unwrap(), vec![1, 2, 9]);
         assert!(parse_entry_id_list(Some("not-an-entry-id")).is_err());
+    }
+
+    #[test]
+    fn playlist_item_ids_retain_non_resolving_well_formed_tokens_as_missing() {
+        use super::parse_playlist_item_ids;
+        use emby_app::resource_ids::NONEXISTENT_MEDIA_ID;
+
+        assert_eq!(parse_playlist_item_ids(None).unwrap(), Vec::<i64>::new());
+        assert_eq!(
+            parse_playlist_item_ids(Some(" , ")).unwrap(),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            parse_playlist_item_ids(Some("42,42")).unwrap(),
+            vec![42, 42]
+        );
+        assert_eq!(
+            parse_playlist_item_ids(Some("42,0,1,-5")).unwrap(),
+            vec![
+                42,
+                NONEXISTENT_MEDIA_ID,
+                NONEXISTENT_MEDIA_ID,
+                NONEXISTENT_MEDIA_ID
+            ]
+        );
+        assert!(parse_playlist_item_ids(Some("not-a-media-id")).is_err());
     }
 }

@@ -830,8 +830,23 @@ pub async fn update_manual_metadata(
     provider_ids: Option<&serde_json::Value>,
     is_locked: Option<bool>,
 ) -> DbResult<bool> {
-    let update = metadata_update(id, name, overview, update_overview, provider_ids, is_locked);
-    save_metadata(&orm_db(pool), update, false).await
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let Some(owner) = lock_owners(&tx, [id]).await?.pop() else {
+        tx.commit().await.map_err(orm_err)?;
+        return Ok(false);
+    };
+    if owner.management != "manual" {
+        tx.rollback().await.map_err(orm_err)?;
+        return Err(DbError::Conflict(
+            "This collection is managed by Smart Curation; edit its rule in Smart Curation instead"
+                .into(),
+        ));
+    }
+    let update = metadata_update(id, name, overview, update_overview, provider_ids, is_locked)
+        .filter(Col::Management.eq("manual"));
+    let updated = save_metadata(&tx, update, false).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(updated)
 }
 
 #[derive(Debug, PartialEq, Eq)]

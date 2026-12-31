@@ -50,6 +50,13 @@ candidates AS (
           COALESCE(m.index_number_end, m.index_number, 0)
       ) > (matched_series.watched_season, matched_series.watched_episode)
       AND {policy_filter}
+      AND NOT EXISTS (
+          SELECT 1
+          FROM user_item_data played_uid
+          WHERE played_uid.user_id = $1
+            AND played_uid.content_id = m.content_id
+            AND played_uid.played = TRUE
+      )
     ORDER BY matched_series.series_key,
              COALESCE(m.parent_index_number, 0) ASC,
              CASE

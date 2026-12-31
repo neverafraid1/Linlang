@@ -444,9 +444,15 @@ impl LibraryScan {
         if scan_is_cancelled(&self.cancel_rx) {
             return;
         }
-        if let Err(error) = crate::smart_collections::refresh_all_smart_collections(
+        let affected = [crate::smart_collections::AffectedPhysicalLibrary {
+            library_id: self.lib.id,
+            library_type: &self.lib.r#type,
+        }];
+        if let Err(error) = crate::smart_collections::refresh_smart_collections_for_libraries(
+            &self.state.jobs,
             &self.state.db,
             &self.state.media_cache,
+            &affected,
             self.cancel_rx.as_ref(),
         )
         .await

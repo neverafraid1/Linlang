@@ -13,10 +13,11 @@ use emby_core::{
 use emby_db::{
     PgPool,
     models::LibraryRow,
-    repo::{collections, items, playlists},
+    repo::{collections, external_lists, items, playlists, smart_collections},
 };
 use emby_media::strm::{MediaSource, read_strm_file, resolve_strm_target};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::{
     io::ErrorKind,
@@ -82,8 +83,53 @@ impl ServiceFactory {
 }
 impl ContentDeletion {
     pub async fn delete_items(&self, user_id: Uuid, is_admin: bool, ids: &[i64]) -> AppResult<()> {
-        for &id in ids {
-            self.execute(user_id, is_admin, DeletionAction::Item(id))
+        let mut seen = HashSet::with_capacity(ids.len());
+        let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        if unique_ids.is_empty() {
+            return Ok(());
+        }
+
+        // Preflight-authorize and plan every logical target before executing
+        // any destructive filesystem or database deletion.
+        let epochs = self.authorization.snapshot_epochs();
+        let mut plans = Vec::with_capacity(unique_ids.len());
+        for id in unique_ids {
+            if let Some(plan) = self
+                .plan(user_id, is_admin, DeletionAction::Item(id))
+                .await?
+            {
+                plans.push(plan);
+            }
+        }
+        let plans = deduplicate_plans(plans);
+
+        let mut libraries_cache: HashMap<i64, LibraryRow> = HashMap::new();
+        for plan in &plans {
+            if let Plan::Media(media, _) = plan {
+                let library = match libraries_cache.entry(media.library_id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let loaded =
+                            emby_db::repo::libraries::get_by_id(&self.db, media.library_id)
+                                .await?
+                                .ok_or(AppError::DeletionDenied)?;
+                        entry.insert(loaded)
+                    }
+                };
+                let paths = media.paths();
+                let _ = prepare_removals(library, &paths).await?;
+            }
+        }
+        if self.authorization.snapshot_epochs() != epochs {
+            return Err(AppError::Conflict(
+                "Media access changed during deletion".into(),
+            ));
+        }
+
+        for plan in plans {
+            let owner = self.clone();
+            self.jobs
+                .run_owned(async move { owner.commit(plan, epochs).await })
                 .await?;
         }
         Ok(())
@@ -142,6 +188,17 @@ impl ContentDeletion {
                 if !is_admin && row.user_id != Some(user_id) {
                     return Err(AppError::Forbidden(
                         "Cannot manage another user's collection".into(),
+                    ));
+                }
+                if smart_collections::get_by_collection_id(&self.db, id)
+                    .await?
+                    .is_some()
+                    || external_lists::get_by_target_collection_id(&self.db, id)
+                        .await?
+                        .is_some()
+                {
+                    return Err(AppError::Conflict(
+                        "This collection is managed by Smart Curation; delete its rule in Smart Curation instead".into(),
                     ));
                 }
                 return Ok(Some(Plan::Collection(id)));
@@ -248,6 +305,69 @@ async fn invalidate(cache: &emby_catalog::MediaReadCache, ids: &[i64]) {
         cache.invalidate_media_resource_kind(id);
     }
     cache.invalidate_media_read_cache().await;
+}
+
+enum PlanIdentity {
+    Collection(i64),
+    Playlist(i64),
+    Media(HashSet<i64>),
+}
+
+fn deduplicate_plan_mask(identities: &[PlanIdentity]) -> Vec<bool> {
+    let mut seen_collections = HashSet::new();
+    let mut seen_playlists = HashSet::new();
+    let mut keep = vec![true; identities.len()];
+    for (i, identity) in identities.iter().enumerate() {
+        match identity {
+            PlanIdentity::Collection(id) => {
+                if !seen_collections.insert(*id) {
+                    keep[i] = false;
+                }
+            }
+            PlanIdentity::Playlist(id) => {
+                if !seen_playlists.insert(*id) {
+                    keep[i] = false;
+                }
+            }
+            PlanIdentity::Media(set_i) => {
+                let subsumed = identities.iter().enumerate().any(|(j, other)| {
+                    if j == i {
+                        return false;
+                    }
+                    let PlanIdentity::Media(set_j) = other else {
+                        return false;
+                    };
+                    set_i.is_subset(set_j) && (set_i.len() < set_j.len() || j < i)
+                });
+                if subsumed {
+                    keep[i] = false;
+                }
+            }
+        }
+    }
+    keep
+}
+
+/// Remove duplicate collection/playlist plans and media plans whose target
+/// version set is already covered by a broader parent cascade (e.g. Series +
+/// Season + Episode in any order).
+fn deduplicate_plans(plans: Vec<Plan>) -> Vec<Plan> {
+    let identities: Vec<PlanIdentity> = plans
+        .iter()
+        .map(|plan| match plan {
+            Plan::Collection(id) => PlanIdentity::Collection(*id),
+            Plan::Playlist(id) => PlanIdentity::Playlist(*id),
+            Plan::Media(media, _) => {
+                PlanIdentity::Media(media.versions.iter().map(|(id, _)| *id).collect())
+            }
+        })
+        .collect();
+    let keep = deduplicate_plan_mask(&identities);
+    plans
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(plan, kept)| kept.then_some(plan))
+        .collect()
 }
 
 impl RemovalEffects {
@@ -924,5 +1044,43 @@ mod tests {
         assert_eq!(event.path, wrapper1);
         assert!(matches!(event.kind, FsEventKind::Deleted));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bulk_deletion_deduplicates_overlapping_parent_child_cascades_in_any_order() {
+        let series = PlanIdentity::Media(HashSet::from([10, 20, 30]));
+        let season = PlanIdentity::Media(HashSet::from([20, 30]));
+        let episode = PlanIdentity::Media(HashSet::from([30]));
+        let sibling_movie_a = PlanIdentity::Media(HashSet::from([40]));
+        let sibling_movie_b = PlanIdentity::Media(HashSet::from([41]));
+
+        // Child listed before parent: child and intermediate season are subsumed.
+        assert_eq!(
+            deduplicate_plan_mask(&[
+                PlanIdentity::Media(HashSet::from([30])),
+                PlanIdentity::Media(HashSet::from([20, 30])),
+                PlanIdentity::Media(HashSet::from([10, 20, 30])),
+            ]),
+            vec![false, false, true]
+        );
+
+        // Parent before child + distinct siblings + duplicate collections/playlists.
+        assert_eq!(
+            deduplicate_plan_mask(&[
+                series,
+                season,
+                episode,
+                sibling_movie_a,
+                sibling_movie_b,
+                PlanIdentity::Media(HashSet::from([40])),
+                PlanIdentity::Collection(50),
+                PlanIdentity::Collection(50),
+                PlanIdentity::Playlist(60),
+                PlanIdentity::Playlist(60),
+            ]),
+            vec![
+                true, false, false, true, true, false, true, false, true, false
+            ]
+        );
     }
 }

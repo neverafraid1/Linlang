@@ -4,9 +4,15 @@ use super::Accounts;
 use crate::{AppError, AppResult};
 use emby_db::{DbError, DbResult, repo::users};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+pub const MAX_DISPLAY_PREF_RECORDS: usize = 64;
+pub const MAX_DISPLAY_PREF_KEYS_PER_RECORD: usize = 128;
+pub const MAX_DISPLAY_PREF_KEY_BYTES: usize = 256;
+pub const MAX_DISPLAY_PREF_VALUE_BYTES: usize = 4096;
+pub const MAX_DISPLAY_PREF_SUBTREE_BYTES: usize = 64 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 pub enum SortOrder {
@@ -30,6 +36,87 @@ fn storage_id<'a>(id: &'a str, client: &str) -> &'a str {
     } else {
         id
     }
+}
+
+pub fn validate_display_key_lengths(id: &str, client: &str) -> AppResult<()> {
+    validate_key_lengths_db(id, client).map_err(Into::into)
+}
+
+pub fn validate_display_preferences(prefs: &DisplayPreferences) -> AppResult<()> {
+    validate_display_preferences_db(prefs).map_err(Into::into)
+}
+
+fn validate_key_lengths_db(id: &str, client: &str) -> DbResult<()> {
+    let record = storage_id(id, client);
+    if id.len() > MAX_DISPLAY_PREF_KEY_BYTES || record.len() > MAX_DISPLAY_PREF_KEY_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "DisplayPreferences ID cannot exceed {MAX_DISPLAY_PREF_KEY_BYTES} bytes"
+        )));
+    }
+    if client.len() > MAX_DISPLAY_PREF_KEY_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "DisplayPreferences client cannot exceed {MAX_DISPLAY_PREF_KEY_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_display_preferences_db(prefs: &DisplayPreferences) -> DbResult<()> {
+    if prefs.custom_prefs.len() > MAX_DISPLAY_PREF_KEYS_PER_RECORD {
+        return Err(DbError::ValidationError(format!(
+            "CustomPrefs cannot exceed {MAX_DISPLAY_PREF_KEYS_PER_RECORD} keys"
+        )));
+    }
+    if prefs
+        .sort_by
+        .as_ref()
+        .is_some_and(|sort_by| sort_by.len() > MAX_DISPLAY_PREF_KEY_BYTES)
+    {
+        return Err(DbError::ValidationError(format!(
+            "SortBy cannot exceed {MAX_DISPLAY_PREF_KEY_BYTES} bytes"
+        )));
+    }
+    for (key, value) in &prefs.custom_prefs {
+        if key.len() > MAX_DISPLAY_PREF_KEY_BYTES {
+            return Err(DbError::ValidationError(format!(
+                "CustomPrefs key cannot exceed {MAX_DISPLAY_PREF_KEY_BYTES} bytes"
+            )));
+        }
+        if value.len() > MAX_DISPLAY_PREF_VALUE_BYTES {
+            return Err(DbError::ValidationError(format!(
+                "CustomPrefs value cannot exceed {MAX_DISPLAY_PREF_VALUE_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_display_preferences_subtree(display_prefs: &Map<String, Value>) -> DbResult<()> {
+    let mut total_client_records = 0usize;
+    for clients_val in display_prefs.values() {
+        let clients = clients_val.as_object().ok_or_else(|| {
+            DbError::InternalError("Invalid display preferences by client".into())
+        })?;
+        total_client_records = total_client_records.saturating_add(clients.len());
+    }
+    if display_prefs.len() > MAX_DISPLAY_PREF_RECORDS
+        || total_client_records > MAX_DISPLAY_PREF_RECORDS
+    {
+        return Err(DbError::ValidationError(format!(
+            "DisplayPreferences cannot exceed {MAX_DISPLAY_PREF_RECORDS} records"
+        )));
+    }
+    let serialized_bytes = serde_json::to_vec(display_prefs)
+        .map_err(|err| {
+            DbError::InternalError(format!("Failed to serialize DisplayPreferences: {err}"))
+        })?
+        .len();
+    if serialized_bytes > MAX_DISPLAY_PREF_SUBTREE_BYTES {
+        return Err(DbError::ValidationError(format!(
+            "DisplayPreferences exceeds maximum size of {MAX_DISPLAY_PREF_SUBTREE_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 // Resolve the stored spelling on reads and writes, including legacy keys.
@@ -62,6 +149,45 @@ fn lookup(clients: Option<&Value>, client: &str) -> DbResult<(String, DisplayPre
     Ok((client.to_ascii_lowercase(), DisplayPreferences::default()))
 }
 
+fn apply_display_preferences_edit(
+    config: &mut Value,
+    id: &str,
+    client: &str,
+    edit: impl FnOnce(&mut DisplayPreferences),
+) -> DbResult<()> {
+    validate_key_lengths_db(id, client)?;
+    let config_obj = config
+        .as_object_mut()
+        .ok_or_else(|| DbError::InternalError("Invalid user configuration JSON".into()))?;
+    let existing_section = match config_obj.get("DisplayPreferences") {
+        Some(Value::Object(section)) => Some(section),
+        Some(_) => {
+            return Err(DbError::InternalError(
+                "Invalid DisplayPreferences configuration section".into(),
+            ));
+        }
+        None => None,
+    };
+    let record = storage_id(id, client);
+    let existing_clients = existing_section.and_then(|prefs| prefs.get(record));
+    let (key, mut prefs) = lookup(existing_clients, client)?;
+    edit(&mut prefs);
+    validate_display_preferences_db(&prefs)?;
+    let encoded = serde_json::to_value(&prefs).map_err(|err| {
+        DbError::InternalError(format!("Failed to serialize DisplayPreferences: {err}"))
+    })?;
+    let mut candidate = existing_section.cloned().unwrap_or_default();
+    let clients = candidate
+        .entry(record.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| DbError::InternalError("Invalid display preferences by client".into()))?;
+    clients.insert(key, encoded);
+    validate_display_preferences_subtree(&candidate)?;
+    config_obj.insert("DisplayPreferences".into(), Value::Object(candidate));
+    Ok(())
+}
+
 impl Accounts {
     pub async fn display_preferences(
         &self,
@@ -88,15 +214,9 @@ impl Accounts {
         client: &str,
         edit: impl FnOnce(&mut DisplayPreferences),
     ) -> AppResult<()> {
+        validate_display_key_lengths(id, client)?;
         let updated = users::update_configuration_with(&self.db, uid, |config| {
-            let record = storage_id(id, client);
-            let clients = config
-                .get("DisplayPreferences")
-                .and_then(|prefs| prefs.get(record));
-            let (key, mut prefs) = lookup(clients, client)?;
-            edit(&mut prefs);
-            config["DisplayPreferences"][record][key] = serde_json::json!(prefs);
-            Ok(())
+            apply_display_preferences_edit(config, id, client, edit)
         })
         .await?;
         if !updated {
@@ -146,5 +266,102 @@ mod tests {
         ] {
             assert!(lookup(Some(&stored), "emby").is_err());
         }
+    }
+
+    #[test]
+    fn malformed_containing_objects_fail_closed_without_mutating() {
+        for bad in [
+            json!(null),
+            json!([]),
+            json!("bad"),
+            json!(42),
+            json!({"DisplayPreferences": null}),
+            json!({"DisplayPreferences": []}),
+            json!({"DisplayPreferences": "bad"}),
+            json!({"DisplayPreferences": 123}),
+            json!({"DisplayPreferences": {"other": "corrupt"}}),
+        ] {
+            let mut doc = bad.clone();
+            let err = apply_display_preferences_edit(&mut doc, "a", "infuse", |prefs| {
+                prefs.custom_prefs.insert("theme".into(), "dark".into());
+            })
+            .expect_err("malformed container must fail closed");
+            assert!(matches!(err, DbError::InternalError(_)), "{bad}: {err}");
+            if bad.is_object()
+                && bad
+                    .get("DisplayPreferences")
+                    .is_some_and(|v| !v.is_object())
+            {
+                assert_eq!(doc, bad, "malformed section must not be overwritten");
+            }
+        }
+    }
+
+    #[test]
+    fn aggregate_limits_enforce_records_keys_lengths_and_subtree_size() {
+        // Record count limit (64 records pass, 65th fails)
+        let mut config = json!({});
+        for i in 0..MAX_DISPLAY_PREF_RECORDS {
+            apply_display_preferences_edit(&mut config, &format!("rec-{i}"), "infuse", |prefs| {
+                prefs.custom_prefs.insert("k".into(), "v".into());
+            })
+            .expect("within record limit");
+        }
+        let over_records =
+            apply_display_preferences_edit(&mut config, "rec-over", "infuse", |prefs| {
+                prefs.custom_prefs.insert("k".into(), "v".into());
+            });
+        assert!(matches!(over_records, Err(DbError::ValidationError(_))));
+
+        // Updating an existing record at the limit still succeeds.
+        apply_display_preferences_edit(&mut config, "rec-0", "infuse", |prefs| {
+            prefs.custom_prefs.insert("k".into(), "v2".into());
+        })
+        .expect("updating existing record at cap must succeed");
+
+        // Per-record key limit (128 passes, 129th fails)
+        let mut key_cfg = json!({});
+        let over_keys = apply_display_preferences_edit(&mut key_cfg, "a", "emby", |prefs| {
+            for i in 0..=MAX_DISPLAY_PREF_KEYS_PER_RECORD {
+                prefs.custom_prefs.insert(format!("k{i}"), "v".into());
+            }
+        });
+        assert!(matches!(over_keys, Err(DbError::ValidationError(_))));
+
+        // Key / value byte length limits
+        let mut len_cfg = json!({});
+        let long_key = "k".repeat(MAX_DISPLAY_PREF_KEY_BYTES + 1);
+        let err_key = apply_display_preferences_edit(&mut len_cfg, "a", "emby", |prefs| {
+            prefs.custom_prefs.insert(long_key, "v".into());
+        });
+        assert!(matches!(err_key, Err(DbError::ValidationError(_))));
+
+        let long_val = "v".repeat(MAX_DISPLAY_PREF_VALUE_BYTES + 1);
+        let err_val = apply_display_preferences_edit(&mut len_cfg, "a", "emby", |prefs| {
+            prefs.custom_prefs.insert("k".into(), long_val);
+        });
+        assert!(matches!(err_val, Err(DbError::ValidationError(_))));
+
+        let long_client = "c".repeat(MAX_DISPLAY_PREF_KEY_BYTES + 1);
+        let err_client = apply_display_preferences_edit(&mut len_cfg, "a", &long_client, |_| {});
+        assert!(matches!(err_client, Err(DbError::ValidationError(_))));
+
+        // Aggregate subtree serialized bytes limit (64 KiB) across merged records
+        let mut size_cfg = json!({});
+        let chunk = "x".repeat(MAX_DISPLAY_PREF_VALUE_BYTES);
+        let mut hit_size_limit = false;
+        for i in 0..20 {
+            match apply_display_preferences_edit(&mut size_cfg, "usersettings", "emby", |prefs| {
+                prefs.custom_prefs.insert(format!("k{i}"), chunk.clone());
+            }) {
+                Ok(()) => {}
+                Err(DbError::ValidationError(_)) => {
+                    hit_size_limit = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(hit_size_limit, "merged subtree size must cap at 64 KiB");
     }
 }

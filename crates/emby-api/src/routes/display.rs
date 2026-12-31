@@ -20,7 +20,11 @@ use crate::access::{authorized_item_path_user_id, parse_emby_path_user_id};
 use crate::middleware::auth::AuthenticatedUser;
 use emby_app::authentication::{
     Accounts,
-    preferences::{DisplayPreferences, SortOrder},
+    preferences::{
+        DisplayPreferences, MAX_DISPLAY_PREF_KEY_BYTES, MAX_DISPLAY_PREF_KEYS_PER_RECORD,
+        MAX_DISPLAY_PREF_VALUE_BYTES, SortOrder, validate_display_key_lengths,
+        validate_display_preferences,
+    },
 };
 
 pub fn router() -> Router<Accounts> {
@@ -169,6 +173,8 @@ async fn update_display_preferences(
                 .map_err(|_| ApiError::ValidationError("Invalid SortOrder".into()))?;
         }
     }
+    validate_display_key_lengths(&id, client)?;
+    validate_display_preferences(&prefs)?;
     state
         .edit_display_preferences(user_id, &id, client, |stored| *stored = prefs)
         .await?;
@@ -219,12 +225,30 @@ async fn partial_update_user_settings(
         status: StatusCode::BAD_REQUEST,
         message: "Expected configuration type is UserSettings".into(),
     })?;
+    if patch.len() > MAX_DISPLAY_PREF_KEYS_PER_RECORD {
+        return Err(ApiError::ValidationError(format!(
+            "CustomPrefs cannot exceed {MAX_DISPLAY_PREF_KEYS_PER_RECORD} keys"
+        )));
+    }
+    let mut entries = Vec::with_capacity(patch.len());
+    for (key, value) in patch {
+        if key.len() > MAX_DISPLAY_PREF_KEY_BYTES {
+            return Err(ApiError::ValidationError(format!(
+                "CustomPrefs key cannot exceed {MAX_DISPLAY_PREF_KEY_BYTES} bytes"
+            )));
+        }
+        let encoded = user_setting_value(value);
+        if encoded.len() > MAX_DISPLAY_PREF_VALUE_BYTES {
+            return Err(ApiError::ValidationError(format!(
+                "CustomPrefs value cannot exceed {MAX_DISPLAY_PREF_VALUE_BYTES} bytes"
+            )));
+        }
+        entries.push((key.clone(), encoded));
+    }
     state
         .edit_display_preferences(user_id, "usersettings", "emby", |prefs| {
-            for (key, value) in patch {
-                prefs
-                    .custom_prefs
-                    .insert(key.clone(), user_setting_value(value));
+            for (key, value) in entries {
+                prefs.custom_prefs.insert(key, value);
             }
         })
         .await?;

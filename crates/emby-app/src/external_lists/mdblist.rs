@@ -112,41 +112,75 @@ fn parse_mdblist_entry(entry: &Value, collection_type: &str) -> Option<UpsertExt
         poster_url,
         backdrop_url,
         genres: parse_genres_from_object(obj),
+        enriched_language: None,
     })
 }
 
-pub fn parse_mdblist_json(
+enum MdblistParseError {
+    UpstreamError(String),
+    InvalidSchema(String),
+}
+
+impl MdblistParseError {
+    fn into_string(self) -> String {
+        match self {
+            Self::UpstreamError(msg) | Self::InvalidSchema(msg) => msg,
+        }
+    }
+
+    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
+        match self {
+            Self::UpstreamError(msg) => {
+                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+            Self::InvalidSchema(msg) => {
+                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+        }
+    }
+}
+
+fn parse_mdblist_json_classified(
     body: &str,
     collection_type: &str,
     max_items: Option<i32>,
-) -> Result<Vec<UpsertExternalListItem>, String> {
-    let root: Value =
-        serde_json::from_str(body).map_err(|err| format!("MDBList JSON 解析失败: {err}"))?;
+) -> Result<Vec<UpsertExternalListItem>, MdblistParseError> {
+    let root: Value = serde_json::from_str(body)
+        .map_err(|err| MdblistParseError::InvalidSchema(format!("MDBList JSON 解析失败: {err}")))?;
     let raw_items: &[Value] = match &root {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(map) => {
             if let Some(error) = map.get("error")
                 && !matches!(error, Value::Null | Value::Bool(false))
             {
-                return Err(format!("MDBList 返回错误: {error}"));
+                return Err(MdblistParseError::UpstreamError(format!(
+                    "MDBList 返回错误: {error}"
+                )));
             }
             if let Some(arr) = map.get("items").and_then(Value::as_array) {
                 arr.as_slice()
             } else if let Some(arr) = map.get("results").and_then(Value::as_array) {
                 arr.as_slice()
             } else {
-                return Err("MDBList JSON 缺少榜单条目数组".into());
+                return Err(MdblistParseError::InvalidSchema(
+                    "MDBList JSON 缺少榜单条目数组".into(),
+                ));
             }
         }
-        _ => return Err("MDBList JSON 顶层结构不是数组或对象".into()),
+        _ => {
+            return Err(MdblistParseError::InvalidSchema(
+                "MDBList JSON 顶层结构不是数组或对象".into(),
+            ));
+        }
     };
 
     // Publication replaces the complete snapshot. Validate each upstream row
     // before applying the user's type filter, even beyond the display limit.
     let mut collector = DedupItemCollector::new(max_items);
     for (index, entry) in raw_items.iter().enumerate() {
-        let item = parse_mdblist_entry(entry, collection_type)
-            .ok_or_else(|| format!("MDBList 第 {} 条记录无效", index + 1))?;
+        let item = parse_mdblist_entry(entry, collection_type).ok_or_else(|| {
+            MdblistParseError::InvalidSchema(format!("MDBList 第 {} 条记录无效", index + 1))
+        })?;
         if matches_collection_type(&item.media_type, collection_type) {
             collector.push_all([item]);
         }
@@ -154,20 +188,46 @@ pub fn parse_mdblist_json(
     Ok(collector.finish())
 }
 
+pub fn parse_mdblist_json(
+    body: &str,
+    collection_type: &str,
+    max_items: Option<i32>,
+) -> Result<Vec<UpsertExternalListItem>, String> {
+    parse_mdblist_json_classified(body, collection_type, max_items)
+        .map_err(MdblistParseError::into_string)
+}
+
 pub(super) async fn fetch_mdblist_items(
-    client: &reqwest::Client,
+    http: &HttpClientSnapshot,
     list: &ExternalListRow,
-    has_proxy: bool,
-) -> AppResult<Vec<UpsertExternalListItem>> {
-    let url = normalize_mdblist_url(&list.source_url).map_err(AppError::ValidationError)?;
-    let response = send_ssrf_safe_get(client, &url, &[], has_proxy, None, None, "MDBList").await?;
+    secrets: &[&str],
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<Vec<UpsertExternalListItem>, SyncStepError> {
+    let url = normalize_mdblist_url(&list.source_url).map_err(|msg| {
+        SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(
+            redact_error_secrets(&msg, secrets),
+        )))
+    })?;
+    let response = send_ssrf_safe_get_cancelable(
+        &http.client,
+        &url,
+        &[],
+        http.has_proxy,
+        None,
+        None,
+        "MDBList",
+        secrets,
+        cancel_rx,
+    )
+    .await?;
     let status = response.status();
     if !status.is_success() {
-        return Err(AppError::BadGateway(format!(
-            "MDBList 返回异常状态码（HTTP {}）",
-            status.as_u16()
+        return Err(SyncStepError::Failed(classify_http_status(
+            "MDBList", status, None,
         )));
     }
-    let body = read_response_text_limited(response, "MDBList").await?;
-    parse_mdblist_json(&body, &list.collection_type, list.max_items).map_err(AppError::BadGateway)
+    let body =
+        read_response_text_limited_cancelable(response, "MDBList", secrets, cancel_rx).await?;
+    parse_mdblist_json_classified(&body, &list.collection_type, list.max_items)
+        .map_err(|err| SyncStepError::Failed(err.into_sync_failure(secrets)))
 }

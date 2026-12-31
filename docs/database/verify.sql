@@ -144,6 +144,11 @@ SELECT pg_temp.reject($q$UPDATE media_versions SET media_sources = '{}'::jsonb W
 SELECT pg_temp.reject($q$INSERT INTO libraries(id,name,type) VALUES (9,'bad','movies')$q$,'23514');
 SELECT pg_temp.reject($q$INSERT INTO people(id,name) VALUES (9,'bad')$q$,'23514');
 SELECT pg_temp.reject($q$INSERT INTO external_list_items(id,list_id,"position",media_type,title) VALUES (9,1,0,'Movie','bad')$q$,'23514');
+INSERT INTO external_list_items(list_id,"position",media_type,title,enriched_language) VALUES (1,1,'Movie','示例','zh-CN');
+SELECT pg_temp.reject($q$UPDATE external_list_items SET enriched_language = '   ' WHERE list_id=1 AND "position"=1$q$,'23514');
+UPDATE external_list_items SET enriched_language = NULL WHERE list_id=1 AND "position"=1;
+SELECT pg_temp.require((SELECT enriched_language IS NULL FROM external_list_items WHERE list_id=1 AND "position"=1),'external_list_items.enriched_language accepts non-empty language or NULL');
+DELETE FROM external_list_items WHERE list_id=1 AND "position"=1;
 SELECT pg_temp.require(
     public.emby_provider_name('tmdbeg') = 'TmdbEg'
     AND public.emby_provider_name('zap2it') = 'Zap2It',

@@ -114,21 +114,32 @@ impl ListScope {
                 entities.push(entity);
             }
         }
-        let mut available = MediaEntities::find()
+        let rows = MediaEntities::find()
             .select_only()
-            .column(EntCol::Id)
+            .columns([EntCol::Id, EntCol::Type, EntCol::LibraryId])
             .filter(col_eq_any(EntCol::Id, entities.clone()))
-            .filter(EntCol::PrimaryVersionId.is_not_null());
-        if let Some(selected) = &sources {
-            available = available.filter(col_eq_any(EntCol::LibraryId, selected.clone()));
-        }
-        if available
-            .into_tuple::<i64>()
+            .filter(EntCol::PrimaryVersionId.is_not_null())
+            .into_tuple::<(i64, String, i64)>()
             .all(tx)
             .await
-            .map_err(orm_err)?
-            .len()
-            != entities.len()
+            .map_err(orm_err)?;
+        if rows.len() != entities.len() {
+            return Err(DbError::ValidationError(
+                "Pinned items must belong to a source library".into(),
+            ));
+        }
+        if rows
+            .iter()
+            .any(|(_, media_type, _)| !matches!(media_type.as_str(), "Movie" | "Series"))
+        {
+            return Err(DbError::ValidationError(
+                "Pinned items must be Movie or Series".into(),
+            ));
+        }
+        if let Some(selected) = &sources
+            && rows
+                .iter()
+                .any(|(_, _, library_id)| selected.binary_search(library_id).is_err())
         {
             return Err(DbError::ValidationError(
                 "Pinned items must belong to a source library".into(),

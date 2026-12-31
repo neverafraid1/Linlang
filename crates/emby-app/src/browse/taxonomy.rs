@@ -542,6 +542,9 @@ fn paged_taxonomy_values(
     }
 }
 
+const PERSONS_DEFAULT_LIMIT: i64 = 2_000;
+const PERSONS_MAX_LIMIT: i64 = 2_000;
+
 /// Page the high-cardinality People taxonomy in PostgreSQL. Other taxonomy
 /// kinds are intentionally kept on the small shared helper above, while an
 /// actor list can contain tens of thousands of names even when a client asks
@@ -564,17 +567,22 @@ async fn person_taxonomy_page_for_query(
         .filter(|value| !value.is_empty());
     let enable_chinese_search = state.search_sort_flags().await.enable_chinese_search;
     let start = q.start_index.unwrap_or(0).max(0);
-    let limit = q.limit.unwrap_or(i64::MAX).max(0);
+    let limit = q
+        .limit
+        .unwrap_or(PERSONS_DEFAULT_LIMIT)
+        .clamp(0, PERSONS_MAX_LIMIT);
     let include_total = q.enable_total_record_count != Some(false);
     if limit == 0 && !include_total {
         return Ok((Vec::new(), 0));
     }
     let fields = super::person_list_fields(q.fields.as_deref(), q.load_primary(), !include_total);
     let person_ids = q.numeric_ids();
+    let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
+    let sort_by_date_created = sort.is_primary_date_created();
+    let descending = sort.primary_direction.is_descending();
     if let Some(is_favorite) = favorite {
         // Favorites are identity-based and user-specific. Never cache them
         // as a shared directory page.
-        let sort = SortSpec::parse(q.sort_by.as_deref(), q.sort_order.as_deref());
         let filter = emby_db::repo::people::PeopleFavoriteFilter {
             person_ids,
             user_id,
@@ -591,8 +599,8 @@ async fn person_taxonomy_page_for_query(
             Some(&filter),
             search,
             enable_chinese_search,
-            sort.is_primary_date_created(),
-            sort.primary_direction.is_descending(),
+            sort_by_date_created,
+            descending,
             false,
             start,
             limit,
@@ -601,9 +609,7 @@ async fn person_taxonomy_page_for_query(
         )
         .await?);
     }
-    let descending = SortDirection::parse_first(q.sort_order.as_deref()).is_descending();
     if include_total
-        && limit < i64::MAX
         && person_ids.include.is_none()
         && person_ids.exclude.is_empty()
         && resolved.access.block_unrated.is_empty()
@@ -622,6 +628,7 @@ async fn person_taxonomy_page_for_query(
             .person_directory_page(
                 &state.db,
                 &resolved.access.visible_library_ids,
+                sort_by_date_created,
                 descending,
                 start,
                 limit,
@@ -630,24 +637,47 @@ async fn person_taxonomy_page_for_query(
             .await?;
         return Ok((page.items, page.total_count));
     }
-    let page = emby_db::repo::taxonomy::list_person_page_scoped_with_policy(
-        &state.db,
-        VIDEO_ITEM_TYPES,
-        &resolved.access.visible_library_ids,
-        resolved.include_types.as_deref(),
-        resolved.parent_id,
-        recursive,
-        resolved.access.visibility_policy(),
-        resolved.scoped_entity_ids.as_deref(),
-        search,
-        enable_chinese_search,
-        descending,
-        start,
-        limit,
-        fields,
-        person_ids,
-    )
-    .await?;
+    let page = if sort_by_date_created {
+        emby_db::repo::people::list_person_page_scoped_by_date(
+            &state.db,
+            &resolved.access.visible_library_ids,
+            resolved.access.visibility_policy(),
+            emby_db::repo::people::PersonDirectoryScope {
+                video_item_types: VIDEO_ITEM_TYPES,
+                include_item_types: resolved.include_types.as_deref(),
+                parent_id: resolved.parent_id,
+                recursive,
+                scoped_entity_ids: resolved.scoped_entity_ids.as_deref(),
+                search,
+                enable_chinese_search,
+                person_ids,
+            },
+            descending,
+            start,
+            limit,
+            fields,
+        )
+        .await?
+    } else {
+        emby_db::repo::taxonomy::list_person_page_scoped_with_policy(
+            &state.db,
+            VIDEO_ITEM_TYPES,
+            &resolved.access.visible_library_ids,
+            resolved.include_types.as_deref(),
+            resolved.parent_id,
+            recursive,
+            resolved.access.visibility_policy(),
+            resolved.scoped_entity_ids.as_deref(),
+            search,
+            enable_chinese_search,
+            descending,
+            start,
+            limit,
+            fields,
+            person_ids,
+        )
+        .await?
+    };
     Ok((page.items, if include_total { page.total_count } else { 0 }))
 }
 
@@ -946,9 +976,10 @@ pub async fn find_trailers(
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
     let access =
         emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let start_index = q.start_index.unwrap_or(0).max(0);
     let mut query = ItemQuery {
         item_type: Some("Trailer".into()),
-        start_index: q.start_index.unwrap_or(0),
+        start_index,
         limit: q.limit,
         ..Default::default()
     };
@@ -963,7 +994,7 @@ pub async fn find_trailers(
     Ok(QueryResult {
         items,
         total_record_count: total,
-        start_index: query.start_index as i32,
+        start_index: start_index.min(i64::from(i32::MAX)) as i32,
     })
 }
 

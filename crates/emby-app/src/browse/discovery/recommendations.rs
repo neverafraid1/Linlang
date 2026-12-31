@@ -301,6 +301,7 @@ mod tests {
         let access = UserAccessContext {
             is_admin: false,
             can_download: false,
+            can_delete: false,
             stream_limited: false,
             visible_library_ids: vec![11],
             parental_rating_limit: Some(7),

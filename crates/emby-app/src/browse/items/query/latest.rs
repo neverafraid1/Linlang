@@ -31,17 +31,21 @@ impl LatestQuery {
     }
 }
 
+const LATEST_MAX_LIMIT: i64 = 1_000;
+
 fn latest_virtual_types(include_item_types: Option<&str>, group_items: bool) -> Vec<String> {
-    canonical_item_types(include_item_types)
-        .into_iter()
-        .map(|item_type| {
-            if group_items && item_type == "Episode" {
-                "Series".into()
-            } else {
-                item_type
-            }
-        })
-        .collect()
+    let mut types = Vec::new();
+    for item_type in canonical_item_types(include_item_types) {
+        let mapped = if group_items && item_type == "Episode" {
+            "Series".into()
+        } else {
+            item_type
+        };
+        if !types.contains(&mapped) {
+            types.push(mapped);
+        }
+    }
+    types
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,6 +122,7 @@ fn configure_latest_physical_query(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn latest_external_list_items(
     state: &Browse,
     library_id: i64,
@@ -126,13 +131,14 @@ async fn latest_external_list_items(
     user_id: Uuid,
     q: &LatestQuery,
     group_items: bool,
+    limit: i64,
 ) -> AppResult<Vec<Value>> {
     let mapped_types = latest_virtual_types(q.include_item_types.as_deref(), group_items);
     let filters = emby_catalog::charts::ExternalListEvalFilters {
         include_item_types: mapped_types,
         is_played: q.is_played,
         start_index: 0,
-        limit: q.limit,
+        limit: Some(limit),
         ..Default::default()
     };
     let (items, _) = crate::browse::charts::evaluate_external_list_for_library(
@@ -156,11 +162,15 @@ pub async fn get_latest_items(
 ) -> AppResult<Value> {
     let pool = &state.db;
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
+    let limit = q
+        .limit
+        .unwrap_or(LATEST_MAX_LIMIT)
+        .clamp(0, LATEST_MAX_LIMIT);
     let mut query = ItemQuery {
         user_id: Some(user_id),
         sort_by: Some("DateCreated".into()),
         sort_order: Some("Descending".into()),
-        limit: q.limit,
+        limit: Some(limit),
         collapse_media_versions: true,
         skip_total_count: true,
         is_played: q.is_played,
@@ -198,6 +208,7 @@ pub async fn get_latest_items(
                 user_id,
                 &q,
                 group_items,
+                limit,
             )
             .await?;
             return Ok(Value::Array(items));

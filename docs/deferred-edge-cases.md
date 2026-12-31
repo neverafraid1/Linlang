@@ -108,3 +108,18 @@
 | **M4-DEFER-6** | 双合成剧集合并后 `emit_for_outcome` 用旧 `item_id`、覆盖模式替换悬空图片软链与淘汰图先落 blob | `crates/emby-scraping/src/{execution.rs:219,scraper/local_artwork.rs:240,scraper/artwork.rs:263}` | 仅在合并两份合成剧集瞬间派发 Posterizarr、或媒体目录存在悬空侧车软链、或远端候选因 `min_width`/去重淘汰时遗留孤立 blob 至每日维护清理 | 无数据损坏或越权；孤立 blob 由定期垃圾回收兜底 | 将存活 `version_id` 回传至 `emit_for_outcome`，在写盘前完成 `min_width`/去重判定 |
 | **M4-DEFER-7** | `emby-api`/`emby-app` 边缘图片运维项（DB 注入 `../` `chapter_image_asset`、`.gif`/`.bmp` 缩放、`SIGKILL` 残留 `.tmp`、`ExcludedTargetKeys` JSON 双源冗余、本地直出 `nosniff`、并发封面重传极窄窗口） | `crates/emby-app/src/{artwork/assets.rs:413,image_store.rs:387,cover_generator/}`、`crates/emby-api/src/artwork/serve.rs` | 需直接篡改 DB 路径字段、上传极少见 `.gif`/`.bmp` 缩略图、进程被 `SIGKILL` 强杀或微秒级并发覆盖同槽位封面时触发 | 常规路径受认证、路径归属锁与 `TempFileGuard` 保护；改造性价比低 | 后续维护中为章节图增加库根校验、启动清扫孤立 `.render-*.tmp`/`.image-*.tmp`、补齐本地直出 `X-Content-Type-Options: nosniff` |
 | **M4-DEFER-8**（原 `M4-OPT-5` / `M4-OPT-7` / `M4-OPT-11`） | Codex 复审降级的 3 项低收益/易过期微优化（4 处 TMDB/TVDB 键微对齐、刮削会话内目录 `read_dir` 缓存、`MAX_CACHED_FONTS` 4→6） | `crates/emby-metadata/src/{tmdb.rs,tvdb.rs}`、`crates/emby-scraping/src/scraper/local_artwork.rs`、`crates/emby-app/src/cover_generator/fonts.rs` | 仅在极端多语言/多字体或超大单目录刮削时存在微小重复开销 | Codex 独立复审证实缺乏实测收益证据，且目录 `read_dir` 缓存存在过期风险 | 待真实生产火焰图定位瓶颈后再按需实施 |
+
+---
+
+## 六、M5 模块（浏览、发现、合集、播放列表、虚拟库与外部榜单）
+
+基线提交：`cbe26e7`（来自 M5 深度审查与 Codex 6.3 Astra Ultra 交叉复审；其中原 `M5-D4`/`M5-D6`/`M5-D8`/`M5-D10`/`M5-D11` 已提升并入 M5 正式修复）
+
+| ID | 问题简述 | 定位 | 触发前置 / 影响 | 暂缓原因 | 未来根因方向 |
+|---|---|---|---|---|---|
+| **M5-DEFER-1**（原 `M5-D1`） | `AdditionalParts` 单目录超过 1,000 文件递归路径查询截断 | `crates/emby-app/src/browse/discovery/mod.rs:169-200`、`crates/emby-db/src/repo/items/lookup.rs:1800-1824` | 仅当单个电影目录内扁平存放超过 1,000 个同目录/子目录媒体文件且分片序号排在后段时发生截断 | 极端超大规模单目录场景，常规多段影片（cd1–cd10）远低于上限 | 引入同级目录精确匹配 SQL 过滤并按分片序号做有界续扫 |
+| **M5-DEFER-2**（原 `M5-D2`） | `POST /DisplayPreferences/{id}` JSON body 传入 `CustomPrefs: null` / `SortOrder: null` 返回 400 | `crates/emby-api/src/routes/display.rs:155-170` | 仅当非标准客户端在 JSON body 显式发送 `CustomPrefs: null` 或 `SortOrder: null` 时触发（已确认 `SortBy: null` 正常兼容） | 无实测客户端阻断证据，待按真实客户端样本决策 API 入口宽容度（持久化层仍严格 Fail-Closed） | 如确需兼容特定客户端，仅在 API 反序列化边界将显式 `null` 归一化为默认值，保持持久化层 Fail-Closed |
+| **M5-DEFER-3**（原 `M5-D3`） | `TasteRecommend` 历史已看种子未重检后期收紧的 `VisibilityPolicy` | `crates/emby-db/src/repo/items/taste.rs:245-269`、`crates/emby-catalog/src/virtual_libraries/rules.rs:137-148` | 仅当管理员事后收紧某用户的标签/分级限制后，其过去已看记录仍间接影响推荐流派权重（最终返回结果集仍严格受当前 `VisibilityPolicy` 过滤，无受限条目直接泄漏） | 无越权数据暴露，给种子聚合叠加全套继承标签/分级过滤需单独评估查询开销 | 如需严格隔离推荐权重，在 `taste.rs` 种子查询内复用当前策略过滤并基准验证性能 |
+| **M5-DEFER-4**（原 `M5-D5`） | 管理员通过他人路径代查详情/收藏时的 `is_admin` 透传口径 | `crates/emby-app/src/browse/items/query/detail.rs:50-75`、`crates/emby-app/src/browse/items/user_data.rs:65-75` | 仅当管理员显式调用 `/Users/{other_user_id}/...` 详情或收藏接口时，沿用已认证管理员身份（`tests/items_test.rs:1449-1458` 显式要求管理员可收藏空合集） | 属已认证高权限管理员视角语义而非越权；列表路径已与 `CanDelete` 解耦 | 保持现有管理员自访问与测试契约，待统一定义「管理员模拟普通用户」只读视角模式后再演进 |
+| **M5-DEFER-5**（原 `M5-D7`） | `http_proxy` 模式下外部榜单目标域名由代理侧解析 | `crates/emby-app/src/external_lists/http.rs`、`crates/emby-app/src/http_client.rs` | 当显式配置 HTTP 代理时，目标域名 DNS 解析委托给代理服务器（应用层仍拦截协议、内嵌凭据与私网 IP 字面量） | `reqwest` 代理架构下挂载公网 DNS 解析器会阻断 `127.0.0.1`/内网代理主机名，属固有部署信任边界 | 运维部署侧须为显式出站代理配置目标网段 ACL（含重定向目标） |
+| **M5-DEFER-6**（原 `M5-D9`） | TMDB 公开片单上游实时删改导致 `item_count` 与实际接收条数漂移时拒绝覆盖旧快照 | `crates/emby-app/src/external_lists/tmdb.rs:151-166,255-273` | 仅当同步分页途中上游 TMDB 片单刚好被作者增删导致页总数漂移时触发单次瞬态错误并保留旧快照 | 刻意 Fail-Closed 保护，严禁用已知残缺快照覆盖有效榜单，下轮定时同步自动收敛 | 保留 Fail-Closed 校验，无需放宽 |

@@ -369,6 +369,7 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
     let base_access = UserAccessContext {
         is_admin: false,
         can_download: true,
+        can_delete: false,
         stream_limited: false,
         visible_library_ids: vec![10, 20],
         parental_rating_limit: None,
@@ -425,16 +426,33 @@ fn show_episodes_cache_key_skips_high_cardinality_filters_and_tracks_all_params(
         show_episodes_cache_key(user_a, 67257, &base_query, true, &base_access).unwrap(),
         base_key
     );
+    // Any item-level visibility restriction must bypass the encoded episode
+    // cache so out-of-band rating/tag updates take effect immediately.
     let mut rated_access = base_access.clone();
     rated_access.parental_rating_limit = Some(8);
-    assert_ne!(
-        show_episodes_cache_key(user_a, 67257, &base_query, false, &rated_access).unwrap(),
-        base_key
-    );
+    assert!(show_episodes_cache_key(user_a, 67257, &base_query, false, &rated_access).is_none());
+
+    let mut tagged_access = base_access.clone();
+    tagged_access.tag_visibility_policy = Some(crate::browse::access::TagVisibilityPolicy {
+        tags: vec!["restricted".into()],
+        inclusive: false,
+    });
+    assert!(show_episodes_cache_key(user_a, 67257, &base_query, false, &tagged_access).is_none());
+
+    let mut unrated_access = base_access.clone();
+    unrated_access.block_unrated = emby_db::repo::BlockedUnratedItems::SERIES;
+    assert!(show_episodes_cache_key(user_a, 67257, &base_query, false, &unrated_access).is_none());
+
     let mut no_download_access = base_access.clone();
     no_download_access.can_download = false;
     assert_ne!(
         show_episodes_cache_key(user_a, 67257, &base_query, false, &no_download_access).unwrap(),
+        base_key
+    );
+    let mut delete_access = base_access.clone();
+    delete_access.can_delete = true;
+    assert_ne!(
+        show_episodes_cache_key(user_a, 67257, &base_query, false, &delete_access).unwrap(),
         base_key
     );
     let mut limited = base_access.clone();

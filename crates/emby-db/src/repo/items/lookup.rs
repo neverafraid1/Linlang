@@ -1440,30 +1440,39 @@ pub async fn playlist_targets(
     Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
 }
 
-/// Policy-aware variant of [`playlist_targets`] that filters expanded TV folder
-/// episodes by library membership and visibility policy BEFORE `DISTINCT ON`
-/// picks one representative per logical episode `content_id`.
+/// Policy-aware variant of [`playlist_targets`] that enforces library scope and
+/// visibility policy on both the requested targets and any expanded TV folder
+/// episodes BEFORE `DISTINCT ON` picks one representative per logical episode
+/// `content_id`. Unauthorized and restricted targets are omitted identically to
+/// nonexistent IDs so callers cannot distinguish between the two.
 pub async fn playlist_targets_with_policy(
     pool: &PgPool,
     ids: &[i64],
     visible_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
 ) -> DbResult<HashMap<i64, PlaylistTarget>> {
-    if ids.is_empty() {
+    if ids.is_empty() || visible_library_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let (normalized_tags, policy_filter) = positional_policy_filter(
+    let (normalized_tags, child_policy_filter) = positional_policy_filter(
         "entity",
         3,
         policy.blocked_tags,
         policy.tag_blocking_mode_inclusive,
         policy.block_unrated,
     );
+    let (_, target_policy_filter) = positional_policy_filter(
+        "media_items",
+        3,
+        policy.blocked_tags,
+        policy.tag_blocking_mode_inclusive,
+        policy.block_unrated,
+    );
     let predicate = format!(
-        "scope.folder_id IN (SELECT id FROM targets) AND entity.library_id = ANY($2) AND {policy_filter}"
+        "scope.folder_id IN (SELECT id FROM targets) AND entity.library_id = ANY($2) AND ({child_policy_filter})"
     );
     let children = episode_groups_sql(&predicate);
-    // arch-guard: allow-raw-sql(Playlist expansion applies visibility policy before DISTINCT ON logical episode selection)
+    // arch-guard: allow-raw-sql(Playlist expansion enforces library/visibility policy on targets and before DISTINCT ON logical episode selection)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
@@ -1471,6 +1480,8 @@ pub async fn playlist_targets_with_policy(
                SELECT version.id, media_items.type, media_items.library_id
                FROM media_versions version JOIN catalog_entries media_items ON media_items.id = version.entity_id
                WHERE version.id = ANY($1)
+                 AND media_items.library_id = ANY($2)
+                 AND ({target_policy_filter})
            ), children AS ({children})
            SELECT t.id, t.library_id,
                   CASE WHEN t.type IN ('Series', 'Season')

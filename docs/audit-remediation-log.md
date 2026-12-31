@@ -179,7 +179,7 @@
 - **预提交自审拦截 3 项阻断 + 4 项细节修复**：① `user_data_key.rs` + `insertion.rs` 同步按 `is_unique_binding` 过滤裸 `Bangumi` 季键防 NFO 重扫 `content_id` 碰撞；② `apply_scraped_if_unchanged` 区分 Step 4 抓图期并发手工识别与真正 `LockData`，防止误删新队列；③ `tvdb.rs` `Movie.characters`/`Series.characters`/`SeasonImageData.artwork` 改 `Option<Vec<_>>` 防 TVDB JSON `null` 反序列化失败；④ `lock_data`/`ordered_providers` 移至 `drop_conflicting_locked_nfo` 后计算、`migration.rs`/`insertion.rs` 传季号、跨剧集 `asset_ids` 隔离父 TVDB ID、补齐 `user_data_decoupling_test.rs` 7 处本地 mock 测试 `AllowLoopbackForTests`。
 - **验证（M4 Wave 2）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 355/355 全过（`emby-db` 136、`emby-metadata` 140、`emby-scraping` 78、`emby-app` 1）；独立临时 PG 19.0 库 4 套集成（`user_data_decoupling_test` / `scrape_governance_test` / `module4_metadata_images_test` / `seaorm_batch3_people_test`）43/43 全过。
 
-### Wave 3：刮削队列治理、取消传播、演员监管运行时与任务级缓存（45 个源码、迁移、测试与文档文件）
+### Wave 3：刮削队列治理、取消传播、演员监管运行时与任务级缓存（提交 `cbe26e7`，45 个源码、迁移、测试与文档文件）
 - **取消传播、队列隔离与侧车路径持久化**（`M4-P1-5` / `M4-NEW-1` / `M4-NEW-6` / `M4-P1-11` / `M4-P1-12` / `M4-P2-12` / `M4-P2-13` / `M4-P2-14` / `M4-P2-16`）：
   - 全链路取消传播：`MetadataProvider::cancel_rx()` 统一暴露 5 大 Provider 取消信号至 `ArtworkDownload::fetch` 与 `refresh_collection_images`（接入 `download_image_with_policy_cancelable` 且不破坏 `user_data_decoupling_test` 入场后锁回报契约），`tmdb.rs` 补齐降级/补全循环取消、`posterizarr.rs` 升级结构化 `Cancelled`、`ws_sync.rs`/`execution.rs` 合并调用方取消与服务停机信号；
   - 新增最小前向迁移 `migrations/pg19/009_scrape_queue_replace_image_paths.sql`（同步 `docs/database/verify.sql`、SeaORM 实体与 443 列 `schema_tests.rs`），跨队列恢复与 `paths.rs` 重命名/拆离持久保留 watcher `replace_local_image_paths`；
@@ -193,3 +193,27 @@
   - 刮削与识别切换窄投影（`SCRAPE_ITEM_FIELDS` / `ROOT_REFRESH_ITEM_FIELDS` / `IDENTIFICATION_FIELDS`），`identify.rs` 500-ID 批量预加载并分阶段（Season→Episode）并发刷新；`catch_up` SQL 下推资格与 `locked_fields` 投影；`ProviderResponseCache` 全新键插入实现 O(1)。
 - **预提交对抗自审拦截 3 项阻断 + 3 项优化修复**：① `ActorEnrichmentRuntime::default()` 持有内部保活发送端并把外部发送端关闭识别为已停机，根除空转自杀与 `JoinHandle` 泄漏；② `TmdbProvider::for_background_enrichment()` 脱离前台 `TaskResponseCache` 并恢复 24h 共享缓存，防止后台演员查询驱逐整季 JSON 或钉死 16 MiB 任务缓存；③ `local_artwork.rs` 将非跳过 I/O 错误统一包装为 `MetadataError::IoError`，确保 FUSE/CD2 `TimedOut` 走瞬态重试而非误删队列；④ 同步修复行锁下读取 `source_trusted_bindings`、catch-up 队列 `observed_type` 对齐、`identify.rs` 切 `IDENTIFICATION_FIELDS`；登记 M4 延后项至 [deferred-edge-cases.md](deferred-edge-cases.md)。
 - **验证（M4 Wave 3）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`python3 -m unittest` 152/152、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 517/517 全过（`emby-db` 142、`emby-metadata` 154、`emby-scraping` 88、`emby-app` 133）；独立临时 PG 19.0 库 `docs/database/verify.sql` + `target_schema_roundtrip`（443 列，`001..009` 幂等重放）1/1 + 5 套集成（`scrape_governance_test` 8、`module4_metadata_images_test` 6、`seaorm_foundation_test` 12、`user_data_decoupling_test` 24、`posterizarr_test` 4）54/54 全过。
+
+---
+
+## 七、M5：浏览、发现、合集、播放列表、虚拟库与外部榜单
+
+经 3 路专职审查 + 2 路 Skeptic + Codex 6.3 Astra Ultra 交叉复审（0 证伪，补采纳 4 项 `M5-NEW-1..4` 并严格保留 Option B 语义），分 2 波实施：
+
+### Wave 1：直链/浏览/播放列表鉴权、外部榜单出站安全与本地化、持久化完整性与智能合集（64 个源码、迁移、测试与文档文件）
+- **浏览与播放列表鉴权、缓存边界、分页上限与能力裁剪**（`M5-P1-1` / `M5-NEW-2` / `M5-P1-7` / `M5-NEW-4` / `M5-P2-13` / `M5-P1-2` / `M5-P1-4` / `M5-P1-5` / `M5-P2-3` / `M5-OPT-3` / `M5-P2-6`）：
+  - `AdditionalParts` 解析目标 `user_id` 并统一走 `finalize_rows`（严格保持 Option B：`SimultaneousStreamLimit > 0` 脱敏 STRM，保留 `collapse_media_versions: false` 与多段排序）；`get_similar_items` 人员回退改用已解析 `user_id`；
+  - `show_episodes_cache_key` 对受限条目级策略旁路 60s 编码缓存（保留无限制剧集页缓存契约），并纳入 `access.can_delete`；
+  - 播放列表目标解析在 `targets` CTE 内联施加可见库与内容策略并统一返回隐蔽 404（消除 ID 存在性预言机）；`ordered_version_keys_orm` 在行锁后校验去重覆盖完整性（保留合法重复项）；拒绝 `Uuid::nil()` 所有者（400）并将不存在用户及并发删用户 `23503` 统一映射为 404；
+  - `next_up_candidates.sql` / `next_up_series.sql` 增加命中部分索引 `idx_user_item_data_played` 的已播排除，保留 `MATERIALIZED` 计划与多集重叠优先级；
+  - `/Items/Latest` 改为显式分组/非分组矩阵（保留 `tvshows + Movie + group_items=true => Series` 契约）；为 7 处浏览/发现接口补齐 handler 层安全上限（不修改 `effective_item_query_limit(None)`）；`/Persons` 统一支持 `SortBy=DateCreated` 并恢复省略 `Limit` 时的 `person_directory_page` 单飞合并；`UserAccessContext` 暴露 `can_delete` 经 `apply_viewer_capabilities` 统一裁剪媒体/祖先/`/Trailers` 的 `CanDelete` / `CanDownload`（保留合集/播放列表所有权语义）。
+- **外部榜单出站安全、原子代理快照、本地化迁移 `010`、故障分类与放宽重刷**（`M5-P1-10` / `M5-NEW-1` / `M5-P2-17` / `M5-P1-11` / `M5-P2-16` / `M5-D8` / `M5-OPT-8` / `M5-P2-18` / `M5-P1-9` / `M5-D10`）：
+  - `HttpClientSnapshot` 原子携带 `(client, has_proxy, proxy_url)`，直连模式挂载 `.no_proxy()` + 复用 `emby_core::outbound::is_public_ip` 的连接期 DNS 校验器，代理模式不挂公网解析器而保持逐跳与 TMDB 源钉住校验；移除生产 `trakt_api_base` 回环绕过并迁移集成测试至代理桩；全链路凭据脱敏并保留 `AppError` 状态码；
+  - 新增前向迁移 `migrations/pg19/010_external_list_item_enriched_language.sql`（同步 `verify.sql`、SeaORM 实体与 444 列 `schema_tests.rs`），仅在 TMDB 富化实际成功提供本地化字段时记录 `enriched_language`，修复 Trakt/MDBList 二次同步把中文覆写回英文并支持语言切换重富化（保持 `xmin` 幂等）；
+  - 区分瞬态/永久失败（富化 401/403/SSRF 立即熔断、连续 3 次瞬态熔断、支持 `cancel_rx` 协作取消），永久错误以 `[永久错误] ` 暂停定时自动重试并在配置/凭据/代理真实变更时跨重启清除；放宽 `collection_type`/`max_items` 保留旧快照即时本地重匹配且仅在启用自动刷新时标记待刷；强制 `PinnedItemIds` 仅允许 `Movie`/`Series`；外部榜单不可逆发布纳入 `jobs.run_owned`；`provider_from_str`/`output_mode_from_str` 改为 Fail-Closed。
+- **显示偏好 Fail-Closed、智能合集所有权与批量删除/元数据清空**（`M5-P1-3` / `M5-P1-8` / `M5-P1-9` / `M5-OPT-4` / `M5-P2-8` / `M5-P2-9` / `M5-D6`）：
+  - `DisplayPreferences` 在读写及行锁更新内严格校验容器 JSON 对象（保持 `TypedSettings` 缺失 `None` 与 `Some(Value::Null)` 语义及 `xmin` 不变），在双写路径施加 64 条目 / 128 键 / 256B-4096B / 64 KiB 聚合上限且校验失败原子不改原对象；
+  - 智能合集编辑前一次获取 `lock_and_load`，解耦规则 `updated_at` 与同步 `last_synced_at`（保留跨进程陈旧发布冲突校验），不可逆变更纳入 `jobs.run_owned`，扫描后置按受影响物理库剪枝并批末单次受管失效；
+  - `POST /Items/Delete` 校验 JSON 形态并支持多 ID 全量去重/父子级联预检后再执行删除；`POST /Items/{id}` 支持可空标量字段显式清空（重算 `search_text`/`pinyin_sort_name`，保持列表/对象 `null`=忽略）并切单调 `NEXT_MODIFIED`；`update_manual_metadata` 在行锁下拒绝修改 `smart`/`external` 托管合集。
+- **预提交对抗自审拦截 6 项阻断与优化修复**：① `save_collection` 转换采纳合集按 `(min_id, max_id)` 严升序加锁根除 AB-BA 死锁；② `BatchInvalidationGuard` 升级 `SeqCst` Dekker 原子交接并为定时任务 `refresh_all_smart_collections` 接入 `jobs.run_owned` 防取消丢缓存失效；③ `ExternalListValidatingDnsResolver` 将 `lookup_host` 瞬态 DNS 错误与 `HostUnreachable`/`NetworkUnreachable` 归类为 `Transient` 防单次 DNS 抖动永久停刷；④ `configuration.rs` 仅在归一化 `http_proxy`/`tmdb_api_key` 实际变更时清除永久失败标记并记录 DB 告警，将内存失败凭据记录移入 `run_owned` 提交后并限制上限；⑤ 禁用/手动外部榜单放宽不置 `pending`；⑥ 同步修正 `http_sql.rs` 缺失本地文件 `live.m3u8`/`main.m3u8` 对齐 M2 404 契约与 `seaorm_batch2_curation_test.rs` 托管合集拒改断言。
+- **验证（M5 Wave 1）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 1,265/1,265 全过（`emby-db` 149、`emby-catalog` 79、`emby-app` 740、`emby-api` 297）；独立临时 PG 19.0 库 `docs/database/verify.sql` + `target_schema_roundtrip`（444 列，`001..010` 幂等重放）1/1 + 12 套集成（`access_policy_test` 7、`external_lists_test` 9、`virtual_libraries_test` 9、`seaorm_batch2_curation_test` 1、`seaorm_batch2_test` 6、`system_test` 13、`high_value_contracts_test` 6、`search_and_index_regression_test` 13、`items_test` 34、`library_test` 29、`storage_cache_hardening_test` 4、`seaorm_batch3_lookup_hierarchy_test` 2）133/133 全过。

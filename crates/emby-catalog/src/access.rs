@@ -98,6 +98,7 @@ pub struct TagVisibilityPolicy {
 pub struct UserAccessContext {
     pub is_admin: bool,
     pub can_download: bool,
+    pub can_delete: bool,
     pub stream_limited: bool,
     pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
@@ -111,6 +112,7 @@ impl UserAccessContext {
             let ctx = Self {
                 is_admin: false,
                 can_download: true,
+                can_delete: false,
                 stream_limited: false,
                 visible_library_ids: snapshot.visible_library_ids.to_vec(),
                 parental_rating_limit: None,
@@ -122,6 +124,7 @@ impl UserAccessContext {
         let ctx = Self {
             is_admin: policy.is_administrator,
             can_download: policy.allows("EnableContentDownloading"),
+            can_delete: policy.allows("EnableContentDeletion"),
             stream_limited: policy.simultaneous_stream_limit > 0,
             visible_library_ids: snapshot.visible_library_ids.to_vec(),
             parental_rating_limit: policy.effective_parental_rating_limit(),
@@ -776,6 +779,7 @@ mod tests {
         let base = UserAccessContext {
             is_admin: false,
             can_download: true,
+            can_delete: false,
             stream_limited: false,
             visible_library_ids: vec![10, 20],
             parental_rating_limit: Some(7), // PG-13
@@ -1031,5 +1035,41 @@ mod tests {
         let (cached_ctx, _) = UserAccessContext::from_snapshot(&cached);
         assert_eq!(cached_ctx.visible_library_ids, vec![20]);
         assert_eq!(cached_ctx.policy_tags(), Some(&["fresh".to_string()][..]));
+    }
+
+    #[test]
+    fn user_access_context_derives_can_delete_from_content_deletion_policy() {
+        let unbound = UserAccessSnapshot {
+            policy: None,
+            visible_library_ids: vec![10].into(),
+        };
+        let (unbound_ctx, _) = UserAccessContext::from_snapshot(&unbound);
+        assert!(!unbound_ctx.can_delete);
+        assert!(unbound_ctx.can_download);
+
+        for (policy_json, expected_delete) in [
+            (json!({}), false),
+            (json!({"IsAdministrator": true}), false),
+            (
+                json!({"IsAdministrator": true, "EnableContentDeletion": true}),
+                true,
+            ),
+            (
+                json!({"IsAdministrator": false, "EnableContentDeletion": true}),
+                true,
+            ),
+            (
+                json!({"IsAdministrator": false, "EnableContentDeletion": false}),
+                false,
+            ),
+        ] {
+            let parsed = Arc::new(ParsedUserPolicy::parse(&policy_json).unwrap());
+            let snapshot = UserAccessSnapshot {
+                policy: Some(parsed),
+                visible_library_ids: vec![10].into(),
+            };
+            let (ctx, _) = UserAccessContext::from_snapshot(&snapshot);
+            assert_eq!(ctx.can_delete, expected_delete, "{policy_json}");
+        }
     }
 }

@@ -44,6 +44,7 @@ fn entry(position: i32, tmdb: &str) -> lists::UpsertExternalListItem {
         poster_url: None,
         backdrop_url: None,
         genres: json!([]),
+        enriched_language: None,
     }
 }
 
@@ -252,28 +253,50 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     );
     let target_cover = add_cover(&pool, target).await;
     let target_tmdb = unique_tmdb_id().to_string();
-    collections::update_manual_metadata(
-        &pool,
-        target,
-        None,
-        None,
-        false,
-        Some(&json!({"Tmdb":target_tmdb})),
-        None,
-    )
-    .await
-    .unwrap();
+    // External-managed collections must reject generic manual metadata edits.
+    assert!(matches!(
+        collections::update_manual_metadata(
+            &pool,
+            target,
+            None,
+            None,
+            false,
+            Some(&json!({"Tmdb":target_tmdb})),
+            None,
+        )
+        .await,
+        Err(emby_db::DbError::Conflict(_))
+    ));
+    // Verify manual collection metadata update + unchanged-write xmin idempotence.
+    let manual_collection =
+        collections::insert_with_items(&pool, &format!("{name}-manual"), None, &[v2], false)
+            .await
+            .unwrap();
+    let manual_tmdb = unique_tmdb_id().to_string();
+    assert!(
+        collections::update_manual_metadata(
+            &pool,
+            manual_collection,
+            None,
+            None,
+            false,
+            Some(&json!({"Tmdb":manual_tmdb})),
+            None,
+        )
+        .await
+        .unwrap()
+    );
     let version = || {
         sqlx::query_scalar::<_, String>("SELECT xmin::text FROM collections WHERE id = $1")
-            .bind(target)
+            .bind(manual_collection)
             .fetch_one(&pool)
     };
     let before = version().await.unwrap();
-    for provider_ids in [None, Some(json!({"Tmdb":target_tmdb}))] {
+    for provider_ids in [None, Some(json!({"Tmdb":manual_tmdb}))] {
         assert!(
             !collections::update_manual_metadata(
                 &pool,
-                target,
+                manual_collection,
                 None,
                 None,
                 false,
@@ -285,6 +308,12 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         );
         assert_eq!(version().await.unwrap(), before);
     }
+    collections::delete(&pool, manual_collection).await.unwrap();
+    assert!(
+        collections::identify_unlocked(&pool, target, &json!({"Tmdb":target_tmdb}))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         collections::upsert_tmdb_collection(&pool, &target_tmdb, "Ignored", None, &[v2])
             .await

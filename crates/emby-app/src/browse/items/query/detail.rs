@@ -173,7 +173,7 @@ pub async fn get_user_item(
                             sibling_version_ids: shared.sibling_version_ids.clone(),
                         };
                         let mut dto = shared.dto.clone();
-                        access.apply_stream_limit(std::slice::from_mut(&mut dto));
+                        access.apply_viewer_capabilities(std::slice::from_mut(&mut dto));
                         attach_user_data_for_content_id(
                             pool,
                             &mut dto,
@@ -217,7 +217,7 @@ pub async fn get_user_item(
                     entity_id,
                     sibling_version_ids: collect_sibling_version_ids(item_id, &dto),
                 };
-                access.apply_stream_limit(std::slice::from_mut(&mut dto));
+                access.apply_viewer_capabilities(std::slice::from_mut(&mut dto));
                 attach_tv_folder_metadata(
                     pool,
                     detail.media_cache,

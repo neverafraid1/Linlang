@@ -1,5 +1,7 @@
 use super::*;
 
+const RESUME_MAX_LIMIT: i64 = 1_000;
+
 pub async fn get_resume_items(
     state: Browse,
     auth: AuthenticatedUser,
@@ -8,7 +10,10 @@ pub async fn get_resume_items(
 ) -> AppResult<Value> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let start = q.start_index.unwrap_or(0).max(0);
-    let take = q.limit.unwrap_or(i64::MAX).max(0);
+    let take = q
+        .limit
+        .unwrap_or(RESUME_MAX_LIMIT)
+        .clamp(0, RESUME_MAX_LIMIT);
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let mut include_types: Vec<String> = csv_values(q.include_item_types.as_deref())
         .into_iter()

@@ -5,12 +5,12 @@ use crate::{
     presentation::{emby_date, stable_tag},
     projection::{ItemProjection, media_fields_for, project_item_dto_with_image_options},
     tv_metadata::attach_tv_folder_metadata_for_projection,
-    user_data::{apply_download_capability, default_user_data_with_favorite},
+    user_data::default_user_data_with_favorite,
 };
 use emby_db::{DbError, DbResult, repo::playlists};
 use emby_dto::base_item::BaseItemDto;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub struct Playlist<'a> {
@@ -56,6 +56,12 @@ impl<'a> ListActor<'a> {
             return Err(ListAccessError::Forbidden(
                 "Cannot create another user's playlist",
             ));
+        }
+        if user_id.is_nil() {
+            return Err(DbError::ValidationError("UserId is required".into()).into());
+        }
+        if !emby_db::repo::users::exists(self.service.db, user_id).await? {
+            return Err(DbError::NotFound(format!("User {user_id} not found")).into());
         }
         let expanded = expand_playlist_item_ids(self.service, self.user_id, ids).await?;
         let created =
@@ -178,8 +184,7 @@ impl Playlist<'_> {
             .into_iter()
             .filter_map(|entry| {
                 rows_by_id.get(&entry.item_id).cloned().map(|row| {
-                    let mut dto = access.item_dto(row, server_id);
-                    apply_download_capability(&mut dto, access.can_download);
+                    let dto = access.item_dto(row, server_id);
                     (entry.entry_id.to_string(), dto)
                 })
             })
@@ -233,9 +238,10 @@ async fn expand_playlist_item_ids(
         return Ok(Vec::new());
     }
 
-    // Load access first so TV folder expansion filters logical episode copies
-    // by visibility policy BEFORE DISTINCT ON selects a representative, and so
-    // an inaccessible earlier copy can never shadow a visible copy.
+    // Load access first so both requested targets and expanded TV folder
+    // episodes are filtered by visible libraries and visibility policy inside
+    // one query, making unauthorized/restricted targets indistinguishable from
+    // missing IDs.
     let access = UserAccessContext::load(service, user_id).await?;
     let rows_by_id = emby_db::repo::items::playlist_targets_with_policy(
         service.db,
@@ -244,25 +250,12 @@ async fn expand_playlist_item_ids(
         access.visibility_policy(),
     )
     .await?;
-    if rows_by_id.is_empty() {
-        return Ok(Vec::new());
-    }
-    let visible_libraries: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let mut expanded = Vec::with_capacity(item_ids.len());
     for item_id in item_ids {
         let Some(item) = rows_by_id.get(item_id) else {
-            continue;
+            return Err(DbError::NotFound("Item not found".into()));
         };
-        if !visible_libraries.contains(&item.library_id) {
-            return Err(DbError::NotFound(format!("Item {item_id} not found")));
-        }
         expanded.extend_from_slice(&item.item_ids);
-    }
-    if access.visibility_policy().is_restricted() {
-        let mut checked: Vec<_> = rows_by_id.keys().copied().collect();
-        checked.sort_unstable();
-        checked.dedup();
-        crate::access::require_items_access_with_context(service.db, &access, &checked).await?;
     }
     Ok(expanded)
 }
@@ -425,6 +418,23 @@ mod tests {
                 .create_playlist("denied", Uuid::new_v4(), None, &[])
                 .await,
             Err(ListAccessError::Forbidden(_))
+        ));
+        assert!(matches!(
+            actor
+                .create_playlist("denied-nil", Uuid::nil(), None, &[])
+                .await,
+            Err(ListAccessError::Forbidden(_))
+        ));
+        let unbound_admin = ListActor {
+            user_id: Uuid::nil(),
+            is_admin: true,
+            ..actor
+        };
+        assert!(matches!(
+            unbound_admin
+                .create_playlist("unbound-nil", Uuid::nil(), None, &[])
+                .await,
+            Err(ListAccessError::Database(DbError::ValidationError(_)))
         ));
         let playlist = Playlist { actor, id: 12 };
         assert_eq!(playlist.addition_info(&[]).await.unwrap(), (0, false));

@@ -88,36 +88,108 @@ pub(super) async fn bulk_delete_items(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn parse_bulk_delete_ids(query_ids: Option<&str>, body: &[u8]) -> ApiResult<Vec<i64>> {
+    if body.is_empty() {
+        return csv_media_ids(query_ids).map_err(Into::into);
+    }
+    let body: Value = serde_json::from_slice(body)
+        .map_err(|_| ApiError::ValidationError("Invalid delete request body".into()))?;
+    let obj = body.as_object().ok_or_else(|| {
+        ApiError::ValidationError("Delete request body must be a JSON object".into())
+    })?;
+    if obj.is_empty() {
+        let ids = csv_media_ids(query_ids)?;
+        if ids.is_empty() {
+            return Err(ApiError::ValidationError(
+                "Delete request must specify Ids".into(),
+            ));
+        }
+        return Ok(ids);
+    }
+    let Some(ids_value) = obj.get("Ids") else {
+        return Err(ApiError::ValidationError(
+            "Delete request body must contain an Ids array".into(),
+        ));
+    };
+    let ids = ids_value
+        .as_array()
+        .ok_or_else(|| ApiError::ValidationError("Delete request Ids must be an array".into()))?;
+    ids.iter()
+        .map(|value| match value {
+            Value::String(id) => parse_media_id(id)
+                .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {id}"))),
+            Value::Number(n) => n
+                .as_i64()
+                .filter(|id| *id > 3)
+                .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {n}"))),
+            _ => Err(ApiError::ValidationError(
+                "Item ID must be a string or integer".into(),
+            )),
+        })
+        .collect()
+}
+
 pub(super) async fn bulk_delete_items_post(
     State(deletion): State<ContentDeletion>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(query): Query<BulkMediaIdsQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let ids = if body.is_empty() {
-        csv_media_ids(query.ids.as_deref())?
-    } else {
-        let body: Value = serde_json::from_slice(&body)
-            .map_err(|_| ApiError::ValidationError("Invalid delete request body".into()))?;
-        body.get("Ids")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|value| match value {
-                Value::String(id) => parse_media_id(id)
-                    .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {id}"))),
-                Value::Number(n) => n
-                    .as_i64()
-                    .filter(|id| *id > 3)
-                    .ok_or_else(|| ApiError::ValidationError(format!("Invalid item ID: {n}"))),
-                _ => Err(ApiError::ValidationError(
-                    "Item ID must be a string or integer".into(),
-                )),
-            })
-            .collect::<ApiResult<Vec<_>>>()?
-    };
+    let ids = parse_bulk_delete_ids(query.ids.as_deref(), &body)?;
     deletion
         .delete_items(auth.user_id, auth.is_admin, &ids)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_delete_post_validates_json_shape_and_query_fallback() {
+        assert_eq!(parse_bulk_delete_ids(Some("10,11"), b"").unwrap(), [10, 11]);
+        assert_eq!(parse_bulk_delete_ids(None, b"").unwrap(), Vec::<i64>::new());
+        assert_eq!(
+            parse_bulk_delete_ids(Some("10,11"), b"{}").unwrap(),
+            [10, 11]
+        );
+        assert_eq!(
+            parse_bulk_delete_ids(None, br#"{"Ids":[10,"11"]}"#).unwrap(),
+            [10, 11]
+        );
+        assert_eq!(
+            parse_bulk_delete_ids(None, br#"{"Ids":[]}"#).unwrap(),
+            Vec::<i64>::new()
+        );
+
+        for (query, body) in [
+            (None, &b"{}"[..]),
+            (Some(""), &b"{}"[..]),
+            (Some("bad"), &b"{}"[..]),
+            (Some("10"), &b"[]"[..]),
+            (Some("10"), &b"null"[..]),
+            (Some("10"), &b"123"[..]),
+            (Some("10"), &br#"{"Other":[10]}"#[..]),
+            (Some("10"), &br#"{"Ids":null}"#[..]),
+            (Some("10"), &br#"{"Ids":"10"}"#[..]),
+            (Some("10"), &br#"{"Ids":10}"#[..]),
+            (Some("10"), &br#"{"Ids":{}}"#[..]),
+            (None, &br#"{"Ids":[null]}"#[..]),
+            (None, &br#"{"Ids":[true]}"#[..]),
+            (None, &br#"{"Ids":["bad"]}"#[..]),
+            (None, &br#"{"Ids":[0]}"#[..]),
+            (None, &br#"{"Ids":[3]}"#[..]),
+            (None, &br#"{"Ids":[1.5]}"#[..]),
+            (None, &b"{broken"[..]),
+        ] {
+            let err = parse_bulk_delete_ids(query, body)
+                .expect_err("invalid bulk delete payload must fail validation");
+            assert!(
+                matches!(err, ApiError::ValidationError(_)),
+                "query={query:?} body={} err={err:?}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 }

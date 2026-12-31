@@ -251,58 +251,38 @@ pub(super) async fn resolve_trakt_credentials(
     })
 }
 
-fn is_loopback_base_url(api_base: &str) -> bool {
-    reqwest::Url::parse(api_base)
-        .ok()
-        .and_then(|url| {
-            url.host_str()
-                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
-        })
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"))
-}
-
-async fn trakt_http_client(
-    default_client: &reqwest::Client,
-    api_base: &str,
-    has_proxy: bool,
-) -> AppResult<reqwest::Client> {
-    if is_loopback_base_url(api_base) {
-        return reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("Linlang/1.0")
-            .build()
-            .map_err(|err| AppError::InternalError(format!("Failed to build HTTP client: {err}")));
-    }
+pub(super) fn validate_trakt_api_base(api_base: &str) -> AppResult<reqwest::Url> {
     let parsed_base = reqwest::Url::parse(api_base)
         .map_err(|_| AppError::ValidationError("Trakt API 地址格式无效".into()))?;
-    validate_outbound_url(&parsed_base, has_proxy).await?;
-    Ok(default_client.clone())
+    let _ = validate_outbound_url_syntax(&parsed_base).map_err(AppError::ValidationError)?;
+    Ok(parsed_base)
 }
 
 async fn send_trakt_list_get(
     client: &reqwest::Client,
     url: &str,
     client_id: &str,
-) -> AppResult<reqwest::Response> {
-    client
-        .get(url)
+    secrets: &[&str],
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<reqwest::Response, SyncStepError> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(
+            "Trakt 榜单请求地址格式无效".into(),
+        )))
+    })?;
+    let _ = validate_outbound_url_syntax(&parsed).map_err(|msg| {
+        SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
+    })?;
+    let req = client
+        .get(parsed)
         .header("trakt-api-version", "2")
         .header("trakt-api-key", client_id)
         .header("User-Agent", "Linlang/1.0")
-        .header("Content-Type", "application/json")
-        .send()
-        .await
-        .map_err(|err| {
-            let is_timeout = err.is_timeout();
-            let msg = redact_error_secrets(&err.without_url().to_string(), &[client_id]);
-            if is_timeout {
-                AppError::GatewayTimeout(format!("Trakt 榜单请求超时: {msg}"))
-            } else {
-                AppError::BadGateway(format!("Trakt 榜单请求失败: {msg}"))
-            }
-        })
+        .header("Content-Type", "application/json");
+    let Some(sent) = until_cancelled(cancel_rx, req.send()).await else {
+        return Err(SyncStepError::Cancelled);
+    };
+    sent.map_err(|err| SyncStepError::Failed(classify_http_error("Trakt 榜单", err, secrets)))
 }
 
 fn trakt_page_header(
@@ -317,7 +297,9 @@ fn trakt_page_header(
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
                 .ok_or_else(|| {
-                    SyncStepError::Failed(AppError::BadGateway(format!("Trakt 榜单 {key} 无效")))
+                    SyncStepError::Failed(SyncFailure::permanent(AppError::BadGateway(format!(
+                        "Trakt 榜单 {key} 无效"
+                    ))))
                 })
         })
         .transpose()
@@ -422,21 +404,51 @@ fn parse_trakt_media_object(
         poster_url: None,
         backdrop_url: None,
         genres: parse_genres_from_object(media_obj),
+        enriched_language: None,
     })
 }
 
-pub fn parse_trakt_list_page(
+enum TraktParseError {
+    UpstreamError(String),
+    InvalidSchema(String),
+}
+
+impl TraktParseError {
+    fn into_string(self) -> String {
+        match self {
+            Self::UpstreamError(msg) | Self::InvalidSchema(msg) => msg,
+        }
+    }
+
+    fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
+        match self {
+            Self::UpstreamError(msg) => {
+                SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+            Self::InvalidSchema(msg) => {
+                SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
+            }
+        }
+    }
+}
+
+fn parse_trakt_list_page_classified(
     body: &str,
     kind: TraktEndpointKind,
     collection_type: &str,
-) -> Result<(Vec<UpsertExternalListItem>, usize), String> {
-    let root: Value =
-        serde_json::from_str(body).map_err(|err| format!("Trakt 榜单 JSON 解析失败: {err}"))?;
+) -> Result<(Vec<UpsertExternalListItem>, usize), TraktParseError> {
+    let root: Value = serde_json::from_str(body).map_err(|err| {
+        TraktParseError::InvalidSchema(format!("Trakt 榜单 JSON 解析失败: {err}"))
+    })?;
     let Some(arr) = root.as_array() else {
         if let Some(err_msg) = root.get("error").and_then(Value::as_str) {
-            return Err(format!("Trakt 返回错误: {err_msg}"));
+            return Err(TraktParseError::UpstreamError(format!(
+                "Trakt 返回错误: {err_msg}"
+            )));
         }
-        return Err("Trakt 榜单 JSON 顶层结构不是数组".into());
+        return Err(TraktParseError::InvalidSchema(
+            "Trakt 榜单 JSON 顶层结构不是数组".into(),
+        ));
     };
     let raw_count = arr.len();
     let mut parsed = Vec::with_capacity(raw_count);
@@ -452,12 +464,23 @@ pub fn parse_trakt_list_page(
         }
         let item = extract_trakt_media_object(elem, kind)
             .and_then(|(media_type, obj)| parse_trakt_media_object(media_type, obj))
-            .ok_or_else(|| format!("Trakt 榜单第 {} 条记录无效", index + 1))?;
+            .ok_or_else(|| {
+                TraktParseError::InvalidSchema(format!("Trakt 榜单第 {} 条记录无效", index + 1))
+            })?;
         if matches_collection_type(&item.media_type, collection_type) {
             parsed.push(item);
         }
     }
     Ok((parsed, raw_count))
+}
+
+pub fn parse_trakt_list_page(
+    body: &str,
+    kind: TraktEndpointKind,
+    collection_type: &str,
+) -> Result<(Vec<UpsertExternalListItem>, usize), String> {
+    parse_trakt_list_page_classified(body, kind, collection_type)
+        .map_err(TraktParseError::into_string)
 }
 
 #[cfg(test)]
@@ -475,20 +498,20 @@ pub(super) fn parse_trakt_list_json(
 
 pub(super) async fn fetch_trakt_list_items(
     creds: &TraktRuntimeCredentials,
-    default_client: &reqwest::Client,
+    http: &HttpClientSnapshot,
     list: &ExternalListRow,
-    has_proxy: bool,
+    secrets: &[&str],
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<Vec<UpsertExternalListItem>, SyncStepError> {
     let (_, canonical_id) = normalize_trakt_list_source(&list.source_url, &list.source_list_id)
-        .map_err(AppError::ValidationError)
-        .map_err(SyncStepError::Failed)?;
-    validate_trakt_chart_collection_type(&canonical_id, &list.collection_type)
-        .map_err(AppError::ValidationError)
-        .map_err(SyncStepError::Failed)?;
-    let trakt_client = trakt_http_client(default_client, &creds.api_base, has_proxy)
-        .await
-        .map_err(SyncStepError::Failed)?;
+        .map_err(|msg| {
+            SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
+        })?;
+    validate_trakt_chart_collection_type(&canonical_id, &list.collection_type).map_err(|msg| {
+        SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
+    })?;
+    let _ = validate_trakt_api_base(&creds.api_base)
+        .map_err(|err| SyncStepError::Failed(SyncFailure::permanent(err)))?;
 
     let mut collector = DedupItemCollector::new(list.max_items);
     let mut total_pages = None;
@@ -502,50 +525,57 @@ pub(super) async fn fetch_trakt_list_items(
             page,
             TRAKT_PAGE_LIMIT,
         )
-        .map_err(AppError::ValidationError)
-        .map_err(SyncStepError::Failed)?;
-        let response = send_trakt_list_get(&trakt_client, &endpoint, &creds.client_id)
-            .await
-            .map_err(SyncStepError::Failed)?;
+        .map_err(|msg| {
+            SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
+        })?;
+        let response = send_trakt_list_get(
+            &http.client,
+            &endpoint,
+            &creds.client_id,
+            secrets,
+            cancel_rx,
+        )
+        .await?;
         let status = response.status();
         if !status.is_success() {
-            let err = match status {
+            let custom = match status {
                 reqwest::StatusCode::NOT_FOUND => {
-                    AppError::BadGateway("Trakt 榜单不存在或未公开（HTTP 404）".into())
+                    Some("Trakt 榜单不存在或未公开（HTTP 404）".into())
                 }
                 reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                    AppError::BadGateway("Trakt API 触发限流（HTTP 429），请稍后重试".into())
+                    Some("Trakt API 触发限流（HTTP 429），请稍后重试".into())
                 }
-                _ => AppError::BadGateway(format!(
-                    "Trakt 榜单返回异常状态码（HTTP {}）",
-                    status.as_u16()
-                )),
+                _ => None,
             };
-            return Err(SyncStepError::Failed(err));
+            return Err(SyncStepError::Failed(classify_http_status(
+                "Trakt 榜单",
+                status,
+                custom,
+            )));
         }
         let headers = response.headers();
         if trakt_page_header(headers, "x-pagination-page")?.is_some_and(|n| n != page) {
-            return Err(SyncStepError::Failed(AppError::BadGateway(format!(
-                "Trakt 榜单响应与请求的第 {page} 页不符"
-            ))));
+            return Err(SyncStepError::Failed(SyncFailure::transient(
+                AppError::BadGateway(format!("Trakt 榜单响应与请求的第 {page} 页不符")),
+            )));
         }
         if let Some(pages) = trakt_page_header(headers, "x-pagination-page-count")? {
             if total_pages.is_some_and(|n| n != pages) {
-                return Err(SyncStepError::Failed(AppError::BadGateway(
-                    "Trakt 榜单总页数在抓取期间发生变化".into(),
+                return Err(SyncStepError::Failed(SyncFailure::transient(
+                    AppError::BadGateway("Trakt 榜单总页数在抓取期间发生变化".into()),
                 )));
             }
             total_pages = Some(pages);
         }
-        let body = read_response_text_limited(response, "Trakt 榜单")
-            .await
-            .map_err(SyncStepError::Failed)?;
-        let (page_items, raw_count) = parse_trakt_list_page(&body, kind, &list.collection_type)
-            .map_err(AppError::BadGateway)
-            .map_err(SyncStepError::Failed)?;
-        let has_next = trakt_has_next_page(page, total_pages, raw_count)
-            .map_err(AppError::BadGateway)
-            .map_err(SyncStepError::Failed)?;
+        let body =
+            read_response_text_limited_cancelable(response, "Trakt 榜单", secrets, cancel_rx)
+                .await?;
+        let (page_items, raw_count) =
+            parse_trakt_list_page_classified(&body, kind, &list.collection_type)
+                .map_err(|err| SyncStepError::Failed(err.into_sync_failure(secrets)))?;
+        let has_next = trakt_has_next_page(page, total_pages, raw_count).map_err(|msg| {
+            SyncStepError::Failed(SyncFailure::transient(AppError::BadGateway(msg)))
+        })?;
         collector.push_all(page_items);
         if collector.is_full() || !has_next {
             break;

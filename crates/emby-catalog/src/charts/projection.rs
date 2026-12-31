@@ -234,6 +234,7 @@ mod tests {
             poster_url: None,
             backdrop_url: None,
             genres: json!(["Sci-Fi", "Action"]),
+            enriched_language: None,
             updated_at: chrono::Utc::now(),
         };
 

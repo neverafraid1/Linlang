@@ -22,6 +22,11 @@ use crate::{
     repo::collections,
 };
 
+const NEXT_UPDATED_AT: &str = "GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')";
+const NEXT_CONFLICT_UPDATED_AT: &str =
+    "GREATEST(clock_timestamp(), smart_collections.updated_at + INTERVAL '1 microsecond')";
+const NEXT_LAST_SYNCED_AT: &str = "GREATEST(clock_timestamp(), COALESCE(last_synced_at + INTERVAL '1 microsecond', clock_timestamp()))";
+
 struct SmartCollectionQueryRow(SmartCollectionRow);
 
 impl FromQueryResult for SmartCollectionQueryRow {
@@ -170,7 +175,7 @@ async fn publish_on(
     let smart = collections::ManagedCollection::Smart;
     match target {
         CollectionDestination::Update(expected) => {
-            lock_current_rule(tx, &expected).await?;
+            let _ = lock_current_rule(tx, &expected).await?;
             collections::update_locked_managed_collection(
                 tx,
                 collection_id,
@@ -200,8 +205,8 @@ async fn publish_on(
             .col_expr(Col::CollectionType, Expr::val(collection_type))
             .col_expr(Col::Config, Expr::val(config.clone()))
             .col_expr(Col::MatchedCount, Expr::val(matched_count))
-            .col_expr(Col::LastSyncedAt, Expr::current_timestamp())
-            .col_expr(Col::UpdatedAt, Expr::current_timestamp())
+            .col_expr(Col::LastSyncedAt, Expr::cust(NEXT_LAST_SYNCED_AT))
+            .col_expr(Col::UpdatedAt, Expr::cust(NEXT_UPDATED_AT))
             .exec(tx)
             .await
             .map_err(orm_err)?;
@@ -305,7 +310,7 @@ async fn upsert_on(
                 Col::MatchedCount,
                 Col::LastSyncedAt,
             ])
-            .value(Col::UpdatedAt, Expr::current_timestamp())
+            .value(Col::UpdatedAt, Expr::cust(NEXT_CONFLICT_UPDATED_AT))
             .to_owned(),
     )
     .exec_without_returning(conn)
@@ -319,7 +324,7 @@ async fn upsert_on(
 async fn lock_current_rule(
     tx: &sea_orm::DatabaseTransaction,
     expected: &SmartCollectionRow,
-) -> DbResult<()> {
+) -> DbResult<smart_collections::Model> {
     let id = expected.collection_id;
     let missing = || crate::DbError::NotFound(format!("Smart collection {id} not found"));
     collections::lock_owner(tx, id).await?.require_global()?;
@@ -330,15 +335,16 @@ async fn lock_current_rule(
         .await
         .map_err(orm_err)?
         .ok_or_else(missing)?;
+    let current_updated: DateTime<Utc> = current.updated_at.into();
     if current.config != expected.config
         || current.collection_type != expected.collection_type
-        || current.updated_at != expected.updated_at
+        || current_updated != expected.updated_at
     {
         return Err(crate::DbError::Conflict(
             "Smart collection changed during operation".into(),
         ));
     }
-    Ok(())
+    Ok(current)
 }
 
 pub async fn refresh_members(
@@ -348,25 +354,37 @@ pub async fn refresh_members(
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let keys = collections::resolve_rule_keys(&tx, ids).await?;
-    lock_current_rule(&tx, expected).await?;
+    let current = lock_current_rule(&tx, expected).await?;
+    let current_last_synced: Option<DateTime<Utc>> = current.last_synced_at.map(Into::into);
+    if current_last_synced != expected.last_synced_at
+        || current.matched_count != expected.matched_count
+    {
+        return Err(crate::DbError::Conflict(
+            "Smart collection synchronization state changed during refresh".into(),
+        ));
+    }
     let id = expected.collection_id;
     let changed = collections::replace_locked_collection_items_orm(&tx, id, &keys).await?;
     let count = i32::try_from(keys.len()).unwrap_or(i32::MAX);
-    SmartCollections::update_many()
-        .filter(Col::CollectionId.eq(id))
-        .col_expr(Col::MatchedCount, Expr::val(count))
-        .col_expr(Col::LastSyncedAt, Expr::current_timestamp())
-        .col_expr(Col::UpdatedAt, Expr::current_timestamp())
-        .exec(&tx)
-        .await
-        .map_err(orm_err)?;
+    // Keep `updated_at` exclusively for rule-definition edits. An unchanged
+    // already-synced rule stays a lightweight no-op so neither `collections`
+    // nor `smart_collections` is rewritten unnecessarily.
+    if changed || current.matched_count != count || current.last_synced_at.is_none() {
+        SmartCollections::update_many()
+            .filter(Col::CollectionId.eq(id))
+            .col_expr(Col::MatchedCount, Expr::val(count))
+            .col_expr(Col::LastSyncedAt, Expr::cust(NEXT_LAST_SYNCED_AT))
+            .exec(&tx)
+            .await
+            .map_err(orm_err)?;
+    }
     tx.commit().await.map_err(orm_err)?;
     Ok(changed)
 }
 
 pub async fn delete(pool: &PgPool, expected: &SmartCollectionRow) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    lock_current_rule(&tx, expected).await?;
+    let _ = lock_current_rule(&tx, expected).await?;
     let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(removed)
@@ -383,7 +401,7 @@ pub async fn convert_to_library(
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let id =
         crate::repo::libraries::insert_on(&tx, name, kind, &serde_json::json!([]), options).await?;
-    lock_current_rule(&tx, expected).await?;
+    let _ = lock_current_rule(&tx, expected).await?;
     let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok((id, removed))

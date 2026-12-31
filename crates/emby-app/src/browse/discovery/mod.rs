@@ -144,6 +144,9 @@ async fn visible_source(
     Ok((access, item))
 }
 
+const SIMILAR_DEFAULT_LIMIT: i64 = 20;
+const SIMILAR_MAX_LIMIT: i64 = 200;
+
 /// GET /Videos/{id}/AdditionalParts — 多段视频兼容入口。
 pub async fn get_video_additional_parts(
     state: Browse,
@@ -151,8 +154,9 @@ pub async fn get_video_additional_parts(
     id: String,
     q: BrowseQuery,
 ) -> AppResult<Value> {
+    let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let (access, item) = visible_source(&state, auth.user_id, uid).await?;
+    let (access, item) = visible_source(&state, user_id, uid).await?;
     let Some(item_path) = item.path.as_deref() else {
         return Ok(empty_items_value());
     };
@@ -190,6 +194,7 @@ pub async fn get_video_additional_parts(
         return Ok(empty_items_value());
     }
 
+    let options = q.list_options(ItemProjection::Browse, false);
     let mut query = ItemQuery {
         library_id: Some(item.library_id),
         item_type: Some(item.r#type.clone()),
@@ -198,12 +203,11 @@ pub async fn get_video_additional_parts(
         sort_order: Some("Ascending".into()),
         limit: Some(100),
         skip_total_count: true,
+        collapse_media_versions: false,
         ..Default::default()
     };
     access.apply_to_item_query(&mut query);
-    query.fields = q
-        .list_options(ItemProjection::Browse, false)
-        .media_fields(Some(&query));
+    query.fields = options.media_fields(Some(&query));
     let result = emby_db::repo::items::query_items(&state.db, &query).await?;
     let mut part_rows = result
         .items
@@ -215,21 +219,10 @@ pub async fn get_video_additional_parts(
         })
         .collect::<Vec<_>>();
     part_rows.sort_by_key(|(part_number, _)| *part_number);
-
-    let items = rows_to_list_dtos_with_server_id(
-        part_rows.into_iter().map(|(_, row)| row).collect(),
-        Some(state.server_id.as_str()),
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-    );
-    let items = project_items_with_image_options(
-        items,
-        ItemProjection::Browse,
-        q.fields.as_deref(),
-        q.enable_images,
-        q.enable_image_types.as_deref(),
-        q.image_type_limit,
-    );
+    let rows = part_rows.into_iter().map(|(_, row)| row).collect();
+    let items = options
+        .finalize_rows(&state, rows, user_id, &[], &access, None)
+        .await?;
     let total = items.len() as i32;
     Ok(json!({
         "Items": items,
@@ -319,7 +312,7 @@ pub async fn get_similar_items(
         // Emby exposes people with stable numeric IDs. Its generic Similar
         // endpoint accepts those IDs and returns an empty result set rather
         // than treating them as malformed media-item IDs.
-        None if find_person_record_for_user(state.catalog_access(), auth.user_id, &id)
+        None if find_person_record_for_user(state.catalog_access(), user_id, &id)
             .await?
             .is_some() =>
         {
@@ -333,7 +326,10 @@ pub async fn get_similar_items(
     };
 
     let (access, item) = visible_source(&state, user_id, uid).await?;
-    let limit = q.limit.unwrap_or(i64::MAX).max(0);
+    let limit = q
+        .limit
+        .unwrap_or(SIMILAR_DEFAULT_LIMIT)
+        .clamp(0, SIMILAR_MAX_LIMIT);
     // The source is checked on every request. Read the projected matches and current user data together.
     let options = q.list_options(ItemProjection::Browse, true);
     let rows = emby_db::repo::items::get_similar_items_with_policy(

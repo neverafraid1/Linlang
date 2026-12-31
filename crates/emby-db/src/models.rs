@@ -506,6 +506,7 @@ pub struct ExternalListItemRow {
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
     pub genres: JsonValue,
+    pub enriched_language: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
 

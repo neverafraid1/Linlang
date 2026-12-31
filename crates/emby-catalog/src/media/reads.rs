@@ -43,13 +43,27 @@ impl From<MediaReadFailure> for DbError {
     }
 }
 
+fn person_directory_flight_key(
+    epoch: u64,
+    scope: &[i64],
+    sort_by_date_created: bool,
+    descending: bool,
+    start: i64,
+    limit: i64,
+    fields: emby_db::repo::people::PersonListFields,
+) -> String {
+    format!("{epoch}:{scope:?}:{sort_by_date_created}:{descending}:{start}:{limit}:{fields:?}")
+}
+
 impl MediaReadCache {
     /// Readers of the same directory page can share one SQL snapshot. Do not
     /// retain the result: profile edits and credits can change between requests.
+    #[allow(clippy::too_many_arguments)]
     pub async fn person_directory_page(
         &self,
         pool: &emby_db::PgPool,
         libraries: &[i64],
+        sort_by_date_created: bool,
         descending: bool,
         start: i64,
         limit: i64,
@@ -60,7 +74,15 @@ impl MediaReadCache {
         scope.dedup();
         let owner = loop {
             let epoch = self.catalog_media_cache_epoch();
-            let key = format!("{epoch}:{scope:?}:{descending}:{start}:{limit}:{fields:?}");
+            let key = person_directory_flight_key(
+                epoch,
+                &scope,
+                sort_by_date_created,
+                descending,
+                start,
+                limit,
+                fields,
+            );
             match self.person_pages.claim(key) {
                 Claim::Load(owner) => break owner,
                 Claim::Wait(wait) => {
@@ -70,10 +92,17 @@ impl MediaReadCache {
                 }
             }
         };
-        let result = emby_db::repo::taxonomy::list_person_page_fast(
-            pool, &scope, descending, start, limit, fields,
-        )
-        .await
+        let result = if sort_by_date_created {
+            emby_db::repo::people::list_person_page_fast_by_date(
+                pool, &scope, descending, start, limit, fields,
+            )
+            .await
+        } else {
+            emby_db::repo::taxonomy::list_person_page_fast(
+                pool, &scope, descending, start, limit, fields,
+            )
+            .await
+        }
         .map(Arc::new);
         owner.publish(result.as_ref().map(Arc::clone).map_err(Into::into));
         result.map(Arc::unwrap_or_clone)
@@ -346,5 +375,15 @@ mod tests {
         assert_eq!(cache.local_item_cache_mut().bytes, 5);
         cache.clear_local();
         assert_eq!(cache.local_item_cache_mut().bytes, 0);
+    }
+
+    #[test]
+    fn person_directory_flight_key_separates_sort_keys_and_directions() {
+        let fields = emby_db::repo::people::PersonListFields::default();
+        let by_name = person_directory_flight_key(1, &[10, 20], false, false, 0, 2_000, fields);
+        let by_date = person_directory_flight_key(1, &[10, 20], true, false, 0, 2_000, fields);
+        let by_date_desc = person_directory_flight_key(1, &[10, 20], true, true, 0, 2_000, fields);
+        assert_ne!(by_name, by_date);
+        assert_ne!(by_date, by_date_desc);
     }
 }

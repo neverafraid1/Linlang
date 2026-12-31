@@ -157,7 +157,6 @@ pub async fn update(state: &LibraryAdmin, uid: i64, body: Value) -> AppResult<()
         Some(MediaResourceKind::MediaVersion) => {
             let mut update = media_fields(&body)?;
             update.name = name.map(str::to_owned);
-            update.overview = overview.map(str::to_owned);
             update.provider_ids = provider_ids.cloned();
             update.replace_provider_ids = provider_ids.is_some();
             update.clear_needs_confirmation_on_provider_change =
@@ -192,6 +191,7 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
         ));
     }
     // Emby sends a list. Clearing it has the same meaning as Tagline: "".
+    // Explicit scalar `Tagline: null` clears the column unless a non-null `Taglines` list supplies a value.
     let tagline =
         field(body, "Tagline")?.or(field::<Vec<String>>(body, "Taglines")?.map(|values| {
             values
@@ -199,6 +199,7 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
                 .find(|s| !s.trim().is_empty())
                 .unwrap_or_default()
         }));
+    let clear_tagline = body.get("Tagline").is_some_and(Value::is_null) && tagline.is_none();
     let raw_official_rating: Option<String> = field(body, "OfficialRating")?;
     let clear_official_rating = body.get("OfficialRating").is_some_and(Value::is_null)
         || raw_official_rating
@@ -211,8 +212,13 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
         .map(str::to_owned);
     Ok(emby_db::repo::items::MediaItemUpdate {
         original_title: field(body, "OriginalTitle")?,
+        clear_original_title: body.get("OriginalTitle").is_some_and(Value::is_null),
         sort_name: field(body, "SortName")?,
+        clear_sort_name: body.get("SortName").is_some_and(Value::is_null),
+        overview: field(body, "Overview")?,
+        clear_overview: body.get("Overview").is_some_and(Value::is_null),
         tagline,
+        clear_tagline,
         production_year: field(body, "ProductionYear")?,
         clear_production_year: body.get("ProductionYear").is_some_and(Value::is_null),
         community_rating,
@@ -220,7 +226,9 @@ fn media_fields(body: &Value) -> AppResult<emby_db::repo::items::MediaItemUpdate
         official_rating,
         clear_official_rating,
         premiere_date: date_field(body, "PremiereDate")?,
+        clear_premiere_date: body.get("PremiereDate").is_some_and(Value::is_null),
         end_date: date_field(body, "EndDate")?,
+        clear_end_date: body.get("EndDate").is_some_and(Value::is_null),
         run_time_ticks: field(body, "RunTimeTicks")?,
         index_number: field(body, "IndexNumber")?,
         index_number_end: field(body, "IndexNumberEnd")?,
@@ -500,6 +508,63 @@ mod tests {
         assert!(!set_end.clear_index_number_end);
 
         assert!(media_fields(&json!({"IndexNumberEnd": "2"})).is_err());
+
+        // Nullable scalar clear semantics: omitted vs explicit null vs set.
+        let omitted_scalars = media_fields(&json!({}))?;
+        assert!(
+            !omitted_scalars.clear_premiere_date
+                && !omitted_scalars.clear_end_date
+                && !omitted_scalars.clear_overview
+                && !omitted_scalars.clear_original_title
+                && !omitted_scalars.clear_sort_name
+                && !omitted_scalars.clear_tagline
+                && !omitted_scalars.clear_official_rating
+        );
+
+        let cleared_scalars = media_fields(&json!({
+            "PremiereDate": null,
+            "EndDate": null,
+            "Overview": null,
+            "OriginalTitle": null,
+            "SortName": null,
+            "Tagline": null,
+            "OfficialRating": null,
+            "Genres": null,
+            "Tags": null,
+            "Studios": null,
+            "People": null,
+            "ProviderIds": null,
+            "LockedFields": null,
+            "ExternalUrls": null,
+            "RemoteTrailers": null
+        }))?;
+        assert!(cleared_scalars.clear_premiere_date && cleared_scalars.premiere_date.is_none());
+        assert!(cleared_scalars.clear_end_date && cleared_scalars.end_date.is_none());
+        assert!(cleared_scalars.clear_overview && cleared_scalars.overview.is_none());
+        assert!(cleared_scalars.clear_original_title && cleared_scalars.original_title.is_none());
+        assert!(cleared_scalars.clear_sort_name && cleared_scalars.sort_name.is_none());
+        assert!(cleared_scalars.clear_tagline && cleared_scalars.tagline.is_none());
+        assert!(cleared_scalars.clear_official_rating && cleared_scalars.official_rating.is_none());
+        // List/object fields keep null = omit/preserve semantics.
+        assert!(cleared_scalars.genres.is_none());
+        assert!(cleared_scalars.tags.is_none());
+        assert!(cleared_scalars.studios.is_none());
+        assert!(cleared_scalars.people.is_none());
+        assert!(cleared_scalars.provider_ids.is_none());
+        assert!(cleared_scalars.locked_fields.is_none());
+        assert!(cleared_scalars.external_urls.is_none());
+        assert!(cleared_scalars.remote_trailers.is_none());
+
+        // Non-null Taglines overrides Tagline: null instead of clearing.
+        let list_tagline = media_fields(&json!({"Tagline": null, "Taglines": ["Keep"]}))?;
+        assert_eq!(list_tagline.tagline.as_deref(), Some("Keep"));
+        assert!(!list_tagline.clear_tagline);
+
+        // Taglines: null alone remains omit/preserve.
+        let null_taglines = media_fields(&json!({"Taglines": null}))?;
+        assert!(null_taglines.tagline.is_none());
+        assert!(!null_taglines.clear_tagline);
+
         Ok(())
     }
 

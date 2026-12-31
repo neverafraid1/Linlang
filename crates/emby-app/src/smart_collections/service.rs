@@ -1,4 +1,6 @@
 //! Rule mutations and materialization share the same owner for HTTP and scheduled work.
+use std::sync::Arc;
+
 use super::sync::{
     evaluate_smart_collection_matched_ids, lock_smart_collection_sync,
     parse_smart_collection_config,
@@ -13,6 +15,7 @@ use emby_core::{
     virtual_library::{VirtualLibraryConfig, VirtualLibraryMode},
 };
 use emby_db::{
+    DbError,
     models::{LibraryRow, SmartCollectionRow},
     repo::{libraries, smart_collections},
 };
@@ -21,6 +24,13 @@ use serde_json::json;
 pub enum RuleTarget {
     VirtualLibrary(LibraryRow),
     SmartCollection(SmartCollectionRow),
+}
+
+/// Owned per-rule synchronization guard acquired before reading a mutable rule
+/// and held through owned publication, invalidation, and disk cleanup.
+pub struct RuleSyncGuard {
+    id: i64,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 pub enum RuleOutput {
@@ -37,7 +47,7 @@ pub struct RuleInput<'a> {
 
 pub enum RuleAction<'a> {
     Save {
-        existing: Option<&'a RuleTarget>,
+        existing: Option<Box<(RuleTarget, RuleSyncGuard)>>,
         output: RuleOutput,
         input: RuleInput<'a>,
     },
@@ -45,8 +55,18 @@ pub enum RuleAction<'a> {
     Sync(i64),
 }
 
-/// Updates use the loaded snapshot to preserve the original output mode and
-/// let the transaction reject a rule changed during evaluation.
+fn is_uncertain_commit_error(error: &DbError) -> bool {
+    !matches!(
+        error,
+        DbError::NotFound(_)
+            | DbError::MissingParent(_)
+            | DbError::Conflict(_)
+            | DbError::ValidationError(_)
+    )
+}
+
+/// Load a virtual library or smart collection snapshot without taking the
+/// per-rule sync lock. Mutable updates must use [`lock_and_load`].
 pub async fn load(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
     if let Some(library) = libraries::get_by_id(&state.db, id).await? {
         if library.virtual_library_config()?.is_none() {
@@ -65,6 +85,17 @@ pub async fn load(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
     Ok(RuleTarget::SmartCollection(row))
 }
 
+/// Acquire the per-rule synchronization guard BEFORE loading the authoritative
+/// rule snapshot so concurrent syncs cannot race between load and save.
+pub async fn lock_and_load(
+    state: &LibraryAdmin,
+    id: i64,
+) -> AppResult<(RuleTarget, RuleSyncGuard)> {
+    let guard = lock_smart_collection_sync(id).await;
+    let target = load(state, id).await?;
+    Ok((target, RuleSyncGuard { id, _guard: guard }))
+}
+
 /// Delete returns the removed snapshot. Sync always reads the current rule
 /// under the same per-collection guard as publication and conversion.
 pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<RuleTarget> {
@@ -74,7 +105,8 @@ pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<
             output,
             input,
         } => {
-            if let Some(RuleTarget::VirtualLibrary(library)) = existing
+            let existing = existing.map(|boxed| *boxed);
+            if let Some((RuleTarget::VirtualLibrary(library), _)) = &existing
                 && library
                     .virtual_library_config()?
                     .is_some_and(|cfg| cfg.mode == VirtualLibraryMode::ExternalList)
@@ -91,40 +123,92 @@ pub async fn execute(state: &LibraryAdmin, action: RuleAction<'_>) -> AppResult<
                 }
             }
         }
-        RuleAction::Delete(id) => {
-            let _guard = lock_smart_collection_sync(id).await;
-            let target = load(state, id).await?;
-            match &target {
-                RuleTarget::VirtualLibrary(_) => {
-                    let deleted = LibraryAdminService::new(&state.db)
-                        .delete(id, LibraryDeleteIntent::VirtualLibrary)
-                        .await?;
-                    state.library_removed(deleted).await;
-                }
-                RuleTarget::SmartCollection(row) => {
-                    let images = smart_collections::delete(&state.db, row).await?;
-                    collection_removed(state, id, &images).await;
-                }
-            }
-            Ok(target)
-        }
-        RuleAction::Sync(id) => {
-            sync_rule(&state.db, &state.media_cache, id, None).await?;
-            reload_collection(&state.db, id).await
-        }
+        RuleAction::Delete(id) => delete_rule(state, id).await,
+        RuleAction::Sync(id) => sync_rule_owned(state, id).await,
     }
 }
-pub(super) async fn sync_rule(
+
+async fn delete_rule(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
+    let (target, guard) = lock_and_load(state, id).await?;
+    let owner = state.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            let _guard = guard;
+            match &target {
+                RuleTarget::VirtualLibrary(_) => {
+                    let deleted = match LibraryAdminService::new(&owner.db)
+                        .delete(id, LibraryDeleteIntent::VirtualLibrary)
+                        .await
+                    {
+                        Ok(deleted) => deleted,
+                        Err(error) => {
+                            if is_uncertain_commit_error(&error) {
+                                owner.media_cache.clear_media_resource_kinds();
+                                owner.invalidate_all_visible_library_ids().await;
+                                owner.indexing.notify_library_watchers();
+                            }
+                            return Err(AppError::from(error));
+                        }
+                    };
+                    owner.library_removed(deleted).await;
+                }
+                RuleTarget::SmartCollection(row) => {
+                    let images = match smart_collections::delete(&owner.db, row).await {
+                        Ok(images) => images,
+                        Err(error) => {
+                            if is_uncertain_commit_error(&error) {
+                                owner.media_cache.invalidate_media_resource_kind(id);
+                                owner.media_cache.invalidate_media_read_cache().await;
+                            }
+                            return Err(AppError::from(error));
+                        }
+                    };
+                    collection_removed(&owner, id, &images).await;
+                }
+            }
+            Ok::<_, AppError>(target)
+        })
+        .await
+}
+
+async fn sync_rule_owned(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
+    let guard = lock_smart_collection_sync(id).await;
+    let current = load_smart_collection_for_sync(&state.db, id).await?;
+    let config = parse_smart_collection_config(&current.config)?;
+    let ordered_version_ids = evaluate_smart_collection_matched_ids(
+        &state.db,
+        current.collection_id,
+        &current.collection_type,
+        &config,
+        None,
+    )
+    .await?;
+    let pool = state.db.clone();
+    let cache = state.media_cache.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            let _guard = guard;
+            match smart_collections::refresh_members(&pool, &current, &ordered_version_ids).await {
+                Ok(true) => cache.invalidate_media_read_cache().await,
+                Ok(false) => {}
+                Err(error) => {
+                    if is_uncertain_commit_error(&error) {
+                        cache.invalidate_media_read_cache().await;
+                    }
+                    return Err(AppError::from(error));
+                }
+            }
+            reload_collection(&pool, id).await
+        })
+        .await
+}
+
+async fn load_smart_collection_for_sync(
     pool: &emby_db::PgPool,
-    cache: &emby_catalog::MediaReadCache,
     id: i64,
-    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
-) -> AppResult<bool> {
-    let Some(_guard) =
-        emby_core::concurrency::until_cancelled(cancel, lock_smart_collection_sync(id)).await
-    else {
-        return Ok(false);
-    };
+) -> AppResult<SmartCollectionRow> {
     let Some(current) = smart_collections::get_by_collection_id(pool, id).await? else {
         if let Some(lib) = libraries::get_by_id(pool, id).await? {
             let message = if lib.virtual_library_config()?.is_some() {
@@ -138,68 +222,88 @@ pub(super) async fn sync_rule(
             "Virtual library or smart collection {id} not found"
         )));
     };
+    Ok(current)
+}
+
+#[cfg(test)]
+pub(super) async fn sync_rule(
+    pool: &emby_db::PgPool,
+    cache: &emby_catalog::MediaReadCache,
+    id: i64,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> AppResult<bool> {
+    let invalidation = super::sync::BatchInvalidationState::new_for_test(cache.clone());
+    let ran = sync_rule_deferred(None, pool, id, None, Some(&invalidation), cancel).await?;
+    if invalidation.is_dirty() {
+        cache.invalidate_media_read_cache().await;
+    }
+    Ok(ran)
+}
+
+pub(super) async fn sync_rule_deferred(
+    jobs: Option<&crate::runtime::JobRuntime>,
+    pool: &emby_db::PgPool,
+    id: i64,
+    preloaded_physical: Option<&[(i64, String)]>,
+    invalidation: Option<&Arc<super::sync::BatchInvalidationState>>,
+    cancel: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> AppResult<bool> {
+    let Some(guard) =
+        emby_core::concurrency::until_cancelled(cancel, lock_smart_collection_sync(id)).await
+    else {
+        return Ok(false);
+    };
+    let current = load_smart_collection_for_sync(pool, id).await?;
     let config = parse_smart_collection_config(&current.config)?;
     let ordered_version_ids = evaluate_smart_collection_matched_ids(
         pool,
         current.collection_id,
         &current.collection_type,
         &config,
+        preloaded_physical,
     )
     .await?;
     // Finish the current query, then decide whether to begin publication.
-    // Once started, publication and its cache invalidation must complete.
+    // Once started, publication and marking batch invalidation must complete.
     if cancel.is_some_and(|rx| *rx.borrow()) {
         return Ok(false);
     }
-    if smart_collections::refresh_members(pool, &current, &ordered_version_ids).await? {
-        cache.invalidate_media_read_cache().await;
+    let publish = {
+        let pool = pool.clone();
+        let invalidation = invalidation.cloned();
+        async move {
+            let _guard = guard;
+            match smart_collections::refresh_members(&pool, &current, &ordered_version_ids).await {
+                Ok(changed) => {
+                    if changed && let Some(state) = &invalidation {
+                        state.mark_dirty_and_invalidate_if_orphaned().await;
+                    }
+                    Ok::<_, AppError>(true)
+                }
+                Err(error) => {
+                    if is_uncertain_commit_error(&error)
+                        && let Some(state) = &invalidation
+                    {
+                        state.mark_dirty_and_invalidate_if_orphaned().await;
+                    }
+                    Err(AppError::from(error))
+                }
+            }
+        }
+    };
+    if let Some(jobs) = jobs {
+        jobs.run_owned(publish).await
+    } else {
+        publish.await
     }
-    Ok(true)
 }
 
-async fn save_library(
-    state: &LibraryAdmin,
-    existing: Option<&RuleTarget>,
-    input: RuleInput<'_>,
-) -> AppResult<RuleTarget> {
-    let RuleInput {
-        name,
-        collection_type,
-        config,
-        ..
-    } = input;
-    if let Some(RuleTarget::VirtualLibrary(lib)) = existing {
-        let (library, changed) =
-            libraries::update_virtual_library(&state.db, lib.id, name, collection_type, config)
-                .await?;
-        if changed {
-            state.invalidate_all_visible_library_ids().await;
-        }
-        return Ok(RuleTarget::VirtualLibrary(library));
-    }
-    let mut options = json!({});
-    VirtualLibraryConfig::write_into_library_options(&mut options, config)
-        .map_err(|error| AppError::ValidationError(error.to_string()))?;
-    let id = if let Some(RuleTarget::SmartCollection(source)) = existing {
-        let _guard = lock_smart_collection_sync(source.collection_id).await;
-        let (id, images) = smart_collections::convert_to_library(
-            &state.db,
-            source,
-            name,
-            collection_type,
-            &options,
-        )
-        .await?;
-        collection_removed(state, source.collection_id, &images).await;
-        id
-    } else {
-        libraries::insert(&state.db, name, collection_type, &json!([]), &options).await?
-    };
-    state
+async fn finish_created_library(owner: &LibraryAdmin, id: i64) -> AppResult<RuleTarget> {
+    owner
         .media_cache
         .cache_media_resource_kind(id, MediaResourceKind::Library);
-    state.invalidate_all_visible_library_ids().await;
-    libraries::get_by_id(&state.db, id)
+    owner.invalidate_all_visible_library_ids().await;
+    libraries::get_by_id(&owner.db, id)
         .await?
         .map(RuleTarget::VirtualLibrary)
         .ok_or_else(|| {
@@ -207,49 +311,239 @@ async fn save_library(
         })
 }
 
+async fn save_library(
+    state: &LibraryAdmin,
+    existing: Option<(RuleTarget, RuleSyncGuard)>,
+    input: RuleInput<'_>,
+) -> AppResult<RuleTarget> {
+    let name = input.name.to_owned();
+    let collection_type = input.collection_type.to_owned();
+    let config = input.config.clone();
+    let options = if matches!(existing, Some((RuleTarget::VirtualLibrary(_), _))) {
+        None
+    } else {
+        let mut options = json!({});
+        VirtualLibraryConfig::write_into_library_options(&mut options, &config)
+            .map_err(|error| AppError::ValidationError(error.to_string()))?;
+        Some(options)
+    };
+    let owner = state.clone();
+    state
+        .jobs
+        .run_owned(async move {
+            match existing {
+                Some((RuleTarget::VirtualLibrary(lib), guard)) => {
+                    let _guard = guard;
+                    let (library, changed) = match libraries::update_virtual_library(
+                        &owner.db,
+                        lib.id,
+                        &name,
+                        &collection_type,
+                        &config,
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if is_uncertain_commit_error(&error) {
+                                owner.invalidate_all_visible_library_ids().await;
+                            }
+                            return Err(AppError::from(error));
+                        }
+                    };
+                    if changed {
+                        owner.invalidate_all_visible_library_ids().await;
+                    }
+                    Ok(RuleTarget::VirtualLibrary(library))
+                }
+                Some((RuleTarget::SmartCollection(source), guard)) => {
+                    let _guard = guard;
+                    let options = options.unwrap_or_else(|| json!({}));
+                    let (id, images) = match smart_collections::convert_to_library(
+                        &owner.db,
+                        &source,
+                        &name,
+                        &collection_type,
+                        &options,
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if is_uncertain_commit_error(&error) {
+                                owner
+                                    .media_cache
+                                    .invalidate_media_resource_kind(source.collection_id);
+                                owner.invalidate_all_visible_library_ids().await;
+                            }
+                            return Err(AppError::from(error));
+                        }
+                    };
+                    collection_removed(&owner, source.collection_id, &images).await;
+                    finish_created_library(&owner, id).await
+                }
+                None => {
+                    let options = options.unwrap_or_else(|| json!({}));
+                    let id = match libraries::insert(
+                        &owner.db,
+                        &name,
+                        &collection_type,
+                        &json!([]),
+                        &options,
+                    )
+                    .await
+                    {
+                        Ok(id) => id,
+                        Err(error) => {
+                            if is_uncertain_commit_error(&error) {
+                                owner.invalidate_all_visible_library_ids().await;
+                            }
+                            return Err(AppError::from(error));
+                        }
+                    };
+                    finish_created_library(&owner, id).await
+                }
+            }
+        })
+        .await
+}
+
 async fn save_collection(
     state: &LibraryAdmin,
-    existing: Option<&RuleTarget>,
+    existing: Option<(RuleTarget, RuleSyncGuard)>,
     input: RuleInput<'_>,
     adopt: Option<i64>,
 ) -> AppResult<RuleTarget> {
-    let destination = match (existing, adopt) {
-        (Some(RuleTarget::SmartCollection(row)), _) => CollectionDestination::Update(row.clone()),
-        (_, Some(id)) => CollectionDestination::Adopt(id),
-        (_, None) => CollectionDestination::reserve(&state.db).await?,
+    let mut guards = Vec::with_capacity(2);
+    let (source_library_id, destination) = match existing {
+        Some((RuleTarget::SmartCollection(row), guard)) => {
+            guards.push(guard);
+            (None, CollectionDestination::Update(row))
+        }
+        Some((RuleTarget::VirtualLibrary(source), source_guard)) => {
+            if adopt == Some(source.id) {
+                return Err(AppError::ValidationError(
+                    "不能将虚拟媒体库转换为采纳自身".into(),
+                ));
+            }
+            let destination = match adopt {
+                Some(id) => CollectionDestination::Adopt(id),
+                None => CollectionDestination::reserve(&state.db).await?,
+            };
+            let dest_id = destination.id();
+            // Always acquire per-rule locks in strict ascending ID order to
+            // prevent AB-BA deadlocks across concurrent conversions.
+            if dest_id == source_guard.id {
+                guards.push(source_guard);
+            } else if dest_id > source_guard.id {
+                guards.push(source_guard);
+                let dest_guard = lock_smart_collection_sync(dest_id).await;
+                guards.push(RuleSyncGuard {
+                    id: dest_id,
+                    _guard: dest_guard,
+                });
+            } else {
+                let source_id = source_guard.id;
+                drop(source_guard);
+                let dest_guard = lock_smart_collection_sync(dest_id).await;
+                let reacquired_source = lock_smart_collection_sync(source_id).await;
+                guards.push(RuleSyncGuard {
+                    id: dest_id,
+                    _guard: dest_guard,
+                });
+                guards.push(RuleSyncGuard {
+                    id: source_id,
+                    _guard: reacquired_source,
+                });
+                match load(state, source_id).await? {
+                    RuleTarget::VirtualLibrary(reloaded)
+                        if reloaded
+                            .virtual_library_config()?
+                            .is_none_or(|cfg| cfg.mode != VirtualLibraryMode::ExternalList) => {}
+                    _ => {
+                        return Err(AppError::Conflict(
+                            "虚拟媒体库已被并发修改，请刷新后重试".into(),
+                        ));
+                    }
+                }
+            }
+            (Some(source.id), destination)
+        }
+        None => {
+            let destination = match adopt {
+                Some(id) => CollectionDestination::Adopt(id),
+                None => CollectionDestination::reserve(&state.db).await?,
+            };
+            let dest_id = destination.id();
+            let dest_guard = lock_smart_collection_sync(dest_id).await;
+            guards.push(RuleSyncGuard {
+                id: dest_id,
+                _guard: dest_guard,
+            });
+            (None, destination)
+        }
     };
     let id = destination.id();
-    let _guard = lock_smart_collection_sync(id).await;
     let RuleInput {
         name,
         collection_type,
         config,
         overview: (overview, update_overview),
     } = input;
-    let ids = evaluate_smart_collection_matched_ids(&state.db, id, collection_type, config).await?;
-    let config =
+    // Keep read-only evaluation outside the owned mutation boundary so a
+    // client disconnect before SQL publication cleanly cancels the query.
+    let ids =
+        evaluate_smart_collection_matched_ids(&state.db, id, collection_type, config, None).await?;
+    let config_json =
         serde_json::to_value(config).map_err(|error| AppError::InternalError(error.to_string()))?;
-    let rule = CollectionRule {
-        name,
-        overview,
-        update_overview,
-        collection_type,
-        config: &config,
-        ordered_version_ids: &ids,
-    };
-    if let Some(RuleTarget::VirtualLibrary(source)) = existing {
-        let deleted = LibraryAdminService::new(&state.db)
-            .convert(source.id, destination, rule)
-            .await?;
-        state.library_removed(deleted).await;
-    } else {
-        smart_collections::publish(&state.db, destination, rule).await?;
-        state.media_cache.invalidate_media_read_cache().await;
-    }
+    let owner = state.clone();
+    let name = name.to_owned();
+    let overview = overview.map(str::to_owned);
+    let collection_type = collection_type.to_owned();
     state
-        .media_cache
-        .cache_media_resource_kind(id, MediaResourceKind::Collection);
-    reload_collection(&state.db, id).await
+        .jobs
+        .run_owned(async move {
+            let _guards = guards;
+            let rule = CollectionRule {
+                name: &name,
+                overview: overview.as_deref(),
+                update_overview,
+                collection_type: &collection_type,
+                config: &config_json,
+                ordered_version_ids: &ids,
+            };
+            if let Some(source_id) = source_library_id {
+                let deleted = match LibraryAdminService::new(&owner.db)
+                    .convert(source_id, destination, rule)
+                    .await
+                {
+                    Ok(deleted) => deleted,
+                    Err(error) => {
+                        if is_uncertain_commit_error(&error) {
+                            owner.media_cache.clear_media_resource_kinds();
+                            owner.invalidate_all_visible_library_ids().await;
+                            owner.indexing.notify_library_watchers();
+                        }
+                        return Err(AppError::from(error));
+                    }
+                };
+                owner.library_removed(deleted).await;
+            } else {
+                if let Err(error) = smart_collections::publish(&owner.db, destination, rule).await {
+                    if is_uncertain_commit_error(&error) {
+                        owner.media_cache.invalidate_media_resource_kind(id);
+                        owner.media_cache.invalidate_media_read_cache().await;
+                    }
+                    return Err(AppError::from(error));
+                }
+                owner.media_cache.invalidate_media_read_cache().await;
+            }
+            owner
+                .media_cache
+                .cache_media_resource_kind(id, MediaResourceKind::Collection);
+            reload_collection(&owner.db, id).await
+        })
+        .await
 }
 
 async fn reload_collection(pool: &emby_db::PgPool, id: i64) -> AppResult<RuleTarget> {

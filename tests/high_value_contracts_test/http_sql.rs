@@ -270,11 +270,11 @@ async fn exercise_routes(Catalog { app, pool, dir }: Catalog) {
         (400, get(&format!("/Videos/{id}/hls/0/0.ts"))),
         (400, head(&format!("/Videos/{id}/hls/0/0.ts"))),
         (200, get(&format!("/Videos/{id}/index.bif"))),
-        (503, get(&format!("/Videos/{id}/live.m3u8"))),
-        (200, head(&format!("/Videos/{id}/live.m3u8"))),
+        (404, get(&format!("/Videos/{id}/live.m3u8"))),
+        (404, head(&format!("/Videos/{id}/live.m3u8"))),
         (200, get(&format!("/Videos/{id}/live_subtitles.m3u8?MediaSourceId={media_source_id}&CurrentSubtitleStreamIndex={sub}&SubtitleSegmentLength=5"))),
-        (503, get(&format!("/Videos/{id}/main.m3u8"))),
-        (200, head(&format!("/Videos/{id}/main.m3u8"))),
+        (404, get(&format!("/Videos/{id}/main.m3u8"))),
+        (404, head(&format!("/Videos/{id}/main.m3u8"))),
         (200, head(&format!("/Videos/{id}/master.m3u8"))),
         (404, get(&format!(
             "/Videos/{id}/{media_source_id}/Attachments/0/Stream"

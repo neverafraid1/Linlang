@@ -62,11 +62,30 @@ pub fn row_to_dto(row: emby_db::models::MediaItemRow) -> BaseItemDto {
     row_to_dto_with_server_id(row, None)
 }
 
+pub fn apply_delete_capability(dto: &mut BaseItemDto, delete_allowed: bool) {
+    if !delete_allowed
+        && !matches!(dto.item_type.as_deref(), Some("BoxSet" | "Playlist"))
+        && dto.can_delete.is_some()
+    {
+        dto.can_delete = Some(false);
+    }
+}
+
 impl crate::access::UserAccessContext {
     pub fn item_dto(&self, row: emby_db::models::MediaItemRow, server_id: &str) -> BaseItemDto {
         let mut item = row_to_dto_with_server_id(row, Some(server_id));
-        self.apply_stream_limit(std::slice::from_mut(&mut item));
+        self.apply_viewer_capabilities(std::slice::from_mut(&mut item));
         item
+    }
+
+    /// Applies viewer-scoped capability clipping (`CanDownload`, `CanDelete`)
+    /// and `SimultaneousStreamLimit` STRM redaction to media item DTOs.
+    pub fn apply_viewer_capabilities(&self, items: &mut [BaseItemDto]) {
+        for item in &mut *items {
+            crate::user_data::apply_download_capability(item, self.can_download);
+            apply_delete_capability(item, self.can_delete);
+        }
+        self.apply_stream_limit(items);
     }
 
     pub fn apply_stream_limit(&self, items: &mut [BaseItemDto]) {
@@ -1210,6 +1229,7 @@ mod tests {
         let mut access = crate::access::UserAccessContext {
             is_admin: false,
             can_download: false,
+            can_delete: false,
             stream_limited: false,
             visible_library_ids: vec![row.library_id],
             parental_rating_limit: None,
@@ -1308,6 +1328,7 @@ mod tests {
         let unlimited = crate::access::UserAccessContext {
             is_admin: false,
             can_download: false,
+            can_delete: false,
             stream_limited: false,
             visible_library_ids: vec![1],
             parental_rating_limit: None,
@@ -1370,5 +1391,51 @@ mod tests {
         let mkv_dto = unlimited.item_dto(mkv_missing_vbr, "srv");
         assert_eq!(mkv_dto.media_sources[0].bitrate, Some(44_000_000));
         assert_eq!(mkv_dto.bitrate, Some(44_000_000));
+    }
+
+    #[test]
+    fn viewer_capabilities_clip_media_delete_and_download_without_affecting_lists() {
+        let mut trailer =
+            emby_db::sample_media_row(false, serde_json::json!([]), serde_json::json!({}));
+        trailer.r#type = "Trailer".into();
+        let denied = crate::access::UserAccessContext {
+            is_admin: false,
+            can_download: false,
+            can_delete: false,
+            stream_limited: false,
+            visible_library_ids: vec![1],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+            block_unrated: Default::default(),
+        };
+        let denied_dto = denied.item_dto(trailer.clone(), "srv");
+        assert_eq!(denied_dto.can_download, Some(false));
+        assert_eq!(denied_dto.can_delete, Some(false));
+
+        let allowed = crate::access::UserAccessContext {
+            can_download: true,
+            can_delete: true,
+            ..denied.clone()
+        };
+        let allowed_dto = allowed.item_dto(trailer, "srv");
+        assert_eq!(allowed_dto.can_download, Some(true));
+        assert_eq!(allowed_dto.can_delete, Some(true));
+
+        let mut box_set = BaseItemDto {
+            item_type: Some("BoxSet".into()),
+            can_delete: Some(true),
+            can_download: Some(false),
+            ..Default::default()
+        };
+        let mut playlist = BaseItemDto {
+            item_type: Some("Playlist".into()),
+            can_delete: Some(true),
+            can_download: Some(false),
+            ..Default::default()
+        };
+        denied.apply_viewer_capabilities(std::slice::from_mut(&mut box_set));
+        denied.apply_viewer_capabilities(std::slice::from_mut(&mut playlist));
+        assert_eq!(box_set.can_delete, Some(true));
+        assert_eq!(playlist.can_delete, Some(true));
     }
 }

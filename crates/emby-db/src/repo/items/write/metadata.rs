@@ -159,16 +159,31 @@ impl MediaItemUpdate {
         let locked = |name: &str| field_locked(local, name);
         for (name, field) in [
             ("Name", &mut self.name),
-            ("OriginalTitle", &mut self.original_title),
-            ("SortName", &mut self.sort_name),
-            ("Overview", &mut self.overview),
-            ("Tagline", &mut self.tagline),
-            ("OfficialRating", &mut self.official_rating),
             ("Collection", &mut self.tmdb_collection_id),
             ("Collection", &mut self.tmdb_collection_name),
         ] {
             if locked(name) {
                 *field = None;
+            }
+        }
+        for (name, field, clear) in [
+            (
+                "OriginalTitle",
+                &mut self.original_title,
+                &mut self.clear_original_title,
+            ),
+            ("SortName", &mut self.sort_name, &mut self.clear_sort_name),
+            ("Overview", &mut self.overview, &mut self.clear_overview),
+            ("Tagline", &mut self.tagline, &mut self.clear_tagline),
+            (
+                "OfficialRating",
+                &mut self.official_rating,
+                &mut self.clear_official_rating,
+            ),
+        ] {
+            if locked(name) {
+                *field = None;
+                *clear = false;
             }
         }
         for (name, field) in [
@@ -184,10 +199,6 @@ impl MediaItemUpdate {
                 *field = None;
             }
         }
-        if locked("OfficialRating") {
-            self.official_rating = None;
-            self.clear_official_rating = false;
-        }
         if locked("ProductionYear") {
             self.production_year = None;
             self.clear_production_year = false;
@@ -196,8 +207,14 @@ impl MediaItemUpdate {
             self.community_rating = None;
             self.clear_community_rating = false;
         }
-        self.premiere_date = self.premiere_date.filter(|_| !locked("PremiereDate"));
-        self.end_date = self.end_date.filter(|_| !locked("EndDate"));
+        if locked("PremiereDate") {
+            self.premiere_date = None;
+            self.clear_premiere_date = false;
+        }
+        if locked("EndDate") {
+            self.end_date = None;
+            self.clear_end_date = false;
+        }
         self.index_number = self.index_number.filter(|_| !locked("IndexNumber"));
         if locked("IndexNumber") {
             self.index_number_end = None;
@@ -307,7 +324,7 @@ async fn write_version_fields(
     }
     if !update.get_values().is_empty() {
         require_changed_fields(&mut update);
-        update.value(VerCol::DateModified, Expr::current_timestamp());
+        update.value(VerCol::DateModified, Expr::cust(NEXT_MODIFIED));
         tx.execute(&update).await.map_err(orm_err)?;
     }
     Ok(())
@@ -649,14 +666,26 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     update.table(MediaEntities);
     for (column, value) in [
         (EntCol::Name, &row.name),
-        (EntCol::OriginalTitle, &row.original_title),
-        (EntCol::SortName, &row.sort_name),
-        (EntCol::Overview, &row.overview),
-        (EntCol::Tagline, &row.tagline),
         (EntCol::TmdbCollectionId, &tmdb_collection_id),
         (EntCol::TmdbCollectionName, &tmdb_collection_name),
     ] {
         if let Some(value) = value {
+            update.value(column, value.clone());
+        }
+    }
+    for (column, value, clear) in [
+        (
+            EntCol::OriginalTitle,
+            &row.original_title,
+            row.clear_original_title,
+        ),
+        (EntCol::SortName, &row.sort_name, row.clear_sort_name),
+        (EntCol::Overview, &row.overview, row.clear_overview),
+        (EntCol::Tagline, &row.tagline, row.clear_tagline),
+    ] {
+        if clear {
+            update.value(column, None::<String>);
+        } else if let Some(value) = value {
             update.value(column, value.clone());
         }
     }
@@ -687,10 +716,14 @@ fn metadata_fields(row: &MediaItemUpdate) -> (UpdateStatement, Option<JsonValue>
     } else if let Some(rating) = normalized_community_rating(row.community_rating) {
         update.value(EntCol::CommunityRating, rating);
     }
-    if let Some(value) = row.premiere_date {
+    if row.clear_premiere_date {
+        update.value(EntCol::PremiereDate, None::<chrono::DateTime<chrono::Utc>>);
+    } else if let Some(value) = row.premiere_date {
         update.value(EntCol::PremiereDate, value);
     }
-    if let Some(value) = row.end_date {
+    if row.clear_end_date {
+        update.value(EntCol::EndDate, None::<chrono::DateTime<chrono::Utc>>);
+    } else if let Some(value) = row.end_date {
         update.value(EntCol::EndDate, value);
     }
     if let Some(value) = row.index_number {
@@ -751,7 +784,9 @@ pub(super) async fn write_current_metadata(
     // search keys or touch the entity timestamp on an identical binding.
     let needs_search = row.name.is_some()
         || row.sort_name.is_some()
+        || row.clear_sort_name
         || row.original_title.is_some()
+        || row.clear_original_title
         || patch.is_some();
     let index_changed =
         row.index_number.is_some() || row.index_number_end.is_some() || row.clear_index_number_end;
@@ -828,10 +863,20 @@ pub(super) async fn write_current_metadata(
             } else {
                 extra_data
             };
+            let effective_original_title = if row.clear_original_title {
+                None
+            } else {
+                row.original_title.as_deref().or(original_title.as_deref())
+            };
+            let effective_sort_name = if row.clear_sort_name {
+                None
+            } else {
+                row.sort_name.as_deref().or(sort_name.as_deref())
+            };
             let (search_text, pinyin_sort_name) = entity_search_and_sort_keys(
                 row.name.as_deref().unwrap_or(&name),
-                row.original_title.as_deref().or(original_title.as_deref()),
-                row.sort_name.as_deref().or(sort_name.as_deref()),
+                effective_original_title,
+                effective_sort_name,
                 &extra_data,
             );
             update
@@ -850,7 +895,7 @@ pub(super) async fn write_current_metadata(
         require_changed_fields(&mut update);
     }
     update
-        .value(EntCol::DateModified, Expr::current_timestamp())
+        .value(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
         .and_where(EntCol::Id.eq(entity_id));
     tx.execute(&update).await.map_err(orm_err)?;
     Ok(true)
@@ -922,7 +967,7 @@ pub async fn apply_manual_identification(
                     EntCol::ScrapeNextRetryAt,
                     None::<chrono::DateTime<chrono::Utc>>,
                 )
-                .value(EntCol::DateModified, Expr::current_timestamp())
+                .value(EntCol::DateModified, Expr::cust(NEXT_MODIFIED))
                 .and_where(EntCol::Id.eq(entity_id))
                 .take();
             transaction.execute(&update).await.map_err(orm_err)?;
@@ -1071,5 +1116,58 @@ mod tests {
         assert_eq!(normalize_validated_trusted_id("imdb", "tt"), None);
         assert_eq!(normalize_validated_trusted_id("imdb", "12345"), None);
         assert_eq!(normalize_validated_trusted_id("douban", "12345"), None);
+    }
+
+    #[test]
+    fn nullable_scalar_clears_emit_sql_null_and_honor_import_locks() {
+        use sea_orm::sea_query::PostgresQueryBuilder;
+
+        let update = MediaItemUpdate {
+            original_title: Some("ignored".into()),
+            clear_original_title: true,
+            sort_name: Some("ignored".into()),
+            clear_sort_name: true,
+            overview: Some("ignored".into()),
+            clear_overview: true,
+            tagline: Some("ignored".into()),
+            clear_tagline: true,
+            premiere_date: Some(chrono::Utc::now()),
+            clear_premiere_date: true,
+            end_date: Some(chrono::Utc::now()),
+            clear_end_date: true,
+            ..Default::default()
+        };
+        let (stmt, _) = metadata_fields(&update);
+        let (sql, _) = stmt.build(PostgresQueryBuilder);
+        for col in [
+            "\"original_title\" = $",
+            "\"sort_name\" = $",
+            "\"overview\" = $",
+            "\"tagline\" = $",
+            "\"premiere_date\" = $",
+            "\"end_date\" = $",
+        ] {
+            assert!(sql.contains(col), "missing {col} in {sql}");
+        }
+        let values = stmt.get_values();
+        assert_eq!(values.len(), 6, "{sql}");
+
+        let mut locked = update;
+        let db_locks = [
+            "OriginalTitle",
+            "SortName",
+            "Overview",
+            "Tagline",
+            "PremiereDate",
+            "EndDate",
+        ]
+        .map(String::from);
+        locked.preserve_import_fields(&db_locks, &[]);
+        assert!(!locked.clear_original_title && locked.original_title.is_none());
+        assert!(!locked.clear_sort_name && locked.sort_name.is_none());
+        assert!(!locked.clear_overview && locked.overview.is_none());
+        assert!(!locked.clear_tagline && locked.tagline.is_none());
+        assert!(!locked.clear_premiere_date && locked.premiere_date.is_none());
+        assert!(!locked.clear_end_date && locked.end_date.is_none());
     }
 }

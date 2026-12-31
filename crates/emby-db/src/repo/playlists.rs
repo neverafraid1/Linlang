@@ -121,16 +121,36 @@ fn new_playlist(name: &str, user_id: Uuid, media_type: Option<&str>) -> playlist
     }
 }
 
+fn is_missing_playlist_owner_fk(sqlstate: Option<&str>, constraint: Option<&str>) -> bool {
+    sqlstate == Some("23503") && constraint == Some("playlists_user_id_fkey")
+}
+
+fn map_playlist_insert_err(err: sea_orm::DbErr, user_id: Uuid) -> DbError {
+    let db_err = orm_err(err);
+    if is_missing_playlist_owner_fk(db_err.sqlstate_code().as_deref(), db_err.constraint_name()) {
+        return DbError::NotFound(format!("User {user_id} not found"));
+    }
+    db_err
+}
+
+fn require_playlist_owner(user_id: Uuid) -> DbResult<()> {
+    if user_id.is_nil() {
+        return Err(DbError::ValidationError("UserId is required".into()));
+    }
+    Ok(())
+}
+
 pub async fn insert(
     pool: &PgPool,
     name: &str,
     user_id: Uuid,
     media_type: Option<&str>,
 ) -> DbResult<i64> {
+    require_playlist_owner(user_id)?;
     let result = Playlists::insert(new_playlist(name, user_id, media_type))
         .exec(&orm_db(pool))
         .await
-        .map_err(orm_err)?;
+        .map_err(|err| map_playlist_insert_err(err, user_id))?;
     Ok(result.last_insert_id)
 }
 
@@ -173,16 +193,22 @@ async fn lock_playlist_orm(tx: &DatabaseTransaction, playlist_id: i64) -> DbResu
 }
 
 /// Lock versions and entities (Tier 2a -> Tier 2c) before the playlist (Tier 3).
-/// Replay the input after resolution to retain order and intentional duplicates.
+/// Fail closed if any expanded version vanished concurrently, then replay the
+/// input order to preserve intentional duplicates.
 async fn ordered_version_keys_orm(
     tx: &DatabaseTransaction,
     item_ids: &[i64],
 ) -> DbResult<Vec<i64>> {
     let key_map = resolve_version_content_ids_locked_orm(tx, item_ids).await?;
-    Ok(item_ids
-        .iter()
-        .filter_map(|id| key_map.get(id).copied())
-        .collect())
+    let mut resolved = Vec::with_capacity(item_ids.len());
+    for &id in item_ids {
+        let content_id = key_map
+            .get(&id)
+            .copied()
+            .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
+        resolved.push(content_id);
+    }
+    Ok(resolved)
 }
 
 /// Position belongs to the playlist. The database assigns a fresh identity
@@ -216,6 +242,7 @@ pub async fn insert_with_items(
     media_type: Option<&str>,
     item_ids: &[i64],
 ) -> DbResult<(i64, i32)> {
+    require_playlist_owner(user_id)?;
     if item_ids.is_empty() {
         let id = insert(pool, name, user_id, media_type).await?;
         return Ok((id, 0));
@@ -225,7 +252,7 @@ pub async fn insert_with_items(
     let id = Playlists::insert(new_playlist(name, user_id, media_type))
         .exec(&tx)
         .await
-        .map_err(orm_err)?
+        .map_err(|err| map_playlist_insert_err(err, user_id))?
         .last_insert_id;
 
     let item_count = i32::try_from(resolved_keys.len()).unwrap_or(i32::MAX);
@@ -889,5 +916,39 @@ mod entry_tests {
             }
         }
         assert_eq!(checked, 702);
+    }
+
+    #[tokio::test]
+    async fn nil_owner_is_rejected_before_hitting_database() {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        assert!(matches!(
+            insert(&pool, "Unbound", Uuid::nil(), None).await,
+            Err(DbError::ValidationError(_))
+        ));
+        assert!(matches!(
+            insert_with_items(&pool, "Unbound", Uuid::nil(), None, &[]).await,
+            Err(DbError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn playlists_user_fk_violation_matches_only_owner_constraint() {
+        assert!(is_missing_playlist_owner_fk(
+            Some("23503"),
+            Some("playlists_user_id_fkey")
+        ));
+        assert!(!is_missing_playlist_owner_fk(
+            Some("23503"),
+            Some("other_fkey")
+        ));
+        assert!(!is_missing_playlist_owner_fk(Some("23503"), None));
+        assert!(!is_missing_playlist_owner_fk(
+            Some("23505"),
+            Some("playlists_user_id_fkey")
+        ));
+        assert!(!is_missing_playlist_owner_fk(
+            None,
+            Some("playlists_user_id_fkey")
+        ));
     }
 }

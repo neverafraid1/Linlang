@@ -70,6 +70,8 @@ query_result! {
     struct VirtualEpisodePartial;
 }
 
+pub const MAX_VIRTUAL_EPISODE_LIMIT: i64 = 2_000;
+
 pub struct VirtualEpisodeQuery {
     pub series_id: Option<i64>,
     pub kind: VirtualEpisodeKind,
@@ -329,7 +331,10 @@ pub async fn virtual_episode_page(
             policy.parental_rating_limit.into(),
             tags.into(),
             policy.tag_blocking_mode_inclusive.into(),
-            query.limit.map(|n| Ord::max(n, 0)).into(),
+            query
+                .limit
+                .map(|n| n.clamp(0, MAX_VIRTUAL_EPISODE_LIMIT))
+                .into(),
             Ord::max(query.start_index, 0).into(),
         ],
     );

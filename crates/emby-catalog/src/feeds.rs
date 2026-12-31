@@ -253,40 +253,63 @@ pub fn latest_item_types(
     requested_types: &[String],
     group_items: bool,
 ) -> Vec<String> {
+    let has_requested = requested_types.iter().any(|t| !t.trim().is_empty());
     let has_movie = requested_types
         .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Movie"));
+        .any(|item_type| item_type.trim().eq_ignore_ascii_case("Movie"));
     let has_episode = requested_types
         .iter()
-        .any(|item_type| item_type.eq_ignore_ascii_case("Episode"));
+        .any(|item_type| item_type.trim().eq_ignore_ascii_case("Episode"));
+    let has_series = requested_types
+        .iter()
+        .any(|item_type| item_type.trim().eq_ignore_ascii_case("Series"));
 
     if item_parent_scope {
         if group_items {
-            return vec!["Series".into()];
+            return if !has_requested || has_episode || has_series {
+                vec!["Series".into()]
+            } else {
+                Vec::new()
+            };
         }
-        if has_movie && !has_episode {
-            return Vec::new();
-        }
-        return vec!["Episode".into()];
+        return if !has_requested || has_episode {
+            vec!["Episode".into()]
+        } else {
+            Vec::new()
+        };
     }
 
     if group_items {
         return match library_type {
-            Some("tvshows") => vec!["Series".into()],
-            Some("movies") => vec!["Movie".into()],
+            Some("tvshows") => {
+                // Reference compatibility: grouped TV-library Latest treats
+                // Movie/Episode/Series requests as Series, while unsupported
+                // item types (e.g. Audio, BoxSet) never fall back to Series.
+                if !has_requested || has_series || has_episode || has_movie {
+                    vec!["Series".into()]
+                } else {
+                    Vec::new()
+                }
+            }
+            Some("movies") => {
+                if !has_requested || has_movie {
+                    vec!["Movie".into()]
+                } else {
+                    Vec::new()
+                }
+            }
             _ => {
+                if !has_requested {
+                    return vec!["Movie".into(), "Series".into()];
+                }
                 let mut types = Vec::new();
                 if has_movie {
                     types.push("Movie".into());
                 }
-                if has_episode {
+                if has_episode || has_series {
                     types.push("Series".into());
                 }
-                if types.is_empty() {
-                    vec!["Movie".into(), "Series".into()]
-                } else {
-                    types
-                }
+                types
             }
         };
     }
@@ -296,7 +319,7 @@ pub fn latest_item_types(
         Some("movies") => vec!["Movie".into()],
         _ => vec!["Movie".into(), "Episode".into()],
     };
-    if has_movie || has_episode {
+    if has_requested {
         raw_types.retain(|item_type| {
             (item_type == "Movie" && has_movie) || (item_type == "Episode" && has_episode)
         });

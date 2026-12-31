@@ -567,6 +567,7 @@ fn capped_eligible_items_truncate_backing_collection_to_top_max_items_window() {
         poster_url: None,
         backdrop_url: None,
         genres: json!([]),
+        enriched_language: None,
         updated_at: now,
     };
     let persisted = vec![
@@ -693,4 +694,621 @@ fn trakt_chart_validation_and_multi_page_dedup_collector_work() {
     assert_eq!(final_items[0].tmdb_id.as_deref(), Some("1"));
     assert_eq!(final_items[249].position, 250);
     assert_eq!(final_items[249].tmdb_id.as_deref(), Some("250"));
+}
+
+#[tokio::test]
+async fn validating_dns_resolver_and_ip_policy_block_private_6to4_metadata_mixed_and_empty()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert!(is_public_ipv4("1.1.1.1".parse()?));
+    assert!(is_public_ipv4("198.18.0.1".parse()?));
+    assert!(!is_public_ipv4("127.0.0.1".parse()?));
+    assert!(!is_public_ipv4("169.254.169.254".parse()?));
+    assert!(is_public_ipv6("2606:4700:4700::1111".parse()?));
+    assert!(!is_public_ipv6("2002:7f00:1::1".parse()?));
+    assert!(!is_public_ipv6("64:ff9b::10.0.0.1".parse()?));
+    assert!(!is_public_ipv6("::ffff:127.0.0.1".parse()?));
+
+    let allowed = validate_resolved_addrs([
+        SocketAddr::new("1.1.1.1".parse()?, 0),
+        SocketAddr::new("198.18.0.1".parse()?, 0),
+        SocketAddr::new("2606:4700:4700::1111".parse()?, 0),
+    ])?;
+    assert_eq!(allowed.len(), 3);
+    assert!(validate_resolved_addrs(std::iter::empty()).is_err());
+
+    let public = SocketAddr::new("1.1.1.1".parse()?, 0);
+    for blocked in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "2002:7f00:1::1",
+    ] {
+        let bad = SocketAddr::new(blocked.parse()?, 0);
+        assert!(validate_resolved_addrs([bad]).is_err(), "{blocked}");
+        assert!(
+            validate_resolved_addrs([public, bad]).is_err(),
+            "mixed public + {blocked} must fail closed"
+        );
+    }
+
+    for host in [
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "nas.local",
+        "metadata.internal",
+        "metadata.goog",
+        "postgres",
+        "127.0.0.1",
+        "[::1]",
+        "[2002:7f00:1::1]",
+    ] {
+        let err = resolve_and_validate_host(host).await.unwrap_err();
+        assert!(
+            find_disallowed_address_error(err.as_ref()).is_some(),
+            "{host} must fail with DisallowedExternalListAddressError"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_client_snapshot_tracks_proxy_url_and_mode_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = crate::runtime::tests::test_state();
+    let admin = app.library_admin();
+
+    let direct = http_client_snapshot(&admin).await?;
+    assert!(!direct.has_proxy);
+    assert!(direct.proxy_url.is_none());
+
+    app.runtime_config.write().await.http_proxy =
+        Some(" http://user:secret@127.0.0.1:8080 ".into());
+    let proxied = http_client_snapshot(&admin).await?;
+    assert!(proxied.has_proxy);
+    assert_eq!(
+        proxied.proxy_url.as_deref(),
+        Some("http://user:secret@127.0.0.1:8080")
+    );
+
+    app.runtime_config.write().await.http_proxy = None;
+    let direct_again = http_client_snapshot(&admin).await?;
+    assert!(!direct_again.has_proxy);
+    assert!(direct_again.proxy_url.is_none());
+    Ok(())
+}
+
+#[test]
+fn trakt_api_base_rejects_loopback_private_and_metadata_urls() {
+    for blocked in [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+        "http://169.254.169.254/latest",
+        "http://192.168.1.10:8080",
+        "http://10.0.0.1",
+        "ftp://api.trakt.tv",
+        "https://user:pass@api.trakt.tv",
+    ] {
+        assert!(
+            validate_trakt_api_base(blocked).is_err(),
+            "Trakt api_base must reject {blocked}"
+        );
+    }
+    assert!(validate_trakt_api_base("https://api.trakt.tv").is_ok());
+    assert!(validate_trakt_api_base("http://api.trakt.tv").is_ok());
+}
+
+#[test]
+fn sanitize_sync_error_redacts_secrets_truncates_and_preserves_variant() {
+    let mut secret_values = vec![
+        "tmdb_live_secret".to_owned(),
+        "trakt_live_client".to_owned(),
+        "http://proxyuser:proxypass@127.0.0.1:8080".to_owned(),
+    ];
+    push_url_secrets(
+        "http://proxyuser:proxypass@127.0.0.1:8080",
+        &mut secret_values,
+    );
+    push_url_secrets(
+        "https://mdblist.com/lists/a/b/json?apikey=mdblist_secret_42",
+        &mut secret_values,
+    );
+    let secrets: Vec<&str> = secret_values.iter().map(String::as_str).collect();
+
+    let raw_msg = format!(
+        "upstream failed tmdb_live_secret trakt_live_client proxypass mdblist_secret_42 {}",
+        "x".repeat(MAX_ERROR_MESSAGE_CHARS + 200)
+    );
+    let (sanitized, persisted) = sanitize_sync_error(
+        AppError::BadGateway(raw_msg.clone()),
+        &secrets,
+        SyncFailureKind::Permanent,
+    );
+    assert!(matches!(sanitized, AppError::BadGateway(_)));
+    let sanitized_str = sanitized.to_string();
+    for secret in [
+        "tmdb_live_secret",
+        "trakt_live_client",
+        "proxypass",
+        "mdblist_secret_42",
+    ] {
+        assert!(!sanitized_str.contains(secret), "leaked {secret}");
+        assert!(!persisted.contains(secret), "persisted leaked {secret}");
+    }
+    assert!(sanitized_str.ends_with("..."));
+    assert!(persisted.starts_with(external_lists::PERMANENT_ERROR_PREFIX));
+
+    let (timeout_err, timeout_persisted) = sanitize_sync_error(
+        AppError::GatewayTimeout("timeout via proxyuser:proxypass".into()),
+        &secrets,
+        SyncFailureKind::Transient,
+    );
+    assert!(matches!(timeout_err, AppError::GatewayTimeout(_)));
+    assert!(!timeout_err.to_string().contains("proxypass"));
+    assert!(!timeout_persisted.starts_with(external_lists::PERMANENT_ERROR_PREFIX));
+
+    let (val_err, _) = sanitize_sync_error(
+        AppError::ValidationError("bad tmdb_live_secret".into()),
+        &secrets,
+        SyncFailureKind::Permanent,
+    );
+    assert!(matches!(val_err, AppError::ValidationError(_)));
+    assert!(!val_err.to_string().contains("tmdb_live_secret"));
+}
+
+#[test]
+fn merge_existing_enriched_metadata_preserves_localized_trakt_fields_and_reenriches_on_language_change()
+ {
+    let now = Utc::now();
+    let existing = vec![
+        ExternalListItemRow {
+            id: 100,
+            list_id: 1,
+            position: 1,
+            media_type: "Movie".into(),
+            title: "沙丘2".into(),
+            original_title: Some("Dune: Part Two".into()),
+            production_year: Some(2024),
+            overview: Some("保罗·厄崔迪与弗雷曼人联手复仇。".into()),
+            community_rating: Some(8.6),
+            tmdb_id: Some("693134".into()),
+            imdb_id: Some("tt15239678".into()),
+            poster_url: Some("https://image.tmdb.org/t/p/w500/dune_zh.jpg".into()),
+            backdrop_url: Some("https://image.tmdb.org/t/p/w1280/dune_bg.jpg".into()),
+            genres: json!(["科幻", "冒险"]),
+            enriched_language: Some("zh-CN".into()),
+            updated_at: now,
+        },
+        ExternalListItemRow {
+            id: 101,
+            list_id: 1,
+            position: 2,
+            media_type: "Movie".into(),
+            title: "Legacy English Title".into(),
+            original_title: None,
+            production_year: Some(2020),
+            overview: Some("Legacy overview".into()),
+            community_rating: Some(7.5),
+            tmdb_id: Some("12345".into()),
+            imdb_id: None,
+            poster_url: Some("https://image.tmdb.org/t/p/w500/legacy.jpg".into()),
+            backdrop_url: None,
+            genres: json!(["Drama"]),
+            enriched_language: None,
+            updated_at: now,
+        },
+    ];
+
+    let make_trakt_incoming = || {
+        vec![
+            UpsertExternalListItem {
+                position: 1,
+                media_type: "Movie".into(),
+                title: "Dune: Part Two".into(),
+                original_title: None,
+                production_year: Some(2024),
+                overview: Some("Paul Atreides unites with the Fremen.".into()),
+                community_rating: Some(8.6),
+                tmdb_id: Some("693134".into()),
+                imdb_id: Some("tt15239678".into()),
+                poster_url: None,
+                backdrop_url: None,
+                genres: json!(["science-fiction", "adventure"]),
+                enriched_language: None,
+            },
+            UpsertExternalListItem {
+                position: 2,
+                media_type: "Movie".into(),
+                title: "Legacy English Title".into(),
+                original_title: None,
+                production_year: Some(2020),
+                overview: Some("Legacy overview".into()),
+                community_rating: Some(7.5),
+                tmdb_id: Some("12345".into()),
+                imdb_id: None,
+                poster_url: None,
+                backdrop_url: None,
+                genres: json!(["drama"]),
+                enriched_language: None,
+            },
+        ]
+    };
+
+    // 1. Same language (case-insensitive): preserves localized title, overview,
+    //    genres, artwork and provenance even when Trakt supplies English overview.
+    let mut same_lang = make_trakt_incoming();
+    merge_existing_enriched_metadata(&mut same_lang, &existing, "ZH-CN");
+    assert_eq!(same_lang[0].title, "沙丘2");
+    assert_eq!(
+        same_lang[0].original_title.as_deref(),
+        Some("Dune: Part Two")
+    );
+    assert_eq!(
+        same_lang[0].overview.as_deref(),
+        Some("保罗·厄崔迪与弗雷曼人联手复仇。")
+    );
+    assert_eq!(same_lang[0].genres, json!(["科幻", "冒险"]));
+    assert_eq!(
+        same_lang[0].poster_url.as_deref(),
+        Some("https://image.tmdb.org/t/p/w500/dune_zh.jpg")
+    );
+    assert_eq!(same_lang[0].enriched_language.as_deref(), Some("zh-CN"));
+    // Pre-migration NULL provenance row remains None so TMDB will enrich it.
+    assert_eq!(same_lang[1].enriched_language, None);
+
+    // 2. Language switched zh-CN -> en-US: does not overwrite incoming English
+    //    with stale Chinese text and clears enriched_language to trigger re-enrich.
+    let mut switched = make_trakt_incoming();
+    merge_existing_enriched_metadata(&mut switched, &existing, "en-US");
+    assert_eq!(switched[0].title, "Dune: Part Two");
+    assert_eq!(
+        switched[0].overview.as_deref(),
+        Some("Paul Atreides unites with the Fremen.")
+    );
+    assert_eq!(switched[0].genres, json!(["science-fiction", "adventure"]));
+    assert_eq!(switched[0].enriched_language, None);
+
+    // 3. Empty TMDB response never stamps enriched_language; populated response does.
+    let mut target = make_trakt_incoming().remove(0);
+    apply_tmdb_enrichment(
+        &mut target,
+        TmdbItemEnrichment {
+            title: None,
+            original_title: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            community_rating: None,
+            genres: json!([]),
+        },
+        "zh-CN",
+    );
+    assert_eq!(target.enriched_language, None);
+
+    apply_tmdb_enrichment(
+        &mut target,
+        TmdbItemEnrichment {
+            title: Some("沙丘2".into()),
+            original_title: Some("Dune: Part Two".into()),
+            overview: Some("中文简介".into()),
+            poster_url: Some("https://image.tmdb.org/t/p/w500/p.jpg".into()),
+            backdrop_url: None,
+            community_rating: Some(9.0),
+            genres: json!(["科幻"]),
+        },
+        "zh-CN",
+    );
+    assert_eq!(target.title, "沙丘2");
+    assert_eq!(target.enriched_language.as_deref(), Some("zh-CN"));
+    // Existing upstream rating (8.6) is preserved rather than clobbered.
+    assert_eq!(target.community_rating, Some(8.6));
+}
+
+fn make_enrichment_items(count: usize) -> Vec<UpsertExternalListItem> {
+    (1..=count)
+        .map(|i| UpsertExternalListItem {
+            position: i as i32,
+            media_type: "Movie".into(),
+            title: format!("Movie {i}"),
+            original_title: None,
+            production_year: Some(2024),
+            overview: None,
+            community_rating: None,
+            tmdb_id: Some((1000 + i).to_string()),
+            imdb_id: None,
+            poster_url: None,
+            backdrop_url: None,
+            genres: json!([]),
+            enriched_language: None,
+        })
+        .collect()
+}
+
+fn test_proxy_http_snapshot(addr: SocketAddr) -> HttpClientSnapshot {
+    let proxy_url = format!("http://{addr}");
+    HttpClientSnapshot {
+        client: reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(&proxy_url).unwrap())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        has_proxy: true,
+        proxy_url: Some(proxy_url),
+    }
+}
+
+async fn spawn_static_proxy_responder(
+    raw_response: &'static str,
+) -> (
+    SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let handle = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(&mut stream);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let _ = stream.write_all(raw_response.as_bytes()).await;
+        }
+    });
+    (addr, hits, handle)
+}
+
+#[tokio::test]
+async fn tmdb_enrichment_trips_circuit_breaker_immediately_on_401() {
+    use std::sync::atomic::Ordering;
+
+    let app = crate::runtime::tests::test_state();
+    let admin = app.library_admin();
+    let (addr, hits, server) = spawn_static_proxy_responder(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    let http = test_proxy_http_snapshot(addr);
+    let mut items = make_enrichment_items(12);
+    let ran = enrich_missing_mdblist_items(
+        &admin,
+        &http,
+        1,
+        &HashMap::new(),
+        "bad_key",
+        Some("http://api.themoviedb.org"),
+        "zh-CN",
+        &["bad_key"],
+        &mut items,
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert!(ran);
+    assert!(
+        hits.load(Ordering::SeqCst) <= TMDB_ENRICH_CONCURRENCY,
+        "401 must trip circuit breaker immediately, got {} hits",
+        hits.load(Ordering::SeqCst)
+    );
+    assert!(items.iter().all(|item| item.enriched_language.is_none()));
+}
+
+#[tokio::test]
+async fn tmdb_enrichment_trips_circuit_breaker_after_consecutive_503s() {
+    use std::sync::atomic::Ordering;
+
+    let app = crate::runtime::tests::test_state();
+    let admin = app.library_admin();
+    let (addr, hits, server) = spawn_static_proxy_responder(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    let http = test_proxy_http_snapshot(addr);
+    let mut items = make_enrichment_items(16);
+    enrich_missing_mdblist_items(
+        &admin,
+        &http,
+        10,
+        &HashMap::new(),
+        "ok_key",
+        Some("http://api.themoviedb.org"),
+        "zh-CN",
+        &["ok_key"],
+        &mut items,
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert!(
+        hits.load(Ordering::SeqCst)
+            < MAX_CONSECUTIVE_TMDB_ENRICH_TRANSIENT_FAILURES + TMDB_ENRICH_CONCURRENCY,
+        "consecutive 503s must trip circuit breaker well before all 16 items, got {} hits",
+        hits.load(Ordering::SeqCst)
+    );
+    assert!(items.iter().all(|item| item.enriched_language.is_none()));
+}
+
+#[tokio::test]
+async fn tmdb_enrichment_tolerates_single_item_404_and_enriches_remaining_items() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let app = crate::runtime::tests::test_state();
+    let admin = app.library_admin();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut reader = BufReader::new(&mut stream);
+            let mut req = String::new();
+            while !req.ends_with("\r\n\r\n") {
+                if reader.read_line(&mut req).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let first = req.lines().next().unwrap_or_default();
+            let (status, body) = if first.contains("/movie/1001") {
+                ("404 Not Found", r#"{"status_code":34}"#.to_owned())
+            } else {
+                (
+                    "200 OK",
+                    json!({"title": "中文片名", "overview": "中文简介", "poster_path": "/p.jpg"})
+                        .to_string(),
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let http = test_proxy_http_snapshot(addr);
+    let mut items = make_enrichment_items(4);
+    enrich_missing_mdblist_items(
+        &admin,
+        &http,
+        2,
+        &HashMap::new(),
+        "ok_key",
+        Some("http://api.themoviedb.org"),
+        "zh-CN",
+        &["ok_key"],
+        &mut items,
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(items[0].enriched_language, None);
+    for item in &items[1..] {
+        assert_eq!(item.title, "中文片名");
+        assert_eq!(item.enriched_language.as_deref(), Some("zh-CN"));
+    }
+}
+
+#[tokio::test]
+async fn tmdb_enrichment_cancels_in_flight_request_cooperatively() {
+    use tokio::sync::Notify;
+
+    let app = crate::runtime::tests::test_state();
+    let admin = app.library_admin();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let arrived = Arc::new(Notify::new());
+    let arrived_srv = Arc::clone(&arrived);
+    let release = Arc::new(Notify::new());
+    let release_srv = Arc::clone(&release);
+    let server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            arrived_srv.notify_one();
+            release_srv.notified().await;
+        }
+    });
+    let http = test_proxy_http_snapshot(addr);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut items = make_enrichment_items(1);
+    let cancel_task = tokio::spawn(async move {
+        arrived.notified().await;
+        let _ = cancel_tx.send(true);
+    });
+    let res = enrich_missing_mdblist_items(
+        &admin,
+        &http,
+        3,
+        &HashMap::new(),
+        "ok_key",
+        Some("http://api.themoviedb.org"),
+        "zh-CN",
+        &["ok_key"],
+        &mut items,
+        Some(&cancel_rx),
+    )
+    .await;
+    release.notify_one();
+    cancel_task.await.unwrap();
+    server.abort();
+    assert!(matches!(res, Err(SyncStepError::Cancelled)));
+    assert_eq!(items[0].enriched_language, None);
+}
+
+#[tokio::test]
+async fn sync_gate_wait_and_mdblist_fetch_cancel_cooperatively() {
+    use tokio::sync::oneshot;
+
+    // 1. Per-list sync gate acquisition cancels immediately when cancel_rx fires.
+    let list_id = 9_999_123;
+    let held = sync_lock_for_list(list_id).lock_owned().await;
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let mut waiter = std::pin::pin!(until_cancelled(
+        Some(&cancel_rx),
+        sync_lock_for_list(list_id).lock_owned(),
+    ));
+    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+    cancel_tx.send(true).unwrap();
+    assert!(waiter.await.is_none());
+    drop(held);
+
+    // 2. In-flight MDBList HTTP fetch cancels immediately when cancel_rx fires.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived_tx, arrived_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            let _ = arrived_tx.send(());
+            let _ = release_rx.await;
+        }
+    });
+    let http = test_proxy_http_snapshot(addr);
+    let now = Utc::now();
+    let list = ExternalListRow {
+        id: list_id,
+        name: "CancelTest".into(),
+        provider: "mdblist".into(),
+        source_url: "http://mdblist.example.test/lists/a/b/json".into(),
+        source_list_id: String::new(),
+        output_mode: "virtual_library".into(),
+        target_library_id: Some(10),
+        target_collection_id: None,
+        show_missing_items: false,
+        collection_type: "movies".into(),
+        source_library_ids: None,
+        pinned_item_ids: vec![],
+        max_items: None,
+        auto_refresh_hours: 24,
+        enabled: true,
+        last_synced_at: None,
+        last_sync_status: "idle".into(),
+        last_error: None,
+        total_entries: 0,
+        matched_entries: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    let (fetch_cancel_tx, fetch_cancel_rx) = watch::channel(false);
+    let canceller = tokio::spawn(async move {
+        let _ = arrived_rx.await;
+        let _ = fetch_cancel_tx.send(true);
+    });
+    let res = fetch_mdblist_items(&http, &list, &[], Some(&fetch_cancel_rx)).await;
+    let _ = release_tx.send(());
+    canceller.await.unwrap();
+    server.abort();
+    assert!(matches!(res, Err(SyncStepError::Cancelled)));
 }

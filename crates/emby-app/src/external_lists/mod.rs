@@ -15,25 +15,24 @@ mod sync;
 pub use sync::*;
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::error::{AppError, AppResult};
+use crate::http_client::{HttpClientSnapshot, ProxyHttpClientCache};
 use crate::library_admin::LibraryAdmin;
 use crate::runtime::non_empty_config_value;
 use chrono::Utc;
-use emby_core::concurrency::KeyedAsyncLocks;
+use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
 use emby_db::models::{ExternalListItemRow, ExternalListRow};
 use emby_db::repo::VisibilityPolicy;
 use emby_db::repo::external_lists::{self, UpsertExternalListItem};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tracing::{debug, info, warn};
-
-use crate::http_client::ProxyHttpClientCache;
 
 #[cfg(test)]
 use crate::http_client::DEFAULT_TMDB_API_BASE;
@@ -49,6 +48,7 @@ const MISSING_TRAKT_CLIENT_ID_ERROR: &str =
     "未配置 Trakt Client ID，请先在「扩展 → 观影同步 → Trakt」中填写 Client ID";
 const MAX_TMDB_ENRICH_PER_SYNC: usize = 60;
 const TMDB_ENRICH_CONCURRENCY: usize = 4;
+const MAX_CONSECUTIVE_TMDB_ENRICH_TRANSIENT_FAILURES: usize = 3;
 const HTTP_TIMEOUT_SECS: u64 = 30;
 const MAX_EXTERNAL_LIST_REDIRECTS: usize = 5;
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;

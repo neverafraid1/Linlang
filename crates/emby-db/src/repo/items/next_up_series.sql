@@ -38,3 +38,10 @@ WHERE media_items.type = 'Episode'
       COALESCE(media_items.index_number_end, media_items.index_number, 0)
   ) > (watched.watched_season, watched.watched_episode)
   AND {policy_filter}
+  AND NOT EXISTS (
+      SELECT 1
+      FROM user_item_data played_uid
+      WHERE played_uid.user_id = $1
+        AND played_uid.content_id = media_items.content_id
+        AND played_uid.played = TRUE
+  )

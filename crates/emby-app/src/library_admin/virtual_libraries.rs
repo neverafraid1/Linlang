@@ -6,7 +6,7 @@ use super::rules::{
     parse_optional_adopt_collection_id, parse_positive_ids, resolve_overview_update,
 };
 use crate::smart_collections::{
-    self, RuleAction, RuleInput, RuleOutput, RuleTarget as ExistingRuleTarget,
+    self, RuleAction, RuleInput, RuleOutput, RuleSyncGuard, RuleTarget as ExistingRuleTarget,
     parse_smart_collection_config,
 };
 use emby_catalog::library_admin::validate_source_libraries;
@@ -194,11 +194,17 @@ async fn collection_primary_image_tags(
     Ok(rows.into_iter().collect())
 }
 
+struct ValidatedRuleFields {
+    name: String,
+    collection_type: String,
+    config: VirtualLibraryConfig,
+}
+
 fn validate_upsert_fields(
     raw_name: &str,
     raw_collection_type: &str,
     raw_config: &VirtualLibraryConfigDto,
-) -> AppResult<(String, String, VirtualLibraryConfig)> {
+) -> AppResult<ValidatedRuleFields> {
     let name = raw_name.trim();
     if name.is_empty() {
         return Err(AppError::ValidationError("虚拟媒体库名称不能为空".into()));
@@ -210,7 +216,11 @@ fn validate_upsert_fields(
         ));
     }
     let config = dto_to_config(raw_config).map_err(AppError::ValidationError)?;
-    Ok((name.to_owned(), collection_type, config))
+    Ok(ValidatedRuleFields {
+        name: name.to_owned(),
+        collection_type,
+        config,
+    })
 }
 
 fn validate_output_mode_config(
@@ -250,17 +260,24 @@ async fn smart_collection_dto(
 
 async fn save_rule(
     state: &LibraryAdmin,
-    existing: Option<&ExistingRuleTarget>,
+    existing: Option<(ExistingRuleTarget, RuleSyncGuard)>,
     output_mode: VirtualOutputModeDto,
+    fields: &ValidatedRuleFields,
     body: &UpsertVirtualLibraryRequest,
 ) -> AppResult<VirtualLibraryDto> {
-    let (name, collection_type, config) =
-        validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
-    validate_output_mode_config(output_mode, &config)?;
+    validate_output_mode_config(output_mode, &fields.config)?;
+    let was_smart_collection = matches!(
+        existing.as_ref().map(|(target, _)| target),
+        Some(ExistingRuleTarget::SmartCollection(_))
+    );
+    let was_virtual_library = matches!(
+        existing.as_ref().map(|(target, _)| target),
+        Some(ExistingRuleTarget::VirtualLibrary(_))
+    );
     let output = match output_mode {
         VirtualOutputModeDto::VirtualLibrary => RuleOutput::Library,
         VirtualOutputModeDto::Collection => RuleOutput::Collection {
-            adopt: if matches!(existing, Some(ExistingRuleTarget::SmartCollection(_))) {
+            adopt: if was_smart_collection {
                 None
             } else {
                 parse_optional_adopt_collection_id(body.adopt_collection_id.as_deref())?
@@ -268,15 +285,15 @@ async fn save_rule(
         },
     };
     let input = RuleInput {
-        name: &name,
-        collection_type: &collection_type,
-        config: &config,
+        name: &fields.name,
+        collection_type: &fields.collection_type,
+        config: &fields.config,
         overview: resolve_overview_update(body.overview.as_deref()),
     };
     match smart_collections::execute(
         state,
         RuleAction::Save {
-            existing,
+            existing: existing.map(Box::new),
             output,
             input,
         },
@@ -285,14 +302,14 @@ async fn save_rule(
     {
         ExistingRuleTarget::SmartCollection(row) => smart_collection_dto(state, &row).await,
         ExistingRuleTarget::VirtualLibrary(lib) => {
-            let tag = if matches!(existing, Some(ExistingRuleTarget::VirtualLibrary(_))) {
+            let tag = if was_virtual_library {
                 library_primary_image_tags(&state.db, &[lib.id])
                     .await?
                     .remove(&lib.id)
             } else {
                 None
             };
-            Ok(build_virtual_library_dto(&lib, &config, tag))
+            Ok(build_virtual_library_dto(&lib, &fields.config, tag))
         }
     }
 }
@@ -358,9 +375,10 @@ pub async fn create_virtual_library(
     state: &LibraryAdmin,
     body: UpsertVirtualLibraryRequest,
 ) -> AppResult<(VirtualOutputModeDto, VirtualLibraryDto)> {
+    let fields = validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
     let output_mode =
         resolve_create_output_mode(body.output_mode, body.adopt_collection_id.as_deref());
-    let dto = save_rule(state, None, output_mode, &body).await?;
+    let dto = save_rule(state, None, output_mode, &fields, &body).await?;
     Ok((output_mode, dto))
 }
 
@@ -369,9 +387,11 @@ pub async fn update_virtual_library(
     id_str: String,
     body: UpsertVirtualLibraryRequest,
 ) -> AppResult<VirtualLibraryDto> {
-    let existing = smart_collections::load(state, rule_id(&id_str)?).await?;
+    let id = rule_id(&id_str)?;
+    let fields = validate_upsert_fields(&body.name, &body.collection_type, &body.config)?;
+    let (existing, guard) = smart_collections::lock_and_load(state, id).await?;
     let output_mode = resolve_update_output_mode(body.output_mode, &existing);
-    save_rule(state, Some(&existing), output_mode, &body).await
+    save_rule(state, Some((existing, guard)), output_mode, &fields, &body).await
 }
 
 pub async fn delete_virtual_library(state: &LibraryAdmin, id_str: String) -> AppResult<()> {

@@ -42,11 +42,14 @@ pub(super) fn provider_to_str(provider: ExternalListProviderDto) -> &'static str
     }
 }
 
-pub(super) fn provider_from_str(raw: &str) -> ExternalListProviderDto {
+pub(super) fn provider_from_str(raw: &str) -> AppResult<ExternalListProviderDto> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "tmdb_list" => ExternalListProviderDto::TmdbList,
-        "trakt_list" | "trakt" => ExternalListProviderDto::TraktList,
-        _ => ExternalListProviderDto::Mdblist,
+        "mdblist" => Ok(ExternalListProviderDto::Mdblist),
+        "tmdb_list" | "tmdb" => Ok(ExternalListProviderDto::TmdbList),
+        "trakt_list" | "trakt" => Ok(ExternalListProviderDto::TraktList),
+        other => Err(AppError::InternalError(format!(
+            "Unsupported persisted external list provider: {other}"
+        ))),
     }
 }
 
@@ -57,21 +60,24 @@ fn output_mode_to_str(mode: ExternalListOutputModeDto) -> &'static str {
     }
 }
 
-fn output_mode_from_str(raw: &str) -> ExternalListOutputModeDto {
+fn output_mode_from_str(raw: &str) -> AppResult<ExternalListOutputModeDto> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "collection" => ExternalListOutputModeDto::Collection,
-        _ => ExternalListOutputModeDto::VirtualLibrary,
+        "virtual_library" => Ok(ExternalListOutputModeDto::VirtualLibrary),
+        "collection" => Ok(ExternalListOutputModeDto::Collection),
+        other => Err(AppError::InternalError(format!(
+            "Unsupported persisted external list output mode: {other}"
+        ))),
     }
 }
 
-fn row_to_dto(row: ExternalListRow, overview: Option<String>) -> ExternalListDto {
-    ExternalListDto {
+fn row_to_dto(row: ExternalListRow, overview: Option<String>) -> AppResult<ExternalListDto> {
+    Ok(ExternalListDto {
         id: row.id.to_string(),
         name: row.name,
-        provider: provider_from_str(&row.provider),
+        provider: provider_from_str(&row.provider)?,
         source_url: row.source_url,
         source_list_id: row.source_list_id,
-        output_mode: output_mode_from_str(&row.output_mode),
+        output_mode: output_mode_from_str(&row.output_mode)?,
         target_library_id: row.target_library_id.map(|id| id.to_string()),
         target_collection_id: row.target_collection_id.map(|id| id.to_string()),
         overview,
@@ -102,7 +108,7 @@ fn row_to_dto(row: ExternalListRow, overview: Option<String>) -> ExternalListDto
         total_entries: row.total_entries,
         matched_entries: row.matched_entries,
         created_at: emby_date(row.created_at),
-    }
+    })
 }
 
 async fn row_to_dto_with_overview(
@@ -115,7 +121,7 @@ async fn row_to_dto_with_overview(
             .and_then(|col| col.overview),
         None => None,
     };
-    Ok(row_to_dto(row, overview))
+    row_to_dto(row, overview)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,7 +256,7 @@ pub async fn list_external_lists(state: &LibraryAdmin) -> AppResult<ExternalList
                 .and_then(|cid| overviews_by_col.get(&cid).cloned().flatten());
             row_to_dto(row, overview)
         })
-        .collect();
+        .collect::<AppResult<Vec<_>>>()?;
     Ok(ExternalListListResponse { items })
 }
 
@@ -396,17 +402,19 @@ pub(super) fn trakt_builtin_presets() -> Vec<ExternalListPresetDto> {
 pub fn get_external_list_presets() -> AppResult<ExternalListPresetsResponse> {
     let mut items: Vec<ExternalListPresetDto> = crate::external_lists::builtin_presets()
         .into_iter()
-        .map(|preset| ExternalListPresetDto {
-            id: preset.id.to_owned(),
-            name: preset.name.to_owned(),
-            description: preset.description.to_owned(),
-            provider: provider_from_str(preset.provider),
-            source_url: preset.source_url.to_owned(),
-            source_list_id: preset.source_list_id.to_owned(),
-            collection_type: preset.collection_type.to_owned(),
-            show_missing_items: preset.show_missing_items,
+        .map(|preset| {
+            Ok(ExternalListPresetDto {
+                id: preset.id.to_owned(),
+                name: preset.name.to_owned(),
+                description: preset.description.to_owned(),
+                provider: provider_from_str(preset.provider)?,
+                source_url: preset.source_url.to_owned(),
+                source_list_id: preset.source_list_id.to_owned(),
+                collection_type: preset.collection_type.to_owned(),
+                show_missing_items: preset.show_missing_items,
+            })
         })
-        .collect();
+        .collect::<AppResult<Vec<_>>>()?;
     items.extend(trakt_builtin_presets());
     Ok(ExternalListPresetsResponse { items })
 }
@@ -422,17 +430,46 @@ mod tests {
             "trakt_list"
         );
         assert_eq!(
-            provider_from_str("trakt_list"),
+            provider_from_str("mdblist").unwrap(),
+            ExternalListProviderDto::Mdblist
+        );
+        assert_eq!(
+            provider_from_str("tmdb_list").unwrap(),
+            ExternalListProviderDto::TmdbList
+        );
+        assert_eq!(
+            provider_from_str("tmdb").unwrap(),
+            ExternalListProviderDto::TmdbList
+        );
+        assert_eq!(
+            provider_from_str("trakt_list").unwrap(),
             ExternalListProviderDto::TraktList
         );
         assert_eq!(
-            provider_from_str("trakt"),
+            provider_from_str("trakt").unwrap(),
             ExternalListProviderDto::TraktList
         );
         assert_eq!(
-            provider_from_str("TRAKT_LIST"),
+            provider_from_str("TRAKT_LIST").unwrap(),
             ExternalListProviderDto::TraktList
         );
+        assert!(provider_from_str("").is_err());
+        assert!(provider_from_str("unknown_provider").is_err());
+
+        assert_eq!(
+            output_mode_from_str("virtual_library").unwrap(),
+            ExternalListOutputModeDto::VirtualLibrary
+        );
+        assert_eq!(
+            output_mode_from_str("collection").unwrap(),
+            ExternalListOutputModeDto::Collection
+        );
+        assert_eq!(
+            output_mode_from_str("COLLECTION").unwrap(),
+            ExternalListOutputModeDto::Collection
+        );
+        assert!(output_mode_from_str("").is_err());
+        assert!(output_mode_from_str("unknown_mode").is_err());
 
         let presets = trakt_builtin_presets();
         assert_eq!(presets.len(), 2);

@@ -120,6 +120,7 @@ async fn run_refresh_external_lists_task(
         return Ok(());
     }
     let refreshed = crate::smart_collections::refresh_all_smart_collections(
+        Some(&state.library.jobs),
         &state.db,
         &state.library.media_cache,
         Some(&cancel_rx),

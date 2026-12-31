@@ -134,28 +134,44 @@ fn favorite_condition(user_id: Uuid) -> Condition {
         .add(Expr::col((UserData, UserCol::IsFavorite)).eq(Expr::Constant(true.into())))
 }
 
-fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
+pub struct PersonDirectoryScope<'a> {
+    pub video_item_types: &'a [&'a str],
+    pub include_item_types: Option<&'a [String]>,
+    pub parent_id: Option<i64>,
+    pub recursive: bool,
+    pub scoped_entity_ids: Option<&'a [i64]>,
+    pub search: Option<&'a str>,
+    pub enable_chinese_search: bool,
+    pub person_ids: super::taxonomy::TaxonomyIds,
+}
+
+fn build_entity_scope_condition(
+    entity_ids: Option<&[i64]>,
+    include_item_types: Option<&[String]>,
+    parent_id: Option<i64>,
+    recursive: bool,
+) -> Condition {
     let entity = Alias::new("entity");
     let col = |column| Expr::col((entity.clone(), column));
     let relation = |column| Expr::col((entity.clone(), column));
     let mut scope = Condition::all();
-    if let Some(ids) = filter.entity_ids {
+    if let Some(ids) = entity_ids {
         scope = scope.add(alias_col_eq_any(
             entity.clone(),
             EntityCol::Id,
             ids.to_vec(),
         ));
     }
-    if let Some(types) = filter.include_item_types.filter(|types| !types.is_empty()) {
+    if let Some(types) = include_item_types.filter(|types| !types.is_empty()) {
         let lowered = types
             .iter()
             .map(|t| t.to_ascii_lowercase())
             .collect::<Vec<_>>();
         scope = scope.add(Func::lower(col(EntityCol::Type)).eq(PgFunc::any(lowered)));
     }
-    if let Some(id) = filter.parent_id {
+    if let Some(id) = parent_id {
         let mut parent = Condition::any().add(relation(Catalog::ParentId).eq(id));
-        if filter.recursive {
+        if recursive {
             parent = parent
                 .add(col(EntityCol::LibraryId).eq(id))
                 .add(relation(Catalog::SeriesId).eq(id))
@@ -170,6 +186,15 @@ fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
         scope = scope.add(parent);
     }
     scope
+}
+
+fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
+    build_entity_scope_condition(
+        filter.entity_ids,
+        filter.include_item_types,
+        filter.parent_id,
+        filter.recursive,
+    )
 }
 
 fn visible_credits(
@@ -413,6 +438,72 @@ async fn person_by(pool: &PgPool, predicate: Expr) -> DbResult<Option<PersonRow>
         .map(Into::into))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_people_page(
+    db: &DatabaseConnection,
+    library_ids: &[i64],
+    scope: impl Fn() -> SelectStatement,
+    use_window_count: bool,
+    can_use_identity_count: bool,
+    sort_by_date_created: bool,
+    descending: bool,
+    mixed: bool,
+    start: i64,
+    limit: i64,
+    include_total_count: bool,
+    fields: Option<PersonListFields>,
+) -> DbResult<(Vec<PersonRow>, i64)> {
+    let start = Ord::max(start, 0);
+    let limit = Ord::max(limit, 0);
+    let rows = if limit <= 0 {
+        Vec::new()
+    } else {
+        let mut page = scope();
+        order_people(&mut page, sort_by_date_created, descending, mixed);
+        page.limit(limit as u64).offset(start as u64);
+        // A search count would repeat both text matching and the per-person
+        // visibility check. Count the same snapshot before applying pagination.
+        if include_total_count && use_window_count {
+            #[derive(FromQueryResult)]
+            struct CountedPerson {
+                #[sea_orm(nested)]
+                person: PersonQueryRow,
+                total: i64,
+            }
+            let query = if fields.is_some_and(|f| !f.provider_ids) {
+                apply_person_projection(&mut page, Alias::new("person"), fields);
+                page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
+                page
+            } else {
+                project_deferred_person_page(page, fields, Some("total"))
+            };
+            let rows = fetch_rows::<CountedPerson>(db, &query).await?;
+            if let Some(total) = rows.first().map(|row| row.total) {
+                return Ok((
+                    rows.into_iter().map(|row| row.person.into()).collect(),
+                    total,
+                ));
+            }
+            // An empty offset has no window row. Reuse the same scoped count below.
+            Vec::new()
+        } else {
+            person_rows(db, page, fields).await?
+        }
+    };
+    let total = if !include_total_count {
+        0
+    } else if let Some(total) = derived_total_from_page(start, Some(limit), rows.len()) {
+        total
+    } else if can_use_identity_count {
+        count_people(db, &identity_count(library_ids)).await?
+    } else {
+        let mut count = scope();
+        count.expr(Expr::col(Asterisk).count());
+        count_people(db, &count).await?
+    };
+    Ok((rows, total))
+}
+
 /// Query a page and optionally count it with the exact same scope.
 #[allow(clippy::too_many_arguments)]
 pub async fn people_page(
@@ -448,55 +539,140 @@ pub async fn people_page(
             enable_chinese_search,
         )
     };
-    let start = Ord::max(start, 0);
-    let limit = Ord::max(limit, 0);
-    let rows = if limit <= 0 {
-        Vec::new()
-    } else {
-        let mut page = scope();
-        order_people(&mut page, sort_by_date_created, descending, mixed);
-        page.limit(limit as u64).offset(start as u64);
-        // A search count would repeat both text matching and the per-person
-        // visibility check. Count the same snapshot before applying pagination.
-        if include_total_count && term.is_some() {
-            #[derive(FromQueryResult)]
-            struct CountedPerson {
-                #[sea_orm(nested)]
-                person: PersonQueryRow,
-                total: i64,
-            }
-            let query = if fields.is_some_and(|f| !f.provider_ids) {
-                apply_person_projection(&mut page, Alias::new("person"), fields);
-                page.expr_as(Expr::cust("COUNT(*) OVER ()"), "total");
-                page
-            } else {
-                project_deferred_person_page(page, fields, Some("total"))
-            };
-            let rows = fetch_rows::<CountedPerson>(&db, &query).await?;
-            if let Some(total) = rows.first().map(|row| row.total) {
-                return Ok((
-                    rows.into_iter().map(|row| row.person.into()).collect(),
-                    total,
-                ));
-            }
-            // An empty offset has no window row. Reuse the same scoped count below.
-            Vec::new()
-        } else {
-            person_rows(&db, page, fields).await?
+    run_people_page(
+        &db,
+        library_ids,
+        scope,
+        term.is_some(),
+        favorite.is_none() && term.is_none() && !policy.is_restricted(),
+        sort_by_date_created,
+        descending,
+        mixed,
+        start,
+        limit,
+        include_total_count,
+        fields,
+    )
+    .await
+}
+
+/// Count and hydrate an unrestricted person directory page sorted by `date_created`.
+pub async fn list_person_page_fast_by_date(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    descending: bool,
+    start: i64,
+    limit: i64,
+    fields: PersonListFields,
+) -> DbResult<PagedResult<PersonRow>> {
+    let (items, total_count) = people_page(
+        pool,
+        visible_library_ids,
+        VisibilityPolicy::default(),
+        None,
+        None,
+        false,
+        true,
+        descending,
+        false,
+        start,
+        limit,
+        !fields.skip_total_count,
+        Some(fields),
+    )
+    .await?;
+    Ok(PagedResult { items, total_count })
+}
+
+/// Scoped non-favorite `/Persons` query sorted by `date_created` with canonical
+/// name and identity tie-breakers.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_person_page_scoped_by_date(
+    pool: &PgPool,
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+    scope: PersonDirectoryScope<'_>,
+    descending: bool,
+    start: i64,
+    limit: i64,
+    fields: PersonListFields,
+) -> DbResult<PagedResult<PersonRow>> {
+    let selected_types: Vec<String> = scope
+        .video_item_types
+        .iter()
+        .copied()
+        .filter(|kind| {
+            scope
+                .include_item_types
+                .is_none_or(|types| types.iter().any(|t| t.eq_ignore_ascii_case(kind)))
+        })
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if visible_library_ids.is_empty()
+        || selected_types.is_empty()
+        || scope.scoped_entity_ids.is_some_and(<[i64]>::is_empty)
+        || scope.person_ids.include.as_ref().is_some_and(Vec::is_empty)
+        || (limit <= 0 && fields.skip_total_count)
+    {
+        return Ok(PagedResult {
+            items: Vec::new(),
+            total_count: 0,
+        });
+    }
+    let db = orm_db(pool);
+    let term = scope.search.map(str::trim).filter(|term| !term.is_empty());
+    let unfiltered_types = scope.include_item_types.is_none()
+        && super::taxonomy::can_use_fast_person_taxonomy(
+            scope.video_item_types,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    let type_filter = (!unfiltered_types).then_some(selected_types.as_slice());
+    let build_scope = || {
+        let entity_filter = build_entity_scope_condition(
+            scope.scoped_entity_ids,
+            type_filter,
+            scope.parent_id,
+            scope.recursive,
+        );
+        let mut select = visible_people(Some(visible_library_ids), policy, entity_filter);
+        filter_person_ids(
+            &mut select,
+            scope.person_ids.include.as_deref(),
+            &scope.person_ids.exclude,
+        );
+        if let Some(term) = term {
+            select.cond_where(person_search(term, scope.enable_chinese_search));
         }
+        select
     };
-    let total = if !include_total_count {
-        0
-    } else if let Some(total) = derived_total_from_page(start, Some(limit), rows.len()) {
-        total
-    } else if favorite.is_none() && term.is_none() && !policy.is_restricted() {
-        count_people(&db, &identity_count(library_ids)).await?
-    } else {
-        let mut count = scope();
-        count.expr(Expr::col(Asterisk).count());
-        count_people(&db, &count).await?
-    };
-    Ok((rows, total))
+    let can_use_identity_count = unfiltered_types
+        && scope.parent_id.is_none()
+        && scope.scoped_entity_ids.is_none()
+        && scope.person_ids.include.is_none()
+        && scope.person_ids.exclude.is_empty()
+        && term.is_none()
+        && !policy.is_restricted();
+    let (items, total_count) = run_people_page(
+        &db,
+        visible_library_ids,
+        build_scope,
+        term.is_some(),
+        can_use_identity_count,
+        true,
+        descending,
+        false,
+        start,
+        limit,
+        !fields.skip_total_count,
+        Some(fields),
+    )
+    .await?;
+    Ok(PagedResult { items, total_count })
 }
 
 /// A favorite edit only needs proof of one visible credit, not the profile.

@@ -58,12 +58,13 @@ pub async fn get_item_ancestors(
     let anchor = rows.last().unwrap_or(&item);
     let (anchor_path, anchor_is_folder) = (anchor.path.clone(), anchor.is_folder);
 
-    let items = rows_to_list_dtos_with_server_id(
+    let mut items = rows_to_list_dtos_with_server_id(
         rows,
         Some(state.server_id.as_str()),
         ItemProjection::Ancestor,
         q.fields.as_deref(),
     );
+    access.apply_viewer_capabilities(&mut items);
     let mut items = project_items_with_image_options(
         items,
         ItemProjection::Ancestor,

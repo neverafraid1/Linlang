@@ -1211,6 +1211,14 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
         .await
         .unwrap();
         assert_eq!(updated["PinnedItemIds"], json!([pinned_id.to_string()]));
+        assert!(
+            updated["LastSyncedAt"].is_string(),
+            "same-source type change must preserve last_synced_at"
+        );
+        assert_eq!(
+            updated["LastSyncStatus"], "pending",
+            "same-source widening must mark list pending for scheduled refresh without wiping snapshot"
+        );
         assert_eq!(
             emby_db::repo::collections::get_item_ids(&pool, target_collection_id.parse().unwrap(),)
                 .await
@@ -1238,6 +1246,68 @@ async fn external_list_collection_sync_with_pinned_and_full_chart() {
             .collect();
         assert_eq!(ids, expected);
     }
+
+    // Widened list is scheduled in due_ids when enabled & auto-refreshing,
+    // and excluded when manual-only (AutoRefreshHours = 0).
+    let list_id_num: i64 = list_id.parse().unwrap();
+    assert!(
+        emby_db::repo::external_lists::due_ids(&pool, chrono::Utc::now())
+            .await
+            .unwrap()
+            .contains(&list_id_num),
+        "widened enabled auto-refresh list must be scheduled in due_ids"
+    );
+    let manual_only = put_auth(
+        &app,
+        &format!("/Linlang/ExternalLists/{list_id}"),
+        &admin_token,
+    )
+    .json(&json!({
+        "Name": list_name, "Provider": "mdblist", "SourceUrl": col_url,
+        "ShowMissingItems": false, "MaxItems": 2, "CollectionType": "movies",
+        "AutoRefreshHours": 0, "Enabled": true,
+        "SourceLibraryIds": [lib_col.to_string()], "PinnedItemIds": [pinned_id.to_string()]
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(manual_only.status(), 200);
+    assert!(
+        !emby_db::repo::external_lists::due_ids(&pool, chrono::Utc::now())
+            .await
+            .unwrap()
+            .contains(&list_id_num),
+        "manual-only list must never be scheduled in due_ids"
+    );
+
+    // Pinning an Episode (non-Movie/Series) must be rejected with 400.
+    let (_pin_series_id, pin_episodes) = insert_test_series_and_episodes(
+        &pool,
+        lib_col,
+        &format!("PinGuardShow_{suffix}"),
+        unique_tmdb_id(),
+        45 * 600_000_000,
+        &[(1, 1, "Ep 1")],
+    )
+    .await;
+    let bad_pin_resp = put_auth(
+        &app,
+        &format!("/Linlang/ExternalLists/{list_id}"),
+        &admin_token,
+    )
+    .json(&json!({
+        "Name": list_name, "Provider": "mdblist", "SourceUrl": col_url,
+        "ShowMissingItems": false, "MaxItems": 2, "CollectionType": "mixed",
+        "SourceLibraryIds": [lib_col.to_string()], "PinnedItemIds": [pin_episodes[0].to_string()]
+    }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        bad_pin_resp.status(),
+        StatusCode::BAD_REQUEST,
+        "Episode pin must be rejected with 400"
+    );
 
     // Cleanup
     app.state.runtime_config.write().await.http_proxy = None;
@@ -3143,7 +3213,10 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
         ),
     );
     let (mock_origin, mock_handle) = spawn_mock_router(mock_router).await;
-    emby_db::repo::settings::set(&pool, "trakt_api_base", &mock_origin)
+    // Route public `http://api.trakt.tv` through the local test HTTP proxy
+    // instead of relying on any loopback SSRF bypass in production code.
+    app.state.runtime_config.write().await.http_proxy = Some(mock_origin);
+    emby_db::repo::settings::set(&pool, "trakt_api_base", "http://api.trakt.tv")
         .await
         .unwrap();
     emby_db::repo::settings::set(&pool, "trakt_client_id", "test-trakt-client-id")
@@ -3259,7 +3332,42 @@ async fn external_list_trakt_provider_and_adopt_existing_collection() {
         .collect();
     assert_eq!(child_ids, vec![m2_id.to_string(), m1_id.to_string()]);
 
+    // Production Trakt sync must reject loopback trakt_api_base (no SSRF bypass)
+    // and pause automatic retries on that permanent configuration failure.
+    emby_db::repo::settings::set(&pool, "trakt_api_base", "http://127.0.0.1:9")
+        .await
+        .unwrap();
+    let loopback_failed = app
+        .post_auth(
+            &format!("/Linlang/ExternalLists/{list_id}/Sync"),
+            &admin_token,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loopback_failed.status(), StatusCode::BAD_REQUEST);
+    let list_id_num: i64 = list_id.parse().unwrap();
+    let failed_row = emby_db::repo::external_lists::get_by_id(&pool, list_id_num)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_row.last_sync_status, "error");
+    assert!(emby_db::repo::external_lists::is_permanent_sync_error(
+        &failed_row
+    ));
+    assert!(
+        !emby_db::repo::external_lists::due_ids(
+            &pool,
+            chrono::Utc::now() + chrono::Duration::hours(48),
+        )
+        .await
+        .unwrap()
+        .contains(&list_id_num),
+        "permanent sync error must stop automatic hourly retries in due_ids"
+    );
+
     // Cleanup
+    app.state.runtime_config.write().await.http_proxy = None;
     let _ = emby_db::repo::settings::set(&pool, "trakt_api_base", "").await;
     let _ = emby_db::repo::settings::set(&pool, "trakt_client_id", "").await;
     let _ = app

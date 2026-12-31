@@ -703,8 +703,11 @@ fn apply_projection_overrides(
     projection: ItemProjection,
     item_type: &str,
 ) {
-    if matches!(projection, ItemProjection::Ancestor) && matches!(item_type, "Season" | "Series") {
-        object.insert("CanDelete".into(), Value::Bool(true));
+    if matches!(projection, ItemProjection::Ancestor)
+        && matches!(item_type, "Season" | "Series")
+        && !object.contains_key("CanDelete")
+    {
+        object.insert("CanDelete".into(), Value::Bool(false));
     }
 }
 
@@ -1183,6 +1186,35 @@ mod tests {
         }
         for key in ["Chapters", "MediaSources", "MediaStreams", "Path", "People"] {
             assert!(!keys.contains(key), "leaked media detail key {key}");
+        }
+    }
+
+    #[test]
+    fn ancestor_projection_preserves_clipped_can_delete_flag() {
+        for item_type in ["Series", "Season"] {
+            let denied = BaseItemDto {
+                item_type: Some(item_type.into()),
+                can_delete: Some(false),
+                ..Default::default()
+            };
+            let projected_denied = project_item_dto(denied, ItemProjection::Ancestor, None, None);
+            assert_eq!(projected_denied["CanDelete"], json!(false), "{item_type}");
+
+            let allowed = BaseItemDto {
+                item_type: Some(item_type.into()),
+                can_delete: Some(true),
+                ..Default::default()
+            };
+            let projected_allowed = project_item_dto(allowed, ItemProjection::Ancestor, None, None);
+            assert_eq!(projected_allowed["CanDelete"], json!(true), "{item_type}");
+
+            let omitted = BaseItemDto {
+                item_type: Some(item_type.into()),
+                can_delete: None,
+                ..Default::default()
+            };
+            let projected_omitted = project_item_dto(omitted, ItemProjection::Ancestor, None, None);
+            assert_eq!(projected_omitted["CanDelete"], json!(false), "{item_type}");
         }
     }
 }

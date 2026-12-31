@@ -37,7 +37,14 @@ impl ServiceFactory {
         let pool =
             emby_db::PgPool::connect_lazy(&config.database_url).map_err(emby_db::DbError::from)?;
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        Ok(Self::new(pool, config, tx).0)
+        let state = Self::new(pool, config, tx).0;
+        // The offline fixture has no outbound proxy or discovery overrides.
+        state
+            .runtime_config
+            .try_write()
+            .map_err(|error| AppError::InternalError(error.to_string()))?
+            .load_network_services(&Default::default())?;
+        Ok(state)
     }
     pub fn isolated_wiring(&self) -> ServiceWiring<'_> {
         ServiceWiring::new(

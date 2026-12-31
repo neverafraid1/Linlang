@@ -72,13 +72,14 @@ struct WsRuntimeLimits {
 // The HTTP handler admits the socket before spawning its upgrade task.
 // Transfer the classifier with that exact permit. Only the API knows how to
 // interpret the original forwarding headers, while the app owns live policy.
-type NetworkClassifier = Arc<dyn Fn(&ClientNetworkConfig) -> bool + Send + Sync>;
+type NetworkClassifier =
+    Arc<dyn Fn(&ClientNetworkConfig) -> Option<std::net::IpAddr> + Send + Sync>;
 tokio::task_local! {
     static WS_NETWORK: NetworkClassifier;
 }
 
 pub async fn with_ws_network<T>(
-    classify: impl Fn(&ClientNetworkConfig) -> bool + Send + Sync + 'static,
+    classify: impl Fn(&ClientNetworkConfig) -> Option<std::net::IpAddr> + Send + Sync + 'static,
     handler: impl Future<Output = T>,
 ) -> T {
     WS_NETWORK.scope(Arc::new(classify), handler).await
@@ -91,7 +92,7 @@ pub(crate) struct RegisteredUpgrade {
 }
 
 impl RegisteredUpgrade {
-    pub(crate) fn is_lan(&self, settings: &ClientNetworkConfig) -> bool {
+    pub(crate) fn client_ip(&self, settings: &ClientNetworkConfig) -> Option<std::net::IpAddr> {
         (self.classify)(settings)
     }
 

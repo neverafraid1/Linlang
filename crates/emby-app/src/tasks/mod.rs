@@ -28,7 +28,7 @@ mod triggers;
 #[cfg(test)]
 mod pg19;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use catalog::{
     CLEAN_PLAYBACK_REPORTING_TASK_KEY, DUCKLOG_EXPORT_TASK_KEY, DUCKLOG_IMPORT_TASK_KEY,
@@ -61,6 +61,20 @@ pub(crate) async fn list_scheduled_tasks(
         })?;
     }
     Ok(rows)
+}
+
+pub(crate) fn validate_restored_schedule(
+    schedule: &emby_db::repo::tasks::TaskSchedule,
+) -> crate::error::AppResult<()> {
+    let task = &schedule.task;
+    validate_triggers(&task.triggers).map_err(|error| {
+        crate::error::AppError::ValidationError(format!(
+            "Invalid triggers for scheduled task {} ({}): {error}",
+            task.id, task.key
+        ))
+    })?;
+    schedule.validate_occurrence()?;
+    Ok(())
 }
 
 pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> crate::error::AppResult<()> {

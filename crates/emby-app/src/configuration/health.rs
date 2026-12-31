@@ -69,12 +69,15 @@ impl Configuration {
             let rt = self.runtime_config.read().await;
             (
                 rt.tmdb_api_key.clone(),
-                rt.http_proxy.clone(),
+                rt.outbound_proxy().map(|url| url.map(str::to_owned)),
                 rt.tmdb_api_base_override.clone(),
             )
         };
         let Some(key) = key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
             return item(Kind::Tmdb, Skipped, "TMDB", "未配置访问密钥");
+        };
+        let Ok(proxy) = proxy else {
+            return item(Kind::Tmdb, Error, "TMDB", "代理配置不可用");
         };
         let client = build_proxy_client(
             proxy.as_deref(),
@@ -117,11 +120,16 @@ impl Configuration {
 }
 
 async fn check_tasks(pool: &emby_db::PgPool) -> Vec<Item> {
-    let Ok(rows) = tasks::list(pool, None).await else {
+    let Ok(rows) = tasks::list_schedules(pool).await else {
         return vec![item(Kind::Task, Error, "计划任务", "无法读取任务记录")];
     };
+    task_health(rows)
+}
+
+fn task_health(rows: Vec<tasks::TaskSchedule>) -> Vec<Item> {
     let mut issues = Vec::new();
-    for task in rows {
+    for schedule in rows {
+        let task = &schedule.task;
         let reason =
             task.last_execution_result
                 .as_ref()
@@ -143,8 +151,15 @@ async fn check_tasks(pool: &emby_db::PgPool) -> Vec<Item> {
                 message.push_str(&redact_log_text(reason));
             }
             issues.push(item(Kind::Task, Error, &task.name, message));
+        } else if schedule.validate_occurrence().is_err() {
+            let mut message = format!("任务 {} 的下次执行记录无效，请重新保存触发条件", task.id);
+            if let Some(reason) = reason {
+                message.push_str(" · ");
+                message.push_str(reason);
+            }
+            issues.push(issue(Kind::Task, &task.id, &task.name, &message));
         } else if let Some(reason) = reason {
-            issues.push(issue(Kind::Task, task.id, &task.name, reason));
+            issues.push(issue(Kind::Task, &task.id, &task.name, reason));
         }
     }
     if issues.is_empty() {
@@ -268,5 +283,23 @@ async fn check_tool(path: &Path, tool: &str) -> Item {
             tool,
             format!("{} · {e}", path.display()),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_health_identifies_only_the_damaged_occurrence() {
+        let mut healthy = crate::tasks::tests::timed_schedule();
+        healthy.task.id = "healthy".into();
+        let mut broken = crate::tasks::tests::timed_schedule();
+        broken.stored = Some("broken".into());
+        let issues = task_health(vec![healthy, broken]);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].id.as_deref(), Some("timed"));
+        assert!(matches!(issues[0].status, Error));
+        assert!(issues[0].message.contains("重新保存"));
     }
 }

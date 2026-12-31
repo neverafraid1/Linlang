@@ -236,6 +236,7 @@ pub fn build_router(state: HttpServices) -> Router {
     // ── API 路由（带认证中间件和 state）─────────────────────────────
     let config = state.config.clone();
     let accounts = state.accounts.clone();
+    let admission = state.maintenance.clone();
     let api_routes = build_api_routes(state);
 
     let mut api_router: Router = Router::new()
@@ -339,7 +340,14 @@ pub fn build_router(state: HttpServices) -> Router {
         }
     }
 
-    api_router.fallback(fallback_handler)
+    // Outermost, including static files and both API prefixes. Track the
+    // final body after delivery permits, range selection and compression.
+    api_router
+        .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            admission,
+            crate::middleware::maintenance::admit_request,
+        ))
 }
 pub(crate) fn emby_file_not_found_response(path: &str) -> Response {
     emby_file_not_found_response_for_method(path, false)

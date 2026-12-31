@@ -28,6 +28,7 @@ impl RuntimeConfig {
             fanart_api_key: self.fanart_api_key.clone(),
             bangumi_access_token: self.bangumi_access_token.clone(),
             http_proxy: self.http_proxy.clone(),
+            proxy_ready: self.outbound_proxy().is_ok(),
             preferred_metadata_language: self.preferred_metadata_language.clone(),
         }
     }

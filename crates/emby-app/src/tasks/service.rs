@@ -1,9 +1,11 @@
 //! Reserve queue capacity before claiming a persistent run.
 
 #[cfg(test)]
+use emby_core::concurrency::lock_unpoisoned;
+#[cfg(test)]
 use std::collections::VecDeque;
 #[cfg(test)]
-use std::sync::LazyLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -57,6 +59,8 @@ pub struct TaskService {
 }
 
 struct TaskServiceInner {
+    #[cfg(test)]
+    hooks: TaskTestHooks,
     state: TaskContext,
     tx: mpsc::Sender<TaskCommand>,
     schedule_changed: Notify,
@@ -84,28 +88,45 @@ pub(super) struct ShutdownSnapshot {
 }
 
 #[cfg(test)]
-type TestGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+#[derive(Default)]
+struct TestGate(Mutex<Option<GateSignals>>);
 
 #[cfg(test)]
-static BEFORE_START_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+type GateSignals = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(test)]
-static AFTER_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+impl TestGate {
+    fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        *lock_unpoisoned(&self.0) = Some((ready_tx, resume_rx));
+        (ready_rx, resume_tx)
+    }
+
+    async fn wait(&self) -> bool {
+        let gate = lock_unpoisoned(&self.0).take();
+        let Some((ready, resume)) = gate else {
+            return false;
+        };
+        let _ = ready.send(());
+        let _ = resume.await;
+        true
+    }
+}
 
 #[cfg(test)]
-static AFTER_ROLLBACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
-
-#[cfg(test)]
-static BEFORE_CANCEL_DB_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
-
-#[cfg(test)]
-static AFTER_CANCEL_PERSIST_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
-
-#[cfg(test)]
-static LOST_ACK_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
-
-#[cfg(test)]
-static RETRY_WORKER_GATES: LazyLock<DashMap<usize, TestGate>> = LazyLock::new(DashMap::new);
+#[derive(Default)]
+struct TaskTestHooks {
+    before_start: TestGate,
+    after_persist: TestGate,
+    after_rollback: TestGate,
+    before_cancel_db: TestGate,
+    after_cancel_persist: TestGate,
+    lost_ack: TestGate,
+    retry_worker: TestGate,
+    claim_commits: Mutex<VecDeque<ClaimCommitFault>>,
+    settlements: Mutex<SettlementFaults>,
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -113,9 +134,6 @@ struct SettlementFaults {
     attempts: usize,
     errors: VecDeque<AppError>,
 }
-
-#[cfg(test)]
-static SETTLEMENT_FAULTS: LazyLock<DashMap<usize, SettlementFaults>> = LazyLock::new(DashMap::new);
 
 #[cfg(test)]
 fn settlement_connection_reset(message: String) -> AppError {
@@ -129,26 +147,9 @@ enum ClaimCommitFault {
     Rollback,
 }
 
-#[cfg(test)]
-static CLAIM_COMMIT_FAULTS: LazyLock<DashMap<usize, VecDeque<ClaimCommitFault>>> =
-    LazyLock::new(DashMap::new);
-
 impl Drop for TaskServiceInner {
     fn drop(&mut self) {
         self.settlement_notify.notify_waiters();
-        #[cfg(test)]
-        {
-            let id = self as *const Self as usize;
-            BEFORE_START_GATES.remove(&id);
-            AFTER_PERSIST_GATES.remove(&id);
-            AFTER_ROLLBACK_GATES.remove(&id);
-            BEFORE_CANCEL_DB_GATES.remove(&id);
-            AFTER_CANCEL_PERSIST_GATES.remove(&id);
-            LOST_ACK_GATES.remove(&id);
-            SETTLEMENT_FAULTS.remove(&id);
-            RETRY_WORKER_GATES.remove(&id);
-            CLAIM_COMMIT_FAULTS.remove(&id);
-        }
     }
 }
 
@@ -318,6 +319,8 @@ impl TaskService {
         let (tx, commands) = mpsc::channel(capacity);
         let (stopping, _) = watch::channel(false);
         let inner = Arc::new(TaskServiceInner {
+            #[cfg(test)]
+            hooks: TaskTestHooks::default(),
             state,
             tx,
             schedule_changed: Notify::new(),
@@ -567,12 +570,12 @@ impl TaskService {
                 }
             }
 
-            #[cfg(test)]
-            Self::wait_at_gate(&RETRY_WORKER_GATES, weak.as_ptr() as usize).await;
             let Some(inner) = weak.upgrade() else {
                 return;
             };
             let service = Self { inner };
+            #[cfg(test)]
+            service.inner.hooks.retry_worker.wait().await;
             retried_on_stop = service.is_stopping();
             if service.settle_pending_undelivered().await.is_err() {
                 // Reinsertions during this pass also notify the worker. Consume
@@ -696,9 +699,7 @@ impl TaskService {
         )
         .await?;
         #[cfg(test)]
-        if completion.is_some()
-            && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
-        {
+        if completion.is_some() && self.inner.hooks.lost_ack.wait().await {
             return Err(settlement_connection_reset(
                 "lost terminal write acknowledgement".into(),
             ));
@@ -932,89 +933,54 @@ impl TaskService {
 
     #[cfg(test)]
     pub(crate) fn arm_before_start_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&BEFORE_START_GATES)
+        self.inner.hooks.before_start.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_lost_ack_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&LOST_ACK_GATES)
+        self.inner.hooks.lost_ack.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_after_persist_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&AFTER_PERSIST_GATES)
+        self.inner.hooks.after_persist.arm()
     }
 
     #[cfg(test)]
     pub(super) fn arm_after_rollback_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&AFTER_ROLLBACK_GATES)
+        self.inner.hooks.after_rollback.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_before_cancel_db_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&BEFORE_CANCEL_DB_GATES)
+        self.inner.hooks.before_cancel_db.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_after_cancel_persist_gate(
         &self,
     ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&AFTER_CANCEL_PERSIST_GATES)
+        self.inner.hooks.after_cancel_persist.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn arm_retry_worker_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        self.arm_gate(&RETRY_WORKER_GATES)
-    }
-
-    #[cfg(test)]
-    fn arm_gate(
-        &self,
-        gates: &DashMap<usize, TestGate>,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let (resume_tx, resume_rx) = oneshot::channel();
-        let id = Arc::as_ptr(&self.inner) as usize;
-        gates.insert(id, (ready_tx, resume_rx));
-        (ready_rx, resume_tx)
-    }
-
-    #[cfg(test)]
-    async fn wait_after_persist_gate(&self) {
-        Self::wait_at_gate(&AFTER_PERSIST_GATES, Arc::as_ptr(&self.inner) as usize).await;
-    }
-
-    #[cfg(test)]
-    async fn wait_at_gate(gates: &DashMap<usize, TestGate>, id: usize) -> bool {
-        let Some((_, (ready_tx, resume_rx))) = gates.remove(&id) else {
-            return false;
-        };
-        let _ = ready_tx.send(());
-        let _ = resume_rx.await;
-        true
+        self.inner.hooks.retry_worker.arm()
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_claim_commit_lost_ack(&self) {
-        CLAIM_COMMIT_FAULTS
-            .entry(Arc::as_ptr(&self.inner) as usize)
-            .or_default()
-            .push_back(ClaimCommitFault::LostAck);
+        lock_unpoisoned(&self.inner.hooks.claim_commits).push_back(ClaimCommitFault::LostAck);
     }
 
     #[cfg(test)]
     pub(crate) fn fail_next_claim_commit_rollback(&self) {
-        CLAIM_COMMIT_FAULTS
-            .entry(Arc::as_ptr(&self.inner) as usize)
-            .or_default()
-            .push_back(ClaimCommitFault::Rollback);
+        lock_unpoisoned(&self.inner.hooks.claim_commits).push_back(ClaimCommitFault::Rollback);
     }
 
     #[cfg(test)]
     pub(crate) fn settlement_attempt_count(&self) -> usize {
-        SETTLEMENT_FAULTS
-            .get(&(Arc::as_ptr(&self.inner) as usize))
-            .map_or(0, |faults| faults.attempts)
+        lock_unpoisoned(&self.inner.hooks.settlements).attempts
     }
 
     #[cfg(test)]
@@ -1024,18 +990,14 @@ impl TaskService {
 
     #[cfg(test)]
     pub(crate) fn fail_next_settlement_error(&self, error: AppError) {
-        let id = Arc::as_ptr(&self.inner) as usize;
-        SETTLEMENT_FAULTS
-            .entry(id)
-            .or_default()
+        lock_unpoisoned(&self.inner.hooks.settlements)
             .errors
             .push_back(error);
     }
 
     #[cfg(test)]
     fn take_injected_settlement_error(&self) -> Option<AppError> {
-        let id = Arc::as_ptr(&self.inner) as usize;
-        let mut faults = SETTLEMENT_FAULTS.entry(id).or_default();
+        let mut faults = lock_unpoisoned(&self.inner.hooks.settlements);
         faults.attempts += 1;
         faults.errors.pop_front()
     }
@@ -1067,13 +1029,13 @@ impl TaskService {
             .jobs
             .run_owned(async move {
                 let tx = emby_db::begin_tx(service.db()).await?;
-                let Some(current) = tasks::locked_triggers(&tx, &id).await? else {
+                let Some(current) = tasks::locked_schedule(&tx, &id).await? else {
                     tx.rollback().await?;
                     return Ok(false);
                 };
                 let next = super::triggers::next_occurrence(&body, Utc::now())
                     .map_err(AppError::ValidationError)?;
-                if current == body {
+                if !super::triggers::needs_reschedule(&current, &body) {
                     tx.rollback().await?;
                     service.notify();
                     return Ok(true);
@@ -1131,7 +1093,7 @@ impl TaskService {
             return Err(stopping_error());
         }
         #[cfg(test)]
-        Self::wait_at_gate(&BEFORE_CANCEL_DB_GATES, Arc::as_ptr(&self.inner) as usize).await;
+        self.inner.hooks.before_cancel_db.wait().await;
         let _db_cancel = self.enter_db_cancel()?;
         let (run, first_request) = match tasks::request_cancel_returning_run(self.db(), id).await? {
             CancelTaskRunResult::CancelRequested(run) => (run, true),
@@ -1140,11 +1102,7 @@ impl TaskService {
             CancelTaskRunResult::NotRunning => return Ok(tasks::CancelTaskResult::NotRunning),
         };
         #[cfg(test)]
-        Self::wait_at_gate(
-            &AFTER_CANCEL_PERSIST_GATES,
-            Arc::as_ptr(&self.inner) as usize,
-        )
-        .await;
+        self.inner.hooks.after_cancel_persist.wait().await;
         if self.record_user_cancel(&run) == CancelDelivery::ShutdownWon
             && !self
                 .inner
@@ -1190,10 +1148,7 @@ impl TaskService {
     async fn commit_claim_tx(&self, tx: emby_db::DbTransaction) -> AppResult<()> {
         #[cfg(test)]
         {
-            let id = Arc::as_ptr(&self.inner) as usize;
-            let fault = CLAIM_COMMIT_FAULTS
-                .get_mut(&id)
-                .and_then(|mut faults| faults.pop_front());
+            let fault = lock_unpoisoned(&self.inner.hooks.claim_commits).pop_front();
             match fault {
                 Some(ClaimCommitFault::LostAck) => {
                     tx.commit().await?;
@@ -1203,7 +1158,7 @@ impl TaskService {
                 }
                 Some(ClaimCommitFault::Rollback) => {
                     tx.rollback().await?;
-                    Self::wait_at_gate(&AFTER_ROLLBACK_GATES, id).await;
+                    self.inner.hooks.after_rollback.wait().await;
                     return Err(AppError::InternalError(
                         "claim commit failed before commit".into(),
                     ));
@@ -1217,7 +1172,7 @@ impl TaskService {
     async fn claim_manual(&self, id: &str, permit: TaskPermit) -> AppResult<StartTaskResult> {
         self.ensure_accepting_claims()?;
         #[cfg(test)]
-        Self::wait_at_gate(&BEFORE_START_GATES, Arc::as_ptr(&self.inner) as usize).await;
+        self.inner.hooks.before_start.wait().await;
         let tx = emby_db::begin_tx(self.db()).await?;
         match tasks::start_returning_run_tx(&tx, id).await? {
             StartTaskRunResult::Started(run) => {
@@ -1229,7 +1184,7 @@ impl TaskService {
                     return Err(error);
                 }
                 #[cfg(test)]
-                self.wait_after_persist_gate().await;
+                self.inner.hooks.after_persist.wait().await;
                 self.enqueue_or_settle(run, permit).await?;
                 Ok(StartTaskResult::Started)
             }
@@ -1288,13 +1243,9 @@ impl TaskService {
             tx.rollback().await?;
             return Ok(());
         }
-        let claims = tasks::claim_scheduled_runs_tx(&tx, permits.len()).await?;
-        let mut runs = Vec::with_capacity(claims.len());
-        for claim in claims {
-            let budget = super::triggers::runtime_budget(&claim.triggers, claim.occurrence)
-                .map_err(AppError::InternalError)?;
-            runs.push((claim.run, budget));
-        }
+        let runs =
+            tasks::claim_scheduled_runs_tx(&tx, permits.len(), super::triggers::runtime_budget)
+                .await?;
         if *shutdown.borrow() || self.is_stopping() {
             tx.rollback().await?;
             return Ok(());
@@ -1324,7 +1275,7 @@ impl TaskService {
             let result = match service.commit_claim_tx(tx).await {
                 Ok(()) => {
                     #[cfg(test)]
-                    service.wait_after_persist_gate().await;
+                    service.inner.hooks.after_persist.wait().await;
                     service.enqueue_or_settle_batch(runs, permits).await
                 }
                 Err(error) => {
@@ -1345,6 +1296,27 @@ impl TaskService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gates_and_faults_belong_to_one_service_and_unlock_before_waiting() -> anyhow::Result<()>
+    {
+        let (_, first, _rx1) = super::super::tests::closed_lazy_task_service(1).await?;
+        let (_, other, _rx2) = super::super::tests::closed_lazy_task_service(1).await?;
+        let (ready, resume) = first.arm_before_start_gate();
+        first.fail_next_settlement("first service only");
+        assert!(!other.inner.hooks.before_start.wait().await);
+        assert!(other.take_injected_settlement_error().is_none());
+        assert_eq!(first.settlement_attempt_count(), 0);
+        let mut waiting = Box::pin(first.inner.hooks.before_start.wait());
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        ready.await?;
+        assert!(first.inner.hooks.before_start.0.try_lock().is_ok());
+        assert!(first.take_injected_settlement_error().is_some());
+        assert!(resume.send(()).is_ok());
+        assert!(waiting.await);
+        assert!(!first.inner.hooks.before_start.wait().await);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn settlement_only_runs_receive_exact_stops_and_shutdown() -> anyhow::Result<()> {

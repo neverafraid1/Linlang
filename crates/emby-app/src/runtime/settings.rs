@@ -1,5 +1,6 @@
 //! Decode persisted settings identically at startup and after a committed patch.
 use super::*;
+use crate::configuration::fields::{Flag, NetworkList, Scalar};
 use emby_core::error::{DomainError, DomainResult};
 
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
@@ -10,6 +11,20 @@ pub struct RuntimeConfigStore {
 }
 
 impl RuntimeConfigStore {
+    /// Read only these policies on startup recovery, serialized with admin saves.
+    pub async fn reload_network_services(&self, db: &emby_db::PgPool) -> crate::AppResult<()> {
+        let _owner = self.lock_updates().await;
+        let settings = match emby_db::repo::settings::get_values(db, &NETWORK_SERVICES).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.write().await.suspend_network_services();
+                return Err(error.into());
+            }
+        };
+        self.write().await.load_network_services(&settings)?;
+        Ok(())
+    }
+
     pub async fn lock_updates(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.system_config_update_lock.clone().lock_owned().await
     }
@@ -67,8 +82,8 @@ impl RuntimeConfigStore {
         if let Some(cached) = self.read().await.remote_client_bitrate_limit.clone() {
             return Ok(cached?);
         }
-        let raw = emby_db::repo::settings::get(db, "remote_client_bitrate_limit").await?;
-        let parsed = persisted_remote_bitrate_limit(raw.as_deref());
+        let raw = emby_db::repo::settings::get(db, Scalar::BITRATE.key).await?;
+        let parsed = Scalar::BITRATE.decode(raw.as_deref());
         self.write().await.remote_client_bitrate_limit = Some(parsed.clone());
         Ok(parsed?)
     }
@@ -95,8 +110,8 @@ impl RuntimeConfigStore {
         if let Some(cached) = self.read().await.enable_remote_access.clone() {
             return Ok(cached?);
         }
-        let raw = emby_db::repo::settings::get(db, "enable_remote_access").await?;
-        let parsed = persisted_flag("enable_remote_access", raw.as_deref(), true);
+        let raw = emby_db::repo::settings::get(db, Flag::REMOTE.key).await?;
+        let parsed = Flag::REMOTE.decode(raw.as_deref());
         self.write().await.enable_remote_access = Some(parsed.clone());
         Ok(parsed?)
     }
@@ -171,37 +186,13 @@ impl ScanDeleteSettings {
     }
 }
 
-fn persisted_flag(key: &str, value: Option<&str>, default: bool) -> DomainResult<bool> {
-    match value {
-        None => Ok(default),
-        Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        Some(_) => Err(DomainError::InvalidConfiguration(format!(
-            "Invalid persisted boolean {key}"
-        ))),
-    }
-}
-
-fn persisted_remote_bitrate_limit(value: Option<&str>) -> DomainResult<u64> {
-    let Some(raw) = value else {
-        return Ok(0);
-    };
-    raw.trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&v| v <= i32::MAX as u64)
-        .ok_or_else(|| {
-            DomainError::InvalidConfiguration(
-                "Invalid persisted remote_client_bitrate_limit, expected 0..=2147483647".into(),
-            )
-        })
-}
-
 impl ClientNetworkConfig {
-    pub(crate) const KEYS: [&'static str; 3] = [
-        "is_behind_proxy",
-        "local_network_addresses",
-        "local_network_subnets",
+    pub(crate) const KEYS: [&'static str; 5] = [
+        Flag::PROXY.key,
+        NetworkList::ADDRESSES.key,
+        NetworkList::SUBNETS.key,
+        NetworkList::FILTER.key,
+        Flag::BLACKLIST.key,
     ];
 
     pub(crate) fn valid_network(entry: &str) -> bool {
@@ -220,32 +211,29 @@ impl ClientNetworkConfig {
         })
     }
 
-    pub(crate) fn validate_list(key: &str, raw: &str) -> DomainResult<()> {
-        if !raw.is_empty() && !raw.split(',').all(|item| Self::valid_network(item.trim())) {
-            return Err(DomainError::InvalidConfiguration(format!(
-                "Invalid persisted network in {key}"
-            )));
-        }
-        Ok(())
+    pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
+        let mut local_networks = NetworkList::ADDRESSES.read(settings)?;
+        local_networks.extend(NetworkList::SUBNETS.read(settings)?);
+        Ok(Self {
+            is_behind_proxy: Flag::PROXY.read(settings)?,
+            local_networks,
+            remote_ip_filter: NetworkList::FILTER.read(settings)?,
+            is_remote_ip_filter_blacklist: Flag::BLACKLIST.read(settings)?,
+        })
     }
 
-    pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
-        let [proxy, addresses, subnets] = Self::KEYS;
-        for key in [addresses, subnets] {
-            if let Some(raw) = settings.get(key) {
-                Self::validate_list(key, raw)?;
-            }
+    /// A nonempty filter requires a resolved address even in blacklist mode.
+    /// Invalid forwarding evidence must never allow bypassing a deny rule.
+    pub fn permits_ip(&self, ip: Option<std::net::IpAddr>) -> bool {
+        if self.remote_ip_filter.is_empty() || self.is_local_ip(ip) {
+            return true;
         }
-        Ok(Self {
-            is_behind_proxy: persisted_flag(proxy, settings.get(proxy).map(String::as_str), false)?,
-            local_networks: [addresses, subnets]
-                .into_iter()
-                .filter_map(|key| settings.get(key))
-                .flat_map(|value| value.split(','))
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .collect(),
+        ip.is_some_and(|ip| {
+            let matched = self
+                .remote_ip_filter
+                .iter()
+                .any(|entry| ip_matches_local_network(ip.to_canonical(), entry));
+            matched != self.is_remote_ip_filter_blacklist
         })
     }
 
@@ -302,15 +290,92 @@ fn ip_matches_local_network(ip: std::net::IpAddr, configured: &str) -> bool {
     prefix <= common_bits
 }
 
+const NETWORK_SERVICES: [&str; 3] = ["http_proxy", Flag::DISCOVERY.key, "discovery_advertise_url"];
+
+pub(crate) fn network_policy_key(key: &str) -> bool {
+    ClientNetworkConfig::KEYS.contains(&key)
+        || NETWORK_SERVICES.contains(&key)
+        || key == Flag::REMOTE.key
+        || key == Scalar::BITRATE.key
+}
+
+pub(crate) fn validate_proxy(raw: &str) -> DomainResult<()> {
+    let invalid = || DomainError::InvalidConfiguration("Invalid HTTP proxy URL".into());
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    if !url.has_host()
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('\\')
+        || raw
+            .split_once("://")
+            .is_none_or(|(_, host)| host.starts_with('/'))
+        || !matches!(url.scheme(), "http" | "https")
+    {
+        return Err(invalid());
+    }
+    reqwest::Proxy::all(raw).map_err(|_| invalid())?;
+    Ok(())
+}
+
 impl RuntimeConfig {
+    pub fn suspend_network_services(&mut self) {
+        self.proxy_status = None;
+        self.http_proxy = None;
+        self.discovery_enabled = None;
+        self.discovery_advertise_url = None;
+    }
+
+    pub fn outbound_proxy(&self) -> DomainResult<Option<&str>> {
+        self.proxy_status
+            .as_ref()
+            .ok_or_else(|| {
+                DomainError::InvalidConfiguration("Outbound proxy policy unavailable".into())
+            })?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(self.http_proxy.as_deref())
+    }
+
+    pub fn discovery_policy(&self) -> DomainResult<(bool, Option<&str>)> {
+        let unavailable =
+            || DomainError::InvalidConfiguration("LAN discovery policy unavailable".into());
+        let enabled = self
+            .discovery_enabled
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let url = self
+            .discovery_advertise_url
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((*enabled, url.as_deref()))
+    }
+
+    pub fn load_network_services(
+        &mut self,
+        settings: &HashMap<String, String>,
+    ) -> DomainResult<()> {
+        let mut invalid = None;
+        for key in NETWORK_SERVICES {
+            if let Err(error) = self.apply_setting(key, settings.get(key).map(String::as_str)) {
+                tracing::error!(%error, "Network service suspended");
+                invalid.get_or_insert(error);
+            }
+        }
+        invalid.map_or(Ok(()), Err)
+    }
+
     pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> DomainResult<()> {
         self.ui_culture = Some("zh-CN".to_owned());
         self.delete_settings_ready = false;
-        let mut invalid = None;
+        let mut invalid = self.load_network_services(settings).err();
         for (key, value) in settings {
             if key != "hardware_acceleration"
-                && key != "remote_client_bitrate_limit"
-                && key != "enable_remote_access"
+                && !NETWORK_SERVICES.contains(&key.as_str())
+                && key != Scalar::BITRATE.key
+                && key != Flag::REMOTE.key
                 && !ClientNetworkConfig::KEYS.contains(&key.as_str())
                 && !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
@@ -322,28 +387,20 @@ impl RuntimeConfig {
         // Always record `remote_client_bitrate_limit` explicitly so missing
         // becomes `Some(Ok(0))` (unlimited) and corrupt becomes `Some(Err(_))`
         // (fail-closed for WAN callers instead of degrading to unlimited).
-        let remote_limit = persisted_remote_bitrate_limit(
-            settings
-                .get("remote_client_bitrate_limit")
-                .map(String::as_str),
-        );
+        let remote_limit = Scalar::BITRATE.read(settings);
         if let Err(ref error) = remote_limit {
             tracing::error!(%error, "Cannot load persisted remote_client_bitrate_limit");
             invalid.get_or_insert_with(|| error.clone());
         }
         self.remote_client_bitrate_limit = Some(remote_limit);
-        let remote_access = persisted_flag(
-            "enable_remote_access",
-            settings.get("enable_remote_access").map(String::as_str),
-            true,
-        );
+        let remote_access = Flag::REMOTE.read(settings);
         if let Err(ref error) = remote_access {
             tracing::error!(%error, "Cannot load persisted enable_remote_access");
             invalid.get_or_insert_with(|| error.clone());
         }
         self.enable_remote_access = Some(remote_access);
         // A complete snapshot also resolves the legacy hardware toggle and
-        // combines all three network keys. A patch may contain only one.
+        // combines all network keys. A patch may contain only one.
         match emby_core::config::resolved_hardware_acceleration_setting(settings) {
             Ok(backend) => self.hardware_acceleration = backend.to_owned(),
             Err(error) => {
@@ -397,47 +454,57 @@ impl RuntimeConfig {
                 self.preferred_metadata_language = value.map(str::to_owned)
             }
             "metadata_country_code" => self.metadata_country_code = value.map(str::to_owned),
-            "http_proxy" => self.http_proxy = text(),
+            "http_proxy" => {
+                let status = value.map_or(Ok(()), validate_proxy);
+                self.proxy_status = Some(status.clone());
+                self.http_proxy = None;
+                status?;
+                self.http_proxy = value.map(str::to_owned);
+            }
             "hardware_acceleration" => {
                 self.hardware_acceleration =
                     emby_core::config::parse_hardware_acceleration(value.unwrap_or("none"))?
                         .to_owned()
             }
-            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback" => {
-                self.allow_hw_transcode_software_fallback = persisted_flag(key, value, false)?
+            key if key == Flag::FALLBACK.key => {
+                self.allow_hw_transcode_software_fallback = Flag::FALLBACK.decode(value)?
             }
-            "configuration_section_Encoding_EnableSubtitleExtraction" => {
-                self.enable_subtitle_extraction = persisted_flag(key, value, false)?
+            key if key == Flag::SUBTITLES.key => {
+                self.enable_subtitle_extraction = Flag::SUBTITLES.decode(value)?
             }
-            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction" => {
-                self.enable_on_the_fly_attachment_extraction = persisted_flag(key, value, false)?
+            key if key == Flag::ATTACHMENTS.key => {
+                self.enable_on_the_fly_attachment_extraction = Flag::ATTACHMENTS.decode(value)?
             }
-            "is_behind_proxy" => {
+            key if ClientNetworkConfig::KEYS.contains(&key) => {
                 self.client_network = None;
-                persisted_flag(key, value, false)?;
-            }
-            "local_network_addresses" | "local_network_subnets" => {
-                self.client_network = None;
-                if let Some(raw) = value {
-                    ClientNetworkConfig::validate_list(key, raw)?;
+                if let Some(list) = NetworkList::ALL.into_iter().find(|spec| spec.key == key) {
+                    list.decode(value)?;
+                } else if let Some(flag) = Flag::ALL.into_iter().find(|spec| spec.key == key) {
+                    flag.decode(value)?;
                 }
             }
             "remote_client_bitrate_limit" => {
-                let parsed = persisted_remote_bitrate_limit(value);
+                let parsed = Scalar::BITRATE.decode(value);
                 self.remote_client_bitrate_limit = Some(parsed.clone());
                 parsed?;
             }
             "enable_remote_access" => {
-                let parsed = persisted_flag(key, value, true);
+                let parsed = Flag::REMOTE.decode(value);
                 self.enable_remote_access = Some(parsed.clone());
                 parsed?;
             }
-            "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
+            "discovery_enabled" => {
+                let enabled = Flag::DISCOVERY.decode(value);
+                self.discovery_enabled = Some(enabled.clone());
+                enabled?;
+            }
             "discovery_advertise_url" => {
-                self.discovery_advertise_url = value
+                let parsed = value
                     .map(crate::discovery::advertise_url)
-                    .transpose()?
-                    .map(str::to_owned)
+                    .transpose()
+                    .map(|url| url.map(str::to_owned));
+                self.discovery_advertise_url = Some(parsed.clone());
+                parsed?;
             }
             MIN_ITEMS => {
                 self.scan_delete_protect_min_items = ScanDeleteSettings::parse_min_items(value)
@@ -460,7 +527,13 @@ impl RuntimeConfig {
                     .as_ref()
                     .map_err(Clone::clone)?;
             }
-            _ => {}
+            _ => {
+                if let Some(spec) = Scalar::plain(0).into_iter().find(|spec| spec.key == key) {
+                    spec.decode(value)?;
+                } else if let Some(spec) = Flag::ALL.into_iter().find(|spec| spec.key == key) {
+                    spec.decode(value)?;
+                }
+            }
         }
         Ok(())
     }
@@ -481,9 +554,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn invalid_persisted_flags_are_rejected_on_patch_and_restart() {
+    fn invalid_persisted_fields_are_rejected_on_patch_and_restart() {
         for key in [
             "is_behind_proxy",
+            "is_remote_ip_filter_blacklist",
+            "enable_case_sensitive_item_ids",
+            "public_port",
+            "library_monitor_delay_seconds",
+            "simultaneous_stream_limit",
+            "remote_client_bitrate_limit",
             "discovery_enabled",
             "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
             "configuration_section_Encoding_EnableSubtitleExtraction",
@@ -500,6 +579,9 @@ mod tests {
     fn invalid_network_does_not_skip_independent_deletion_settings() -> DomainResult<()> {
         for (key, value) in [
             ("is_behind_proxy", "invalid"),
+            ("remote_ip_filter", "192.0.2.0/33"),
+            ("remote_ip_filter", "192.0.2.1,,::1"),
+            ("is_remote_ip_filter_blacklist", "yes"),
             ("local_network_addresses", "192.0.2.1/"),
             ("local_network_subnets", "192.0.2.0/24,,::1"),
         ] {
@@ -521,6 +603,65 @@ mod tests {
     }
 
     #[test]
+    fn network_services_require_confirmed_settings_and_recover_independently() -> DomainResult<()> {
+        let mut rt = RuntimeConfig::default();
+        assert!(rt.outbound_proxy().is_err() && rt.discovery_policy().is_err());
+        rt.load_settings(&HashMap::new())?;
+        assert_eq!(rt.outbound_proxy()?, None);
+        assert_eq!(rt.discovery_policy()?, (true, None));
+        rt.suspend_network_services();
+        assert!(rt.outbound_proxy().is_err() && rt.discovery_policy().is_err());
+        for bad in [
+            "",
+            "   ",
+            "bad proxy",
+            "https:///no-host",
+            "file:///tmp/ignored",
+        ] {
+            assert!(
+                rt.load_settings(&HashMap::from([("http_proxy".into(), bad.into())]))
+                    .is_err()
+            );
+            assert!(rt.outbound_proxy().is_err());
+            assert_eq!(rt.discovery_policy()?, (true, None));
+        }
+        let mut stored = HashMap::from([
+            ("http_proxy".into(), "http://proxy:8080".into()),
+            ("discovery_enabled".into(), "bad".into()),
+        ]);
+        assert!(rt.load_network_services(&stored).is_err());
+        assert_eq!(rt.outbound_proxy()?, Some("http://proxy:8080"));
+        assert!(rt.discovery_policy().is_err());
+        stored.insert("discovery_enabled".into(), "false".into());
+        rt.load_network_services(&stored)?;
+        assert_eq!(rt.discovery_policy()?, (false, None));
+        stored.insert("discovery_advertise_url".into(), "bad".into());
+        assert!(rt.load_network_services(&stored).is_err());
+        assert!(rt.discovery_policy().is_err());
+        rt.load_network_services(&HashMap::new())?;
+        assert_eq!(rt.discovery_policy()?, (true, None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_reload_withdraws_previously_loaded_network_services() {
+        let state = crate::runtime::tests::test_state();
+        let runtime = &state.runtime_config;
+        assert!(runtime.read().await.outbound_proxy().is_ok());
+        assert!(runtime.read().await.discovery_policy().is_ok());
+        state.db.close().await;
+        assert!(runtime.reload_network_services(&state.db).await.is_err());
+        let rt = runtime.read().await;
+        assert!(rt.discovery_policy().is_err());
+        assert!(rt.outbound_proxy().is_err());
+        assert!(
+            rt.scrape_settings(&state.providers)
+                .provider_bundle("en", "US")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn unsafe_persisted_discovery_url_cannot_be_published_or_logged() {
         let key = "discovery_advertise_url";
         let url = "https://user:secret@nas";
@@ -529,7 +670,7 @@ mod tests {
         assert!(live.apply_setting(key, Some(url)).is_err());
         let error = live.load_settings(&settings).unwrap_err();
         assert!(!error.to_string().contains("secret"));
-        assert!(live.discovery_advertise_url.is_none());
+        assert!(matches!(live.discovery_advertise_url, Some(Err(_))));
     }
 
     #[test]
@@ -561,7 +702,11 @@ mod tests {
             assert_eq!(config.tmdb_api_key, None);
             assert_eq!(config.opensubtitles_password.as_deref(), Some(" spaced "));
             assert_eq!(
-                config.discovery_advertise_url.as_deref(),
+                config
+                    .discovery_advertise_url
+                    .as_ref()
+                    .and_then(|value| value.as_ref().ok())
+                    .and_then(Option::as_deref),
                 Some("https://nas")
             );
             assert!(config.enable_subtitle_extraction);
@@ -706,11 +851,45 @@ mod tests {
     }
 
     #[test]
+    fn remote_filter_respects_lan_exemptions_and_address_families() -> anyhow::Result<()> {
+        for blacklist in [false, true] {
+            let mut stored = HashMap::from([
+                (
+                    "is_remote_ip_filter_blacklist".into(),
+                    blacklist.to_string(),
+                ),
+                ("local_network_subnets".into(), "203.0.113.0/24".into()),
+                ("remote_ip_filter".into(), String::new()),
+            ]);
+            let empty = ClientNetworkConfig::from_settings(&stored)?;
+            assert!(empty.permits_ip(Some("198.51.100.3".parse()?)));
+            assert!(empty.permits_ip(None));
+            stored.insert(
+                "remote_ip_filter".into(),
+                "127.0.0.1,203.0.113.10,192.0.2.1,198.51.100.0/24,2001:db8::/48".into(),
+            );
+            let network = ClientNetworkConfig::from_settings(&stored)?;
+            for lan in ["127.0.0.1", "10.0.0.1", "203.0.113.10", "203.0.113.11"] {
+                assert!(network.permits_ip(Some(lan.parse()?)));
+            }
+            for matched in ["192.0.2.1", "::ffff:198.51.100.7", "2001:db8::1"] {
+                assert_eq!(network.permits_ip(Some(matched.parse()?)), !blacklist);
+            }
+            for outside in ["192.0.2.2", "2001:db8:1::1"] {
+                assert_eq!(network.permits_ip(Some(outside.parse()?)), blacklist);
+            }
+            assert!(!network.permits_ip(None));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn client_network_is_local_ip_matches_builtin_and_configured_ranges()
     -> Result<(), std::net::AddrParseError> {
         let config = ClientNetworkConfig {
             is_behind_proxy: false,
             local_networks: vec!["203.0.113.0/24".into()],
+            ..Default::default()
         };
         assert!(config.is_local_ip(Some("127.0.0.1".parse()?)));
         assert!(config.is_local_ip(Some("::ffff:192.168.1.50".parse()?)));

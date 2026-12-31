@@ -334,7 +334,7 @@ pub enum ConditionalFetch<T> {
 }
 
 impl<T> ConditionalFetch<T> {
-    fn map<U>(self, parse: impl FnOnce(T) -> U) -> ConditionalFetch<U> {
+    pub(super) fn map<U>(self, parse: impl FnOnce(T) -> U) -> ConditionalFetch<U> {
         match self {
             Self::NotModified => ConditionalFetch::NotModified,
             Self::Data { items, etags } => ConditionalFetch::Data {

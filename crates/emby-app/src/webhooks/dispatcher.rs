@@ -4,10 +4,7 @@
 use crate::error::{AppResult, transient_http_status, transient_http_transport};
 use crate::runtime::{LibraryEvents, RuntimeConfigStore};
 use chrono::{DateTime, Utc};
-use emby_core::webhook::{
-    DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
-    UserWebhookKind, WebhookEvent,
-};
+use emby_core::webhook::{UserWebhookKind, WebhookEvent};
 use emby_db::models::{MediaItemRow, UserNotificationRow};
 pub use emby_dto::admin::{WebhookDeliveryRecord, WebhookTestResult};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -21,28 +18,22 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::payload::{
+    NotificationSessionInfo, NotificationUserDto, PlaybackDetails, build_admin_payload,
+    build_group_payload, build_library_deleted_payload, build_library_new_item_payload,
+    build_playback_payload, build_startup_payload, build_task_payload, build_test_payload,
+    build_user_data_payload, build_user_event_payload,
+};
+use super::queue::{
+    Attempt, Deliveries, EncodedPayload, MAX_GLOBAL_QUEUE, PendingSeriesGroup, SeriesGroupKey,
+};
 use crate::http_client::{HttpClientSnapshot, ProxyHttpClientCache};
 use crate::webhooks::catalog::{DEFAULT_SERVER_NAME, NOTIFIER_KEY};
-use crate::webhooks::payload::{
-    NotificationPlaybackInfo, NotificationSessionInfo, NotificationUserDto, WebhookPayload,
-    build_deleted_item_value, build_test_payload, item_dto_to_webhook_value,
-    sanitize_item_for_webhook,
-};
-use emby_catalog::item_dto::row_to_dto_with_server_id;
 use tokio::time::Instant as Deadline;
 
 const DELIVERY_LOG_CAPACITY: usize = 50;
 const MAX_CONCURRENT_DELIVERIES: usize = 4;
-const MAX_PER_ENDPOINT_QUEUE: usize = 4096;
-const MAX_GLOBAL_QUEUE: usize = 16384;
-const MAX_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
-const ENDPOINT_BYTES: usize = 16 * 1024 * 1024;
-const GLOBAL_BYTES: usize = 64 * 1024 * 1024;
-const MAX_GROUPS: usize = 1024;
-const MAX_GROUP_AGE: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(2)];
-const GROUP_ITEMS_DEBOUNCE: Duration = Duration::from_secs(5);
 const AUTH_FAILURE_RATE_LIMIT: Duration = Duration::from_secs(30);
 const MAX_AUTH_FAILURE_TRACKED_KEYS: usize = 1024;
 
@@ -209,11 +200,17 @@ impl WebhookConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mutation {
+    Destination(Uuid),
+    Owner(Uuid),
+}
+
 #[derive(Default)]
-struct ConfigSnapshot {
+pub(super) struct ConfigSnapshot {
     ready: bool,
-    unsettled: Option<Uuid>,
-    endpoints: HashMap<Uuid, Arc<WebhookConfig>>,
+    unsettled: Option<Mutation>,
+    pub(super) endpoints: HashMap<Uuid, Arc<WebhookConfig>>,
 }
 
 impl ConfigSnapshot {
@@ -248,7 +245,7 @@ impl ConfigSnapshot {
             .collect()
     }
 
-    fn live(&self, id: Uuid, updated_at: DateTime<Utc>) -> Option<&Arc<WebhookConfig>> {
+    pub(super) fn live(&self, id: Uuid, updated_at: DateTime<Utc>) -> Option<&Arc<WebhookConfig>> {
         self.endpoints
             .get(&id)
             .filter(|cfg| cfg.updated_at == updated_at)
@@ -302,8 +299,14 @@ impl WebhookService {
     // still in progress. Never hold the snapshot lock across either query.
     async fn reload_owned(&self) -> AppResult<()> {
         let unsettled = self.configs.read().await.unsettled;
-        if let Some(id) = unsettled {
-            emby_db::repo::notifications::check_destination_settled(&self.db, id).await?;
+        match unsettled {
+            Some(Mutation::Destination(id)) => {
+                emby_db::repo::notifications::check_destination_settled(&self.db, id).await?;
+            }
+            Some(Mutation::Owner(id)) => {
+                emby_db::repo::notifications::check_owner_settled(&self.db, id).await?;
+            }
+            None => {}
         }
         let rows = emby_db::repo::notifications::list_enabled_webhooks(&self.db).await?;
         let mut endpoints = HashMap::new();
@@ -364,7 +367,7 @@ impl WebhookService {
 
     /// Resolve a lost commit acknowledgement before even reading the row for
     /// validation. Otherwise a replay can return a stale "unchanged" result.
-    pub(super) async fn begin_publication(&self) -> AppResult<tokio::sync::MutexGuard<'_, ()>> {
+    pub(crate) async fn begin_publication(&self) -> AppResult<tokio::sync::MutexGuard<'_, ()>> {
         let owner = self.publication.lock().await;
         if self.configs.read().await.unsettled.is_some() {
             self.reload_owned().await?;
@@ -380,20 +383,58 @@ impl WebhookService {
         id: Uuid,
         write: impl Future<Output = emby_db::DbResult<T>>,
     ) -> AppResult<T> {
-        self.configs.write().await.endpoints.remove(&id);
+        self.persist_change(Mutation::Destination(id), write).await
+    }
+
+    /// The deletion owner takes begin_publication before opening its database
+    /// transaction. This avoids waiting for a webhook save holding a foreign key.
+    pub(crate) async fn commit_owner_deletion(
+        &self,
+        owner: Uuid,
+        commit: impl Future<Output = emby_db::DbResult<()>>,
+    ) -> AppResult<()> {
+        self.persist_change(Mutation::Owner(owner), commit).await
+    }
+
+    fn notify_change(&self, snapshot: &ConfigSnapshot) {
+        self.events.set_deleted_webhook_subscribers(
+            snapshot
+                .endpoints
+                .values()
+                .any(|cfg| cfg.event_ids.contains("library.deleted")),
+        );
+        self.changed.notify_one();
+    }
+
+    async fn persist_change<T>(
+        &self,
+        mutation: Mutation,
+        write: impl Future<Output = emby_db::DbResult<T>>,
+    ) -> AppResult<T> {
+        {
+            let mut snapshot = self.configs.write().await;
+            match mutation {
+                Mutation::Destination(id) => {
+                    snapshot.endpoints.remove(&id);
+                }
+                Mutation::Owner(owner) => snapshot
+                    .endpoints
+                    .retain(|_, cfg| cfg.user_id != Some(owner)),
+            }
+            self.notify_change(&snapshot);
+        }
         match write.await {
             Ok(result) => Ok(result),
             Err(error) => {
-                // No partial publication may revive targets if the authoritative
-                // reload also fails. Never replay the mutation itself.
-                *self.configs.write().await = ConfigSnapshot {
-                    unsettled: Some(id),
-                    ..Default::default()
-                };
-                self.events.set_deleted_webhook_subscribers(false);
-                self.changed.notify_one();
+                // Never replay a mutation. Unaffected endpoints can continue
+                // serving while a lost acknowledgement is reconciled.
+                {
+                    let mut snapshot = self.configs.write().await;
+                    snapshot.ready = false;
+                    snapshot.unsettled = Some(mutation);
+                }
                 if let Err(reload) = self.reload_owned().await {
-                    tracing::error!(%reload, "Webhook delivery disabled after uncertain mutation");
+                    tracing::error!(%reload, "Retired webhooks remain disabled after uncertain mutation");
                     if reload.is_retryable_db_error() {
                         self.retry_load.notify_one();
                     }
@@ -438,13 +479,7 @@ impl WebhookService {
         } else {
             snapshot.endpoints.remove(&id);
         }
-        self.changed.notify_one();
-        self.events.set_deleted_webhook_subscribers(
-            snapshot
-                .endpoints
-                .values()
-                .any(|cfg| cfg.event_ids.contains("library.deleted")),
-        );
+        self.notify_change(&snapshot);
         Ok(())
     }
 
@@ -644,12 +679,7 @@ impl WebhookService {
                     }
                     _ = self.changed.notified() => {
                         let snapshot = self.configs.read().await;
-                        queues.retire_stale(&snapshot);
-                        groups.retain(|key, group| {
-                            let live = snapshot.live(key.endpoint_id, key.updated_at).is_some();
-                            if !live { queues.release_group(key.endpoint_id, group.seen.len()); }
-                            live
-                        });
+                        queues.invalidate(&snapshot, &mut groups);
                     }
                     _ = async { if let Some(end) = deadline { tokio::time::sleep_until(end).await; } }, if deadline.is_some() => {}
                     maybe_event = rx.recv(), if drain.is_none() || !rx.is_empty() => {
@@ -675,20 +705,13 @@ impl WebhookService {
         let snapshot = self.configs.read().await;
         queues.wake_due(Deadline::now());
         while workers.len() < MAX_CONCURRENT_DELIVERIES {
-            let Some(id) = queues.ready.pop_front() else {
+            let Some((config, body)) = queues.next(&snapshot) else {
                 break;
             };
-            let Some(head) = queues.endpoints.get(&id).and_then(|q| q.items.front()) else {
-                continue;
-            };
-            let Some(config) = snapshot.live(id, head.updated_at).cloned() else {
-                queues.advance(id);
-                continue;
-            };
-            let body = Arc::clone(&head.body);
+            let id = config.id;
             let service = Arc::clone(self);
             let task = workers.spawn(async move { service.attempt(&config, &body, true).await });
-            queues.owners.insert(task.id(), id);
+            queues.started(task.id(), id);
         }
     }
 
@@ -697,23 +720,9 @@ impl WebhookService {
         queues: &mut Deliveries,
         joined: Result<(tokio::task::Id, Attempt), tokio::task::JoinError>,
     ) {
-        let (task, attempt) = match joined {
-            Ok(done) => done,
-            Err(error) => {
-                warn!(%error, "Webhook delivery worker failed");
-                if let Some(id) = queues.owners.remove(&error.id()) {
-                    queues.advance(id);
-                }
-                return;
-            }
-        };
-        let Some(id) = queues.owners.remove(&task) else {
-            return;
-        };
         let snapshot = self.configs.read().await;
-        if !queues.park(id, &snapshot, &attempt) {
-            self.record_delivery(attempt.record);
-            queues.advance(id);
+        if let Some(record) = queues.finish(joined, &snapshot) {
+            self.record_delivery(record);
         }
     }
 
@@ -855,10 +864,12 @@ impl WebhookService {
                     &row,
                     load_user_dto(&self.db, user_id).await?,
                     load_session_dto(&self.db, session_id).await?,
-                    position_ticks,
-                    played_to_completion,
-                    play_session_id,
-                    media_source_id.as_deref(),
+                    PlaybackDetails {
+                        position_ticks,
+                        played_to_completion,
+                        play_session_id,
+                        media_source_id,
+                    },
                     &server_name,
                     server_id,
                 )
@@ -905,10 +916,14 @@ impl WebhookService {
                     kind,
                     user_id,
                     &user_name,
-                    device_name,
-                    client_name,
-                    device_id,
-                    remote_end_point,
+                    NotificationSessionInfo {
+                        device_name,
+                        client: client_name,
+                        device_id,
+                        remote_end_point,
+                        application_version: None,
+                        id: None,
+                    },
                     &server_name,
                     server_id,
                 )
@@ -919,46 +934,22 @@ impl WebhookService {
                 task_name,
                 task_key,
                 error_message,
-            } => {
-                let (title, severity) = match kind {
-                    TaskWebhookKind::Completed => (format!("{task_name} completed"), "Info"),
-                    TaskWebhookKind::Failed => (format!("{task_name} failed"), "Error"),
-                    TaskWebhookKind::Cancelled => (format!("{task_name} cancelled"), "Warning"),
-                };
-                WebhookPayload {
-                    description: error_message.or_else(|| Some(format!("Task key: {task_key}"))),
-                    severity: severity.to_string(),
-                    ..WebhookPayload::new(kind.event_id(), title, &server_name, server_id)
-                }
-            }
+            } => build_task_payload(
+                kind,
+                task_name,
+                task_key,
+                error_message,
+                &server_name,
+                server_id,
+            ),
             WebhookEvent::AdminNotification {
                 name,
                 description,
                 image_url: _,
                 url,
                 level,
-            } => {
-                let severity = match level.trim().to_ascii_lowercase().as_str() {
-                    "error" => "Error",
-                    "warning" | "warn" => "Warning",
-                    _ => "Info",
-                };
-                WebhookPayload {
-                    description: (!description.trim().is_empty()).then_some(description),
-                    url: url.filter(|u| !u.trim().is_empty()),
-                    severity: severity.to_string(),
-                    ..WebhookPayload::new("notifications.admin", name, &server_name, server_id)
-                }
-            }
-            WebhookEvent::SystemStartup => WebhookPayload {
-                description: Some(format!("{server_name} is now running.")),
-                ..WebhookPayload::new(
-                    "system.serverstartup",
-                    format!("{server_name} started"),
-                    &server_name,
-                    server_id,
-                )
-            },
+            } => build_admin_payload(name, description, url, level, &server_name, server_id),
+            WebhookEvent::SystemStartup => build_startup_payload(&server_name, server_id),
         };
         per_endpoint_queues.broadcast(&subscribers, &payload);
         Ok(())
@@ -1011,17 +1002,7 @@ impl WebhookService {
         let payload = if count == 1 {
             build_library_new_item_payload(&row, &server_name, server_id)
         } else {
-            let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
-            sanitize_item_for_webhook(&mut dto, row.path.as_deref());
-            let title = format!(
-                "{} added {} new episodes on {}",
-                row.name, count, server_name
-            );
-            WebhookPayload {
-                description: row.overview,
-                item: Some(item_dto_to_webhook_value(&dto)),
-                ..WebhookPayload::new("library.new", title, &server_name, server_id)
-            }
+            build_group_payload(&row, count, &server_name, server_id)
         };
         if let Some(body) = EncodedPayload::new(&payload) {
             per_endpoint_queues.push(key.endpoint_id, key.updated_at, Arc::new(body));
@@ -1159,239 +1140,6 @@ async fn load_new_items(
     Ok(chunk.iter().filter_map(|id| rows.remove(id)).collect())
 }
 
-// A later edit must never attach pending episode IDs to a new destination.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-struct SeriesGroupKey {
-    endpoint_id: Uuid,
-    updated_at: DateTime<Utc>,
-    library_id: i64,
-    series_id: i64,
-}
-
-struct PendingSeriesGroup {
-    first: i64,
-    order: Deadline,
-    seen: HashSet<i64>,
-    flush_at: Deadline,
-}
-
-struct EncodedPayload {
-    event: String,
-    json: String,
-}
-
-impl EncodedPayload {
-    fn new(payload: &WebhookPayload) -> Option<Self> {
-        let mut writer = LimitedJson(Vec::new());
-        if serde_json::to_writer(&mut writer, payload).is_err() {
-            warn!("Oversized or invalid webhook payload");
-            return None;
-        }
-        Some(Self {
-            event: payload.event.clone(),
-            json: String::from_utf8(writer.0).ok()?,
-        })
-    }
-}
-
-struct LimitedJson(Vec<u8>);
-
-impl std::io::Write for LimitedJson {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.len() > MAX_PAYLOAD_BYTES - self.0.len() {
-            return Err(std::io::Error::other("Webhook payload exceeds byte limit"));
-        }
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Delivery {
-    updated_at: DateTime<Utc>,
-    body: Arc<EncodedPayload>,
-    attempts: usize,
-}
-
-struct Attempt {
-    record: WebhookDeliveryRecord,
-    retryable: bool,
-    cooldown: Option<Duration>,
-}
-
-#[derive(Default)]
-struct EndpointQueue {
-    items: VecDeque<Delivery>,
-    bytes: usize,
-    grouped: usize,
-    // None inside the tuple means an unrepresentably far future deadline.
-    parked: Option<(DateTime<Utc>, Option<Deadline>)>,
-}
-
-#[derive(Default)]
-struct Deliveries {
-    endpoints: HashMap<Uuid, EndpointQueue>,
-    ready: VecDeque<Uuid>,
-    owners: HashMap<tokio::task::Id, Uuid>,
-    count: usize,
-    bytes: usize,
-}
-
-impl Deliveries {
-    fn room(&self, id: Uuid, bytes: usize) -> bool {
-        self.count < MAX_GLOBAL_QUEUE
-            && self.bytes + bytes <= GLOBAL_BYTES
-            && self
-                .endpoints
-                .get(&id)
-                .map_or(self.endpoints.len() < MAX_GLOBAL_QUEUE, |q| {
-                    q.items.len() + q.grouped < MAX_PER_ENDPOINT_QUEUE
-                        && q.bytes + bytes <= ENDPOINT_BYTES
-                })
-    }
-
-    fn full_for_all(&self, configs: &[Arc<WebhookConfig>]) -> bool {
-        let full = !configs.iter().any(|cfg| self.room(cfg.id, 1));
-        if full {
-            warn!("Webhook queue at capacity, dropping remaining event items");
-        }
-        full
-    }
-
-    fn broadcast(&mut self, configs: &[Arc<WebhookConfig>], payload: &WebhookPayload) {
-        let Some(body) = EncodedPayload::new(payload).map(Arc::new) else {
-            return;
-        };
-        for cfg in configs {
-            self.push(cfg.id, cfg.updated_at, Arc::clone(&body));
-        }
-    }
-
-    fn push(&mut self, id: Uuid, updated_at: DateTime<Utc>, body: Arc<EncodedPayload>) {
-        // Keep the active head charged and immutable until its final result.
-        let bytes = body.json.capacity();
-        if !self.room(id, bytes) {
-            warn!(%id, "Webhook queue at capacity, dropping new payload");
-            return;
-        }
-        let q = self.endpoints.entry(id).or_default();
-        if q.items.is_empty() && q.parked.is_none() {
-            self.ready.push_back(id);
-        }
-        q.items.push_back(Delivery {
-            updated_at,
-            body,
-            attempts: 0,
-        });
-        q.bytes += bytes;
-        self.bytes += bytes;
-        self.count += 1;
-    }
-
-    fn group(
-        &mut self,
-        groups: &mut HashMap<SeriesGroupKey, PendingSeriesGroup>,
-        key: SeriesGroupKey,
-        item: i64,
-    ) {
-        if !self.room(key.endpoint_id, 0)
-            || (groups.len() >= MAX_GROUPS && !groups.contains_key(&key))
-        {
-            warn!("Webhook episode group budget exhausted");
-            return;
-        }
-        let now = Deadline::now();
-        let group = groups.entry(key).or_insert_with(|| PendingSeriesGroup {
-            first: item,
-            seen: HashSet::new(),
-            order: now,
-            flush_at: now + GROUP_ITEMS_DEBOUNCE,
-        });
-        if group.seen.insert(item) {
-            self.endpoints.entry(key.endpoint_id).or_default().grouped += 1;
-            self.count += 1;
-            group.flush_at = (now + GROUP_ITEMS_DEBOUNCE).min(group.order + MAX_GROUP_AGE);
-        }
-    }
-
-    fn release_group(&mut self, id: Uuid, count: usize) {
-        if let Some(q) = self.endpoints.get_mut(&id) {
-            q.grouped -= count;
-            self.count -= count;
-            if q.grouped == 0 && q.items.is_empty() && q.parked.is_none() {
-                self.endpoints.remove(&id);
-            }
-        }
-    }
-
-    fn advance(&mut self, id: Uuid) {
-        let Some(q) = self.endpoints.get_mut(&id) else {
-            return;
-        };
-        if let Some(item) = q.items.pop_front() {
-            self.count -= 1;
-            self.bytes -= item.body.json.capacity();
-            q.bytes -= item.body.json.capacity();
-        }
-        if q.parked.is_none() {
-            if !q.items.is_empty() {
-                self.ready.push_back(id);
-            } else if q.grouped == 0 {
-                self.endpoints.remove(&id);
-            }
-        }
-    }
-
-    fn park(&mut self, id: Uuid, snapshot: &ConfigSnapshot, attempt: &Attempt) -> bool {
-        if !attempt.retryable {
-            return false;
-        }
-        let Some(q) = self.endpoints.get_mut(&id) else {
-            return false;
-        };
-        let Some(head) = q.items.front_mut() else {
-            return false;
-        };
-        if snapshot.live(id, head.updated_at).is_none() {
-            return false;
-        }
-        let retry = RETRY_DELAYS.get(head.attempts).copied();
-        if let Some(delay) = retry.max(attempt.cooldown) {
-            q.parked = Some((head.updated_at, Deadline::now().checked_add(delay)));
-        }
-        head.attempts += 1;
-        retry.is_some()
-    }
-
-    fn next_wakeup(&self) -> Option<Deadline> {
-        self.endpoints.values().filter_map(|q| q.parked?.1).min()
-    }
-
-    fn wake_due(&mut self, now: Deadline) {
-        self.wake_if(|_, _, deadline| deadline.is_some_and(|end| end <= now));
-    }
-
-    fn retire_stale(&mut self, snapshot: &ConfigSnapshot) {
-        self.wake_if(|id, rev, _| snapshot.live(id, rev).is_none());
-    }
-
-    fn wake_if(&mut self, should_wake: impl Fn(Uuid, DateTime<Utc>, Option<Deadline>) -> bool) {
-        self.endpoints.retain(|&id, q| {
-            if let Some((rev, end)) = q.parked
-                && should_wake(id, rev, end)
-            {
-                q.parked = None;
-                if !q.items.is_empty() {
-                    self.ready.push_back(id);
-                }
-            }
-            q.grouped != 0 || !q.items.is_empty() || q.parked.is_some()
-        });
-    }
-}
-
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     while !*shutdown_rx.borrow() {
         if shutdown_rx.changed().await.is_err() {
@@ -1443,229 +1191,6 @@ async fn load_session_dto(
     }))
 }
 
-fn format_item_display_title(row: &MediaItemRow) -> String {
-    if row.r#type == "Episode" {
-        let series_name = row.series_name.as_deref();
-        if let (Some(series), Some(season), Some(ep)) =
-            (series_name, row.parent_index_number, row.index_number)
-        {
-            return format!("{series} S{season:02}E{ep:02} - {}", row.name);
-        }
-        if let Some(series) = series_name {
-            return format!("{series} - {}", row.name);
-        }
-    }
-    row.name.clone()
-}
-
-fn build_library_new_item_payload(
-    row: &MediaItemRow,
-    server_name: &str,
-    server_id: &str,
-) -> WebhookPayload {
-    let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
-    sanitize_item_for_webhook(&mut dto, row.path.as_deref());
-    let display = format_item_display_title(row);
-    WebhookPayload {
-        description: row.overview.clone(),
-        item: Some(item_dto_to_webhook_value(&dto)),
-        ..WebhookPayload::new(
-            "library.new",
-            format!("New media added: {display} on {server_name}"),
-            server_name,
-            server_id,
-        )
-    }
-}
-
-fn build_library_deleted_payload(
-    summary: &DeletedItemSummary,
-    server_name: &str,
-    server_id: &str,
-) -> WebhookPayload {
-    let display = if let (Some(series), Some(s), Some(e)) = (
-        summary.series_name.as_deref(),
-        summary.parent_index_number,
-        summary.index_number,
-    ) {
-        format!("{series} S{s:02}E{e:02} - {}", summary.name)
-    } else {
-        summary.name.clone()
-    };
-    WebhookPayload {
-        item: Some(build_deleted_item_value(summary, server_id)),
-        ..WebhookPayload::new(
-            "library.deleted",
-            format!("Media deleted: {display} on {server_name}"),
-            server_name,
-            server_id,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_playback_payload(
-    kind: PlaybackWebhookKind,
-    row: &MediaItemRow,
-    user: Option<NotificationUserDto>,
-    session: Option<NotificationSessionInfo>,
-    position_ticks: Option<i64>,
-    played_to_completion: bool,
-    play_session_id: Option<String>,
-    media_source_id: Option<&str>,
-    server_name: &str,
-    server_id: &str,
-) -> WebhookPayload {
-    let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
-    sanitize_item_for_webhook(&mut dto, row.path.as_deref());
-
-    // Both Item and PlaybackInfo use the same sanitized sources.
-    let media_source = media_source_id
-        .filter(|id| !id.trim().is_empty())
-        .and_then(|id| {
-            dto.media_sources
-                .iter()
-                .find(|source| source.id.as_deref() == Some(id))
-        })
-        .or_else(|| dto.media_sources.first())
-        .cloned();
-
-    let user_name = user
-        .as_ref()
-        .map(|u| u.name.as_str())
-        .unwrap_or("Unknown user");
-    let device = session
-        .as_ref()
-        .and_then(|s| s.device_name.as_deref().or(s.client.as_deref()))
-        .unwrap_or("unknown device");
-    let item_title = format_item_display_title(row);
-    let action = match kind {
-        PlaybackWebhookKind::Start => "started playing",
-        PlaybackWebhookKind::Pause => "paused",
-        PlaybackWebhookKind::Unpause => "resumed",
-        PlaybackWebhookKind::Stop => "stopped playing",
-    };
-
-    let title = format!("{user_name} {action} {item_title} on {device}");
-    WebhookPayload {
-        description: row.overview.clone(),
-        user,
-        item: Some(item_dto_to_webhook_value(&dto)),
-        session,
-        playback_info: Some(NotificationPlaybackInfo {
-            played_to_completion,
-            position_ticks,
-            playlist_index: Some(0),
-            playlist_length: Some(1),
-            playlist_item_id: None,
-            next_media_type: None,
-            play_session_id: play_session_id.filter(|v| !v.trim().is_empty()),
-            media_source,
-        }),
-        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
-    }
-}
-
-fn build_user_data_payload(
-    kind: ItemUserDataWebhookKind,
-    row: &MediaItemRow,
-    user: Option<NotificationUserDto>,
-    is_favorite: Option<bool>,
-    server_name: &str,
-    server_id: &str,
-) -> WebhookPayload {
-    let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
-    sanitize_item_for_webhook(&mut dto, row.path.as_deref());
-    let user_name = user
-        .as_ref()
-        .map(|u| u.name.as_str())
-        .unwrap_or("Unknown user");
-    let item_title = format_item_display_title(row);
-    let title = match kind {
-        ItemUserDataWebhookKind::MarkPlayed => {
-            format!("{user_name} marked {item_title} played on {server_name}")
-        }
-        ItemUserDataWebhookKind::MarkUnplayed => {
-            format!("{user_name} marked {item_title} unplayed on {server_name}")
-        }
-        ItemUserDataWebhookKind::Rate => {
-            if is_favorite == Some(false) {
-                format!("{user_name} removed {item_title} from favorites on {server_name}")
-            } else {
-                format!("{user_name} added {item_title} to favorites on {server_name}")
-            }
-        }
-    };
-
-    WebhookPayload {
-        description: row.overview.clone(),
-        user,
-        item: Some(item_dto_to_webhook_value(&dto)),
-        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_user_event_payload(
-    kind: UserWebhookKind,
-    user_id: Option<Uuid>,
-    user_name: &str,
-    device_name: Option<String>,
-    client_name: Option<String>,
-    device_id: Option<String>,
-    remote_end_point: Option<String>,
-    server_name: &str,
-    server_id: &str,
-) -> WebhookPayload {
-    let (title, severity) = match kind {
-        UserWebhookKind::Authenticated => (
-            format!("{user_name} authenticated on {server_name}"),
-            "Info",
-        ),
-        UserWebhookKind::AuthenticationFailed => (
-            format!("Authentication failed for {user_name} on {server_name}"),
-            "Warning",
-        ),
-        UserWebhookKind::Created => (format!("User {user_name} created on {server_name}"), "Info"),
-        UserWebhookKind::Deleted => (format!("User {user_name} deleted on {server_name}"), "Info"),
-        UserWebhookKind::PasswordChanged => (
-            format!("Password changed for {user_name} on {server_name}"),
-            "Info",
-        ),
-        UserWebhookKind::PolicyUpdated => (
-            format!("Policy updated for {user_name} on {server_name}"),
-            "Info",
-        ),
-    };
-
-    let session = if device_name.is_some()
-        || client_name.is_some()
-        || device_id.is_some()
-        || remote_end_point.is_some()
-    {
-        Some(NotificationSessionInfo {
-            remote_end_point,
-            client: client_name,
-            device_name,
-            device_id,
-            application_version: None,
-            id: None,
-        })
-    } else {
-        None
-    };
-
-    WebhookPayload {
-        severity: severity.to_string(),
-        user: user_id.map(|id| NotificationUserDto {
-            name: user_name.to_string(),
-            id: id.simple().to_string(),
-        }),
-        session,
-        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
-    }
-}
-
 pub(super) fn webhook_test_failure(error: String) -> WebhookTestResult {
     WebhookTestResult {
         ok: false,
@@ -1675,7 +1200,7 @@ pub(super) fn webhook_test_failure(error: String) -> WebhookTestResult {
     }
 }
 
-fn delivery_record(
+pub(super) fn delivery_record(
     config: &WebhookConfig,
     event: &str,
     target_host: String,
@@ -1759,7 +1284,7 @@ fn route_client(
         .map_err(|_| "Cannot configure direct webhook client")
 }
 
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+pub(super) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -1835,30 +1360,32 @@ pub fn redact_webhook_url(raw: &str) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn sample_config() -> WebhookConfig {
+    WebhookConfig {
+        id: Uuid::new_v4(),
+        updated_at: Utc::now(),
+        friendly_name: "Test".into(),
+        enabled: true,
+        user_id: Some(Uuid::nil()),
+        user_ids: HashSet::new(),
+        device_ids: HashSet::new(),
+        library_ids: HashSet::new(),
+        event_ids: ["playback.start", "library.new"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        is_self_notification: false,
+        group_items: true,
+        url: "http://192.168.1.10:3000/api/v1/webhook/?token=secret".into(),
+        enable_multipart_form_data: true,
+        custom_headers: HashMap::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_config() -> WebhookConfig {
-        WebhookConfig {
-            id: Uuid::new_v4(),
-            updated_at: Utc::now(),
-            friendly_name: "Test".into(),
-            enabled: true,
-            user_id: Some(Uuid::nil()),
-            user_ids: HashSet::new(),
-            device_ids: HashSet::new(),
-            library_ids: HashSet::new(),
-            event_ids: ["playback.start", "library.new"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            is_self_notification: false,
-            group_items: true,
-            url: "http://192.168.1.10:3000/api/v1/webhook/?token=secret".into(),
-            enable_multipart_form_data: true,
-            custom_headers: HashMap::new(),
-        }
-    }
+    use emby_core::webhook::{ItemUserDataWebhookKind, PlaybackWebhookKind};
 
     fn item_events(user_id: Uuid, library_id: Option<i64>) -> [WebhookEvent; 2] {
         [
@@ -1952,13 +1479,73 @@ mod tests {
         assert!(failed.is_err());
         let snapshot = service.configs.read().await;
         assert!(!snapshot.ready);
-        assert_eq!(snapshot.unsettled, Some(id));
+        assert_eq!(snapshot.unsettled, Some(Mutation::Destination(id)));
         assert!(snapshot.live(id, stamp).is_none());
         assert!(snapshot.endpoints.is_empty());
         drop(snapshot);
         drop(owner);
         assert!(service.begin_publication().await.is_err());
-        assert_eq!(service.configs.read().await.unsettled, Some(id));
+        assert_eq!(
+            service.configs.read().await.unsettled,
+            Some(Mutation::Destination(id))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_deletion_retires_before_commit_and_survives_readback_failure() -> AppResult<()> {
+        for uncertain in [false, true] {
+            let service = crate::runtime::tests::test_state().webhooks();
+            service.db.close().await;
+            let owner = Uuid::new_v4();
+            let cfg = Arc::new(WebhookConfig {
+                user_id: Some(owner),
+                ..sample_config()
+            });
+            let other = Arc::new(sample_config());
+            let _guard = service.begin_publication().await?;
+            {
+                let mut snapshot = service.configs.write().await;
+                snapshot.ready = true;
+                snapshot.endpoints.insert(cfg.id, cfg.clone());
+                snapshot.endpoints.insert(other.id, other.clone());
+            }
+            let mut queues = Deliveries::default();
+            queues.broadcast(std::slice::from_ref(&cfg), &build_test_payload("srv", "id"));
+            let mut groups = HashMap::new();
+            queues.group(
+                &mut groups,
+                SeriesGroupKey {
+                    endpoint_id: cfg.id,
+                    updated_at: cfg.updated_at,
+                    library_id: 1,
+                    series_id: 2,
+                },
+                3,
+            );
+            let result = service
+                .commit_owner_deletion(owner, async {
+                    let snapshot = service.configs.read().await;
+                    assert!(snapshot.live(cfg.id, cfg.updated_at).is_none());
+                    queues.invalidate(&snapshot, &mut groups);
+                    assert!(groups.is_empty() && queues.count == 0);
+                    if uncertain {
+                        Err(emby_db::DbError::test_sqlstate("08006"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            assert_eq!(result.is_err(), uncertain);
+            let snapshot = service.configs.read().await;
+            assert_eq!(
+                snapshot.unsettled,
+                uncertain.then_some(Mutation::Owner(owner))
+            );
+            assert!(snapshot.live(cfg.id, cfg.updated_at).is_none());
+            assert!(snapshot.live(other.id, other.updated_at).is_some());
+            assert!(queues.next(&snapshot).is_none());
+        }
         Ok(())
     }
 
@@ -2189,144 +1776,6 @@ mod tests {
         assert!(!cfg.matches_event("playback.start", Some(user_a), Some(lib_a), None));
     }
 
-    #[test]
-    fn batch_queue_preserves_thousand_deletes_and_prior_playback_order() {
-        let ep = Uuid::new_v4();
-        let mut queues = Deliveries::default();
-        let updated_at = Utc::now();
-        for idx in 0..=1000 {
-            let mut payload = build_test_payload("Linlang", "srv");
-            payload.event = if idx == 0 {
-                "playback.start"
-            } else {
-                "library.deleted"
-            }
-            .into();
-            payload.title = format!("item-{idx}");
-            let Some(body) = EncodedPayload::new(&payload) else {
-                panic!("fixture exceeds limit")
-            };
-            queues.push(ep, updated_at, Arc::new(body));
-        }
-        assert_eq!(queues.count, 1001);
-        for idx in 0..=1000 {
-            assert_eq!(queues.ready.pop_front(), Some(ep));
-            let head = &queues.endpoints[&ep].items[0].body;
-            assert_eq!(
-                head.event,
-                if idx == 0 {
-                    "playback.start"
-                } else {
-                    "library.deleted"
-                }
-            );
-            assert!(head.json.contains(&format!(r#""Title":"item-{idx}""#)));
-            queues.advance(ep);
-        }
-        assert!(queues.endpoints.is_empty());
-        assert_eq!((queues.count, queues.bytes), (0, 0));
-    }
-
-    #[test]
-    fn queued_and_grouped_items_follow_only_their_endpoint_revision() {
-        let mut snapshot = ConfigSnapshot::default();
-        let mut cfg = sample_config();
-        let key = SeriesGroupKey {
-            endpoint_id: cfg.id,
-            updated_at: cfg.updated_at,
-            library_id: 10,
-            series_id: 20,
-        };
-        snapshot.endpoints.insert(cfg.id, Arc::new(cfg.clone()));
-        let other = sample_config();
-        snapshot.endpoints.insert(other.id, Arc::new(other));
-        snapshot.ready = true;
-        assert!(snapshot.live(key.endpoint_id, key.updated_at).is_some());
-
-        cfg.updated_at += chrono::Duration::microseconds(1);
-        cfg.url = "https://example.invalid/new".into();
-        let edited = SeriesGroupKey {
-            updated_at: cfg.updated_at,
-            ..key
-        };
-        snapshot.endpoints.insert(cfg.id, Arc::new(cfg));
-        assert_ne!(key, edited);
-        assert!(snapshot.live(key.endpoint_id, key.updated_at).is_none());
-        assert!(
-            snapshot
-                .live(edited.endpoint_id, edited.updated_at)
-                .is_some()
-        );
-        snapshot.endpoints.remove(&edited.endpoint_id);
-        assert!(
-            snapshot
-                .live(edited.endpoint_id, edited.updated_at)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn endpoint_rotation_keeps_one_ready_entry_per_key() {
-        let mut queues = Deliveries::default();
-        let ids: Vec<_> = (0..9).map(|_| Uuid::new_v4()).collect();
-        for id in &ids {
-            for _ in 0..3 {
-                queues.push(
-                    *id,
-                    Utc::now(),
-                    Arc::new(EncodedPayload {
-                        event: "x".into(),
-                        json: "{}".into(),
-                    }),
-                );
-            }
-        }
-        for id in ids.iter().cycle().take(27) {
-            assert_eq!(queues.ready.pop_front(), Some(*id));
-            queues.advance(*id);
-        }
-        assert!(queues.ready.is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cooldown_parks_only_one_endpoint_and_invalidates_on_edit() -> anyhow::Result<()> {
-        let cfg = Arc::new(sample_config());
-        let id = cfg.id;
-        let mut live = ConfigSnapshot::default();
-        live.endpoints.insert(id, cfg.clone());
-        let mut queues = Deliveries::default();
-        let body = Arc::new(EncodedPayload {
-            event: "x".into(),
-            json: "{}".into(),
-        });
-        queues.push(id, cfg.updated_at, body.clone());
-        let other = Uuid::new_v4();
-        queues.push(other, cfg.updated_at, body);
-        assert_eq!(queues.ready.pop_front(), Some(id));
-        let mut headers = HeaderMap::new();
-        headers.insert(reqwest::header::RETRY_AFTER, "120".parse()?);
-        let attempt = Attempt {
-            record: delivery_record(&cfg, "x", String::new(), Some(429), false, 1, None),
-            retryable: true,
-            cooldown: retry_after(&headers),
-        };
-        assert!(queues.park(id, &live, &attempt));
-        assert_eq!(queues.ready.pop_front(), Some(other));
-        queues.advance(other);
-        tokio::time::advance(Duration::from_secs(119)).await;
-        queues.wake_due(Deadline::now());
-        assert!(queues.ready.is_empty());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        queues.wake_due(Deadline::now());
-        assert_eq!(queues.ready.pop_front(), Some(id));
-        assert!(queues.park(id, &live, &attempt));
-        live.endpoints.remove(&id);
-        queues.retire_stale(&live);
-        assert_eq!(queues.ready.pop_front(), Some(id));
-        assert!(!queues.park(id, &live, &attempt));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn proxy_snapshot_routes_lan_directly_and_preserves_the_http_authority()
     -> anyhow::Result<()> {
@@ -2394,27 +1843,5 @@ mod tests {
         let headers = build_header_map(&headers).map_err(anyhow::Error::msg)?;
         assert!(headers["x-token"].is_sensitive());
         Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn group_debounce_has_absolute_deadline_and_shared_capacity() {
-        let mut queues = Deliveries::default();
-        let mut groups = HashMap::new();
-        let key = SeriesGroupKey {
-            endpoint_id: Uuid::new_v4(),
-            updated_at: Utc::now(),
-            library_id: 1,
-            series_id: 2,
-        };
-        let now = Deadline::now();
-        for item in 0..8 {
-            queues.group(&mut groups, key, item);
-            tokio::time::advance(Duration::from_secs(4)).await;
-        }
-        assert_eq!(groups[&key].flush_at, now + MAX_GROUP_AGE);
-        for item in 0..=MAX_PER_ENDPOINT_QUEUE {
-            queues.group(&mut groups, key, item as i64);
-        }
-        assert_eq!(queues.count, MAX_PER_ENDPOINT_QUEUE);
     }
 }

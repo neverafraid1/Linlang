@@ -9,6 +9,8 @@
 //! 6. Start FS watcher background task
 //! 7. Start axum HTTP server with graceful shutdown
 
+mod http_listener;
+
 use emby_app::discovery;
 use emby_app::indexing::cloud;
 
@@ -25,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use emby_api::{middleware::path_normalizer::NormalizeEmbyPath, router::build_router};
+use emby_api::router::build_service;
 use emby_app::assembly::ServiceWiring;
 use emby_app::configuration::RuntimeLimit;
 use emby_app::runtime::ServiceFactory;
@@ -217,7 +219,7 @@ async fn initialize_storage(
     config: &mut AppConfig,
 ) -> (
     emby_db::PgPool,
-    Option<std::collections::HashMap<String, String>>,
+    emby_db::DbResult<std::collections::HashMap<String, String>>,
 ) {
     let mut pool = connect_database(config).await;
     migrate_database(&pool).await;
@@ -240,21 +242,41 @@ async fn initialize_storage(
     }
     // 7. Load persisted runtime settings from PostgreSQL once so database pool
     // sizing and runtime concurrency gates are configured before building state.
-    let settings = match emby_db::repo::settings::get_all(&pool).await {
-        Ok(settings) => {
-            maybe_resize_database_pool(config, &mut pool, &settings).await;
-            Some(settings)
-        }
+    let settings = emby_db::repo::settings::get_all(&pool).await;
+    match &settings {
+        Ok(settings) => maybe_resize_database_pool(config, &mut pool, settings).await,
         Err(error) => {
-            error!(
-                %error,
-                "Cannot load initial settings. Scanner deletions suspended. \
-                 Direct-link policy will retry before passthrough"
-            );
-            None
+            error!(%error, "Cannot load settings. Scanner deletions, outbound HTTP and LAN discovery suspended")
         }
-    };
+    }
     (pool, settings)
+}
+
+async fn retry_network_settings<F, Fut>(mut shutdown: watch::Receiver<bool>, mut reload: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = emby_app::AppResult<()>>,
+{
+    let mut delay = Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            biased;
+            _ = emby_core::concurrency::wait_for_shutdown(&mut shutdown) => return,
+            _ = tokio::time::sleep_until(tokio::time::Instant::now() + delay) => {}
+        }
+        // Keep ownership of every query through completion, including on shutdown.
+        match reload().await {
+            Ok(()) => return,
+            Err(error) if error.is_retryable_db_error() => {
+                warn!(%error, "Retrying network settings read");
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+            Err(error) => {
+                error!(%error, "Cannot recover network settings");
+                return;
+            }
+        }
+    }
 }
 
 async fn initialize_posterizarr(
@@ -327,6 +349,7 @@ async fn load_runtime_config(
 ) {
     let mut rt = config.write().await;
     if !settings_loaded {
+        rt.suspend_network_services();
         rt.delete_settings_ready = false;
         rt.remote_client_bitrate_limit = None;
         rt.enable_remote_access = None;
@@ -363,13 +386,17 @@ async fn load_runtime_config(
         } else {
             "not set"
         },
-        if rt.http_proxy.is_some() {
-            "set"
-        } else {
-            "none"
+        match rt.outbound_proxy() {
+            Ok(Some(_)) => "set",
+            Ok(None) => "none",
+            Err(_) => "unavailable",
         },
         rt.hardware_acceleration,
-        rt.discovery_enabled
+        match rt.discovery_policy() {
+            Ok((true, _)) => "enabled",
+            Ok((false, _)) => "disabled",
+            Err(_) => "unavailable",
+        }
     );
 }
 
@@ -405,6 +432,15 @@ async fn bind_http_listener(config: &AppConfig) -> tokio::net::TcpListener {
     listener
 }
 
+async fn initialize_identity(config: AppConfig) -> Result<AppConfig, String> {
+    emby_app::backup::check_interrupted_restore(&config)
+        .await
+        .map_err(|error| error.to_string())?;
+    tokio::task::spawn_blocking(move || config.initialize_identity())
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tokio::main]
 async fn main() {
     disable_transparent_huge_pages();
@@ -413,13 +449,18 @@ async fn main() {
         return;
     }
     // 1. Load configuration
-    let mut config = match AppConfig::from_env() {
+    let config = match AppConfig::from_env_before_identity() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("FATAL: Failed to load configuration: {e}");
             std::process::exit(1);
         }
     };
+
+    let mut config = initialize_identity(config).await.unwrap_or_else(|error| {
+        eprintln!("FATAL: Cannot start storage: {error}");
+        std::process::exit(1)
+    });
 
     let rendered_image_budget = match rendered_image_disk_cache_bytes(
         std::env::var_os("RENDERED_IMAGE_DISK_CACHE_MB").as_deref(),
@@ -452,10 +493,6 @@ async fn main() {
         "Media probe concurrency configured"
     );
 
-    if let Err(error) = emby_app::backup::check_interrupted_restore(&config).await {
-        error!("FATAL: Cannot start storage: {error}");
-        std::process::exit(1);
-    }
     #[cfg(unix)]
     let _backup_directory = match emby_app::backup::own_backup_directory(&config).await {
         Ok(lock) => lock,
@@ -465,7 +502,10 @@ async fn main() {
         }
     };
     let (pool, persisted_settings) = initialize_storage(&mut config).await;
-    let settings_loaded = persisted_settings.is_some();
+    let retry_network = persisted_settings
+        .as_ref()
+        .is_err_and(|error| error.is_retryable_db_error());
+    let settings_loaded = persisted_settings.is_ok();
     let settings = persisted_settings.unwrap_or_default();
 
     // 8. Build ServiceFactory
@@ -651,6 +691,15 @@ async fn main() {
     let logs =
         start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
     let maintenance_workers = (|| -> emby_app::AppResult<_> {
+        let network_settings = admission.start_worker(|stop| {
+            let runtime = app_state.runtime_config.clone();
+            let db = pool.clone();
+            tokio::spawn(async move {
+                if retry_network {
+                    retry_network_settings(stop, || runtime.reload_network_services(&db)).await;
+                }
+            })
+        })?;
         let backfill = admission.start_worker(|stop| {
             start_search_backfill(
                 pool.clone(),
@@ -659,14 +708,12 @@ async fn main() {
                 stop,
             )
         })?;
-        let scrobble = admission.start_worker(|stop| {
-            emby_app::scrobble::start_scrobble_dispatcher(
-                app_state.scrobble_context(),
-                Arc::clone(&scrobble_state),
-                scrobble_rx,
-                stop,
-            )
-        })?;
+        let scrobble = emby_app::scrobble::start_scrobble_dispatcher(
+            app_state.scrobble_context(),
+            Arc::clone(&scrobble_state),
+            scrobble_rx,
+            app_state.jobs.subscribe_job_shutdown(),
+        )?;
         let tasks = task_service.clone();
         let claims =
             admission.start_worker(|stop| tokio::spawn(drain_restore_claims(tasks, stop)))?;
@@ -704,6 +751,7 @@ async fn main() {
             tokio::spawn(app_state.actor_enrichment.clone().run_until_shutdown(stop))
         })?;
         Ok([
+            ("network_settings", network_settings),
             ("search_backfill", backfill),
             ("scrobble_dispatcher", scrobble),
             ("task_claims", claims),
@@ -795,12 +843,13 @@ async fn main() {
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
     let services = wiring.finish();
     let backups = services.backups.clone();
-    let service = NormalizeEmbyPath::new(build_router(services).layer(
-        axum::middleware::from_fn_with_state(admission.clone(), admit_request),
-    ));
+    let service = build_service(services);
 
     // 12. Start HTTP servers
-    let listener = bind_http_listener(&config).await;
+    let listener = http_listener::HttpListener::new(
+        bind_http_listener(&config).await,
+        admission.subscribe_transfer_shutdown(),
+    );
     app_state
         .library_events()
         .emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
@@ -810,7 +859,8 @@ async fn main() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let control = server_control_rx.clone();
     let server = axum::serve(
-        listener,
+        // Axum implements SocketAddr connect info for TapIo over any listener.
+        axum::serve::ListenerExt::tap_io(listener, |_| {}),
         service.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
@@ -913,19 +963,6 @@ async fn drain_restore_claims(
         warn!("Waiting for accepted task cancellations");
     }
     TaskSupervisor::settle_queued(&tasks);
-}
-
-async fn admit_request(
-    axum::extract::State(admission): axum::extract::State<
-        Arc<emby_app::runtime::MaintenanceAdmission>,
-    >,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<axum::response::Response, axum::http::StatusCode> {
-    let _lease = admission
-        .admit()
-        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(next.run(request).await)
 }
 
 async fn begin_server_shutdown(

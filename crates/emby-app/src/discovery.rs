@@ -115,20 +115,19 @@ async fn run_discovery_loop(
             continue;
         }
 
-        let (enabled, server_name, advertise_url) = {
+        let (server_name, advertise_url) = {
             let rt = runtime.read().await;
+            let Ok((true, url)) = rt.discovery_policy() else {
+                continue;
+            };
             (
-                rt.discovery_enabled,
                 rt.server_name
                     .clone()
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| DEFAULT_SERVER_NAME.to_string()),
-                rt.discovery_advertise_url.clone(),
+                url.map(str::to_owned),
             )
         };
-        if !enabled {
-            continue;
-        }
         let address =
             resolve_advertise_address(advertise_url.as_deref(), peer, config.server_port).await;
         let payload = build_discovery_payload(&address, &config.server_id, &server_name);

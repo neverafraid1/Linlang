@@ -298,6 +298,12 @@ impl MaintenanceAdmission {
         })
     }
 
+    /// Both shutdown and restore quiescence must release read-only transfers
+    /// before waiting for request leases. Job cancellation is a later phase.
+    pub fn subscribe_transfer_shutdown(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
     pub fn stop_workers(&self) {
         {
             let mut state = self.state();
@@ -306,6 +312,15 @@ impl MaintenanceAdmission {
             }
         }
         self.stop.send_replace(true);
+    }
+
+    /// Only a worker holding its original lease may finish queued work on
+    /// server shutdown. Restore permits only already-running operations.
+    pub(crate) fn worker_drain_allowed(&self) -> bool {
+        matches!(
+            self.state().phase,
+            AdmissionPhase::Open | AdmissionPhase::ShuttingDown
+        )
     }
 
     pub async fn drain_leases(&self) {

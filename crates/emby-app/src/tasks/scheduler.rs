@@ -53,7 +53,7 @@ impl TaskScheduler {
                 service.subscribe_job_shutdown(),
                 dispatch_due,
                 || async {
-                    tasks::next_due_delay_secs(service.db())
+                    tasks::next_due_delay_secs(service.db(), super::triggers::runtime_budget)
                         .await
                         .map_err(Into::into)
                 },

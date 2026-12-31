@@ -112,6 +112,21 @@ pub async fn check_destination_settled(pool: &PgPool, id: Uuid) -> DbResult<()> 
         .map_err(orm_err)
 }
 
+/// A cascading deletion locks the parent even if no enabled destinations were
+/// cached. Do not republish a pre-commit snapshot from a plain MVCC read.
+pub async fn check_owner_settled(pool: &PgPool, owner: Uuid) -> DbResult<()> {
+    use crate::entities::users::{Column, Entity as Users};
+    Users::find_by_id(owner)
+        .select_only()
+        .column(Column::Id)
+        .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+        .into_tuple::<Uuid>()
+        .one(&orm_db(pool))
+        .await
+        .map(|_| ())
+        .map_err(orm_err)
+}
+
 pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserNotificationRow> {
     let model = ActiveModel {
         id: NotSet,

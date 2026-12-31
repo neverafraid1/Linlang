@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 mod settings;
 pub use settings::{RuntimeConfigStore, ScanDeleteSettings};
+pub(crate) use settings::{network_policy_key, validate_proxy};
 mod sessions;
 pub use sessions::*;
 mod jobs;
@@ -62,11 +63,13 @@ pub struct WsSessionConnection {
 }
 
 pub const ENHANCEMENTS_SETTING_KEY: &str = "linlang_enhancements_v1";
-/// Cached client-network trust configuration (`is_behind_proxy` + configured LAN ranges).
+/// Trust forwarding headers, classify LAN clients and filter WAN addresses as one policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientNetworkConfig {
     pub is_behind_proxy: bool,
     pub local_networks: Vec<String>,
+    pub remote_ip_filter: Vec<String>,
+    pub is_remote_ip_filter_blacklist: bool,
 }
 
 /// 运行时可修改的配置（通过 API 写入数据库，热更新无需重启）
@@ -87,6 +90,8 @@ pub struct RuntimeConfig {
     pub metadata_country_code: Option<String>,
     /// HTTP 代理地址，如 "http://127.0.0.1:7890"
     pub http_proxy: Option<String>,
+    /// None until storage has been read. A malformed row disables all clients.
+    pub(crate) proxy_status: Option<emby_core::DomainResult<()>>,
     /// 硬件转码偏好: none / auto / vaapi / qsv / nvenc
     pub hardware_acceleration: String,
     /// 硬解转码在首片/首字节前非零退出时自动回退软件转码（默认关闭，防止低功耗设备 CPU 飙升）
@@ -102,9 +107,9 @@ pub struct RuntimeConfig {
     /// 全局远程访问开关（None 表示尚未加载，Some(Ok(true)) 默认允许，Some(Err(_)) 表示持久化配置损坏需 fail-closed）
     pub enable_remote_access: Option<emby_core::DomainResult<bool>>,
     /// 是否启用局域网 UDP 7359 自动发现
-    pub discovery_enabled: bool,
+    pub discovery_enabled: Option<emby_core::DomainResult<bool>>,
     /// 局域网自动发现通告地址（留空时按路由表自动推导本机局域网 IP + 端口）
-    pub discovery_advertise_url: Option<String>,
+    pub discovery_advertise_url: Option<emby_core::DomainResult<Option<String>>>,
     /// True only after a complete, validated snapshot of the deletion policy.
     pub delete_settings_ready: bool,
     /// 挂载异常/大批量误删保护的最小基线条目数
@@ -146,6 +151,7 @@ impl Default for RuntimeConfig {
             preferred_metadata_language: None,
             metadata_country_code: None,
             http_proxy: None,
+            proxy_status: None,
             hardware_acceleration: "none".to_string(),
             allow_hw_transcode_software_fallback: false,
             enable_subtitle_extraction: false,
@@ -153,7 +159,7 @@ impl Default for RuntimeConfig {
             client_network: None,
             remote_client_bitrate_limit: None,
             enable_remote_access: None,
-            discovery_enabled: true,
+            discovery_enabled: None,
             discovery_advertise_url: None,
             delete_settings_ready: false,
             scan_delete_protect_min_items: DEFAULT_SCAN_DELETE_PROTECT_MIN_ITEMS,

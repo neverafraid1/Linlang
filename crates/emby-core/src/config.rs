@@ -201,6 +201,12 @@ fn build_database_url(
 impl AppConfig {
     /// Load startup infrastructure configuration from environment variables.
     pub fn from_env() -> Result<Self, String> {
+        Self::from_env_before_identity()?.initialize_identity()
+    }
+
+    /// Parse paths and the explicit override without modifying storage. The server
+    /// checks the restore marker before finishing identity initialization.
+    pub fn from_env_before_identity() -> Result<Self, String> {
         let _ = dotenvy::dotenv();
 
         let database_url = build_database_url(
@@ -223,9 +229,11 @@ impl AppConfig {
         let cache_dir = env_path_or_else("CACHE_DIR", || PathBuf::from("/tmp/linlang/cache"));
         let config_dir = env_path_or_else("CONFIG_DIR", || PathBuf::from("/tmp/linlang/config"));
         let data_dir = env_path_or_else("DATA_DIR", || PathBuf::from("/tmp/linlang/data"));
-        let server_id = env_string("SERVER_ID")
-            .or_else(|| load_or_create_server_id(&config_dir))
-            .unwrap_or_else(default_server_id);
+        let server_id = match std::env::var("SERVER_ID") {
+            Ok(value) => value.trim().to_owned(),
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(_) => return Err("Invalid SERVER_ID".into()),
+        };
         let web_dir = env_string("WEB_DIR").map(PathBuf::from);
 
         Ok(Self {
@@ -239,133 +247,116 @@ impl AppConfig {
             cache_dir,
             config_dir,
             data_dir,
-            server_id: canonical_server_id(server_id),
+            server_id,
             web_dir,
         })
+    }
+
+    pub fn initialize_identity(mut self) -> Result<Self, String> {
+        self.server_id = resolve_server_id(&self.config_dir, &self.server_id).map_err(|error| {
+            format!(
+                "Cannot initialize server-id in {}: {error}",
+                self.config_dir.display()
+            )
+        })?;
+        Ok(self)
+    }
+}
+
+fn resolve_server_id(config_dir: &Path, explicit: &str) -> std::io::Result<String> {
+    if explicit.is_empty() {
+        load_or_create_server_id(config_dir)
+    } else {
+        Ok(canonical_server_id(explicit.to_owned()))
     }
 }
 
 // runtime-guard: allow-blocking(boot-server-id)
-fn load_or_create_server_id(config_dir: &Path) -> Option<String> {
+fn load_or_create_server_id(config_dir: &Path) -> std::io::Result<String> {
     let path = config_dir.join("server-id");
-    if let Some(existing) = read_server_id(&path) {
-        return Some(existing);
+    if let Some(existing) = read_server_id(&path)? {
+        return Ok(existing);
     }
-
-    if let Err(error) = std::fs::create_dir_all(config_dir) {
-        eprintln!(
-            "WARN: Cannot create config directory {} for server-id persistence: {error}",
-            config_dir.display()
-        );
-        return None;
-    }
+    std::fs::create_dir_all(config_dir)?;
     let server_id = uuid::Uuid::new_v4().simple().to_string();
-    // Write the complete value under a unique name, then publish it with a
-    // no-overwrite hard link. Unlike `write(path, ...)`, this guarantees that
-    // simultaneous first starts all adopt the one ID that won the race and no
-    // process advertises an ID that another process immediately replaced.
-    let temporary_path =
-        config_dir.join(format!(".server-id-{}.tmp", uuid::Uuid::new_v4().simple()));
-    let mut temporary = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
-    {
-        Ok(file) => file,
-        Err(error) => {
-            eprintln!(
-                "WARN: Cannot create temporary server-id file {}: {error}",
-                temporary_path.display()
-            );
-            return None;
-        }
-    };
-    if let Err(error) = temporary
-        .write_all(server_id.as_bytes())
-        .and_then(|()| temporary.sync_all())
-    {
-        eprintln!(
-            "WARN: Cannot write temporary server-id file {}: {error}",
-            temporary_path.display()
-        );
-        let _ = std::fs::remove_file(&temporary_path);
-        return None;
-    }
-    drop(temporary);
+    // Publish a complete file without overwriting a concurrent first start.
+    let temporary_path = config_dir.join(format!(".server-id-{server_id}.tmp"));
+    let temporary = std::fs::File::create_new(&temporary_path)?;
+    let result = publish_server_id(temporary, &temporary_path, &path, server_id);
+    let cleanup = std::fs::remove_file(temporary_path);
+    let id = result?;
+    cleanup?;
+    #[cfg(unix)]
+    std::fs::File::open(config_dir)?.sync_all()?;
+    Ok(id)
+}
 
-    let result = match std::fs::hard_link(&temporary_path, &path) {
-        Ok(()) => Some(server_id),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_server_id(&path),
+// runtime-guard: allow-blocking(boot-server-id)
+fn publish_server_id(
+    mut temporary: std::fs::File,
+    temporary_path: &Path,
+    path: &Path,
+    server_id: String,
+) -> std::io::Result<String> {
+    temporary.write_all(server_id.as_bytes())?;
+    temporary.sync_all()?;
+    drop(temporary);
+    match std::fs::hard_link(temporary_path, path) {
+        Ok(()) => Ok(server_id),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => published_id(path),
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            // Some FUSE / CIFS / overlay mounts disallow hard links. Fall back
-            // to atomic `create_new` so the server still persists a stable ID
-            // across restarts instead of silently regenerating a random UUID.
-            persist_server_id_create_new(&path, &server_id)
+            // FUSE/CIFS can forbid hard links. Keep no-overwrite semantics.
+            persist_server_id_create_new(path, &server_id)
         }
-        Err(error) => {
-            eprintln!(
-                "WARN: Cannot persist server-id to {}: {error}",
-                path.display()
-            );
-            None
-        }
-    };
-    let _ = std::fs::remove_file(temporary_path);
-    result
+        Err(error) => Err(error),
+    }
+}
+
+fn published_id(path: &Path) -> std::io::Result<String> {
+    read_server_id(path)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Concurrent server-id publication disappeared",
+        )
+    })
 }
 
 // runtime-guard: allow-blocking(boot-server-id)
-fn persist_server_id_create_new(path: &Path, server_id: &str) -> Option<String> {
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
+fn persist_server_id_create_new(path: &Path, server_id: &str) -> std::io::Result<String> {
+    match std::fs::File::create_new(path) {
         Ok(mut file) => {
-            if let Err(error) = file
-                .write_all(server_id.as_bytes())
-                .and_then(|()| file.sync_all())
-            {
-                eprintln!(
-                    "WARN: Cannot write fallback server-id to {}: {error}",
-                    path.display()
-                );
-                let _ = std::fs::remove_file(path);
-                return None;
-            }
-            Some(server_id.to_owned())
+            // Leave a damaged published file visible on failure. Removing it
+            // could replace an identity already observed by another process.
+            file.write_all(server_id.as_bytes())?;
+            file.sync_all()?;
+            Ok(server_id.to_owned())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_server_id(path),
-        Err(error) => {
-            eprintln!(
-                "WARN: Cannot persist fallback server-id to {}: {error}",
-                path.display()
-            );
-            None
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => published_id(path),
+        Err(error) => Err(error),
     }
 }
 
 // runtime-guard: allow-blocking(boot-server-id)
-fn read_server_id(path: &Path) -> Option<String> {
-    let existing = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            eprintln!(
-                "WARN: Cannot read persisted server-id from {}: {error}",
-                path.display()
-            );
-            return None;
-        }
+fn read_server_id(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
     };
-    let existing = existing.trim();
-    (!existing.is_empty()).then(|| canonical_server_id(existing.to_string()))
+    if !metadata.is_file() || metadata.len() > 128 {
+        return Err(Error::new(ErrorKind::InvalidData, "Invalid server-id file"));
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let id = uuid::Uuid::parse_str(raw.trim())
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid persisted server-id UUID"))?;
+    Ok(Some(id.simple().to_string()))
 }
 
 pub fn database_max_connections_env_override() -> Option<u32> {
@@ -469,10 +460,6 @@ pub fn normalize_hardware_acceleration(value: &str) -> &'static str {
     parse_hardware_acceleration(value).unwrap_or("none")
 }
 
-fn default_server_id() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
-}
-
 fn canonical_server_id(value: String) -> String {
     value
         .parse::<uuid::Uuid>()
@@ -507,6 +494,47 @@ mod tests {
                 "input = {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn identity_requires_a_readable_regular_file_or_confirmed_absence() -> std::io::Result<()> {
+        use super::{read_server_id, resolve_server_id};
+        let dir = std::env::temp_dir().join(format!("linlang-id-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("server-id");
+        assert!(read_server_id(&path)?.is_none());
+        let created = resolve_server_id(&dir, "")?;
+        assert_eq!(read_server_id(&path)?, Some(created.clone()));
+        assert_eq!(resolve_server_id(&dir, "")?, created);
+        for bad in [
+            b"".as_slice(),
+            b"   ",
+            b"invalid",
+            b"\xff",
+            b"00000000000000000000000000000000",
+        ] {
+            std::fs::write(&path, bad)?;
+            assert!(resolve_server_id(&dir, "").is_err());
+            assert_eq!(resolve_server_id(&dir, "explicit-id")?, "explicit-id");
+            assert_eq!(std::fs::read(&path)?, bad);
+        }
+        assert!(load_or_create_server_id(&path).is_err());
+        std::fs::remove_file(&path)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path)?;
+            assert!(load_or_create_server_id(&dir).is_err());
+            std::fs::remove_file(&path)?;
+        }
+        std::fs::create_dir(&path)?;
+        assert!(load_or_create_server_id(&dir).is_err());
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn absent_id_on_unwritable_filesystem_fails_initialization() {
+        // procfs cannot create a regular file, including for privileged test users.
+        assert!(load_or_create_server_id(std::path::Path::new("/proc/self")).is_err());
     }
 
     #[test]

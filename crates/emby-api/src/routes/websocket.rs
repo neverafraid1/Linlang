@@ -324,6 +324,7 @@ mod tests {
             web_dir: None,
         };
         let app = ServiceFactory::isolated(config).unwrap();
+        app.runtime_config.write().await.client_network = Some(Default::default());
         app.db.close().await;
         let state = Sockets {
             accounts: app.accounts(),

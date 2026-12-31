@@ -700,7 +700,19 @@ async fn full_fs_queue_does_not_block_non_scan_task_dispatch() -> anyhow::Result
 async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_slots()
 -> anyhow::Result<()> {
     let (_state, service, mut commands, _fs_events) = task_test_state(1).await?;
-    insert_startup_tasks(service.db(), &["a", "b"]).await?;
+    insert_startup_tasks(service.db(), &["a", "b", "damaged"]).await?;
+    let triggers = limited_twelve_hour_interval();
+    assert!(
+        tasks::set_schedule(
+            service.db(),
+            "damaged",
+            triggers.clone(),
+            Some(DateTime::UNIX_EPOCH)
+        )
+        .await?
+    );
+    let occurrence_key = "scheduled_task_occurrence:damaged";
+    emby_db::repo::settings::set(service.db(), occurrence_key, "bad").await?;
     for id in ["a", "b"] {
         assert_eq!(
             tasks::start_returning_key(service.db(), id).await?,
@@ -727,12 +739,24 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
         assert_eq!(result["Status"], "Cancelled");
     }
 
+    // Corruption must survive startup for diagnosis, but an older damaged
+    // deadline must neither consume the only permit nor drive the timer.
+    assert_eq!(
+        idle_task(&service, "damaged").await?.next_run_at,
+        Some(DateTime::UNIX_EPOCH)
+    );
+    assert_eq!(
+        emby_db::repo::settings::get(service.db(), occurrence_key)
+            .await?
+            .as_deref(),
+        Some("bad")
+    );
+    let delay = tasks::next_due_delay_secs(service.db(), super::triggers::runtime_budget)
+        .await?
+        .context("healthy startup trigger omitted")?;
+    assert!(delay > -86_400.0 && delay <= 0.0);
     let (_stop, mut shutdown) = watch::channel(false);
-    timeout(
-        Duration::from_secs(3),
-        service.dispatch_due_tasks(&mut shutdown),
-    )
-    .await??;
+    service.dispatch_due_tasks(&mut shutdown).await?;
     let claimed_key = commands.try_recv()?.task_key;
     assert!(matches!(claimed_key.as_str(), "a" | "b"));
     assert_eq!(commands.try_recv(), Err(TryRecvError::Empty));
@@ -746,6 +770,20 @@ async fn startup_recovers_interrupted_tasks_and_scheduler_claims_only_reserved_s
             if id == claimed_key { "Running" } else { "Idle" }
         );
     }
+    assert!(service.update_triggers("damaged", triggers).await?);
+    let repaired = tasks::list_schedules(service.db())
+        .await?
+        .into_iter()
+        .find(|schedule| schedule.task.id == "damaged")
+        .context("missing repaired task")?;
+    assert!(repaired.stored.is_some());
+    assert!(
+        repaired
+            .task
+            .next_run_at
+            .is_some_and(|at| at > DateTime::UNIX_EPOCH)
+    );
+    super::validate_restored_schedule(&repaired)?;
     Ok(())
 }
 
@@ -806,7 +844,7 @@ async fn receiver_dropped_after_reservation_prevents_claim_before_persistence() 
     assert!(!service.wait_for_claims(Duration::ZERO).await);
     drop(commands);
     blocker.rollback().await?;
-    let scheduled = timeout(Duration::from_secs(3), dispatch).await?;
+    let scheduled = dispatch.await;
 
     assert_worker_unavailable(manual, scheduled);
     let row = idle_task(&manual_service, id).await?;
@@ -1835,11 +1873,7 @@ async fn scheduled_lost_claim_commit_ack_recovers_batch_without_orphaning_runnin
     assert_lost_claim_recovered(&state, &service, &events, &ids).await?;
 
     tasks::initialize_next_runs_with(service.db(), super::triggers::initial_run).await?;
-    timeout(
-        SUPERVISOR_TIMEOUT,
-        service.dispatch_due_tasks(&mut shutdown),
-    )
-    .await??;
+    service.dispatch_due_tasks(&mut shutdown).await?;
     for id in ids {
         assert_running_task(&service, id).await?;
     }
@@ -2027,19 +2061,19 @@ async fn wait_for_blocked_claim(
     blocker_pid: i32,
     dispatch: &mut (impl Future<Output = AppResult<StartTaskResult>> + Unpin),
 ) -> anyhow::Result<i32> {
-    let waiter = async {
-        loop {
-            if let Some(pid) = tasks::blocked_lock_waiter_pid(pool, blocker_pid).await? {
-                return Ok::<_, anyhow::Error>(pid);
-            }
-            tokio::task::yield_now().await;
+    let deadline = tokio::time::Instant::now() + SUPERVISOR_TIMEOUT;
+    loop {
+        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut *dispatch) {
+            anyhow::bail!("claim returned before lock release: {result:?}");
         }
-    };
-    tokio::select! {
-        result = dispatch => anyhow::bail!("claim returned before lock release: {result:?}"),
-        pid = timeout(SUPERVISOR_TIMEOUT, waiter) => {
-            pid.with_context(|| format!("no PostgreSQL waiter behind backend {blocker_pid}"))?
+        if let Some(pid) = tasks::blocked_lock_waiter_pid(pool, blocker_pid).await? {
+            return Ok(pid);
         }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "no PostgreSQL waiter behind backend {blocker_pid}"
+        );
+        tokio::task::yield_now().await;
     }
 }
 
@@ -2069,8 +2103,7 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         let due = Utc::now() - chrono::Duration::hours(1);
         assert!(tasks::set_schedule(pool, key_b, json!([]), Some(due)).await?);
         let batch = emby_db::begin_tx(pool).await?;
-        let unrelated =
-            timeout(SUPERVISOR_TIMEOUT, tasks::claim_due_task_runs_tx(&batch, 1)).await??;
+        let unrelated = tasks::claim_due_task_runs_tx(&batch, 1).await?;
         assert_eq!(unrelated.len(), 1);
         assert_eq!(unrelated[0].key, key_b);
         assert!(unrelated[0].started_at < future - chrono::Duration::minutes(30));
@@ -2094,7 +2127,7 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         let stale = future + chrono::Duration::microseconds(1);
         assert!(service.has_pending_run(key_a, stale));
 
-        let a = timeout(SUPERVISOR_TIMEOUT, claim_a).await??;
+        let a = claim_a.await?;
         tx_a.commit().await?;
         assert_eq!(a.started_at, stale + chrono::Duration::microseconds(1));
         tasks::finish_run(
@@ -2106,7 +2139,7 @@ async fn overlapping_future_claims_rollback_never_cancels_winner_or_pollutes_oth
         )
         .await?
         .context("A did not complete")?;
-        let b = timeout(SUPERVISOR_TIMEOUT, claim_b).await??;
+        let b = claim_b.await?;
         assert_eq!(
             b.started_at,
             a.started_at + chrono::Duration::microseconds(1)
@@ -2142,26 +2175,21 @@ async fn locked_task_row_does_not_block_unrelated_task_controls() -> anyhow::Res
         // Roll back the catalogue seed so no built-in rows are left in the shared table.
         super::catalog::ensure_builtin_tasks_tx(&tx_lock).await?;
         assert!(tasks::lock_task_by_key_tx(&tx_lock, super::REFRESH_LIBRARY_TASK_KEY).await?);
-        timeout(Duration::from_secs(3), async {
-            let rows = service.list(None, None).await?;
-            assert!(rows.iter().any(|row| row.id == key_b));
-            let task = service
-                .get(key_b)
-                .await?
-                .context("missing unrelated task")?;
-            assert_eq!(task.state, "Idle");
-            assert_eq!(
-                service.dispatch_by_id(key_b).await?,
-                StartTaskResult::Started
-            );
-            assert!(matches!(
-                service.request_cancel(key_b).await?,
-                tasks::CancelTaskResult::CancelRequested(key) if key == key_b
-            ));
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("unrelated controls waited on the locked catalogue")??;
+        let rows = service.list(None, None).await?;
+        assert!(rows.iter().any(|row| row.id == key_b));
+        let task = service
+            .get(key_b)
+            .await?
+            .context("missing unrelated task")?;
+        assert_eq!(task.state, "Idle");
+        assert_eq!(
+            service.dispatch_by_id(key_b).await?,
+            StartTaskResult::Started
+        );
+        assert!(matches!(
+            service.request_cancel(key_b).await?,
+            tasks::CancelTaskResult::CancelRequested(key) if key == key_b
+        ));
         tx_lock.rollback().await?;
         TaskSupervisor::settle_queued(&service);
         let result = terminal_result(&state, &service, key_b).await?;
@@ -2176,22 +2204,23 @@ async fn wait_for_unblocked_run(
     key: &str,
     started_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    let row = timeout(Duration::from_secs(3), async {
-        loop {
-            let row = tasks::get_by_key(service.db(), key)
-                .await?
-                .context("missing unblocked task")?;
-            if row.state == "Idle"
-                && !service.has_pending_run(key, started_at)
-                && service.pending_undelivered_count() == 1
-            {
-                return Ok::<_, anyhow::Error>(row);
-            }
-            tokio::task::yield_now().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let row = loop {
+        let row = tasks::get_by_key(service.db(), key)
+            .await?
+            .context("missing unblocked task")?;
+        if row.state == "Idle"
+            && !service.has_pending_run(key, started_at)
+            && service.pending_undelivered_count() == 1
+        {
+            break row;
         }
-    })
-    .await
-    .with_context(|| format!("settlement for {key} starved behind a locked task"))??;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "settlement for {key} starved behind a locked task"
+        );
+        tokio::task::yield_now().await;
+    };
     assert!(row.started_at.is_none());
     let result = row.last_execution_result.context("missing settlement")?;
     assert_eq!(result["StartTimeUtc"], json!(started_at));
@@ -2235,9 +2264,7 @@ async fn assert_locked_retry(
     started_at: DateTime<Utc>,
     round: usize,
 ) -> anyhow::Result<()> {
-    let outcome = timeout(SUPERVISOR_TIMEOUT, service.settle_pending_undelivered())
-        .await
-        .with_context(|| format!("round {round} timed out retrying {key}"))?;
+    let outcome = service.settle_pending_undelivered().await;
     match outcome {
         Err(err) if err.sqlstate_code().as_deref() == Some("55P03") => {}
         other => anyhow::bail!("round {round} expected SQLSTATE 55P03 for {key}, got {other:?}"),

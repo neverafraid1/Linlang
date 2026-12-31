@@ -13,7 +13,7 @@
 //!   on Push Diff reads.
 
 use super::ScrobbleContext;
-use super::client::{RemoteWatchedEpisode, RemoteWatchedMovie};
+use super::client::{RemotePlaybackItem, RemoteWatchedEpisode, RemoteWatchedMovie};
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::InflightGuard;
 use emby_core::concurrency::lock_unpoisoned;
@@ -177,14 +177,37 @@ struct LocalCatalog {
 }
 
 impl LocalCatalog {
+    fn match_movies(&self, rows: &[RemoteWatchedMovie], reverse: bool) -> WatchedChanges {
+        match_watched_movies(self.movies.as_deref().unwrap_or_default(), rows, reverse)
+    }
+
+    fn match_episodes(&self, rows: &[RemoteWatchedEpisode], reverse: bool) -> WatchedChanges {
+        match_watched_episodes(self.episodes.as_deref().unwrap_or_default(), rows, reverse)
+    }
+
+    fn match_resume(
+        &self,
+        category: Category,
+        items: &[RemotePlaybackItem],
+        watched: &HashMap<i64, DateTime<Utc>>,
+    ) -> Vec<RemoteResumeUpdate> {
+        match category {
+            Category::Movie => {
+                match_resume_movies(self.movies.as_deref().unwrap_or_default(), items, watched)
+            }
+            Category::Episode => {
+                match_resume_episodes(self.episodes.as_deref().unwrap_or_default(), items, watched)
+            }
+        }
+    }
+
     async fn load(
         &mut self,
         ctx: ScrobbleRequestContext<'_>,
         access: &UserAccessContext,
-        movies: bool,
-        episodes: bool,
+        category: Category,
     ) -> Result<(), ScrobbleClientError> {
-        if movies && self.movies.is_none() {
+        if category == Category::Movie && self.movies.is_none() {
             self.movies = Some(
                 emby_db::repo::scrobble::list_syncable_movies(
                     &ctx.state.db,
@@ -196,7 +219,7 @@ impl LocalCatalog {
                 .await?,
             );
         }
-        if episodes && self.episodes.is_none() {
+        if category == Category::Episode && self.episodes.is_none() {
             self.episodes = Some(
                 emby_db::repo::scrobble::list_syncable_episodes(
                     &ctx.state.db,
@@ -277,44 +300,15 @@ async fn import_bound(
         .get_last_activities(ctx, cancel_rx.as_deref_mut())
         .await?;
 
-    let movies_watched_changed = account.import_watched_enabled
-        && should_fetch_category(
+    let plans = [Category::Movie, Category::Episode].map(|category| {
+        category.plan(
+            remote_activities.as_ref(),
+            &next_activities,
+            account,
             force_full,
-            remote_activities
-                .as_ref()
-                .and_then(|a| a.movies_watched_at.as_deref()),
-            saved_activity(&next_activities, "movies", "watched_at"),
-        );
-    let episodes_watched_changed = account.import_watched_enabled
-        && should_fetch_category(
-            force_full,
-            remote_activities
-                .as_ref()
-                .and_then(|a| a.episodes_watched_at.as_deref()),
-            saved_activity(&next_activities, "episodes", "watched_at"),
-        );
-    let movies_paused_changed = account.import_playback_progress
-        && should_fetch_category(
-            force_full,
-            remote_activities
-                .as_ref()
-                .and_then(|a| a.movies_paused_at.as_deref()),
-            saved_activity(&next_activities, "movies", "paused_at"),
-        );
-    let episodes_paused_changed = account.import_playback_progress
-        && should_fetch_category(
-            force_full,
-            remote_activities
-                .as_ref()
-                .and_then(|a| a.episodes_paused_at.as_deref()),
-            saved_activity(&next_activities, "episodes", "paused_at"),
-        );
-
-    if !movies_watched_changed
-        && !episodes_watched_changed
-        && !movies_paused_changed
-        && !episodes_paused_changed
-    {
+        )
+    });
+    if !plans.iter().any(|p| p.watched || p.paused) {
         emby_db::repo::scrobble::update_sync_state(
             &app_state.db,
             user_id,
@@ -343,14 +337,9 @@ async fn import_bound(
     // row. A rewatch during either remote fetch must remain visible.
     let mut catalog = LocalCatalog::default();
     if !account.skip_unwatched_import {
-        catalog
-            .load(
-                ctx,
-                &access,
-                movies_watched_changed,
-                episodes_watched_changed,
-            )
-            .await?;
+        for plan in plans.iter().filter(|p| p.watched) {
+            catalog.load(ctx, &access, plan.category).await?;
+        }
     }
     let mut run = ImportRun {
         ctx,
@@ -365,38 +354,11 @@ async fn import_bound(
         },
     };
     let outcome = async {
-        run.import_watched(
-            &mut catalog,
-            &access,
-            movies_watched_changed,
-            episodes_watched_changed,
-            remote_activities.as_ref(),
-            cancel_rx.as_deref_mut(),
-        )
-        .await?;
-        if movies_paused_changed {
-            run.import_resume(
-                "movies",
-                remote_activities
-                    .as_ref()
-                    .and_then(|a| a.movies_paused_at.as_deref()),
-                cancel_rx.as_deref_mut(),
-                &mut catalog,
-                &access,
-            )
+        run.import_watched(&mut catalog, &access, &plans, cancel_rx.as_deref_mut())
             .await?;
-        }
-        if episodes_paused_changed {
-            run.import_resume(
-                "episodes",
-                remote_activities
-                    .as_ref()
-                    .and_then(|a| a.episodes_paused_at.as_deref()),
-                cancel_rx,
-                &mut catalog,
-                &access,
-            )
-            .await?;
+        for plan in plans.into_iter().filter(|p| p.paused) {
+            run.import_resume(plan, cancel_rx.as_deref_mut(), &mut catalog, &access)
+                .await?;
         }
         Ok::<_, ScrobbleClientError>(())
     }
@@ -463,10 +425,77 @@ struct ImportRun<'a> {
     report: ImportSyncReport,
 }
 
+#[derive(Clone, Copy)]
+struct CategoryPlan<'a> {
+    category: Category,
+    watched_prefix: &'static str,
+    watched_at: Option<&'a str>,
+    paused_at: Option<&'a str>,
+    watched: bool,
+    paused: bool,
+}
+
+impl Category {
+    fn section(self) -> &'static str {
+        match self {
+            Self::Movie => "movies",
+            Self::Episode => "episodes",
+        }
+    }
+
+    fn plan<'a>(
+        self,
+        remote: Option<&'a LastActivitiesSnapshot>,
+        saved: &SavedActivities,
+        account: &UserScrobbleAccountRow,
+        force_full: bool,
+    ) -> CategoryPlan<'a> {
+        let (watched_prefix, watched_at, paused_at) = match self {
+            Self::Movie => (
+                "/sync/watched/movies?",
+                remote.and_then(|a| a.movies_watched_at.as_deref()),
+                remote.and_then(|a| a.movies_paused_at.as_deref()),
+            ),
+            Self::Episode => (
+                "/sync/watched/shows?",
+                remote.and_then(|a| a.episodes_watched_at.as_deref()),
+                remote.and_then(|a| a.episodes_paused_at.as_deref()),
+            ),
+        };
+        let changed = |field, timestamp| {
+            should_fetch_category(
+                force_full,
+                timestamp,
+                saved_activity(saved, self.section(), field),
+            )
+        };
+        CategoryPlan {
+            category: self,
+            watched_prefix,
+            watched_at,
+            paused_at,
+            watched: account.import_watched_enabled && changed("watched_at", watched_at),
+            paused: account.import_playback_progress && changed("paused_at", paused_at),
+        }
+    }
+}
+
+enum CategorySnapshot {
+    Movies(WatchedSnapshot<RemoteWatchedMovie>),
+    Episodes(WatchedSnapshot<RemoteWatchedEpisode>),
+}
+
+impl CategorySnapshot {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Movies(snapshot) => snapshot.records.is_empty(),
+            Self::Episodes(snapshot) => snapshot.records.is_empty(),
+        }
+    }
+}
+
 struct WatchedCursor<'a> {
-    section: &'static str,
-    prefix: &'static str,
-    activity: Option<&'a str>,
+    plan: CategoryPlan<'a>,
     etags: Option<Vec<(String, String)>>,
 }
 
@@ -477,68 +506,89 @@ struct PendingWatched<'a> {
     incomplete: bool,
 }
 
+impl<'a> PendingWatched<'a> {
+    // A complete positive-only import can publish after its own write. Reverse
+    // imports defer all cursors (including 304s) until the absence check commits.
+    fn stage_cursor(
+        &mut self,
+        cursor: WatchedCursor<'a>,
+        reverse: bool,
+    ) -> Option<WatchedCursor<'a>> {
+        if reverse {
+            self.cursors.push(cursor);
+            None
+        } else {
+            Some(cursor)
+        }
+    }
+
+    fn stage_snapshot<T>(
+        &mut self,
+        snapshot: &WatchedSnapshot<T>,
+        cursor: WatchedCursor<'a>,
+        reverse: bool,
+        match_items: impl FnOnce(&[T], bool) -> WatchedChanges,
+    ) -> (WatchedChanges, Option<WatchedCursor<'a>>) {
+        let mut changes = match_items(&snapshot.records, reverse && snapshot.complete);
+        if !snapshot.complete {
+            self.incomplete = true;
+            return (changes, None);
+        }
+        if reverse {
+            self.unwatched.append(&mut changes.unwatched);
+        }
+        (changes, self.stage_cursor(cursor, reverse))
+    }
+
+    fn validate_reverse(&self) -> Result<(), ScrobbleClientError> {
+        if self.incomplete {
+            return Err(ScrobbleClientError::IncompleteSnapshot(
+                "已看记录不完整或存在重复条目，已跳过取消已看".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl ImportRun<'_> {
     async fn import_watched(
         &mut self,
         catalog: &mut LocalCatalog,
         access: &UserAccessContext,
-        movies_watched_changed: bool,
-        episodes_watched_changed: bool,
-        remote_activities: Option<&LastActivitiesSnapshot>,
+        plans: &[CategoryPlan<'_>],
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
-        let scrobble_state = self.ctx.scrobble;
+        let client = &ctx.scrobble.client;
         let mut pending = PendingWatched::default();
-        if movies_watched_changed {
-            let fetched = scrobble_state
-                .client
-                .get_watched_movies(ctx, self.saved_etags, cancel_rx.as_deref_mut())
-                .await?;
-            if matches!(&fetched, ConditionalFetch::Data {items,..} if !items.records.is_empty()) {
-                catalog.load(ctx, access, true, false).await?;
+        for &plan in plans.iter().filter(|p| p.watched) {
+            if is_cancelled(cancel_rx.as_deref()) {
+                return Err(ScrobbleClientError::Cancelled);
             }
-            let local_movies = catalog.movies.as_deref().unwrap_or_default();
-            let cursor = WatchedCursor {
-                section: "movies",
-                prefix: "/sync/watched/movies?",
-                activity: remote_activities.and_then(|a| a.movies_watched_at.as_deref()),
-                etags: None,
+            let fetched = match plan.category {
+                Category::Movie => client
+                    .get_watched_movies(ctx, self.saved_etags, cancel_rx.as_deref_mut())
+                    .await?
+                    .map(CategorySnapshot::Movies),
+                Category::Episode => client
+                    .get_watched_shows(ctx, self.saved_etags, cancel_rx.as_deref_mut())
+                    .await?
+                    .map(CategorySnapshot::Episodes),
             };
-            self.report.movies_marked = self
+            let marked = self
                 .stage_watched(
                     fetched,
-                    cursor,
+                    plan,
                     &mut pending,
                     cancel_rx.as_deref(),
-                    |items, reverse| match_watched_movies(local_movies, items, reverse),
+                    catalog,
+                    access,
                 )
                 .await?;
-        }
-        if episodes_watched_changed {
-            let fetched = scrobble_state
-                .client
-                .get_watched_shows(ctx, self.saved_etags, cancel_rx.as_deref_mut())
-                .await?;
-            if matches!(&fetched, ConditionalFetch::Data {items,..} if !items.records.is_empty()) {
-                catalog.load(ctx, access, false, true).await?;
+            match plan.category {
+                Category::Movie => self.report.movies_marked = marked,
+                Category::Episode => self.report.episodes_marked = marked,
             }
-            let local_episodes = catalog.episodes.as_deref().unwrap_or_default();
-            let cursor = WatchedCursor {
-                section: "episodes",
-                prefix: "/sync/watched/shows?",
-                activity: remote_activities.and_then(|a| a.episodes_watched_at.as_deref()),
-                etags: None,
-            };
-            self.report.episodes_marked = self
-                .stage_watched(
-                    fetched,
-                    cursor,
-                    &mut pending,
-                    cancel_rx.as_deref(),
-                    |items, reverse| match_watched_episodes(local_episodes, items, reverse),
-                )
-                .await?;
         }
 
         // Only a complete set of requested snapshots can establish absence.
@@ -547,10 +597,8 @@ impl ImportRun<'_> {
         if is_cancelled(cancel_rx.as_deref()) {
             return Err(ScrobbleClientError::Cancelled);
         }
-        if pending.incomplete && !self.skip_unwatched_import {
-            return Err(ScrobbleClientError::IncompleteSnapshot(
-                "已看记录不完整或存在重复条目，已跳过取消已看".into(),
-            ));
+        if !self.skip_unwatched_import {
+            pending.validate_reverse()?;
         }
         self.report.unmarked = apply_batch(ctx, RemoteBatch::Unwatched(&pending.unwatched)).await?;
         for cursor in pending.cursors {
@@ -559,24 +607,49 @@ impl ImportRun<'_> {
         Ok(())
     }
 
-    async fn stage_watched<'a, T>(
+    async fn stage_watched<'a>(
         &mut self,
-        fetched: ConditionalFetch<WatchedSnapshot<T>>,
-        mut cursor: WatchedCursor<'a>,
+        fetched: ConditionalFetch<CategorySnapshot>,
+        plan: CategoryPlan<'a>,
         pending: &mut PendingWatched<'a>,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        match_items: impl FnOnce(&[T], bool) -> WatchedChanges,
+        catalog: &mut LocalCatalog,
+        access: &UserAccessContext,
     ) -> Result<usize, ScrobbleClientError> {
+        let reverse = !self.skip_unwatched_import;
         if is_cancelled(cancel_rx) {
             return Err(ScrobbleClientError::Cancelled);
         }
         let ConditionalFetch::Data { items, etags } = fetched else {
-            self.publish_watched_cursor(cursor);
+            if let Some(cursor) = pending.stage_cursor(WatchedCursor { plan, etags: None }, reverse)
+            {
+                self.publish_watched_cursor(cursor);
+            }
             return Ok(0);
         };
         self.report.skipped_unchanged = false;
-        let reverse = !self.skip_unwatched_import;
-        let changes = match_items(&items.records, reverse && items.complete);
+        if !items.is_empty() {
+            catalog.load(self.ctx, access, plan.category).await?;
+        }
+        if is_cancelled(cancel_rx) {
+            return Err(ScrobbleClientError::Cancelled);
+        }
+        let cursor = WatchedCursor {
+            plan,
+            etags: Some(etags),
+        };
+        let (changes, publish) = match items {
+            CategorySnapshot::Movies(snapshot) => {
+                pending.stage_snapshot(&snapshot, cursor, reverse, |rows, allow| {
+                    catalog.match_movies(rows, allow)
+                })
+            }
+            CategorySnapshot::Episodes(snapshot) => {
+                pending.stage_snapshot(&snapshot, cursor, reverse, |rows, allow| {
+                    catalog.match_episodes(rows, allow)
+                })
+            }
+        };
         let count = apply_batch(self.ctx, RemoteBatch::Watched(&changes.watched)).await?;
         for update in changes.watched {
             if let Some(ts) = update.watched_at {
@@ -584,15 +657,7 @@ impl ImportRun<'_> {
                     .insert(update.expected_content_id, ts);
             }
         }
-        if !items.complete {
-            pending.incomplete = true;
-            return Ok(count);
-        }
-        cursor.etags = Some(etags);
-        if reverse {
-            pending.unwatched.extend(changes.unwatched);
-            pending.cursors.push(cursor);
-        } else {
+        if let Some(cursor) = publish {
             self.publish_watched_cursor(cursor);
         }
         Ok(count)
@@ -600,25 +665,25 @@ impl ImportRun<'_> {
 
     fn publish_watched_cursor(&mut self, cursor: WatchedCursor<'_>) {
         if let Some(etags) = cursor.etags {
-            replace_etags_for_prefix(&mut self.next_etags, cursor.prefix, etags);
+            replace_etags_for_prefix(&mut self.next_etags, cursor.plan.watched_prefix, etags);
         }
         set_saved_activity(
             &mut self.next_activities,
-            cursor.section,
+            cursor.plan.category.section(),
             "watched_at",
-            cursor.activity,
+            cursor.plan.watched_at,
         );
     }
 
     async fn import_resume(
         &mut self,
-        category: &str,
-        remote_ts: Option<&str>,
+        plan: CategoryPlan<'_>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
         catalog: &mut LocalCatalog,
         access: &UserAccessContext,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
+        let category = plan.category.section();
         let fetched = ctx
             .scrobble
             .client
@@ -629,31 +694,24 @@ impl ImportRun<'_> {
         }
         if let ConditionalFetch::Data { items, etags } = fetched {
             self.report.skipped_unchanged = false;
-            let movies = category == "movies";
             if !items.is_empty() {
-                catalog.load(ctx, access, movies, !movies).await?;
+                catalog.load(ctx, access, plan.category).await?;
             }
             if is_cancelled(cancel_rx.as_deref()) {
                 return Err(ScrobbleClientError::Cancelled);
             }
-            let updates = if movies {
-                match_resume_movies(
-                    catalog.movies.as_deref().unwrap_or_default(),
-                    &items,
-                    &self.watched_at_by_content_id,
-                )
-            } else {
-                match_resume_episodes(
-                    catalog.episodes.as_deref().unwrap_or_default(),
-                    &items,
-                    &self.watched_at_by_content_id,
-                )
-            };
+            let updates =
+                catalog.match_resume(plan.category, &items, &self.watched_at_by_content_id);
             self.report.progress_updated += apply_batch(ctx, RemoteBatch::Resume(&updates)).await?;
             let prefix = format!("/sync/playback/{category}?");
             replace_etags_for_prefix(&mut self.next_etags, &prefix, etags);
         }
-        set_saved_activity(&mut self.next_activities, category, "paused_at", remote_ts);
+        set_saved_activity(
+            &mut self.next_activities,
+            category,
+            "paused_at",
+            plan.paused_at,
+        );
         Ok(())
     }
 }
@@ -1363,91 +1421,50 @@ async fn import_newly_identified_for_account(
         account.import_watched_enabled,
         account.import_playback_progress,
     );
-    let mut movies = CategoryWork::new(pending, Category::Movie);
-    let mut episodes = CategoryWork::new(pending, Category::Episode);
+    let catalog = LocalCatalog {
+        movies: Some(local_movies),
+        episodes: Some(local_episodes),
+    };
+    let mut categories =
+        [Category::Movie, Category::Episode].map(|kind| (kind, CategoryWork::new(pending, kind)));
     let mut movies_marked = 0;
     let mut episodes_marked = 0;
     let mut progress_updated = 0;
     let outcome: Result<(), ScrobbleClientError> = async {
-        if !movies.watched.is_empty() {
-            let changes = scrobble_state
-                .snapshots
-                .movies
-                .match_fresh(
-                    binding,
-                    received,
-                    movies.watched.len(),
-                    scrobble_state
-                        .client
-                        .get_watched_movies(ctx, None, Some(shutdown_rx)),
-                    |records| {
-                        movies.outstanding_matches(match_watched_movies(
-                            &local_movies,
-                            records,
-                            false,
-                        ))
-                    },
-                    |r| bounded_remote_id(&r.ids),
-                )
+        for (kind, work) in &mut categories {
+            if work.watched.is_empty() {
+                continue;
+            }
+            let changes = work
+                .match_fresh(*kind, &catalog, ctx, binding, received, shutdown_rx)
                 .await?;
             if is_cancelled(Some(shutdown_rx)) {
                 return Err(ScrobbleClientError::Cancelled);
             }
-            movies_marked = apply_library_watched(ctx, changes, &mut movies).await?;
+            let count = apply_library_watched(ctx, changes, work).await?;
+            match kind {
+                Category::Movie => movies_marked = count,
+                Category::Episode => episodes_marked = count,
+            }
         }
-
-        if !episodes.watched.is_empty() {
-            let changes = scrobble_state
-                .snapshots
-                .episodes
-                .match_fresh(
-                    binding,
-                    received,
-                    episodes.watched.len(),
-                    scrobble_state
-                        .client
-                        .get_watched_shows(ctx, None, Some(shutdown_rx)),
-                    |records| {
-                        episodes.outstanding_matches(match_watched_episodes(
-                            &local_episodes,
-                            records,
-                            false,
-                        ))
-                    },
-                    |r| bounded_remote_id(&r.show_ids) && bounded_remote_id(&r.episode_ids),
-                )
+        for (kind, work) in &mut categories {
+            if work.resume.is_empty() {
+                continue;
+            }
+            let fetched = scrobble_state
+                .client
+                .get_playback_items(ctx, kind.section(), None, Some(shutdown_rx))
                 .await?;
             if is_cancelled(Some(shutdown_rx)) {
                 return Err(ScrobbleClientError::Cancelled);
             }
-            episodes_marked = apply_library_watched(ctx, changes, &mut episodes).await?;
-        }
-        if !account.import_playback_progress {
-            return Ok(());
-        }
-
-        if !movies.resume.is_empty()
-            && let ConditionalFetch::Data { items, .. } = scrobble_state
-                .client
-                .get_playback_items(ctx, "movies", None, Some(shutdown_rx))
-                .await?
-        {
-            let mut updates = match_resume_movies(&local_movies, &items, &movies.watched_at);
-            updates.retain(|update| movies.resume.contains(&update.version_id));
-            progress_updated += apply_library_resume(ctx, &updates, &mut movies.resume).await?;
-        } else {
-            movies.resume.clear();
-        }
-
-        if !episodes.resume.is_empty()
-            && let ConditionalFetch::Data { items, .. } = scrobble_state
-                .client
-                .get_playback_items(ctx, "episodes", None, Some(shutdown_rx))
-                .await?
-        {
-            let mut updates = match_resume_episodes(&local_episodes, &items, &episodes.watched_at);
-            updates.retain(|update| episodes.resume.contains(&update.version_id));
-            progress_updated += apply_library_resume(ctx, &updates, &mut episodes.resume).await?;
+            if let ConditionalFetch::Data { items, .. } = fetched {
+                let mut updates = catalog.match_resume(*kind, &items, &work.watched_at);
+                updates.retain(|update| work.resume.contains(&update.version_id));
+                progress_updated += apply_library_resume(ctx, &updates, &mut work.resume).await?;
+            } else {
+                work.resume.clear();
+            }
         }
         Ok(())
     }
@@ -1471,8 +1488,9 @@ async fn import_newly_identified_for_account(
         );
     }
     if outcome.is_err() {
-        movies.save(pending, Category::Movie);
-        episodes.save(pending, Category::Episode);
+        for (kind, work) in categories {
+            work.save(pending, kind);
+        }
     }
     outcome
 }
@@ -1529,6 +1547,47 @@ impl CategoryWork {
             }
         }
         work
+    }
+
+    async fn match_fresh(
+        &self,
+        category: Category,
+        catalog: &LocalCatalog,
+        ctx: ScrobbleRequestContext<'_>,
+        binding: LibraryAccount,
+        received: Option<Instant>,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<WatchedChanges, ScrobbleClientError> {
+        let client = &ctx.scrobble.client;
+        let snapshots = &ctx.scrobble.snapshots;
+        match category {
+            Category::Movie => {
+                snapshots
+                    .movies
+                    .match_fresh(
+                        binding,
+                        received,
+                        self.watched.len(),
+                        client.get_watched_movies(ctx, None, Some(shutdown)),
+                        |rows| self.outstanding_matches(catalog.match_movies(rows, false)),
+                        |r| bounded_remote_id(&r.ids),
+                    )
+                    .await
+            }
+            Category::Episode => {
+                snapshots
+                    .episodes
+                    .match_fresh(
+                        binding,
+                        received,
+                        self.watched.len(),
+                        client.get_watched_shows(ctx, None, Some(shutdown)),
+                        |rows| self.outstanding_matches(catalog.match_episodes(rows, false)),
+                        |r| bounded_remote_id(&r.show_ids) && bounded_remote_id(&r.episode_ids),
+                    )
+                    .await
+            }
+        }
     }
 
     fn outstanding_matches(&self, mut changes: WatchedChanges) -> WatchedChanges {
@@ -1797,6 +1856,64 @@ fn replace_etags_for_prefix(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_tmdb_alongside_valid_imdb_preserves_tmdb_only_history_and_cursor() {
+        let movie = SyncableMovieRow {
+            version_id: 1,
+            content_id: 10,
+            name: "Movie".into(),
+            production_year: None,
+            provider_ids: json!({"Tmdb":42}),
+            run_time_ticks: None,
+            played: true,
+            play_count: 1,
+            last_played_date: Some(DateTime::UNIX_EPOCH),
+            playback_position_updated_at: None,
+        };
+        let snapshot = crate::scrobble::response::parse_watched_movies(vec![
+            json!({"movie":{"ids":{"tmdb":"bad","imdb":"tt1234567"}}}),
+        ]);
+        assert!(!snapshot.complete);
+        let cursor = || WatchedCursor {
+            plan: CategoryPlan {
+                category: Category::Movie,
+                watched_prefix: "/sync/watched/movies?",
+                watched_at: Some("2025-01-01T00:00:00Z"),
+                paused_at: None,
+                watched: true,
+                paused: false,
+            },
+            etags: Some(vec![(
+                "/sync/watched/movies?page=1".into(),
+                "bad-page".into(),
+            )]),
+        };
+        let mut pending = PendingWatched::default();
+        for reverse in [true, false] {
+            let (changes, publish) =
+                pending.stage_snapshot(&snapshot, cursor(), reverse, |records, allow_reverse| {
+                    match_watched_movies(std::slice::from_ref(&movie), records, allow_reverse)
+                });
+            assert!(changes.watched.is_empty() && changes.unwatched.is_empty());
+            assert!(publish.is_none() && pending.cursors.is_empty());
+            assert!(pending.unwatched.is_empty());
+        }
+        assert!(matches!(
+            pending.validate_reverse(),
+            Err(ScrobbleClientError::IncompleteSnapshot(_))
+        ));
+        let imdb_only = SyncableMovieRow {
+            provider_ids: json!({"Imdb":"tt1234567"}),
+            ..movie
+        };
+        assert_eq!(
+            match_watched_movies(&[imdb_only], &snapshot.records, false)
+                .watched
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn damaged_cursors_never_get_replaced_by_a_fresh_sync() -> Result<(), ScrobbleClientError> {

@@ -210,6 +210,22 @@ async fn wan_public_users_and_login_enforce_global_remote_access_fail_closed()
         StatusCode::FORBIDDEN
     );
 
+    factory.runtime_config.write().await.enable_remote_access = Some(Ok(true));
+    factory.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
+        remote_ip_filter: vec!["203.0.113.0/24".into()],
+        is_remote_ip_filter_blacklist: true,
+        ..Default::default()
+    });
+    let mut blocked = Request::post("/Users/AuthenticateByName")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"Username":"alice","Pw":"secret"}"#))?;
+    blocked.extensions_mut().insert(ConnectInfo(wan));
+    assert_eq!(
+        app.clone().oneshot(blocked).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    factory.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+
     // Corrupt persisted enable_remote_access must fail closed (500), never default to true.
     factory.runtime_config.write().await.enable_remote_access = Some(Err(
         emby_core::DomainError::InvalidConfiguration("corrupt".into()),

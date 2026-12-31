@@ -312,15 +312,72 @@ impl BackupEndpoint {
     }
 }
 
-/// Prepare an empty schema only through the preflighted endpoint.
-pub async fn reset_public_schema(endpoint: &BackupEndpoint) -> DbResult<()> {
+/// Only failures before sending the first DDL statement prove the restore
+/// never started. In particular, a lost commit reply is not a safe abort.
+#[derive(Debug, thiserror::Error)]
+pub enum SchemaResetError {
+    #[error("Cannot prepare schema reset: {0}")]
+    BeforeMutation(#[source] crate::DbError),
+    #[error("Schema reset started: {0}")]
+    MutationStarted(#[source] crate::DbError),
+}
+
+// Quote identifiers on the server, including operator-created public tables.
+// ONLY avoids implicitly walking inheritance trees in an unspecified order.
+// PostgreSQL supports LOCK TABLE for tables, partitioned tables and views.
+const LOCK_PUBLIC_RELATIONS: &str = r#"
+DO $locks$
+DECLARE relation record;
+BEGIN
+    FOR relation IN
+        SELECT c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v')
+        ORDER BY c.oid
+    LOOP
+        EXECUTE pg_catalog.format(
+            'LOCK TABLE ONLY public.%I IN ACCESS EXCLUSIVE MODE NOWAIT', relation.relname
+        );
+    END LOOP;
+END;
+$locks$;
+"#;
+
+/// Prepare an empty schema only through the preflighted endpoint. Hold the
+/// NOWAIT locks through the DDL and commit on the same dedicated connection.
+pub async fn reset_public_schema(endpoint: &BackupEndpoint) -> Result<(), SchemaResetError> {
+    use SchemaResetError::{BeforeMutation, MutationStarted};
     use sqlx::{Connection, Executor};
 
-    let mut conn = sqlx::PgConnection::connect_with(&endpoint.options).await?;
-    conn.execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
-        .await?;
-    conn.close().await?;
-    Ok(())
+    let mut conn = sqlx::PgConnection::connect_with(&endpoint.options)
+        .await
+        .map_err(|error| BeforeMutation(error.into()))?;
+    let mut tx = conn
+        .begin()
+        .await
+        .map_err(|error| BeforeMutation(error.into()))?;
+    if let Err(error) = tx.execute(LOCK_PUBLIC_RELATIONS).await {
+        tx.rollback()
+            .await
+            .map_err(|error| BeforeMutation(error.into()))?;
+        return Err(BeforeMutation(error.into()));
+    }
+    if let Err(error) = tx
+        .execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
+        .await
+    {
+        tx.rollback()
+            .await
+            .map_err(|error| MutationStarted(error.into()))?;
+        return Err(MutationStarted(error.into()));
+    }
+    tx.commit()
+        .await
+        .map_err(|error| MutationStarted(error.into()))?;
+    conn.close()
+        .await
+        .map_err(|error| MutationStarted(error.into()))
 }
 
 /// Allowlisted lock-free PostgreSQL daily maintenance statements.

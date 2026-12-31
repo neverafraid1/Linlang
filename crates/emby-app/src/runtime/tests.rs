@@ -246,7 +246,14 @@ pub(crate) fn test_state() -> super::ServiceFactory {
         web_dir: None,
     };
     let (fs_tx, _fs_rx) = tokio::sync::mpsc::channel(4);
-    super::ServiceFactory::new(pool, config, fs_tx).0
+    let state = super::ServiceFactory::new(pool, config, fs_tx).0;
+    state
+        .runtime_config
+        .try_write()
+        .unwrap()
+        .load_network_services(&Default::default())
+        .unwrap();
+    state
 }
 
 #[tokio::test]

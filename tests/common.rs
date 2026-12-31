@@ -277,6 +277,13 @@ impl TestApp {
         let (fs_event_tx, fs_event_rx) = mpsc::channel(100);
         let (app_state, activity_rx, progress_rx) =
             ServiceFactory::new(pool, config.clone(), fs_event_tx);
+        app_state
+            .runtime_config
+            .reload_network_services(&app_state.db)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("Cannot load network settings for test server: {error}")
+            });
         emby_app::tasks::ensure_builtin_tasks(&app_state.db)
             .await
             .expect("Failed to seed built-in scheduled tasks");
@@ -362,7 +369,8 @@ impl TestApp {
                 scrobble,
                 rx,
                 shutdown_rx,
-            );
+            )
+            .unwrap_or_else(|error| panic!("Cannot start test scrobble dispatcher: {error}"));
             (shutdown_tx, handle)
         });
         let posterizarr = wiring.posterizarr.clone();

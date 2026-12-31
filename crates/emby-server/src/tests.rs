@@ -1351,6 +1351,73 @@ fn log_retention_resolution_fails_closed_on_db_or_parse_error() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn network_settings_recover_after_transient_read_failure() -> anyhow::Result<()> {
+    let state = shutdown_test_state()?;
+    load_runtime_config(
+        &state.runtime_config,
+        &state.budget,
+        &Default::default(),
+        false,
+    )
+    .await;
+    let (_stop, shutdown) = watch::channel(false);
+    let mut attempts = 0;
+    retry_network_settings(shutdown, || {
+        attempts += 1;
+        let runtime = state.runtime_config.clone();
+        let attempt = attempts;
+        async move {
+            let mut rt = runtime.write().await;
+            assert!(rt.discovery_policy().is_err() && rt.outbound_proxy().is_err());
+            if attempt == 1 {
+                return Err(emby_db::DbError::test_sqlstate("08006").into());
+            }
+            rt.load_network_services(&std::collections::HashMap::from([
+                ("http_proxy".into(), "http://proxy:8888".into()),
+                ("discovery_enabled".into(), "false".into()),
+            ]))?;
+            Ok(())
+        }
+    })
+    .await;
+    assert_eq!(attempts, 2);
+    let rt = state.runtime_config.read().await;
+    assert_eq!(rt.discovery_policy()?, (false, None));
+    assert_eq!(rt.outbound_proxy()?, Some("http://proxy:8888"));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn network_settings_stop_retrying_permanent_failures() {
+    let (_stop, shutdown) = watch::channel(false);
+    let mut attempts = 0;
+    retry_network_settings(shutdown, || {
+        attempts += 1;
+        assert_eq!(attempts, 1);
+        std::future::ready(Err(emby_db::DbError::test_sqlstate("42501").into()))
+    })
+    .await;
+    assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn interrupted_restore_prevents_first_identity_write() -> anyhow::Result<()> {
+    let temp = tokio::task::spawn_blocking(tempfile::tempdir).await??;
+    let mut config = server_test_config(temp.path(), String::new());
+    config.server_id.clear();
+    let backups = temp.path().join("backups");
+    tokio::fs::create_dir(&backups).await?;
+    tokio::fs::write(backups.join(".restore-in-progress"), b"interrupted").await?;
+    let config_dir = config.config_dir.clone();
+    let Err(error) = initialize_identity(config).await else {
+        anyhow::bail!("startup accepted an interrupted restore");
+    };
+    assert!(error.contains("Unfinished restore"));
+    assert!(!tokio::fs::try_exists(config_dir).await?);
+    Ok(())
+}
+
 fn server_test_config(data_dir: &Path, database_url: String) -> AppConfig {
     AppConfig {
         database_url,
@@ -1393,6 +1460,11 @@ async fn mount_loss_during_full_scan_preserves_existing_library_items() {
     let watcher_input = fs_event_tx.clone();
     let (state, _activity_rx, _progress_rx) =
         ServiceFactory::new(pool.clone(), config, fs_event_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -1560,6 +1632,11 @@ pub(super) async fn mount_test_state() -> anyhow::Result<(tempfile::TempDir, Ser
     let config = server_test_config(&temp.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) = ServiceFactory::new(pool, config, fs_event_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
     Ok((temp, state))
 }
 
@@ -3202,6 +3279,11 @@ async fn realtime_directory_delete_enforces_ratio_protection_and_preserves_index
     let config = server_test_config(temp.path(), db_url);
     let (fs_tx, _fs_rx) = mpsc::channel(16);
     let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
     let (del_tx, mut del_rx) = mpsc::channel(256);
     let mut retries = std::collections::VecDeque::new();
 
@@ -3282,6 +3364,11 @@ async fn real_scanner_keeps_distinct_provider_same_name_series_separate_and_upda
     let config = server_test_config(&temp.path().join("data"), db_url.clone());
     let (fs_tx, _fs_rx) = mpsc::channel(16);
     let (state, _act_rx, _prog_rx) = ServiceFactory::new(pool.clone(), config, fs_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
 
     // 1. Real scan with two same-name, no-year Series carrying distinct [tmdbid-...] tags
     run_library_scan(
@@ -3498,6 +3585,11 @@ async fn scanner_webhooks_emit_new_deleted_respect_multiversion_and_import_silen
     let (webhook_tx, mut webhook_rx) = mpsc::channel(128);
     let (state, _activity_rx, _progress_rx) =
         ServiceFactory::new(pool.clone(), config, fs_event_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
     let state = state.with_webhook_sender(webhook_tx);
     state.library_events().set_deleted_webhook_subscribers(true);
 
@@ -3837,6 +3929,10 @@ async fn check_interrupted_scan(database_url: String, pool: emby_db::PgPool) -> 
         (state, tx, rx)
     };
     let (state, tx, rx) = service();
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await?;
     let partial = stop_watcher_after_first_insert(state, tx, rx, id, a).await?;
     assert_eq!(partial.len(), 2);
     assert!(partial.starts_with(&old));
@@ -3848,6 +3944,10 @@ async fn check_interrupted_scan(database_url: String, pool: emby_db::PgPool) -> 
     // The new dispatcher must replay the interrupted scan without another event.
     tokio::fs::write(&previous, b"fake-video").await?;
     let (restarted, _tx, rx) = service();
+    restarted
+        .runtime_config
+        .reload_network_services(&restarted.db)
+        .await?;
     check_resumed_library(&restarted, rx, id, &partial, &last).await
 }
 
@@ -3926,13 +4026,18 @@ async fn check_watcher_sidecar_recovery(
         "<movie><title>Blade Runner</title><plot>Original plot</plot><tmdbid>78</tmdbid></movie>",
     )
     .unwrap();
-    std::fs::write(&poster, b"poster-v1").unwrap();
-    std::fs::write(&logo, b"logo-v1").unwrap();
+    std::fs::write(&poster, b"\xff\xd8\xff\xe0poster-v1").unwrap();
+    std::fs::write(&logo, b"\x89PNG\r\n\x1a\nlogo-v1").unwrap();
 
     let config = server_test_config(&temp_dir.path().join("data"), database_url);
     let (fs_event_tx, _fs_event_rx) = mpsc::channel(64);
     let (state, _activity_rx, _progress_rx) =
         ServiceFactory::new(pool.clone(), config, fs_event_tx);
+    state
+        .runtime_config
+        .reload_network_services(&state.db)
+        .await
+        .unwrap();
 
     let library_id = emby_db::repo::libraries::insert(
         &pool,
@@ -3975,7 +4080,7 @@ async fn check_watcher_sidecar_recovery(
 
     // 2. Full scan after dropping fanart.jpg backfills the empty Backdrop slot
     // without overwriting Primary or Logo.
-    std::fs::write(&fanart, b"fanart-v1").unwrap();
+    std::fs::write(&fanart, b"\xff\xd8\xff\xe0fanart-v1").unwrap();
     run_library_scan(
         &state.indexer(),
         Some(library_id),
@@ -4000,7 +4105,7 @@ async fn check_watcher_sidecar_recovery(
 
     // 3. Watcher incremental event on poster.jpg with NEW bytes updates ONLY
     // Primary; Logo and Backdrop remain untouched.
-    std::fs::write(&poster, b"poster-v2-changed").unwrap();
+    std::fs::write(&poster, b"\xff\xd8\xff\xe0poster-v2-changed").unwrap();
     let poster_change = std::collections::HashSet::from([poster.clone()]);
     run_library_scan(
         &state.indexer(),
@@ -4029,7 +4134,7 @@ async fn check_watcher_sidecar_recovery(
     assert_eq!(after_poster.backdrop_image_tags[0], backdrop_v1);
 
     // 4. Watcher incremental event on fanart.jpg replaces slot 0 in place (no duplicate append).
-    std::fs::write(&fanart, b"fanart-v2-changed").unwrap();
+    std::fs::write(&fanart, b"\xff\xd8\xff\xe0fanart-v2-changed").unwrap();
     let fanart_change = std::collections::HashSet::from([fanart.clone()]);
     run_library_scan(
         &state.indexer(),
@@ -4073,7 +4178,7 @@ async fn check_watcher_sidecar_recovery(
     )
     .await
     .unwrap();
-    std::fs::write(&poster, b"poster-v3-locked").unwrap();
+    std::fs::write(&poster, b"\xff\xd8\xff\xe0poster-v3-locked").unwrap();
     std::fs::write(
         &nfo,
         "<movie><title>Blade Runner</title><plot>Should be ignored</plot><tmdbid>78</tmdbid></movie>",
@@ -4142,7 +4247,7 @@ async fn check_partial_watcher_nfo(
     assert_eq!(before_nfo.people[0]["Name"], seeded_people[0]["Name"]);
     // A newly discovered banner schedules backfill. Reusing the existing
     // canonical metadata must not suppress the explicit NFO change.
-    std::fs::write(movie_dir.join("banner.jpg"), b"banner").unwrap();
+    std::fs::write(movie_dir.join("banner.jpg"), b"\xff\xd8\xff\xe0banner").unwrap();
     std::fs::write(
         nfo,
         "<movie><title>Blade Runner</title><plot>Updated local plot</plot><tmdbid>78</tmdbid></movie>",
@@ -4180,7 +4285,7 @@ async fn replay_watcher_changes_after_restart(
 ) {
     // Drain accepted edits during shutdown, then run the restored full scan
     // through the real dispatcher. A plain full scan skips these occupied slots.
-    std::fs::write(poster, b"poster-v3-restart").unwrap();
+    std::fs::write(poster, b"\xff\xd8\xff\xe0poster-v3-restart").unwrap();
     std::fs::write(
         nfo,
         "<movie><title>Blade Runner</title><plot>Recovered plot</plot><tmdbid>78</tmdbid></movie>",
@@ -4308,7 +4413,7 @@ async fn watcher_edits_during_scrape_backoff(
         &nfo,
         "<movie><title>From file</title><plot>First plot</plot></movie>",
     )?;
-    std::fs::write(&poster, b"first poster")?;
+    std::fs::write(&poster, b"\xff\xd8\xff\xe0first poster")?;
     scan(&nfo).await?;
     let edited = items::get_by_id(pool, item.id).await?.unwrap();
     assert_eq!(edited.name, "Edited name");

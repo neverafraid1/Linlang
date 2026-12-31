@@ -494,20 +494,20 @@ async fn remote_access_denial(
     peer_ip: Option<std::net::IpAddr>,
     user_id: Option<uuid::Uuid>,
 ) -> Option<Response> {
-    let global_cached_on = state.cached_remote_access_enabled().await == Some(true);
-    let user_cached_on = match user_id {
-        Some(uid) => state.cached_user_remote_access_enabled(uid).await == Some(true),
-        None => true,
-    };
-    if global_cached_on && user_cached_on {
-        return None;
-    }
     let (_, is_lan) =
         match crate::access::resolve_client_network_checked(state, headers, peer_ip).await {
             Ok(network) => network,
             Err(error) => return Some(error.into_response()),
         };
     if is_lan {
+        return None;
+    }
+    let global_cached_on = state.cached_remote_access_enabled().await == Some(true);
+    let user_cached_on = match user_id {
+        Some(uid) => state.cached_user_remote_access_enabled(uid).await == Some(true),
+        None => true,
+    };
+    if global_cached_on && user_cached_on {
         return None;
     }
     match state.remote_access_enabled().await {
@@ -560,14 +560,17 @@ impl WsNetworkEvidence {
         }
     }
 
-    fn is_lan(&self, network: &emby_app::runtime::ClientNetworkConfig) -> bool {
+    fn client_ip(
+        &self,
+        network: &emby_app::runtime::ClientNetworkConfig,
+    ) -> Option<std::net::IpAddr> {
         crate::access::resolve_client_network_with_networks(
             &self.headers,
             self.peer,
             network.is_behind_proxy,
             &network.local_networks,
         )
-        .is_lan
+        .ip
     }
 }
 
@@ -710,7 +713,7 @@ pub async fn auth_middleware(
     {
         let evidence = WsNetworkEvidence::capture(req.headers(), peer_ip);
         return emby_app::runtime::with_ws_network(
-            move |network| evidence.is_lan(network),
+            move |network| evidence.client_ip(network),
             next.run(req),
         )
         .await;
@@ -1225,6 +1228,20 @@ mod tests {
         assert_eq!(send("/Items", Some("tok-1"), wan).await, StatusCode::OK);
         assert_eq!(send("/socket", Some("tok-1"), wan).await, StatusCode::OK);
 
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
+            remote_ip_filter: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        });
+        for (path, token) in [
+            ("/Items", Some("tok-1")),
+            ("/socket", Some("tok-1")),
+            ("/Items/42/Images/Primary", None),
+        ] {
+            assert_eq!(send(path, token, wan).await, StatusCode::FORBIDDEN);
+            assert_eq!(send(path, token, lan).await, StatusCode::OK);
+        }
+        state.runtime_config.write().await.client_network = Some(ClientNetworkConfig::default());
+
         // Per-user EnableRemoteAccess=false -> WAN 403, LAN 200.
         state
             .authorization
@@ -1290,27 +1307,41 @@ mod tests {
         headers.insert("x-real-ip", "127.0.0.1".parse()?);
         let peer = Some("127.0.0.1".parse()?);
         for kind in [WsConnectionKind::Session, WsConnectionKind::LogStream] {
-            for (trust_proxy, revoke, expected) in [
-                (false, false, true),
-                (true, false, false),
-                (false, true, false),
+            for (trust_proxy, revoke, filter, expected) in [
+                (false, false, false, true),
+                (true, false, false, false),
+                (false, true, false, false),
+                (true, false, true, false),
+                (false, false, true, true),
             ] {
                 let evidence = WsNetworkEvidence::capture(&headers, peer);
                 assert_eq!(
                     evidence.headers.get_all("x-forwarded-for").iter().count(),
                     2
                 );
-                let mut permit = with_ws_network(move |cfg| evidence.is_lan(cfg), async {
+                let mut permit = with_ws_network(move |cfg| evidence.client_ip(cfg), async {
                     state
                         .session_cache
                         .try_admit_ws_connection(user_id, kind)
                         .unwrap_or_else(|error| panic!("socket admission: {error:?}"))
                 })
                 .await;
-                state.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
-                    is_behind_proxy: trust_proxy,
-                    local_networks: vec![],
-                });
+                {
+                    let mut rt = state.runtime_config.write().await;
+                    // With both access flags enabled, the newly published
+                    // blacklist alone must reject the original WAN peer.
+                    rt.enable_remote_access = Some(Ok(filter));
+                    rt.client_network = Some(ClientNetworkConfig {
+                        is_behind_proxy: trust_proxy,
+                        is_remote_ip_filter_blacklist: filter,
+                        remote_ip_filter: if filter {
+                            vec!["203.0.113.0/24".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    });
+                }
                 let cache = state.session_cache.clone();
                 let accounts = state.accounts();
                 let result = tokio::spawn(async move {
@@ -1343,10 +1374,14 @@ mod tests {
             axum::http::HeaderValue::from_bytes(b"\xff")?,
         );
         let evidence = WsNetworkEvidence::capture(&headers, peer);
-        assert!(!evidence.is_lan(&ClientNetworkConfig {
-            is_behind_proxy: true,
-            local_networks: vec![]
-        }));
+        assert!(
+            evidence
+                .client_ip(&ClientNetworkConfig {
+                    is_behind_proxy: true,
+                    ..Default::default()
+                })
+                .is_none()
+        );
         Ok(())
     }
 }

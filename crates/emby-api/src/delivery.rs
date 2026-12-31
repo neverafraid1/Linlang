@@ -584,6 +584,7 @@ mod tests {
             Some(emby_app::runtime::ClientNetworkConfig {
                 is_behind_proxy: true,
                 local_networks: vec!["10.99.0.0/16".into()],
+                ..Default::default()
             });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;

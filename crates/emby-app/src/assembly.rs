@@ -136,6 +136,7 @@ impl<'a> ServiceWiring<'a> {
             self.webhooks.clone(),
         );
         HttpServices {
+            maintenance: app.jobs.maintenance.clone(),
             configuration,
             playback,
             users,
@@ -187,6 +188,7 @@ impl<'a> ServiceWiring<'a> {
 }
 /// Consumed by the HTTP composition root. No connection pool or engine handles.
 pub struct HttpServices {
+    pub maintenance: Arc<crate::runtime::MaintenanceAdmission>,
     pub configuration: crate::configuration::Configuration,
     pub playback: crate::playback::PlaybackService,
     pub users: crate::authentication::users::Users,

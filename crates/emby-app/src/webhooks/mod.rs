@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod dispatcher;
 pub mod payload;
+mod queue;
 mod settings;
 
 pub use catalog::{

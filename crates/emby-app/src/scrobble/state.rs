@@ -319,6 +319,13 @@ impl ScrobbleState {
         self.progress_backoff_until.remove(&(user_id, provider));
     }
 
+    #[cfg(test)]
+    pub(super) async fn seed_policy(&self, policy: CachedAccountPolicy) {
+        let mut accounts = self.accounts.write().await;
+        accounts.initialized = true;
+        accounts.by_user.insert(policy.user_id, vec![(1, policy)]);
+    }
+
     pub async fn current_account_generation(&self, key: AccountKey) -> Option<u64> {
         self.accounts
             .read()

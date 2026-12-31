@@ -37,6 +37,13 @@ async fn get_on(db: &impl ConnectionTrait, key: &str) -> DbResult<Option<String>
         .map_err(orm_err)
 }
 
+/// Serialize a settings write and its lost-ack readback across connections.
+/// Unlike a row lock this also covers the first insert, when there is no
+/// visible row to lock. Take this before any row locks for the same scope.
+pub async fn lock_publication_tx(tx: &DbTransaction, key: &str) -> DbResult<()> {
+    super::lock_text_advisory_orm(tx.conn(), &format!("server_settings:{key}")).await
+}
+
 /// Lock an existing setting for a read/modify/write transaction.
 pub async fn get_locked_tx(tx: &DbTransaction, key: &str) -> DbResult<Option<String>> {
     get_locked_on(tx.conn(), key).await
@@ -69,25 +76,31 @@ pub(crate) async fn delete_on<C: ConnectionTrait>(conn: &C, key: &str) -> DbResu
 
 /// Get all settings as a HashMap.
 pub async fn get_all(pool: &PgPool) -> DbResult<HashMap<String, String>> {
-    read_values(pool, ServerSettings::find()).await
+    read_values(&orm_db(pool), ServerSettings::find()).await
 }
 
 /// Fetch just the requested settings in one consistent database snapshot.
 pub async fn get_values(pool: &PgPool, keys: &[&str]) -> DbResult<HashMap<String, String>> {
-    let query = ServerSettings::find().filter(Column::Key.is_in(keys.iter().copied()));
-    read_values(pool, query).await
+    read_values(&orm_db(pool), values_query(keys)).await
+}
+
+pub async fn get_values_tx(tx: &DbTransaction, keys: &[&str]) -> DbResult<HashMap<String, String>> {
+    read_values(tx.conn(), values_query(keys)).await
+}
+
+fn values_query(keys: &[&str]) -> sea_orm::Select<ServerSettings> {
+    ServerSettings::find().filter(Column::Key.is_in(keys.iter().copied()))
 }
 
 async fn read_values(
-    pool: &PgPool,
+    db: &impl ConnectionTrait,
     query: sea_orm::Select<ServerSettings>,
 ) -> DbResult<HashMap<String, String>> {
-    let db = orm_db(pool);
     let rows = query
         .select_only()
         .columns([Column::Key, Column::Value])
         .into_tuple::<(String, String)>()
-        .all(&db)
+        .all(db)
         .await
         .map_err(orm_err)?;
     Ok(rows.into_iter().collect())

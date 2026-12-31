@@ -10,7 +10,7 @@ use super::client::{
     MAX_SYNC_PAGES, RemoteWatchedEpisode, RemoteWatchedMovie, SYNC_PAGE_LIMIT, ScrobbleClientError,
     SyncWriteCounts, WatchedSnapshot,
 };
-use super::provider::{ExternalMediaIds, parse_remote_ids};
+use super::provider::{ExternalMediaIds, watched_provider_ids};
 
 pub(super) fn saved_validator<'a>(
     etags: Option<&'a serde_json::Map<String, Value>>,
@@ -346,7 +346,7 @@ pub(super) fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWa
     let mut seen = HashSet::new();
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let ids = parse_remote_ids(row.pointer("/movie/ids"));
+        let ids = watched_provider_ids(row.pointer("/movie/ids"), &mut complete);
         if ids.is_empty() {
             complete = false;
             continue;
@@ -378,7 +378,7 @@ pub(super) fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWat
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for row in rows {
-        let show_ids = parse_remote_ids(row.pointer("/show/ids"));
+        let show_ids = watched_provider_ids(row.pointer("/show/ids"), &mut complete);
         let seasons = row.get("seasons").and_then(Value::as_array);
         let Some(seasons) = seasons.filter(|s| !s.is_empty() && !show_ids.is_empty()) else {
             complete = false;
@@ -400,7 +400,7 @@ pub(super) fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWat
                 // A show may span pages, but each episode must be distinct.
                 complete &= watched_ids(&show_ids).all(|id| seen.insert((id, season, number)));
                 let (plays, last_watched_at) = watch_details(ep, &mut complete);
-                let episode_ids = parse_remote_ids(ep.get("ids"));
+                let episode_ids = watched_provider_ids(ep.get("ids"), &mut complete);
                 items.push(RemoteWatchedEpisode {
                     show_ids: show_ids.clone(),
                     season,
@@ -651,6 +651,39 @@ mod tests {
         }
         headers.append("x-pagination-limit", "50".parse()?);
         assert!(pagination.observe(3, &headers).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn supplied_invalid_ids_poison_movies_shows_and_episode_fallbacks() -> serde_json::Result<()> {
+        let movie = |tmdb: Value| json!({"movie":{"ids":{"imdb":"tt123", "tmdb":tmdb}}});
+        for invalid in [
+            json!(-1),
+            json!(0),
+            json!(1.5),
+            json!(false),
+            json!(""),
+            json!("+42"),
+            json!("bad"),
+            json!({}),
+        ] {
+            let raw = json!([movie(invalid)]).to_string();
+            let snapshot = parse_watched_movies(PageBudget::default().parse(&raw)?);
+            assert!(!snapshot.complete);
+            assert_eq!(snapshot.records[0].ids.imdb.as_deref(), Some("tt123"));
+        }
+        for valid in [Value::Null, json!("42"), json!(42)] {
+            assert!(parse_watched_movies(vec![movie(valid)]).complete);
+        }
+        let show = |imdb: Value, tvdb: Value| {
+            json!({
+                "show":{"ids":{"tmdb":42,"imdb":imdb}},
+                "seasons":[{"number":1,"episodes":[{"number":1,"ids":{"tvdb":tvdb}}]}]
+            })
+        };
+        assert!(parse_watched_shows(vec![show(Value::Null, Value::Null)]).complete);
+        assert!(!parse_watched_shows(vec![show(json!("bad"), Value::Null)]).complete);
+        assert!(!parse_watched_shows(vec![show(json!("tt123"), json!(0))]).complete);
         Ok(())
     }
 

@@ -274,6 +274,60 @@ pub fn parse_remote_ids(value: Option<&Value>) -> ExternalMediaIds {
     ExternalMediaIds::from_provider_ids_json(value)
 }
 
+/// A partially decodable identity can establish a positive match, but
+/// losing even one supplied identifier invalidates evidence of absence.
+pub(super) fn watched_provider_ids(value: Option<&Value>, complete: &mut bool) -> ExternalMediaIds {
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return ExternalMediaIds::default();
+    };
+    let mut ids = ExternalMediaIds::default();
+    let Some(map) = value.as_object() else {
+        *complete = false;
+        return ids;
+    };
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        match key.trim().to_ascii_lowercase().as_str() {
+            "tmdb" => record_id(&mut ids.tmdb, watched_number_id(value), complete),
+            "tvdb" => record_id(&mut ids.tvdb, watched_number_id(value), complete),
+            "imdb" => {
+                let id = value.as_str().filter(|raw| {
+                    let Some(prefix) = raw.get(..2) else {
+                        return false;
+                    };
+                    let digits = &raw[2..];
+                    prefix.eq_ignore_ascii_case("tt")
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                        && digits.bytes().any(|b| b != b'0')
+                });
+                record_id(&mut ids.imdb, id.map(str::to_owned), complete);
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
+fn watched_number_id(value: &Value) -> Option<u64> {
+    if value
+        .as_str()
+        .is_some_and(|s| !s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    parse_positive_u64(value)
+}
+
+fn record_id<T>(slot: &mut Option<T>, value: Option<T>, complete: &mut bool) {
+    if value.is_none() || slot.is_some() {
+        *complete = false;
+    } else {
+        *slot = value;
+    }
+}
+
 /// Resolves the Series external IDs for an Episode, preferring the parent
 /// Series entity's `provider_ids` when available and falling back to an
 /// episode's own `TmdbSeries` / `TvdbSeries` / `ImdbSeries` only when the

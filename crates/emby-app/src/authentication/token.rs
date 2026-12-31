@@ -21,6 +21,21 @@ pub struct RequestDeviceInfo {
     pub has_client_endpoint: bool,
 }
 
+impl RequestDeviceInfo {
+    // Check before merging stored device defaults. Only the request endpoint
+    // identifies this caller, including on a cache hit.
+    fn check_remote_ip(&self, network: &crate::runtime::ClientNetworkConfig) -> AppResult<()> {
+        let ip = self
+            .remote_end_point
+            .as_deref()
+            .and_then(|addr| addr.parse().ok());
+        if !network.permits_ip(ip) {
+            return Err(AppError::Forbidden("Remote access is disabled.".into()));
+        }
+        Ok(())
+    }
+}
+
 enum ResolvedCredential {
     ApiKey(ApiKeyRow),
     Session(TokenSession),
@@ -166,8 +181,8 @@ impl Accounts {
         &self,
         token: &str,
         device_id: impl FnOnce() -> &'a str,
-    ) -> Result<Option<SessionCache>, TokenError> {
-        let cached = match self.session_cache.cached_session(token).await {
+    ) -> Option<SessionCache> {
+        match self.session_cache.cached_session(token).await {
             Some(s) if s.is_api_key => {
                 let req_device_id = device_id();
                 if req_device_id == s.device_id {
@@ -184,44 +199,55 @@ impl Accounts {
                     .await
             }
             other => other,
-        };
-
-        if let Some(session) = &cached {
-            if device_is_disabled(self, &session.device_id).await? {
-                return Err(TokenError::DeviceDisabled);
-            }
-            if !session.is_api_key || session.device_id != "unknown" {
-                let _ = self
-                    .session_cache
-                    .activity_tx
-                    .try_send(session.session_id.clone());
-            }
         }
-        Ok(cached)
     }
+
+    async fn accept_cached_token(
+        &self,
+        session: SessionCache,
+        device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
+    ) -> Result<SessionCache, TokenError> {
+        if device_is_disabled(self, &session.device_id).await? {
+            return Err(TokenError::DeviceDisabled);
+        }
+        let network = self.network_settings().await?;
+        if !network.remote_ip_filter.is_empty() {
+            let current = device(network.is_behind_proxy, &network.local_networks);
+            current.check_remote_ip(&network)?;
+        }
+        if !session.is_api_key || session.device_id != "unknown" {
+            let _ = self
+                .session_cache
+                .activity_tx
+                .try_send(session.session_id.clone());
+        }
+        Ok(session)
+    }
+
     pub async fn authenticate_token(
         &self,
         token: &str,
         device_id: impl FnOnce() -> Option<String>,
         device: impl FnOnce(bool, &[String]) -> RequestDeviceInfo,
     ) -> Result<SessionCache, TokenError> {
-        // Password sessions on the hot path need no request header parsing.
+        // Cached password sessions need device headers only for an active IP filter.
         let device_id =
             std::sync::LazyLock::new(|| device_id().unwrap_or_else(|| "unknown".into()));
-        if let Some(session) = self.cached_token(token, || device_id.as_str()).await? {
-            return Ok(session);
+        if let Some(session) = self.cached_token(token, || device_id.as_str()).await {
+            return self.accept_cached_token(session, device).await;
         }
         // Waiters re-read the live cache, including device and revocation checks.
         // API keys can authenticate several distinct devices concurrently.
         let _load = self.session_cache.lock_token_load(token, &device_id).await;
-        if let Some(session) = self.cached_token(token, || device_id.as_str()).await? {
-            return Ok(session);
+        if let Some(session) = self.cached_token(token, || device_id.as_str()).await {
+            return self.accept_cached_token(session, device).await;
         }
         let epoch = self.session_cache.auth_cache_epoch();
         let credential = self.load_credential(token).await?;
         let user = self.resolve_credential_owner(&credential).await?;
         let network = self.network_settings().await?;
         let mut request_device = device(network.is_behind_proxy, &network.local_networks);
+        request_device.check_remote_ip(&network)?;
         let raw_req_device_id = request_device.device_id.clone();
         merge_request_device_defaults(&mut request_device, &credential);
         self.validate_device_access(&credential, user.as_ref(), &request_device.device_id)
@@ -445,8 +471,12 @@ impl Accounts {
     ) -> AppResult<bool> {
         if let Some(upgrade) = self.session_cache.take_registered_upgrade() {
             let settings = self.network_settings().await?;
+            let ip = upgrade.client_ip(&settings);
+            if !settings.permits_ip(ip) {
+                return Ok(false);
+            }
             let active = self
-                .socket_active_for_network(auth, device_id, upgrade.is_lan(&settings))
+                .socket_active_inner(auth, device_id, Some(settings.is_local_ip(ip)))
                 .await?;
             return Ok(active && upgrade.still_registered(&self.session_cache));
         }
@@ -462,6 +492,10 @@ impl Accounts {
         device_id: &str,
         is_lan: bool,
     ) -> AppResult<bool> {
+        // A caller with only a WAN classification cannot prove an IP match.
+        if !is_lan && !self.network_settings().await?.permits_ip(None) {
+            return Ok(false);
+        }
         self.socket_active_inner(auth, device_id, Some(is_lan))
             .await
     }
@@ -475,15 +509,16 @@ impl Accounts {
         if known_is_lan == Some(true) {
             return Ok(true);
         }
-        let global_remote_ok = self.remote_access_enabled().await?;
-        if global_remote_ok && user_remote_ok {
-            return Ok(true);
+        if known_is_lan.is_none() {
+            let network = self.network_settings().await?;
+            if !network.permits_ip(session_remote_ip) {
+                return Ok(false);
+            }
+            if network.is_local_ip(session_remote_ip) {
+                return Ok(true);
+            }
         }
-        if known_is_lan == Some(false) {
-            return Ok(false);
-        }
-        let network = self.network_settings().await?;
-        Ok(network.is_local_ip(session_remote_ip))
+        Ok(self.remote_access_enabled().await? && user_remote_ok)
     }
 
     async fn socket_active_inner(
@@ -528,13 +563,15 @@ impl Accounts {
             self.session_cache.cached_session(&auth.token).await
         };
         let cached = cached.filter(|entry| entry.device_id == device_id)?;
-        if known_is_lan.is_none()
-            && matches!(
-                self.runtime_config.read().await.enable_remote_access,
-                Some(Err(_))
-            )
-        {
-            return Some(false);
+        if known_is_lan.is_none() {
+            let rt = self.runtime_config.read().await;
+            if matches!(rt.enable_remote_access, Some(Err(_))) {
+                return Some(false);
+            }
+            if !rt.client_network.as_ref()?.permits_ip(None) {
+                // Only the persisted session contains endpoint evidence.
+                return None;
+            }
         }
         Some(
             cached.user_id == auth.user_id
@@ -618,6 +655,7 @@ mod tests {
     #[tokio::test]
     async fn cold_token_waiters_use_live_session_and_device_state_after_load() {
         let accounts = crate::runtime::tests::test_state().accounts();
+        accounts.runtime_config.write().await.client_network = Some(Default::default());
         // A second database lookup after a successful fill would fail.
         accounts.db.close().await;
         let cache = &accounts.session_cache;
@@ -718,6 +756,7 @@ mod tests {
                 },
             )
             .await;
+        state.runtime_config.write().await.client_network = Some(Default::default());
         state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
         state
             .authorization

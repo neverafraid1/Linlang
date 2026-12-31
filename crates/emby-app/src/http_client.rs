@@ -60,8 +60,8 @@ impl ProxyHttpClientCache {
         let proxy = runtime
             .read()
             .await
-            .http_proxy
-            .as_deref()
+            .outbound_proxy()
+            .map_err(|error| ProxyClientBuildError::Build(error.to_string()))?
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .map(str::to_owned);
@@ -159,6 +159,17 @@ mod tests {
         let cache = ProxyHttpClientCache::new();
         let builds = AtomicUsize::new(0);
 
+        assert!(
+            cache
+                .get_or_build(&runtime, |builder| builder)
+                .await
+                .is_err()
+        );
+        runtime
+            .write()
+            .await
+            .load_network_services(&Default::default())
+            .unwrap();
         let direct = cache
             .get_or_build_snapshot(&runtime, |builder, has_proxy| {
                 assert!(!has_proxy);
@@ -170,6 +181,33 @@ mod tests {
         assert!(!direct.has_proxy);
         assert!(direct.proxy_url.is_none());
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Never reuse a previously cached direct client while policy is unknown.
+        runtime.write().await.suspend_network_services();
+        assert!(
+            cache
+                .get_or_build(&runtime, |builder| builder)
+                .await
+                .is_err()
+        );
+        assert!(
+            runtime
+                .write()
+                .await
+                .apply_setting("http_proxy", Some(" "))
+                .is_err()
+        );
+        assert!(
+            cache
+                .get_or_build(&runtime, |builder| builder)
+                .await
+                .is_err()
+        );
+        runtime
+            .write()
+            .await
+            .apply_setting("http_proxy", None)
+            .unwrap();
 
         // Whitespace-only proxy behaves identically to unset direct mode.
         runtime.write().await.http_proxy = Some("   ".into());

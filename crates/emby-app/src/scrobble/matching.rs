@@ -124,46 +124,39 @@ fn provider_keys(ids: &ExternalMediaIds) -> impl Iterator<Item = (ProviderKey, u
 }
 
 type EpisodeKey = Option<(i32, i32)>;
-type Candidates = [Option<usize>; 4];
-
-// Keep one winner per presence mask. Even a provider ID shared by the
-// entire snapshot costs at most four probes, including conflicting IDs.
-struct RemoteIndex<'a, T, Rank> {
+// Keep one winner per presence mask. The primary index uses two bits,
+// the show + episode fallback combines two independent pairs of bits.
+struct RankedIndex<'a, T, Rank, K, const N: usize> {
     rows: &'a [T],
-    winners: HashMap<(EpisodeKey, ProviderKey), Candidates>,
+    winners: HashMap<K, [Option<usize>; N]>,
     rank: fn(usize, &T) -> Rank,
 }
 
-impl<'a, T, Rank: Ord> RemoteIndex<'a, T, Rank> {
-    fn build(
-        rows: &'a [T],
-        identity: impl Fn(&T) -> Option<(&ExternalMediaIds, EpisodeKey)>,
-        rank: fn(usize, &T) -> Rank,
-    ) -> Self {
-        let mut winners = HashMap::<_, Candidates>::new();
-        for (i, row) in rows.iter().enumerate() {
-            let Some((ids, episode)) = identity(row) else {
-                continue;
-            };
-            for (key, mask) in provider_keys(ids) {
-                let slot = &mut winners.entry((episode, key)).or_default()[mask];
-                if slot.is_none_or(|old| rank(i, row) > rank(old, &rows[old])) {
-                    *slot = Some(i);
-                }
-            }
-        }
+impl<'a, T, Rank: Ord, K: Eq + std::hash::Hash, const N: usize> RankedIndex<'a, T, Rank, K, N> {
+    fn new(rows: &'a [T], rank: fn(usize, &T) -> Rank) -> Self {
         Self {
             rows,
-            winners,
+            winners: HashMap::new(),
             rank,
         }
     }
 
-    fn find(&self, ids: &ExternalMediaIds, episode: EpisodeKey) -> Option<&'a T> {
+    fn insert(&mut self, i: usize, keys: impl Iterator<Item = (K, usize)>) {
+        for (key, mask) in keys {
+            let slot = &mut self.winners.entry(key).or_insert([None; N])[mask];
+            if slot
+                .is_none_or(|old| (self.rank)(i, &self.rows[i]) > (self.rank)(old, &self.rows[old]))
+            {
+                *slot = Some(i);
+            }
+        }
+    }
+
+    fn best(&self, keys: impl Iterator<Item = (K, usize)>) -> Option<&'a T> {
         let rank = |i: usize| (self.rank)(i, &self.rows[i]);
         let mut best = None;
-        for (key, mask) in provider_keys(ids) {
-            let Some(candidates) = self.winners.get(&(episode, key)) else {
+        for (key, mask) in keys {
+            let Some(candidates) = self.winners.get(&key) else {
                 continue;
             };
             for (other, &candidate) in candidates.iter().enumerate() {
@@ -176,6 +169,31 @@ impl<'a, T, Rank: Ord> RemoteIndex<'a, T, Rank> {
             }
         }
         best.map(|i| &self.rows[i])
+    }
+}
+
+type RemoteIndex<'a, T, Rank> = RankedIndex<'a, T, Rank, (EpisodeKey, ProviderKey), 4>;
+
+impl<'a, T, Rank: Ord> RemoteIndex<'a, T, Rank> {
+    fn build(
+        rows: &'a [T],
+        identity: impl Fn(&T) -> Option<(&ExternalMediaIds, EpisodeKey)>,
+        rank: fn(usize, &T) -> Rank,
+    ) -> Self {
+        let mut index = Self::new(rows, rank);
+        for (i, row) in rows.iter().enumerate() {
+            if let Some((ids, episode)) = identity(row) {
+                index.insert(
+                    i,
+                    provider_keys(ids).map(|(key, mask)| ((episode, key), mask)),
+                );
+            }
+        }
+        index
+    }
+
+    fn find(&self, ids: &ExternalMediaIds, episode: EpisodeKey) -> Option<&'a T> {
+        self.best(provider_keys(ids).map(|(key, mask)| ((episode, key), mask)))
     }
 }
 
@@ -195,17 +213,18 @@ fn watched_episode_index(
     )
 }
 
-type EpisodeIdCandidates = [Option<usize>; 16];
+/// Fallback for episodes numbered differently by two providers. Both the
+/// show identity and the episode's own identity must be compatible.
+type EpisodeIdIndex<'a, T, Rank> = RankedIndex<'a, T, Rank, (ProviderKey, ProviderKey), 16>;
 
-/// Secondary fallback index keyed by `(show_provider_key, episode_provider_key)`
-/// with combined 4-bit priority presence masks `((show_mask << 2) | ep_mask)`
-/// so single episodes whose local season/episode numbering differs from remote
-/// (e.g. TVDB/Bangumi split-cour anime vs TMDB continuous season) still match
-/// unambiguously whenever both show IDs and episode own IDs match.
-struct EpisodeIdIndex<'a, T, Rank> {
-    rows: &'a [T],
-    winners: HashMap<(ProviderKey, ProviderKey), EpisodeIdCandidates>,
-    rank: fn(usize, &T) -> Rank,
+fn episode_keys<'a>(
+    show: &'a ExternalMediaIds,
+    episode: &'a ExternalMediaIds,
+) -> impl Iterator<Item = ((ProviderKey, ProviderKey), usize)> + 'a {
+    provider_keys(show).flat_map(move |(show_key, show_mask)| {
+        provider_keys(episode)
+            .map(move |(key, mask)| ((show_key.clone(), key), (show_mask << 2) | mask))
+    })
 }
 
 impl<'a, T, Rank: Ord> EpisodeIdIndex<'a, T, Rank> {
@@ -214,58 +233,17 @@ impl<'a, T, Rank: Ord> EpisodeIdIndex<'a, T, Rank> {
         identity: impl Fn(&T) -> Option<(&ExternalMediaIds, &ExternalMediaIds)>,
         rank: fn(usize, &T) -> Rank,
     ) -> Self {
-        let mut winners = HashMap::<_, EpisodeIdCandidates>::new();
+        let mut index = Self::new(rows, rank);
         for (i, row) in rows.iter().enumerate() {
-            let Some((show_ids, ep_ids)) = identity(row) else {
-                continue;
-            };
-            if show_ids.is_empty() || ep_ids.is_empty() {
-                continue;
-            }
-            let ep_keys: Vec<(ProviderKey, usize)> = provider_keys(ep_ids).collect();
-            for (show_key, show_mask) in provider_keys(show_ids) {
-                for (ep_key, ep_mask) in &ep_keys {
-                    let mask = (show_mask << 2) | *ep_mask;
-                    let slot = &mut winners
-                        .entry((show_key.clone(), ep_key.clone()))
-                        .or_default()[mask];
-                    if slot.is_none_or(|old| rank(i, row) > rank(old, &rows[old])) {
-                        *slot = Some(i);
-                    }
-                }
+            if let Some((show, episode)) = identity(row) {
+                index.insert(i, episode_keys(show, episode));
             }
         }
-        Self {
-            rows,
-            winners,
-            rank,
-        }
+        index
     }
 
-    fn find(&self, show_ids: &ExternalMediaIds, ep_ids: &ExternalMediaIds) -> Option<&'a T> {
-        if self.winners.is_empty() || show_ids.is_empty() || ep_ids.is_empty() {
-            return None;
-        }
-        let rank = |i: usize| (self.rank)(i, &self.rows[i]);
-        let ep_keys: Vec<(ProviderKey, usize)> = provider_keys(ep_ids).collect();
-        let mut best = None;
-        for (show_key, show_mask) in provider_keys(show_ids) {
-            for (ep_key, ep_mask) in &ep_keys {
-                let Some(candidates) = self.winners.get(&(show_key.clone(), ep_key.clone())) else {
-                    continue;
-                };
-                let mask = (show_mask << 2) | *ep_mask;
-                for (other, &candidate) in candidates.iter().enumerate() {
-                    if mask & other == 0
-                        && let Some(i) = candidate
-                        && best.is_none_or(|old| rank(i) > rank(old))
-                    {
-                        best = Some(i);
-                    }
-                }
-            }
-        }
-        best.map(|i| &self.rows[i])
+    fn find(&self, show: &ExternalMediaIds, episode: &ExternalMediaIds) -> Option<&'a T> {
+        self.best(episode_keys(show, episode))
     }
 }
 

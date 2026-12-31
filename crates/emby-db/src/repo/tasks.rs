@@ -19,7 +19,7 @@ use sqlx::PgPool;
 use crate::{
     DbTransaction,
     entities::scheduled_tasks::{ActiveModel, Column, Entity as ScheduledTasks, Model},
-    orm::{fetch_optional_value, orm_db, orm_err},
+    orm::{orm_db, orm_err},
 };
 
 #[derive(Debug, Clone)]
@@ -116,10 +116,59 @@ async fn save_occurrence(
     super::settings::set_tx(tx, &key, &raw).await
 }
 
-pub struct ScheduledClaim {
-    pub run: ClaimedTaskRun,
-    pub occurrence: ScheduledOccurrence,
-    pub triggers: Value,
+/// The settings row and task must come from the same statement snapshot.
+pub struct TaskSchedule {
+    pub task: ScheduledTaskRow,
+    pub stored: Option<String>,
+}
+
+impl TaskSchedule {
+    pub fn validate_occurrence(&self) -> DbResult<()> {
+        let task = &self.task;
+        // A claim consumes next_run_at. Older and in-flight runs retain
+        // the selected trigger until settlement computes their next run.
+        if self.stored.is_some() && task.next_run_at.is_none() && task.state == "Idle" {
+            return Err(invalid_occurrence(&task.id));
+        }
+        decode_occurrence(
+            &task.id,
+            task.next_run_at,
+            &task.triggers,
+            self.stored.as_deref(),
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct ScheduleRecord {
+    #[sea_orm(nested)]
+    task: Model,
+    stored: Option<String>,
+}
+
+fn stored_occurrence() -> Expr {
+    Expr::cust(
+        "(SELECT value FROM server_settings WHERE key = 'scheduled_task_occurrence:' || scheduled_tasks.id)",
+    )
+}
+
+pub async fn list_schedules(pool: &PgPool) -> DbResult<Vec<TaskSchedule>> {
+    let rows = ScheduledTasks::find()
+        .column_as(stored_occurrence(), "stored")
+        .order_by_asc(Column::Name)
+        .order_by_asc(Column::Id)
+        .into_model::<ScheduleRecord>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| TaskSchedule {
+            task: model_to_row(row.task),
+            stored: row.stored,
+        })
+        .collect())
 }
 
 /// Compute the next run from the stored triggers and execution end time.
@@ -317,7 +366,7 @@ pub async fn blocked_lock_waiter_pid(pool: &PgPool, blocker_pid: i32) -> DbResul
         ))
         .limit(1)
         .take();
-    fetch_optional_value(&orm_db(pool), &select).await
+    crate::orm::fetch_optional_value(&orm_db(pool), &select).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,15 +599,21 @@ pub async fn set_schedule(
     Ok(updated)
 }
 
-pub async fn locked_triggers(tx: &DbTransaction, id: &str) -> DbResult<Option<Value>> {
-    ScheduledTasks::find_by_id(id)
-        .select_only()
-        .column(Column::Triggers)
+pub async fn locked_schedule(tx: &DbTransaction, id: &str) -> DbResult<Option<TaskSchedule>> {
+    let Some(row) = ScheduledTasks::find_by_id(id)
         .lock_exclusive()
-        .into_tuple::<Value>()
         .one(tx.conn())
         .await
-        .map_err(orm_err)
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    // Read after acquiring the task lock, including changes by a prior owner.
+    let stored = super::settings::get_tx(tx, &occurrence_key(id)).await?;
+    Ok(Some(TaskSchedule {
+        task: model_to_row(row),
+        stored,
+    }))
 }
 
 pub async fn set_occurrence_tx(
@@ -633,13 +688,18 @@ pub async fn initialize_next_runs_with<T: Into<ScheduledOccurrence>>(
     pool: &PgPool,
     initial: fn(&ScheduledTaskRow, DateTime<Utc>) -> Result<Option<T>, String>,
 ) -> DbResult<()> {
-    for task in list(pool, None).await? {
+    for schedule in list_schedules(pool).await? {
+        let task = &schedule.task;
         if task.state != "Idle" {
             continue;
         }
-        let Some(next_run_at) =
-            initial(&task, Utc::now()).map_err(|message| task.invalid_schedule(message))?
-        else {
+        let next_run_at =
+            initial(task, Utc::now()).map_err(|message| task.invalid_schedule(message))?;
+        if let Err(error) = schedule.validate_occurrence() {
+            tracing::error!(%error, "Skipping damaged schedule until its triggers are saved");
+            continue;
+        }
+        let Some(next_run_at) = next_run_at else {
             continue;
         };
         let next: ScheduledOccurrence = next_run_at.into();
@@ -667,15 +727,12 @@ pub async fn recover_interrupted_tasks_with<T: Into<ScheduledOccurrence>>(
     pool: &PgPool,
     next: fn(&Value, DateTime<Utc>) -> Result<Option<T>, String>,
 ) -> DbResult<()> {
-    let db = orm_db(pool);
-    let interrupted = ScheduledTasks::find()
-        .filter(Column::State.is_in(["Running", "Cancelling"]))
-        .order_by_asc(Column::Name)
-        .order_by_asc(Column::Id)
-        .all(&db)
-        .await
-        .map_err(orm_err)?;
-    for task in interrupted.into_iter().map(model_to_row) {
+    for schedule in list_schedules(pool).await? {
+        let task = &schedule.task;
+        if !matches!(task.state.as_str(), "Running" | "Cancelling") {
+            continue;
+        }
+        let damaged = schedule.validate_occurrence().is_err();
         let started_at = task.run_start()?;
         let end_time = Utc::now();
         let result = json!({
@@ -690,7 +747,11 @@ pub async fn recover_interrupted_tasks_with<T: Into<ScheduledOccurrence>>(
         let occurrence = next(&task.triggers, end_time)
             .map_err(|message| task.invalid_schedule(message))?
             .map(Into::into);
-        let next_run_at = occurrence.map(|n: ScheduledOccurrence| n.due_at.fixed_offset());
+        let next_run_at = if damaged {
+            task.next_run_at.map(|at| at.fixed_offset())
+        } else {
+            occurrence.map(|n: ScheduledOccurrence| n.due_at.fixed_offset())
+        };
         let tx = crate::begin_tx(pool).await?;
         let updated = ScheduledTasks::update_many()
             .col_expr(Column::State, Expr::val("Idle"))
@@ -708,7 +769,7 @@ pub async fn recover_interrupted_tasks_with<T: Into<ScheduledOccurrence>>(
             .exec(tx.conn())
             .await
             .map_err(orm_err)?;
-        if updated.rows_affected == 1 {
+        if updated.rows_affected == 1 && !damaged {
             save_occurrence(&tx, &task.id, &task.triggers, occurrence).await?;
         }
         tx.commit().await?;
@@ -730,143 +791,177 @@ pub async fn claim_due_task_runs_tx(
     tx: &DbTransaction,
     limit: usize,
 ) -> DbResult<Vec<ClaimedTaskRun>> {
-    Ok(claim_scheduled_runs_tx(tx, limit)
+    Ok(claim_scheduled_runs_tx(tx, limit, |_, _| Ok(()))
         .await?
         .into_iter()
-        .map(|claim| claim.run)
+        .map(|(run, ())| run)
         .collect())
 }
 
-pub async fn claim_scheduled_runs_tx(
+fn invalid_occurrence(id: &str) -> DbError {
+    DbError::InternalError(format!("Invalid scheduled occurrence for {id}"))
+}
+
+fn decode_occurrence(
+    id: &str,
+    due_at: Option<DateTime<Utc>>,
+    triggers: &Value,
+    stored: Option<&str>,
+) -> DbResult<Option<usize>> {
+    let Some(raw) = stored else { return Ok(None) };
+    let saved: StoredOccurrence = serde_json::from_str(raw).map_err(|_| invalid_occurrence(id))?;
+    if due_at.is_some_and(|due| saved.due_micros != due.timestamp_micros())
+        || DateTime::from_timestamp_micros(saved.due_micros).is_none()
+        || saved.triggers != *triggers
+        || triggers.get(saved.trigger_index).is_none()
+    {
+        return Err(invalid_occurrence(id));
+    }
+    Ok(Some(saved.trigger_index))
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct DueTask {
+    id: String,
+    next_run_at: DateTime<Utc>,
+    triggers: Value,
+    stored: Option<String>,
+    delay: f64,
+}
+
+async fn timers(conn: &impl ConnectionTrait, due_only: bool) -> DbResult<Vec<DueTask>> {
+    let mut query = ScheduledTasks::find()
+        .select_only()
+        .columns([Column::Id, Column::NextRunAt, Column::Triggers])
+        .column_as(stored_occurrence(), "stored")
+        .column_as(
+            Expr::cust("EXTRACT(EPOCH FROM (next_run_at - NOW()))::double precision"),
+            "delay",
+        )
+        .filter(idle_task())
+        .filter(Column::NextRunAt.is_not_null());
+    if due_only {
+        query = query.filter(Expr::cust("next_run_at <= NOW()"));
+    }
+    query
+        .order_by_asc(Column::NextRunAt)
+        .order_by_asc(Column::Id)
+        .into_model::<DueTask>()
+        .all(conn)
+        .await
+        .map_err(orm_err)
+}
+
+// Only schedule data errors are local to a timer. Query, row decoding and
+// claim identity errors must still reach the scheduler's retry classifier.
+fn eligible_timers<T>(
+    rows: Vec<DueTask>,
+    prepare: fn(&Value, ScheduledOccurrence) -> Result<T, String>,
+) -> impl Iterator<Item = (DueTask, T)> {
+    rows.into_iter().filter_map(move |row| {
+        let trigger_index = decode_occurrence(
+            &row.id,
+            Some(row.next_run_at),
+            &row.triggers,
+            row.stored.as_deref(),
+        )
+        .ok()?;
+        let occurrence = ScheduledOccurrence {
+            due_at: row.next_run_at,
+            trigger_index,
+        };
+        let prepared = prepare(&row.triggers, occurrence).ok()?;
+        Some((row, prepared))
+    })
+}
+
+pub async fn claim_scheduled_runs_tx<T>(
     tx: &DbTransaction,
     limit: usize,
-) -> DbResult<Vec<ScheduledClaim>> {
+    prepare: fn(&Value, ScheduledOccurrence) -> Result<T, String>,
+) -> DbResult<Vec<(ClaimedTaskRun, T)>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let conn = tx.conn();
-    // Discover candidates without taking row locks. A manual claim can already
-    // hold the process lock while waiting on PostgreSQL. Skip it and fill the
-    // batch from other due rows, applying the limit only after both lock checks.
-    let candidates = ScheduledTasks::find()
-        .select_only()
-        .column(Column::Id)
-        .filter(idle_task())
-        .filter(Column::NextRunAt.is_not_null())
-        .filter(Expr::cust("next_run_at <= NOW()"))
-        .order_by_asc(Column::Id)
-        .into_tuple::<String>()
-        .all(conn)
-        .await
-        .map_err(orm_err)?;
-
     let mut guards = Vec::new();
-    let mut ids = Vec::new();
-    let mut floors = Vec::new();
-    for id in candidates {
-        if let Some(guard) = CLAIM_LOCKS.try_lock_owned(id.clone()) {
+    let mut candidates = Vec::new();
+    let mut prepared = HashMap::new();
+    // Never wait on the process lock while holding database locks. Validate
+    // before applying the batch limit so a bad head cannot starve its peers.
+    for (row, value) in eligible_timers(timers(conn, true).await?, prepare) {
+        if let Some(guard) = CLAIM_LOCKS.try_lock_owned(row.id.clone()) {
             guards.push(guard);
-            floors.push(min_started_at(&id)?);
-            ids.push(id);
+            let floor = min_started_at(&row.id)?;
+            candidates.push(json!({
+                "id": row.id, "floor_at": floor, "due_at": row.next_run_at,
+                "triggers": row.triggers, "stored": row.stored,
+            }));
+            prepared.insert(row.id, value);
         }
     }
-    if ids.is_empty() {
+    if candidates.is_empty() {
         return Ok(Vec::new());
     }
 
-    let update = start_locked_tasks_statement(ids, floors, limit);
+    let update = start_locked_tasks_statement(Value::Array(candidates), limit);
     let mut runs = Vec::new();
     for row in conn.query_all_raw(update).await.map_err(orm_err)? {
-        let (id, key, started_at, due_at, triggers, stored): (
-            String,
-            String,
-            DateTimeWithTimeZone,
-            DateTimeWithTimeZone,
-            Value,
-            Option<String>,
-        ) = row.try_get_many_by_index().map_err(orm_err)?;
+        let (id, key, started_at): (String, String, DateTimeWithTimeZone) =
+            row.try_get_many_by_index().map_err(orm_err)?;
         let started_at = started_at.with_timezone(&Utc);
-        advance_claim_floor(id.clone(), started_at);
-        let due_at = due_at.with_timezone(&Utc);
-        let trigger_index = decode_occurrence(&id, due_at, &triggers, stored.as_deref())?;
-        runs.push(ScheduledClaim {
-            run: ClaimedTaskRun { key, started_at },
-            occurrence: ScheduledOccurrence {
-                due_at,
-                trigger_index,
-            },
-            triggers,
-        });
+        let value = prepared
+            .remove(&id)
+            .ok_or_else(|| invalid_occurrence(&id))?;
+        advance_claim_floor(id, started_at);
+        runs.push((ClaimedTaskRun { key, started_at }, value));
     }
     drop(guards);
     Ok(runs)
 }
 
-fn decode_occurrence(
-    id: &str,
-    due_at: DateTime<Utc>,
-    triggers: &Value,
-    stored: Option<&str>,
-) -> DbResult<Option<usize>> {
-    let Some(raw) = stored else { return Ok(None) };
-    let invalid = || DbError::InternalError(format!("Invalid scheduled occurrence for {id}"));
-    let saved: StoredOccurrence = serde_json::from_str(raw).map_err(|_| invalid())?;
-    if saved.due_micros != due_at.timestamp_micros()
-        || saved.triggers != *triggers
-        || triggers.get(saved.trigger_index).is_none()
-    {
-        return Err(invalid());
-    }
-    Ok(Some(saved.trigger_index))
-}
-
-fn start_locked_tasks_statement(
-    ids: Vec<String>,
-    floors: Vec<DateTime<Utc>>,
-    limit: usize,
-) -> Statement {
+fn start_locked_tasks_statement(candidates: Value, limit: usize) -> Statement {
     let started_at = monotonic_started_at_sql("due.floor_at");
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    // arch-guard: allow-raw-sql(PostgreSQL UNNEST binds per-task floors to the SKIP LOCKED batch)
+    // Recheck every validated input under the claim lock. An intervening
+    // schedule edit must never inherit the budget of an earlier occurrence.
+    // arch-guard: allow-raw-sql(PostgreSQL recordset binds validated schedules and floors to a SKIP LOCKED batch)
     Statement::from_sql_and_values(
         DbBackend::Postgres,
         format!(
             "WITH due AS (
                 SELECT t.id, t.next_run_at AS due_at, v.floor_at
                 FROM scheduled_tasks t
-                JOIN unnest($1::text[], $2::timestamptz[]) AS v(id, floor_at) ON v.id = t.id
+                JOIN jsonb_to_recordset($1::jsonb) AS v(id text, floor_at timestamptz,
+                     due_at timestamptz, triggers jsonb, stored text) ON v.id = t.id
+                LEFT JOIN server_settings s ON s.key = 'scheduled_task_occurrence:' || t.id
                 WHERE t.state = 'Idle' AND t.next_run_at IS NOT NULL AND t.next_run_at <= NOW()
+                  AND t.next_run_at = v.due_at AND t.triggers = v.triggers
+                  AND s.value IS NOT DISTINCT FROM v.stored
                 ORDER BY t.next_run_at, t.id
-                LIMIT $3 FOR UPDATE OF t SKIP LOCKED
+                LIMIT $2 FOR UPDATE OF t SKIP LOCKED
              ), claimed AS (
                 UPDATE scheduled_tasks t
                 SET state = 'Running', current_progress = 0,
                     started_at = {started_at}, next_run_at = NULL
                 FROM due WHERE t.id = due.id
-                RETURNING t.id, t.key, t.started_at, due.due_at, t.triggers
+                RETURNING t.id, t.key, t.started_at, due.due_at
              )
-             SELECT c.id, c.key, c.started_at, c.due_at, c.triggers, s.value
-             FROM claimed c LEFT JOIN server_settings s ON s.key = 'scheduled_task_occurrence:' || c.id
-             ORDER BY c.due_at, c.id"
+             SELECT id, key, started_at FROM claimed ORDER BY due_at, id"
         ),
-        [ids.into(), floors.into(), limit.into()],
+        [candidates.into(), limit.into()],
     )
 }
 
-/// Returns seconds until the earliest idle scheduled task becomes due according
-/// to PostgreSQL's own clock, avoiding host/database clock-skew spin loops.
-pub async fn next_due_delay_secs(pool: &PgPool) -> DbResult<Option<f64>> {
-    let select = Query::select()
-        .expr(Expr::cust(
-            "EXTRACT(EPOCH FROM (MIN(next_run_at) - NOW()))::double precision",
-        ))
-        .from(ScheduledTasks)
-        .and_where(idle_task())
-        .and_where(Column::NextRunAt.is_not_null())
-        .take();
-    Ok(fetch_optional_value::<Option<f64>>(&orm_db(pool), &select)
-        .await?
-        .flatten())
+/// Use the same eligibility check as claiming, with the PostgreSQL clock.
+pub async fn next_due_delay_secs<T>(
+    pool: &PgPool,
+    prepare: fn(&Value, ScheduledOccurrence) -> Result<T, String>,
+) -> DbResult<Option<f64>> {
+    let rows = timers(&orm_db(pool), false).await?;
+    Ok(eligible_timers(rows, prepare)
+        .next()
+        .map(|(row, _)| row.delay))
 }
 
 pub async fn is_cancelling(pool: &PgPool, key: &str) -> DbResult<bool> {
@@ -1091,15 +1186,53 @@ mod tests {
             triggers: schedule.clone(),
         })?;
         assert_eq!(
-            decode_occurrence("id", truncate_to_micros(due), &schedule, Some(&raw))?,
+            decode_occurrence("id", Some(truncate_to_micros(due)), &schedule, Some(&raw))?,
             Some(1)
         );
-        assert!(decode_occurrence("id", due, &json!([{}]), Some(&raw)).is_err());
+        assert!(decode_occurrence("id", Some(due), &json!([{}]), Some(&raw)).is_err());
         assert!(
-            decode_occurrence("id", due + Duration::seconds(1), &schedule, Some(&raw)).is_err()
+            decode_occurrence(
+                "id",
+                Some(due + Duration::seconds(1)),
+                &schedule,
+                Some(&raw)
+            )
+            .is_err()
         );
-        assert!(decode_occurrence("id", due, &schedule, Some("bad")).is_err());
+        assert!(decode_occurrence("id", Some(due), &schedule, Some("bad")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn invalid_timers_do_not_consume_capacity_or_select_the_next_delay() {
+        let timer = |id: &str, stored: Option<&str>, delay| DueTask {
+            id: id.to_owned(),
+            stored: stored.map(str::to_owned),
+            delay,
+            triggers: json!([{"Type":"StartupTrigger"}]),
+            next_run_at: DateTime::UNIX_EPOCH,
+        };
+        let timers = vec![
+            timer("bad", Some("bad"), -2.0),
+            timer(
+                "mismatch",
+                Some(
+                    r#"{"due_micros":1,"trigger_index":0,"triggers":[{"Type":"StartupTrigger"}]}"#,
+                ),
+                -1.0,
+            ),
+            timer("healthy", None, 0.0),
+        ];
+        let eligible = eligible_timers(timers, |_, occurrence| Ok(occurrence))
+            .take(1)
+            .map(|(row, _)| (row.id, row.delay))
+            .collect::<Vec<_>>();
+        assert_eq!(eligible, [("healthy".to_owned(), 0.0)]);
+        assert!(
+            eligible_timers(vec![timer("bad", Some("null"), -1.0)], |_, _| Ok(()))
+                .next()
+                .is_none()
+        );
     }
 
     fn empty_schedule() -> Value {
@@ -1361,11 +1494,7 @@ mod tests {
         // A busy process lock must not consume the only slot or wait on the manual claim.
         let busy = CLAIM_LOCKS.lock_owned(earlier_id.to_owned()).await;
         let probe = crate::begin_tx(&pool).await?;
-        let keys = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            claim_due_tasks_tx(&probe, 1),
-        )
-        .await??;
+        let keys = claim_due_tasks_tx(&probe, 1).await?;
         assert_eq!(keys, [middle_key]);
         let rolled_back = task_in_tx(&probe, middle_id)
             .await?
@@ -1394,11 +1523,7 @@ mod tests {
         }
 
         let tx2 = crate::begin_tx(&pool).await?;
-        let keys = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            claim_due_tasks_tx(&tx2, 1),
-        )
-        .await??;
+        let keys = claim_due_tasks_tx(&tx2, 1).await?;
         assert_eq!(keys, [later_key]);
         let remaining = claim_due_tasks_tx(&tx2, 10).await?;
         assert!(!remaining.iter().any(|key| key == future_key));
@@ -1602,13 +1727,14 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !has_blocked_lock_waiter(&pool, blocker_pid).await? {
-                tokio::task::yield_now().await;
-            }
-            Ok::<_, DbError>(())
-        })
-        .await??;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !has_blocked_lock_waiter(&pool, blocker_pid).await? {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing lock waiter"
+            );
+            tokio::task::yield_now().await;
+        }
         assert!(
             !handle.is_finished(),
             "finish_task returned before the trigger update committed"

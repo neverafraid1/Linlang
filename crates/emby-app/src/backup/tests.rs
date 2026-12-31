@@ -110,9 +110,8 @@ fn shutdown_drains_the_restore_window_and_blocks_late_restore_admission() {
         assert!(matches!(
             run_child(
                 &mut Command::new("nonexistent-pg-tool"),
-                "pg_dump",
-                Some(&state),
-                false
+                PgOperation::Dump,
+                Some(&state)
             )
             .await,
             Err(AppError::ServiceUnavailable(_))
@@ -123,7 +122,7 @@ fn shutdown_drains_the_restore_window_and_blocks_late_restore_admission() {
                 .await
                 .is_ok()
         );
-        window.finish().await.unwrap();
+        window.finish(&point).await.unwrap();
         assert!(futures_util::poll!(&mut drain).is_ready());
         assert!(matches!(
             point.begin_restore(&state).await,
@@ -188,7 +187,11 @@ fn recovery_copy_preserves_the_full_file() -> AppResult<()> {
     let source = root.path().join("source");
     let copy = root.path().join("copy");
     write_fixture(&source.join("file"), b"original");
-    test_runtime().block_on(copy_directory(&source, &copy))?;
+    test_runtime().block_on(copy_directory(
+        &source,
+        &copy,
+        &mut RestoreDurability::default(),
+    ))?;
     assert_eq!(std::fs::read(copy.join("file"))?, b"original");
     Ok(())
 }
@@ -539,6 +542,60 @@ fn download_and_restore_reject_unlisted_symlinks_and_directories() {
     });
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_storage_is_private_from_creation_and_reports_existing_sharing()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir()?;
+    let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    state.config = Arc::new(test_config(root.path()));
+    let lock = own_backup_directory(&state.config).await?;
+    let dir = ensure_backup_directory(&state).await?;
+    assert_eq!(lock.metadata().await?.permissions().mode() & 0o777, 0o700);
+    let staging = StagingDirectory::create(&dir, "backup").await?;
+    tokio::fs::write(staging.path.join("database.dump"), b"dump").await?;
+    let partial = dir.join(".created.tar.gz.part");
+    create_archive(
+        &state.config,
+        &staging.path,
+        &partial,
+        BackupImagePaths::default(),
+    )
+    .await?;
+    let archive = dir.join("created.tar.gz");
+    tokio::fs::rename(&partial, &archive).await?;
+    let bytes = tokio::fs::read(&archive).await?;
+    let uploaded = upload(state.clone(), move |mut file| async move {
+        assert_eq!(file.metadata().await?.permissions().mode() & 0o777, 0o600);
+        file.write_all(&bytes).await?;
+        file.flush().await?;
+        Ok(bytes.len() as u64)
+    })
+    .await?;
+    for path in [&archive, &dir.join(uploaded.name)] {
+        let meta = tokio::fs::metadata(path).await?;
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(!report_backup_permissions(path, &meta));
+    }
+    for (path, mode) in [(&dir, 0o750), (&archive, 0o604), (&archive, 0o620)] {
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await?;
+        assert!(report_backup_permissions(
+            path,
+            &tokio::fs::metadata(path).await?
+        ));
+        assert_eq!(list_backups(&state).await?.len(), 2);
+        assert_eq!(
+            tokio::fs::metadata(path).await?.permissions().mode() & 0o777,
+            mode
+        );
+    }
+    staging.cleanup(&state).await?;
+    Ok(())
+}
+
 #[test]
 fn disconnected_upload_remains_owned_until_publication_or_cleanup() {
     use tokio::io::AsyncWriteExt;
@@ -810,7 +867,7 @@ async fn create_archive(
         config,
         staging,
         paths,
-        tokio::fs::File::create_new(archive).await?,
+        create_private_file(archive).await?,
         None,
     )
     .await?;
@@ -835,7 +892,7 @@ async fn round_trip_archive(root: &Path, config: &AppConfig, paths: BackupImageP
         .unwrap()
         .check_image_roots(config)
         .unwrap();
-    ensure_no_symlinks(&extracted).await.unwrap();
+    validate_and_sync_staging(&extracted).await.unwrap();
     extracted.join("data")
 }
 
@@ -881,7 +938,9 @@ fn legacy_v1_omitted_trees_restore_and_roll_back() {
     runtime.block_on(inspect_archive(&archive)).unwrap();
     let file = runtime.block_on(open_archive_file(&archive)).unwrap();
     runtime.block_on(extract_archive(file, &staging)).unwrap();
-    runtime.block_on(ensure_no_symlinks(&staging)).unwrap();
+    runtime
+        .block_on(validate_and_sync_staging(&staging))
+        .unwrap();
     let data = staging.join("data");
     for name in ["images", "cache", "subtitles", "fonts"] {
         assert!(!data.join(name).exists());
@@ -983,10 +1042,11 @@ fn failed_database_rollback_survives_staging_cleanup_with_previous_files() {
     runtime
         .block_on(point.replace_directories(&test_config(dir.path()), &staging.join("data")))
         .unwrap();
+    let files = runtime.block_on(point.rollback_directories());
     let error = point
         .check_rollback(
             &AppError::InternalError("install failed".into()),
-            runtime.block_on(point.rollback_directories()),
+            files,
             Err(AppError::InternalError("pg_restore failed".into())),
         )
         .unwrap_err();
@@ -1764,7 +1824,7 @@ async fn assert_partial_dump_rejected(
     tokio::fs::create_dir(&staging).await?;
     let mut command = build_pg_dump_command(params, &staging.join("database.dump"));
     command.args(["--data-only", "--table=public.server_settings"]);
-    run_child(&mut command, "pg_dump", None, false).await?;
+    run_child(&mut command, PgOperation::Dump, None).await?;
     let name = "data-only.tar.gz";
     let archive = backups_dir(state).join(name);
     create_archive(
@@ -1787,7 +1847,7 @@ async fn assert_partial_dump_rejected(
         let file = staging.join(name);
         let mut command = build_pg_dump_command(params, &file);
         command.arg(option);
-        run_child(&mut command, "pg_dump", None, false).await?;
+        run_child(&mut command, PgOperation::Dump, None).await?;
         assert!(matches!(
             verify_database_dump(&file, None).await,
             Err(AppError::ValidationError(_))
@@ -1894,10 +1954,55 @@ async fn restore_waits_for_scheduled_jobs_without_waiting_for_itself()
 }
 
 #[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn dump_deadline_kills_and_reaps_a_blocked_child() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = Command::new("cat")
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let _writer = child.stdin.take().ok_or("missing child stdin")?;
+    {
+        let work = supervise_child(&mut child, PgOperation::Dump, None, None);
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        tokio::time::advance(PG_DUMP_TIMEOUT).await;
+        assert!(
+            matches!(work.await, Err(AppError::ServiceUnavailable(message))
+            if message.contains("pg_dump timed out"))
+        );
+    }
+    assert!(child.id().is_none());
+    assert!(!child.try_wait()?.ok_or("child not reaped")?.success());
+    Ok(())
+}
+
+#[test]
+fn only_pre_mutation_contention_skips_restore_rollback() {
+    use emby_db::pool::SchemaResetError;
+    let busy = emby_db::DbError::test_sqlstate("55P03");
+    assert!(matches!(
+        RestoreFailure::from(SchemaResetError::BeforeMutation(busy)),
+        RestoreFailure::BeforeMutation(AppError::ServiceUnavailable(message)) if message.contains("55P03")
+    ));
+    for code in ["55P03", "08006", "40003"] {
+        let error = SchemaResetError::MutationStarted(emby_db::DbError::test_sqlstate(code));
+        assert!(matches!(
+            RestoreFailure::from(error),
+            RestoreFailure::MutationStarted(_)
+        ));
+    }
+    let denied = SchemaResetError::BeforeMutation(emby_db::DbError::test_sqlstate("42501"));
+    assert!(
+        matches!(RestoreFailure::from(denied), RestoreFailure::BeforeMutation(error)
+        if error.sqlstate_code().as_deref() == Some("42501"))
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn cancellation_reaps_children_and_restart_waits_for_cleanup()
 -> Result<(), Box<dyn std::error::Error>> {
-    for catalog in [false, true] {
+    for operation in [PgOperation::Dump, PgOperation::Catalog] {
         let state = crate::runtime::tests::test_state().backups(Default::default(), None);
         let owner = OperationOwner::new(&state)?.start();
         // A pipe with the write half retained holds cat at a deterministic read.
@@ -1909,7 +2014,7 @@ async fn cancellation_reaps_children_and_restart_waits_for_cleanup()
         let _writer = child.stdin.take().ok_or("missing child stdin")?;
         let (stop, signal) = watch::channel(false);
         {
-            let work = supervise_child(&mut child, "cat", Some(&state), Some(signal), catalog);
+            let work = supervise_child(&mut child, operation, Some(&state), Some(signal));
             tokio::pin!(work);
             assert!(futures_util::poll!(&mut work).is_pending());
             assert!(stop.send(true).is_ok());
@@ -1925,6 +2030,67 @@ async fn cancellation_reaps_children_and_restart_waits_for_cleanup()
     let state = crate::runtime::tests::test_state().backups(Default::default(), None);
     drop(OperationOwner::new(&state)?.start());
     assert!(!state.drain_operations().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_copy_syncs_files_before_directories_and_parent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let live = root.path().join("live");
+    let previous = root.path().join("snapshot");
+    tokio::fs::create_dir_all(live.join("nested")).await?;
+    tokio::fs::write(live.join("nested/file"), b"original").await?;
+    let (record, mut paths) = tokio::sync::mpsc::channel(4);
+    let mut durability = RestoreDurability::with_sync_hook(move |path| {
+        record
+            .try_send(path.to_owned())
+            .map_err(std::io::Error::other)
+    });
+    copy_directory(&live, &previous, &mut durability).await?;
+    for expected in [
+        previous.join("nested/file"),
+        previous.join("nested"),
+        previous,
+        root.path().to_owned(),
+    ] {
+        assert_eq!(paths.try_recv()?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_install_sync_keeps_marker_even_after_successful_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    state.config = Arc::new(test_config(root.path()));
+    let dir = ensure_backup_directory(&state).await?;
+    let mut point = RestorePoint::create(&dir).await?;
+    let live = state.config.config_dir.clone();
+    tokio::fs::create_dir(&live).await?;
+    tokio::fs::write(live.join("old"), b"original").await?;
+    let data = dir.join("incoming");
+    tokio::fs::create_dir_all(data.join("config")).await?;
+    let window = point.begin_restore(&state).await?;
+    // Fail the source-parent sync after the incoming tree has moved.
+    let incoming = data.clone();
+    point.durability = RestoreDurability::with_sync_hook(move |path| {
+        if path == incoming {
+            return Err(std::io::Error::other("injected rename sync failure"));
+        }
+        Ok(())
+    });
+    let error = point
+        .replace_directories(&state.config, &data)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected rename sync failure"));
+    point.rollback_directories().await?;
+    assert_eq!(tokio::fs::read(live.join("old")).await?, b"original");
+    let failure = window.finish(&point).await.unwrap_err();
+    assert!(failure.to_string().contains("injected rename sync failure"));
+    assert!(check_interrupted_restore(&state.config).await.is_err());
     Ok(())
 }
 
@@ -1946,6 +2112,11 @@ async fn restore_directory_sync_failure_is_visible_and_keeps_recovery_material()
     tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
     let window = point.begin_restore(&state).await?;
     assert!(window.finish_with(fail).await.is_err());
+    assert!(check_interrupted_restore(&state.config).await.is_err());
+    assert_eq!(
+        tokio::fs::read(dir.join(".restore-in-progress")).await?,
+        point.root.as_os_str().as_encoded_bytes()
+    );
     assert!(directory_exists(&point.root).await?);
     Ok(())
 }

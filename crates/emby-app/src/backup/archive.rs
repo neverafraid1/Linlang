@@ -263,9 +263,12 @@ pub(super) async fn open_archive_file(path: &Path) -> AppResult<tokio::fs::File>
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path).await.map_err(map_error)?;
-    if !file.metadata().await?.is_file() {
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
         return Err(not_found());
     }
+    #[cfg(unix)]
+    report_backup_permissions(path, &metadata);
     Ok(file)
 }
 
@@ -399,7 +402,11 @@ fn process_archive(
             std::fs::create_dir_all(parent)?;
         }
         // Only write the bytes already charged against the archive limit.
-        let mut out = std::fs::File::create_new(&dest).map_err(|error| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut out = options.open(&dest).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 AppError::ValidationError("Backup archive contains a duplicate path".into())
             } else {
@@ -411,6 +418,7 @@ fn process_archive(
                 "Backup entry size does not match its header".into(),
             ));
         }
+        out.sync_all()?;
     }
     contents.finish()?;
     // Path ordering puts each subtree immediately after its parent.

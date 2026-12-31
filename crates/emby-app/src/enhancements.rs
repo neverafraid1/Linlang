@@ -235,6 +235,74 @@ pub fn merge_enhancement_global_patch(
     Ok(parsed.sanitized())
 }
 
+impl Enhancements {
+    async fn readback(&self, library_ids: &[i64]) -> AppResult<EnhancementConfig> {
+        use emby_db::repo::settings;
+        let tx = emby_db::begin_tx(&self.db).await?;
+        settings::lock_publication_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
+        let raw = settings::get_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
+        let global = parse_global(raw.as_deref())?;
+        // Library options are consumed from storage, with no separate live
+        // copy. Check the affected rows and wake consumers to read them again.
+        match libraries::get_by_ids_tx(&tx, library_ids).await {
+            Ok(rows) => {
+                for row in rows {
+                    if let Err(error) = validate_library_enhancements(&row.options) {
+                        tracing::error!(library_id = row.id, %error, "Invalid library options during enhancement readback");
+                    }
+                }
+            }
+            Err(error) => tracing::error!(%error, "Cannot reload library enhancement options"),
+        }
+        tx.rollback().await?;
+        Ok(global)
+    }
+
+    async fn publish_global(&self, global: &EnhancementConfig) -> bool {
+        let mut rt = self.runtime_config.write().await;
+        let drift = rt.enhancements != *global
+            || self.budget.background_probe_gate.limit() != global.media_info_concurrency
+            || self.budget.metadata_scrape_gate.limit() != global.metadata_scrape_concurrency
+            || self.budget.analysis_gate.limit() != global.marker_detection_concurrency;
+        if drift {
+            self.budget.sync_enhancement_gates(global);
+            rt.enhancements.clone_from(global);
+        }
+        drift
+    }
+
+    async fn settle(
+        &self,
+        commit: emby_db::DbResult<()>,
+        desired: &EnhancementConfig,
+        global_changed: bool,
+        libraries_requested: bool,
+        readback: impl Future<Output = AppResult<EnhancementConfig>>,
+    ) -> AppResult<()> {
+        let drift = if commit.is_ok() {
+            self.publish_global(desired).await
+        } else {
+            match readback.await {
+                Ok(stored) => self.publish_global(&stored).await,
+                Err(error) => {
+                    tracing::error!(%error, "Cannot reconcile enhancements after uncertain commit");
+                    false
+                }
+            }
+        };
+        // A replay with unchanged library rows can still repair a missed
+        // watcher notification. No catalog rows are rewritten on this path.
+        if libraries_requested || drift || commit.is_err() {
+            self.indexing.library_watchers_notify.notify_one();
+        }
+        if libraries_requested || global_changed || drift || commit.is_err() {
+            self.media_cache.invalidate_media_read_cache().await;
+        }
+        commit?;
+        Ok(())
+    }
+}
+
 /// Atomically persist global enhancement settings, episode catch-up default
 /// schedule trigger, and per-library enhancement flags inside one database
 /// transaction, holding `system_config_update_lock` from initial settings read
@@ -245,9 +313,6 @@ pub async fn apply_enhancements_update(
     global_patch: Option<Value>,
     resolved_patches: Vec<(i64, LibraryEnhancementPatch)>,
 ) -> AppResult<EnhancementsPayload> {
-    if global_patch.is_none() && resolved_patches.is_empty() {
-        return load_enhancements_payload(state).await;
-    }
     let mut patches = std::collections::BTreeMap::new();
     for (id, patch) in resolved_patches {
         if patches.insert(id, patch).is_some() {
@@ -263,6 +328,7 @@ pub async fn apply_enhancements_update(
             let state = &owner;
             let _config_guard = state.runtime_config.lock_updates().await;
             let tx = emby_db::begin_tx(&state.db).await?;
+            settings::lock_publication_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?;
             let raw = if global_patch.is_some() {
                 settings::get_locked_tx(&tx, ENHANCEMENTS_SETTING_KEY).await?
             } else {
@@ -279,8 +345,8 @@ pub async fn apply_enhancements_update(
 
             // The response lists all physical libraries. Reuse these exact rows as
             // the precondition for a single batch update and validate before commit.
-            let rows =
-                libraries::options_for_patch_tx(&tx, patches.keys().copied().collect()).await?;
+            let library_ids: Vec<_> = patches.keys().copied().collect();
+            let rows = libraries::options_for_patch_tx(&tx, library_ids.clone()).await?;
             let mut entries = Vec::with_capacity(rows.len());
             let mut updates = Vec::with_capacity(patches.len());
             for mut row in rows {
@@ -317,22 +383,18 @@ pub async fn apply_enhancements_update(
             libraries::update_physical_options_if_current_tx(&tx, &updates).await?;
             let commit = tx.commit().await;
 
-            if global_changed && commit.is_ok() {
-                state.budget.sync_enhancement_gates(&global);
-                state.runtime_config.write().await.enhancements = global.clone();
-            }
             if schedule_changed {
-                // A missing commit acknowledgement can still leave a new
-                // catch-up trigger in storage while the scheduler is idle.
                 tasks.notify();
             }
-            commit?;
-            if !updates.is_empty() {
-                state.indexing.library_watchers_notify.notify_one();
-            }
-            if !updates.is_empty() || global_changed {
-                state.media_cache.invalidate_media_read_cache().await;
-            }
+            state
+                .settle(
+                    commit,
+                    &global,
+                    global_changed,
+                    !library_ids.is_empty(),
+                    state.readback(&library_ids),
+                )
+                .await?;
             Ok(EnhancementsPayload {
                 global: global_to_dto(global),
                 libraries: entries,
@@ -388,6 +450,73 @@ pub async fn trigger_catch_up_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lost_ack_publishes_only_readback_and_invalidates_even_if_reload_fails() {
+        let state = crate::runtime::tests::test_state().enhancements();
+        let desired = EnhancementConfig {
+            media_info_concurrency: 8,
+            ..Default::default()
+        };
+        let stored = EnhancementConfig {
+            media_info_concurrency: 4,
+            ..Default::default()
+        };
+        for readback in [
+            Ok(stored.clone()),
+            Err(AppError::InternalError("offline".into())),
+        ] {
+            let before = state.media_cache.media_read_cache_epoch();
+            let result = state
+                .settle(
+                    Err(emby_db::DbError::test_sqlstate("08006")),
+                    &desired,
+                    true,
+                    true,
+                    std::future::ready(readback),
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(state.runtime_config.read().await.enhancements, stored);
+            assert_eq!(state.budget.background_probe_gate.limit(), 4);
+            assert_ne!(state.media_cache.media_read_cache_epoch(), before);
+            let mut notified = std::pin::pin!(state.indexing.library_watchers_notify.notified());
+            assert!(futures_util::poll!(&mut notified).is_ready());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_op_retry_repairs_snapshot_gates_and_library_consumers() -> AppResult<()> {
+        let state = crate::runtime::tests::test_state().enhancements();
+        let stored = EnhancementConfig {
+            metadata_scrape_concurrency: 7,
+            ..Default::default()
+        };
+        for library_patch in [false, true] {
+            let before = state.media_cache.media_read_cache_epoch();
+            state
+                .settle(
+                    Ok(()),
+                    &stored,
+                    false,
+                    library_patch,
+                    std::future::pending(),
+                )
+                .await?;
+            assert_eq!(state.runtime_config.read().await.enhancements, stored);
+            assert_eq!(state.budget.metadata_scrape_gate.limit(), 7);
+            assert_ne!(state.media_cache.media_read_cache_epoch(), before);
+            let mut notified = std::pin::pin!(state.indexing.library_watchers_notify.notified());
+            assert!(futures_util::poll!(&mut notified).is_ready());
+        }
+        state.budget.analysis_gate.set_limit(4);
+        assert!(state.publish_global(&stored).await);
+        assert_eq!(
+            state.budget.analysis_gate.limit(),
+            stored.marker_detection_concurrency
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn startup_and_rejected_manual_rebuild_release_the_same_flag() -> anyhow::Result<()> {

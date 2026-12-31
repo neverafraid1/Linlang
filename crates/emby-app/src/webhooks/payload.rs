@@ -1,7 +1,12 @@
 //! Emby 4.10 `InternalNotificationRequest` payload builder and sanitization.
 
 use chrono::Utc;
-use emby_core::webhook::DeletedItemSummary;
+use emby_catalog::item_dto::row_to_dto_with_server_id;
+use emby_core::webhook::{
+    DeletedItemSummary, ItemUserDataWebhookKind, PlaybackWebhookKind, TaskWebhookKind,
+    UserWebhookKind,
+};
+use emby_db::models::MediaItemRow;
 use emby_dto::{
     base_item::BaseItemDto,
     enums::MediaProtocol,
@@ -9,6 +14,7 @@ use emby_dto::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use crate::types::{EMBY_COMPAT_VERSION, emby_date};
 use crate::webhooks::catalog::{NotificationSampleInfo, NotificationSamplePart};
@@ -357,10 +363,385 @@ pub fn build_sample_payload(
     }
 }
 
+fn sanitized_media(row: &MediaItemRow, server_id: &str) -> BaseItemDto {
+    let mut dto = row_to_dto_with_server_id(row.clone(), Some(server_id));
+    sanitize_item_for_webhook(&mut dto, row.path.as_deref());
+    dto
+}
+
+pub(super) fn build_group_payload(
+    row: &MediaItemRow,
+    count: usize,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let dto = sanitized_media(row, server_id);
+    let title = format!(
+        "{} added {} new episodes on {}",
+        row.name, count, server_name
+    );
+    WebhookPayload {
+        description: row.overview.clone(),
+        item: Some(item_dto_to_webhook_value(&dto)),
+        ..WebhookPayload::new("library.new", title, server_name, server_id)
+    }
+}
+
+fn format_item_display_title(row: &MediaItemRow) -> String {
+    if row.r#type == "Episode" {
+        let series_name = row.series_name.as_deref();
+        if let (Some(series), Some(season), Some(ep)) =
+            (series_name, row.parent_index_number, row.index_number)
+        {
+            return format!("{series} S{season:02}E{ep:02} - {}", row.name);
+        }
+        if let Some(series) = series_name {
+            return format!("{series} - {}", row.name);
+        }
+    }
+    row.name.clone()
+}
+
+pub(super) fn build_library_new_item_payload(
+    row: &MediaItemRow,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let dto = sanitized_media(row, server_id);
+    let display = format_item_display_title(row);
+    WebhookPayload {
+        description: row.overview.clone(),
+        item: Some(item_dto_to_webhook_value(&dto)),
+        ..WebhookPayload::new(
+            "library.new",
+            format!("New media added: {display} on {server_name}"),
+            server_name,
+            server_id,
+        )
+    }
+}
+
+pub(super) fn build_library_deleted_payload(
+    summary: &DeletedItemSummary,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let display = if let (Some(series), Some(s), Some(e)) = (
+        summary.series_name.as_deref(),
+        summary.parent_index_number,
+        summary.index_number,
+    ) {
+        format!("{series} S{s:02}E{e:02} - {}", summary.name)
+    } else {
+        summary.name.clone()
+    };
+    WebhookPayload {
+        item: Some(build_deleted_item_value(summary, server_id)),
+        ..WebhookPayload::new(
+            "library.deleted",
+            format!("Media deleted: {display} on {server_name}"),
+            server_name,
+            server_id,
+        )
+    }
+}
+
+pub(super) struct PlaybackDetails {
+    pub position_ticks: Option<i64>,
+    pub played_to_completion: bool,
+    pub play_session_id: Option<String>,
+    pub media_source_id: Option<String>,
+}
+
+pub(super) fn build_playback_payload(
+    kind: PlaybackWebhookKind,
+    row: &MediaItemRow,
+    user: Option<NotificationUserDto>,
+    session: Option<NotificationSessionInfo>,
+    details: PlaybackDetails,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let dto = sanitized_media(row, server_id);
+
+    // Both Item and PlaybackInfo use the same sanitized sources.
+    let PlaybackDetails {
+        position_ticks,
+        played_to_completion,
+        play_session_id,
+        media_source_id,
+    } = details;
+    let media_source = media_source_id
+        .as_deref()
+        .filter(|id| !id.trim().is_empty())
+        .and_then(|id| {
+            dto.media_sources
+                .iter()
+                .find(|source| source.id.as_deref() == Some(id))
+        })
+        .or_else(|| dto.media_sources.first())
+        .cloned();
+
+    let user_name = user
+        .as_ref()
+        .map(|u| u.name.as_str())
+        .unwrap_or("Unknown user");
+    let device = session
+        .as_ref()
+        .and_then(|s| s.device_name.as_deref().or(s.client.as_deref()))
+        .unwrap_or("unknown device");
+    let item_title = format_item_display_title(row);
+    let action = match kind {
+        PlaybackWebhookKind::Start => "started playing",
+        PlaybackWebhookKind::Pause => "paused",
+        PlaybackWebhookKind::Unpause => "resumed",
+        PlaybackWebhookKind::Stop => "stopped playing",
+    };
+
+    let title = format!("{user_name} {action} {item_title} on {device}");
+    WebhookPayload {
+        description: row.overview.clone(),
+        user,
+        item: Some(item_dto_to_webhook_value(&dto)),
+        session,
+        playback_info: Some(NotificationPlaybackInfo {
+            played_to_completion,
+            position_ticks,
+            playlist_index: Some(0),
+            playlist_length: Some(1),
+            playlist_item_id: None,
+            next_media_type: None,
+            play_session_id: play_session_id.filter(|v| !v.trim().is_empty()),
+            media_source,
+        }),
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
+    }
+}
+
+pub(super) fn build_user_data_payload(
+    kind: ItemUserDataWebhookKind,
+    row: &MediaItemRow,
+    user: Option<NotificationUserDto>,
+    is_favorite: Option<bool>,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let dto = sanitized_media(row, server_id);
+    let user_name = user
+        .as_ref()
+        .map(|u| u.name.as_str())
+        .unwrap_or("Unknown user");
+    let item_title = format_item_display_title(row);
+    let title = match kind {
+        ItemUserDataWebhookKind::MarkPlayed => {
+            format!("{user_name} marked {item_title} played on {server_name}")
+        }
+        ItemUserDataWebhookKind::MarkUnplayed => {
+            format!("{user_name} marked {item_title} unplayed on {server_name}")
+        }
+        ItemUserDataWebhookKind::Rate => {
+            if is_favorite == Some(false) {
+                format!("{user_name} removed {item_title} from favorites on {server_name}")
+            } else {
+                format!("{user_name} added {item_title} to favorites on {server_name}")
+            }
+        }
+    };
+
+    WebhookPayload {
+        description: row.overview.clone(),
+        user,
+        item: Some(item_dto_to_webhook_value(&dto)),
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
+    }
+}
+
+pub(super) fn build_user_event_payload(
+    kind: UserWebhookKind,
+    user_id: Option<Uuid>,
+    user_name: &str,
+    session: NotificationSessionInfo,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let (title, severity) = match kind {
+        UserWebhookKind::Authenticated => (
+            format!("{user_name} authenticated on {server_name}"),
+            "Info",
+        ),
+        UserWebhookKind::AuthenticationFailed => (
+            format!("Authentication failed for {user_name} on {server_name}"),
+            "Warning",
+        ),
+        UserWebhookKind::Created => (format!("User {user_name} created on {server_name}"), "Info"),
+        UserWebhookKind::Deleted => (format!("User {user_name} deleted on {server_name}"), "Info"),
+        UserWebhookKind::PasswordChanged => (
+            format!("Password changed for {user_name} on {server_name}"),
+            "Info",
+        ),
+        UserWebhookKind::PolicyUpdated => (
+            format!("Policy updated for {user_name} on {server_name}"),
+            "Info",
+        ),
+    };
+
+    let session = (session.device_name.is_some()
+        || session.client.is_some()
+        || session.device_id.is_some()
+        || session.remote_end_point.is_some())
+    .then_some(session);
+
+    WebhookPayload {
+        severity: severity.to_string(),
+        user: user_id.map(|id| NotificationUserDto {
+            name: user_name.to_string(),
+            id: id.simple().to_string(),
+        }),
+        session,
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
+    }
+}
+
+pub(super) fn build_task_payload(
+    kind: TaskWebhookKind,
+    task_name: String,
+    task_key: String,
+    error_message: Option<String>,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let (title, severity) = match kind {
+        TaskWebhookKind::Completed => (format!("{task_name} completed"), "Info"),
+        TaskWebhookKind::Failed => (format!("{task_name} failed"), "Error"),
+        TaskWebhookKind::Cancelled => (format!("{task_name} cancelled"), "Warning"),
+    };
+    WebhookPayload {
+        description: error_message.or_else(|| Some(format!("Task key: {task_key}"))),
+        severity: severity.to_string(),
+        ..WebhookPayload::new(kind.event_id(), title, server_name, server_id)
+    }
+}
+
+pub(super) fn build_admin_payload(
+    name: String,
+    description: String,
+    url: Option<String>,
+    level: String,
+    server_name: &str,
+    server_id: &str,
+) -> WebhookPayload {
+    let severity = match level.trim().to_ascii_lowercase().as_str() {
+        "error" => "Error",
+        "warning" | "warn" => "Warning",
+        _ => "Info",
+    };
+    WebhookPayload {
+        description: (!description.trim().is_empty()).then_some(description),
+        url: url.filter(|u| !u.trim().is_empty()),
+        severity: severity.to_string(),
+        ..WebhookPayload::new("notifications.admin", name, server_name, server_id)
+    }
+}
+
+pub(super) fn build_startup_payload(server_name: &str, server_id: &str) -> WebhookPayload {
+    WebhookPayload {
+        description: Some(format!("{server_name} is now running.")),
+        ..WebhookPayload::new(
+            "system.serverstartup",
+            format!("{server_name} started"),
+            server_name,
+            server_id,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn media_conversion_strips_signed_urls_before_any_event_uses_the_dto() {
+        let mut row = MediaItemRow {
+            id: 100,
+            entity_id: 200,
+            content_id: 400,
+            presentation_id: 300,
+            content_revision: 0,
+            guid: None,
+            etag: None,
+            name: "Inception".into(),
+            original_title: None,
+            sort_name: None,
+            r#type: "Movie".into(),
+            parent_id: None,
+            series_entity_id: None,
+            series_id: None,
+            season_id: None,
+            series_name: None,
+            season_name: None,
+            index_number: None,
+            index_number_end: None,
+            parent_index_number: None,
+            production_year: Some(2010),
+            community_rating: Some(8.8),
+            official_rating: None,
+            date_created: Utc::now(),
+            date_modified: None,
+            premiere_date: None,
+            end_date: None,
+            run_time_ticks: None,
+            is_folder: false,
+            path: Some("https://cdn.example/movie?signature=private".into()),
+            library_id: 10,
+            overview: None,
+            tagline: None,
+            video_codec: None,
+            audio_codec: None,
+            width: None,
+            height: None,
+            average_frame_rate: None,
+            container: None,
+            size: None,
+            media_sources: json!([]),
+            media_streams: json!([]),
+            provider_ids: json!({ "Tmdb": "27205", "Imdb": "tt1375666" }),
+            image_tags: json!({ "Primary": "abc123" }),
+            backdrop_image_tags: json!([]),
+            people: json!([]),
+            genres: json!(["Sci-Fi"]),
+            studios: json!([]),
+            tags: json!([]),
+            chapters: json!([]),
+            external_urls: json!([{"Name": "TheMovieDb", "Url": "https://www.themoviedb.org/movie/27205"}]),
+            remote_trailers: json!([]),
+            locked_fields: json!([]),
+            extra_data: json!({}),
+            is_locked: false,
+            tmdb_collection_id: None,
+            tmdb_collection_name: None,
+            strm_target: None,
+            intro_start_ticks: None,
+            intro_end_ticks: None,
+            credits_start_ticks: None,
+        };
+        let dto = sanitized_media(&row, "srv");
+        assert!(dto.path.is_none() && dto.file_name.is_none());
+        assert!(
+            !item_dto_to_webhook_value(&dto)
+                .to_string()
+                .contains("signature=private")
+        );
+        row.path = Some("/movies/Demo.strm".into());
+        row.strm_target = Some("https://cdn.example/movie?signature=private".into());
+        let dto = sanitized_media(&row, "srv");
+        assert_eq!(dto.path.as_deref(), Some("/movies/Demo.strm"));
+        assert!(
+            !item_dto_to_webhook_value(&dto)
+                .to_string()
+                .contains("signature=private")
+        );
+    }
 
     #[test]
     fn test_payload_omits_optional_nulls_and_uses_pascal_case()

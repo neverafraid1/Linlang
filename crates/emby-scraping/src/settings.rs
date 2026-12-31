@@ -10,6 +10,7 @@ pub struct ScrapeSettings {
     pub fanart_api_key: Option<String>,
     pub bangumi_access_token: Option<String>,
     pub http_proxy: Option<String>,
+    pub proxy_ready: bool,
     pub preferred_metadata_language: Option<String>,
 }
 pub struct PosterizarrSettings {
@@ -23,6 +24,11 @@ impl ScrapeSettings {
         language: &str,
         country_code: &str,
     ) -> Result<ProviderBundle, emby_metadata::MetadataError> {
+        if !self.proxy_ready {
+            return Err(emby_metadata::MetadataError::ServiceUnavailable(
+                "Outbound proxy policy unavailable".into(),
+            ));
+        }
         ProviderBundle::new(
             ProviderConfig {
                 tmdb_api_key: self.tmdb_api_key.as_deref(),

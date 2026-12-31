@@ -1,18 +1,6 @@
 use super::*;
 use std::io::Write;
 
-#[cfg(unix)]
-// runtime-guard: allow-blocking(spawn_blocking-restore-durability)
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> std::io::Result<()> {
-    // std does not expose directory synchronization on this platform.
-    Ok(())
-}
-
 fn sync_parent(path: &Path) -> std::io::Result<()> {
     sync_directory(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)
 }
@@ -43,24 +31,47 @@ pub async fn check_interrupted_restore(config: &AppConfig) -> AppResult<()> {
 pub(super) struct RestoreWindow {
     _active: watch::Receiver<()>,
     marker: PathBuf,
+    recovery_root: PathBuf,
 }
 
 impl RestoreWindow {
-    pub(super) async fn finish(self) -> AppResult<()> {
+    pub(super) async fn finish(self, point: &RestorePoint) -> AppResult<()> {
+        point.durability.check()?;
         self.finish_with(sync_parent).await
     }
 
     pub(super) async fn finish_with(self, sync: fn(&Path) -> std::io::Result<()>) -> AppResult<()> {
         tokio::task::spawn_blocking(move || {
             let _window = self._active;
-            // runtime-guard: allow-blocking(spawn_blocking-restore-durability)
-            std::fs::remove_file(&self.marker)?;
-            sync(&self.marker)
+            retire_marker(&self.marker, &self.recovery_root, sync)
         })
         .await
         .map_err(|e| AppError::InternalError(format!("Restore marker removal failed: {e}")))??;
         Ok(())
     }
+}
+
+// Keep the original inode in the retained recovery point. If either parent
+// sync fails, republish it without allocating a new file on a failing volume.
+// runtime-guard: allow-blocking(spawn_blocking-restore-durability)
+fn retire_marker(
+    marker: &Path,
+    root: &Path,
+    sync: fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let retired = root.join(".restore-marker");
+    std::fs::rename(marker, &retired)?;
+    if let Err(error) = sync_directory(root).and_then(|()| sync(marker)) {
+        std::fs::rename(&retired, marker)
+            .and_then(|()| sync_parent(marker))
+            .map_err(|recovery| {
+                std::io::Error::other(format!(
+                    "Marker sync failed ({error}), cannot confirm republication: {recovery}"
+                ))
+            })?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 impl RestorePoint {
@@ -93,6 +104,7 @@ impl RestorePoint {
             Ok(RestoreWindow {
                 _active: active,
                 marker,
+                recovery_root: root,
             })
         })
         .await
@@ -107,6 +119,7 @@ impl RestorePoint {
         Ok(Self {
             root,
             directories: Vec::new(),
+            durability: RestoreDurability::default(),
         })
     }
 
@@ -115,25 +128,31 @@ impl RestorePoint {
     }
 
     pub(super) async fn snapshot_directory(&mut self, live: &Path, name: &str) -> AppResult<()> {
-        let previous = if directory_exists(live).await? {
+        let mut replacement = ReplacedDirectory {
+            live: live.to_owned(),
+            previous: None,
+        };
+        if directory_exists(live).await? {
             let previous = self.root.join(name);
+            replacement.previous = Some(previous.clone());
             match tokio::fs::rename(live, &previous).await {
-                Ok(()) => {}
+                Ok(()) => {
+                    // The move changed live state. Register it even if fsync fails.
+                    self.directories.push(replacement);
+                    return self
+                        .durability
+                        .sync_dirs(vec![previous, self.root.clone(), parent_dir(live)?])
+                        .await;
+                }
                 Err(error) if is_cross_device_or_busy(&error) => {
-                    // A bind mount cannot move. Do not touch its contents until
-                    // the copy is complete and the snapshot is registered.
-                    copy_directory(live, &previous).await?;
+                    // Do not register an incomplete copy or allow clearing a
+                    // mounted live tree until its entire copy is durable.
+                    copy_directory(live, &previous, &mut self.durability).await?;
                 }
                 Err(error) => return Err(error.into()),
             }
-            Some(previous)
-        } else {
-            None
-        };
-        self.directories.push(ReplacedDirectory {
-            live: live.to_owned(),
-            previous,
-        });
+        }
+        self.directories.push(replacement);
         Ok(())
     }
 
@@ -159,17 +178,19 @@ impl RestorePoint {
                 .map_err(|error| {
                     AppError::InternalError(format!("Cannot snapshot {}: {error}", live.display()))
                 })?;
-            install_directory(&restored, &live).await.map_err(|error| {
-                AppError::InternalError(format!("Cannot install {}: {error}", live.display()))
-            })?;
+            install_directory(&restored, &live, &mut self.durability)
+                .await
+                .map_err(|error| {
+                    AppError::InternalError(format!("Cannot install {}: {error}", live.display()))
+                })?;
         }
         Ok(())
     }
 
-    pub(super) async fn rollback_directories(&self) -> AppResult<()> {
+    pub(super) async fn rollback_directories(&mut self) -> AppResult<()> {
         let mut failures = Vec::new();
         for directory in self.directories.iter().rev() {
-            if let Err(error) = directory.rollback().await {
+            if let Err(error) = directory.rollback(&mut self.durability).await {
                 warn!(path = %directory.live.display(), %error, "Cannot roll back persistent directory");
                 failures.push(format!("{}: {error}", directory.live.display()));
             }
@@ -208,11 +229,12 @@ impl RestorePoint {
 }
 
 impl ReplacedDirectory {
-    pub(super) async fn rollback(&self) -> AppResult<()> {
+    pub(super) async fn rollback(&self, durability: &mut RestoreDurability) -> AppResult<()> {
         let exists = directory_exists(&self.live).await?;
         let Some(previous) = &self.previous else {
             if exists {
                 tokio::fs::remove_dir_all(&self.live).await?;
+                durability.sync_dirs(vec![parent_dir(&self.live)?]).await?;
             }
             return Ok(());
         };
@@ -221,6 +243,6 @@ impl ReplacedDirectory {
         if exists {
             clear_directory_contents(&self.live).await?;
         }
-        copy_directory(previous, &self.live).await
+        copy_directory(previous, &self.live, durability).await
     }
 }

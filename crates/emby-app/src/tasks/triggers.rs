@@ -44,6 +44,12 @@ pub fn next_run_after(
     Ok(next_occurrence(triggers, from)?.map(|n| n.due_at))
 }
 
+// Preserve a valid deadline on replay, including legacy rows without a
+// selected trigger. An explicit save also authorizes replacing corrupt data.
+pub(super) fn needs_reschedule(current: &emby_db::repo::tasks::TaskSchedule, body: &Value) -> bool {
+    current.task.triggers != *body || current.validate_occurrence().is_err()
+}
+
 pub(super) fn next_occurrence(
     triggers: &Value,
     from: DateTime<Utc>,

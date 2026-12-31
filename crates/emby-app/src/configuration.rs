@@ -1,4 +1,5 @@
 //! System configuration and live resource controls.
+pub(crate) mod fields;
 mod health;
 use crate::runtime::non_empty_config_value;
 use crate::{
@@ -19,6 +20,7 @@ use emby_core::config::{
 };
 use emby_playback::track_selection::PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
 use emby_playback::track_selection::PlaybackTrackPreferences;
+use fields::{Flag, NetworkList, Scalar};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tracing_subscriber::{EnvFilter, Registry, reload};
@@ -132,14 +134,6 @@ fn display_proxy(raw: &str) -> &str {
     }
 }
 
-fn plain_limit(key: &str) -> Option<i64> {
-    match key {
-        "public_port" => Some(i64::from(u16::MAX)),
-        "library_monitor_delay_seconds" | "simultaneous_stream_limit" => Some(i64::from(i32::MAX)),
-        _ => None,
-    }
-}
-
 fn read_scalar<T: std::str::FromStr>(
     settings: &std::collections::HashMap<String, String>,
     key: &str,
@@ -169,19 +163,7 @@ impl Configuration {
         )?;
 
         let bool_setting = |key: &str, default: bool| read_scalar(&db_settings, key, default);
-        ClientNetworkConfig::from_settings(&db_settings)?;
-        if let Some(raw) = db_settings.get("remote_ip_filter") {
-            ClientNetworkConfig::validate_list("remote_ip_filter", raw)?;
-        }
-        let num_setting = |key: &str, default: i64| {
-            let value = read_scalar(&db_settings, key, default)?;
-            if plain_limit(key).is_some_and(|max| !(0..=max).contains(&value)) {
-                return Err(AppError::InternalError(format!(
-                    "Invalid stored configuration field {key}"
-                )));
-            }
-            Ok(value)
-        };
+        let num_setting = |key: &str, default: i64| read_scalar(&db_settings, key, default);
         let str_setting = |key: &str, default: &str| {
             db_settings
                 .get(key)
@@ -208,49 +190,37 @@ impl Configuration {
                 })
                 .unwrap_or_else(|| default.into_iter().map(String::from).collect())
         };
-        let public_port = num_setting("public_port", port)?;
         let discovery_url = db_settings
             .get("discovery_advertise_url")
             .map(|raw| crate::discovery::advertise_url(raw))
             .transpose()?;
-        Ok(json!({
+        let mut result = json!({
             "EnableUPnP": false,
-            "PublicPort": public_port,
             "PublicHttpsPort": num_setting("public_https_port", 8920)?,
             "HttpServerPortNumber": port,
             "HttpsPortNumber": num_setting("https_port_number", 8920)?,
             "EnableHttps": bool_setting("enable_https", false)?,
             "IsPortAuthorized": true,
             "AutoRunWebApp": bool_setting("auto_run_web_app", true)?,
-            "EnableRemoteAccess": bool_setting("enable_remote_access", true)?,
             "LogAllQueryTimes": bool_setting("log_all_query_times", false)?,
             "DisableOutgoingIPv6": bool_setting("disable_outgoing_ipv6", false)?,
-            "EnableCaseSensitiveItemIds": bool_setting("enable_case_sensitive_item_ids", true)?,
             "PreferredMetadataLanguage": str_setting("preferred_metadata_language", "zh-CN"),
             "MetadataCountryCode": str_setting("metadata_country_code", "US"),
             "SortRemoveWords": list_setting("sort_remove_words", vec!["the", "a", "an", "das", "der", "el", "la"]),
-            "LibraryMonitorDelaySeconds": num_setting("library_monitor_delay_seconds", 90)?,
             "EnableDashboardResponseCaching": bool_setting("enable_dashboard_response_caching", true)?,
             "ImageSavingConvention": str_setting("image_saving_convention", "Compatible"),
             "EnableAutomaticRestart": bool_setting("enable_automatic_restart", false)?,
             "ServerName": str_setting("server_name", DEFAULT_SERVER_NAME),
             "PreferredDetectedRemoteAddressFamily": str_setting("preferred_detected_remote_address_family", "InterNetwork"),
             "UICulture": str_setting("ui_culture", "zh-CN"),
-            "RemoteClientBitrateLimit": num_setting("remote_client_bitrate_limit", 0)?,
-            "LocalNetworkSubnets": list_setting("local_network_subnets", vec![]),
-            "LocalNetworkAddresses": list_setting("local_network_addresses", vec![]),
             "EnableExternalContentInSuggestions": bool_setting("enable_external_content_in_suggestions", false)?,
             "RequireHttps": bool_setting("require_https", false)?,
-            "IsBehindProxy": bool_setting("is_behind_proxy", false)?,
-            "RemoteIPFilter": list_setting("remote_ip_filter", vec![]),
-            "IsRemoteIPFilterBlacklist": bool_setting("is_remote_ip_filter_blacklist", false)?,
             "ImageExtractionTimeoutMs": num_setting("image_extraction_timeout_ms", 0)?,
             "PathSubstitutions": [],
             "UninstalledPlugins": ["MovieDb.dll", "CoverArt.dll", "Lastfm.dll", "EmbyIcons.dll"],
             "CollapseVideoFolders": bool_setting("collapse_video_folders", false)?,
             "EnableOriginalTrackTitles": bool_setting("enable_original_track_titles", false)?,
             "VacuumDatabaseOnStartup": bool_setting("vacuum_database_on_startup", false)?,
-            "SimultaneousStreamLimit": num_setting("simultaneous_stream_limit", 0)?,
             "MaxConcurrentTranscodes": RuntimeLimit::TRANSCODES.read(&db_settings, DEFAULT_MAX_CONCURRENT_TRANSCODES)?,
             "ImageRenderConcurrency": RuntimeLimit::IMAGES.read(&db_settings, default_image_render_concurrency())?,
             "ItemDetailCacheLimit": RuntimeLimit::DETAIL_CACHE.read(&db_settings, DEFAULT_ITEM_DETAIL_CACHE_LIMIT)?,
@@ -261,19 +231,6 @@ impl Configuration {
             "DatabaseMaxConnectionsEnvOverride": database_max_connections_env_override().is_some(),
             "HardwareAcceleration": hardware,
             "EnableHardwareEncoding": hardware != "none",
-            "AllowHwTranscodeSoftwareFallback": bool_setting(
-                "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
-                false,
-            )?,
-            "EnableSubtitleExtraction": bool_setting(
-                "configuration_section_Encoding_EnableSubtitleExtraction",
-                false,
-            )?,
-            "EnableOnTheFlyAttachmentExtraction": bool_setting(
-                "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
-                false,
-            )?,
-            "EnableLanDiscovery": bool_setting("discovery_enabled", true)?,
             "LanDiscoveryAdvertiseUrl": discovery_url.unwrap_or(""),
             "ScanDeleteProtectMinItems": deletion.min_items(),
             "ScanDeleteProtectMaxRatioPercent": deletion.max_ratio_percent(),
@@ -302,7 +259,20 @@ impl Configuration {
             "RunAtStartup": bool_setting("run_at_startup", true)?,
             "IsStartupWizardCompleted": true,
             "PlaybackTrackPreferences": playback_track_preferences
-        }))
+        });
+        for flag in Flag::ALL {
+            result[flag.field] = json!(flag.read(&db_settings)?);
+        }
+        for scalar in Scalar::plain(state.config.server_port)
+            .into_iter()
+            .chain([Scalar::BITRATE])
+        {
+            result[scalar.field] = json!(scalar.read(&db_settings)?);
+        }
+        for list in NetworkList::ALL {
+            result[list.field] = json!(list.read(&db_settings)?);
+        }
+        Ok(result)
     }
 }
 
@@ -325,6 +295,9 @@ impl Configuration {
             ],
         )
         .await?;
+        if let Some(proxy) = settings.get("http_proxy") {
+            crate::runtime::validate_proxy(proxy)?;
+        }
         let tmdb = configured_secret(&settings, "tmdb_api_key");
         let tvdb = configured_secret(&settings, "tvdb_api_key");
         let fanart = configured_secret(&settings, "fanart_api_key");
@@ -500,14 +473,14 @@ fn hardware_preference(
 // write, including keys omitted from partial requests. A full replacement
 // can repair invalid storage but an unrelated edit cannot normalize it away.
 async fn staged_network(
-    state: &Configuration,
+    tx: &emby_db::DbTransaction,
     updates: &[(&str, Option<&str>)],
 ) -> AppResult<Option<ClientNetworkConfig>> {
     let keys = ClientNetworkConfig::KEYS;
     if !updates.iter().any(|(key, _)| keys.contains(key)) {
         return Ok(None);
     }
-    let mut values = emby_db::repo::settings::get_values(&state.db, &keys).await?;
+    let mut values = emby_db::repo::settings::get_values_tx(tx, &keys).await?;
     for &(key, value) in updates {
         if keys.contains(&key) {
             if let Some(raw) = value {
@@ -521,14 +494,14 @@ async fn staged_network(
 }
 
 fn same_network(old: &ClientNetworkConfig, next: &ClientNetworkConfig) -> bool {
-    let networks = |config: &ClientNetworkConfig| {
-        config
-            .local_networks
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    old.is_behind_proxy == next.is_behind_proxy && networks(old) == networks(next)
+    fn same_ranges(left: &[String], right: &[String]) -> bool {
+        use std::collections::BTreeSet;
+        left.iter().collect::<BTreeSet<_>>() == right.iter().collect::<BTreeSet<_>>()
+    }
+    old.is_behind_proxy == next.is_behind_proxy
+        && old.is_remote_ip_filter_blacklist == next.is_remote_ip_filter_blacklist
+        && same_ranges(&old.remote_ip_filter, &next.remote_ip_filter)
+        && same_ranges(&old.local_networks, &next.local_networks)
 }
 
 fn changed_credential(updates: &[(&str, Option<&str>)], key: &str, previous: Option<&str>) -> bool {
@@ -578,9 +551,8 @@ async fn commit_configuration(
             }),
         ));
     }
-    let network = staged_network(state, &updates).await?;
-    let tracks = match persist_configuration(state, &updates, track_preferences).await {
-        Ok(tracks) => tracks,
+    let (network, tracks) = match persist_configuration(state, &updates, track_preferences).await {
+        Ok(committed) => committed,
         Err(error) => {
             // A failed acknowledgement may follow a durable commit. Keep
             // the update owner until invalidation and readback have settled.
@@ -593,13 +565,7 @@ async fn commit_configuration(
             return Err(error);
         }
     };
-    let revoke_sessions = {
-        let mut rt = state.runtime_config.write().await;
-        publish_configuration(&mut rt, &updates, network, tracks)?
-    };
-    if revoke_sessions {
-        state.session_cache.evict_all_cached_sessions_and_sockets();
-    }
+    publish_committed_configuration(state, &updates, network, tracks).await?;
     if let Some(preference) = hardware {
         state
             .limits
@@ -610,11 +576,34 @@ async fn commit_configuration(
     Ok(())
 }
 
+async fn publish_committed_configuration(
+    state: &Configuration,
+    updates: &[(&str, Option<&str>)],
+    network: Option<ClientNetworkConfig>,
+    tracks: Option<PlaybackTrackPreferences>,
+) -> AppResult<()> {
+    let revoke_sessions = {
+        let mut rt = state.runtime_config.write().await;
+        publish_configuration(&mut rt, updates, network, tracks)?
+    };
+    if revoke_sessions {
+        state.session_cache.evict_all_cached_sessions_and_sockets();
+    }
+    Ok(())
+}
+
+// A lost acknowledgement can precede the commit becoming visible. Serialize
+// the readback with the writer, including first inserts and cleared settings.
+const NETWORK_POLICY_SCOPE: &str = "network_policy";
+
 async fn persist_configuration(
     state: &Configuration,
     updates: &[(&str, Option<&str>)],
     track_preferences: Option<&Value>,
-) -> AppResult<Option<PlaybackTrackPreferences>> {
+) -> AppResult<(
+    Option<ClientNetworkConfig>,
+    Option<PlaybackTrackPreferences>,
+)> {
     use emby_db::repo::{external_lists::recovery, settings};
 
     let (proxy_changed, tmdb_changed) = {
@@ -625,11 +614,18 @@ async fn persist_configuration(
         )
     };
     let request = track_preferences.filter(|value| !value.is_null());
-    if request.is_none() && !proxy_changed && !tmdb_changed {
+    let network_policy = updates
+        .iter()
+        .any(|(key, _)| crate::runtime::network_policy_key(key));
+    if request.is_none() && !network_policy && !tmdb_changed {
         settings::apply_batch(&state.db, updates).await?;
-        return Ok(None);
+        return Ok((None, None));
     }
     let tx = emby_db::begin_tx(&state.db).await?;
+    if network_policy {
+        settings::lock_publication_tx(&tx, NETWORK_POLICY_SCOPE).await?;
+    }
+    let network = staged_network(&tx, updates).await?;
     let tracks = if let Some(request) = request {
         let key = PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
         let stored = settings::get_locked_tx(&tx, key).await?;
@@ -649,7 +645,7 @@ async fn persist_configuration(
         recovery::reset_for_configuration(&tx, proxy_changed).await?;
     }
     tx.commit().await?;
-    Ok(tracks)
+    Ok((network, tracks))
 }
 
 fn publish_configuration(
@@ -696,6 +692,12 @@ fn invalidate_configuration(rt: &mut RuntimeConfig, keys: &[&str]) -> bool {
     }
     for &key in keys {
         match key {
+            "http_proxy" => {
+                rt.proxy_status = None;
+                rt.http_proxy = None;
+            }
+            "discovery_enabled" => rt.discovery_enabled = None,
+            "discovery_advertise_url" => rt.discovery_advertise_url = None,
             "enable_remote_access" => rt.enable_remote_access = None,
             "remote_client_bitrate_limit" => rt.remote_client_bitrate_limit = None,
             "ui_culture" => rt.ui_culture = None,
@@ -740,7 +742,19 @@ async fn reconcile_configuration(
     if deletion {
         keys.extend(ScanDeleteSettings::KEYS);
     }
-    let stored = emby_db::repo::settings::get_values(&state.db, &keys).await?;
+    let stored = if keys
+        .iter()
+        .any(|key| crate::runtime::network_policy_key(key))
+    {
+        use emby_db::repo::settings;
+        let tx = emby_db::begin_tx(&state.db).await?;
+        settings::lock_publication_tx(&tx, NETWORK_POLICY_SCOPE).await?;
+        let stored = settings::get_values_tx(&tx, &keys).await?;
+        tx.rollback().await?;
+        stored
+    } else {
+        emby_db::repo::settings::get_values(&state.db, &keys).await?
+    };
     let values: Vec<_> = keys
         .iter()
         .map(|&key| (key, stored.get(key).map(String::as_str)))
@@ -787,45 +801,24 @@ fn stage_plain_settings(
             updates.push((key, Some(value.to_owned())));
         }
     }
-    for (field, key) in [
-        ("EnableHardwareEncoding", HARDWARE_TOGGLE),
-        (
-            "AllowHwTranscodeSoftwareFallback",
-            "configuration_section_Encoding_AllowHwTranscodeSoftwareFallback",
-        ),
-        (
-            "EnableSubtitleExtraction",
-            "configuration_section_Encoding_EnableSubtitleExtraction",
-        ),
-        (
-            "EnableOnTheFlyAttachmentExtraction",
-            "configuration_section_Encoding_EnableOnTheFlyAttachmentExtraction",
-        ),
-        ("EnableLanDiscovery", "discovery_enabled"),
-        ("EnableRemoteAccess", "enable_remote_access"),
-        ("IsBehindProxy", "is_behind_proxy"),
-        (
-            "EnableCaseSensitiveItemIds",
-            "enable_case_sensitive_item_ids",
-        ),
-        ("DownloadImagesInAdvance", "download_images_in_advance"),
-        ("SaveLocalMetadata", "save_local_metadata"),
-    ] {
+    for (field, key) in Flag::ALL
+        .into_iter()
+        .map(|spec| (spec.field, spec.key))
+        .chain([
+            ("EnableHardwareEncoding", HARDWARE_TOGGLE),
+            ("DownloadImagesInAdvance", "download_images_in_advance"),
+            ("SaveLocalMetadata", "save_local_metadata"),
+        ])
+    {
         if let Some(value) = body.get(field).and_then(Value::as_bool) {
             updates.push((key, Some(value.to_string())));
         }
     }
-    for (field, key) in [
-        ("PublicPort", "public_port"),
-        (
-            "LibraryMonitorDelaySeconds",
-            "library_monitor_delay_seconds",
-        ),
-        ("SimultaneousStreamLimit", "simultaneous_stream_limit"),
-    ] {
+    for Scalar {
+        field, key, max, ..
+    } in Scalar::plain(0)
+    {
         if let Some(number) = body.get(field).filter(|v| v.is_number()) {
-            let max = plain_limit(key)
-                .ok_or_else(|| AppError::InternalError(format!("Missing range for {key}")))?;
             let value = number
                 .as_i64()
                 .filter(|n| (0..=max).contains(n))
@@ -837,12 +830,11 @@ fn stage_plain_settings(
             updates.push((key, Some(value.to_string())));
         }
     }
-    for (field, key) in [
-        ("LocalNetworkSubnets", "local_network_subnets"),
-        ("LocalNetworkAddresses", "local_network_addresses"),
-        ("RemoteIPFilter", "remote_ip_filter"),
-        ("SortRemoveWords", "sort_remove_words"),
-    ] {
+    for (field, key) in NetworkList::ALL
+        .into_iter()
+        .map(|spec| (spec.field, spec.key))
+        .chain([("SortRemoveWords", "sort_remove_words")])
+    {
         if let Some(values) = body.get(field).and_then(Value::as_array) {
             let mut entries = Vec::with_capacity(values.len());
             for value in values {
@@ -964,7 +956,7 @@ fn stage_network_url_settings(
                     "Replace the entire masked proxy URL".into(),
                 ));
             }
-            reqwest::Proxy::all(proxy)
+            crate::runtime::validate_proxy(proxy)
                 .map_err(|_| AppError::ValidationError("Invalid HTTP proxy URL".into()))?;
         }
         db_updates.push(("http_proxy", (!proxy.is_empty()).then(|| proxy.to_owned())));
@@ -1033,10 +1025,10 @@ fn stage_configuration_updates(
     stage_bounded_i64(
         body,
         &mut db_updates,
-        "remote_client_bitrate_limit",
-        "RemoteClientBitrateLimit",
+        Scalar::BITRATE.key,
+        Scalar::BITRATE.field,
         0,
-        i32::MAX as i64,
+        Scalar::BITRATE.max,
     )?;
     stage_bounded_i64(
         body,
@@ -1241,9 +1233,11 @@ impl Configuration {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn failed_write_and_readback_evict_sockets_and_leave_settings_unloaded() -> AppResult<()>
-    {
+    async fn live_session_fixture() -> AppResult<(
+        crate::runtime::ServiceFactory,
+        Configuration,
+        crate::authentication::AuthenticatedUser,
+    )> {
         let app = crate::runtime::tests::test_state();
         let manager = Arc::new(emby_media::transcode::TranscodeManager::new(
             &app.config.ffmpeg_path,
@@ -1266,6 +1260,13 @@ mod tests {
             client_name: None,
             session_id: "s".into(),
         };
+        Ok((app, configuration, auth))
+    }
+
+    #[tokio::test]
+    async fn failed_write_and_readback_evict_sockets_and_leave_settings_unloaded() -> AppResult<()>
+    {
+        let (app, configuration, auth) = live_session_fixture().await?;
         let (_, mut socket) = app
             .session_cache
             .register_ws_connection("s".into(), &auth, "device");
@@ -1286,6 +1287,69 @@ mod tests {
             socket.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Closed)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_remote_filter_or_mode_closes_live_sockets() -> AppResult<()> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let (app, configuration, auth) = live_session_fixture().await?;
+        let mut stored = HashMap::new();
+        for (body, changed) in [
+            (json!({"RemoteIPFilter": ["192.0.2.1"]}), true),
+            (json!({"IsRemoteIPFilterBlacklist": true}), true),
+            (json!({"IsRemoteIPFilterBlacklist": true}), false),
+        ] {
+            let (_, mut socket) =
+                app.session_cache
+                    .register_ws_connection("s".into(), &auth, "device");
+            app.session_cache
+                .cache_session(
+                    auth.token.clone(),
+                    crate::runtime::SessionCache {
+                        session_id: auth.session_id.clone(),
+                        user_id: auth.user_id,
+                        user_name: None,
+                        device_id: auth.device_id.clone(),
+                        is_admin: false,
+                        is_api_key: false,
+                        client_name: None,
+                        device_name: None,
+                    },
+                )
+                .await;
+            let mut patch = Vec::new();
+            stage_plain_settings(&body, &mut patch)?;
+            let values: Vec<_> = patch
+                .iter()
+                .map(|(key, value)| (*key, value.as_deref()))
+                .collect();
+            for &(key, value) in &values {
+                stored.insert(key.to_string(), value.unwrap_or_default().to_string());
+            }
+            publish_committed_configuration(
+                &configuration,
+                &values,
+                Some(ClientNetworkConfig::from_settings(&stored)?),
+                None,
+            )
+            .await?;
+            assert_eq!(
+                app.session_cache
+                    .cached_session(&auth.token)
+                    .await
+                    .is_none(),
+                changed
+            );
+            assert_eq!(
+                socket.try_recv(),
+                Err(if changed {
+                    TryRecvError::Closed
+                } else {
+                    TryRecvError::Empty
+                })
+            );
+        }
         Ok(())
     }
 

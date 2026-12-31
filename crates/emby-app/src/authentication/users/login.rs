@@ -24,6 +24,16 @@ pub async fn login(
         None => None,
     };
     let permit = state.password_gate.acquire().await;
+    // A WAN policy can change while a login waits for a password permit.
+    if !is_lan
+        && !state
+            .accounts
+            .network_settings()
+            .await?
+            .permits_ip(rate_limit_ip)
+    {
+        return Err(LoginError::RemoteAccessDenied);
+    }
     state.accounts.jobs.clone().run_owned(async move {
         let result = authentication::authenticate(
             &state.accounts,

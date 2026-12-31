@@ -233,6 +233,7 @@ impl BackupManifest {
 struct RestorePoint {
     root: PathBuf,
     directories: Vec<ReplacedDirectory>,
+    durability: RestoreDurability,
 }
 
 struct ReplacedDirectory {
@@ -254,6 +255,8 @@ pub async fn list_backups(app: &BackupContext) -> AppResult<Vec<BackupFile>> {
             continue;
         }
         let metadata = entry.metadata().await?;
+        #[cfg(unix)]
+        report_backup_permissions(&entry.path(), &metadata);
         backups.push(BackupFile {
             name,
             size: metadata.len(),
@@ -496,7 +499,7 @@ async fn create_backup(state: &BackupContext) -> AppResult<()> {
         let paths = paths?;
         state.set_message("Archiving configuration, artwork and managed subtitles");
         state.check_shutdown()?;
-        let file = tokio::fs::File::create_new(&temporary_archive).await?;
+        let file = create_private_file(&temporary_archive).await?;
         partial = Some(TempFileGuard::new(temporary_archive.clone()));
         write_archive(
             config,
@@ -596,7 +599,7 @@ async fn restore_backup(
         extract_archive_until(archive, &staging.path, Some(state.shutdown_signal()))
             .await?
             .check_image_roots(&state.config)?;
-        ensure_no_symlinks(&staging.path).await?;
+        validate_and_sync_staging(&staging.path).await?;
         state.set_message("Verifying PostgreSQL backup dump");
         let incoming =
             verify_database_dump(&staging.path.join("database.dump"), Some(state)).await?;
@@ -663,30 +666,46 @@ async fn install_verified_backup(
             return Err(error);
         }
     };
-    let result = async {
-        state.set_message("Restoring PostgreSQL database");
-        let data = staging.join("data");
-        run_database_restore(state, endpoint, incoming, Some((&state.config, &data))).await?;
-        state.set_message("Replacing configuration, cache, artwork, managed subtitles and fonts");
-        point.replace_directories(&state.config, &data).await
-    }
-    .await;
-    if let Err(error) = &result {
-        // A failed wait leaves the first writer's lifetime unknown. Leave the
-        // interlock in place rather than racing it with a second schema reset.
-        if state.check_cleanup().is_err() {
-            return result;
+    state.set_message("Restoring PostgreSQL database");
+    let data = staging.join("data");
+    let install =
+        match run_database_restore(state, endpoint, incoming, Some((&state.config, &data))).await {
+            Ok(()) => {
+                state.set_message(
+                    "Replacing configuration, cache, artwork, managed subtitles and fonts",
+                );
+                point
+                    .replace_directories(&state.config, &data)
+                    .await
+                    .map_err(RestoreFailure::MutationStarted)
+            }
+            Err(error) => Err(error),
+        };
+    let result = match install {
+        // The pool is closed, so a restart is still required. The schema
+        // and live trees are intact and must not be reset a second time.
+        Err(RestoreFailure::BeforeMutation(error)) => Err(error),
+        Err(RestoreFailure::MutationStarted(error)) => {
+            // Never race a second schema reset against a possibly unreaped writer.
+            if state.check_cleanup().is_err() {
+                return Err(error);
+            }
+            state.set_message("Restore failed. Rolling back files and database");
+            let files = point.rollback_directories().await;
+            let database = run_database_restore(state, endpoint, &rollback, None)
+                .await
+                .map_err(RestoreFailure::into_error);
+            point.check_rollback(&error, files, database)?;
+            Err(error)
         }
-        state.set_message("Restore failed. Rolling back files and database");
-        let files = point.rollback_directories().await;
-        let database = run_database_restore(state, endpoint, &rollback, None).await;
-        point.check_rollback(error, files, database)?;
-    } else {
-        state.set_message("Invalidating shared caches");
-        state.caches.invalidate_all_caches().await;
-        info!(rollback = %point.root.display(), "Restored backup and retained previous files");
-    }
-    window.finish().await?;
+        Ok(()) => {
+            state.set_message("Invalidating shared caches");
+            state.caches.invalidate_all_caches().await;
+            info!(rollback = %point.root.display(), "Restored backup and retained previous files");
+            Ok(())
+        }
+    };
+    window.finish(point).await?;
     *restart = true;
     result
 }
@@ -705,12 +724,7 @@ fn new_backup_name(prefix: &str) -> String {
 #[cfg(unix)]
 pub async fn own_backup_directory(config: &AppConfig) -> AppResult<tokio::fs::File> {
     let dir = config.data_dir.join(BACKUP_DIR_NAME);
-    tokio::fs::create_dir_all(&dir).await?;
-    if !directory_exists(&dir).await? {
-        return Err(AppError::ServiceUnavailable(
-            "Backup directory unavailable".into(),
-        ));
-    }
+    prepare_backup_directory(&dir).await?;
     let lock = tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -741,6 +755,8 @@ pub async fn own_backup_directory(config: &AppConfig) -> AppResult<tokio::fs::Fi
             tokio::fs::remove_dir_all(entry.path()).await?;
         } else if kind.is_file() && generated_partial(name) {
             tokio::fs::remove_file(entry.path()).await?;
+        } else if kind.is_file() && is_backup_name(name) {
+            report_backup_permissions(&entry.path(), &entry.metadata().await?);
         }
     }
     Ok(tokio::fs::File::from_std(lock))
@@ -788,14 +804,7 @@ pub async fn open_backup(app: &BackupContext, name: &str) -> AppResult<tokio::fs
 
 async fn ensure_backup_directory(state: &BackupContext) -> AppResult<PathBuf> {
     let dir = backups_dir(state);
-    if !directory_exists(&dir).await? {
-        tokio::fs::create_dir_all(&dir).await?;
-        if !directory_exists(&dir).await? {
-            return Err(AppError::ServiceUnavailable(
-                "Backup directory unavailable".into(),
-            ));
-        }
-    }
+    prepare_backup_directory(&dir).await?;
     Ok(dir)
 }
 
@@ -824,11 +833,7 @@ where
             let result = async {
                 let dir = ensure_backup_directory(&state).await?;
                 let temp = dir.join(format!(".{name}.part"));
-                let file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temp)
-                    .await?;
+                let file = create_private_file(&temp).await?;
                 let mut partial = TempFileGuard::new(temp.clone());
                 let saved = async {
                     let size = receive(file).await?;

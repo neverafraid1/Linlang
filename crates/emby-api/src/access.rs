@@ -329,13 +329,18 @@ pub(crate) async fn resolve_client_network(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> (Option<IpAddr>, bool) {
-    resolve_client_network_checked(state, headers, peer_ip)
-        .await
-        .unwrap_or_else(|_| {
-            // Without settings, trust only the socket peer and the built-in LAN ranges.
-            let ip = resolve_client_ip(headers, peer_ip, false).map(|ip| ip.to_canonical());
+    // Best-effort classification only, never used to authorize a request.
+    match network_settings(state).await {
+        Ok((proxy, networks)) => {
+            let resolved = resolve_client_network_with_networks(headers, peer_ip, proxy, &networks);
+            (resolved.ip, resolved.is_lan)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Using socket peer for diagnostic network context");
+            let ip = peer_ip.map(|ip| ip.to_canonical());
             (ip, is_in_local_network(ip, &[]))
-        })
+        }
+    }
 }
 
 pub(crate) async fn resolve_client_network_checked(
@@ -343,9 +348,16 @@ pub(crate) async fn resolve_client_network_checked(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
 ) -> ApiResult<(Option<IpAddr>, bool)> {
-    let (is_behind_proxy, local_networks) = network_settings(state).await?;
-    let resolved =
-        resolve_client_network_with_networks(headers, peer_ip, is_behind_proxy, &local_networks);
+    let network = state.network_settings().await?;
+    let resolved = resolve_client_network_with_networks(
+        headers,
+        peer_ip,
+        network.is_behind_proxy,
+        &network.local_networks,
+    );
+    if !network.permits_ip(resolved.ip) {
+        return Err(ApiError::Forbidden("Remote access is disabled.".into()));
+    }
     Ok((resolved.ip, resolved.is_lan))
 }
 

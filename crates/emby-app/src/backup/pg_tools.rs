@@ -34,7 +34,7 @@ impl VerifiedEndpoint {
             .arg("--schema-only")
             .arg("--exclude-table=*")
             .stdout(Stdio::null());
-        run_child(&mut command, "pg_dump", Some(state), false).await
+        run_child(&mut command, PgOperation::Dump, Some(state)).await
     }
 }
 
@@ -353,51 +353,69 @@ pub(super) async fn verify_database_dump(
 ) -> AppResult<VerifiedDump> {
     run_child(
         &mut build_pg_restore_list_command(input),
-        "pg_restore",
+        PgOperation::Catalog,
         state,
-        true,
     )
     .await?;
     Ok(VerifiedDump(input.to_owned()))
+}
+
+// Full dumps may outlast a catalog check. Both backup and rollback capture
+// use this budget. Destructive restores must run through settlement.
+pub(super) const PG_DUMP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PgOperation {
+    Dump,
+    Catalog,
+    Restore,
+}
+
+impl PgOperation {
+    fn tool(self) -> &'static str {
+        match self {
+            Self::Dump => "pg_dump",
+            Self::Catalog | Self::Restore => "pg_restore",
+        }
+    }
 }
 
 /// Keep the child outside every cancellable future. Neither a malformed
 /// catalog nor its read deadline may release ownership before wait completes.
 pub(super) async fn run_child(
     command: &mut Command,
-    tool: &str,
+    operation: PgOperation,
     preflight: Option<&BackupContext>,
-    catalog: bool,
 ) -> AppResult<()> {
     let stop = preflight.map(BackupContext::shutdown_signal);
     if let Some(state) = preflight {
         state.check_shutdown()?;
     }
-    spawn_and_supervise(command, tool, preflight, stop, catalog).await
+    spawn_and_supervise(command, operation, preflight, stop).await
 }
 
 async fn spawn_and_supervise(
     command: &mut Command,
-    tool: &str,
+    operation: PgOperation,
     owner: Option<&BackupContext>,
     stop: Option<watch::Receiver<bool>>,
-    catalog: bool,
 ) -> AppResult<()> {
+    let tool = operation.tool();
     let mut child = command
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| AppError::InternalError(format!("Cannot start {tool}: {error}")))?;
-    supervise_child(&mut child, tool, owner, stop, catalog).await
+    supervise_child(&mut child, operation, owner, stop).await
 }
 
 pub(super) async fn supervise_child(
     child: &mut tokio::process::Child,
-    tool: &str,
+    operation: PgOperation,
     owner: Option<&BackupContext>,
     mut stop: Option<watch::Receiver<bool>>,
-    catalog: bool,
 ) -> AppResult<()> {
+    let tool = operation.tool();
     let result = tokio::select! {
         biased;
         _ = async {
@@ -407,7 +425,7 @@ pub(super) async fn supervise_child(
                 std::future::pending::<()>().await;
             }
         } => Err(AppError::ServiceUnavailable("Server is shutting down".into())),
-        status = read_and_wait(child, catalog) => status,
+        status = read_and_wait(child, operation) => status,
     };
     let status = match result {
         Ok(status) => status,
@@ -428,7 +446,7 @@ pub(super) async fn supervise_child(
     };
     if status.success() {
         Ok(())
-    } else if catalog {
+    } else if operation == PgOperation::Catalog {
         Err(AppError::ValidationError(
             "Backup database dump is invalid".into(),
         ))
@@ -441,10 +459,17 @@ pub(super) async fn supervise_child(
 
 async fn read_and_wait(
     child: &mut tokio::process::Child,
-    catalog: bool,
+    operation: PgOperation,
 ) -> AppResult<std::process::ExitStatus> {
-    if !catalog {
-        return Ok(child.wait().await?);
+    match operation {
+        PgOperation::Restore => return Ok(child.wait().await?),
+        PgOperation::Dump => {
+            return tokio::time::timeout(PG_DUMP_TIMEOUT, child.wait())
+                .await
+                .map_err(|_| AppError::ServiceUnavailable("pg_dump timed out".into()))?
+                .map_err(AppError::from);
+        }
+        PgOperation::Catalog => {}
     }
     tokio::time::timeout(DUMP_LIST_TIMEOUT, async {
         let stdout = child
@@ -520,11 +545,11 @@ pub(super) async fn create_database_dump(
     output: &Path,
     state: Option<&BackupContext>,
 ) -> AppResult<VerifiedDump> {
+    create_private_file(output).await?;
     run_child(
         &mut build_pg_dump_command(params, output),
-        "pg_dump",
+        PgOperation::Dump,
         state,
-        false,
     )
     .await?;
     verify_database_dump(output, state).await
@@ -538,9 +563,10 @@ pub(super) async fn dump_with_images(
     snapshot: BackupSnapshot,
     state: Option<&BackupContext>,
 ) -> AppResult<BackupImagePaths> {
+    create_private_file(output).await?;
     let mut command = build_pg_dump_command(params, output);
     command.arg("--snapshot").arg(snapshot.name());
-    run_child(&mut command, "pg_dump", state, false).await?;
+    run_child(&mut command, PgOperation::Dump, state).await?;
     let paths = snapshot.finish().await?;
     verify_database_dump(output, state).await?;
     Ok(paths)
@@ -552,7 +578,39 @@ pub(super) async fn run_protected_restore(
     state: &BackupContext,
     command: &mut Command,
 ) -> AppResult<()> {
-    spawn_and_supervise(command, "pg_restore", Some(state), None, false).await
+    spawn_and_supervise(command, PgOperation::Restore, Some(state), None).await
+}
+
+#[derive(Debug)]
+pub(super) enum RestoreFailure {
+    BeforeMutation(AppError),
+    MutationStarted(AppError),
+}
+
+impl From<emby_db::pool::SchemaResetError> for RestoreFailure {
+    fn from(error: emby_db::pool::SchemaResetError) -> Self {
+        use emby_db::pool::SchemaResetError;
+        match error {
+            SchemaResetError::BeforeMutation(error)
+                if error.sqlstate_code().as_deref() == Some("55P03") =>
+            {
+                Self::BeforeMutation(AppError::ServiceUnavailable(
+                    "Database is busy. Schema reset could not acquire exclusive locks (55P03)"
+                        .into(),
+                ))
+            }
+            SchemaResetError::BeforeMutation(error) => Self::BeforeMutation(error.into()),
+            SchemaResetError::MutationStarted(error) => Self::MutationStarted(error.into()),
+        }
+    }
+}
+
+impl RestoreFailure {
+    pub(super) fn into_error(self) -> AppError {
+        match self {
+            Self::BeforeMutation(error) | Self::MutationStarted(error) => error,
+        }
+    }
 }
 
 pub(super) async fn run_database_restore(
@@ -560,16 +618,20 @@ pub(super) async fn run_database_restore(
     endpoint: &VerifiedEndpoint,
     input: &VerifiedDump,
     incoming_files: Option<(&AppConfig, &Path)>,
+) -> Result<(), RestoreFailure> {
+    emby_db::pool::reset_public_schema(&endpoint.connection).await?;
+    restore_and_verify(state, endpoint, input, incoming_files)
+        .await
+        .map_err(RestoreFailure::MutationStarted)
+}
+
+async fn restore_and_verify(
+    state: &BackupContext,
+    endpoint: &VerifiedEndpoint,
+    input: &VerifiedDump,
+    incoming_files: Option<(&AppConfig, &Path)>,
 ) -> AppResult<()> {
     let mut command = build_pg_restore_command(&endpoint.params, &input.0);
-    // The full dump recreates all tables and their foreign keys together.
-    emby_db::pool::reset_public_schema(&endpoint.connection)
-        .await
-        .map_err(|error| {
-            AppError::InternalError(format!(
-                "Cannot reset database schema before restore: {error}"
-            ))
-        })?;
     run_protected_restore(state, &mut command).await?;
 
     // Verify migration checksums and schema compatibility inside the rollback window.
@@ -586,9 +648,10 @@ pub(super) async fn run_database_restore(
                     "Restored backup schema is incompatible with this server version: {error}"
                 ))
             })?;
-        // Startup rejects malformed schedules. Check them while the previous
-        // database can still be recovered, before replacing any live files.
-        crate::tasks::list_scheduled_tasks(&verify_pool, None).await?;
+        // Check both halves of each schedule inside the rollback window.
+        for schedule in emby_db::repo::tasks::list_schedules(&verify_pool).await? {
+            crate::tasks::validate_restored_schedule(&schedule)?;
+        }
         // Verify all 7 public-ID tables have no reserved (<10) or duplicate IDs
         // and that emby_public_media_id_seq is strictly ahead of persisted IDs.
         emby_db::repo::resource_ids::verify_public_resource_ids_integrity(&verify_pool).await?;

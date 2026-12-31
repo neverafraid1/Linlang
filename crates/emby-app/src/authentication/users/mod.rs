@@ -253,6 +253,7 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
             use emby_db::repo::users::DeleteUserResult;
             let audit = state.accounts.activity_log().activity_context().await?;
             let owner = reset::owner(&state).await?;
+            let publication = state.webhooks.begin_publication().await?;
             let tx = emby_db::begin_tx(&state.accounts.db).await?;
             let (name, removed_images, reset_removed) =
                 match emby_db::repo::users::delete_guarded_tx(&tx, uid).await? {
@@ -272,14 +273,21 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
                 };
             audit.record_user_deleted_tx(&tx, uid, &name).await?;
             // A lost commit acknowledgement can also mean the user is already gone.
-            let committed = tx.commit().await;
-            evict_cached_user_sessions(&state, uid).await;
-            state.accounts.media_cache.clear_media_resource_kinds();
-            state
-                .accounts
-                .media_cache
-                .invalidate_media_read_cache()
+            let committed = state
+                .webhooks
+                .commit_owner_deletion(uid, async {
+                    let result = tx.commit().await;
+                    evict_cached_user_sessions(&state, uid).await;
+                    state.accounts.media_cache.clear_media_resource_kinds();
+                    state
+                        .accounts
+                        .media_cache
+                        .invalidate_media_read_cache()
+                        .await;
+                    result
+                })
                 .await;
+            drop(publication);
             committed?;
             if reset_removed {
                 reset::remove_password_reset_file(&state).await;
@@ -291,9 +299,6 @@ pub async fn delete(state: Users, uid: Uuid, user_id: String) -> AppResult<()> {
                 .await;
             crate::image_store::remove_unreferenced_image_paths(&state.images, &removed_images)
                 .await;
-            if let Err(error) = state.webhooks.reload().await {
-                tracing::warn!(%error, "Failed to reload webhook cache after user deletion");
-            }
             state
                 .accounts
                 .emit_user_change(UserWebhookKind::Deleted, uid, name);

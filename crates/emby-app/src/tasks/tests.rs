@@ -619,3 +619,66 @@ async fn lost_schedule_commit_ack_wakes_scheduler_without_a_deadline() -> anyhow
     scheduler.await;
     Ok(())
 }
+
+pub(crate) fn timed_schedule() -> emby_db::repo::tasks::TaskSchedule {
+    let triggers =
+        serde_json::json!([{"Type":"IntervalTrigger","IntervalTicks":10,"MaxRuntimeTicks":20}]);
+    let stored = serde_json::json!({"due_micros":0,"trigger_index":0,"triggers":triggers});
+    emby_db::repo::tasks::TaskSchedule {
+        task: super::ScheduledTaskRow {
+            id: "timed".into(),
+            key: "TimedTask".into(),
+            name: "Timed task".into(),
+            description: None,
+            category: None,
+            state: "Idle".into(),
+            current_progress: None,
+            last_execution_result: None,
+            triggers,
+            is_hidden: false,
+            started_at: None,
+            next_run_at: Some(chrono::DateTime::UNIX_EPOCH),
+        },
+        stored: Some(stored.to_string()),
+    }
+}
+
+#[test]
+fn restore_and_startup_detect_damage_and_identical_save_recomputes_the_deadline()
+-> anyhow::Result<()> {
+    use super::triggers::{needs_reschedule, next_occurrence};
+    let mut schedule = timed_schedule();
+    let body = schedule.task.triggers.clone();
+    super::validate_restored_schedule(&schedule)?;
+    assert!(!needs_reschedule(&schedule, &body));
+    for damaged in [
+        "bad".to_owned(),
+        serde_json::json!({"due_micros":1,"trigger_index":0,"triggers":body}).to_string(),
+        serde_json::json!({"due_micros":0,"trigger_index":1,"triggers":body}).to_string(),
+        serde_json::json!({"due_micros":0,"trigger_index":0,"triggers":[]}).to_string(),
+    ] {
+        schedule.stored = Some(damaged);
+        assert!(super::validate_restored_schedule(&schedule).is_err());
+        assert!(schedule.validate_occurrence().is_err());
+        assert!(needs_reschedule(&schedule, &body));
+        let next = next_occurrence(&body, chrono::DateTime::UNIX_EPOCH)
+            .map_err(anyhow::Error::msg)?
+            .context("missing replacement")?;
+        assert_eq!(next.trigger_index, Some(0));
+        assert_eq!(next.due_at.timestamp_micros(), 1);
+    }
+    schedule.stored = None;
+    assert!(!needs_reschedule(&schedule, &body));
+    super::validate_restored_schedule(&schedule).map_err(Into::into)
+}
+
+#[test]
+fn consumed_occurrence_without_a_deadline_is_valid_only_while_active() -> anyhow::Result<()> {
+    let mut schedule = timed_schedule();
+    schedule.task.next_run_at = None;
+    assert!(super::validate_restored_schedule(&schedule).is_err());
+    schedule.task.state = "Running".into();
+    schedule.task.started_at = Some(chrono::DateTime::UNIX_EPOCH);
+    super::validate_restored_schedule(&schedule)?;
+    Ok(())
+}

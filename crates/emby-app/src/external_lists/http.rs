@@ -99,6 +99,48 @@ pub(super) fn validate_resolved_addrs(
     Ok(validated)
 }
 
+fn dns_failure(error: std::io::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    use std::io::ErrorKind;
+    // getaddrinfo may erase the EAI code. Never infer retryability from localized text.
+    #[cfg(target_os = "linux")]
+    let temporary_gai = matches!(
+        error.raw_os_error(),
+        Some(libc::EAI_AGAIN | libc::EAI_MEMORY)
+    );
+    #[cfg(not(target_os = "linux"))]
+    let temporary_gai = false;
+    if temporary_gai
+        || matches!(
+            error.kind(),
+            ErrorKind::TimedOut
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+                | ErrorKind::ConnectionReset
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::OutOfMemory
+        )
+    {
+        Box::new(TransientExternalListDnsError(error.to_string()))
+    } else {
+        Box::new(DisallowedExternalListAddressError(format!(
+            "外部榜单主机解析失败: {error}"
+        )))
+    }
+}
+
+pub(super) fn transient_provider_message(message: &str) -> bool {
+    matches!(
+        message.trim().to_ascii_lowercase().as_str(),
+        "rate limit exceeded"
+            | "too many requests"
+            | "temporarily unavailable"
+            | "service temporarily unavailable"
+            | "server busy"
+            | "source unavailable"
+    )
+}
+
 pub(super) async fn resolve_and_validate_host(
     host: &str,
 ) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
@@ -119,10 +161,7 @@ pub(super) async fn resolve_and_validate_host(
     }
     let resolved = tokio::net::lookup_host((bare_host, 0))
         .await
-        .map_err(|err| {
-            Box::new(TransientExternalListDnsError(err.to_string()))
-                as Box<dyn std::error::Error + Send + Sync>
-        })?;
+        .map_err(dns_failure)?;
     validate_resolved_addrs(resolved)
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)
 }
@@ -525,5 +564,43 @@ pub(crate) async fn read_response_text_limited(
         Err(SyncStepError::Cancelled) => Err(AppError::ServiceUnavailable(
             "Response read cancelled".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn only_explicit_temporary_dns_errors_are_retried() {
+        for kind in [
+            ErrorKind::InvalidInput,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(dns_failure(kind.into()).is::<DisallowedExternalListAddressError>());
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+        ] {
+            assert!(dns_failure(kind.into()).is::<TransientExternalListDnsError>());
+        }
+        #[cfg(target_os = "linux")]
+        for code in [libc::EAI_AGAIN, libc::EAI_MEMORY] {
+            assert!(
+                dns_failure(std::io::Error::from_raw_os_error(code))
+                    .is::<TransientExternalListDnsError>()
+            );
+        }
+        #[cfg(target_os = "linux")]
+        for code in [libc::EAI_NONAME, libc::EAI_FAIL, libc::EAI_SERVICE] {
+            assert!(
+                dns_failure(std::io::Error::from_raw_os_error(code))
+                    .is::<DisallowedExternalListAddressError>()
+            );
+        }
     }
 }

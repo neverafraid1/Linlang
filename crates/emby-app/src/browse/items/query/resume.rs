@@ -1,6 +1,6 @@
 use super::*;
 
-const RESUME_MAX_LIMIT: i64 = 1_000;
+use emby_catalog::feeds::{RESUME_MAX_LIMIT, resume_limit};
 
 pub async fn get_resume_items(
     state: Browse,
@@ -10,10 +10,7 @@ pub async fn get_resume_items(
 ) -> AppResult<Value> {
     let user_id = authorized_item_path_user_id(&auth, &user_id_str)?;
     let start = q.start_index.unwrap_or(0).max(0);
-    let take = q
-        .limit
-        .unwrap_or(RESUME_MAX_LIMIT)
-        .clamp(0, RESUME_MAX_LIMIT);
+    let take = resume_limit(q.limit.unwrap_or(RESUME_MAX_LIMIT));
     let parent_id = parse_optional_parent_id(q.parent_id.as_deref())?;
     let mut include_types: Vec<String> = csv_values(q.include_item_types.as_deref())
         .into_iter()
@@ -26,7 +23,12 @@ pub async fn get_resume_items(
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let (effective_library_ids, effective_parent_id, scoped_entity_ids) =
         match emby_catalog::virtual_libraries::resolve_virtual_library_scope(
-            &state.db, parent_id, &access, user_id, None,
+            &state.db,
+            parent_id,
+            &access,
+            user_id,
+            None,
+            state.search_sort_flags().await.enable_pinyin_sort,
         )
         .await?
         {

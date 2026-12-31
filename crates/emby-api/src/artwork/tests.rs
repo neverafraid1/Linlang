@@ -1630,9 +1630,7 @@ async fn serve_image_rejects_unknown_image_type_and_negative_index_before_db() {
             &state,
             AccessPrincipal::AnonymousImage,
             false,
-            "123",
-            image_type,
-            index,
+            ("123", image_type, index),
             ImageQuery::default(),
             &HeaderMap::new(),
             true,
@@ -1924,7 +1922,11 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
 
     let root = tempfile::tempdir().unwrap();
     let img_v1 = Arc::new(test_jpeg(120, 80));
-    let img_v2 = Arc::new(test_jpeg(160, 80));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(160, 80)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let img_v2 = Arc::new(png.into_inner());
     let img_other = Arc::new(test_jpeg(100, 100));
     let fetch_count = Arc::new(AtomicUsize::new(0));
     let version = Arc::new(AtomicUsize::new(1));
@@ -1957,12 +1959,12 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
                             entered.notify_one();
                             release.notified().await;
                         }
-                        let body = if version.load(Ordering::SeqCst) == 1 {
-                            (*img_v1).clone()
+                        let (mime, body) = if version.load(Ordering::SeqCst) == 1 {
+                            ("image/jpeg", (*img_v1).clone())
                         } else {
-                            (*img_v2).clone()
+                            ("image/png", (*img_v2).clone())
                         };
-                        (StatusCode::OK, [(header::CONTENT_TYPE, "image/jpeg")], body)
+                        (StatusCode::OK, [(header::CONTENT_TYPE, mime)], body)
                     }
                 }
             }),
@@ -2017,7 +2019,13 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         };
         tokio::spawn(async move {
             serve_external_artwork_url(
-                &state, principal, shared_url, &q, &headers, true, policy, now,
+                &state,
+                principal,
+                shared_url,
+                &q,
+                &headers,
+                true,
+                (policy, now),
             )
             .await
         })
@@ -2025,27 +2033,28 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
     timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
-    let req2 = {
-        let state = state.clone();
-        let headers = HeaderMap::new();
-        let q = ImageQuery {
-            max_width: Some(60),
-            ..Default::default()
-        };
-        tokio::spawn(async move {
-            serve_external_artwork_url(
-                &state, principal, shared_url, &q, &headers, true, policy, now,
-            )
-            .await
-        })
+    let headers = HeaderMap::new();
+    let q = ImageQuery {
+        max_width: Some(60),
+        ..Default::default()
     };
-    // Yield once so req2 enters the download lock wait before releasing req1.
-    tokio::task::yield_now().await;
+    let req2 = serve_external_artwork_url(
+        &state,
+        principal,
+        shared_url,
+        &q,
+        &headers,
+        true,
+        (policy, now),
+    );
+    tokio::pin!(req2);
+    // URL validation and the hot lookup are synchronous. The first suspension
+    // registers this waiter on the keyed mutex held by the paused fetch.
+    assert!(futures_util::poll!(req2.as_mut()).is_pending());
     release.notify_one();
 
     let (resp1, resp2) = tokio::join!(req1, req2);
     let resp1 = resp1.unwrap();
-    let resp2 = resp2.unwrap();
     assert_eq!(
         fetch_count.load(Ordering::SeqCst),
         1,
@@ -2078,12 +2087,34 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         &q_resize,
         &cond_headers,
         true,
-        policy,
-        now,
+        (policy, now),
     )
     .await;
     assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+
+    // Pause two readers after lookup, one before open and one with a live FD.
+    use emby_app::artwork::remote::{ExternalArtworkFetchOutcome, ExternalArtworkSource};
+    let ExternalArtworkFetchOutcome::Ready(ExternalArtworkSource::File(old)) = state
+        .images
+        .remote
+        .load_or_fetch_external_artwork_with_policy(root.path(), shared_url, policy, now)
+        .await
+        .unwrap()
+    else {
+        panic!("missing cached original")
+    };
+    let original = serve_external_artwork_url(
+        &state,
+        principal,
+        shared_url,
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+        true,
+        (policy, now),
+    )
+    .await;
+    assert_eq!(original.headers()[header::CONTENT_TYPE], old.mime);
 
     // 3. TTL expiry re-fetches updated bytes and rotates ETag.
     version.store(2, Ordering::SeqCst);
@@ -2095,8 +2126,7 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         &q_resize,
         &cond_headers,
         true,
-        policy,
-        after_ttl,
+        (policy, after_ttl),
     )
     .await;
     assert_eq!(refreshed.status(), StatusCode::OK);
@@ -2110,6 +2140,44 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         (60, 30)
     );
 
+    let original_bytes = axum::body::to_bytes(original.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(original_bytes.as_ref(), img_v1.as_slice());
+    match tokio::fs::read(&old.path).await {
+        Ok(old_bytes) => assert_eq!(&old_bytes, img_v1.as_ref()),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+    }
+
+    // A new variant must never reopen the replacement PNG with the JPEG tag.
+    let stale = serve_local_image_file(
+        &state,
+        principal,
+        &old.path,
+        &old.content_tag,
+        old.mime,
+        true,
+        &ImageQuery {
+            max_width: Some(48),
+            ..Default::default()
+        },
+        &HeaderMap::new(),
+    )
+    .await;
+    match stale {
+        LocalImageOutcome::Missing => {}
+        LocalImageOutcome::Served(response) => {
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                image::load_from_memory(&body).unwrap().dimensions(),
+                (48, 32)
+            );
+        }
+        LocalImageOutcome::Unavailable(error) => panic!("{error}"),
+    }
+
     // 4. SVG/non-raster upstream payload is rejected with 400 and never cached.
     let svg_resp = serve_external_artwork_url(
         &state,
@@ -2118,8 +2186,7 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         &ImageQuery::default(),
         &HeaderMap::new(),
         true,
-        policy,
-        after_ttl,
+        (policy, after_ttl),
     )
     .await;
     assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
@@ -2132,8 +2199,7 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         &ImageQuery::default(),
         &HeaderMap::new(),
         true,
-        policy,
-        after_ttl,
+        (policy, after_ttl),
     )
     .await;
     assert_eq!(ssrf_resp.status(), StatusCode::BAD_REQUEST);
@@ -2150,8 +2216,7 @@ async fn external_virtual_artwork_cache_dedups_scales_rotates_etag_and_bounds_di
         &ImageQuery::default(),
         &HeaderMap::new(),
         true,
-        tight_policy,
-        now,
+        (tight_policy, now),
     )
     .await;
     assert_eq!(other_resp.status(), StatusCode::OK);

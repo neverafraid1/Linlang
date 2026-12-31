@@ -746,16 +746,16 @@ pub async fn find_genre_by_name(pool: &PgPool, name: &str) -> DbResult<Option<Ge
     Ok(row.map(Into::into))
 }
 
-pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<String>> {
+pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<(i64, String)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     TaxonomyItems::find()
         .select_only()
-        .column(GenreCol::Name)
+        .columns([GenreCol::Id, GenreCol::Name])
         .filter(GenreCol::ItemType.eq("Genre"))
         .filter(col_eq_any(GenreCol::Id, ids.to_vec()))
-        .into_tuple::<String>()
+        .into_tuple::<(i64, String)>()
         .all(&orm_db(pool))
         .await
         .map_err(orm_err)

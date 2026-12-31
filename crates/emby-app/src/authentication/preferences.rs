@@ -91,13 +91,37 @@ fn validate_display_preferences_db(prefs: &DisplayPreferences) -> DbResult<()> {
     Ok(())
 }
 
+fn decode_stored_preferences(value: &Value) -> DbResult<DisplayPreferences> {
+    if !value.is_object() {
+        return Err(DbError::InternalError(
+            "Invalid stored display preferences".into(),
+        ));
+    }
+    let stored = DisplayPreferences::deserialize(value).map_err(|err| {
+        DbError::InternalError(format!("Invalid stored display preferences: {err}"))
+    })?;
+    validate_display_preferences_db(&stored)?;
+    Ok(stored)
+}
+
 fn validate_display_preferences_subtree(display_prefs: &Map<String, Value>) -> DbResult<()> {
     let mut total_client_records = 0usize;
-    for clients_val in display_prefs.values() {
+    for (id, clients_val) in display_prefs {
         let clients = clients_val.as_object().ok_or_else(|| {
             DbError::InternalError("Invalid display preferences by client".into())
         })?;
         total_client_records = total_client_records.saturating_add(clients.len());
+        validate_key_lengths_db(id, "")?;
+        let mut names = std::collections::HashSet::new();
+        for (client, stored) in clients {
+            if !names.insert(client.to_ascii_lowercase()) {
+                return Err(DbError::InternalError(
+                    "Ambiguous display preference keys".into(),
+                ));
+            }
+            validate_key_lengths_db(id, client)?;
+            decode_stored_preferences(stored)?;
+        }
     }
     if display_prefs.len() > MAX_DISPLAY_PREF_RECORDS
         || total_client_records > MAX_DISPLAY_PREF_RECORDS
@@ -135,14 +159,7 @@ fn lookup(clients: Option<&Value>, client: &str) -> DbResult<(String, DisplayPre
                     "Ambiguous display preference keys".into(),
                 ));
             }
-            if !value.is_object() {
-                return Err(DbError::InternalError(
-                    "Invalid stored display preferences".into(),
-                ));
-            }
-            let stored = DisplayPreferences::deserialize(value).map_err(|err| {
-                DbError::InternalError(format!("Invalid stored display preferences: {err}"))
-            })?;
+            let stored = decode_stored_preferences(value)?;
             return Ok((key.clone(), stored));
         }
     }
@@ -169,6 +186,9 @@ fn apply_display_preferences_edit(
         None => None,
     };
     let record = storage_id(id, client);
+    if let Some(section) = existing_section {
+        validate_display_preferences_subtree(section)?;
+    }
     let existing_clients = existing_section.and_then(|prefs| prefs.get(record));
     let (key, mut prefs) = lookup(existing_clients, client)?;
     edit(&mut prefs);
@@ -201,6 +221,7 @@ impl Accounts {
                 false => Err(AppError::NotFound(format!("User {uid} not found"))),
             };
         };
+        validate_key_lengths_db(id, client)?;
         let clients =
             users::configuration_entry(&self.db, uid, "DisplayPreferences", storage_id(id, client))
                 .await?;
@@ -230,6 +251,23 @@ impl Accounts {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oversized_stored_value_blocks_reads_and_edits_before_the_closure_runs() {
+        let clients = json!({"web": {"CustomPrefs": {"x": "x".repeat(4097)}}});
+        assert!(lookup(Some(&clients), "web").is_err());
+        let mut config = json!({"DisplayPreferences": {"home": clients}});
+        let original = config.clone();
+        for id in ["home", "sibling"] {
+            assert!(
+                apply_display_preferences_edit(&mut config, id, "web", |_| {
+                    panic!("invalid persisted preferences reached the edit")
+                })
+                .is_err()
+            );
+            assert_eq!(config, original);
+        }
+    }
 
     #[test]
     fn display_clients_have_one_unambiguous_owner() -> DbResult<()> {

@@ -317,6 +317,8 @@ pub async fn playlist_detail_item(
 
 pub struct FolderQuery<'a> {
     pub owner_user_id: Uuid,
+    pub authorized_versions: Option<&'a [i64]>,
+    pub name_filter: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
     pub start_index: i64,
     pub limit: Option<i64>,
     pub requested_ids: &'a [i64],
@@ -335,6 +337,8 @@ pub async fn folders(
 ) -> DbResult<(Vec<playlists::PlaylistFolder>, i32)> {
     let FolderQuery {
         owner_user_id,
+        authorized_versions,
+        name_filter,
         start_index,
         limit,
         requested_ids,
@@ -353,46 +357,45 @@ pub async fn folders(
         enable_pinyin_sort,
     } = flags;
     let search_term = search_term.map(str::trim).filter(|term| !term.is_empty());
-    let mut rows = playlists::get_by_user(
-        pool,
-        owner_user_id,
-        restrict_to_requested_ids.then_some(requested_ids),
-        excluded_tokens,
-    )
-    .await?;
-    if let Some(term) = search_term {
-        if enable_chinese_search {
-            rows.retain(|row| emby_core::chinese::matches_chinese_search(&[Some(&row.name)], term));
-        } else {
-            let term = term.to_lowercase();
-            rows.retain(|row| row.name.to_lowercase().contains(&term));
-        }
-    }
+    let scope = playlists::FolderScope {
+        user_id: owner_user_id,
+        requested: restrict_to_requested_ids.then_some(requested_ids),
+        excluded: excluded_tokens,
+        authorized_versions,
+    };
     let sort = emby_db::repo::items::SortSpec::parse(sort_by, sort_order);
-    use emby_db::repo::SortKey;
-    // Sort once, after filtering. A stable final ID keeps equal titles on
-    // separate pages even if PostgreSQL returns the rows in a different order.
-    rows.sort_by_cached_key(|row| {
-        let name = if enable_pinyin_sort {
-            emby_core::chinese::pinyin_sort_key(&row.name, None)
-        } else {
-            row.name.to_lowercase()
-        };
-        let date = match sort.primary_key() {
-            SortKey::DateCreated => Some(row.created_at),
-            SortKey::DateModified => Some(row.date_modified),
-            _ => None,
-        };
-        (date, name, row.id)
-    });
-    if sort.primary_direction.is_descending() {
-        rows.reverse();
-    }
-    let total = i32::try_from(rows.len()).unwrap_or(i32::MAX);
-    let start = start_index.max(0) as usize;
-    let take = limit.unwrap_or(i64::MAX).max(0) as usize;
-    let items = rows.into_iter().skip(start).take(take).collect();
-    Ok((items, total))
+    // The schema has no pinyin column. Compute the exact application keys only
+    // when needed, then let PostgreSQL do the final ordering, count and paging.
+    let needs_sort_key = enable_pinyin_sort && limit.is_none_or(|n| n > 0);
+    let keys = if search_term.is_some() || name_filter.is_some() || needs_sort_key {
+        let labels = playlists::folder_names(pool, &scope).await?;
+        let term_lower = search_term.map(str::to_lowercase);
+        let keys = labels
+            .into_iter()
+            .filter(|name| {
+                name_filter.is_none_or(|test| test(name))
+                    && match (search_term, &term_lower) {
+                        (Some(term), _) if enable_chinese_search => {
+                            emby_core::chinese::matches_chinese_search(&[Some(name)], term)
+                        }
+                        (_, Some(term)) => name.to_lowercase().contains(term),
+                        _ => true,
+                    }
+            })
+            .map(|name| {
+                let key = if needs_sort_key {
+                    emby_core::chinese::pinyin_sort_key(&name, None)
+                } else {
+                    name.to_lowercase()
+                };
+                (name, Value::String(key))
+            })
+            .collect();
+        Some(keys)
+    } else {
+        None
+    };
+    playlists::folder_page(pool, &scope, keys, &sort, start_index, limit).await
 }
 
 #[cfg(test)]

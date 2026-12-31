@@ -961,6 +961,18 @@ fn merge_existing_enriched_metadata_preserves_localized_trakt_fields_and_reenric
     // Pre-migration NULL provenance row remains None so TMDB will enrich it.
     assert_eq!(same_lang[1].enriched_language, None);
 
+    let mut partial = existing.clone();
+    partial[0].enriched_language = None;
+    let mut updated = make_trakt_incoming();
+    updated[0].title = "Updated".into();
+    updated[0].overview = Some("New upstream description".into());
+    merge_existing_enriched_metadata(&mut updated, &partial, "zh-CN");
+    assert_eq!(updated[0].title, "Updated");
+    assert_eq!(
+        updated[0].overview.as_deref(),
+        Some("New upstream description")
+    );
+
     // 2. Language switched zh-CN -> en-US: does not overwrite incoming English
     //    with stale Chinese text and clears enriched_language to trigger re-enrich.
     let mut switched = make_trakt_incoming();
@@ -1009,7 +1021,7 @@ fn merge_existing_enriched_metadata_preserves_localized_trakt_fields_and_reenric
     assert_eq!(target.community_rating, Some(8.6));
 }
 
-fn make_enrichment_items(count: usize) -> Vec<UpsertExternalListItem> {
+pub(super) fn make_enrichment_items(count: usize) -> Vec<UpsertExternalListItem> {
     (1..=count)
         .map(|i| UpsertExternalListItem {
             position: i as i32,
@@ -1084,22 +1096,27 @@ async fn tmdb_enrichment_trips_circuit_breaker_immediately_on_401() {
     .await;
     let http = test_proxy_http_snapshot(addr);
     let mut items = make_enrichment_items(12);
+    let mut progress = EnrichmentProgress::new(&items, [0; 32], "zh-CN", &[]);
     let ran = enrich_missing_mdblist_items(
         &admin,
         &http,
-        1,
+        EnrichmentRequest {
+            list_id: 1,
+            tmdb_api_key: "bad_key",
+            tmdb_api_base_override: Some("http://api.themoviedb.org"),
+            language: "zh-CN",
+            secrets: &["bad_key"],
+        },
         &HashMap::new(),
-        "bad_key",
-        Some("http://api.themoviedb.org"),
-        "zh-CN",
-        &["bad_key"],
         &mut items,
+        &mut progress,
         None,
     )
     .await
     .unwrap();
     server.abort();
     assert!(ran);
+    assert!(progress.permanent);
     assert!(
         hits.load(Ordering::SeqCst) <= TMDB_ENRICH_CONCURRENCY,
         "401 must trip circuit breaker immediately, got {} hits",
@@ -1120,16 +1137,20 @@ async fn tmdb_enrichment_trips_circuit_breaker_after_consecutive_503s() {
     .await;
     let http = test_proxy_http_snapshot(addr);
     let mut items = make_enrichment_items(16);
+    let mut progress = EnrichmentProgress::new(&items, [0; 32], "zh-CN", &[]);
     enrich_missing_mdblist_items(
         &admin,
         &http,
-        10,
+        EnrichmentRequest {
+            list_id: 10,
+            tmdb_api_key: "ok_key",
+            tmdb_api_base_override: Some("http://api.themoviedb.org"),
+            language: "zh-CN",
+            secrets: &["ok_key"],
+        },
         &HashMap::new(),
-        "ok_key",
-        Some("http://api.themoviedb.org"),
-        "zh-CN",
-        &["ok_key"],
         &mut items,
+        &mut progress,
         None,
     )
     .await
@@ -1180,22 +1201,27 @@ async fn tmdb_enrichment_tolerates_single_item_404_and_enriches_remaining_items(
     });
     let http = test_proxy_http_snapshot(addr);
     let mut items = make_enrichment_items(4);
+    let mut progress = EnrichmentProgress::new(&items, [0; 32], "zh-CN", &[]);
     enrich_missing_mdblist_items(
         &admin,
         &http,
-        2,
+        EnrichmentRequest {
+            list_id: 2,
+            tmdb_api_key: "ok_key",
+            tmdb_api_base_override: Some("http://api.themoviedb.org"),
+            language: "zh-CN",
+            secrets: &["ok_key"],
+        },
         &HashMap::new(),
-        "ok_key",
-        Some("http://api.themoviedb.org"),
-        "zh-CN",
-        &["ok_key"],
         &mut items,
+        &mut progress,
         None,
     )
     .await
     .unwrap();
     server.abort();
     assert_eq!(items[0].enriched_language, None);
+    assert_eq!(progress.misses.len(), 1);
     for item in &items[1..] {
         assert_eq!(item.title, "中文片名");
         assert_eq!(item.enriched_language.as_deref(), Some("zh-CN"));
@@ -1227,16 +1253,20 @@ async fn tmdb_enrichment_cancels_in_flight_request_cooperatively() {
         arrived.notified().await;
         let _ = cancel_tx.send(true);
     });
+    let mut progress = EnrichmentProgress::new(&items, [0; 32], "zh-CN", &[]);
     let res = enrich_missing_mdblist_items(
         &admin,
         &http,
-        3,
+        EnrichmentRequest {
+            list_id: 3,
+            tmdb_api_key: "ok_key",
+            tmdb_api_base_override: Some("http://api.themoviedb.org"),
+            language: "zh-CN",
+            secrets: &["ok_key"],
+        },
         &HashMap::new(),
-        "ok_key",
-        Some("http://api.themoviedb.org"),
-        "zh-CN",
-        &["ok_key"],
         &mut items,
+        &mut progress,
         Some(&cancel_rx),
     )
     .await;

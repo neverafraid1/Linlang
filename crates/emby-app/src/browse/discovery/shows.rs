@@ -56,6 +56,7 @@ pub async fn get_next_up(
                 &access,
                 user_id,
                 Some(vec!["series".into()]),
+                state.search_sort_flags().await.enable_pinyin_sort,
             )
             .await?
             {
@@ -205,6 +206,7 @@ async fn load_virtual_episode_page(
                 access,
                 user_id,
                 Some(vec!["series".into()]),
+                state.search_sort_flags().await.enable_pinyin_sort,
             )
             .await?
             {

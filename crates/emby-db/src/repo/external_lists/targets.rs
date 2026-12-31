@@ -102,11 +102,12 @@ enum Action<'a> {
 pub enum SyncChange<'a> {
     Fetched {
         items: &'a [UpsertExternalListItem],
+        misses: &'a [[u8; 32]],
         matched: i32,
         versions: Option<&'a [i64]>,
         at: DateTime<Utc>,
     },
-    Failed(&'a str),
+    Failed(&'a str, Option<[u8; 32]>),
 }
 
 #[derive(Default)]
@@ -428,7 +429,7 @@ fn validate_target(
             delete_target: false,
         }
         | Action::Sync {
-            change: SyncChange::Failed(_),
+            change: SyncChange::Failed(..),
             ..
         } => return Ok(()),
         _ => {}
@@ -478,9 +479,7 @@ async fn edit_on(
         }
         _ => return Err(DbError::Conflict("Invalid external list target".into())),
     };
-    let source_changed = input.provider != existing.provider
-        || input.source_url != existing.source_url
-        || input.source_list_id != existing.source_list_id;
+    let source_changed = input.source_changed(existing);
     update_and_reset_on(
         tx,
         existing,
@@ -499,6 +498,7 @@ async fn delete_on(
     collection_id: Option<i64>,
     delete_target: bool,
 ) -> DbResult<DeletedExternalList> {
+    recovery::reset_list(tx, id).await?;
     ExternalLists::delete_by_id(id)
         .exec(tx)
         .await
@@ -539,8 +539,14 @@ async fn sync_on(
     let mut patch = external_lists::ActiveModel::default();
     match change {
         SyncChange::Fetched {
-            items, matched, at, ..
+            items,
+            matched,
+            at,
+            misses,
+            ..
         } => {
+            recovery::write_failure(tx, id, None).await?;
+            recovery::write_misses(tx, id, misses).await?;
             replace_items_on(tx, id, items).await?;
             patch.last_synced_at = Set(Some(at.into()));
             patch.last_sync_status = Set("ok".into());
@@ -549,7 +555,8 @@ async fn sync_on(
                 .map_err(|_| DbError::ValidationError("Too many list entries".into()))?);
             patch.matched_entries = Set(matched);
         }
-        SyncChange::Failed(error) => {
+        SyncChange::Failed(error, fingerprint) => {
+            recovery::write_failure(tx, id, fingerprint).await?;
             // A failed fetch neither changes membership nor advances the last
             // successful sync. The locked snapshot already contains this error.
             if current.last_sync_status == "error" && current.last_error.as_deref() == Some(error) {

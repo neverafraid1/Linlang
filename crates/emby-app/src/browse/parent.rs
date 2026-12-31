@@ -321,6 +321,7 @@ pub(crate) async fn resolve_box_set_parent_scope(
             &access,
             viewer_user_id,
             None,
+            state.search_sort_flags().await.enable_pinyin_sort,
         )
         .await?
         {

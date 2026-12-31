@@ -49,10 +49,11 @@ pub async fn get_user_views(
 
     let include_hidden = q.include_hidden == Some(true);
     let (libs, _, _) = ordered_user_view_libraries(&state, user_id, include_hidden, true).await?;
-    let items: Vec<_> = libs
+    let mut items: Vec<_> = libs
         .iter()
         .map(|lib| library_view_item(&state.server_id, lib, true, true))
         .collect();
+    crate::cover_generator::filter_library_tags(&state.db, user_id, &mut items).await?;
     let total = items.len() as i32;
     Ok(json!({
         "Items": items,
@@ -438,8 +439,13 @@ pub async fn get_home_sections(
         &["videoplayback", "markplayed"],
     ));
 
-    for lib in libs.iter().filter(|lib| !lib.is_boxsets()) {
-        let parent_item = library_view_item(&state.server_id, lib, true, true);
+    let displayed: Vec<_> = libs.iter().filter(|lib| !lib.is_boxsets()).collect();
+    let mut parents: Vec<_> = displayed
+        .iter()
+        .map(|lib| library_view_item(&state.server_id, lib, true, true))
+        .collect();
+    crate::cover_generator::filter_library_tags(&state.db, user_id, &mut parents).await?;
+    for (lib, parent_item) in displayed.into_iter().zip(parents) {
         let mut section = home_section_base(
             home_section_id(&format!("latestmedia:{}", lib.id)),
             format!("最新{}", lib.name),
@@ -502,6 +508,7 @@ pub struct SuggestionsQuery {
 }
 
 struct VirtualResumeContext<'a> {
+    enable_pinyin_sort: bool,
     user_id: Uuid,
     access: &'a UserAccessContext,
     allowed_set: HashSet<i64>,
@@ -540,39 +547,48 @@ async fn resolve_single_virtual_resume_scope(
     if already_covered {
         return Ok(None);
     }
-    let (mut effective_libs, playable_ids) =
-        match virtual_scope_for_library(pool, &vlib, &vcfg, ctx.access, ctx.user_id, None).await? {
-            ResolvedVirtualScope::UnboundedRule {
-                mut effective_library_ids,
-                query,
-                ..
-            } => {
-                effective_library_ids.retain(|id| ctx.allowed_set.contains(id));
-                let playable = query
-                    .expand_resumable_playable_entity_ids(
-                        pool,
-                        ctx.user_id,
-                        &effective_library_ids,
-                        ctx.access.visibility_policy(),
-                    )
-                    .await?;
-                (effective_library_ids, playable)
-            }
-            ResolvedVirtualScope::Materialized(mut scope) => {
-                scope
-                    .effective_library_ids
-                    .retain(|id| ctx.allowed_set.contains(id));
-                let playable = emby_db::repo::items::expand_playable_scope_entity_ids(
+    let (mut effective_libs, playable_ids) = match virtual_scope_for_library(
+        pool,
+        &vlib,
+        &vcfg,
+        ctx.access,
+        ctx.user_id,
+        None,
+        ctx.enable_pinyin_sort,
+    )
+    .await?
+    {
+        ResolvedVirtualScope::UnboundedRule {
+            mut effective_library_ids,
+            query,
+            ..
+        } => {
+            effective_library_ids.retain(|id| ctx.allowed_set.contains(id));
+            let playable = query
+                .expand_resumable_playable_entity_ids(
                     pool,
-                    &scope.matched_entity_ids,
-                    &scope.effective_library_ids,
+                    ctx.user_id,
+                    &effective_library_ids,
                     ctx.access.visibility_policy(),
                 )
                 .await?;
-                (scope.effective_library_ids, playable)
-            }
-            ResolvedVirtualScope::Empty | ResolvedVirtualScope::Physical => return Ok(None),
-        };
+            (effective_library_ids, playable)
+        }
+        ResolvedVirtualScope::Materialized(mut scope) => {
+            scope
+                .effective_library_ids
+                .retain(|id| ctx.allowed_set.contains(id));
+            let playable = emby_db::repo::items::expand_playable_scope_entity_ids(
+                pool,
+                &scope.matched_entity_ids,
+                &scope.effective_library_ids,
+                ctx.access.visibility_policy(),
+            )
+            .await?;
+            (scope.effective_library_ids, playable)
+        }
+        ResolvedVirtualScope::Empty | ResolvedVirtualScope::Physical => return Ok(None),
+    };
     effective_libs.retain(|id| ctx.allowed_set.contains(id));
     if effective_libs.is_empty() || playable_ids.is_empty() {
         return Ok(None);
@@ -586,6 +602,7 @@ async fn collect_virtual_resume_scope(
     access: &UserAccessContext,
     displayed_physical: &[i64],
     displayed_virtual: &[i64],
+    enable_pinyin_sort: bool,
 ) -> AppResult<(Vec<i64>, Vec<i64>)> {
     use emby_catalog::virtual_libraries::visible_physical_library_sources;
 
@@ -595,6 +612,7 @@ async fn collect_virtual_resume_scope(
         .iter()
         .all(|(id, _)| displayed_physical_set.contains(id));
     let ctx = VirtualResumeContext {
+        enable_pinyin_sort,
         user_id,
         access,
         allowed_set: access.visible_library_ids.iter().copied().collect(),
@@ -667,17 +685,15 @@ async fn merge_physical_and_virtual_resume_scope(
     Ok((!combined_entities.is_empty()).then_some((combined_libs, combined_entities)))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn home_resume_rows(
-    pool: &emby_db::PgPool,
+    state: &Browse,
     user_id: Uuid,
     access: &UserAccessContext,
     displayed_libs: &[LibraryView],
-    start: i64,
-    limit: i64,
-    enable_total_record_count: Option<bool>,
+    q: &SectionItemsQuery,
     fields: emby_db::repo::items::MediaItemFields,
 ) -> AppResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
+    let pool = &state.db;
     let non_boxset_ids: Vec<i64> = displayed_libs
         .iter()
         .filter(|lib| !lib.is_boxsets())
@@ -708,6 +724,7 @@ async fn home_resume_rows(
             access,
             &displayed_physical,
             &displayed_virtual,
+            state.search_sort_flags().await.enable_pinyin_sort,
         )
         .await?;
         if extra_virtual_libs.is_empty() || virtual_playable_ids.is_empty() {
@@ -743,9 +760,9 @@ async fn home_resume_rows(
             parent_id: None,
             scoped_entity_ids: scoped_entity_ids.as_deref(),
             include_types: None,
-            start,
-            limit,
-            enable_total_record_count,
+            start: q.start_index.unwrap_or(0).max(0),
+            limit: emby_catalog::feeds::resume_limit(q.limit.unwrap_or(16)),
+            enable_total_record_count: q.enable_total_record_count,
             fields,
         },
     )
@@ -801,6 +818,7 @@ pub async fn get_section_items(
                 )
             })
             .collect::<Vec<_>>();
+        crate::cover_generator::filter_library_tags(pool, user_id, &mut items).await?;
         apply_image_options_to_values(&mut items, q.enable_images, types, q.image_type_limit);
         return Ok(page(items, libs.len() as i32));
     }
@@ -816,13 +834,11 @@ pub async fn get_section_items(
     };
     if section_id.eq_ignore_ascii_case(&home_section_id("resume")) {
         let (rows, total) = home_resume_rows(
-            pool,
+            &state,
             user_id,
             &access,
             &libs,
-            start,
-            limit,
-            q.enable_total_record_count,
+            &q,
             options.media_fields(None),
         )
         .await?;
@@ -870,6 +886,7 @@ pub async fn get_section_items(
         }
         let query = if let Some(vcfg) = virtual_config {
             let mut query = ItemQuery {
+                enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
                 user_id: Some(user_id),
                 start_index: start,
                 limit: Some(limit),
@@ -897,6 +914,7 @@ pub async fn get_section_items(
                 "DateCreated"
             };
             let mut query = ItemQuery {
+                enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
                 library_id: Some(lib.id),
                 item_types: Some(item_types),
                 sort_by: Some(sort_by.into()),
@@ -956,6 +974,7 @@ pub async fn get_user_suggestions(
     };
     let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
+        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
         force_empty,
         user_id: Some(user_id),
         item_type,

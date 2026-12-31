@@ -263,6 +263,7 @@ async fn root_folder_items(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
+    crate::cover_generator::filter_library_tags(&state.db, visibility_user_id, &mut items).await?;
     Ok((items, total as i32))
 }
 
@@ -275,6 +276,7 @@ async fn rule_library_child_query(
     visible_sources: &[(i64, String)],
 ) -> AppResult<ItemQuery> {
     let mut query = ItemQuery {
+        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
         user_id: Some(visibility_user_id),
         limit: Some(0),
         ..Default::default()

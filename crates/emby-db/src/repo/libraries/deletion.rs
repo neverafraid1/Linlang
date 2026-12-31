@@ -108,13 +108,24 @@ pub(super) async fn check_scope(
     Ok(())
 }
 
+impl LibraryRow {
+    pub fn require_current_virtual_source(&self, current: Option<&Self>) -> DbResult<()> {
+        if self.kind != "virtual" || self.external_list_id.is_some() || current != Some(self) {
+            return Err(DbError::Conflict(
+                "虚拟媒体库已被并发修改，请刷新后重试".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub async fn delete_checked(
     pool: &PgPool,
     id: i64,
     scope: LibraryDeleteScope,
 ) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let removed = delete_checked_on(&tx, id, scope).await?;
+    let removed = delete_checked_on(&tx, id, scope, None).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(removed)
 }
@@ -123,10 +134,13 @@ pub(in crate::repo) async fn delete_checked_on(
     tx: &DatabaseTransaction,
     id: i64,
     scope: LibraryDeleteScope,
+    expected: Option<&LibraryRow>,
 ) -> DbResult<Vec<String>> {
-    let row = lock_library(tx, id)
-        .await?
-        .ok_or_else(|| DbError::NotFound(format!("Library {id} not found")))?;
+    let locked = lock_library(tx, id).await?;
+    if let Some(expected) = expected {
+        expected.require_current_virtual_source(locked.as_ref())?;
+    }
+    let row = locked.ok_or_else(|| DbError::NotFound(format!("Library {id} not found")))?;
     check_scope(tx, &row, scope).await?;
     delete_rows(tx, id).await
 }
@@ -258,6 +272,39 @@ mod tests {
             let mut row = target();
             row.options[SYSTEM_BOXSETS_OPTION_KEY] = marker;
             assert!(virtual_policy(&row).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    #[test]
+    fn conversion_requires_the_same_complete_source() {
+        let expected = LibraryRow {
+            kind: "virtual".into(),
+            external_list_id: None,
+            id: 4,
+            name: "A".into(),
+            r#type: "movies".into(),
+            paths: serde_json::json!([]),
+            options: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            last_scan_at: None,
+        };
+        assert!(
+            expected
+                .require_current_virtual_source(Some(&expected))
+                .is_ok()
+        );
+        let mut edited = expected.clone();
+        edited.options = serde_json::json!({"MaxItems": 12});
+        for current in [None, Some(&edited)] {
+            assert!(matches!(
+                expected.require_current_virtual_source(current),
+                Err(DbError::Conflict(_))
+            ));
         }
     }
 }

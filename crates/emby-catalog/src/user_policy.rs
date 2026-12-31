@@ -52,7 +52,8 @@ pub fn enable_remote_access(policy: &Value) -> DbResult<bool> {
 /// present security/access field with `null`, an invalid type, an out-of-range
 /// value, blank tag/device entry, or unparseable member returns a validation
 /// error instead of silently falling back to an unrestricted default.
-/// Unknown Emby/client compatibility keys are preserved/ignored on read.
+/// Compatibility keys may be ignored. Unsupported visibility grants are
+/// rejected so clients cannot mistake them for effective restrictions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedUserPolicy {
     pub is_administrator: bool,
@@ -234,6 +235,16 @@ impl ParsedUserPolicy {
                 "Invalid user policy: expected JSON object".into(),
             ));
         };
+        for (unsupported, supported) in [
+            ("AllowedTags", "BlockedTags with IsTagBlockingModeInclusive"),
+            ("EnabledVirtualLibraries", "EnabledFolders"),
+        ] {
+            if obj.contains_key(unsupported) {
+                return Err(DbError::ValidationError(format!(
+                    "Unsupported user policy field {unsupported}. Use {supported}"
+                )));
+            }
+        }
         let is_administrator = parse_optional_bool(obj, "IsAdministrator", false)?;
         let is_disabled = parse_optional_bool(obj, "IsDisabled", false)?;
         let is_hidden = parse_optional_bool(obj, "IsHidden", false)?;
@@ -419,6 +430,23 @@ pub fn effective_user_policy(policy: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_visibility_grants_fail_closed() -> DbResult<()> {
+        let mut raw = default_user_policy();
+        ParsedUserPolicy::parse(&raw)?;
+        for key in ["AllowedTags", "EnabledVirtualLibraries"] {
+            for value in [Value::Null, json!([]), json!(["kids"])] {
+                raw[key] = value;
+                assert!(matches!(
+                    ParsedUserPolicy::parse(&raw),
+                    Err(DbError::ValidationError(message)) if message.contains(key)
+                ));
+            }
+            raw = default_user_policy();
+        }
+        Ok(())
+    }
 
     #[test]
     fn stream_limit_rejects_malformed_numbers() {

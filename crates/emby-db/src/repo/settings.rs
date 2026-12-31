@@ -174,6 +174,11 @@ pub async fn apply_batch(pool: &PgPool, updates: &[(&str, Option<&str>)]) -> DbR
     apply_batch_on(&orm_db(pool), updates).await
 }
 
+/// Include a settings patch in a larger, caller-owned transaction.
+pub async fn apply_batch_tx(tx: &DbTransaction, updates: &[(&str, Option<&str>)]) -> DbResult<()> {
+    apply_batch_on(tx.conn(), updates).await
+}
+
 async fn apply_batch_on(
     db: &impl ConnectionTrait,
     updates: &[(&str, Option<&str>)],

@@ -451,10 +451,18 @@ impl LibraryScan {
             library_id: self.lib.id,
             library_type: &self.lib.r#type,
         }];
+        let enable_pinyin_sort = self
+            .state
+            .runtime_config
+            .read()
+            .await
+            .enhancements
+            .enable_pinyin_sort;
         if let Err(error) = crate::smart_collections::refresh_smart_collections_for_libraries(
             &self.state.jobs,
             &self.state.db,
             &self.state.media_cache,
+            enable_pinyin_sort,
             &affected,
             self.cancel_rx.as_ref(),
         )

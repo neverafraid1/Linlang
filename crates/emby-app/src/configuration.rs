@@ -531,6 +531,17 @@ fn same_network(old: &ClientNetworkConfig, next: &ClientNetworkConfig) -> bool {
     old.is_behind_proxy == next.is_behind_proxy && networks(old) == networks(next)
 }
 
+fn changed_credential(updates: &[(&str, Option<&str>)], key: &str, previous: Option<&str>) -> bool {
+    fn normalize(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|token| !token.is_empty())
+    }
+    updates
+        .iter()
+        .rev()
+        .find(|(name, _)| *name == key)
+        .is_some_and(|(_, next)| normalize(*next) != normalize(previous))
+}
+
 /// Both Emby configuration endpoints commit the same encoding preferences.
 /// Keep all live changes behind the successful batch write.
 async fn commit_configuration(
@@ -604,28 +615,40 @@ async fn persist_configuration(
     updates: &[(&str, Option<&str>)],
     track_preferences: Option<&Value>,
 ) -> AppResult<Option<PlaybackTrackPreferences>> {
-    let pool = &state.db;
-    let tracks = if let Some(request) = track_preferences.filter(|value| !value.is_null()) {
-        let saved = emby_db::repo::settings::apply_batch_with_edit(
-            pool,
-            updates,
-            PLAYBACK_TRACK_PREFERENCES_SETTING_KEY,
-            |stored| {
-                let prefs = PlaybackTrackPreferences::updated(stored, request)?;
-                let encoded = serde_json::to_string(&prefs).map_err(|error| {
-                    AppError::InternalError(format!(
-                        "Failed to serialize PlaybackTrackPreferences: {error}"
-                    ))
-                })?;
-                Ok::<_, AppError>((Some(encoded), prefs))
-            },
+    use emby_db::repo::{external_lists::recovery, settings};
+
+    let (proxy_changed, tmdb_changed) = {
+        let rt = state.runtime_config.read().await;
+        (
+            changed_credential(updates, "http_proxy", rt.http_proxy.as_deref()),
+            changed_credential(updates, "tmdb_api_key", rt.tmdb_api_key.as_deref()),
         )
-        .await?;
-        Some(saved)
+    };
+    let request = track_preferences.filter(|value| !value.is_null());
+    if request.is_none() && !proxy_changed && !tmdb_changed {
+        settings::apply_batch(&state.db, updates).await?;
+        return Ok(None);
+    }
+    let tx = emby_db::begin_tx(&state.db).await?;
+    let tracks = if let Some(request) = request {
+        let key = PLAYBACK_TRACK_PREFERENCES_SETTING_KEY;
+        let stored = settings::get_locked_tx(&tx, key).await?;
+        let prefs = PlaybackTrackPreferences::updated(stored.as_deref(), request)?;
+        let encoded = serde_json::to_string(&prefs).map_err(|error| {
+            AppError::InternalError(format!(
+                "Failed to serialize PlaybackTrackPreferences: {error}"
+            ))
+        })?;
+        settings::set_tx(&tx, key, &encoded).await?;
+        Some(prefs)
     } else {
-        emby_db::repo::settings::apply_batch(pool, updates).await?;
         None
     };
+    settings::apply_batch_tx(&tx, updates).await?;
+    if proxy_changed || tmdb_changed {
+        recovery::reset_for_configuration(&tx, proxy_changed).await?;
+    }
+    tx.commit().await?;
     Ok(tracks)
 }
 
@@ -1060,40 +1083,7 @@ impl Configuration {
             .run_owned(async move {
                 let _config_guard = state.runtime_config.lock_updates().await;
 
-                let (prev_proxy, prev_tmdb_key) = {
-                    let rt = state.runtime_config.read().await;
-                    (
-                        rt.http_proxy
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .map(str::to_owned),
-                        rt.tmdb_api_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|v| !v.is_empty())
-                            .map(str::to_owned),
-                    )
-                };
                 let staged = stage_configuration_updates(&state, &body)?;
-                let staged_norm = |key: &str| {
-                    staged
-                        .db_updates
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| *k == key)
-                        .map(|(_, value)| {
-                            value
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|v| !v.is_empty())
-                                .map(str::to_owned)
-                        })
-                };
-                let proxy_changed =
-                    staged_norm("http_proxy").is_some_and(|next| next != prev_proxy);
-                let tmdb_changed =
-                    staged_norm("tmdb_api_key").is_some_and(|next| next != prev_tmdb_key);
                 let batch_refs: Vec<(&str, Option<&str>)> = staged
                     .db_updates
                     .iter()
@@ -1106,34 +1096,6 @@ impl Configuration {
                     body.get("PlaybackTrackPreferences"),
                 )
                 .await?;
-                if proxy_changed {
-                    crate::external_lists::clear_permanent_failure_records_for_providers(None);
-                    if let Err(error) =
-                        emby_db::repo::external_lists::clear_permanent_sync_errors(&state.db, None)
-                            .await
-                    {
-                        tracing::warn!(
-                            %error,
-                            "Failed to clear external list permanent sync errors after proxy update"
-                        );
-                    }
-                } else if tmdb_changed {
-                    const TMDB_PROVIDERS: &[&str] = &["tmdb_list"];
-                    crate::external_lists::clear_permanent_failure_records_for_providers(Some(
-                        TMDB_PROVIDERS,
-                    ));
-                    if let Err(error) = emby_db::repo::external_lists::clear_permanent_sync_errors(
-                        &state.db,
-                        Some(TMDB_PROVIDERS),
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            %error,
-                            "Failed to clear TMDB external list permanent sync errors after key update"
-                        );
-                    }
-                }
                 if staged.branding_updated {
                     state.branding.invalidate();
                 }
@@ -1410,6 +1372,16 @@ mod tests {
         settings.clear();
         settings.insert("hardware_acceleration".into(), "unsupported".into());
         assert!(resolved_hardware_acceleration_setting(&settings).is_err());
+    }
+
+    #[test]
+    fn credential_changes_require_a_different_effective_value() {
+        let updates = [("http_proxy", Some(" old ")), ("tmdb_api_key", Some("  "))];
+        assert!(!changed_credential(&updates, "http_proxy", Some("old")));
+        assert!(!changed_credential(&updates, "tmdb_api_key", None));
+        assert!(!changed_credential(&[], "tmdb_api_key", Some("old")));
+        assert!(changed_credential(&updates, "tmdb_api_key", Some("old")));
+        assert!(changed_credential(&updates, "http_proxy", Some("other")));
     }
 
     #[test]

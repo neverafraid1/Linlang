@@ -1,9 +1,13 @@
 //! Resolve cover candidates within the same catalog scope as the source.
 mod audience;
 mod boxsets;
-use crate::virtual_libraries::{apply_rules, physical_library_ids};
+mod verification;
+use crate::virtual_libraries::{
+    build_virtual_library_rules, physical_library_matches_collection_type,
+    virtual_library_allowed_types,
+};
 pub use audience::CoverAudience;
-use audience::{CoverScope, Recipients, recipients};
+use audience::{CoverScope, Policies, Recipients, recipients};
 use boxsets::collect_boxsets_library_candidates;
 use emby_core::virtual_library::{VirtualLibraryConfig, VirtualLibraryMode};
 use emby_db::repo::{
@@ -11,12 +15,14 @@ use emby_db::repo::{
     items, libraries,
 };
 use emby_db::{
-    DbResult, PgPool,
-    models::LibraryRow,
+    DbResult, DbTransaction, PgPool,
+    models::{CollectionRow, ExternalListRow, LibraryRow},
     repo::items::{CoverCandidate, ItemQuery, query_cover_artwork},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+pub use verification::{CoverTargets, allowed_contributors_tx, permits_contributors_tx};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverSelectionMode {
@@ -34,7 +40,7 @@ const MAX_BOXSET_SAMPLE_COLLECTIONS: usize = 30;
 pub enum CoverSource<'a> {
     Physical(&'a LibraryRow),
     Virtual(&'a LibraryRow, &'a VirtualLibraryConfig),
-    Collection(i64),
+    Collection(&'a CollectionRow),
 }
 
 pub fn candidate_batch_size(limit: usize) -> usize {
@@ -52,77 +58,98 @@ enum Members {
     Physical,
     Boxsets,
     Collection(i64),
-    Rule(Box<ItemQuery>),
-    // Unbounded watched_filter != Any with 2+ viewers: verify only the small
-    // contributor slice per viewer in SQL without materializing the library.
-    MultiRule(Vec<ItemQuery>),
-    // Capped / taste / pinned virtual library pool: sort full pool by selection
-    // mode before truncating to `limit`.
-    Pool(Vec<(i64, i64)>),
+    Rules(Vec<ItemQuery>),
     // External chart slots. A missing chart rank is still a `None` slot.
     Ranked(Vec<Option<(i64, i64)>>),
 }
 
 impl CoverSource<'_> {
-    pub async fn plan(self, pool: &PgPool, audience: CoverAudience) -> DbResult<CoverPlan> {
-        let (sources, members) = match self {
-            Self::Physical(library) if libraries::is_boxsets_library(library) => {
-                let sources = libraries::physical_sources(pool, None, None)
-                    .await?
-                    .into_iter()
-                    .filter_map(|(id, ty)| (!ty.eq_ignore_ascii_case("boxsets")).then_some(id))
+    fn sources(self, physical: &[(i64, String)], list: Option<&ExternalListRow>) -> Vec<i64> {
+        let (explicit, automatic) = match self {
+            Self::Physical(lib) if libraries::is_boxsets_library(lib) => {
+                return physical
+                    .iter()
+                    .filter_map(|(id, ty)| (!ty.eq_ignore_ascii_case("boxsets")).then_some(*id))
                     .collect();
-                (sources, Members::Boxsets)
             }
-            Self::Physical(library) => (vec![library.id], Members::Physical),
-            Self::Collection(id) => {
-                let list =
-                    emby_db::repo::external_lists::get_by_target_collection_id(pool, id).await?;
-                let selected = list
-                    .as_ref()
-                    .and_then(|list| list.source_library_ids.as_deref());
-                (
-                    physical_library_ids(pool, selected, None, None).await?,
-                    Members::Collection(id),
-                )
-            }
-            Self::Virtual(library, config) if config.mode == VirtualLibraryMode::ExternalList => {
-                let Some(list) = crate::charts::resolve_external_list_for_library(
-                    pool,
-                    library.id,
-                    config.external_list_id,
-                )
-                .await?
-                else {
-                    return Ok(CoverPlan {
-                        scope: CoverScope::new(Vec::new()),
-                        members: Members::Ranked(Vec::new()),
-                    });
-                };
-                let ids =
-                    physical_library_ids(pool, list.source_library_ids.as_deref(), None, None)
-                        .await?;
-                let resolved = recipients(pool, self, ids, audience).await?;
-                let ranks = external_chart_members(pool, &list, &resolved).await?;
-                return Ok(CoverPlan {
-                    scope: resolved.common,
-                    members: Members::Ranked(ranks),
-                });
-            }
-            Self::Virtual(library, config) => {
-                let selected = (!config.source_library_ids.is_empty())
-                    .then_some(config.source_library_ids.as_slice());
-                let ids = physical_library_ids(pool, selected, None, Some(&library.r#type)).await?;
-                let audience = recipients(pool, self, ids, audience).await?;
-                let members = rule_members(pool, library, config, &audience).await?;
-                return Ok(CoverPlan {
-                    scope: audience.common,
-                    members,
-                });
+            Self::Physical(lib) => return vec![lib.id],
+            Self::Virtual(lib, config) if config.mode != VirtualLibraryMode::ExternalList => (
+                (!config.source_library_ids.is_empty())
+                    .then_some(config.source_library_ids.as_slice()),
+                Some(lib.r#type.as_str()),
+            ),
+            Self::Virtual(_, _) | Self::Collection(_) => {
+                (list.and_then(|row| row.source_library_ids.as_deref()), None)
             }
         };
-        let scope = recipients(pool, self, sources, audience).await?.common;
-        Ok(CoverPlan { scope, members })
+        physical
+            .iter()
+            .filter(|(id, ty)| {
+                explicit.map_or_else(
+                    || {
+                        automatic
+                            .is_none_or(|kind| physical_library_matches_collection_type(ty, kind))
+                    },
+                    |ids| ids.contains(id),
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    fn members(self, audience: &Recipients) -> Members {
+        match self {
+            Self::Physical(lib) if libraries::is_boxsets_library(lib) => Members::Boxsets,
+            Self::Physical(_) => Members::Physical,
+            Self::Collection(collection) => Members::Collection(collection.id),
+            Self::Virtual(_, config) if config.mode == VirtualLibraryMode::ExternalList => {
+                Members::Ranked(Vec::new())
+            }
+            Self::Virtual(lib, config) => rule_members(lib, config, audience),
+        }
+    }
+
+    /// Generation uses the chart projector directly. No transaction is held
+    /// during ranking, filesystem reads or rendering.
+    pub async fn plan(self, pool: &PgPool, audience: CoverAudience) -> DbResult<CoverPlan> {
+        let (owner, list) = match self {
+            Self::Collection(row) => (
+                row.user_id,
+                emby_db::repo::external_lists::get_by_target_collection_id(pool, row.id).await?,
+            ),
+            Self::Virtual(lib, config) if config.mode == VirtualLibraryMode::ExternalList => (
+                None,
+                crate::charts::resolve_external_list_for_library(
+                    pool,
+                    lib.id,
+                    config.external_list_id,
+                )
+                .await?,
+            ),
+            _ => (None, None),
+        };
+        let tx = DbTransaction::begin_repeatable_read_read_only(pool).await?;
+        let policies = Policies::load(&tx, audience, owner.into_iter().collect()).await?;
+        let physical = match self {
+            Self::Physical(lib) if !libraries::is_boxsets_library(lib) => Vec::new(),
+            _ => libraries::physical_sources_tx(&tx, None, None).await?,
+        };
+        let ids = self.sources(&physical, list.as_ref());
+        let resolved = recipients(&tx, self, ids, &policies).await?;
+        let mut members = self.members(&resolved);
+        if let Self::Virtual(_, config) = self {
+            verification::load_tastes(&tx, [(&mut members, config)]).await?;
+        }
+        tx.commit().await?;
+        if let Some(list) = list
+            && (matches!(self, Self::Virtual(..)) || list.uses_dynamic_projection())
+        {
+            members = Members::Ranked(external_chart_members(pool, &list, &resolved).await?);
+        }
+        Ok(CoverPlan {
+            scope: resolved.common,
+            members,
+        })
     }
 }
 
@@ -174,138 +201,108 @@ async fn external_chart_members(
     Ok(slots)
 }
 
-async fn rule_query(
-    pool: &PgPool,
+fn rule_query(
     library: &LibraryRow,
     config: &VirtualLibraryConfig,
     scope: &CoverScope,
     user_id: Option<uuid::Uuid>,
-) -> DbResult<ItemQuery> {
+) -> ItemQuery {
+    use emby_core::virtual_library::VirtualWatchedFilter;
+    let (rule_is_played, rule_is_favorite) = match config.watched_filter {
+        VirtualWatchedFilter::Any => (None, None),
+        VirtualWatchedFilter::Unplayed => (Some(false), None),
+        VirtualWatchedFilter::Played => (Some(true), None),
+        VirtualWatchedFilter::Favorite => (None, Some(true)),
+    };
+    let now = chrono::Utc::now();
+    let types = virtual_library_allowed_types(&library.r#type);
+    let single = (types.len() == 1).then(|| types[0].clone());
+    let rule = items::VirtualLibraryQuery {
+        rule_is_played,
+        rule_is_favorite,
+        deterministic_random_seed: config.random_seed_bucket(library.id, now),
+        pool_item_types: Some(types.clone()),
+        has_explicit_client_sort: false,
+        ..build_virtual_library_rules(config, now)
+    };
     let mut query = ItemQuery {
         skip_total_count: true,
+        collapse_media_versions: true,
         user_id,
+        item_types: single.is_none().then_some(types),
+        item_type: single,
+        virtual_rule: Some(rule),
+        sort_by: Some(config.default_sort_by.clone()),
+        sort_order: Some(config.default_sort_order.clone()),
         ..Default::default()
     };
     scope.apply(&mut query);
-    apply_rules(
-        pool,
-        library.id,
-        &library.r#type,
-        config,
-        scope.sources.clone(),
-        user_id,
-        &mut query,
-        false,
-    )
-    .await?;
-    Ok(query)
+    query
 }
 
-async fn rule_members(
-    pool: &PgPool,
+fn has_child_dependent_predicates(query: &ItemQuery) -> bool {
+    query.can_include_type("Series")
+        && query.virtual_rule.as_ref().is_some_and(|rule| {
+            rule.min_video_width.is_some()
+                || rule.hdr_mode.is_some()
+                || rule.min_runtime_ticks.is_some()
+                || rule.max_runtime_ticks.is_some()
+        })
+}
+
+fn rule_members(
     library: &LibraryRow,
     config: &VirtualLibraryConfig,
     audience: &Recipients,
-) -> DbResult<Members> {
-    use emby_core::virtual_library::VirtualWatchedFilter;
-    if audience.common.sources.is_empty() {
-        return Ok(Members::Pool(Vec::new()));
+) -> Members {
+    let query = rule_query(library, config, &audience.common, None);
+    // Entity-local predicates distribute over the combined policy. Episode
+    // existence, averages, watch state and ranked caps must intersect parents.
+    let per_viewer = config.max_items.is_some()
+        || config.watched_filter != emby_core::virtual_library::VirtualWatchedFilter::Any
+        || (audience.viewers.len() > 1 && has_child_dependent_predicates(&query));
+    if !per_viewer || audience.viewers.is_empty() {
+        return Members::Rules(vec![query]);
     }
-    let query = rule_query(pool, library, config, &audience.common, None).await?;
-    let is_unbounded_pure = query
-        .virtual_rule
-        .as_ref()
-        .is_some_and(items::VirtualLibraryQuery::is_unbounded_pure_rule);
-    if is_unbounded_pure {
-        if config.watched_filter == VirtualWatchedFilter::Any || audience.viewers.is_empty() {
-            return Ok(Members::Rule(Box::new(query)));
-        }
-        if let [(uid, scope)] = audience.viewers.as_slice() {
-            let single = rule_query(pool, library, config, scope, Some(*uid)).await?;
-            return Ok(Members::Rule(Box::new(single)));
-        }
-        let mut per_viewer = Vec::with_capacity(audience.viewers.len());
-        for (uid, scope) in &audience.viewers {
-            per_viewer.push(rule_query(pool, library, config, scope, Some(*uid)).await?);
-        }
-        return Ok(Members::MultiRule(per_viewer));
-    }
-    // Apply caps, taste and watched state in each actual viewer's pool
-    // before intersecting. A requested pin must never reshape a capped pool.
-    let mut viewers = audience.viewers.iter();
-    let first = match viewers.next() {
-        Some((uid, scope)) => rule_query(pool, library, config, scope, Some(*uid)).await?,
-        None => query,
-    };
-    let mut pairs = items::query_matching_targets(pool, &first).await?;
-    for (uid, scope) in viewers {
-        if pairs.is_empty() {
-            break;
-        }
-        let query = rule_query(pool, library, config, scope, Some(*uid)).await?;
-        let allowed: HashSet<_> = items::query_matching_targets(pool, &query)
-            .await?
-            .into_iter()
-            .map(|(entity, _)| entity)
-            .collect();
-        pairs.retain(|(entity, _)| allowed.contains(entity));
-    }
-    Ok(Members::Pool(pairs))
+    Members::Rules(
+        audience
+            .viewers
+            .iter()
+            .map(|(uid, scope)| rule_query(library, config, scope, Some(*uid)))
+            .collect(),
+    )
 }
 
 impl CoverPlan {
-    async fn eligible(&self, pool: &PgPool, ids: &[i64]) -> DbResult<HashSet<i64>> {
-        if ids.is_empty() {
-            return Ok(HashSet::new());
-        }
+    fn check(&self, target: i64, ids: &[i64]) -> collections::CoverCheck<'_> {
         let mut requested = ids.to_vec();
         let membership = match &self.members {
             Members::Physical => CoverMembership::Physical,
             Members::Boxsets => CoverMembership::PublicCollections,
             Members::Collection(id) => CoverMembership::Collection(*id),
-            Members::Rule(query) => CoverMembership::VirtualRule(query),
-            Members::MultiRule(queries) => {
-                let db_scope = self.scope.as_db_scope();
-                for query in queries {
-                    if requested.is_empty() {
-                        break;
-                    }
-                    requested = collections::eligible_cover_entities(
-                        pool,
-                        &requested,
-                        &db_scope,
-                        CoverMembership::VirtualRule(query),
-                    )
-                    .await?;
-                }
-                return Ok(requested.into_iter().collect());
-            }
-            Members::Pool(pairs) => {
-                let members: HashSet<_> = pairs.iter().map(|&(entity, _)| entity).collect();
-                requested.retain(|id| members.contains(id));
-                CoverMembership::Ranked
-            }
+            Members::Rules(queries) => CoverMembership::VirtualRules(queries),
             Members::Ranked(slots) => {
-                let members: HashSet<_> =
-                    slots.iter().flatten().map(|&(entity, _)| entity).collect();
+                let members: HashSet<_> = slots.iter().flatten().map(|&(id, _)| id).collect();
                 requested.retain(|id| members.contains(id));
                 CoverMembership::Ranked
             }
         };
-        Ok(collections::eligible_cover_entities(
-            pool,
-            &requested,
-            &self.scope.as_db_scope(),
+        collections::CoverCheck {
+            target,
+            ids: requested,
+            scope: self.scope.as_db_scope(),
             membership,
-        )
-        .await?
-        .into_iter()
-        .collect())
+        }
     }
 
-    pub async fn permits_contributors(&self, pool: &PgPool, ids: &[i64]) -> DbResult<bool> {
-        let allowed = self.eligible(pool, ids).await?;
-        Ok(ids.iter().all(|id| allowed.contains(id)))
+    async fn eligible(&self, pool: &PgPool, ids: &[i64]) -> DbResult<HashSet<i64>> {
+        let check = self.check(0, ids);
+        Ok(
+            collections::eligible_cover_entities(pool, &check.ids, &check.scope, check.membership)
+                .await?
+                .into_iter()
+                .collect(),
+        )
     }
 
     pub async fn resolve_pinned_entities(
@@ -374,13 +371,25 @@ impl CoverPlan {
                 ids.retain(|id| allowed.contains(id));
                 ids
             }
-            Members::MultiRule(queries) => {
-                self.multi_rule_candidates(pool, queries, mode, &excluded_set(), limit)
-                    .await?
-            }
-            Members::Pool(pairs) => {
-                self.pool_candidates(pool, pairs, mode, &excluded_set(), limit)
-                    .await?
+            Members::Rules(queries) => {
+                let order = if mode == CoverSelectionMode::RecentlyAdded {
+                    CoverOrder::DateCreated
+                } else {
+                    CoverOrder::Rating
+                };
+                let mut page = collections::ranked_rule_cover_entities(
+                    pool,
+                    queries,
+                    &self.scope.as_db_scope(),
+                    excluded,
+                    order,
+                    offset,
+                    limit + 1,
+                )
+                .await?;
+                let more = page.len() > limit;
+                page.truncate(limit);
+                return Ok((page.into_iter().map(Some).collect(), more));
             }
             Members::Ranked(slots) => {
                 let ids = self
@@ -388,65 +397,9 @@ impl CoverPlan {
                     .await?;
                 return Ok((ids, false));
             }
-            Members::Physical | Members::Rule(_) => {
-                self.library_candidates(pool, mode, excluded, limit).await?
-            }
+            Members::Physical => self.library_candidates(pool, mode, excluded, limit).await?,
         };
         Ok((candidates.into_iter().map(Some).collect(), false))
-    }
-
-    async fn pool_candidates(
-        &self,
-        pool: &PgPool,
-        pairs: &[(i64, i64)],
-        mode: CoverSelectionMode,
-        excluded: &HashSet<i64>,
-        limit: usize,
-    ) -> DbResult<Vec<i64>> {
-        let ids: Vec<_> = pairs.iter().map(|&(entity, _)| entity).collect();
-        let allowed = self.eligible(pool, &ids).await?;
-        let versions: Vec<_> = pairs
-            .iter()
-            .filter(|(entity, version)| allowed.contains(entity) && !excluded.contains(version))
-            .map(|&(_, version)| version)
-            .collect();
-        // Sort the full intersected pool by `mode` before truncating so higher-
-        // rated or newer entries past index `limit` are never discarded.
-        let mut ordered = order_hydrated_versions(pool, &versions, mode).await?;
-        ordered.retain(|id| allowed.contains(id));
-        ordered.truncate(limit);
-        Ok(ordered)
-    }
-
-    async fn multi_rule_candidates(
-        &self,
-        pool: &PgPool,
-        queries: &[ItemQuery],
-        mode: CoverSelectionMode,
-        excluded: &HashSet<i64>,
-        limit: usize,
-    ) -> DbResult<Vec<i64>> {
-        let Some((first, rest)) = queries.split_first() else {
-            return Ok(Vec::new());
-        };
-        let (sort_by, sort_order) = sql_sort_for_selection_mode(mode);
-        let mut first_query = first.clone();
-        first_query.sort_by = Some(sort_by.into());
-        first_query.sort_order = Some(sort_order.into());
-        let mut pairs = items::query_matching_targets(pool, &first_query).await?;
-        for query in rest {
-            if pairs.is_empty() {
-                break;
-            }
-            let allowed: HashSet<_> = items::query_matching_targets(pool, query)
-                .await?
-                .into_iter()
-                .map(|(entity, _)| entity)
-                .collect();
-            pairs.retain(|(entity, _)| allowed.contains(entity));
-        }
-        self.pool_candidates(pool, &pairs, mode, excluded, limit)
-            .await
     }
 
     async fn ranked_candidates(
@@ -493,25 +446,20 @@ impl CoverPlan {
         excluded: &[i64],
         limit: usize,
     ) -> DbResult<Vec<i64>> {
-        let mut query = if let Members::Rule(rule) = &self.members {
-            rule.as_ref().clone()
-        } else {
-            let mut query = ItemQuery {
-                item_types: Some(vec!["Movie".into(), "Series".into()]),
-                collapse_media_versions: true,
-                skip_total_count: true,
-                ..Default::default()
-            };
-            self.scope.apply(&mut query);
-            query
+        let mut query = ItemQuery {
+            item_types: Some(vec!["Movie".into(), "Series".into()]),
+            collapse_media_versions: true,
+            skip_total_count: true,
+            ..Default::default()
         };
+        self.scope.apply(&mut query);
         let (sort_by, sort_order) = sql_sort_for_selection_mode(mode);
         query.sort_by = Some(sort_by.into());
         query.sort_order = Some(sort_order.into());
         query.exclude_ids = (!excluded.is_empty()).then(|| excluded.to_vec());
         query.limit = Some(limit as i64);
         let mut rows = query_cover_artwork(pool, &query).await?;
-        if rows.is_empty() && matches!(self.members, Members::Physical) {
+        if rows.is_empty() {
             query.item_types = Some(vec!["Video".into(), "MusicVideo".into()]);
             query.start_index = 0;
             rows = query_cover_artwork(pool, &query).await?;

@@ -18,6 +18,16 @@ use crate::spec::{CoverAspectRatio, CoverFontScale, CoverTemplate};
 pub struct DecodedPoster {
     pub image: DynamicImage,
     pub is_backdrop: bool,
+    pub used: std::cell::Cell<bool>,
+}
+
+impl DecodedPoster {
+    // Selection (e.g. searching for a portrait) only reads is_backdrop.
+    // Record a contribution when a drawing or palette operation reads pixels.
+    pub fn pixels(&self) -> &DynamicImage {
+        self.used.set(true);
+        &self.image
+    }
 }
 
 pub struct TemplateRenderContext<'a> {
@@ -71,7 +81,7 @@ fn render_diagonal_collage_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderCo
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (1385.0, 520.0),
         880.0,
     );
@@ -131,7 +141,7 @@ fn render_diagonal_collage_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderCon
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (520.0, 470.0),
         740.0,
     );
@@ -196,7 +206,7 @@ fn render_layered_fan_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderContext
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (1385.0, 530.0),
         840.0,
     );
@@ -270,7 +280,7 @@ fn render_layered_fan_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContext<
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (500.0, 510.0),
         660.0,
     );
@@ -402,7 +412,7 @@ fn draw_hero_backdrop_landscape_surface(
 
     let backdrop = ctx.posters.iter().find(|p| p.is_backdrop);
     let has_backdrop = if let Some(hero) = backdrop {
-        if let Some(resized) = resize_cover_pixmap(&hero.image, w, h, (0.5, 0.35)) {
+        if let Some(resized) = resize_cover_pixmap(hero.pixels(), w, h, (0.5, 0.35)) {
             canvas.draw_pixmap(
                 0,
                 0,
@@ -416,7 +426,7 @@ fn draw_hero_backdrop_landscape_surface(
         true
     } else if let Some(portrait_first) = ctx.posters.first() {
         // Portrait-only fallback: lush blurred full-bleed color backdrop instead of cropped face zoom.
-        draw_blurred_cover_backdrop(canvas, &portrait_first.image, 14, 0.78);
+        draw_blurred_cover_backdrop(canvas, portrait_first.pixels(), 14, 0.78);
         apply_hero_color_glaze(canvas, ctx.palette, w as f32, h as f32);
         false
     } else {
@@ -469,14 +479,14 @@ fn draw_floating_hero_card_landscape(
     }
 
     let floating_source = if !has_backdrop {
-        Some(&ctx.posters[0].image)
+        Some(ctx.posters[0].pixels())
     } else if ctx.posters.len() >= 2 {
         Some(
-            &ctx.posters
+            ctx.posters
                 .iter()
                 .find(|p| !p.is_backdrop)
                 .unwrap_or(&ctx.posters[1])
-                .image,
+                .pixels(),
         )
     } else {
         None
@@ -529,7 +539,7 @@ fn render_hero_backdrop_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContex
         .or_else(|| ctx.posters.first());
 
     if let Some(hero) = chosen
-        && let Some(resized) = resize_cover_pixmap(&hero.image, w, h, (0.5, 0.35))
+        && let Some(resized) = resize_cover_pixmap(hero.pixels(), w, h, (0.5, 0.35))
     {
         canvas.draw_pixmap(
             0,
@@ -603,7 +613,7 @@ fn render_grid_collage_landscape(canvas: &mut Pixmap, ctx: &TemplateRenderContex
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (1380.0, 540.0),
         860.0,
     );
@@ -644,7 +654,7 @@ fn render_grid_collage_portrait(canvas: &mut Pixmap, ctx: &TemplateRenderContext
     fill_poster_aura_backdrop_refs(
         canvas,
         ctx.palette,
-        ctx.posters.iter().map(|p| &p.image),
+        ctx.posters.iter().map(DecodedPoster::pixels),
         (500.0, 480.0),
         760.0,
     );
@@ -706,7 +716,7 @@ fn draw_tilted_grid(canvas: &mut Pixmap, posters: &[DecodedPoster], spec: &Tilte
         .take(unique_count)
         .filter_map(|p| {
             build_rounded_card(
-                &p.image,
+                p.pixels(),
                 spec.card_w,
                 spec.card_h,
                 spec.radius,
@@ -809,14 +819,14 @@ fn draw_fan_showcase(
     // Tier 1: Outer perspective wings when >= 4 posters exist.
     if posters.len() >= 4 {
         let right_outer = if posters.len() >= 5 {
-            &posters[4].image
+            posters[4].pixels()
         } else {
-            &posters[2].image
+            posters[2].pixels()
         };
         draw_fan_wing_pair(
             canvas,
             &FanWingPairSpec {
-                left_img: &posters[3].image,
+                left_img: posters[3].pixels(),
                 right_img: right_outer,
                 left_center: spec.outer_left_center,
                 right_center: spec.outer_right_center,
@@ -833,9 +843,9 @@ fn draw_fan_showcase(
 
     // Tier 2: Inner flanking wings (graceful fallback for 1..=3 posters).
     let (inner_left, inner_right, inner_opacity) = match posters.len() {
-        1 => (&posters[0].image, &posters[0].image, 0.42_f32),
-        2 => (&posters[1].image, &posters[1].image, spec.inner_opacity),
-        _ => (&posters[1].image, &posters[2].image, spec.inner_opacity),
+        1 => (posters[0].pixels(), posters[0].pixels(), 0.42_f32),
+        2 => (posters[1].pixels(), posters[1].pixels(), spec.inner_opacity),
+        _ => (posters[1].pixels(), posters[2].pixels(), spec.inner_opacity),
     };
     draw_fan_wing_pair(
         canvas,
@@ -864,7 +874,7 @@ fn draw_fan_showcase(
     );
     let hero_shadow_ref = hero_shadow.as_ref().map(|(pm, pad)| (pm, *pad));
     if let Some(hero_card) = build_rounded_card(
-        &posters[0].image,
+        posters[0].pixels(),
         spec.hero_size.0,
         spec.hero_size.1,
         spec.hero_radius,
@@ -1094,7 +1104,7 @@ fn draw_bento_mosaic_landscape(
     let hero_shadow = build_card_shadow(436, 654, 24.0, 28, 185);
 
     for slot in slots {
-        let src = &posters[slot.poster_idx % posters.len()].image;
+        let src = posters[slot.poster_idx % posters.len()].pixels();
         let Some(card) = build_rounded_card(src, slot.w, slot.h, slot.radius, slot.border_alpha)
         else {
             continue;
@@ -1168,7 +1178,7 @@ fn draw_staggered_masonry_portrait(
     let shadow_ref = shadow.as_ref().map(|(pm, pad)| (pm, *pad));
 
     for (cx, cy, idx, opacity) in slots {
-        let src = &posters[idx % posters.len()].image;
+        let src = posters[idx % posters.len()].pixels();
         let border_alpha = if idx == 0 { 96 } else { 72 };
         if let Some(card) = build_rounded_card(src, card_w, card_h, radius, border_alpha) {
             draw_transformed_card(

@@ -85,31 +85,131 @@ query_result! {
     struct PlaylistFolderQueryRow;
 }
 
+pub struct FolderScope<'a> {
+    pub user_id: Uuid,
+    pub requested: Option<&'a [i64]>,
+    pub excluded: &'a [String],
+    pub authorized_versions: Option<&'a [i64]>,
+}
+
+fn folder_select(scope: &FolderScope<'_>) -> Select<Playlists> {
+    let mut query = Playlists::find().filter(Col::UserId.eq(scope.user_id));
+    if let Some(ids) = scope.requested {
+        query = query.filter(col_eq_any(Col::Id, ids.to_vec()));
+    }
+    if !scope.excluded.is_empty() {
+        query = query.filter(Expr::cust_with_values(
+            "playlists.id::text <> ALL($1)",
+            [scope.excluded.to_vec()],
+        ));
+    }
+    if let Some(versions) = scope.authorized_versions {
+        let owners = Query::select()
+            .column(ItemCol::PlaylistId)
+            .from(PlaylistItems)
+            .and_where(ItemCol::ContentId.in_subquery(version_content_ids(versions.to_vec())))
+            .take();
+        query = query.filter(Col::Id.in_subquery(owners));
+    }
+    query
+}
+
+/// Only custom search and pinyin require Rust processing. Return distinct
+/// matching labels without hydrating a folder or its dates for each playlist.
+pub async fn folder_names(pool: &PgPool, scope: &FolderScope<'_>) -> DbResult<Vec<String>> {
+    folder_select(scope)
+        .select_only()
+        .column(Col::Name)
+        .distinct()
+        .into_tuple::<String>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+fn ordered_folders(
+    mut query: Select<Playlists>,
+    sort: &crate::repo::SortSpec,
+    name_keys: Option<&serde_json::Value>,
+) -> Select<Playlists> {
+    let direction = sort.primary_direction.sea_order();
+    query = match sort.primary_key() {
+        crate::repo::SortKey::DateCreated => query.order_by(Col::CreatedAt, direction.clone()),
+        crate::repo::SortKey::DateModified => query.order_by(Col::DateModified, direction.clone()),
+        _ => query,
+    };
+    let name = match name_keys {
+        Some(keys) => Expr::cust_with_values(
+            r#"($1::jsonb ->> playlists.name) COLLATE "C""#,
+            [keys.clone()],
+        ),
+        None => Expr::cust(r#"lower(playlists.name COLLATE "pg_unicode_fast") COLLATE "C""#),
+    };
+    query
+        .order_by(name, direction.clone())
+        .order_by(Col::Id, direction)
+}
+
+pub async fn folder_page(
+    pool: &PgPool,
+    scope: &FolderScope<'_>,
+    name_keys: Option<serde_json::Map<String, serde_json::Value>>,
+    sort: &crate::repo::SortSpec,
+    start: i64,
+    limit: Option<i64>,
+) -> DbResult<(Vec<PlaylistFolder>, i32)> {
+    let db = orm_db(pool);
+    let mut query = folder_select(scope);
+    let keys = name_keys.map(serde_json::Value::Object);
+    if let Some(keys) = &keys {
+        query = query.filter(Expr::cust_with_values(
+            "$1::jsonb ? playlists.name",
+            [keys.clone()],
+        ));
+    }
+    let start = std::cmp::max(start, 0);
+    let limit = limit.map(|n| std::cmp::max(n, 0));
+    let rows = if limit == Some(0) {
+        Vec::new()
+    } else {
+        ordered_folders(query.clone(), sort, keys.as_ref())
+            .offset(start as u64)
+            .limit(limit.map(|n| n as u64))
+            .into_partial_model::<PlaylistFolderQueryRow>()
+            .all(&db)
+            .await
+            .map_err(orm_err)?
+    };
+    let total = match crate::repo::pagination::derived_total_from_page(start, limit, rows.len()) {
+        Some(total) => total,
+        None => saturating_count(query.count(&db).await.map_err(orm_err)?),
+    };
+    Ok((
+        rows.into_iter().map(Into::into).collect(),
+        i32::try_from(total).unwrap_or(i32::MAX),
+    ))
+}
+
 pub async fn get_by_user(
     pool: &PgPool,
     user_id: Uuid,
     requested: Option<&[i64]>,
     excluded: &[String],
 ) -> DbResult<Vec<PlaylistFolder>> {
-    let mut query = Playlists::find().filter(Col::UserId.eq(user_id));
-    if let Some(ids) = requested {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        query = query.filter(col_in_scope(Col::Id, ids.iter().copied()));
+    if requested.is_some_and(<[i64]>::is_empty) {
+        return Ok(Vec::new());
     }
-    if !excluded.is_empty() {
-        query = query.filter(Expr::cust_with_values(
-            "playlists.id::text <> ALL($1)",
-            [excluded.to_vec()],
-        ));
-    }
-    query
-        .into_partial_model::<PlaylistFolderQueryRow>()
-        .all(&orm_db(pool))
-        .await
-        .map(|rows| rows.into_iter().map(Into::into).collect())
-        .map_err(orm_err)
+    folder_select(&FolderScope {
+        user_id,
+        requested,
+        excluded,
+        authorized_versions: None,
+    })
+    .into_partial_model::<PlaylistFolderQueryRow>()
+    .all(&orm_db(pool))
+    .await
+    .map(|rows| rows.into_iter().map(Into::into).collect())
+    .map_err(orm_err)
 }
 
 fn new_playlist(name: &str, user_id: Uuid, media_type: Option<&str>) -> playlists::ActiveModel {
@@ -480,7 +580,17 @@ pub async fn contains_any_version(
     if version_ids.is_empty() {
         return Ok(false);
     }
-    let requested = Query::select()
+    let requested = version_content_ids(version_ids);
+    PlaylistItems::find()
+        .filter(ItemCol::PlaylistId.eq(playlist_id))
+        .filter(ItemCol::ContentId.in_subquery(requested))
+        .exists(&orm_db(pool))
+        .await
+        .map_err(orm_err)
+}
+
+fn version_content_ids(version_ids: Vec<i64>) -> sea_orm::sea_query::SelectStatement {
+    Query::select()
         .column((MediaEntities, EntCol::ContentId))
         .from(MediaVersions)
         .join(
@@ -489,13 +599,7 @@ pub async fn contains_any_version(
             Expr::col((MediaEntities, EntCol::Id)).equals((MediaVersions, VerCol::EntityId)),
         )
         .and_where(col_eq_any(VerCol::Id, version_ids))
-        .take();
-    PlaylistItems::find()
-        .filter(ItemCol::PlaylistId.eq(playlist_id))
-        .filter(ItemCol::ContentId.in_subquery(requested))
-        .exists(&orm_db(pool))
-        .await
-        .map_err(orm_err)
+        .take()
 }
 
 struct PlaylistItemQueryRow(PlaylistItemRow);
@@ -647,6 +751,36 @@ fn visible_entry_select(
         ))
         .cond_where(seaorm_visibility_condition("entity", policy))
         .to_owned()
+}
+
+/// Count visible occurrences, including duplicates, once per returned folder.
+pub async fn visible_item_counts(
+    pool: &PgPool,
+    playlist_ids: &[i64],
+    visible_library_ids: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<std::collections::HashMap<i64, i64>> {
+    if playlist_ids.is_empty() || visible_library_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows = PlaylistItems::find()
+        .select_only()
+        .column(ItemCol::PlaylistId)
+        .column_as(Expr::cust("COUNT(*)"), "visible_count")
+        .filter(col_in_scope(
+            ItemCol::PlaylistId,
+            playlist_ids.iter().copied(),
+        ))
+        .filter(Expr::exists(visible_entry_select(
+            visible_library_ids,
+            policy,
+        )))
+        .group_by(ItemCol::PlaylistId)
+        .into_tuple::<(i64, i64)>()
+        .all(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().collect())
 }
 
 pub async fn get_visible_item_count(
@@ -846,6 +980,35 @@ async fn reorder_entries_on(
 #[cfg(test)]
 mod entry_tests {
     use super::*;
+
+    #[test]
+    fn folder_membership_is_a_semijoin_before_stable_paging() {
+        use sea_orm::QueryTrait;
+        let scope = FolderScope {
+            user_id: Uuid::nil(),
+            requested: None,
+            excluded: &[],
+            authorized_versions: Some(&[9, 11]),
+        };
+        let query = ordered_folders(
+            folder_select(&scope),
+            &crate::repo::SortSpec::parse(None, None),
+            None,
+        )
+        .limit(3_u64)
+        .offset(2_u64);
+        let sql = query.build(DbBackend::Postgres).sql;
+        for fragment in [
+            "playlist_items",
+            "content_id",
+            "media_versions",
+            "ORDER BY",
+            "LIMIT",
+            "OFFSET",
+        ] {
+            assert!(sql.contains(fragment), "{sql}");
+        }
+    }
 
     #[tokio::test]
     async fn empty_membership_changes_skip_the_transaction()

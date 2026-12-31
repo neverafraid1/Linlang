@@ -1031,6 +1031,48 @@ async fn playlists_duplicate_entries_visibility_and_repeated_id_reorder() {
             .unwrap()
             .is_empty()
     );
+    let authorized_versions = [v1];
+    let scope = playlists::FolderScope {
+        user_id: user,
+        requested: None,
+        excluded: &[],
+        authorized_versions: Some(&authorized_versions),
+    };
+    let sort = emby_db::repo::SortSpec::parse(None, None);
+    for limit in [0, 1] {
+        let (page, total) = playlists::folder_page(&pool, &scope, None, &sort, 0, Some(limit))
+            .await
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(page.len(), limit as usize);
+        if limit > 0 {
+            assert_eq!(page[0].id, playlist_id);
+        }
+    }
+    let labels = playlists::folder_names(&pool, &scope).await.unwrap();
+    assert_eq!(labels.as_slice(), std::slice::from_ref(&name));
+    let keys = labels
+        .into_iter()
+        .map(|label| (label, json!("sorted")))
+        .collect();
+    let (page, total) = playlists::folder_page(&pool, &scope, Some(keys), &sort, 0, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(page[0].id, playlist_id);
+    let counts = playlists::visible_item_counts(
+        &pool,
+        &[playlist_id, extra],
+        &[library],
+        emby_db::repo::VisibilityPolicy {
+            parental_rating_limit: Some(5),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts.get(&playlist_id), Some(&2));
+    assert!(!counts.contains_key(&extra));
     playlists::delete(&pool, extra).await.unwrap();
     let entries = playlists::get_items(&pool, playlist_id).await.unwrap();
     let (e1, e2, e3) = (

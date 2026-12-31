@@ -40,24 +40,6 @@ fn json_array_contains_any_ci(arr_val: &Value, wanted_lower: &[String]) -> bool 
     })
 }
 
-fn json_array_contains_all_ci(arr_val: &Value, wanted_lower: &[String]) -> bool {
-    let present: HashSet<String> = arr_val
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let text = entry
-                .as_str()
-                .or_else(|| entry.get("Name").and_then(Value::as_str))
-                .or_else(|| entry.get("name").and_then(Value::as_str))?
-                .trim()
-                .to_lowercase();
-            (!text.is_empty()).then_some(text)
-        })
-        .collect();
-    wanted_lower.iter().all(|w| present.contains(w))
-}
-
 fn entry_sort_key(entry: &ChartEntry, enable_pinyin_sort: bool) -> String {
     let (name, sort_name) = match entry {
         ChartEntry::Local(row) => (row.name.as_str(), row.sort_name.as_deref()),
@@ -163,8 +145,6 @@ struct StaticFilterContext<'a> {
     enable_pinyin_sort: bool,
     lowered_genres: Vec<String>,
     lowered_studios: Vec<String>,
-    lowered_tags: Vec<String>,
-    lowered_exclude_tags: Vec<String>,
 }
 
 impl ExternalListEvalFilters<'_> {
@@ -179,7 +159,9 @@ impl ExternalListEvalFilters<'_> {
     }
 
     fn has_extended_predicates(&self) -> bool {
-        self.any_provider_id_equals.is_some()
+        !self.tags.is_empty()
+            || !self.exclude_tags.is_empty()
+            || self.any_provider_id_equals.is_some()
             || !self.provider_id_presence.is_empty()
             || self.has_overview.is_some()
             || self.has_official_rating.is_some()
@@ -206,7 +188,8 @@ impl ExternalListEvalFilters<'_> {
     /// satisfied by any virtual missing chart entry (fail-closed for missing
     /// media-file, rating, person, or unsupported provider attributes).
     fn virtual_impossible_for_extended_predicates(&self) -> bool {
-        let missing_media_attr = self.is_hd.is_some()
+        let missing_media_attr = !self.tags.is_empty()
+            || self.is_hd.is_some()
             || self.is_4k.is_some()
             || self.has_subtitles == Some(true)
             || self.has_official_rating == Some(true)
@@ -255,11 +238,24 @@ impl ExternalListEvalFilters<'_> {
     }
 }
 
-fn virtual_premiere_datetime(item: &ExternalListItemRow) -> Option<DateTime<Utc>> {
-    item.production_year
-        .and_then(|year| chrono::NaiveDate::from_ymd_opt(year, 1, 1))
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .map(|dt| dt.and_utc())
+// The date parser and PostgreSQL timestamptz both use microsecond precision.
+// A year alone proves an inclusive bound only if the entire interval fits.
+fn year_matches_premiere_bounds(year: Option<i32>, filters: &ExternalListEvalFilters<'_>) -> bool {
+    if filters.min_premiere_date.is_none() && filters.max_premiere_date.is_none() {
+        return true;
+    }
+    let Some(year) = year else { return false };
+    let start = chrono::NaiveDate::from_ymd_opt(year, 1, 1).and_then(|d| d.and_hms_opt(0, 0, 0));
+    let end = chrono::NaiveDate::from_ymd_opt(year, 12, 31)
+        .and_then(|d| d.and_hms_micro_opt(23, 59, 59, 999_999));
+    start.zip(end).is_some_and(|(first, last)| {
+        filters
+            .min_premiere_date
+            .is_none_or(|min| first.and_utc() >= min)
+            && filters
+                .max_premiere_date
+                .is_none_or(|max| last.and_utc() <= max)
+    })
 }
 
 fn virtual_matches_provider_pair(item: &ExternalListItemRow, provider: &str, value: &str) -> bool {
@@ -322,17 +318,7 @@ fn virtual_matches_extended_filters(
             return false;
         }
     }
-    if filters.min_premiere_date.is_some() || filters.max_premiere_date.is_some() {
-        let Some(premiere) = virtual_premiere_datetime(item) else {
-            return false;
-        };
-        if filters.min_premiere_date.is_some_and(|min| premiere < min)
-            || filters.max_premiere_date.is_some_and(|max| premiere > max)
-        {
-            return false;
-        }
-    }
-    true
+    year_matches_premiere_bounds(item.production_year, filters)
 }
 
 fn build_local_extended_filter_query(
@@ -352,6 +338,10 @@ fn build_local_extended_filter_query(
         has_official_rating: filters.has_official_rating,
         has_parental_rating: filters.has_parental_rating,
         official_ratings: filters.official_ratings.clone(),
+        // Use the same exact local premiere and tag predicates as ordinary Items.
+        // Tag tokens are already split at the API boundary and retain whitespace.
+        tags: (!filters.tags.is_empty()).then(|| filters.tags.clone()),
+        exclude_tags: (!filters.exclude_tags.is_empty()).then(|| filters.exclude_tags.clone()),
         min_premiere_date: filters.min_premiere_date,
         max_premiere_date: filters.max_premiere_date,
         is_hd: filters.is_hd,
@@ -457,22 +447,6 @@ fn entry_matches_static_filters(entry: &ChartEntry, ctx: &StaticFilterContext<'_
             }
             ChartEntry::Virtual(_) => return false,
         }
-    }
-    if !ctx.lowered_tags.is_empty() {
-        match entry {
-            ChartEntry::Local(row) => {
-                if !json_array_contains_all_ci(&row.tags, &ctx.lowered_tags) {
-                    return false;
-                }
-            }
-            ChartEntry::Virtual(_) => return false,
-        }
-    }
-    if !ctx.lowered_exclude_tags.is_empty()
-        && let ChartEntry::Local(row) = entry
-        && json_array_contains_any_ci(&row.tags, &ctx.lowered_exclude_tags)
-    {
-        return false;
     }
     if !entry_matches_prefix_bounds(entry, filters, ctx.enable_pinyin_sort) {
         return false;
@@ -604,14 +578,11 @@ struct IndexedChartEntry {
     entry: ChartEntry,
 }
 
-fn entry_premiere_ts(entry: &ChartEntry) -> Option<i64> {
+fn entry_premiere_key(entry: &ChartEntry) -> Option<(i32, Option<DateTime<Utc>>)> {
+    use chrono::Datelike;
     match entry {
-        ChartEntry::Local(r) => r.premiere_date.map(|d| d.timestamp()),
-        ChartEntry::Virtual(v) => v
-            .production_year
-            .and_then(|y| chrono::NaiveDate::from_ymd_opt(y, 1, 1))
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map(|dt| dt.and_utc().timestamp()),
+        ChartEntry::Local(row) => row.premiere_date.map(|date| (date.year(), Some(date))),
+        ChartEntry::Virtual(item) => item.production_year.map(|year| (year, None)),
     }
 }
 
@@ -666,8 +637,8 @@ fn compare_chart_entry_sort_key(
             cmp_opt_f32_nulls_last(rating(&a.entry), rating(&b.entry), desc)
         }
         SortKey::PremiereDate => cmp_opt_nulls_last(
-            entry_premiere_ts(&a.entry),
-            entry_premiere_ts(&b.entry),
+            entry_premiere_key(&a.entry),
+            entry_premiere_key(&b.entry),
             desc,
         ),
         SortKey::DateCreated | SortKey::DateLastContentAdded => {
@@ -946,8 +917,6 @@ pub async fn select_chart_page(
         || filters.min_community_rating.is_some()
         || !filters.genres.is_empty()
         || !filters.studios.is_empty()
-        || !filters.tags.is_empty()
-        || !filters.exclude_tags.is_empty()
         || (filters.needs_virtual_extended_metadata()
             && ranks.iter().any(|rank| rank.local.is_none()));
     if !needs_metadata {
@@ -963,7 +932,6 @@ pub async fn select_chart_page(
     let filter_fields = |base: MediaItemFields| MediaItemFields {
         genres: base.genres || !filters.genres.is_empty(),
         studios: base.studios || !filters.studios.is_empty(),
-        tags: base.tags || !filters.tags.is_empty() || !filters.exclude_tags.is_empty(),
         ..base
     };
     let narrow = filter_fields(MediaItemFields {
@@ -993,19 +961,6 @@ pub async fn select_chart_page(
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
-    let lowered_tags: Vec<String> = filters
-        .tags
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let lowered_exclude_tags: Vec<String> = filters
-        .exclude_tags
-        .iter()
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-
     let filter_ctx = StaticFilterContext {
         filters,
         search_needle,
@@ -1013,8 +968,6 @@ pub async fn select_chart_page(
         enable_pinyin_sort,
         lowered_genres,
         lowered_studios,
-        lowered_tags,
-        lowered_exclude_tags,
     };
     entries.retain(|entry| entry_matches_static_filters(entry, &filter_ctx));
 
@@ -1111,6 +1064,71 @@ mod extended_filter_and_sort_tests {
     }
 
     #[test]
+    fn year_only_premieres_require_the_entire_year_inside_the_bounds() {
+        for (date, min_ok, max_ok) in [
+            ("2023-12-31T23:59:59Z", true, false),
+            ("2024-01-01T00:00:00Z", true, false),
+            ("2024-02-01T00:00:00Z", false, false),
+            ("2024-06-01T00:00:00Z", false, false),
+            ("2024-12-31T00:00:00Z", false, false),
+            ("2024-12-31T23:59:59.999999Z", false, true),
+            ("2025-01-01T00:00:00Z", false, true),
+        ] {
+            let bound = date.parse::<DateTime<Utc>>().unwrap();
+            let min = ExternalListEvalFilters {
+                min_premiere_date: Some(bound),
+                ..Default::default()
+            };
+            let max = ExternalListEvalFilters {
+                max_premiere_date: Some(bound),
+                ..Default::default()
+            };
+            assert_eq!(year_matches_premiere_bounds(Some(2024), &min), min_ok);
+            assert_eq!(year_matches_premiere_bounds(Some(2024), &max), max_ok);
+            assert!(!year_matches_premiere_bounds(None, &min));
+            assert!(!year_matches_premiere_bounds(None, &max));
+        }
+    }
+
+    #[test]
+    fn local_chart_predicates_use_exact_item_dates_and_significant_tag_whitespace() {
+        let access = UserAccessContext {
+            is_admin: false,
+            can_download: false,
+            can_delete: false,
+            stream_limited: false,
+            visible_library_ids: vec![1],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+            block_unrated: emby_db::repo::BlockedUnratedItems::NONE,
+        };
+        let query = ChartQuery {
+            user_id: Uuid::nil(),
+            access: &access,
+            visible_physical_ids: &[1],
+            fields: MediaItemFields::BASIC,
+        };
+        let filters = ExternalListEvalFilters {
+            min_premiere_date: Some("2024-06-01T00:00:00Z".parse().unwrap()),
+            max_premiere_date: Some("2024-12-20T12:34:56Z".parse().unwrap()),
+            tags: vec![" ".into(), " Drama ".into()],
+            exclude_tags: vec![" Crime ".into()],
+            ..Default::default()
+        };
+        let local = build_local_extended_filter_query(&query, &filters, vec![42]);
+        assert_eq!(local.ids.as_deref(), Some([42].as_slice()));
+        assert_eq!(local.min_premiere_date, filters.min_premiere_date);
+        assert_eq!(local.max_premiere_date, filters.max_premiere_date);
+        let exact = "2024-12-20T12:34:56Z".parse::<DateTime<Utc>>().unwrap();
+        assert!(local.min_premiere_date.is_some_and(|min| min <= exact));
+        assert!(local.max_premiere_date.is_some_and(|max| exact <= max));
+        assert!(!year_matches_premiere_bounds(Some(2024), &filters));
+        assert!(filters.virtual_impossible_for_extended_predicates());
+        assert_eq!(local.tags, Some(filters.tags));
+        assert_eq!(local.exclude_tags, Some(filters.exclude_tags));
+    }
+
+    #[test]
     fn virtual_extended_filters_evaluate_metadata_and_fail_closed_for_media_fields() {
         let item = sample_virtual(
             100,
@@ -1139,7 +1157,7 @@ mod extended_filter_and_sort_tests {
                     .with_timezone(&Utc),
             ),
             max_premiere_date: Some(
-                chrono::DateTime::parse_from_rfc3339("2014-12-31T23:59:59Z")
+                chrono::DateTime::parse_from_rfc3339("2014-12-31T23:59:59.999999Z")
                     .unwrap()
                     .with_timezone(&Utc),
             ),

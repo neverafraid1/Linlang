@@ -37,13 +37,17 @@ impl<'a> LibraryAdminService<'a> {
 
     pub async fn convert(
         &self,
-        id: i64,
+        source: &emby_db::models::LibraryRow,
         destination: CollectionDestination,
         rule: CollectionRule<'_>,
     ) -> DbResult<DeletedLibrary> {
         let image_paths =
-            smart_collections::convert_virtual_library(self.pool, id, destination, rule).await?;
-        Ok(DeletedLibrary { id, image_paths })
+            smart_collections::convert_virtual_library(self.pool, source, destination, rule)
+                .await?;
+        Ok(DeletedLibrary {
+            id: source.id,
+            image_paths,
+        })
     }
 }
 

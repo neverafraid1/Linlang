@@ -132,6 +132,22 @@ pub async fn physical_sources(
     sources: Option<&[i64]>,
     visible: Option<&[i64]>,
 ) -> DbResult<Vec<(i64, String)>> {
+    physical_sources_on(&orm_db(pool), sources, visible).await
+}
+
+pub async fn physical_sources_tx(
+    tx: &crate::DbTransaction,
+    sources: Option<&[i64]>,
+    visible: Option<&[i64]>,
+) -> DbResult<Vec<(i64, String)>> {
+    physical_sources_on(tx.conn(), sources, visible).await
+}
+
+async fn physical_sources_on(
+    db: &impl ConnectionTrait,
+    sources: Option<&[i64]>,
+    visible: Option<&[i64]>,
+) -> DbResult<Vec<(i64, String)>> {
     let mut query = Libraries::find()
         .select_only()
         .columns([Column::Id, Column::Type])
@@ -145,7 +161,7 @@ pub async fn physical_sources(
     query
         .order_by_asc(Column::Id)
         .into_tuple::<(i64, String)>()
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map_err(orm_err)
 }
@@ -436,6 +452,19 @@ pub async fn exists(pool: &PgPool, id: i64) -> DbResult<bool> {
         .exists(&orm_db(pool))
         .await
         .map_err(orm_err)
+}
+
+pub async fn get_by_ids_tx(tx: &DbTransaction, ids: &[i64]) -> DbResult<Vec<LibraryRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = library_query()
+        .filter(crate::orm::col_in_scope(Column::Id, ids.iter().copied()))
+        .into_model::<LibrarySnapshot>()
+        .all(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(snapshot_row).collect())
 }
 
 pub async fn get_by_id(pool: &PgPool, id: i64) -> DbResult<Option<LibraryRow>> {

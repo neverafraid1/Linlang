@@ -212,8 +212,8 @@ fn non_empty_trimmed_string(value: Option<String>) -> Option<String> {
 
 pub(super) async fn resolve_trakt_credentials(
     state: &LibraryAdmin,
-) -> AppResult<TraktRuntimeCredentials> {
-    let mut settings = emby_db::repo::settings::get_values(
+) -> emby_db::DbResult<Option<TraktRuntimeCredentials>> {
+    let settings = emby_db::repo::settings::get_values(
         &state.db,
         &[
             "trakt_client_id",
@@ -222,20 +222,26 @@ pub(super) async fn resolve_trakt_credentials(
         ],
     )
     .await?;
+    Ok(trakt_credentials_from_sources(settings, |key| {
+        std::env::var(key).ok()
+    }))
+}
+
+pub(super) fn trakt_credentials_from_sources(
+    mut settings: HashMap<String, String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<TraktRuntimeCredentials> {
     let db_client_id = non_empty_trimmed_string(settings.remove("trakt_client_id"))
         .or_else(|| non_empty_trimmed_string(settings.remove("scrobble_trakt_client_id")));
-    let env_client_id = non_empty_trimmed_string(std::env::var("LINLANG_TRAKT_CLIENT_ID").ok())
-        .or_else(|| non_empty_trimmed_string(std::env::var("TRAKT_CLIENT_ID").ok()));
+    let env_client_id = non_empty_trimmed_string(env("LINLANG_TRAKT_CLIENT_ID"))
+        .or_else(|| non_empty_trimmed_string(env("TRAKT_CLIENT_ID")));
     let builtin_client_id = crate::scrobble::ScrobbleProvider::Trakt
         .builtin_client_id()
         .map(str::to_owned);
 
-    let client_id = db_client_id
-        .or(env_client_id)
-        .or(builtin_client_id)
-        .ok_or_else(|| AppError::ValidationError(MISSING_TRAKT_CLIENT_ID_ERROR.into()))?;
+    let client_id = db_client_id.or(env_client_id).or(builtin_client_id)?;
 
-    let api_base = non_empty_trimmed_string(std::env::var("LINLANG_TRAKT_API_BASE").ok())
+    let api_base = non_empty_trimmed_string(env("LINLANG_TRAKT_API_BASE"))
         .or_else(|| non_empty_trimmed_string(settings.remove("trakt_api_base")))
         .unwrap_or_else(|| {
             crate::scrobble::ScrobbleProvider::Trakt
@@ -245,7 +251,7 @@ pub(super) async fn resolve_trakt_credentials(
         .trim_end_matches('/')
         .to_owned();
 
-    Ok(TraktRuntimeCredentials {
+    Some(TraktRuntimeCredentials {
         client_id,
         api_base,
     })
@@ -409,23 +415,23 @@ fn parse_trakt_media_object(
 }
 
 enum TraktParseError {
-    UpstreamError(String),
-    InvalidSchema(String),
+    Temporary(String),
+    Permanent(String),
 }
 
 impl TraktParseError {
     fn into_string(self) -> String {
         match self {
-            Self::UpstreamError(msg) | Self::InvalidSchema(msg) => msg,
+            Self::Temporary(msg) | Self::Permanent(msg) => msg,
         }
     }
 
     fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
         match self {
-            Self::UpstreamError(msg) => {
+            Self::Temporary(msg) => {
                 SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
             }
-            Self::InvalidSchema(msg) => {
+            Self::Permanent(msg) => {
                 SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
             }
         }
@@ -437,16 +443,18 @@ fn parse_trakt_list_page_classified(
     kind: TraktEndpointKind,
     collection_type: &str,
 ) -> Result<(Vec<UpsertExternalListItem>, usize), TraktParseError> {
-    let root: Value = serde_json::from_str(body).map_err(|err| {
-        TraktParseError::InvalidSchema(format!("Trakt 榜单 JSON 解析失败: {err}"))
-    })?;
+    let root: Value = serde_json::from_str(body)
+        .map_err(|err| TraktParseError::Permanent(format!("Trakt 榜单 JSON 解析失败: {err}")))?;
     let Some(arr) = root.as_array() else {
         if let Some(err_msg) = root.get("error").and_then(Value::as_str) {
-            return Err(TraktParseError::UpstreamError(format!(
-                "Trakt 返回错误: {err_msg}"
-            )));
+            let message = format!("Trakt 返回错误: {err_msg}");
+            return Err(if transient_provider_message(err_msg) {
+                TraktParseError::Temporary(message)
+            } else {
+                TraktParseError::Permanent(message)
+            });
         }
-        return Err(TraktParseError::InvalidSchema(
+        return Err(TraktParseError::Permanent(
             "Trakt 榜单 JSON 顶层结构不是数组".into(),
         ));
     };
@@ -465,7 +473,7 @@ fn parse_trakt_list_page_classified(
         let item = extract_trakt_media_object(elem, kind)
             .and_then(|(media_type, obj)| parse_trakt_media_object(media_type, obj))
             .ok_or_else(|| {
-                TraktParseError::InvalidSchema(format!("Trakt 榜单第 {} 条记录无效", index + 1))
+                TraktParseError::Permanent(format!("Trakt 榜单第 {} 条记录无效", index + 1))
             })?;
         if matches_collection_type(&item.media_type, collection_type) {
             parsed.push(item);
@@ -555,7 +563,7 @@ pub(super) async fn fetch_trakt_list_items(
         }
         let headers = response.headers();
         if trakt_page_header(headers, "x-pagination-page")?.is_some_and(|n| n != page) {
-            return Err(SyncStepError::Failed(SyncFailure::transient(
+            return Err(SyncStepError::Failed(SyncFailure::permanent(
                 AppError::BadGateway(format!("Trakt 榜单响应与请求的第 {page} 页不符")),
             )));
         }
@@ -574,7 +582,7 @@ pub(super) async fn fetch_trakt_list_items(
             parse_trakt_list_page_classified(&body, kind, &list.collection_type)
                 .map_err(|err| SyncStepError::Failed(err.into_sync_failure(secrets)))?;
         let has_next = trakt_has_next_page(page, total_pages, raw_count).map_err(|msg| {
-            SyncStepError::Failed(SyncFailure::transient(AppError::BadGateway(msg)))
+            SyncStepError::Failed(SyncFailure::permanent(AppError::BadGateway(msg)))
         })?;
         collector.push_all(page_items);
         if collector.is_full() || !has_next {
@@ -841,5 +849,27 @@ mod tests {
         assert_eq!(parsed_popular[0].production_year, Some(2008));
         assert_eq!(parsed_popular[0].tmdb_id.as_deref(), Some("1396"));
         assert_eq!(parsed_popular[0].imdb_id.as_deref(), Some("tt0903747"));
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_errors_require_an_explicit_retry_reason() {
+        for (message, expected) in [
+            ("invalid API key", SyncFailureKind::Permanent),
+            ("unknown", SyncFailureKind::Permanent),
+            ("server busy", SyncFailureKind::Transient),
+        ] {
+            let body = serde_json::json!({"error": message}).to_string();
+            let Err(error) =
+                parse_trakt_list_page_classified(&body, TraktEndpointKind::ListItems, "movies")
+            else {
+                panic!("accepted error envelope")
+            };
+            assert_eq!(error.into_sync_failure(&[]).kind, expected);
+        }
     }
 }

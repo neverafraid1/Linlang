@@ -39,8 +39,8 @@ use serde_json::json;
 use crate::access::UserAccessContext;
 
 use super::LibraryAdmin;
+use crate::cover_generator::{CoverTargetKind, filter_admin_tags};
 use crate::resource_ids::parse_media_id;
-use emby_catalog::libraries::library_primary_image_tags;
 use emby_catalog::presentation::emby_date;
 
 const DEFAULT_PREVIEW_LIMIT: i64 = 24;
@@ -177,6 +177,15 @@ fn build_smart_collection_dto(
     })
 }
 
+async fn library_primary_image_tags(
+    pool: &emby_db::PgPool,
+    ids: &[i64],
+) -> AppResult<HashMap<i64, String>> {
+    let mut tags = emby_catalog::libraries::library_primary_image_tags(pool, ids).await?;
+    filter_admin_tags(pool, CoverTargetKind::Library, &mut tags).await?;
+    Ok(tags)
+}
+
 async fn collection_primary_image_tags(
     state: &LibraryAdmin,
     collection_ids: &[i64],
@@ -191,7 +200,9 @@ async fn collection_primary_image_tags(
         true,
     )
     .await?;
-    Ok(rows.into_iter().collect())
+    let mut tags = rows.into_iter().collect();
+    filter_admin_tags(&state.db, CoverTargetKind::Collection, &mut tags).await?;
+    Ok(tags)
 }
 
 struct ValidatedRuleFields {
@@ -461,6 +472,12 @@ pub async fn preview_virtual_library(
         .unwrap_or(DEFAULT_PREVIEW_LIMIT)
         .clamp(0, MAX_PREVIEW_LIMIT);
     let mut query = ItemQuery {
+        enable_pinyin_sort: state
+            .runtime_config
+            .read()
+            .await
+            .enhancements
+            .enable_pinyin_sort,
         user_id: Some(user_id),
         start_index: 0,
         limit: Some(limit),

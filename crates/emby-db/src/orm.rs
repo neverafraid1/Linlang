@@ -237,6 +237,16 @@ pub async fn begin_tx(pool: &PgPool) -> DbResult<DbTransaction> {
 }
 
 impl DbTransaction {
+    pub async fn begin_repeatable_read_read_only(pool: &PgPool) -> DbResult<Self> {
+        let tx = begin_tx(pool).await?;
+        // arch-guard: allow-raw-sql(Repeatable-read read-only snapshot keeps cover authorization reads consistent)
+        tx.conn()
+            .execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .await
+            .map_err(orm_err)?;
+        Ok(tx)
+    }
+
     #[inline]
     pub(crate) fn conn(&self) -> &DatabaseTransaction {
         &self.0

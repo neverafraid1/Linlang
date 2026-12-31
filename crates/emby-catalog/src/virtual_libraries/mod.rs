@@ -72,10 +72,8 @@ pub struct MatchedCatalogScope {
     pub matched_version_ids: Vec<i64>,
 }
 
-/// Virtual-library membership represented either as a typed unbounded rule
-/// `ItemQuery` (eligible for SQL semi-join pushdown in `emby-db`) or as
-/// materialized `(entity_id, version_id)` targets (for bounded pools, pinned
-/// rules, taste/random rules, and external charts).
+/// Only pure unbounded rules are eligible for a SQL semi-join. Other scopes
+/// retain the exact ranked or externally matched targets.
 pub enum ResolvedVirtualScope {
     Physical,
     Empty,
@@ -97,6 +95,7 @@ pub async fn resolve_virtual_library_scope(
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
+    enable_pinyin_sort: bool,
 ) -> emby_db::DbResult<ResolvedVirtualScope> {
     let Some(pid) = parent_id else {
         return Ok(ResolvedVirtualScope::Physical);
@@ -114,8 +113,19 @@ pub async fn resolve_virtual_library_scope(
         access,
         viewer_user_id,
         requested_include_types,
+        enable_pinyin_sort,
     )
     .await
+}
+
+fn membership_query(viewer_user_id: Uuid, enable_pinyin_sort: bool) -> ItemQuery {
+    ItemQuery {
+        user_id: Some(viewer_user_id),
+        enable_pinyin_sort,
+        collapse_media_versions: true,
+        skip_total_count: true,
+        ..Default::default()
+    }
 }
 
 pub async fn virtual_scope_for_library(
@@ -125,6 +135,7 @@ pub async fn virtual_scope_for_library(
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
+    enable_pinyin_sort: bool,
 ) -> emby_db::DbResult<ResolvedVirtualScope> {
     if !access.visible_library_ids.contains(&library.id) {
         return Ok(ResolvedVirtualScope::Empty);
@@ -153,12 +164,7 @@ pub async fn virtual_scope_for_library(
         );
     }
 
-    let mut query = ItemQuery {
-        user_id: Some(viewer_user_id),
-        collapse_media_versions: true,
-        skip_total_count: true,
-        ..Default::default()
-    };
+    let mut query = membership_query(viewer_user_id, enable_pinyin_sort);
     let canonical_types: Vec<String> = merged_types
         .iter()
         .map(|t| emby_db::repo::items::canonical_item_type(t))
@@ -208,16 +214,14 @@ pub async fn virtual_scope_for_library(
     )
 }
 
-/// Resolve a virtual (rule, taste, or external-list) library `ParentId` to its
-/// exact matched local entity/version target set for taxonomy (`/Genres`,
-/// `/Studios`, `/Persons`, `/OfficialRatings`), dictionaries (`/Years`, `/Tags`,
-/// codecs), `/Items/Prefixes`, and `/Shows/NextUp`.
+/// Resolve exact version IDs for consumers such as Next Up and recommendations.
 pub async fn resolve_virtual_library_matched_scope(
     pool: &emby_db::PgPool,
     parent_id: Option<i64>,
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
+    enable_pinyin_sort: bool,
 ) -> emby_db::DbResult<ResolvedScope> {
     let Some(pid) = parent_id else {
         return Ok(ResolvedScope::Physical);
@@ -235,6 +239,7 @@ pub async fn resolve_virtual_library_matched_scope(
         access,
         viewer_user_id,
         requested_include_types,
+        enable_pinyin_sort,
     )
     .await
 }
@@ -246,6 +251,7 @@ pub async fn matched_scope_for_library(
     access: &UserAccessContext,
     viewer_user_id: Uuid,
     requested_include_types: Option<Vec<String>>,
+    enable_pinyin_sort: bool,
 ) -> emby_db::DbResult<ResolvedScope> {
     match virtual_scope_for_library(
         pool,
@@ -254,6 +260,7 @@ pub async fn matched_scope_for_library(
         access,
         viewer_user_id,
         requested_include_types,
+        enable_pinyin_sort,
     )
     .await?
     {
@@ -298,6 +305,14 @@ fn intersect_lowercase_types(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn membership_keeps_the_callers_sort_setting() {
+        for enabled in [true, false] {
+            let query = membership_query(Uuid::nil(), enabled);
+            assert_eq!(query.enable_pinyin_sort, enabled);
+        }
+    }
+
     #[test]
     fn empty_scope_never_falls_through_to_physical_browsing() {
         for (libs, types, targets) in [

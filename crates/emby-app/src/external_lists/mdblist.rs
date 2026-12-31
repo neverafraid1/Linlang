@@ -117,23 +117,23 @@ fn parse_mdblist_entry(entry: &Value, collection_type: &str) -> Option<UpsertExt
 }
 
 enum MdblistParseError {
-    UpstreamError(String),
-    InvalidSchema(String),
+    Temporary(String),
+    Permanent(String),
 }
 
 impl MdblistParseError {
     fn into_string(self) -> String {
         match self {
-            Self::UpstreamError(msg) | Self::InvalidSchema(msg) => msg,
+            Self::Temporary(msg) | Self::Permanent(msg) => msg,
         }
     }
 
     fn into_sync_failure(self, secrets: &[&str]) -> SyncFailure {
         match self {
-            Self::UpstreamError(msg) => {
+            Self::Temporary(msg) => {
                 SyncFailure::transient(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
             }
-            Self::InvalidSchema(msg) => {
+            Self::Permanent(msg) => {
                 SyncFailure::permanent(AppError::BadGateway(redact_error_secrets(&msg, secrets)))
             }
         }
@@ -146,29 +146,41 @@ fn parse_mdblist_json_classified(
     max_items: Option<i32>,
 ) -> Result<Vec<UpsertExternalListItem>, MdblistParseError> {
     let root: Value = serde_json::from_str(body)
-        .map_err(|err| MdblistParseError::InvalidSchema(format!("MDBList JSON 解析失败: {err}")))?;
+        .map_err(|err| MdblistParseError::Permanent(format!("MDBList JSON 解析失败: {err}")))?;
     let raw_items: &[Value] = match &root {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(map) => {
             if let Some(error) = map.get("error")
                 && !matches!(error, Value::Null | Value::Bool(false))
             {
-                return Err(MdblistParseError::UpstreamError(format!(
-                    "MDBList 返回错误: {error}"
-                )));
+                let message = format!("MDBList 返回错误: {error}");
+                return Err(if error.as_str().is_some_and(transient_provider_message) {
+                    MdblistParseError::Temporary(message)
+                } else {
+                    MdblistParseError::Permanent(message)
+                });
+            }
+            if map
+                .get("success")
+                .is_some_and(|v| v.as_bool() != Some(true))
+                || map
+                    .get("errors")
+                    .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+            {
+                return Err(MdblistParseError::Permanent("MDBList 榜单返回错误".into()));
             }
             if let Some(arr) = map.get("items").and_then(Value::as_array) {
                 arr.as_slice()
             } else if let Some(arr) = map.get("results").and_then(Value::as_array) {
                 arr.as_slice()
             } else {
-                return Err(MdblistParseError::InvalidSchema(
+                return Err(MdblistParseError::Permanent(
                     "MDBList JSON 缺少榜单条目数组".into(),
                 ));
             }
         }
         _ => {
-            return Err(MdblistParseError::InvalidSchema(
+            return Err(MdblistParseError::Permanent(
                 "MDBList JSON 顶层结构不是数组或对象".into(),
             ));
         }
@@ -179,7 +191,7 @@ fn parse_mdblist_json_classified(
     let mut collector = DedupItemCollector::new(max_items);
     for (index, entry) in raw_items.iter().enumerate() {
         let item = parse_mdblist_entry(entry, collection_type).ok_or_else(|| {
-            MdblistParseError::InvalidSchema(format!("MDBList 第 {} 条记录无效", index + 1))
+            MdblistParseError::Permanent(format!("MDBList 第 {} 条记录无效", index + 1))
         })?;
         if matches_collection_type(&item.media_type, collection_type) {
             collector.push_all([item]);
@@ -230,4 +242,33 @@ pub(super) async fn fetch_mdblist_items(
         read_response_text_limited_cancelable(response, "MDBList", secrets, cancel_rx).await?;
     parse_mdblist_json_classified(&body, &list.collection_type, list.max_items)
         .map_err(|err| SyncStepError::Failed(err.into_sync_failure(secrets)))
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_errors_require_an_explicit_retry_reason() {
+        for body in [
+            r#"{"success":false,"items":[]}"#,
+            r#"{"errors":["invalid API key"],"items":[]}"#,
+        ] {
+            assert!(matches!(
+                parse_mdblist_json_classified(body, "movies", None),
+                Err(MdblistParseError::Permanent(_))
+            ));
+        }
+        for (message, expected) in [
+            ("invalid API key", SyncFailureKind::Permanent),
+            ("unknown", SyncFailureKind::Permanent),
+            ("server busy", SyncFailureKind::Transient),
+        ] {
+            let body = serde_json::json!({"error": message}).to_string();
+            let Err(error) = parse_mdblist_json_classified(&body, "movies", None) else {
+                panic!("accepted error envelope")
+            };
+            assert_eq!(error.into_sync_failure(&[]).kind, expected);
+        }
+    }
 }

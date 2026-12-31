@@ -1,6 +1,6 @@
 use super::fonts::load_cover_fonts_for_text;
 use super::*;
-use emby_catalog::covers::CoverAudience;
+use emby_catalog::covers::{CoverAudience, permits_contributors_tx};
 
 pub(crate) struct RenderedTarget {
     image: RenderedCover,
@@ -192,9 +192,9 @@ async fn render_with_permit(
             .unzip();
         render_cover(&spec, &inputs, &fonts).map(|image| {
             let contributors = image
-                .decoded_poster_indices
+                .used_poster_indices()
                 .iter()
-                .filter_map(|&idx| entity_ids.get(idx).copied())
+                .map(|&idx| entity_ids[idx])
                 .collect();
             RenderedTarget {
                 image,
@@ -305,14 +305,14 @@ pub(super) fn finalize_generated_cover_config(
     image_tag: String,
     generated_at: String,
     contributors: Vec<i64>,
+    live: &HashSet<String>,
 ) -> CoverGeneratorConfig {
     let entry = cfg.targets.entry(target_key.to_owned()).or_default();
     if let Some(overrides) = saved_overrides {
         merge_override_params_into_target_config(entry, overrides);
     }
-    entry.last_generated_tag = Some(image_tag);
+    entry.record_generation(image_tag, contributors, live);
     entry.last_generated_at = Some(generated_at);
-    entry.last_generated_entity_ids = Some(contributors);
     cfg.normalized()
 }
 
@@ -336,19 +336,8 @@ pub(crate) async fn apply_rendered_cover(
     let jobs = state.jobs.clone();
     let state = state.clone();
     jobs.run_owned(async move {
-        // Re-read the target, grants, membership and item metadata after
-        // rendering and before staging a blob on disk. Do not borrow a second
-        // pool connection while holding the publication transaction.
-        let current = resolve_target_by_id(&state, kind, id).await?;
-        let plan = current
-            .cover_source()
-            .plan(&state.db, CoverAudience::Shared)
-            .await?;
-        if !plan.permits_contributors(&state.db, &contributors).await? {
-            return Err(AppError::Conflict(
-                "Cover contributors are no longer eligible".into(),
-            ));
-        }
+        // Staging writes an immutable shared blob. On skip, rollback or
+        // failure only the grace-period pruner can safely reclaim it.
         let image = state
             .stage_primary_image(&rendered.bytes, rendered.content_type)
             .await?;
@@ -357,21 +346,42 @@ pub(crate) async fn apply_rendered_cover(
             let tx = emby_db::begin_tx(&state.db).await?;
             let raw =
                 emby_db::repo::settings::get_locked_tx(&tx, COVER_GENERATOR_SETTING_KEY).await?;
-            let cfg = parse_persisted_config(raw.as_deref())?;
+            let cfg = stored_config(raw.as_deref())?;
             let previous =
                 emby_db::repo::images::lock_owner_image_tx(&tx, owner_type, id, &image).await?;
             let previous_tag = previous.as_ref().map(|(_, tag)| tag.as_str());
             if let Some(status) = action.skip_status(&cfg, &target_key, previous_tag) {
                 tx.rollback().await?;
-                if !image.reused_blob {
-                    crate::image_store::remove_unreferenced_image_paths(&state, &[image.path])
-                        .await;
-                }
+                drop(_guard);
                 return Ok(CoverPublication::Skipped(
                     status,
                     previous.map(|(_, tag)| tag),
                 ));
             }
+            if !permits_contributors_tx(
+                &tx,
+                kind.targets(),
+                id,
+                CoverAudience::Shared,
+                &contributors,
+            )
+            .await?
+            {
+                tx.rollback().await?;
+                drop(_guard);
+                return Err(AppError::Conflict(
+                    "Cover contributors are no longer eligible".into(),
+                ));
+            }
+            let changed = !image.reused_blob
+                || !previous
+                    .as_ref()
+                    .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag);
+            if changed {
+                emby_db::repo::images::replace_locked_owner_image_tx(&tx, owner_type, id, &image)
+                    .await?;
+            }
+            let live = emby_db::repo::images::live_primary_tags_tx(&tx, owner_type, id).await?;
             let saved_overrides = match &action {
                 CoverAction::Generate(overrides) => overrides.as_deref(),
                 CoverAction::Batch { .. } | CoverAction::Repair { .. } => None,
@@ -383,18 +393,12 @@ pub(crate) async fn apply_rendered_cover(
                 image.tag.clone(),
                 Utc::now().to_rfc3339(),
                 contributors,
+                &live,
             );
             let serialized = encode_config(&updated_cfg)?;
-            let changed = !image.reused_blob
-                || !previous
-                    .as_ref()
-                    .is_some_and(|(path, tag)| path == &image.path && tag == &image.tag);
-            if changed {
-                emby_db::repo::images::replace_locked_owner_image_tx(&tx, owner_type, id, &image)
-                    .await?;
-            }
             emby_db::repo::settings::set_tx(&tx, COVER_GENERATOR_SETTING_KEY, &serialized).await?;
             tx.commit().await?;
+            drop(_guard);
             (previous, changed)
         };
         if changed {
@@ -417,53 +421,25 @@ pub(crate) async fn apply_rendered_cover(
     .await
 }
 
-pub(crate) async fn check_cover_delivery(
-    state: &ImageStore,
-    kind: CoverTargetKind,
-    id: i64,
-    image: &emby_db::models::ImageRow,
-    audience: CoverAudience,
-) -> AppResult<()> {
-    let key = format_cover_target_key(kind, id);
-    let cfg = load_config(state).await?;
-    let hidden = || AppError::NotFound("Cover unavailable".into());
-    if cfg.is_manual_cover(&key, Some(&image.tag)) {
-        // The metadata may already describe a replacement. Never mistake
-        // the old generated row for manual artwork in that case.
-        let current =
-            emby_db::repo::images::get_owner_image(&state.db, kind.owner_type(), id, "Primary", 0)
-                .await?;
-        return current
-            .filter(|row| row.id == image.id && row.tag == image.tag && row.path == image.path)
-            .map(|_| ())
-            .ok_or_else(hidden);
-    }
+const MAX_CONCURRENT_COVER_REPAIRS: usize = 4;
+static REPAIR_ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-    let evidence = cfg
-        .targets
-        .get(&key)
-        .and_then(|target| target.last_generated_entity_ids.as_deref());
-    if let Some(ids) = evidence {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let descriptor = resolve_target_by_id(state, kind, id).await?;
-        let plan = descriptor.cover_source().plan(&state.db, audience).await?;
-        if plan.permits_contributors(&state.db, ids).await? {
-            return Ok(());
-        }
-    }
-    // Anonymous delivery is stricter than target eligibility. It cannot
-    // trigger regeneration or change an unrelated user's shared image.
-    if !matches!(audience, CoverAudience::Anonymous) && !cfg.is_excluded(&key) {
-        schedule_cover_repair(state, key, image.tag.clone());
-    }
-    Err(hidden())
+pub(super) fn admitted_repair<F: Future>(
+    semaphore: Arc<Semaphore>,
+    task: F,
+) -> Option<impl Future<Output = F::Output>> {
+    let permit = semaphore.try_acquire_owned().ok()?;
+    Some(async move {
+        let _permit = permit;
+        task.await
+    })
 }
 
-// Admit only one repair for a given target and only with available render
-// capacity. The next authenticated miss or scheduled batch can revisit it.
-fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: String) {
+// Staging, publication, invalidation and cleanup remain admitted after the
+// blocking renderer returns its separate CPU permit.
+pub(crate) fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: String) {
+    let admission =
+        REPAIR_ADMISSION.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_COVER_REPAIRS)));
     let Ok(guard) = target_cover_lock(&key).try_lock_owned() else {
         return;
     };
@@ -471,13 +447,15 @@ fn schedule_cover_repair(state: &ImageStore, key: String, stale_tag: String) {
         return;
     };
     let store = state.clone();
-    let result = state.jobs.spawn_owned(async move {
+    let Some(task) = admitted_repair(Arc::clone(admission), async move {
         let _guard = guard;
         if let Err(error) = repair_cover(&store, &key, stale_tag, permit).await {
             warn!(%key, %error, "Cannot refresh stale generated cover");
         }
-    });
-    if let Err(error) = result {
+    }) else {
+        return;
+    };
+    if let Err(error) = state.jobs.spawn_owned(task) {
         warn!(%error, "Cannot schedule cover regeneration");
     }
 }
@@ -489,36 +467,36 @@ async fn repair_cover(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> AppResult<()> {
     let target = resolve_target_descriptor(state, key).await?;
-    let cfg = load_config(state).await?;
-    let action = CoverAction::Repair { stale_tag };
-    let current = emby_db::repo::images::get_owner_image_path_and_tag(
-        &state.db,
+    let tx = emby_db::DbTransaction::begin_repeatable_read_read_only(&state.db).await?;
+    let cfg = load_config_tx(&tx).await?;
+    let current = emby_db::repo::images::get_owner_image_tx(
+        &tx,
         target.kind.owner_type(),
         target.target_id,
         "Primary",
         0,
     )
     .await?;
-    if action
-        .skip_status(&cfg, key, current.as_ref().map(|(_, tag)| tag.as_str()))
-        .is_some()
-    {
-        return Ok(());
-    }
-    // A viewer can lose the target itself. In that case a denied read
-    // must not replace a still-safe cover for the remaining audience.
-    if let Some(ids) = cfg
-        .targets
-        .get(key)
-        .and_then(|entry| entry.last_generated_entity_ids.as_deref())
-    {
-        let shared = target
-            .cover_source()
-            .plan(&state.db, CoverAudience::Shared)
-            .await?;
-        if shared.permits_contributors(&state.db, ids).await? {
-            return Ok(());
+    let action = CoverAction::Repair { stale_tag };
+    let current_tag = current.as_ref().map(|row| row.tag.as_str());
+    let skip = action.skip_status(&cfg, key, current_tag).is_some();
+    // A viewer can lose the target itself. Keep a still-safe shared image.
+    let safe = match current_tag.and_then(|tag| cfg.generated_evidence(key, tag)) {
+        Some(GeneratedEvidence::Known(ids)) if !skip => {
+            permits_contributors_tx(
+                &tx,
+                target.kind.targets(),
+                target.target_id,
+                CoverAudience::Shared,
+                &ids,
+            )
+            .await?
         }
+        _ => false,
+    };
+    tx.commit().await?;
+    if skip || safe {
+        return Ok(());
     }
     let resolved = cfg.resolve_target(target.kind, target.target_id, &target.name);
     if let Some(rendered) = render_with_permit(state, &target, resolved, 0, None, permit).await? {

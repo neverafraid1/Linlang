@@ -1,8 +1,7 @@
 use super::*;
-use emby_core::concurrency::lock_unpoisoned;
+use emby_db::repo::external_lists::recovery;
 use emby_db::repo::external_lists::{PERMANENT_ERROR_PREFIX, SyncChange};
 use sha2::{Digest, Sha256};
-use std::sync::Mutex as StdMutex;
 
 use emby_catalog::{charts::select_chart_window, virtual_libraries::physical_library_ids};
 
@@ -53,34 +52,10 @@ impl From<emby_db::DbError> for SyncStepError {
     }
 }
 
-type PermanentCredHashMap = HashMap<i64, (String, [u8; 32])>;
-
-static PERMANENT_FAILURE_CRED_HASHES: OnceLock<StdMutex<PermanentCredHashMap>> = OnceLock::new();
-
-fn permanent_cred_map() -> &'static StdMutex<PermanentCredHashMap> {
-    PERMANENT_FAILURE_CRED_HASHES.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-pub(super) fn clear_permanent_failure_record(list_id: i64) {
-    lock_unpoisoned(permanent_cred_map()).remove(&list_id);
-}
-
-pub(crate) fn clear_permanent_failure_records_for_providers(providers: Option<&[&str]>) {
-    let mut map = lock_unpoisoned(permanent_cred_map());
-    match providers {
-        None => map.clear(),
-        Some(targets) => map.retain(|_, (provider, _)| !targets.contains(&provider.as_str())),
-    }
-}
-
-const MAX_TRACKED_PERMANENT_FAILURE_LISTS: usize = 512;
-
-fn record_permanent_failure_cred_hash(list_id: i64, provider: &str, hash: [u8; 32]) {
-    let mut map = lock_unpoisoned(permanent_cred_map());
-    if !map.contains_key(&list_id) && map.len() >= MAX_TRACKED_PERMANENT_FAILURE_LISTS {
-        map.clear();
-    }
-    map.insert(list_id, (provider.to_owned(), hash));
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncTrigger {
+    Automatic,
+    Manual,
 }
 
 fn hash_optional_field(hasher: &mut Sha256, label: &str, value: Option<&str>) {
@@ -121,48 +96,23 @@ fn compute_provider_cred_hash(
     hasher.finalize().into()
 }
 
-async fn current_provider_cred_hash(state: &LibraryAdmin, provider: &str) -> [u8; 32] {
-    let (tmdb_key, tmdb_base, proxy_url) = {
-        let rt = state.runtime_config.read().await;
-        (
-            non_empty_config_value(rt.tmdb_api_key.clone()),
-            non_empty_config_value(rt.tmdb_api_base_override.clone()),
-            non_empty_config_value(rt.http_proxy.clone()),
-        )
-    };
-    let (trakt_id, trakt_base) = if provider == "trakt_list" {
-        match resolve_trakt_credentials(state).await {
-            Ok(creds) => (Some(creds.client_id), Some(creds.api_base)),
-            Err(_) => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-    compute_provider_cred_hash(
-        provider,
-        tmdb_key.as_deref(),
-        tmdb_base.as_deref(),
-        trakt_id.as_deref(),
-        trakt_base.as_deref(),
-        proxy_url.as_deref(),
-    )
+async fn current_provider_cred_hash(state: &LibraryAdmin, provider: &str) -> AppResult<[u8; 32]> {
+    Ok(load_runtime_sync_snapshot(state, provider)
+        .await?
+        .provider_cred_hash(provider))
 }
 
-async fn permanent_failure_ids_with_changed_credentials(state: &LibraryAdmin) -> HashSet<i64> {
-    let tracked: Vec<(i64, String, [u8; 32])> = lock_unpoisoned(permanent_cred_map())
-        .iter()
-        .map(|(&id, (provider, hash))| (id, provider.clone(), *hash))
-        .collect();
-    if tracked.is_empty() {
-        return HashSet::new();
-    }
+async fn permanent_failure_ids_with_changed_credentials(
+    state: &LibraryAdmin,
+) -> AppResult<HashSet<i64>> {
+    let tracked = recovery::failed_credentials(&state.db).await?;
     let mut current_by_provider: HashMap<String, [u8; 32]> = HashMap::new();
     let mut woken = HashSet::new();
     for (id, provider, recorded_hash) in tracked {
         let current = if let Some(&cached) = current_by_provider.get(&provider) {
             cached
         } else {
-            let computed = current_provider_cred_hash(state, &provider).await;
+            let computed = current_provider_cred_hash(state, &provider).await?;
             current_by_provider.insert(provider.clone(), computed);
             computed
         };
@@ -170,7 +120,7 @@ async fn permanent_failure_ids_with_changed_credentials(state: &LibraryAdmin) ->
             woken.insert(id);
         }
     }
-    woken
+    Ok(woken)
 }
 
 fn truncate_error_message(message: &str, max_chars: usize) -> String {
@@ -287,8 +237,7 @@ async fn match_window(
 struct RuntimeSyncSnapshot {
     tmdb_api_key: Option<String>,
     tmdb_api_base_override: Option<String>,
-    trakt_client_id: Option<String>,
-    trakt_api_base: Option<String>,
+    trakt: Option<TraktRuntimeCredentials>,
     preferred_language: String,
     http: Option<HttpClientSnapshot>,
     fallback_proxy_for_redaction: Option<String>,
@@ -298,8 +247,9 @@ impl RuntimeSyncSnapshot {
     fn proxy_url(&self) -> Option<&str> {
         self.http
             .as_ref()
-            .and_then(|snap| snap.proxy_url.as_deref())
-            .or(self.fallback_proxy_for_redaction.as_deref())
+            .map_or(self.fallback_proxy_for_redaction.as_deref(), |snap| {
+                snap.proxy_url.as_deref()
+            })
     }
 
     fn collect_secrets(&self, source_url: &str) -> Vec<String> {
@@ -307,8 +257,8 @@ impl RuntimeSyncSnapshot {
         if let Some(key) = self.tmdb_api_key.as_deref() {
             out.push(key.to_owned());
         }
-        if let Some(trakt_key) = self.trakt_client_id.as_deref() {
-            out.push(trakt_key.to_owned());
+        if let Some(trakt) = &self.trakt {
+            out.push(trakt.client_id.clone());
         }
         if let Some(proxy) = self.proxy_url() {
             out.push(proxy.to_owned());
@@ -323,43 +273,125 @@ impl RuntimeSyncSnapshot {
             provider,
             self.tmdb_api_key.as_deref(),
             self.tmdb_api_base_override.as_deref(),
-            self.trakt_client_id.as_deref(),
-            self.trakt_api_base.as_deref(),
+            self.trakt.as_ref().map(|creds| creds.client_id.as_str()),
+            self.trakt.as_ref().map(|creds| creds.api_base.as_str()),
             self.proxy_url(),
         )
     }
 }
 
-async fn load_runtime_sync_snapshot(state: &LibraryAdmin) -> RuntimeSyncSnapshot {
-    let (tmdb_api_key, tmdb_api_base_override, preferred_language) = {
+async fn load_runtime_sync_snapshot(
+    state: &LibraryAdmin,
+    provider: &str,
+) -> emby_db::DbResult<RuntimeSyncSnapshot> {
+    let trakt = if provider == "trakt_list" {
+        resolve_trakt_credentials(state).await?
+    } else {
+        None
+    };
+    let (tmdb_api_key, tmdb_api_base_override, preferred_language, proxy) = {
         let rt = state.runtime_config.read().await;
         (
             non_empty_config_value(rt.tmdb_api_key.clone()),
             non_empty_config_value(rt.tmdb_api_base_override.clone()),
             non_empty_config_value(rt.preferred_metadata_language.clone())
                 .unwrap_or_else(|| "zh-CN".to_owned()),
+            non_empty_config_value(rt.http_proxy.clone()),
         )
     };
-    RuntimeSyncSnapshot {
+    Ok(RuntimeSyncSnapshot {
         tmdb_api_key,
         tmdb_api_base_override,
-        trakt_client_id: None,
-        trakt_api_base: None,
+        trakt,
         preferred_language,
         http: None,
-        fallback_proxy_for_redaction: None,
-    }
+        fallback_proxy_for_redaction: proxy,
+    })
 }
 
 struct PreparedSync {
     entries: Vec<UpsertExternalListItem>,
     matches: external_lists::LocalMatches,
+    misses: Vec<[u8; 32]>,
+}
+
+fn enrichment_fingerprint(key: Option<&str>, proxy: Option<&str>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash_optional_field(&mut hash, "tmdb_key", key);
+    hash_optional_field(&mut hash, "http_proxy", proxy);
+    hash.finalize().into()
+}
+
+fn skip_enrichment(trigger: SyncTrigger, stored: Option<[u8; 32]>, current: [u8; 32]) -> bool {
+    trigger == SyncTrigger::Automatic && stored == Some(current)
+}
+
+async fn enrich_window(
+    state: &LibraryAdmin,
+    list: &ExternalListRow,
+    snap: &RuntimeSyncSnapshot,
+    entries: &mut [UpsertExternalListItem],
+    matches: &HashMap<i64, external_lists::LocalMatchTarget>,
+    trigger: SyncTrigger,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Result<(bool, Vec<[u8; 32]>), SyncStepError> {
+    if !matches!(list.provider.as_str(), "mdblist" | "trakt_list") {
+        return Ok((false, Vec::new()));
+    }
+    let existing_items = external_lists::list_items(&state.db, list.id).await?;
+    merge_existing_enriched_metadata(entries, &existing_items, &snap.preferred_language);
+    let fingerprint = enrichment_fingerprint(snap.tmdb_api_key.as_deref(), snap.proxy_url());
+    let previous = recovery::enrichment_misses(&state.db, list.id).await?;
+    // A different detail endpoint can resolve prior item misses even when
+    // the credential/proxy pair governing global suppression is unchanged.
+    let mut progress = EnrichmentProgress::new(
+        entries,
+        snap.provider_cred_hash("tmdb_list"),
+        &snap.preferred_language,
+        &previous,
+    );
+    let stored = recovery::tmdb_suppression(&state.db).await?;
+    let mut ran = false;
+    if list.show_missing_items
+        && !skip_enrichment(trigger, stored, fingerprint)
+        && let Some(api_key) = snap.tmdb_api_key.as_deref()
+        && let Some(http) = snap.http.as_ref()
+    {
+        let secret_strings = snap.collect_secrets(&list.source_url);
+        let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
+        let request = EnrichmentRequest {
+            list_id: list.id,
+            tmdb_api_key: api_key,
+            tmdb_api_base_override: snap.tmdb_api_base_override.as_deref(),
+            language: &snap.preferred_language,
+            secrets: &secrets,
+        };
+        ran = enrich_missing_mdblist_items(
+            state,
+            http,
+            request,
+            matches,
+            entries,
+            &mut progress,
+            cancel_rx,
+        )
+        .await?;
+    }
+    if progress.permanent {
+        recovery::suppress_tmdb(&state.db, stored, fingerprint).await?;
+    } else if trigger == SyncTrigger::Manual && stored == Some(fingerprint) {
+        // Explicit sync releases the suppression even when every candidate
+        // was already localized or an item-level miss.
+        recovery::clear_tmdb_suppression(&state.db, fingerprint).await?;
+    }
+    Ok((ran, progress.misses.into_iter().collect()))
 }
 
 async fn prepare_external_list_sync(
     state: &LibraryAdmin,
     list: &ExternalListRow,
     snap: &mut RuntimeSyncSnapshot,
+    trigger: SyncTrigger,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<PreparedSync, SyncStepError> {
     let pool = &state.db;
@@ -389,23 +421,30 @@ async fn prepare_external_list_sync(
                 state,
                 &http,
                 list,
-                snap.tmdb_api_key.as_deref(),
-                snap.tmdb_api_base_override.as_deref(),
-                &snap.preferred_language,
-                &secrets,
+                EnrichmentRequest {
+                    list_id: list.id,
+                    tmdb_api_key: snap.tmdb_api_key.as_deref().ok_or_else(|| {
+                        SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(
+                            "同步 TMDB 榜单需要先在系统设置中配置 TMDB API Key".into(),
+                        )))
+                    })?,
+                    tmdb_api_base_override: snap.tmdb_api_base_override.as_deref(),
+                    language: &snap.preferred_language,
+                    secrets: &secrets,
+                },
                 cancel_rx,
             )
             .await
         }
         "trakt_list" => {
-            let creds = resolve_trakt_credentials(state)
-                .await
-                .map_err(|err| SyncStepError::Failed(SyncFailure::permanent(err)))?;
-            snap.trakt_client_id = Some(creds.client_id.clone());
-            snap.trakt_api_base = Some(creds.api_base.clone());
+            let creds = snap.trakt.as_ref().ok_or_else(|| {
+                SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(
+                    MISSING_TRAKT_CLIENT_ID_ERROR.into(),
+                )))
+            })?;
             let secret_strings = snap.collect_secrets(&list.source_url);
             let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
-            fetch_trakt_list_items(&creds, &http, list, &secrets, cancel_rx).await
+            fetch_trakt_list_items(creds, &http, list, &secrets, cancel_rx).await
         }
         other => {
             return Err(SyncStepError::Failed(SyncFailure::permanent(
@@ -433,31 +472,16 @@ async fn prepare_external_list_sync(
     )
     .await?;
 
-    let mut did_enrichment_io = false;
-    if matches!(list.provider.as_str(), "mdblist" | "trakt_list") {
-        let existing_items = external_lists::list_items(pool, list.id).await?;
-        merge_existing_enriched_metadata(&mut entries, &existing_items, &snap.preferred_language);
-
-        if list.show_missing_items
-            && let Some(api_key) = snap.tmdb_api_key.as_deref()
-        {
-            let secret_strings = snap.collect_secrets(&list.source_url);
-            let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
-            did_enrichment_io = enrich_missing_mdblist_items(
-                state,
-                &http,
-                list.id,
-                &initial_matches,
-                api_key,
-                snap.tmdb_api_base_override.as_deref(),
-                &snap.preferred_language,
-                &secrets,
-                &mut entries,
-                cancel_rx,
-            )
-            .await?;
-        }
-    }
+    let (did_enrichment_io, misses) = enrich_window(
+        state,
+        list,
+        snap,
+        &mut entries,
+        &initial_matches,
+        trigger,
+        cancel_rx,
+    )
+    .await?;
 
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
@@ -481,7 +505,11 @@ async fn prepare_external_list_sync(
         return Err(SyncStepError::Cancelled);
     }
 
-    Ok(PreparedSync { entries, matches })
+    Ok(PreparedSync {
+        entries,
+        matches,
+        misses,
+    })
 }
 
 /// Compute membership before the edit transaction. Publication checks that
@@ -505,7 +533,6 @@ async fn publish_fetched_owned(
 ) -> AppResult<ListOutcome> {
     let owner = state.clone();
     let expected = list.clone();
-    let list_id = list.id;
     let outcome = state
         .jobs
         .run_owned(async move {
@@ -515,6 +542,7 @@ async fn publish_fetched_owned(
                 &expected,
                 SyncChange::Fetched {
                     items: &prepared.entries,
+                    misses: &prepared.misses,
                     matched: prepared.matches.matched,
                     versions: prepared.matches.versions.as_deref(),
                     at: Utc::now(),
@@ -526,7 +554,6 @@ async fn publish_fetched_owned(
             // media snapshot.
             owner.media_cache.invalidate_media_read_cache().await;
             let (list, synced_collection_items) = published?;
-            clear_permanent_failure_record(list_id);
             Ok::<_, AppError>(ListOutcome {
                 list,
                 total_entries: prepared.entries.len(),
@@ -543,45 +570,43 @@ async fn publish_failed_owned(
     guard: OwnedMutexGuard<()>,
     list: &ExternalListRow,
     err_msg: String,
-    permanent_cred_hash: Option<(String, [u8; 32])>,
-) {
+    permanent_cred_hash: Option<[u8; 32]>,
+) -> AppResult<()> {
     let owner = state.clone();
     let expected = list.clone();
-    let list_id = list.id;
-    let res = state
+    state
         .jobs
         .run_owned(async move {
             let _guard = guard;
-            external_lists::publish_sync(&owner.db, &expected, SyncChange::Failed(&err_msg))
-                .await
-                .map_err(AppError::from)?;
-            match permanent_cred_hash {
-                Some((provider, hash)) => {
-                    record_permanent_failure_cred_hash(list_id, &provider, hash);
-                }
-                None => clear_permanent_failure_record(list_id),
-            }
+            external_lists::publish_sync(
+                &owner.db,
+                &expected,
+                SyncChange::Failed(&err_msg, permanent_cred_hash),
+            )
+            .await?;
             Ok::<_, AppError>(())
         })
-        .await;
-    if let Err(status_err) = res {
-        warn!(
-            list_id,
-            %status_err,
-            "Failed to record external list sync error status"
-        );
-    }
+        .await
 }
 
 pub(super) async fn run_locked(
     state: &LibraryAdmin,
     guard: OwnedMutexGuard<()>,
     list: &ExternalListRow,
+    trigger: SyncTrigger,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> AppResult<Option<ListOutcome>> {
-    let mut snap = load_runtime_sync_snapshot(state).await;
+    let mut snap = load_runtime_sync_snapshot(state, &list.provider).await?;
+    // Recheck the exact credentials used for the request after acquiring the
+    // list guard. A second credentials lookup could race another correction.
+    if trigger == SyncTrigger::Automatic && external_lists::is_permanent_sync_error(list) {
+        let previous = recovery::failed_credential(&state.db, list.id).await?;
+        if previous.is_none_or(|hash| hash == snap.provider_cred_hash(&list.provider)) {
+            return Ok(None);
+        }
+    }
 
-    match prepare_external_list_sync(state, list, &mut snap, cancel_rx).await {
+    match prepare_external_list_sync(state, list, &mut snap, trigger, cancel_rx).await {
         Ok(prepared) => publish_fetched_owned(state, guard, list, prepared)
             .await
             .map(Some),
@@ -591,13 +616,9 @@ pub(super) async fn run_locked(
             let secrets: Vec<&str> = secret_strings.iter().map(String::as_str).collect();
             let (sanitized_err, persisted_msg) =
                 sanitize_sync_error(failure.error, &secrets, failure.kind);
-            let permanent_cred_hash = (failure.kind == SyncFailureKind::Permanent).then(|| {
-                (
-                    list.provider.clone(),
-                    snap.provider_cred_hash(&list.provider),
-                )
-            });
-            publish_failed_owned(state, guard, list, persisted_msg, permanent_cred_hash).await;
+            let permanent_cred_hash = (failure.kind == SyncFailureKind::Permanent)
+                .then(|| snap.provider_cred_hash(&list.provider));
+            publish_failed_owned(state, guard, list, persisted_msg, permanent_cred_hash).await?;
             Err(sanitized_err)
         }
     }
@@ -609,7 +630,7 @@ pub async fn sync_due_external_lists_cancelable(
 ) -> AppResult<(usize, usize)> {
     let at = Utc::now();
     let mut due_ids = external_lists::due_ids(&state.db, at).await?;
-    let cred_changed_ids = permanent_failure_ids_with_changed_credentials(state).await;
+    let cred_changed_ids = permanent_failure_ids_with_changed_credentials(state).await?;
     if !cred_changed_ids.is_empty() {
         let existing: HashSet<i64> = due_ids.iter().copied().collect();
         let mut extra: Vec<i64> = cred_changed_ids
@@ -632,7 +653,7 @@ pub async fn sync_due_external_lists_cancelable(
             break;
         }
         let result = if cred_changed_ids.contains(&id) {
-            service::execute_sync_due_including_permanent(state, id, at, cancel_rx).await
+            service::execute_sync_due_including_permanent(state, id, cancel_rx).await
         } else {
             execute(
                 state,
@@ -672,4 +693,55 @@ pub async fn sync_due_external_lists_cancelable(
     }
 
     Ok((succeeded, failed))
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn restart_recovers_only_after_normalized_credentials_change() {
+        let fingerprint = |id: &str, proxy: &str| {
+            let creds = trakt_credentials_from_sources(HashMap::new(), |name| {
+                (name == "TRAKT_CLIENT_ID").then(|| id.to_owned())
+            })
+            .unwrap();
+            compute_provider_cred_hash(
+                "trakt_list",
+                None,
+                None,
+                Some(&creds.client_id),
+                Some(&creds.api_base),
+                Some(proxy),
+            )
+        };
+        let stored = fingerprint("old", "proxy");
+        assert_eq!(stored, fingerprint(" old ", "proxy "));
+        assert_ne!(stored, fingerprint("new", "proxy"));
+        assert_ne!(stored, fingerprint("old", "new proxy"));
+    }
+
+    #[test]
+    fn only_matching_automatic_enrichment_is_suppressed() {
+        let current = enrichment_fingerprint(Some("key"), None);
+        assert_eq!(current, enrichment_fingerprint(Some(" key "), Some(" ")));
+        assert_ne!(current, enrichment_fingerprint(Some("other"), None));
+        assert_ne!(current, enrichment_fingerprint(Some("key"), Some("proxy")));
+        assert!(skip_enrichment(
+            SyncTrigger::Automatic,
+            Some(current),
+            current
+        ));
+        assert!(!skip_enrichment(
+            SyncTrigger::Manual,
+            Some(current),
+            current
+        ));
+        assert!(!skip_enrichment(
+            SyncTrigger::Automatic,
+            Some([8; 32]),
+            current
+        ));
+        assert!(!skip_enrichment(SyncTrigger::Automatic, None, current));
+    }
 }

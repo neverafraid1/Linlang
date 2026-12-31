@@ -52,9 +52,86 @@ fn cover_patch_requires_a_valid_object_and_preserves_omitted_targets() -> AppRes
     ] {
         assert!(matches!(
             parse_persisted_config(Some(raw)),
-            Err(AppError::InternalError(_))
+            Err(AppError::ValidationError(_))
         ));
     }
+    Ok(())
+}
+
+#[test]
+fn generated_tags_preserve_legacy_unknown_and_reject_impossible_evidence() -> AppResult<()> {
+    let key = "library:7";
+    let raw = r#"{"Targets":{"library:7":{"LastGeneratedTag":"old"}}}"#;
+    let mut cfg = parse_persisted_config(Some(raw))?;
+    assert_eq!(cfg.targets[key].last_generated_entity_ids, None);
+    let live = HashSet::from(["old".into(), "new".into()]);
+    cfg.targets
+        .entry(key.into())
+        .or_default()
+        .record_generation("new".into(), vec![], &live);
+    let saved = parse_persisted_config(Some(&encode_config(&cfg)?))?;
+    assert_eq!(
+        saved.generated_evidence(key, "old"),
+        Some(GeneratedEvidence::Unknown)
+    );
+    assert!(!saved.is_manual_cover(key, Some("old")));
+    assert_eq!(saved.targets[key].last_generated_entity_ids, Some(vec![]));
+    for field in [
+        r#""LastGeneratedEntityIds":null"#,
+        r#""LastGeneratedEntityIds":[1,2,3,4,5,6,7,8,9,10]"#,
+        r#""GeneratedCovers":null"#,
+        r#""GeneratedCovers":{"old":null}"#,
+        r#""GeneratedCovers":{"old":{"unknown":null}}"#,
+        r#""GeneratedCovers":{"old":"unknown","":[]}"#,
+        r#""GeneratedCovers":{"old":"unknown","a":[1,2,3,4,5,6,7,8,9,10]}"#,
+        r#""GeneratedCovers":{"old":"unknown","a":[],"a":[1]}"#,
+        r#""GeneratedCovers":{"old":"unknown","a":[1,1]}"#,
+        r#""GeneratedCovers":{"old":"unknown"," a":[1]}"#,
+        r#""GeneratedCovers":{"old":"unknown","a":[0]}"#,
+        r#""GeneratedCovers":{"old":[]}"#,
+    ] {
+        let bad = raw.replace(r#""old""#, &format!(r#""old",{field}"#));
+        assert!(
+            matches!(
+                parse_persisted_config(Some(&bad)),
+                Err(AppError::ValidationError(_))
+            ),
+            "{bad}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_tag_limit_never_evicts_live_evidence() -> AppResult<()> {
+    let key = "library:7";
+    let mut target = CoverTargetConfig::default();
+    let mut live = HashSet::new();
+    for i in 1..=64 {
+        let tag = format!("tag-{i}");
+        live.insert(tag.clone());
+        target.record_generation(tag, vec![i], &live);
+    }
+    assert!(target.valid_evidence());
+    target.record_generation("extra".into(), vec![65], &live);
+    let mut cfg = CoverGeneratorConfig::default();
+    cfg.targets.insert(key.into(), target);
+    assert!(encode_config(&cfg).is_err());
+    let raw =
+        serde_json::to_string(&cfg).map_err(|error| AppError::InternalError(error.to_string()))?;
+    assert!(parse_persisted_config(Some(&raw)).is_err());
+    live.remove("tag-1");
+    live.insert("extra".into());
+    cfg.targets
+        .entry(key.into())
+        .or_default()
+        .record_generation("extra".into(), vec![65], &live);
+    let saved = parse_persisted_config(Some(&encode_config(&cfg)?))?;
+    assert!(saved.is_manual_cover(key, Some("tag-1")));
+    assert_eq!(
+        saved.generated_evidence(key, "tag-2"),
+        Some(GeneratedEvidence::Known(vec![2]))
+    );
     Ok(())
 }
 
@@ -172,6 +249,32 @@ async fn custom_font_storage_rejects_traversal_and_invalid_bytes()
     let state = crate::runtime::tests::test_state().image_store();
     assert!(delete_custom_font(&state, "../evil.ttf").await.is_err());
     assert!(delete_custom_font(&state, "smiley-sans").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn repair_budget_outlives_the_renderer() -> anyhow::Result<()> {
+    use tokio::sync::oneshot;
+    let admission = Arc::new(Semaphore::new(1));
+    let cpu = Arc::new(Semaphore::new(1));
+    let render = cpu.clone().try_acquire_owned()?;
+    let (rendered, wait_render) = oneshot::channel();
+    let (release, publication) = oneshot::channel();
+    let repair = admitted_repair(Arc::clone(&admission), async move {
+        drop(render);
+        let _ = rendered.send(());
+        publication.await
+    })
+    .ok_or_else(|| anyhow::anyhow!("repair rejected"))?;
+    let task = tokio::spawn(repair);
+    wait_render.await?;
+    assert_eq!(cpu.available_permits(), 1);
+    assert!(admitted_repair(Arc::clone(&admission), async {}).is_none());
+    release
+        .send(())
+        .map_err(|()| anyhow::anyhow!("repair dropped"))?;
+    task.await??;
+    assert!(admitted_repair(Arc::clone(&admission), async {}).is_some());
     Ok(())
 }
 
@@ -497,6 +600,7 @@ fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
         "gen-tag-1".to_string(),
         "2026-12-31T00:00:00Z".to_string(),
         vec![34],
+        &HashSet::from(["gen-tag-1".into()]),
     );
     let serialized = encode_config(&saved_cfg)?;
     let reloaded = parse_persisted_config(Some(&serialized))?;
@@ -534,6 +638,7 @@ fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
         "gen-tag-2".to_string(),
         "2026-12-31T00:01:00Z".to_string(),
         vec![],
+        &HashSet::from(["gen-tag-2".into()]),
     );
     let clear_reloaded = parse_persisted_config(Some(&encode_config(&clear_saved)?))?;
     let clear_batch = prepare_effective_render_config(
@@ -639,7 +744,7 @@ fn effective_render_config_truncates_long_text_while_persisted_json_stays_fail_c
     );
     assert!(matches!(
         parse_persisted_config(Some(&bad_persisted)),
-        Err(AppError::InternalError(_))
+        Err(AppError::ValidationError(_))
     ));
 }
 

@@ -21,7 +21,7 @@ impl TargetDescriptor {
             TargetSource::VirtualLibrary { library, config } => {
                 CoverSource::Virtual(library, config)
             }
-            TargetSource::Collection(collection) => CoverSource::Collection(collection.id),
+            TargetSource::Collection(collection) => CoverSource::Collection(collection),
         }
     }
 }

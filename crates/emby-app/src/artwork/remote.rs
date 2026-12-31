@@ -87,6 +87,8 @@ struct ExternalArtworkEntry {
 #[derive(Default)]
 struct ExternalArtworkCache {
     entries: std::sync::Mutex<HashMap<String, ExternalArtworkEntry>>,
+    #[cfg(test)]
+    cold_reads: std::sync::atomic::AtomicUsize,
     /// Short-lived lock used only inside `spawn_blocking` while pruning the
     /// cache directory so concurrent writers for distinct URLs do not race.
     prune_lock: Arc<std::sync::Mutex<()>>,
@@ -120,12 +122,17 @@ impl ExternalArtworkCache {
         entries.insert(key, entry);
     }
 
-    fn remove(&self, key: &str) {
+    fn remove_if_current(&self, key: &str, tag: &str) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries.remove(key);
+        if entries
+            .get(key)
+            .is_some_and(|entry| entry.content_tag == tag)
+        {
+            entries.remove(key);
+        }
     }
 
     fn remove_many(&self, keys: &[String]) {
@@ -133,8 +140,14 @@ impl ExternalArtworkCache {
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for key in keys {
-            entries.remove(key);
+        for stem in keys {
+            if let Some((key, tag)) = stem.split_once('.')
+                && entries
+                    .get(key)
+                    .is_some_and(|entry| entry.content_tag == tag)
+            {
+                entries.remove(key);
+            }
         }
     }
 }
@@ -596,12 +609,42 @@ fn external_artwork_url_hash(url: &str) -> String {
 }
 
 fn external_artwork_content_tag(url_hash: &str, bytes: &[u8]) -> String {
-    let content_hash = hex::encode(&Sha256::digest(bytes)[..12]);
+    let content_hash = hex::encode(Sha256::digest(bytes));
     format!("ext-{}-{content_hash}", &url_hash[..12])
 }
 
-fn external_artwork_cache_path(cache_dir: &Path, url_hash: &str) -> PathBuf {
-    external_artwork_cache_dir(cache_dir).join(format!("{url_hash}.img"))
+// A path handed to the original stream, header probe or renderer must identify
+// the same bytes across every open, even after the URL has been refreshed.
+fn external_artwork_cache_path(cache_dir: &Path, url_hash: &str, tag: &str) -> PathBuf {
+    external_artwork_cache_dir(cache_dir).join(format!("{url_hash}.{tag}.img"))
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-external-artwork-cache)
+fn discover_external_artwork(
+    cache_dir: &Path,
+    url_hash: &str,
+) -> Option<(PathBuf, SystemTime, u64)> {
+    let dir = std::fs::read_dir(external_artwork_cache_dir(cache_dir)).ok()?;
+    let prefix = format!("{url_hash}.ext-");
+    let mut newest = None;
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix) || !name.ends_with(".img") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || !(1..=MAX_REMOTE_IMAGE_BYTES as u64).contains(&meta.len()) {
+            continue;
+        }
+        let modified = meta.modified().ok()?;
+        if newest.as_ref().is_none_or(|&(_, time, _)| modified > time) {
+            newest = Some((entry.path(), modified, meta.len()));
+        }
+    }
+    newest
 }
 
 fn is_external_cache_fresh(modified: SystemTime, now: SystemTime, ttl: Duration) -> bool {
@@ -614,6 +657,7 @@ fn is_external_cache_fresh(modified: SystemTime, now: SystemTime, ttl: Duration)
     }
 }
 
+#[derive(Clone)]
 struct ValidatedExternalArtwork {
     bytes: bytes::Bytes,
     mime: &'static str,
@@ -627,32 +671,28 @@ enum ValidatedFetch {
     InvalidImage,
 }
 
-#[allow(clippy::too_many_arguments)]
 // runtime-guard: allow-blocking(spawn_blocking-external-artwork-cache)
 fn persist_external_artwork_blocking(
     cache: &ExternalArtworkCache,
     dir: &Path,
     final_path: &Path,
-    temp_path: PathBuf,
     url_hash: String,
-    bytes: &[u8],
-    mime: &'static str,
-    content_tag: String,
-    dimensions: Option<(u32, u32)>,
+    validated: ValidatedExternalArtwork,
     policy: ExternalArtworkCachePolicy,
     now: SystemTime,
 ) -> std::io::Result<()> {
+    use std::io::Write;
+
     std::fs::create_dir_all(dir)?;
+    let temp_path = dir.join(format!(".{url_hash}.{}.tmp", Uuid::new_v4().simple()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp_path)?;
     let mut temp_guard = crate::temp_file::TempFileGuard::new(temp_path.clone());
-    {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-    }
+    file.write_all(&validated.bytes)?;
+    file.flush()?;
+    drop(file);
     // Serialize rename, metadata stat, eviction, and in-memory index update
     // under `prune_lock` so a concurrent writer cannot delete `final_path`
     // before its entry is published or leave a phantom index entry behind.
@@ -672,9 +712,9 @@ fn persist_external_artwork_blocking(
     cache.insert(
         url_hash,
         ExternalArtworkEntry {
-            mime,
-            content_tag,
-            dimensions,
+            mime: validated.mime,
+            content_tag: validated.content_tag,
+            dimensions: validated.dimensions,
             modified,
             size,
             last_access: now,
@@ -693,6 +733,10 @@ fn prune_external_artwork_dir_locked(
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
+    let current_key = keep_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split('.').next());
     let mut retained: Vec<(SystemTime, PathBuf, String, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
     let mut evicted_keys = Vec::new();
@@ -714,10 +758,12 @@ fn prune_external_artwork_dir_locked(
         }
         let len = meta.len();
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if path != keep_path && !is_external_cache_fresh(modified, now, policy.ttl) {
-            if std::fs::remove_file(&path).is_ok() {
-                evicted_keys.push(stem.to_owned());
-            }
+        let key = stem.split_once('.').map_or(stem, |(key, _)| key);
+        if path != keep_path
+            && (Some(key) == current_key || !is_external_cache_fresh(modified, now, policy.ttl))
+            && std::fs::remove_file(&path).is_ok()
+        {
+            evicted_keys.push(stem.to_owned());
             continue;
         }
         total_bytes = total_bytes.saturating_add(len);
@@ -742,58 +788,97 @@ fn prune_external_artwork_dir_locked(
 }
 
 impl RemoteImages {
-    pub fn invalidate_external_artwork(&self, url: &str) {
-        self.external_cache.remove(&external_artwork_url_hash(url));
+    pub fn invalidate_external_artwork(&self, url: &str, tag: &str) {
+        self.external_cache
+            .remove_if_current(&external_artwork_url_hash(url), tag);
     }
 
-    async fn try_load_cached_external_artwork(
+    fn indexed_external_artwork(
         &self,
         cache_dir: &Path,
         url_hash: &str,
         policy: ExternalArtworkCachePolicy,
         now: SystemTime,
     ) -> Option<CachedExternalArtwork> {
-        if policy.ttl.is_zero() || policy.max_bytes == 0 {
-            return None;
-        }
-        let path = external_artwork_cache_path(cache_dir, url_hash);
-        let meta = match tokio::fs::metadata(&path).await {
-            Ok(meta)
-                if meta.is_file()
-                    && meta.len() > 0
-                    && meta.len() <= MAX_REMOTE_IMAGE_BYTES as u64 =>
-            {
-                meta
-            }
-            _ => {
-                self.external_cache.remove(url_hash);
-                return None;
-            }
-        };
-        let modified = meta.modified().ok()?;
-        if !is_external_cache_fresh(modified, now, policy.ttl) {
-            self.external_cache.remove(url_hash);
-            return None;
-        }
-        let size = meta.len();
-        if let Some(entry) = self.external_cache.get(url_hash, now)
-            && entry.size == size
-            && entry.modified == modified
+        let entry = self.external_cache.get(url_hash, now)?;
+        if entry.size > policy.max_bytes
+            || !is_external_cache_fresh(entry.modified, now, policy.ttl)
         {
-            return Some(CachedExternalArtwork {
-                path,
-                mime: entry.mime,
-                content_tag: entry.content_tag,
-                dimensions: entry.dimensions,
-            });
+            return None;
         }
-        let bytes = tokio::fs::read(&path).await.ok()?;
+        Some(CachedExternalArtwork {
+            path: external_artwork_cache_path(cache_dir, url_hash, &entry.content_tag),
+            mime: entry.mime,
+            content_tag: entry.content_tag,
+            dimensions: entry.dimensions,
+        })
+    }
+
+    // The blocking worker keeps both the URL guard and the download permit
+    // through disk I/O, hashing and index publication even if its waiter drops.
+    async fn load_cold_external_artwork(
+        &self,
+        cache_dir: &Path,
+        url_hash: &str,
+        policy: ExternalArtworkCachePolicy,
+        now: SystemTime,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> AppResult<(
+        Option<CachedExternalArtwork>,
+        tokio::sync::OwnedMutexGuard<()>,
+    )> {
+        if policy.ttl.is_zero() || policy.max_bytes == 0 {
+            return Ok((None, guard));
+        }
+        let permit = Arc::clone(&self.remote_image_download_semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::ServiceUnavailable("远程图片下载并发队列暂不可用".into()))?;
+        let images = self.clone();
+        let dir = cache_dir.to_owned();
+        let key = url_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let hit = images.read_cached_artwork_blocking(&dir, &key, policy, now);
+            (hit, guard)
+        })
+        .await
+        .map_err(|err| {
+            AppError::InternalError(format!("External artwork cache worker failed: {err}"))
+        })
+    }
+
+    // runtime-guard: allow-blocking(spawn_blocking-external-artwork-cache)
+    fn read_cached_artwork_blocking(
+        &self,
+        cache_dir: &Path,
+        url_hash: &str,
+        policy: ExternalArtworkCachePolicy,
+        now: SystemTime,
+    ) -> Option<CachedExternalArtwork> {
+        use std::io::Read;
+        let (path, modified, size) = discover_external_artwork(cache_dir, url_hash)?;
+        if size > policy.max_bytes || !is_external_cache_fresh(modified, now, policy.ttl) {
+            return None;
+        }
+        #[cfg(test)]
+        self.external_cache
+            .cold_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut bytes = Vec::with_capacity(size as usize);
+        std::fs::File::open(&path)
+            .ok()?
+            .take(size + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
         if bytes.len() as u64 != size || !has_raster_image_signature(&bytes) {
-            self.external_cache.remove(url_hash);
+            return None;
+        }
+        let content_tag = external_artwork_content_tag(url_hash, &bytes);
+        if path != external_artwork_cache_path(cache_dir, url_hash, &content_tag) {
             return None;
         }
         let mime = crate::artwork::format_to_mime(crate::image_store::infer_image_format(&bytes));
-        let content_tag = external_artwork_content_tag(url_hash, &bytes);
         self.external_cache.insert(
             url_hash.to_owned(),
             ExternalArtworkEntry {
@@ -851,7 +936,6 @@ impl RemoteImages {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn persist_external_artwork_owned(
         &self,
         cache_dir: &Path,
@@ -862,32 +946,24 @@ impl RemoteImages {
         download_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Option<CachedExternalArtwork> {
         let dir = external_artwork_cache_dir(cache_dir);
-        let final_path = external_artwork_cache_path(cache_dir, url_hash);
-        let temp_path = dir.join(format!(".{url_hash}.{}.tmp", Uuid::new_v4().simple()));
+        let final_path = external_artwork_cache_path(cache_dir, url_hash, &validated.content_tag);
         let cache = Arc::clone(&self.external_cache);
-        let persist_bytes = validated.bytes.clone();
+        let persist_item = validated.clone();
         let persist_path = final_path.clone();
         let persist_hash = url_hash.to_owned();
-        let persist_tag = validated.content_tag.clone();
-        let mime = validated.mime;
-        let dimensions = validated.dimensions;
 
         let persisted: AppResult<bool> = self
             .store
             .jobs
             .run_owned(async move {
-                let _guard = download_guard;
                 let io_result = tokio::task::spawn_blocking(move || {
+                    let _guard = download_guard;
                     persist_external_artwork_blocking(
                         &cache,
                         &dir,
                         &persist_path,
-                        temp_path,
                         persist_hash,
-                        &persist_bytes,
-                        mime,
-                        persist_tag,
-                        dimensions,
+                        persist_item,
                         policy,
                         now,
                     )
@@ -909,9 +985,9 @@ impl RemoteImages {
 
         matches!(persisted, Ok(true)).then(|| CachedExternalArtwork {
             path: final_path,
-            mime,
+            mime: validated.mime,
             content_tag: validated.content_tag.clone(),
-            dimensions,
+            dimensions: validated.dimensions,
         })
     }
 
@@ -944,10 +1020,7 @@ impl RemoteImages {
         validate_remote_image_url(&parsed, false)?;
 
         let url_hash = external_artwork_url_hash(url);
-        if let Some(hit) = self
-            .try_load_cached_external_artwork(cache_dir, &url_hash, policy, now)
-            .await
-        {
+        if let Some(hit) = self.indexed_external_artwork(cache_dir, &url_hash, policy, now) {
             return Ok(ExternalArtworkFetchOutcome::Ready(
                 ExternalArtworkSource::File(hit),
             ));
@@ -956,10 +1029,16 @@ impl RemoteImages {
         let lock = self.remote_image_download_lock(format!("external-artwork:{url_hash}"));
         let download_guard = lock.lock_owned().await;
 
-        if let Some(hit) = self
-            .try_load_cached_external_artwork(cache_dir, &url_hash, policy, now)
-            .await
-        {
+        if let Some(hit) = self.indexed_external_artwork(cache_dir, &url_hash, policy, now) {
+            return Ok(ExternalArtworkFetchOutcome::Ready(
+                ExternalArtworkSource::File(hit),
+            ));
+        }
+
+        let (hit, download_guard) = self
+            .load_cold_external_artwork(cache_dir, &url_hash, policy, now, download_guard)
+            .await?;
+        if let Some(hit) = hit {
             return Ok(ExternalArtworkFetchOutcome::Ready(
                 ExternalArtworkSource::File(hit),
             ));
@@ -1026,6 +1105,60 @@ pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
 #[cfg(test)]
 mod remote_tests {
     use super::*;
+
+    fn cached_file(outcome: ExternalArtworkFetchOutcome) -> CachedExternalArtwork {
+        let ExternalArtworkFetchOutcome::Ready(ExternalArtworkSource::File(file)) = outcome else {
+            panic!("expected cached file");
+        };
+        file
+    }
+
+    #[tokio::test]
+    async fn cold_read_waits_for_a_permit_and_coalesces() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let images = crate::runtime::tests::test_state().remote_images();
+        let url = "https://example.org/poster.jpg";
+        let key = external_artwork_url_hash(url);
+        let bytes = b"GIF89a";
+        let tag = external_artwork_content_tag(&key, bytes);
+        tokio::fs::create_dir_all(external_artwork_cache_dir(root.path())).await?;
+        tokio::fs::write(external_artwork_cache_path(root.path(), &key, &tag), bytes).await?;
+        let permits = images
+            .remote_image_download_semaphore
+            .acquire_many(4)
+            .await
+            .unwrap();
+        let first = images.load_or_fetch_external_artwork(root.path(), url);
+        let second = images.load_or_fetch_external_artwork(root.path(), url);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        let lock = images.remote_image_download_lock(format!("external-artwork:{key}"));
+        assert!(lock.try_lock().is_err());
+        let reads = || {
+            images
+                .external_cache
+                .cold_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(reads(), 0);
+        drop(permits);
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(cached_file(first?).content_tag, tag);
+        assert_eq!(cached_file(second?).content_tag, tag);
+        images.invalidate_external_artwork(url, "obsolete-tag");
+        assert_eq!(
+            cached_file(
+                images
+                    .load_or_fetch_external_artwork(root.path(), url)
+                    .await?
+            )
+            .content_tag,
+            tag
+        );
+        assert_eq!(reads(), 1);
+        Ok(())
+    }
 
     #[test]
     fn image_change_key_tracks_the_owner_and_canonical_type_across_actions() {

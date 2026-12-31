@@ -965,12 +965,38 @@ pub async fn access_profile(pool: &PgPool, id: Uuid) -> DbResult<Option<UserAcce
         .map_err(orm_err)
 }
 
+pub async fn cover_policies_tx(
+    tx: &crate::DbTransaction,
+    ids: &[Uuid],
+) -> DbResult<HashMap<Uuid, JsonValue>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = Users::find()
+        .select_only()
+        .columns([Column::Id, Column::Policy])
+        .filter(col_eq_any(Column::Id, ids.to_vec()))
+        .into_tuple::<(Uuid, JsonValue)>()
+        .all(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().collect())
+}
+
 pub async fn get_policy(pool: &PgPool, id: Uuid) -> DbResult<Option<JsonValue>> {
+    get_policy_on(&orm_db(pool), id).await
+}
+
+pub async fn get_policy_tx(tx: &crate::DbTransaction, id: Uuid) -> DbResult<Option<JsonValue>> {
+    get_policy_on(tx.conn(), id).await
+}
+
+async fn get_policy_on(db: &impl ConnectionTrait, id: Uuid) -> DbResult<Option<JsonValue>> {
     Users::find_by_id(id)
         .select_only()
         .column(Column::Policy)
         .into_tuple::<JsonValue>()
-        .one(&orm_db(pool))
+        .one(db)
         .await
         .map_err(orm_err)
 }
@@ -1019,6 +1045,18 @@ impl CoverUserPolicy {
 }
 
 pub async fn list_active_non_admin_cover_policies(pool: &PgPool) -> DbResult<Vec<CoverUserPolicy>> {
+    list_active_non_admin_cover_policies_on(&orm_db(pool)).await
+}
+
+pub async fn list_active_non_admin_cover_policies_tx(
+    tx: &crate::DbTransaction,
+) -> DbResult<Vec<CoverUserPolicy>> {
+    list_active_non_admin_cover_policies_on(tx.conn()).await
+}
+
+async fn list_active_non_admin_cover_policies_on(
+    db: &impl ConnectionTrait,
+) -> DbResult<Vec<CoverUserPolicy>> {
     let rows = Users::find()
         .select_only()
         .columns([Column::Id, Column::Policy])
@@ -1028,7 +1066,7 @@ pub async fn list_active_non_admin_cover_policies(pool: &PgPool) -> DbResult<Vec
             "policy->'IsAdministrator' IS DISTINCT FROM 'true'::jsonb",
         ))
         .into_tuple::<(Uuid, JsonValue)>()
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map_err(orm_err)?;
     Ok(rows

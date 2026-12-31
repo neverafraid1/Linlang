@@ -967,6 +967,28 @@ pub(super) fn unbounded_virtual_entity_subquery(q: &ItemQuery) -> SelectStatemen
     select
 }
 
+pub(super) fn cover_membership(q: &ItemQuery, requested: Option<&[i64]>) -> SelectStatement {
+    if let Some(rule) = q
+        .virtual_rule
+        .as_ref()
+        .filter(|r| r.max_pool_items.is_some())
+    {
+        return Query::select()
+            .column(ENTITY)
+            .from_subquery(bounded_pool_subquery(q, rule), "cover_pool")
+            .to_owned();
+    }
+    let mut select = unbounded_virtual_entity_subquery(q);
+    if let Some(ids) = requested {
+        select.and_where(crate::orm::alias_col_eq_any(
+            Alias::new("media_items"),
+            crate::entities::media_entities::Column::Id,
+            ids.to_vec(),
+        ));
+    }
+    select
+}
+
 const VERSION_PRIORITY: &str = "CASE WHEN run_time_ticks IS NULL THEN 1 ELSE 0 END";
 
 /// One representative per entity (or per content_id for collections) before any
@@ -1564,6 +1586,36 @@ fn latest_per_series(q: &ItemQuery) -> SelectStatement {
 mod tests {
     use super::super::version_group_sql;
     use super::*;
+
+    #[test]
+    fn uncapped_pinned_cover_checks_probe_requested_entities_inside_the_rule() {
+        let query = ItemQuery {
+            item_type: Some("Movie".into()),
+            library_ids: Some(vec![5]),
+            collapse_media_versions: true,
+            virtual_rule: Some(VirtualLibraryQuery {
+                pinned_item_ids: vec![42],
+                rule_min_community_rating: Some(9.9),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let sql = DbBackend::Postgres
+            .build(&query.cover_membership(Some(&[7, 8])))
+            .sql
+            .replace('"', "")
+            .to_ascii_lowercase();
+        assert!(sql.contains("media_items.id = any"), "{sql}");
+        assert!(sql.contains("primary_version_id = any"), "{sql}");
+        assert!(
+            sql.contains(" or ") && sql.contains("community_rating"),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("order by") && !sql.contains("cover_pool"),
+            "{sql}"
+        );
+    }
 
     #[test]
     fn ordinary_catalog_pages_expand_profiles_only_after_selecting_ids() {

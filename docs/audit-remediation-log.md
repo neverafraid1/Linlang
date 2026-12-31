@@ -254,16 +254,22 @@
 - **预提交对抗自审拦截 2 项阻断 + 3 项细节修复**：① `ExternalArtworkCache` 将 `rename -> metadata -> prune -> remove_many -> insert` 统一纳入 `prune_lock` 临界区根除并发淘汰幻影索引与 `ENOENT`；② 补齐 `emby-catalog/src/covers/mod.rs:186` 自动物理源类型过滤；③ `shift_pg_placeholders_impl` 增加左标识符边界与 `--`/`/* */` 注释跳过、`build_bounded_pool_stage1_query` 防止 `has_explicit_client_sort` 时回退客户端排序、`resolve_genre_names_by_ids` 精确追踪未解哈希 ID 与 `query.library_ids`。
 - **验证（M5 Wave 2）**：`cargo fmt --all -- --check` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 1,299/1,299 全过（`emby-db` 165、`emby-catalog` 85、`emby-app` 747、`emby-api` 302）；独立临时 PG 19.0 库 9+ 套集成（`external_lists_test`、`virtual_libraries_test`、`items_test`、`access_policy_test`、`client_compat_test`、`search_and_index_regression_test`、`seaorm_batch3_query_test`、`seaorm_batch2_curation_test`、`images_test`、`module4_metadata_images_test`、`cover_generator_test`）90/90 全过，自审复验 25/25 全过。
 
-### Wave 3：共享生成封面受众安全与统一副标题解析（22 个源码与测试文件）
-- **共享生成封面受众求交与零泄露服务校验**（`M5-P1-6`）：
-  - 新增 `crates/emby-catalog/src/covers/audience.rs`，为物理库、规则虚拟库、外部榜单虚拟库及所有共享合集（`manual`/`smart`/`external`）统一解析受众集合（兼容 `EnableAllFolders`、`EnabledFolders`、`EnabledVirtualLibraries`、`MaxParentalRating`、`BlockedTags`、`AllowedTags`、`BlockUnratedItems` 及 `is_disabled`），并仅在**全体可访问用户交集**内挑选共享封面候选海报；私有合集严格限定为所有者本人；
-  - 在 `emby-db` 新增 `ItemQuery::policy_extra_inclusive_tag_allowlists` 与 `query_visibility_condition`，将多用户受众并集屏蔽标签与全部白名单标签交集一次性下推至单次索引 SQL，根除内存二次过滤与二次方 `OFFSET` 翻页；单用户无上限 `watched_filter` 保持 `Members::Rule`、多用户走 `Members::MultiRule`，有界池先按模式排序再截断，避免 HTTP GET 触发 50k 物化；
-  - `emby-cover-render::RenderedCover` 新增 `decoded_poster_indices`（保持 0 工作区依赖），持久化实际参与渲染的贡献者实体集合 `cover_contributors`（在 `permits_contributors` 二次校验通过后再 `stage_primary_image`，`Skipped` 分支自动清理未引用落盘文件）；
-  - `GET /Items/{id}/Images/Primary` 与 `/Items/{id}/Images` 统一校验贡献者访问权：对任意不可访问或无贡献者记录的旧共享生成封面直接拒绝并返回占位/404 而不泄露受限海报，同时保留 `/Items/{id}/Images` 列表 HTTP 200 及 Backdrop/Logo/Thumb 展示，不破坏非 Primary 资产接口。
+### Wave 3：共享生成封面受众安全与统一副标题解析
+- **共享生成封面受众与交付校验**（`M5-P1-6`）
+  - 物理库、规则库、外部榜单与共享合集按可访问受众求交，私有合集按所有者选图。策略解析支持 `EnableAllFolders`、`EnabledFolders`、`MaxParentalRating`、`BlockedTags`、`IsTagBlockingModeInclusive`、`BlockUnratedItems` 和 `IsDisabled`。出现不支持的 `AllowedTags` 或 `EnabledVirtualLibraries` 即报验证错误。没有启用的非管理员账户时，允许管理员生成和查看海报封面，匿名请求只可读取有明确空贡献者记录的装饰性生成封面。
+  - 实体自身的条件可合并策略查询。涉及剧集分辨率、HDR、时长、个人观看状态或有上限的排序池时，按用户分别判断父实体，再对结果求交。无上限规则即使含置顶项也只按请求的贡献者实体 ID 复核，在来源和权限范围内判断置顶或规则命中。候选生成在 SQL 内排序分页。有上限的池先定排名再查成员。
+  - 外部榜单虚拟库与已同步且展示缺失项的外部合集，在生成时逐个受众调用 `charts::cover_versions`，交付与发布在同一事务内按受众批量匹配，沿用榜单窗口、置顶、内容去重、缺失项占位与数量上限。同步前及仅展示本地内容的合集使用已提交的 `collection_items`。
+  - `emby-cover-render` 保持零工作区依赖。`used_poster_indices()` 返回实际绘制或参与自动取色的原输入下标并集。配置按每个目标的存活 Primary 标签保存最多 64 条证据，每条最多 9 个不同的正实体 ID。显式空数组表示装饰图，旧标签缺失证据时拒绝交付，显式 null、重复键和非法证据均拒绝载入。发布时按替换后的所有 Primary 槽位清理失效记录。
+  - GET、HEAD 和图片列表对所有 Primary 下标在同一只读可重复读事务中读取图片、配置、目标、策略、成员和贡献者。拒绝时单图返回 404，列表仅移除对应行。浏览、媒体库和合集投影批量去除不可见的 Primary 标签。生成图原图及变体的 200、304 和 HEAD 均设 `Cache-Control: private, no-cache`，并按 `X-Emby-Token`、`X-Emby-Authorization`、`Authorization` 区分缓存。带标签的普通图片维持原缓存策略。
+  - 只读事务结束后仅为已认证请求的失效 Primary/0 触发自动修复。每目标互斥，最多同时运行 4 个完整修复任务，渲染另限 2 个。先在事务外暂存不可变内容寻址文件，取得设置和目标行锁后在发布事务内复核贡献者。失效时回滚，提交或回滚后立即释放配置互斥锁。跳过或失败时共享文件留给宽限期回收，缓存失效与旧路径清理均在锁外执行。
 - **封面生成器与前端一致的统一默认副标题解析**（`M8-P1-4`）：
   - 统一 `crates/emby-app/src/cover_generator/{render,settings,targets,config}.rs` 围绕 `default_target_subtitle(default_name, kind)` 解析默认副标题，显式保留空字符串清空语义并拦截空白标题覆写，确保“自定义标题 + 清空副标题”在预览、即时生成与后续批量生成之间完全一致。
-- **预提交对抗自审拦截 4 项阻断 + 3 项优化修复**：① 外部榜单虚拟库先解受众再逐人求 `charts::cover_versions` 后取交集；② `/Items/{id}/Images` 将 `ImageRead` 解耦于 `Primary` 探针，仅对不可用/过时 Primary index-0 裁剪行而不误伤 200 列表与其他图类；③ 虚拟库规则查询传递 `has_explicit_client_sort = false` 并下推多用户标签交集到 SQL；④ `RenderedCover::decoded_poster_indices` 消除双次全像素解码，移动 `stage_primary_image` 至复检之后并守卫空白标题覆写。
-- **验证（M5 Wave 3）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 1,076/1,076 全过（`emby-cover-render` 27、`emby-db` 165、`emby-catalog` 85、`emby-app` 748、`emby-api::artwork` 51）；独立临时 PG 19.0 库 6 套集成（`cover_generator_test`、`images_test`、`access_policy_test`、`external_lists_test`、`virtual_libraries_test`、`module4_metadata_images_test`）39/39 全过。
+- **本轮回归覆盖**：在现有 PG19 用例中加入换序与压缩、并发变更、发布锁、缓存与浏览标签、榜单占位、剧集与置顶、管理员和匿名访问场景；单元用例覆盖证据解析、策略拒绝、渲染下标、修复并发与 SQL 范围。
+- **M5 Wave 1+2 复审收口（Codex 6.3 Astra Ultra Fast 20 项全量闭环：5 P1 · 12 P2 · 3 OPT）**：
+  - 外部榜单：`enriched_language` 仅在 TMDB 实际提供本地化标题与简介后才落盘（不因仅拉到海报污染文本 provenance）；新增 `emby-db/src/repo/external_lists/recovery.rs` 将永久 TMDB 富化失败、Trakt 失败凭据指纹与每榜 404 项 miss 摘要持久化至 `settings` 表（零新迁移），随凭据/代理真实变更在事务内自动重置；严格白名单化瞬态错误（未知 JSON 错误信封/状态码/DNS 报错默认永久错误）；非源/凭据编辑不再误重启永久失败列表；不确定 DB 提交报错一律失效缓存同时保留幂等无变更重放的 `media_read_cache_epoch` 稳定；
+  - 智能合集与偏好：采纳升序换锁重入后及 PostgreSQL `FOR UPDATE` 行锁内比对预期虚拟库定义防并发编辑丢失；编辑发布在 `lock_current_rule()` 下同步校验 `last_synced_at` 与成员快照防覆盖跨进程更新；`DisplayPreferences` 在 `lookup()`、编辑闭包前及子树校验中全量施加 Fail-Closed 校验；
+  - 浏览、外榜过滤、海报缓存与 SQL 优化：全路由统一透传运行态 `enable_pinyin_sort` 至有界虚拟库 Stage 1；首页 Resume 显式 `limit` 上限收口至 `1000`；外榜首映日期过滤取消伪造 `YYYY-01-01`（纯年份按日历年 Fail-Closed）；外榜标签过滤保留有效首尾空白；外榜虚拟海报切内容寻址路径并把冷缓存磁盘读/哈希纳入单飞锁与并发许可，测试以确定性 `poll!`/`Notify` 替换 `yield_now()`；播放列表 `ListItemIds` 筛选与 `ChildCount` 批量下推 SQL；混合数字与哈希 `GenreIds` 排除已解析数字 ID；6 项无上限虚拟库分类/前缀 SQL 下推函数全量接入生产路径。
+- **验证（M5 最终收口）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 1,429/1,429 全过（`emby-cover-render` 28、`emby-db` 179、`emby-catalog` 90、`emby-app` 827、`emby-api` 305）；独立临时 PG 19.0 库 11 套集成（`cover_generator_test`、`images_test`、`access_policy_test`、`external_lists_test` 9/9、`virtual_libraries_test`、`items_test`、`seaorm_batch2_curation_test`、`seaorm_batch2_test`、`seaorm_batch3_people_test`、`seaorm_batch3_taxonomy_test`、`seaorm_batch3_query_test`）92/92 全过。**M5 全部彻底闭环。**
 
 ---
 

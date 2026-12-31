@@ -119,10 +119,18 @@ async fn run_refresh_external_lists_task(
     if *cancel_rx.borrow() {
         return Ok(());
     }
+    let enable_pinyin_sort = state
+        .library
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_pinyin_sort;
     let refreshed = crate::smart_collections::refresh_all_smart_collections(
         Some(&state.library.jobs),
         &state.db,
         &state.library.media_cache,
+        enable_pinyin_sort,
         Some(&cancel_rx),
     )
     .await

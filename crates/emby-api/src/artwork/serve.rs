@@ -84,7 +84,8 @@ async fn inspect_owner_images(
     let rows = state.assets.list(read).await?;
     let mut listed = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
-    for row in rows {
+    for delivered in rows {
+        let row = delivered.image;
         let available = match probe_local_file(FsPath::new(&row.path)).await {
             LocalFileProbe::File(_) => true,
             LocalFileProbe::Missing => {
@@ -177,9 +178,7 @@ pub(crate) async fn serve_item_image(
         &state,
         auth.principal(),
         auth.is_admin,
-        &path.id,
-        &path.image_type,
-        path.index,
+        (&path.id, &path.image_type, path.index),
         q,
         &headers,
         method != Method::HEAD,
@@ -187,14 +186,11 @@ pub(crate) async fn serve_item_image(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_image(
     state: &ArtworkRoutes,
     principal: AccessPrincipal,
     is_admin: bool,
-    id: &str,
-    image_type: &str,
-    index: i32,
+    (id, image_type, index): (&str, &str, i32),
     q: ImageQuery,
     request_headers: &HeaderMap,
     include_body: bool,
@@ -234,9 +230,7 @@ pub(super) async fn serve_image(
                 state,
                 principal,
                 is_admin,
-                item_id,
-                canonical_type,
-                index,
+                (item_id, canonical_type, index),
                 &q,
                 request_headers,
                 include_body,
@@ -415,8 +409,23 @@ impl ItemImageRequest<'_> {
             .owner_image(owner, image_type, index)
             .await?;
         if let Some(img) = row
-            && let Some(response) = self.serve_row(owner.storage_type, &img).await
+            && let Some(mut response) = self.serve_row(owner.storage_type, &img).await
         {
+            // Original, resized, transcoded and conditional GET/HEAD responses
+            // all return through this point after authorization.
+            if img.is_generated_cover {
+                let headers = response.headers_mut();
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("private, no-cache"),
+                );
+                headers.append(
+                    header::VARY,
+                    axum::http::HeaderValue::from_static(
+                        "X-Emby-Token, X-Emby-Authorization, Authorization",
+                    ),
+                );
+            }
             return Ok(response);
         }
         if owner.storage_type == "Library" {
@@ -529,7 +538,6 @@ async fn serve_memory_external_artwork(
     response
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_cached_file_external_artwork(
     state: &ArtworkRoutes,
     principal: AccessPrincipal,
@@ -538,7 +546,6 @@ async fn serve_cached_file_external_artwork(
     q: &ImageQuery,
     request_headers: &HeaderMap,
     include_body: bool,
-    allow_retry: bool,
 ) -> Option<Response> {
     if let Some(dims) = cached.dimensions {
         state.cache_image_dimensions(cached.content_tag.clone(), dims);
@@ -559,12 +566,12 @@ async fn serve_cached_file_external_artwork(
             attach_nosniff_header(&mut response);
             Some(response)
         }
-        LocalImageOutcome::Missing if allow_retry => {
-            state.images.remote.invalidate_external_artwork(remote_url);
-            None
-        }
         LocalImageOutcome::Missing => {
-            Some((StatusCode::BAD_GATEWAY, "Cached remote image disappeared").into_response())
+            state
+                .images
+                .remote
+                .invalidate_external_artwork(remote_url, &cached.content_tag);
+            None
         }
         LocalImageOutcome::Unavailable(error) => Some(image_unavailable_response(
             &cached.path.to_string_lossy(),
@@ -574,7 +581,6 @@ async fn serve_cached_file_external_artwork(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_external_artwork_url(
     state: &ArtworkRoutes,
     principal: AccessPrincipal,
@@ -582,11 +588,13 @@ pub(super) async fn serve_external_artwork_url(
     q: &ImageQuery,
     request_headers: &HeaderMap,
     include_body: bool,
-    policy: emby_app::artwork::remote::ExternalArtworkCachePolicy,
-    now: std::time::SystemTime,
+    (policy, now): (
+        emby_app::artwork::remote::ExternalArtworkCachePolicy,
+        std::time::SystemTime,
+    ),
 ) -> Response {
     use emby_app::artwork::remote::{ExternalArtworkFetchOutcome, ExternalArtworkSource};
-    for attempt in 0..2 {
+    for _ in 0..2 {
         let outcome = match state
             .images
             .remote
@@ -631,7 +639,6 @@ pub(super) async fn serve_external_artwork_url(
                     q,
                     request_headers,
                     include_body,
-                    attempt == 0,
                 )
                 .await
                 {
@@ -662,14 +669,11 @@ pub(super) async fn serve_external_artwork_url(
     (StatusCode::BAD_GATEWAY, "Failed to serve remote image").into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_external_list_item_image(
     state: &ArtworkRoutes,
     principal: AccessPrincipal,
     is_admin: bool,
-    item_id: i64,
-    image_type: &str,
-    index: i32,
+    (item_id, image_type, index): (i64, &str, i32),
     q: &ImageQuery,
     request_headers: &HeaderMap,
     include_body: bool,
@@ -699,8 +703,10 @@ async fn serve_external_list_item_image(
             q,
             request_headers,
             include_body,
-            emby_app::artwork::remote::ExternalArtworkCachePolicy::default(),
-            std::time::SystemTime::now(),
+            (
+                emby_app::artwork::remote::ExternalArtworkCachePolicy::default(),
+                std::time::SystemTime::now(),
+            ),
         )
         .await,
     )

@@ -53,13 +53,13 @@ pub fn render_cover(
     fonts: &LoadedCoverFonts,
 ) -> Result<RenderedCover, CoverRenderError> {
     let (width, height) = spec.aspect_ratio.dimensions();
-    let (decoded_posters, decoded_poster_indices) = decode_poster_inputs(posters, spec.template);
+    let (decoded_posters, input_indices) = decode_poster_inputs(posters, spec.template);
 
     let base_rgb = match spec.color_mode {
         CoverColorMode::Custom => parse_hex_color(&spec.bg_color).unwrap_or(DEFAULT_BG_RGB),
-        CoverColorMode::AutoPalette => {
-            palette::extract_dominant_color_refs(decoded_posters.iter().map(|p| &p.image))
-        }
+        CoverColorMode::AutoPalette => palette::extract_dominant_color_refs(
+            decoded_posters.iter().map(templates::DecodedPoster::pixels),
+        ),
     };
     let palette = derive_palette(base_rgb);
     let palette_hex = format_hex_color(base_rgb);
@@ -87,7 +87,13 @@ pub fn render_cover(
         width,
         height,
         palette_hex,
-        decoded_poster_indices,
+        // One flag per decoded input gives the ordered, deduplicated union,
+        // preserving original indices even when earlier decodes failed.
+        decoded_poster_indices: input_indices
+            .into_iter()
+            .zip(decoded_posters)
+            .filter_map(|(index, poster)| poster.used.get().then_some(index))
+            .collect(),
     })
 }
 
@@ -119,6 +125,7 @@ fn decode_poster_inputs(
                 let bounded = prescale_poster_simd(image, max_edge, &mut resizer);
                 decoded.push(templates::DecodedPoster {
                     image: bounded,
+                    used: std::cell::Cell::new(false),
                     is_backdrop: item.is_backdrop,
                 });
                 decoded_indices.push(idx);
@@ -512,7 +519,7 @@ mod tests {
         assert!(empty_indices.is_empty());
         let rendered = render_cover(&spec, &rejected, &fonts).unwrap();
         assert_eq!(rendered.palette_hex, DEFAULT_COVER_BG_COLOR);
-        assert!(rendered.decoded_poster_indices.is_empty());
+        assert!(rendered.used_poster_indices().is_empty());
 
         let mut posters = vec![poster(32, 32); 13];
         posters[0] = poster(8192, 16);
@@ -525,6 +532,32 @@ mod tests {
         assert_eq!(decoded[0].image.width(), 1920);
         assert_eq!(decoded[1].image.height(), 1024);
         assert_eq!(decoded[2].image.width(), 1920);
+    }
+
+    #[test]
+    fn portrait_hero_tracks_only_drawn_and_sampled_inputs() -> Result<(), super::CoverRenderError> {
+        let mut spec = sample_spec("A", "");
+        spec.template = CoverTemplate::HeroBackdrop;
+        spec.aspect_ratio = CoverAspectRatio::Portrait2x3;
+        let fonts = synthetic_fonts(&spec);
+        let mut inputs = sample_posters();
+        inputs.truncate(4);
+        inputs.swap(0, 3);
+        spec.color_mode = CoverColorMode::Custom;
+        let hero = render_cover(&spec, &inputs, &fonts)?;
+        assert_eq!(hero.used_poster_indices(), &[1]);
+        spec.color_mode = CoverColorMode::AutoPalette;
+        let automatic = render_cover(&spec, &inputs, &fonts)?;
+        assert_eq!(automatic.used_poster_indices(), &[0, 1, 2, 3]);
+        inputs[0].bytes.clear();
+        let partial = render_cover(&spec, &inputs, &fonts)?;
+        assert_eq!(partial.used_poster_indices(), &[1, 2, 3]);
+        assert!(
+            render_cover(&spec, &[], &fonts)?
+                .used_poster_indices()
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

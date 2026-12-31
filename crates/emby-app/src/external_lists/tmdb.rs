@@ -1,4 +1,6 @@
 use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub fn normalize_tmdb_list_id(raw: &str) -> Result<String, String> {
@@ -130,19 +132,31 @@ impl TmdbPageParseError {
     }
 }
 
-fn is_permanent_tmdb_status_code(obj: &Map<String, Value>) -> bool {
-    // TMDB v3 status codes: 3 (auth), 7 (invalid API key), 10 (suspended), 34 (not found).
-    obj.get("status_code")
-        .and_then(Value::as_u64)
-        .is_some_and(|code| matches!(code, 3 | 7 | 10 | 34))
+fn transient_tmdb_status(obj: &Map<String, Value>) -> bool {
+    // https://developer.themoviedb.org/docs/errors
+    matches!(
+        obj.get("status_code").and_then(Value::as_u64),
+        Some(9 | 11 | 24 | 25 | 43 | 46)
+    )
+}
+
+fn tmdb_error_envelope(obj: &Map<String, Value>) -> bool {
+    obj.get("success")
+        .is_some_and(|value| value.as_bool() != Some(true))
+        || obj
+            .get("status_code")
+            .is_some_and(|value| value.as_u64() != Some(1))
+        || obj.contains_key("error")
+        || obj.contains_key("errors")
+        || obj.contains_key("status_message")
 }
 
 fn tmdb_status_message_error(obj: &Map<String, Value>, message: &str) -> TmdbPageParseError {
     let text = format!("TMDB 返回错误: {message}");
-    if is_permanent_tmdb_status_code(obj) {
-        TmdbPageParseError::Permanent(text)
-    } else {
+    if transient_tmdb_status(obj) {
         TmdbPageParseError::Transient(text)
+    } else {
+        TmdbPageParseError::Permanent(text)
     }
 }
 
@@ -158,10 +172,7 @@ fn parse_tmdb_list_page_classified(
             "TMDB 榜单响应不是有效的 JSON 对象".into(),
         ));
     };
-    if obj
-        .get("success")
-        .is_some_and(|value| value.as_bool() != Some(true))
-    {
+    if tmdb_error_envelope(obj) {
         let message = obj
             .get("status_message")
             .and_then(Value::as_str)
@@ -173,9 +184,6 @@ fn parse_tmdb_list_page_classified(
         .or_else(|| obj.get("results"))
         .and_then(Value::as_array)
     else {
-        if let Some(msg) = obj.get("status_message").and_then(Value::as_str) {
-            return Err(tmdb_status_message_error(obj, msg));
-        }
         return Err(TmdbPageParseError::Permanent(
             "TMDB 榜单响应缺少 items 数组".into(),
         ));
@@ -193,14 +201,14 @@ fn parse_tmdb_list_page_classified(
             .transpose()
     };
     if count("page")?.is_some_and(|page| page != requested_page as u64) {
-        return Err(TmdbPageParseError::Transient(format!(
+        return Err(TmdbPageParseError::Permanent(format!(
             "TMDB 榜单响应与请求的第 {requested_page} 页不符"
         )));
     }
     let item_count = count("item_count")?.or(count("total_results")?);
     let pages = count("total_pages")?;
     if raw_items.is_empty() && (item_count.is_some_and(|n| n > 0) || pages.is_some_and(|n| n > 1)) {
-        return Err(TmdbPageParseError::Transient(
+        return Err(TmdbPageParseError::Permanent(
             "TMDB 榜单页为空，与来源声明的条目数或页数不符".into(),
         ));
     }
@@ -214,7 +222,7 @@ fn parse_tmdb_list_page_classified(
 
     let raw_count = raw_items.len() as u64;
     if item_count.is_some_and(|n| n < raw_count || (total_pages == 1 && n != raw_count)) {
-        return Err(TmdbPageParseError::Transient(
+        return Err(TmdbPageParseError::Permanent(
             "TMDB 榜单条目数与来源声明不符".into(),
         ));
     }
@@ -264,17 +272,20 @@ async fn acquire_tmdb_permit<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_tmdb_list_items(
     state: &LibraryAdmin,
     http: &HttpClientSnapshot,
     list: &ExternalListRow,
-    tmdb_api_key: Option<&str>,
-    tmdb_api_base_override: Option<&str>,
-    language: &str,
-    secrets: &[&str],
+    request: EnrichmentRequest<'_>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<Vec<UpsertExternalListItem>, SyncStepError> {
+    let EnrichmentRequest {
+        tmdb_api_key: api_key,
+        tmdb_api_base_override,
+        language,
+        secrets,
+        ..
+    } = request;
     let raw_id = if !list.source_list_id.trim().is_empty() {
         list.source_list_id.as_str()
     } else {
@@ -283,12 +294,6 @@ pub(super) async fn fetch_tmdb_list_items(
     let list_id = normalize_tmdb_list_id(raw_id).map_err(|msg| {
         SyncStepError::Failed(SyncFailure::permanent(AppError::ValidationError(msg)))
     })?;
-    let Some(api_key) = tmdb_api_key else {
-        return Err(SyncStepError::Failed(SyncFailure::permanent(
-            AppError::ValidationError("同步 TMDB 榜单需要先在系统设置中配置 TMDB API Key".into()),
-        )));
-    };
-
     let pinned_base = parse_pinned_tmdb_base_url(tmdb_api_base_override)
         .map_err(|err| SyncStepError::Failed(SyncFailure::permanent(err)))?;
     let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
@@ -335,9 +340,14 @@ pub(super) async fn fetch_tmdb_list_items(
         received += parsed.raw_count;
         if parsed.total_pages != max_page
             || matches!((expected, parsed.item_count), (Some(a), Some(b)) if a != b)
-            || expected.is_some_and(|n| received > n || (page == max_page && received != n))
         {
+            // Only an observed change between pages demonstrates a moving list.
             return Err(SyncStepError::Failed(SyncFailure::transient(
+                AppError::BadGateway("TMDB 榜单总数在抓取期间发生变化".into()),
+            )));
+        }
+        if expected.is_some_and(|n| received > n || (page == max_page && received != n)) {
+            return Err(SyncStepError::Failed(SyncFailure::permanent(
                 AppError::BadGateway("TMDB 榜单分页数据不完整".into()),
             )));
         }
@@ -352,7 +362,9 @@ pub(super) async fn fetch_tmdb_list_items(
     let normalized_lang = (!language.trim().is_empty()).then(|| language.trim().to_owned());
     let mut items = collector.finish();
     for item in &mut items {
-        item.enriched_language.clone_from(&normalized_lang);
+        if has_non_empty_text(Some(&item.title)) && has_non_empty_text(item.overview.as_deref()) {
+            item.enriched_language.clone_from(&normalized_lang);
+        }
     }
     Ok(items)
 }
@@ -416,6 +428,10 @@ pub(super) fn merge_existing_enriched_metadata(
                     by_imdb
                         .get(&(item.media_type.as_str(), imdb.to_ascii_lowercase()))
                         .copied()
+                        .filter(|prev| match (&item.tmdb_id, &prev.tmdb_id) {
+                            (Some(new), Some(old)) => new == old,
+                            _ => true,
+                        })
                 })
             });
         let Some(prev) = matched else {
@@ -423,20 +439,18 @@ pub(super) fn merge_existing_enriched_metadata(
         };
 
         let prev_matches_language =
-            same_language(prev.enriched_language.as_deref(), preferred_language);
+            same_language(prev.enriched_language.as_deref(), preferred_language)
+                && !prev.title.trim().is_empty()
+                && has_non_empty_text(prev.overview.as_deref());
         if prev_matches_language {
-            if !prev.title.trim().is_empty() {
-                if !has_non_empty_text(item.original_title.as_deref()) {
-                    item.original_title = prev
-                        .original_title
-                        .clone()
-                        .or_else(|| (item.title != prev.title).then(|| item.title.clone()));
-                }
-                item.title.clone_from(&prev.title);
+            if !has_non_empty_text(item.original_title.as_deref()) {
+                item.original_title = prev
+                    .original_title
+                    .clone()
+                    .or_else(|| (item.title != prev.title).then(|| item.title.clone()));
             }
-            if has_non_empty_text(prev.overview.as_deref()) {
-                item.overview.clone_from(&prev.overview);
-            }
+            item.title.clone_from(&prev.title);
+            item.overview.clone_from(&prev.overview);
             if has_non_empty_text(prev.poster_url.as_deref()) {
                 item.poster_url.clone_from(&prev.poster_url);
             }
@@ -447,21 +461,9 @@ pub(super) fn merge_existing_enriched_metadata(
                 item.genres.clone_from(&prev.genres);
             }
             item.enriched_language.clone_from(&prev.enriched_language);
-        } else if prev.enriched_language.is_none() {
-            // Unknown provenance (pre-migration or never TMDB-enriched): backfill
-            // only genuinely absent fields and keep `enriched_language = None` so
-            // TMDB enrichment still runs when enabled.
-            if !has_non_empty_text(item.overview.as_deref()) {
-                item.overview.clone_from(&prev.overview);
-            }
-            if !has_non_empty_genres(&item.genres) && has_non_empty_genres(&prev.genres) {
-                item.genres.clone_from(&prev.genres);
-            }
         }
-        // Always allow artwork/original_title/rating backfill when incoming lacks them.
-        if !has_non_empty_text(item.original_title.as_deref()) {
-            item.original_title.clone_from(&prev.original_title);
-        }
+        // Only non-text fields can be reused without a language match. In
+        // particular never promote a legacy overview or genre on a later hit.
         if !has_non_empty_text(item.poster_url.as_deref()) {
             item.poster_url.clone_from(&prev.poster_url);
         }
@@ -486,11 +488,7 @@ pub(super) struct TmdbItemEnrichment {
 
 impl TmdbItemEnrichment {
     fn supplied_localized_fields(&self) -> bool {
-        self.title.is_some()
-            || self.overview.is_some()
-            || self.poster_url.is_some()
-            || self.backdrop_url.is_some()
-            || has_non_empty_genres(&self.genres)
+        has_non_empty_text(self.title.as_deref()) && has_non_empty_text(self.overview.as_deref())
     }
 }
 
@@ -586,15 +584,28 @@ fn parse_tmdb_enrichment_body(
     body: &str,
 ) -> Result<TmdbItemEnrichment, EnrichError> {
     let root: Value = serde_json::from_str(body).map_err(|err| EnrichError {
-        kind: EnrichErrorKind::ItemMiss,
+        kind: EnrichErrorKind::TripImmediate,
         message: err.to_string(),
     })?;
     let Some(obj) = root.as_object() else {
         return Err(EnrichError {
-            kind: EnrichErrorKind::ItemMiss,
+            kind: EnrichErrorKind::TripImmediate,
             message: "TMDB 详情响应不是 JSON 对象".into(),
         });
     };
+    if tmdb_error_envelope(obj) {
+        let kind = if transient_tmdb_status(obj) {
+            EnrichErrorKind::Transient
+        } else if matches!(obj.get("status_code").and_then(Value::as_u64), Some(6 | 34)) {
+            EnrichErrorKind::ItemMiss
+        } else {
+            EnrichErrorKind::TripImmediate
+        };
+        return Err(EnrichError {
+            kind,
+            message: "TMDB 详情返回错误".into(),
+        });
+    }
     let title = if media_type == "Series" {
         non_empty_str(obj.get("name")).or_else(|| non_empty_str(obj.get("title")))
     } else {
@@ -620,20 +631,22 @@ fn parse_tmdb_enrichment_body(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_tmdb_item_enrichment(
     state: &LibraryAdmin,
     http: &HttpClientSnapshot,
-    tmdb_api_key: &str,
-    tmdb_api_base_override: Option<&str>,
-    api_base: &str,
+    request: EnrichmentRequest<'_>,
     pinned_base: &reqwest::Url,
     media_type: &str,
     tmdb_id: &str,
-    language: &str,
-    secrets: &[&str],
     stop_rx: &watch::Receiver<bool>,
 ) -> Result<Option<TmdbItemEnrichment>, EnrichError> {
+    let EnrichmentRequest {
+        tmdb_api_key,
+        tmdb_api_base_override,
+        language,
+        secrets,
+        ..
+    } = request;
     let _permit = match acquire_tmdb_permit(state, tmdb_api_base_override, Some(stop_rx)).await {
         Ok(permit) => permit,
         Err(SyncStepError::Cancelled) => return Ok(None),
@@ -646,7 +659,7 @@ async fn fetch_tmdb_item_enrichment(
     } else {
         "movie"
     };
-    let endpoint = build_tmdb_endpoint(api_base, &format!("{kind}/{tmdb_id}"));
+    let endpoint = build_tmdb_endpoint(pinned_base.as_str(), &format!("{kind}/{tmdb_id}"));
     let response = match send_ssrf_safe_get_cancelable(
         &http.client,
         &endpoint,
@@ -669,16 +682,12 @@ async fn fetch_tmdb_item_enrichment(
     let status = response.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let kind = if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
-            EnrichErrorKind::TripImmediate
+        let kind = if status == reqwest::StatusCode::NOT_FOUND {
+            EnrichErrorKind::ItemMiss
         } else if crate::error::transient_http_status(status) {
             EnrichErrorKind::Transient
         } else {
-            // 404 and other item-specific 4xx responses skip only this item.
-            EnrichErrorKind::ItemMiss
+            EnrichErrorKind::TripImmediate
         };
         return Err(EnrichError {
             kind,
@@ -731,50 +740,134 @@ pub(super) fn apply_tmdb_enrichment(
     if has_non_empty_genres(&enrichment.genres) {
         item.genres = enrichment.genres;
     }
-    if supplied && !language.trim().is_empty() {
-        item.enriched_language = Some(language.trim().to_owned());
+    item.enriched_language =
+        (supplied && !language.trim().is_empty()).then(|| language.trim().to_owned());
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EnrichmentRequest<'a> {
+    pub(super) list_id: i64,
+    pub(super) tmdb_api_key: &'a str,
+    pub(super) tmdb_api_base_override: Option<&'a str>,
+    pub(super) language: &'a str,
+    pub(super) secrets: &'a [&'a str],
+}
+
+/// A digest includes every part of the detail lookup, independently of ranking.
+/// Intersecting with the new window also drops removed items and stale configurations.
+#[derive(Default)]
+pub(super) struct EnrichmentProgress {
+    keys: Vec<Option<[u8; 32]>>,
+    pub(super) misses: BTreeSet<[u8; 32]>,
+    pub(super) permanent: bool,
+}
+
+impl EnrichmentProgress {
+    pub(super) fn new(
+        entries: &[UpsertExternalListItem],
+        fingerprint: [u8; 32],
+        language: &str,
+        previous: &[[u8; 32]],
+    ) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(fingerprint);
+        hash.update(language.trim().to_ascii_lowercase());
+        let keys: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let id = entry.tmdb_id.as_deref()?;
+                let mut digest = hash.clone();
+                digest.update([0]);
+                digest.update(entry.media_type.as_bytes());
+                digest.update([0]);
+                digest.update(id.as_bytes());
+                Some(<[u8; 32]>::from(digest.finalize()))
+            })
+            .collect();
+        let previous: HashSet<_> = previous.iter().copied().collect();
+        let misses = keys
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|key| previous.contains(key))
+            .collect();
+        Self {
+            keys,
+            misses,
+            ..Self::default()
+        }
+    }
+
+    fn candidates(
+        &self,
+        items: &[UpsertExternalListItem],
+        matched: &HashMap<i64, external_lists::LocalMatchTarget>,
+        language: &str,
+    ) -> Vec<(usize, String, String)> {
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                if matched.contains_key(&i64::from(item.position))
+                    || same_language(item.enriched_language.as_deref(), language)
+                    || self.keys[idx].is_some_and(|key| self.misses.contains(&key))
+                {
+                    return None;
+                }
+                Some((idx, item.media_type.clone(), item.tmdb_id.clone()?))
+            })
+            .take(MAX_TMDB_ENRICH_PER_SYNC)
+            .collect()
+    }
+
+    fn record(
+        &mut self,
+        idx: usize,
+        item: &mut UpsertExternalListItem,
+        result: Result<Option<TmdbItemEnrichment>, EnrichErrorKind>,
+        language: &str,
+    ) {
+        match result {
+            Ok(Some(enrichment)) => {
+                apply_tmdb_enrichment(item, enrichment, language);
+                if same_language(item.enriched_language.as_deref(), language) {
+                    return;
+                }
+            }
+            Err(EnrichErrorKind::ItemMiss) => {}
+            Err(EnrichErrorKind::TripImmediate) => {
+                self.permanent = true;
+                return;
+            }
+            Err(EnrichErrorKind::Transient) | Ok(None) => return,
+        }
+        if let Some(key) = self.keys[idx] {
+            self.misses.insert(key);
+        }
     }
 }
 
-/// Enrich missing external-list items via TMDB using an already-computed local
-/// match table (`matched_positions`, keyed by `item.position`), a single
-/// pre-validated pinned TMDB base URL, cooperative cancellation, and a circuit
-/// breaker that trips on 401/403/SSRF or consecutive transient failures.
-///
-/// Returns `Ok(true)` if at least one remote enrichment candidate was executed.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn enrich_missing_mdblist_items(
     state: &LibraryAdmin,
     http: &HttpClientSnapshot,
-    list_id: i64,
+    request: EnrichmentRequest<'_>,
     matched_positions: &HashMap<i64, external_lists::LocalMatchTarget>,
-    tmdb_api_key: &str,
-    tmdb_api_base_override: Option<&str>,
-    language: &str,
-    secrets: &[&str],
     items: &mut [UpsertExternalListItem],
+    progress: &mut EnrichmentProgress,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> Result<bool, SyncStepError> {
+    let EnrichmentRequest {
+        list_id,
+        tmdb_api_base_override,
+        language,
+        secrets,
+        ..
+    } = request;
     if is_cancelled(cancel_rx) {
         return Err(SyncStepError::Cancelled);
     }
 
-    let candidates: Vec<(usize, String, String)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            if matched_positions.contains_key(&i64::from(item.position)) {
-                return None;
-            }
-            if same_language(item.enriched_language.as_deref(), language) {
-                return None;
-            }
-            let tmdb_id = item.tmdb_id.clone()?;
-            Some((idx, item.media_type.clone(), tmdb_id))
-        })
-        .take(MAX_TMDB_ENRICH_PER_SYNC)
-        .collect();
-
+    let candidates = progress.candidates(items, matched_positions, language);
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -790,11 +883,10 @@ pub(super) async fn enrich_missing_mdblist_items(
                 error = %msg,
                 "Skipping TMDB enrichment because configured TMDB API base is invalid"
             );
+            progress.permanent = true;
             return Ok(false);
         }
     };
-    let api_base = resolve_tmdb_api_base(tmdb_api_base_override);
-
     let (breaker, stop_rx) = EnrichmentBreaker::new(is_cancelled(cancel_rx));
     let _forwarder = AbortOnDrop(cancel_rx.cloned().map(|mut ext_rx| {
         let stop_tx = breaker.stop_tx.clone();
@@ -805,36 +897,31 @@ pub(super) async fn enrich_missing_mdblist_items(
         })
     }));
 
-    let enrichments: Vec<(usize, Option<TmdbItemEnrichment>)> = stream::iter(candidates)
+    let enrichments: Vec<_> = stream::iter(candidates)
         .map(|(idx, media_type, tmdb_id)| {
             let breaker = Arc::clone(&breaker);
             let stop_rx = stop_rx.clone();
-            let api_base = &api_base;
             let pinned_base = &pinned_base;
             async move {
                 if *stop_rx.borrow() || breaker.is_tripped() {
-                    return (idx, None);
+                    return (idx, Ok(None));
                 }
                 match fetch_tmdb_item_enrichment(
                     state,
                     http,
-                    tmdb_api_key,
-                    tmdb_api_base_override,
-                    api_base,
+                    request,
                     pinned_base,
                     &media_type,
                     &tmdb_id,
-                    language,
-                    secrets,
                     &stop_rx,
                 )
                 .await
                 {
                     Ok(Some(enrichment)) => {
                         breaker.record_success();
-                        (idx, Some(enrichment))
+                        (idx, Ok(Some(enrichment)))
                     }
-                    Ok(None) => (idx, None),
+                    Ok(None) => (idx, Ok(None)),
                     Err(error) => {
                         debug!(
                             list_id,
@@ -844,7 +931,7 @@ pub(super) async fn enrich_missing_mdblist_items(
                             "Skipped TMDB enrichment for missing external list item"
                         );
                         breaker.record_failure(list_id, error.kind, &error.message);
-                        (idx, None)
+                        (idx, Err(error.kind))
                     }
                 }
             }
@@ -857,14 +944,94 @@ pub(super) async fn enrich_missing_mdblist_items(
         return Err(SyncStepError::Cancelled);
     }
 
-    for (idx, maybe_enrichment) in enrichments {
-        let Some(enrichment) = maybe_enrichment else {
-            continue;
-        };
-        if let Some(item) = items.get_mut(idx) {
-            apply_tmdb_enrichment(item, enrichment, language);
-        }
+    for (idx, result) in enrichments {
+        progress.record(idx, &mut items[idx], result, language);
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn partial_enrichment_does_not_claim_text_or_starve_the_next_batch() {
+        let mut items = super::super::tests::make_enrichment_items(61);
+        let mut progress = EnrichmentProgress::new(&items, [1; 32], "zh-CN", &[]);
+        for (idx, _, _) in progress.candidates(&items, &HashMap::new(), "zh-CN") {
+            let result = match idx {
+                0 => parse_tmdb_enrichment_body("Movie", r#"{"poster_path":"/p.jpg"}"#),
+                1 => parse_tmdb_enrichment_body("Movie", r#"{"title":"译名"}"#),
+                _ => Err(EnrichError {
+                    kind: EnrichErrorKind::ItemMiss,
+                    message: String::new(),
+                }),
+            };
+            items[idx].overview = Some("upstream".into());
+            progress.record(
+                idx,
+                &mut items[idx],
+                result.map(Some).map_err(|e| e.kind),
+                "zh-CN",
+            );
+            assert_eq!(items[idx].enriched_language, None);
+        }
+        assert!(items[0].poster_url.is_some());
+        assert_eq!(items[1].overview.as_deref(), Some("upstream"));
+        let previous: Vec<_> = progress.misses.into_iter().collect();
+        let next = EnrichmentProgress::new(&items, [1; 32], "zh-CN", &previous);
+        assert_eq!(next.candidates(&items, &HashMap::new(), "zh-CN")[0].0, 60);
+        assert!(
+            EnrichmentProgress::new(&items, [1; 32], "en", &previous)
+                .misses
+                .is_empty()
+        );
+        assert!(
+            EnrichmentProgress::new(&items, [2; 32], "zh-CN", &previous)
+                .misses
+                .is_empty()
+        );
+        assert!(
+            EnrichmentProgress::new(&items[60..], [1; 32], "zh-CN", &previous)
+                .misses
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_and_detail_statuses_share_the_transient_allowlist() {
+        for body in ["not JSON", "[]", r#"{"error":"invalid API key"}"#] {
+            assert!(matches!(
+                parse_tmdb_enrichment_body("Movie", body),
+                Err(EnrichError {
+                    kind: EnrichErrorKind::TripImmediate,
+                    ..
+                })
+            ));
+        }
+        for body in [
+            r#"{"page":2,"items":[]}"#,
+            r#"{"item_count":4,"items":[]}"#,
+            r#"{"total_pages":1,"item_count":0,"items":[{}]}"#,
+        ] {
+            assert!(matches!(
+                parse_tmdb_list_page_classified(body, "movies", 1),
+                Err(TmdbPageParseError::Permanent(_))
+            ));
+        }
+        for code in [3, 7, 9, 11, 24, 25, 43, 46, 999] {
+            let body = serde_json::json!({"status_code": code, "success": false}).to_string();
+            let Err(error) = parse_tmdb_list_page_classified(&body, "movies", 1) else {
+                panic!("accepted error envelope")
+            };
+            let temporary = matches!(code, 9 | 11 | 24 | 25 | 43 | 46);
+            assert_eq!(
+                error.into_sync_failure(&[]).kind == SyncFailureKind::Transient,
+                temporary
+            );
+            assert!(matches!(parse_tmdb_enrichment_body("Movie", &body), Err(e)
+                if e.kind == if temporary { EnrichErrorKind::Transient } else { EnrichErrorKind::TripImmediate }));
+        }
+    }
 }

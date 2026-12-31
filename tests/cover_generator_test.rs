@@ -1223,4 +1223,542 @@ async fn cover_generator_requires_admin_and_rejects_bad_font_uploads() {
     }
     let _ = users::delete(&pool, admin_id).await;
     let _ = users::delete(&pool, member_id).await;
+
+    crate::common::with_isolated_app(|app, pool| async move {
+        if let Err(error) = cover_closeout(&app, &pool).await {
+            panic!("cover closeout failed: {error:#}");
+        }
+    })
+    .await;
+}
+
+async fn cover_closeout(app: &TestApp, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+    use emby_db::repo::{collections, items, users};
+
+    let (_, admin, _) = app
+        .create_and_login_user(pool, "closeout-admin", true)
+        .await;
+    let library = insert_test_library(pool, "Closeout", "movies").await;
+    let empty = insert_test_library(pool, "Decoration", "movies").await;
+    let movie = cover_movie(app, pool, &admin, library, "Contributor").await?;
+    let safe = items::insert(
+        pool,
+        &empty_media_insert("Visible".into(), "Movie", library),
+    )
+    .await?;
+    let collection =
+        collections::insert_with_items(pool, "Visible set", None, &[movie, safe], false).await?;
+    let key = format!("library:{library}");
+    let tag = generated_tag(app, &admin, &key).await?;
+    let collection_tag = generated_tag(app, &admin, &format!("collection:{collection}")).await?;
+    generated_tag(app, &admin, &format!("library:{empty}")).await?;
+    for (id, status) in [(library, 404), (empty, 200)] {
+        let url = format!("/Items/{id}/Images/Primary");
+        assert_eq!(app.get(&url).send().await?.status(), status);
+        assert_eq!(app.get_auth(&url, &admin).send().await?.status(), 200);
+    }
+    cover_cache_headers(app, &admin, library, &tag).await?;
+    let (viewer, token, _) = app
+        .create_and_login_user(pool, "closeout-viewer", false)
+        .await;
+    projected_tags(
+        app,
+        viewer,
+        &token,
+        library,
+        collection,
+        Some((&tag, &collection_tag)),
+    )
+    .await?;
+    stale_publication(app, pool, &admin, library, viewer, &tag).await?;
+    projected_tags(app, viewer, &token, library, collection, None).await?;
+    snapshot_authorization(pool, library, movie, viewer).await?;
+    reordered_cover(app, pool, &admin, &token, library, movie, &tag).await?;
+    users::update_policy(pool, viewer, &json!({})).await?;
+    dynamic_chart_cover(app, pool, &admin).await?;
+    series_and_pinned_rules(app, pool, &admin, viewer, &token).await?;
+    Ok(())
+}
+
+fn assert_generated_headers(response: &reqwest::Response) -> anyhow::Result<()> {
+    assert_eq!(response.headers()[CACHE_CONTROL], "private, no-cache");
+    let vary = response
+        .headers()
+        .get_all(reqwest::header::VARY)
+        .iter()
+        .map(|v| v.to_str())
+        .collect::<Result<Vec<_>, _>>()?
+        .join(",");
+    for header in ["X-Emby-Token", "X-Emby-Authorization", "Authorization"] {
+        assert!(
+            vary.split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case(header)),
+            "{vary}"
+        );
+    }
+    Ok(())
+}
+
+fn head_auth(app: &TestApp, path: &str, token: &str) -> reqwest::RequestBuilder {
+    app.client.head(format!("{}{path}", app.base_url)).header(
+        "X-Emby-Authorization",
+        crate::common::emby_auth_header(token),
+    )
+}
+
+async fn cover_cache_headers(app: &TestApp, token: &str, id: i64, tag: &str) -> anyhow::Result<()> {
+    for suffix in ["", "&maxWidth=96&format=png"] {
+        let path = format!("/Items/{id}/Images/Primary?tag={tag}{suffix}");
+        let original = app.get_auth(&path, token).send().await?;
+        assert_eq!(original.status(), 200);
+        assert_generated_headers(&original)?;
+        let head = head_auth(app, &path, token).send().await?;
+        assert_eq!(head.status(), 200);
+        assert_generated_headers(&head)?;
+        let cached = app
+            .get_auth(&path, token)
+            .header(
+                reqwest::header::IF_NONE_MATCH,
+                original.headers()[ETAG].clone(),
+            )
+            .send()
+            .await?;
+        assert_eq!(cached.status(), 304);
+        assert_generated_headers(&cached)?;
+    }
+    Ok(())
+}
+
+async fn projected_tags(
+    app: &TestApp,
+    viewer: Uuid,
+    token: &str,
+    library: i64,
+    collection: i64,
+    expected: Option<(&str, &str)>,
+) -> anyhow::Result<()> {
+    let library_id = library.to_string();
+    let check = |item: &Value, expected: Option<&str>| {
+        assert_eq!(item["ImageTags"]["Primary"].as_str(), expected, "{item}");
+        if expected.is_none() {
+            assert!(item.get("PrimaryImageTag").is_none(), "{item}");
+        }
+    };
+    for url in [
+        format!("/Users/{viewer}/Views"),
+        "/Library/MediaFolders".into(),
+    ] {
+        let page: Value = app
+            .get_auth(&url, token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let item = page["Items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["Id"] == library_id))
+            .ok_or_else(|| anyhow::anyhow!("missing library in {page}"))?;
+        check(item, expected.map(|pair| pair.0));
+    }
+    for (id, tag) in [
+        (library, expected.map(|p| p.0)),
+        (collection, expected.map(|p| p.1)),
+    ] {
+        let path = format!("/Users/{viewer}/Items/{id}");
+        let item: Value = app
+            .get_auth(&path, token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        check(&item, tag);
+    }
+    Ok(())
+}
+
+async fn stale_publication(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    library: i64,
+    viewer: Uuid,
+    original: &str,
+) -> anyhow::Result<()> {
+    use emby_app::cover_generator::load_config;
+    let store = app.state.image_store();
+    let before = load_config(&store).await?;
+    let mut writer = pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM libraries WHERE id=$1 FOR NO KEY UPDATE")
+            .bind(library)
+            .fetch_one(&mut *writer)
+            .await?;
+    let request = app
+        .post_auth("/Linlang/CoverGenerator/Generate", admin)
+        .json(&json!({"TargetKey":format!("library:{library}"),"Title":"Stale attempt"}))
+        .send();
+    let (response, released) = tokio::join!(request, async {
+        let (_, sql) = crate::common::wait_for_blocked_query(&mut writer, pid).await?;
+        assert!(sql.contains("libraries"), "{sql}");
+        sqlx::query("UPDATE users SET policy = $1 WHERE id = $2")
+            .bind(json!({"BlockedTags":["restricted"]}))
+            .bind(viewer)
+            .execute(&mut *writer)
+            .await?;
+        writer.commit().await?;
+        anyhow::Ok(())
+    });
+    released?;
+    assert_eq!(response?.status(), 409);
+    assert_eq!(load_config(&store).await?, before);
+    let row =
+        emby_db::repo::images::get_owner_image(pool, "Library", library, "Primary", 0).await?;
+    assert_eq!(row.as_ref().map(|image| image.tag.as_str()), Some(original));
+    Ok(())
+}
+
+async fn snapshot_authorization(
+    pool: &sqlx::PgPool,
+    library: i64,
+    movie: i64,
+    viewer: Uuid,
+) -> anyhow::Result<()> {
+    use emby_app::cover_generator::viewer_can_read_primary_tx;
+    use emby_db::{DbTransaction, repo::users};
+
+    let change = "UPDATE media_entities SET tags=$1 WHERE primary_version_id=$2";
+    sqlx::query(change)
+        .bind(json!(["restricted", "blue"]))
+        .bind(movie)
+        .execute(pool)
+        .await?;
+    let snapshot = DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    let old = users::get_policy_tx(&snapshot, viewer).await?;
+    assert_eq!(old, Some(json!({"BlockedTags":["restricted"]})));
+    // Both committed states deny access. Only the old policy paired with
+    // the new tags would allow this viewer.
+    users::update_policy(pool, viewer, &json!({"BlockedTags":["blue"]})).await?;
+    sqlx::query(change)
+        .bind(json!(["blue"]))
+        .bind(movie)
+        .execute(pool)
+        .await?;
+    assert!(!viewer_can_read_primary_tx(&snapshot, library, viewer).await?);
+    snapshot.commit().await?;
+    let fresh = DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    assert!(!viewer_can_read_primary_tx(&fresh, library, viewer).await?);
+    // A policy-only grant must not bleed into this established snapshot.
+    users::update_policy(pool, viewer, &json!({})).await?;
+    assert!(!viewer_can_read_primary_tx(&fresh, library, viewer).await?);
+    fresh.commit().await?;
+    let granted = DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    assert!(viewer_can_read_primary_tx(&granted, library, viewer).await?);
+    granted.commit().await?;
+    users::update_policy(pool, viewer, &json!({"BlockedTags":["blue"]})).await?;
+    Ok(())
+}
+
+async fn reordered_cover(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    token: &str,
+    library: i64,
+    movie: i64,
+    first_tag: &str,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{images, items};
+    let entity = items::entity_id_for_version(pool, movie)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing poster entity"))?;
+    let poster = images::get_owner_image(pool, "Entity", entity, "Primary", 0)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing poster"))?;
+    let movie_path = format!("/Items/{movie}/Images/Primary?tag={}", poster.tag);
+    let response = app
+        .get_auth(&movie_path, admin)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(
+        response.headers()[CACHE_CONTROL],
+        "private, max-age=31536000, immutable"
+    );
+    images::upsert_owner_image(
+        pool,
+        "Library",
+        library,
+        "Primary",
+        1,
+        &poster.path,
+        &poster.tag,
+        poster.width,
+        poster.height,
+        poster.size,
+        "png",
+    )
+    .await?;
+    assert!(images::swap_owner_image_index(pool, "Library", library, "Primary", 0, 1).await?);
+    let path = format!("/Items/{library}/Images/Primary");
+    let moved = format!("{path}/1");
+    assert_eq!(app.get_auth(&moved, token).send().await?.status(), 404);
+    assert_eq!(head_auth(app, &moved, token).send().await?.status(), 404);
+    let listed: Vec<Value> = app
+        .get_auth(&format!("/Items/{library}/Images"), token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["Path"], poster.path);
+    let manual: Value = app
+        .get_auth("/Library/MediaFolders", token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let library_id = library.to_string();
+    let folders = manual["Items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing folders"))?;
+    assert!(
+        folders
+            .iter()
+            .any(|item| { item["Id"] == library_id && item["ImageTags"]["Primary"] == poster.tag }),
+        "{manual}"
+    );
+    let key = format!("library:{library}");
+    let second = generated_tag(app, admin, &key).await?;
+    assert_ne!(first_tag, second);
+    images::delete_owner_images(pool, "Library", library, "Primary", Some(0)).await?;
+    let cfg: Value = app
+        .get_auth("/Linlang/CoverGenerator/Config", admin)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let target = find_target(&cfg, &key);
+    assert_eq!(target["CurrentImageTag"], first_tag);
+    assert_eq!(target["IsGeneratedCover"], true);
+    assert_eq!(target["HasManualCover"], false);
+    assert_eq!(app.get_auth(&path, token).send().await?.status(), 404);
+    Ok(())
+}
+
+async fn dynamic_chart_cover(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{external_lists as lists, items};
+    let library = insert_test_library(pool, "Chart", "movies").await;
+    let pin = items::insert(pool, &empty_media_insert("Pinned".into(), "Movie", library)).await?;
+    let local = cover_movie(app, pool, admin, library, "Local").await?;
+    let input = lists::NewExternalList {
+        name: "Chart with gaps",
+        provider: "tmdb_list",
+        source_url: "",
+        source_list_id: "12",
+        output_mode: "collection",
+        target_library_id: None,
+        target_collection_id: None,
+        show_missing_items: true,
+        collection_type: "movies",
+        source_library_ids: Some(&[library]),
+        pinned_item_ids: &[pin],
+        max_items: Some(2),
+        auto_refresh_hours: 24,
+        enabled: true,
+    };
+    let (list, id) = lists::insert_with_collection(pool, &input, None, None, false).await?;
+    let entry = |position, tmdb: &str| lists::UpsertExternalListItem {
+        position,
+        media_type: "Movie".into(),
+        title: format!("Movie {tmdb}"),
+        original_title: None,
+        production_year: None,
+        community_rating: None,
+        overview: None,
+        tmdb_id: Some(tmdb.into()),
+        imdb_id: None,
+        poster_url: None,
+        backdrop_url: None,
+        genres: json!([]),
+        enriched_language: None,
+    };
+    let (list, _) = lists::publish_sync(
+        pool,
+        &list,
+        lists::SyncChange::Fetched {
+            items: &[entry(1, "810001")],
+            misses: &[],
+            matched: 1,
+            versions: Some(&[pin, local]),
+            at: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    let key = format!("collection:{id}");
+    let path = format!("/Items/{id}/Images/Primary");
+    generated_tag(app, admin, &key).await?;
+    assert_eq!(app.get_auth(&path, admin).send().await?.status(), 200);
+    lists::publish_sync(
+        pool,
+        &list,
+        lists::SyncChange::Fetched {
+            items: &[entry(1, "810002"), entry(2, "810001")],
+            misses: &[],
+            matched: 1,
+            versions: Some(&[pin, local]),
+            at: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    // The committed set still contains X. A displayed missing item now
+    // consumes the only slot after P, which has no artwork of its own.
+    assert_eq!(selected_posters(app, &key, &[local]).await?, 0);
+    assert_eq!(app.get_auth(&path, admin).send().await?.status(), 404);
+    Ok(())
+}
+
+async fn selected_posters(app: &TestApp, key: &str, pins: &[i64]) -> anyhow::Result<usize> {
+    use emby_app::cover_generator::{
+        CoverSelectionMode, collect_target_posters, resolve_target_descriptor,
+    };
+    let store = app.state.image_store();
+    let target = resolve_target_descriptor(&store, key).await?;
+    Ok(collect_target_posters(
+        &store,
+        &target,
+        CoverSelectionMode::TopRated,
+        pins,
+        &[],
+        false,
+        0,
+        2,
+    )
+    .await?
+    .len())
+}
+
+async fn cover_rule(app: &TestApp, admin: &str, name: &str, config: Value) -> anyhow::Result<i64> {
+    let body: Value = app
+        .post_auth("/Linlang/VirtualLibraries", admin)
+        .json(&json!({"Name":name,"CollectionType":"tvshows","Config":config}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(body["Id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing virtual ID"))?
+        .parse()?)
+}
+
+async fn verify_cover_taste_scopes(
+    pool: &sqlx::PgPool,
+    viewer: Uuid,
+    library: i64,
+    series: i64,
+    episode: i64,
+) -> anyhow::Result<()> {
+    use emby_db::{
+        DbTransaction,
+        repo::{items, playstate},
+    };
+    playstate::set_favorite(pool, viewer, series, true).await?;
+    playstate::set_favorite(pool, viewer, episode, true).await?;
+    let expected = items::load_user_taste_profile(pool, viewer, 30, &[library]).await?;
+    assert_eq!(expected.seed_count, 1);
+    let tx = DbTransaction::begin_repeatable_read_read_only(pool).await?;
+    let scopes = [(viewer, 30, vec![library]), (viewer, 30, vec![])];
+    let profiles = items::UserTasteProfile::cover_batch_tx(&tx, &scopes).await?;
+    tx.commit().await?;
+    assert_eq!(profiles, [expected, items::UserTasteProfile::default()]);
+    Ok(())
+}
+
+async fn series_and_pinned_rules(
+    app: &TestApp,
+    pool: &sqlx::PgPool,
+    admin: &str,
+    alice: Uuid,
+    token: &str,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{items, users};
+
+    let (bob, bob_token, _) = app.create_and_login_user(pool, "closeout-bob", false).await;
+    users::update_policy(pool, alice, &json!({"BlockedTags":["horror"]})).await?;
+    users::update_policy(
+        pool,
+        bob,
+        &json!({"BlockedTags":["kids"],"IsTagBlockingModeInclusive":true}),
+    )
+    .await?;
+    let library = insert_test_library(pool, "UHD shows", "tvshows").await;
+    let mut show = empty_media_insert("Shared series".into(), "Series", library);
+    show.is_folder = true;
+    show.is_synthetic = true;
+    show.path = None;
+    show.tags = json!(["kids"]);
+    let series = items::insert(pool, &show).await?;
+    app.post_auth(&format!("/Items/{series}/Images/Primary"), admin)
+        .body(MOVIE_POSTER_PNG_B64)
+        .send()
+        .await?
+        .error_for_status()?;
+    let episode = |index: i32, tags| {
+        let mut ep = empty_media_insert(format!("UHD {index}"), "Episode", library);
+        ep.parent_id = Some(series);
+        ep.series_id = Some(series);
+        ep.index_number = Some(index);
+        ep.parent_index_number = Some(1);
+        ep.width = Some(3840);
+        ep.height = Some(2160);
+        ep.tags = tags;
+        ep
+    };
+    let first = items::insert(pool, &episode(1, json!(["drama"]))).await?;
+    verify_cover_taste_scopes(pool, alice, library, series, first).await?;
+    let id = cover_rule(
+        app,
+        admin,
+        "UHD",
+        json!({
+            "SourceLibraryIds":[library.to_string()], "Resolution":"4k"
+        }),
+    )
+    .await?;
+    let key = format!("library:{id}");
+    assert_eq!(selected_posters(app, &key, &[]).await?, 0);
+    assert_eq!(selected_posters(app, &key, &[series]).await?, 0);
+    // Alice qualifies through E1, Bob through E2. No common episode exists.
+    items::insert(pool, &episode(2, json!(["kids", "horror"]))).await?;
+    assert_eq!(selected_posters(app, &key, &[]).await?, 1);
+    generated_tag(app, admin, &key).await?;
+    for viewer in [token, bob_token.as_str()] {
+        let path = format!("/Items/{id}/Images/Primary");
+        assert_eq!(app.get_auth(&path, viewer).send().await?.status(), 200);
+    }
+    let pinned = cover_rule(
+        app,
+        admin,
+        "Pinned",
+        json!({
+            "SourceLibraryIds":[library.to_string()], "MinCommunityRating":9.9,
+            "PinnedItemIds":[series.to_string()]
+        }),
+    )
+    .await?;
+    let key = format!("library:{pinned}");
+    assert_eq!(selected_posters(app, &key, &[series]).await?, 1);
+    let tag = generated_tag(app, admin, &key).await?;
+    cover_cache_headers(app, token, pinned, &tag).await?;
+    Ok(())
 }

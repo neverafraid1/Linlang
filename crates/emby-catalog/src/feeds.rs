@@ -195,6 +195,12 @@ pub async fn next_up_global_scoped_episode_rows_projected(
     .await
 }
 
+pub const RESUME_MAX_LIMIT: i64 = 1_000;
+
+pub fn resume_limit(limit: i64) -> i64 {
+    limit.clamp(0, RESUME_MAX_LIMIT)
+}
+
 pub struct ResumePage<'a> {
     pub library_ids: &'a [i64],
     pub parent_id: Option<i64>,
@@ -213,6 +219,7 @@ pub async fn resume_item_page(
     page: ResumePage<'_>,
 ) -> emby_db::DbResult<(Vec<emby_db::models::MediaItemRow>, i32)> {
     let policy = access.visibility_policy();
+    let limit = resume_limit(page.limit);
     let rows = emby_db::repo::playstate::get_resume_item_page_with_policy(
         pool,
         user_id,
@@ -222,14 +229,14 @@ pub async fn resume_item_page(
         page.include_types,
         policy,
         page.start,
-        page.limit,
+        limit,
         page.fields,
     )
     .await?;
     let total = if page.enable_total_record_count == Some(false) {
         0
     } else if let Some(derived) =
-        emby_db::repo::items::derived_total_from_page(page.start, Some(page.limit), rows.len())
+        emby_db::repo::items::derived_total_from_page(page.start, Some(limit), rows.len())
     {
         derived as i32
     } else {
@@ -325,4 +332,14 @@ pub fn latest_item_types(
         });
     }
     raw_types
+}
+
+#[cfg(test)]
+mod resume_tests {
+    #[test]
+    fn home_and_ordinary_resume_limits_are_bounded() {
+        assert_eq!(super::resume_limit(-1), 0);
+        assert_eq!(super::resume_limit(16), 16);
+        assert_eq!(super::resume_limit(i64::MAX), 1_000);
+    }
 }

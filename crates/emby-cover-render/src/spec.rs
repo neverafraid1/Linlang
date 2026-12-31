@@ -161,9 +161,15 @@ pub struct RenderedCover {
     pub width: u32,
     pub height: u32,
     pub palette_hex: String,
-    /// Zero-based indices into the `posters` slice that actually decoded and
-    /// participated in the rendered cover.
+    /// Original indices used for pixels or palette, in ascending order.
+    /// Keep the public field name for callers constructing synthetic renders.
     pub decoded_poster_indices: Vec<usize>,
+}
+
+impl RenderedCover {
+    pub fn used_poster_indices(&self) -> &[usize] {
+        &self.decoded_poster_indices
+    }
 }
 
 #[cfg(test)]

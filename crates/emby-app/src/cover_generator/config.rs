@@ -2,7 +2,13 @@ use super::*;
 
 pub async fn load_config(state: &ImageStore) -> AppResult<CoverGeneratorConfig> {
     let raw = emby_db::repo::settings::get(&state.db, COVER_GENERATOR_SETTING_KEY).await?;
-    parse_persisted_config(raw.as_deref())
+    stored_config(raw.as_deref())
+}
+
+// Persisted corruption is a server error at the HTTP boundary. Keep the
+// decoder's validation error distinct from a database or serialization error.
+pub(super) fn stored_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig> {
+    parse_persisted_config(raw).map_err(|error| AppError::InternalError(error.to_string()))
 }
 
 pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGeneratorConfig> {
@@ -10,23 +16,15 @@ pub(super) fn parse_persisted_config(raw: Option<&str>) -> AppResult<CoverGenera
         return Ok(CoverGeneratorConfig::default());
     };
     let invalid =
-        || AppError::InternalError("Malformed persisted cover generator configuration".into());
+        || AppError::ValidationError("Malformed persisted cover generator configuration".into());
     if !raw.trim_start().starts_with('{') {
         return Err(invalid());
     }
     let cfg: CoverGeneratorConfig = serde_json::from_str(raw).map_err(|_| invalid())?;
     // Only API edits may normalize values. Reject a baseline if a later
     // save would discard, merge, truncate or rewrite any stored override.
-    if cfg.targets.values().any(|target| {
-        target
-            .last_generated_entity_ids
-            .as_ref()
-            .is_some_and(|ids| {
-                target.last_generated_tag.is_none()
-                    || ids.iter().any(|id| *id <= 0)
-                    || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-            })
-    }) || cfg != cfg.clone().normalized()
+    if cfg.targets.values().any(|target| !target.valid_evidence())
+        || cfg != cfg.clone().normalized()
     {
         return Err(invalid());
     }
@@ -41,7 +39,7 @@ pub(super) async fn save_config(
 ) -> AppResult<CoverGeneratorConfig> {
     let _guard = config_lock().lock().await;
     emby_db::repo::settings::update_locked(&state.db, COVER_GENERATOR_SETTING_KEY, |raw| {
-        let current = parse_persisted_config(raw)?;
+        let current = stored_config(raw)?;
         let mut cfg = current.clone();
         edit(&mut cfg)?;
         let normalized = cfg.normalized();
@@ -55,6 +53,11 @@ pub(super) async fn save_config(
 }
 
 pub(super) fn encode_config(cfg: &CoverGeneratorConfig) -> AppResult<String> {
+    if cfg.targets.values().any(|target| !target.valid_evidence()) {
+        return Err(AppError::ValidationError(
+            "Invalid generated cover evidence".into(),
+        ));
+    }
     serde_json::to_string(cfg).map_err(|error| {
         AppError::InternalError(format!(
             "Failed to serialize cover generator config: {error}"

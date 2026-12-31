@@ -137,6 +137,7 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
     collection_type: &str,
     config: &VirtualLibraryConfig,
     preloaded_physical: Option<&[(i64, String)]>,
+    enable_pinyin_sort: bool,
 ) -> AppResult<Vec<i64>> {
     let effective_source_ids = match preloaded_physical.and_then(|libs| {
         effective_sources_from_preload(libs, &config.source_library_ids, collection_type)
@@ -165,6 +166,7 @@ pub(super) async fn evaluate_smart_collection_matched_ids(
     eval_config.watched_filter = VirtualWatchedFilter::Any;
     eval_config.max_items = Some(effective_max_items);
     let mut query = ItemQuery {
+        enable_pinyin_sort,
         user_id: None,
         start_index: 0,
         limit: Some(effective_max_items),
@@ -306,9 +308,10 @@ pub async fn refresh_all_smart_collections(
     jobs: Option<&crate::runtime::JobRuntime>,
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
+    enable_pinyin_sort: bool,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<usize> {
-    refresh_smart_collections_scoped(jobs, pool, cache, None, cancel).await
+    refresh_smart_collections_scoped(jobs, pool, cache, enable_pinyin_sort, None, cancel).await
 }
 
 /// Re-evaluate only smart collections whose explicit or automatic physical
@@ -318,19 +321,29 @@ pub async fn refresh_smart_collections_for_libraries(
     jobs: &crate::runtime::JobRuntime,
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
+    enable_pinyin_sort: bool,
     affected: &[AffectedPhysicalLibrary<'_>],
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<usize> {
     if affected.is_empty() {
         return Ok(0);
     }
-    refresh_smart_collections_scoped(Some(jobs), pool, cache, Some(affected), cancel).await
+    refresh_smart_collections_scoped(
+        Some(jobs),
+        pool,
+        cache,
+        enable_pinyin_sort,
+        Some(affected),
+        cancel,
+    )
+    .await
 }
 
 async fn refresh_smart_collections_scoped(
     jobs: Option<&crate::runtime::JobRuntime>,
     pool: &emby_db::PgPool,
     cache: &emby_catalog::MediaReadCache,
+    enable_pinyin_sort: bool,
     affected: Option<&[AffectedPhysicalLibrary<'_>]>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<usize> {
@@ -365,6 +378,7 @@ async fn refresh_smart_collections_scoped(
             pool,
             id,
             Some(&preloaded_physical),
+            enable_pinyin_sort,
             Some(&shared_invalidation),
             cancel,
         )

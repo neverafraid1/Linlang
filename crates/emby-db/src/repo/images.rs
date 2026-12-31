@@ -625,10 +625,30 @@ pub async fn get_owner_image(
     image_type: &str,
     image_index: i32,
 ) -> DbResult<Option<ImageRow>> {
+    get_owner_image_on(&orm_db(pool), owner_type, owner_id, image_type, image_index).await
+}
+
+pub async fn get_owner_image_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_id: i64,
+    image_type: &str,
+    image_index: i32,
+) -> DbResult<Option<ImageRow>> {
+    get_owner_image_on(tx.conn(), owner_type, owner_id, image_type, image_index).await
+}
+
+async fn get_owner_image_on(
+    db: &impl ConnectionTrait,
+    owner_type: &str,
+    owner_id: i64,
+    image_type: &str,
+    image_index: i32,
+) -> DbResult<Option<ImageRow>> {
     let row = Images::find()
         .filter(owner_images(owner_type, owner_id, image_type)?)
         .filter(Col::ImageIndex.eq(image_index))
-        .one(&orm_db(pool))
+        .one(db)
         .await
         .map_err(orm_err)?;
     row.map(image_row).transpose().map_err(orm_err)
@@ -653,8 +673,42 @@ pub async fn delete_owner_images(
     Ok(paths)
 }
 
+/// The publisher holds the owner lock, so reorders and compaction cannot race
+/// this read of the post-replacement Primary slots.
+pub async fn live_primary_tags_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_id: i64,
+) -> DbResult<HashSet<String>> {
+    let tags = Images::find()
+        .select_only()
+        .column(Col::Tag)
+        .filter(owner_images(owner_type, owner_id, "Primary")?)
+        .into_tuple::<String>()
+        .all(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    Ok(tags.into_iter().collect())
+}
+
 pub async fn list_owner_images_ordered(
     pool: &PgPool,
+    owner_type: &str,
+    owner_id: i64,
+) -> DbResult<Vec<ImageRow>> {
+    list_owner_images_ordered_on(&orm_db(pool), owner_type, owner_id).await
+}
+
+pub async fn list_owner_images_ordered_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_id: i64,
+) -> DbResult<Vec<ImageRow>> {
+    list_owner_images_ordered_on(tx.conn(), owner_type, owner_id).await
+}
+
+async fn list_owner_images_ordered_on(
+    db: &impl ConnectionTrait,
     owner_type: &str,
     owner_id: i64,
 ) -> DbResult<Vec<ImageRow>> {
@@ -672,7 +726,7 @@ pub async fn list_owner_images_ordered(
         .filter(owner_filter(owner_type, owner_id)?)
         .order_by_asc(priority)
         .order_by_asc(Col::ImageIndex)
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map_err(orm_err)?;
     rows.into_iter()
@@ -756,6 +810,24 @@ pub async fn list_owner_primary_tags(
     owner_ids: &[i64],
     case_insensitive: bool,
 ) -> DbResult<Vec<(i64, String)>> {
+    list_owner_primary_tags_on(&orm_db(pool), owner_type, owner_ids, case_insensitive).await
+}
+
+pub async fn list_owner_primary_tags_tx(
+    tx: &crate::DbTransaction,
+    owner_type: &str,
+    owner_ids: &[i64],
+    case_insensitive: bool,
+) -> DbResult<Vec<(i64, String)>> {
+    list_owner_primary_tags_on(tx.conn(), owner_type, owner_ids, case_insensitive).await
+}
+
+async fn list_owner_primary_tags_on(
+    db: &impl ConnectionTrait,
+    owner_type: &str,
+    owner_ids: &[i64],
+    case_insensitive: bool,
+) -> DbResult<Vec<(i64, String)>> {
     if owner_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -772,7 +844,7 @@ pub async fn list_owner_primary_tags(
         .filter(primary)
         .filter(Col::ImageIndex.eq(0))
         .into_tuple::<(i64, String)>()
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map_err(orm_err)
 }

@@ -35,6 +35,7 @@ pub async fn get_movie_recommendations(
                 &access,
                 user_id,
                 Some(vec!["movie".into()]),
+                state.search_sort_flags().await.enable_pinyin_sort,
             )
             .await?
             {

@@ -241,6 +241,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         enabled: true,
     };
     check_library_ownership(&pool, &input).await.unwrap();
+    check_list_recovery(&pool, &input).await.unwrap();
     let (list, target) = lists::insert_with_collection(&pool, &input, None, None, false)
         .await
         .unwrap();
@@ -338,6 +339,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         &pool,
         &list,
         SyncChange::Fetched {
+            misses: &[],
             items: &initial,
             matched: 0,
             versions: Some(&[]),
@@ -355,6 +357,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         &pool,
         &list,
         SyncChange::Fetched {
+            misses: &[],
             items: &next,
             matched: 0,
             versions: Some(&[]),
@@ -419,6 +422,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             &pool,
             &list,
             SyncChange::Fetched {
+                misses: &[],
                 items: &next,
                 matched: 2,
                 versions: Some(&members),
@@ -466,6 +470,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             &pool,
             &synced,
             SyncChange::Fetched {
+                misses: &[],
                 items: &initial,
                 matched: 2,
                 versions: Some(&[v2, i64::MAX]),
@@ -489,6 +494,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             &pool,
             &list,
             SyncChange::Fetched {
+                misses: &[],
                 items: &[],
                 matched: 0,
                 versions: Some(&[]),
@@ -499,7 +505,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
         Err(emby_db::DbError::Conflict(_))
     ));
     assert!(matches!(
-        lists::publish_sync(&pool, &list, SyncChange::Failed("old")).await,
+        lists::publish_sync(&pool, &list, SyncChange::Failed("old", None)).await,
         Err(emby_db::DbError::Conflict(_))
     ));
     // Duplicate positions force a failure after deleting the old entries.
@@ -509,6 +515,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
             &pool,
             &synced,
             SyncChange::Fetched {
+                misses: &[],
                 items: &[entry(1, "a"), entry(1, "b")],
                 matched: 0,
                 versions: Some(&[]),
@@ -534,7 +541,7 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     let mut missing = synced.clone();
     missing.id = -1;
     assert!(
-        lists::publish_sync(&pool, &missing, SyncChange::Failed("missing"))
+        lists::publish_sync(&pool, &missing, SyncChange::Failed("missing", None))
             .await
             .unwrap_err()
             .is_db_not_found()
@@ -630,6 +637,96 @@ async fn collections_smart_adoption_and_external_list_item_id_preservation() {
     users::delete(&pool, user).await.unwrap();
 }
 
+async fn check_list_recovery(
+    pool: &PgPool,
+    template: &lists::NewExternalList<'_>,
+) -> anyhow::Result<()> {
+    use emby_db::repo::{
+        external_lists::{SyncChange, recovery},
+        settings,
+    };
+
+    let input = lists::NewExternalList {
+        provider: "trakt_list",
+        source_list_id: "movies/popular",
+        output_mode: "virtual_library",
+        pinned_item_ids: &[],
+        ..template.clone()
+    };
+    let (list, _) = lists::insert_with_library(pool, &input).await?;
+    let id = list.id;
+    let message = format!("{}HTTP 401", lists::PERMANENT_ERROR_PREFIX);
+    let failure = || SyncChange::Failed(&message, Some([5; 32]));
+    let (failed, _) = lists::publish_sync(pool, &list, failure()).await?;
+    assert!(recovery::failed_credentials(pool).await?.contains(&(
+        id,
+        "trakt_list".to_owned(),
+        [5; 32]
+    )));
+    assert!(
+        !lists::due_ids(pool, chrono::Utc::now())
+            .await?
+            .contains(&id)
+    );
+    let mut edit = lists::UpdateExternalList {
+        local_matches: None,
+        name: "Renamed",
+        provider: input.provider,
+        source_url: input.source_url,
+        source_list_id: input.source_list_id,
+        output_mode: input.output_mode,
+        show_missing_items: true,
+        collection_type: input.collection_type,
+        source_library_ids: input.source_library_ids,
+        pinned_item_ids: &[],
+        max_items: None,
+        auto_refresh_hours: 1,
+        enabled: true,
+    };
+    let renamed = lists::update_and_reset_if_source_changed(pool, &failed, &edit, None, false)
+        .await?
+        .unwrap();
+    assert!(lists::is_permanent_sync_error(&renamed));
+    assert_eq!(recovery::failed_credential(pool, id).await?, Some([5; 32]));
+    let (synced, _) = lists::publish_sync(
+        pool,
+        &renamed,
+        SyncChange::Fetched {
+            misses: &[[8; 32]],
+            items: &[entry(1, "12")],
+            matched: 0,
+            versions: None,
+            at: chrono::Utc::now(),
+        },
+    )
+    .await?;
+    assert_eq!(recovery::failed_credential(pool, id).await?, None);
+    assert_eq!(recovery::enrichment_misses(pool, id).await?, [[8; 32]]);
+    let (failed, _) = lists::publish_sync(pool, &synced, failure()).await?;
+    edit.source_list_id = "movies/trending";
+    let key = format!("external_lists.{id}.misses");
+    let original = settings::get(pool, &key).await?.unwrap();
+    settings::set(pool, &key, "{}").await?;
+    assert!(
+        lists::update_and_reset_if_source_changed(pool, &failed, &edit, None, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(settings::get(pool, &key).await?.as_deref(), Some("{}"));
+    assert_eq!(recovery::failed_credential(pool, id).await?, Some([5; 32]));
+    settings::set(pool, &key, &original).await?;
+    let reset = lists::update_and_reset_if_source_changed(pool, &failed, &edit, None, false)
+        .await?
+        .unwrap();
+    assert_eq!(reset.last_sync_status, "pending");
+    assert!(recovery::enrichment_misses(pool, id).await?.is_empty());
+    assert_eq!(recovery::failed_credential(pool, id).await?, None);
+    lists::publish_sync(pool, &reset, failure()).await?;
+    lists::delete_with_targets(pool, id, true).await?;
+    assert_eq!(recovery::failed_credential(pool, id).await?, None);
+    Ok(())
+}
+
 async fn check_smart_membership_refresh(
     pool: &PgPool,
     rule: &emby_db::models::SmartCollectionRow,
@@ -666,6 +763,20 @@ async fn check_smart_membership_refresh(
         .await?
         .unwrap();
     assert!(smart_collections::refresh_members(pool, &current, &[second, first]).await?);
+    let stale = smart_collections::publish(
+        pool,
+        smart_collections::CollectionDestination::Update(current),
+        smart_collections::CollectionRule {
+            name: "Stale edit",
+            overview: None,
+            update_overview: false,
+            collection_type: "movies",
+            config: &rule.config,
+            ordered_version_ids: &[first, second],
+        },
+    )
+    .await;
+    assert!(matches!(stale, Err(emby_db::DbError::Conflict(_))));
     assert_eq!(collections::get_item_ids(pool, id).await?, [second, first]);
     let current = smart_collections::get_by_collection_id(pool, id)
         .await?
@@ -861,11 +972,41 @@ async fn check_library_ownership(
         &VirtualLibraryConfig::default(),
     )?;
     let source = libraries::insert(pool, &name, "movies", &json!([]), &options).await?;
+    let original = libraries::get_by_id(pool, source).await?.unwrap();
+    let (edited, changed) = libraries::update_virtual_library(
+        pool,
+        source,
+        "Edited",
+        "movies",
+        &VirtualLibraryConfig::default(),
+    )
+    .await?;
+    assert!(changed);
+    let stale = smart_collections::convert_virtual_library(
+        pool,
+        &original,
+        CollectionDestination::reserve(pool).await?,
+        CollectionRule {
+            name: &name,
+            overview: None,
+            update_overview: false,
+            collection_type: "movies",
+            config: &options,
+            ordered_version_ids: &[],
+        },
+    )
+    .await;
+    assert!(matches!(stale, Err(DbError::Conflict(_))));
+    assert_eq!(
+        libraries::get_by_id(pool, source).await?.as_ref(),
+        Some(&edited)
+    );
+
     // A missing adoption destination fails after the source deletion. Both
     // the source and its rule must still be visible after rollback.
     let result = smart_collections::convert_virtual_library(
         pool,
-        source,
+        &edited,
         CollectionDestination::Adopt(-1),
         CollectionRule {
             name: &name,

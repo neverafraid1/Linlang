@@ -230,6 +230,14 @@ fn collect_matching_genre_spellings(
     }
 }
 
+fn unresolved_genre_hashes(ids: &[i64], indexed: &[(i64, String)]) -> Vec<i64> {
+    let resolved: std::collections::HashSet<_> = indexed.iter().map(|(id, _)| *id).collect();
+    ids.iter()
+        .copied()
+        .filter(|id| (0..STABLE_NUMERIC_ID_MODULUS).contains(id) && !resolved.contains(id))
+        .collect()
+}
+
 /// Resolve `GenreIds` via indexed `taxonomy_items` first, then narrow any
 /// unresolved stable-hash fallback to the current request scope before falling
 /// back to the full visible catalog (matching `studio_names_by_ids`).
@@ -242,14 +250,10 @@ async fn resolve_genre_names_by_ids(
     if parsed_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut resolved_names =
-        emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, parsed_ids).await?;
-    let hash_candidate_ids: Vec<i64> = parsed_ids
-        .iter()
-        .copied()
-        .filter(|&id| (0..STABLE_NUMERIC_ID_MODULUS).contains(&id))
-        .collect();
-    if resolved_names.len() >= parsed_ids.len() || hash_candidate_ids.is_empty() {
+    let indexed = emby_db::repo::taxonomy::get_genre_names_by_ids(&state.db, parsed_ids).await?;
+    let hash_candidate_ids = unresolved_genre_hashes(parsed_ids, &indexed);
+    let mut resolved_names: Vec<_> = indexed.into_iter().map(|(_, name)| name).collect();
+    if hash_candidate_ids.is_empty() {
         return Ok(resolved_names);
     }
 
@@ -570,4 +574,23 @@ pub(in crate::browse::items) fn external_list_filters_from_items_query<'a>(
         },
         force_empty || resolved_query.force_empty,
     ))
+}
+
+#[cfg(test)]
+mod genre_tests {
+    use super::*;
+
+    #[test]
+    fn scoped_hash_completes_mixed_ids_without_full_catalog_fallback() {
+        let hash = stable_numeric_id("genre:Drama");
+        let indexed = [(42, "Comedy".to_owned())];
+        let pending = unresolved_genre_hashes(&[42, hash], &indexed);
+        assert_eq!(pending, [hash]);
+        let mut matched = std::collections::HashSet::new();
+        let mut names = vec!["Comedy".to_owned()];
+        collect_matching_genre_spellings(vec!["Drama".into()], &pending, &mut matched, &mut names);
+        assert!(pending.iter().all(|id| matched.contains(id)));
+        assert_eq!(names, ["Comedy", "Drama"]);
+        assert_eq!(unresolved_genre_hashes(&[42, 99], &indexed), [99]);
+    }
 }

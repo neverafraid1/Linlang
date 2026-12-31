@@ -16,6 +16,8 @@ pub const DEFAULT_COVER_ENGLISH_FONT: &str = "montserrat";
 pub const CUSTOM_FONT_PREFIX: &str = "custom:";
 pub const MAX_CUSTOM_FONT_FILENAME_LEN: usize = 128;
 
+pub const MAX_COVER_CONTRIBUTORS: usize = 9;
+const MAX_TRACKED_GENERATED_TAGS: usize = 64;
 const MAX_ITEM_OVERRIDE_IDS: usize = 64;
 pub(super) const MAX_TITLE_LEN: usize = 80;
 pub(super) const MAX_SUBTITLE_LEN: usize = 80;
@@ -71,12 +73,134 @@ pub struct CoverTargetConfig {
     pub last_generated_at: Option<String>,
     /// None denotes a legacy image with unknown provenance. An empty array
     /// is positive evidence of a purely decorative render.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_entity_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_generated_entity_ids: Option<Vec<i64>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_generated_covers",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub generated_covers: BTreeMap<String, GeneratedEvidence>,
     pub excluded: bool,
 }
 
+/// The string "unknown" preserves a live legacy tag across later publications.
+/// Null is never valid evidence. Only a known empty list denotes decoration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum GeneratedEvidence {
+    #[serde(rename = "unknown")]
+    Unknown,
+    #[serde(untagged)]
+    Known(Vec<i64>),
+}
+
+impl<'de> Deserialize<'de> for GeneratedEvidence {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Evidence {
+            Ids(Vec<i64>),
+            Legacy(String),
+        }
+        match Evidence::deserialize(de)? {
+            Evidence::Ids(ids) => Ok(Self::Known(ids)),
+            Evidence::Legacy(marker) if marker == "unknown" => Ok(Self::Unknown),
+            Evidence::Legacy(_) => Err(serde::de::Error::custom("invalid legacy evidence")),
+        }
+    }
+}
+
+impl GeneratedEvidence {
+    fn ids(&self) -> Option<&[i64]> {
+        match self {
+            Self::Unknown => None,
+            Self::Known(ids) => Some(ids),
+        }
+    }
+}
+
+fn deserialize_present_entity_ids<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<i64>>, D::Error> {
+    Vec::<i64>::deserialize(de).map(Some)
+}
+
+fn deserialize_generated_covers<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, GeneratedEvidence>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+
+    struct Covers;
+    impl<'de> Visitor<'de> for Covers {
+        type Value = BTreeMap<String, GeneratedEvidence>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique generated Primary tags and contributor evidence")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut covers = BTreeMap::new();
+            while let Some((tag, evidence)) = map.next_entry::<String, GeneratedEvidence>()? {
+                if covers.len() >= MAX_TRACKED_GENERATED_TAGS
+                    || covers.insert(tag, evidence).is_some()
+                {
+                    return Err(M::Error::custom("excess or duplicate generated tags"));
+                }
+            }
+            Ok(covers)
+        }
+    }
+    de.deserialize_map(Covers)
+}
+
+fn valid_contributors(ids: &[i64]) -> bool {
+    ids.len() <= MAX_COVER_CONTRIBUTORS
+        && ids.iter().all(|id| *id > 0)
+        && ids.iter().collect::<HashSet<_>>().len() == ids.len()
+}
+
 impl CoverTargetConfig {
+    pub(super) fn valid_evidence(&self) -> bool {
+        let last = self.last_generated_tag.as_deref();
+        let contributors = self.last_generated_entity_ids.as_deref();
+        if contributors.is_some_and(|ids| last.is_none() || !valid_contributors(ids)) {
+            return false;
+        }
+        let legacy = last.is_some_and(|tag| !self.generated_covers.contains_key(tag));
+        self.generated_covers.len() + usize::from(legacy) <= MAX_TRACKED_GENERATED_TAGS
+            && self.generated_covers.iter().all(|(tag, evidence)| {
+                !tag.is_empty()
+                    && tag.trim() == tag
+                    && tag.chars().count() <= 128
+                    && evidence.ids().is_none_or(valid_contributors)
+                    && (last != Some(tag.as_str()) || evidence.ids() == contributors)
+            })
+    }
+
+    pub(super) fn record_generation(
+        &mut self,
+        tag: String,
+        contributors: Vec<i64>,
+        live: &HashSet<String>,
+    ) {
+        if let Some(previous) = self.last_generated_tag.take() {
+            let evidence = self
+                .last_generated_entity_ids
+                .take()
+                .map_or(GeneratedEvidence::Unknown, GeneratedEvidence::Known);
+            self.generated_covers.insert(previous, evidence);
+        }
+        self.generated_covers.retain(|key, _| live.contains(key));
+        self.generated_covers
+            .insert(tag.clone(), GeneratedEvidence::Known(contributors.clone()));
+        self.last_generated_tag = Some(tag);
+        self.last_generated_entity_ids = Some(contributors);
+    }
+
     pub fn normalized(mut self) -> Self {
         self.title = normalize_optional_text(self.title, MAX_TITLE_LEN, false);
         self.subtitle = normalize_optional_text(self.subtitle, MAX_SUBTITLE_LEN, false);
@@ -239,13 +363,20 @@ impl CoverGeneratorConfig {
                 .any(|excluded| excluded == key)
     }
 
+    pub(super) fn generated_evidence(&self, key: &str, tag: &str) -> Option<GeneratedEvidence> {
+        let target = self.targets.get(key)?;
+        target.generated_covers.get(tag).cloned().or_else(|| {
+            (target.last_generated_tag.as_deref() == Some(tag)).then(|| {
+                target
+                    .last_generated_entity_ids
+                    .clone()
+                    .map_or(GeneratedEvidence::Unknown, GeneratedEvidence::Known)
+            })
+        })
+    }
+
     pub(super) fn is_manual_cover(&self, key: &str, tag: Option<&str>) -> bool {
-        tag.is_some()
-            && self
-                .targets
-                .get(key)
-                .and_then(|cfg| cfg.last_generated_tag.as_deref())
-                != tag
+        tag.is_some_and(|tag| self.generated_evidence(key, tag).is_none())
     }
 
     pub fn resolve_target(
@@ -641,6 +772,7 @@ mod tests {
                 excluded_item_ids: vec![201],
                 last_generated_tag: Some("abc123".to_string()),
                 last_generated_entity_ids: Some(vec![11, 22]),
+                generated_covers: BTreeMap::new(),
                 last_generated_at: Some("2026-12-25T08:00:00Z".to_string()),
                 excluded: false,
             },

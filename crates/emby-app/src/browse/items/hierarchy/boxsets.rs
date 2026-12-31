@@ -44,7 +44,7 @@ pub(in crate::browse::items) async fn collection_detail_item(
     is_admin: bool,
     collection_id: i64,
 ) -> AppResult<Option<Value>> {
-    let (collections, _) = emby_catalog::collections::browse(
+    let (collections, _) = crate::cover_generator::browse_collections(
         state.catalog_access(),
         &state.server_id,
         state.search_sort_flags().await,
@@ -103,6 +103,12 @@ pub(in crate::browse::items) async fn library_detail_item(
     if let Some(object) = item.as_object_mut() {
         object.insert("ChildCount".into(), json!(child_count));
     }
+    crate::cover_generator::filter_library_tags(
+        pool,
+        viewer_user_id,
+        std::slice::from_mut(&mut item),
+    )
+    .await?;
     Ok(Some(item))
 }
 

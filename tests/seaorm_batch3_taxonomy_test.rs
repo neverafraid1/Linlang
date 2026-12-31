@@ -85,7 +85,7 @@ async fn check_genre_rows(pool: &PgPool) -> Result<()> {
     assert_eq!(again[0].created_at, rows[0].created_at);
     assert_eq!(
         taxonomy::get_genre_names_by_ids(pool, &[id, id, -1]).await?,
-        ["Drama"]
+        [(id, "Drama".to_owned())]
     );
     assert!(taxonomy::get_genre_by_id(pool, -1).await?.is_none());
     taxonomy::clear_genre_auto_primary(pool, id).await?;

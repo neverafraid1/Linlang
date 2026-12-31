@@ -29,6 +29,7 @@ use crate::{
     repo::{VisibilityPolicy, collections, seaorm_visibility_condition},
 };
 
+pub mod recovery;
 mod scope;
 use scope::{ListScope, ListSnapshot, list_query};
 mod targets;
@@ -124,6 +125,14 @@ pub struct UpdateExternalList<'a> {
     pub max_items: Option<i32>,
     pub auto_refresh_hours: i32,
     pub enabled: bool,
+}
+
+impl UpdateExternalList<'_> {
+    fn source_changed(&self, existing: &ExternalListRow) -> bool {
+        self.provider != existing.provider
+            || self.source_url != existing.source_url
+            || self.source_list_id != existing.source_list_id
+    }
 }
 
 query_result! {
@@ -355,8 +364,7 @@ fn resolve_enrichment_language(
             // Preserve exact stored casing on case-insensitive match to keep xmin stable.
             (Some(prev_l), true)
         }
-        (Some(incoming_l), None) => (Some(incoming_l), true),
-        (Some(incoming_l), Some(_)) => (Some(incoming_l), false),
+        (Some(incoming_l), _) => (Some(incoming_l), false),
         (None, None) => (None, true),
         (None, Some(_)) => (None, false),
     }
@@ -365,7 +373,6 @@ fn resolve_enrichment_language(
 fn apply_same_source_status_patch(
     existing: &ExternalListRow,
     input: &UpdateExternalList<'_>,
-    related_changed: bool,
     patch: &mut external_lists::ActiveModel,
 ) {
     if let Some(counts) = &input.local_matches {
@@ -373,25 +380,14 @@ fn apply_same_source_status_patch(
         patch.matched_entries = Set(counts.matched);
     }
     let widened = same_source_widens_scope(existing, input.collection_type, input.max_items);
-    let config_changed = related_changed
-        || existing.name != input.name
-        || existing.show_missing_items != input.show_missing_items
-        || existing.collection_type != input.collection_type
-        || existing.max_items != input.max_items
-        || existing.auto_refresh_hours != input.auto_refresh_hours
-        || existing.enabled != input.enabled;
-    if widened && input.enabled && input.auto_refresh_hours > 0 {
-        // Preserve the last successful snapshot (`external_list_items` &
-        // `last_synced_at`) while marking the list pending so the scheduled
-        // refresh fetches newly eligible upstream entries when enabled and
-        // not manual-only.
+    // Local selection, display and scheduling edits do not change the upstream request
+    // identity. due_at computes the next run from the current interval.
+    if !is_permanent_sync_error(existing)
+        && widened
+        && input.enabled
+        && input.auto_refresh_hours > 0
+    {
         patch.last_sync_status = Set("pending".into());
-        if is_permanent_sync_error(existing) {
-            patch.last_error = Set(None);
-        }
-    } else if is_permanent_sync_error(existing) && config_changed {
-        patch.last_sync_status = Set("pending".into());
-        patch.last_error = Set(None);
     }
 }
 
@@ -427,6 +423,7 @@ async fn update_and_reset_on(
         .save(tx, id, Some((existing, input.pinned_item_ids)))
         .await?;
     if source_changed {
+        recovery::reset_list(tx, id).await?;
         patch.last_synced_at = Set(None);
         patch.last_sync_status = Set("pending".into());
         patch.last_error = Set(None);
@@ -438,12 +435,7 @@ async fn update_and_reset_on(
             .await
             .map_err(orm_err)?;
     } else {
-        apply_same_source_status_patch(
-            existing,
-            input,
-            target_changed || selection_changed,
-            &mut patch,
-        );
+        apply_same_source_status_patch(existing, input, &mut patch);
     }
     update_on(tx, existing, patch, target_changed || selection_changed).await
 }
@@ -565,12 +557,24 @@ fn prepare_replacement_items(
             used_ids.insert(row.id);
             row.id
         });
-        let matched = matched.map(|row| &row.item);
+        // An IMDb alias may preserve the public item ID across a TMDB correction,
+        // but text and artwork belong to the original detail lookup.
+        let matched =
+            matched
+                .map(|row| &row.item)
+                .filter(|row| match (&item.tmdb_id, &row.tmdb_id) {
+                    (Some(new), Some(old)) => new.trim() == old.trim(),
+                    _ => true,
+                });
         let (enriched_language, allow_text_fallback) = resolve_enrichment_language(
             item.enriched_language.as_deref(),
             matched.and_then(|row| row.enriched_language.as_deref()),
         );
-        let overview = non_empty_opt(item.overview.as_deref()).or_else(|| {
+        let overview = non_empty_opt(item.overview.as_deref());
+        // Validate the incoming pair before considering any stored fallback.
+        let enriched_language =
+            enriched_language.filter(|_| !item.title.trim().is_empty() && overview.is_some());
+        let overview = overview.or_else(|| {
             allow_text_fallback
                 .then(|| matched.and_then(|row| non_empty_opt(row.overview.as_deref())))
                 .flatten()
@@ -1109,17 +1113,23 @@ pub async fn find_matched_provider_keys(
     Ok((tmdb, imdb))
 }
 
-fn due_at(now: DateTime<Utc>, include_permanent: bool) -> Condition {
-    let mut cond = Condition::all()
-        .add(Expr::cust("enabled = TRUE"))
-        .add(Col::AutoRefreshHours.gt(0));
-    if !include_permanent {
-        cond = cond.add(Expr::cust_with_values(
-            "NOT (last_sync_status = 'error' AND strpos(coalesce(last_error, ''), $1) = 1)",
+fn scheduled() -> Condition {
+    Condition::all()
+        .add(Col::Enabled.eq(true))
+        .add(Col::AutoRefreshHours.gt(0))
+}
+
+fn permanent_error() -> Condition {
+    Condition::all()
+        .add(Col::LastSyncStatus.eq("error"))
+        .add(Expr::cust_with_values(
+            "strpos(coalesce(last_error, ''), $1) = 1",
             [PERMANENT_ERROR_PREFIX],
-        ));
-    }
-    cond.add(
+        ))
+}
+
+fn due_at(now: DateTime<Utc>) -> Condition {
+    scheduled().add(permanent_error().not()).add(
         Condition::any()
             .add(Col::LastSyncedAt.is_null())
             .add(Col::LastSyncStatus.eq("pending"))
@@ -1134,7 +1144,7 @@ pub async fn due_ids(pool: &PgPool, now: DateTime<Utc>) -> DbResult<Vec<i64>> {
     ExternalLists::find()
         .select_only()
         .column(Col::Id)
-        .filter(due_at(now, false))
+        .filter(due_at(now))
         .order_by_with_nulls(Col::LastSyncedAt, Order::Asc, NullOrdering::First)
         .order_by_asc(Col::Id)
         .into_tuple::<i64>()
@@ -1150,14 +1160,20 @@ pub async fn clear_permanent_sync_errors(
     pool: &PgPool,
     providers: Option<&[&str]>,
 ) -> DbResult<u64> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let count = clear_permanent_sync_errors_on(&tx, providers).await?;
+    tx.commit().await.map_err(orm_err)?;
+    Ok(count)
+}
+
+async fn clear_permanent_sync_errors_on(
+    tx: &sea_orm::DatabaseTransaction,
+    providers: Option<&[&str]>,
+) -> DbResult<u64> {
     let mut update = ExternalLists::update_many()
         .col_expr(Col::LastSyncStatus, Expr::val("pending"))
         .col_expr(Col::LastError, Expr::val(Option::<String>::None))
-        .filter(Col::LastSyncStatus.eq("error"))
-        .filter(Expr::cust_with_values(
-            "strpos(coalesce(last_error, ''), $1) = 1",
-            [PERMANENT_ERROR_PREFIX],
-        ));
+        .filter(permanent_error());
     if let Some(providers) = providers {
         if providers.is_empty() {
             return Ok(0);
@@ -1165,8 +1181,11 @@ pub async fn clear_permanent_sync_errors(
         let values: Vec<String> = providers.iter().map(|p| (*p).to_owned()).collect();
         update = update.filter(Col::Provider.is_in(values));
     }
-    let result = update.exec(&orm_db(pool)).await.map_err(orm_err)?;
-    Ok(result.rows_affected)
+    let rows = update.exec_with_returning(tx).await.map_err(orm_err)?;
+    for row in &rows {
+        recovery::write_failure(tx, row.id, None).await?;
+    }
+    Ok(rows.len() as u64)
 }
 
 pub async fn get_if_due(
@@ -1174,26 +1193,26 @@ pub async fn get_if_due(
     id: i64,
     now: DateTime<Utc>,
 ) -> DbResult<Option<ExternalListRow>> {
-    get_if_due_with_policy(pool, id, now, false).await
+    scheduled_list(pool, id, due_at(now)).await
 }
 
-pub async fn get_if_due_including_permanent(
+/// A corrected credential can recover immediately, even when the last
+/// successful sync was recent. Recheck the fingerprint under the list guard.
+pub async fn get_failed_scheduled_list(
     pool: &PgPool,
     id: i64,
-    now: DateTime<Utc>,
 ) -> DbResult<Option<ExternalListRow>> {
-    get_if_due_with_policy(pool, id, now, true).await
+    scheduled_list(pool, id, scheduled().add(permanent_error())).await
 }
 
-async fn get_if_due_with_policy(
+async fn scheduled_list(
     pool: &PgPool,
     id: i64,
-    now: DateTime<Utc>,
-    include_permanent: bool,
+    eligibility: Condition,
 ) -> DbResult<Option<ExternalListRow>> {
     list_query()
         .filter(Col::Id.eq(id))
-        .filter(due_at(now, include_permanent))
+        .filter(eligibility)
         .into_model::<ListSnapshot>()
         .one(&orm_db(pool))
         .await
@@ -1328,6 +1347,15 @@ mod tests {
     }
 
     #[test]
+    fn newly_localized_records_never_inherit_unverified_text() {
+        assert_eq!(
+            resolve_enrichment_language(Some("zh-CN"), None),
+            (Some("zh-CN".into()), false)
+        );
+        assert!(!resolve_enrichment_language(Some("zh-CN"), Some("en")).1);
+    }
+
+    #[test]
     fn prepare_replacement_items_respects_enriched_language_provenance_and_xmin_idempotence() {
         let existing = vec![ExistingItemSnapshot {
             id: 2001,
@@ -1389,7 +1417,7 @@ mod tests {
         assert_eq!(switched_changes.insert.len(), 1);
         let (preserved_id, fields) = &switched_changes.insert[0];
         assert_eq!(*preserved_id, Some(2001));
-        assert_eq!(fields.enriched_language.as_deref(), Some("en-US"));
+        assert_eq!(fields.enriched_language, None);
         assert_eq!(fields.overview, None);
         assert_eq!(fields.genres, json!([]));
         assert_eq!(
@@ -1405,6 +1433,18 @@ mod tests {
         let unenriched_changes = prepare_replacement_items(&existing, &unenriched);
         assert_eq!(unenriched_changes.insert[0].1.enriched_language, None);
         assert_eq!(unenriched_changes.insert[0].1.overview, None);
+
+        let mut partial = unchanged;
+        partial[0].title = "New title".into();
+        partial[0].overview = None;
+        let changes = prepare_replacement_items(&existing, &partial);
+        assert_eq!(changes.insert[0].1.enriched_language, None);
+
+        let mut unknown = existing;
+        unknown[0].item.enriched_language = None;
+        let changes = prepare_replacement_items(&unknown, &switched);
+        assert_eq!(changes.insert[0].1.overview, None);
+        assert_eq!(changes.insert[0].1.enriched_language, None);
     }
 
     #[test]
@@ -1457,6 +1497,28 @@ mod tests {
         perm.last_sync_status = "error".into();
         perm.last_error = Some(format!("{PERMANENT_ERROR_PREFIX}HTTP 401"));
         assert!(is_permanent_sync_error(&perm));
+        let mut input = UpdateExternalList {
+            name: "Renamed",
+            auto_refresh_hours: 1,
+            show_missing_items: true,
+            provider: &perm.provider,
+            source_url: &perm.source_url,
+            source_list_id: "",
+            output_mode: "collection",
+            local_matches: None,
+            collection_type: "mixed",
+            source_library_ids: None,
+            pinned_item_ids: &[],
+            max_items: None,
+            enabled: true,
+        };
+        let mut patch = external_lists::ActiveModel::default();
+        assert!(!input.source_changed(&perm));
+        apply_same_source_status_patch(&perm, &input, &mut patch);
+        assert_eq!(patch.last_sync_status, NotSet);
+        assert_eq!(patch.last_error, NotSet);
+        input.source_url = "https://example.org/other";
+        assert!(input.source_changed(&perm));
 
         let mut transient = make_row("movies", None, 0);
         transient.last_sync_status = "error".into();

@@ -167,6 +167,7 @@ pub async fn get_latest_items(
         .unwrap_or(LATEST_MAX_LIMIT)
         .clamp(0, LATEST_MAX_LIMIT);
     let mut query = ItemQuery {
+        enable_pinyin_sort: state.search_sort_flags().await.enable_pinyin_sort,
         user_id: Some(user_id),
         sort_by: Some("DateCreated".into()),
         sort_order: Some("Descending".into()),

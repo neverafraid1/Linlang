@@ -472,44 +472,23 @@ fn playlist_has_name_bounds(q: &ItemsQuery) -> bool {
     .any(|v| !v.trim().is_empty())
 }
 
-async fn filter_playlists_by_list_item_ids(
+async fn playlist_membership_filter(
     state: &Browse,
     viewer_user_id: Uuid,
     list_item_ids: &[i64],
-    rows: Vec<emby_db::repo::playlists::PlaylistFolder>,
-) -> AppResult<(
-    Vec<emby_db::repo::playlists::PlaylistFolder>,
-    Option<UserAccessContext>,
-)> {
-    if list_item_ids.is_empty() || rows.is_empty() {
-        return Ok((rows, None));
+) -> AppResult<(Option<Vec<i64>>, Option<UserAccessContext>)> {
+    if list_item_ids.is_empty() {
+        return Ok((None, None));
     }
     let access = UserAccessContext::load(state.catalog_access(), viewer_user_id).await?;
-    let authorized_versions: Vec<i64> = emby_db::repo::items::visible_version_ids(
+    let authorized = emby_db::repo::items::visible_version_ids(
         &state.db,
         list_item_ids,
         &access.visible_library_ids,
         access.visibility_policy(),
     )
-    .await?
-    .into_iter()
-    .collect();
-    if authorized_versions.is_empty() {
-        return Ok((Vec::new(), Some(access)));
-    }
-    let mut matched = Vec::with_capacity(rows.len());
-    for row in rows {
-        if emby_db::repo::playlists::contains_any_version(
-            &state.db,
-            row.id,
-            authorized_versions.clone(),
-        )
-        .await?
-        {
-            matched.push(row);
-        }
-    }
-    Ok((matched, Some(access)))
+    .await?;
+    Ok((Some(authorized.into_iter().collect()), Some(access)))
 }
 
 async fn project_playlist_folders(
@@ -547,20 +526,22 @@ async fn project_playlist_folders(
         q.enable_image_types.as_deref(),
         q.image_type_limit,
     );
+    let counts = if let Some(access) = access {
+        let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
+        emby_db::repo::playlists::visible_item_counts(
+            &state.db,
+            &ids,
+            &access.visible_library_ids,
+            access.visibility_policy(),
+        )
+        .await?
+    } else {
+        Default::default()
+    };
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        let child_count = if let Some(ref access) = access {
-            let count = emby_db::repo::playlists::get_visible_item_count_with_policy(
-                &state.db,
-                row.id,
-                &access.visible_library_ids,
-                access.visibility_policy(),
-            )
-            .await?;
-            Some(i32::try_from(count).unwrap_or(i32::MAX))
-        } else {
-            None
-        };
+        let child_count = include_child_count
+            .then(|| i32::try_from(counts.get(&row.id).copied().unwrap_or(0)).unwrap_or(i32::MAX));
         let mut dto = BaseItemDto {
             id: Some(row.id.to_string()),
             name: Some(row.name.clone()),
@@ -618,18 +599,25 @@ async fn execute_playlist_items_query(
     }
 
     let flags = state.search_sort_flags().await;
-    let has_post_filters = playlist_has_name_bounds(q) || !list_item_ids.is_empty();
-    let (mut rows, mut total) = emby_catalog::playlists::folders(
+    let (versions, access_cache) =
+        playlist_membership_filter(state, ctx.visibility_user_id, &list_item_ids).await?;
+    if versions.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(empty_items_value());
+    }
+    let bounds = |name: &str| playlist_name_matches_bounds(name, q, flags.enable_pinyin_sort);
+    let (rows, total) = emby_catalog::playlists::folders(
         &state.db,
         flags,
         emby_catalog::playlists::FolderQuery {
             owner_user_id: ctx.visibility_user_id,
-            start_index: if has_post_filters {
-                0
+            authorized_versions: versions.as_deref(),
+            name_filter: if playlist_has_name_bounds(q) {
+                Some(&bounds)
             } else {
-                q.start_index.unwrap_or(0)
+                None
             },
-            limit: if has_post_filters { None } else { q.limit },
+            start_index: q.start_index.unwrap_or(0),
+            limit: q.limit,
             requested_ids: &requested_item_ids.resources,
             restrict_to_requested_ids: !requested_item_ids.entries.is_empty(),
             excluded_tokens: exclude_tokens,
@@ -640,21 +628,6 @@ async fn execute_playlist_items_query(
         },
     )
     .await?;
-
-    let mut access_cache = None;
-    if has_post_filters {
-        if playlist_has_name_bounds(q) {
-            rows.retain(|row| playlist_name_matches_bounds(&row.name, q, flags.enable_pinyin_sort));
-        }
-        let (filtered, loaded_access) =
-            filter_playlists_by_list_item_ids(state, ctx.visibility_user_id, &list_item_ids, rows)
-                .await?;
-        access_cache = loaded_access;
-        total = i32::try_from(filtered.len()).unwrap_or(i32::MAX);
-        let start = q.start_index.unwrap_or(0).max(0) as usize;
-        let take = q.limit.unwrap_or(i64::MAX).max(0) as usize;
-        rows = filtered.into_iter().skip(start).take(take).collect();
-    }
 
     let items = project_playlist_folders(state, ctx, q, rows, access_cache).await?;
     Ok(q.paged_items(items, total))
@@ -729,7 +702,7 @@ async fn try_execute_box_set_items_query(
         scope_library_ids: scoped_library_ids.as_deref(),
         scope_entity_ids: scoped_entity_ids.as_deref(),
     };
-    let (items, total) = emby_catalog::collections::browse(
+    let (items, total) = crate::cover_generator::browse_collections(
         state.catalog_access(),
         &state.server_id,
         state.search_sort_flags().await,
@@ -1145,7 +1118,7 @@ async fn execute_items_query(
         if !collection_ids.is_empty() {
             collections.collection_ids = &collection_ids;
             items.extend(
-                emby_catalog::collections::browse(
+                crate::cover_generator::browse_collections(
                     state.catalog_access(),
                     &state.server_id,
                     flags,
@@ -1286,50 +1259,64 @@ pub async fn get_item_prefixes(
     let recursive = q.recursive.unwrap_or(true);
     let include_types = normalize_prefix_include_types(q.include_item_types.as_deref());
     let use_pinyin_sort = state.search_sort_flags().await.enable_pinyin_sort;
-    use emby_catalog::virtual_libraries::ResolvedScope;
-    match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
+    use emby_catalog::virtual_libraries::{ResolvedVirtualScope, resolve_virtual_library_scope};
+    use emby_db::repo::taxonomy::{
+        list_name_prefixes_for_virtual_rule, list_name_prefixes_scoped_with_policy,
+    };
+    let rows = match resolve_virtual_library_scope(
         pool,
         parent_id,
         &access,
         user_id,
         include_types.clone(),
+        use_pinyin_sort,
     )
     .await?
     {
-        ResolvedScope::Physical => {}
-        ResolvedScope::Empty => return Ok(Value::Array(Vec::new())),
-        ResolvedScope::Matched(vscope) => {
-            let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped_with_policy(
+        ResolvedVirtualScope::Empty => return Ok(Value::Array(Vec::new())),
+        ResolvedVirtualScope::Physical => {
+            list_name_prefixes_scoped_with_policy(
                 pool,
-                &vscope.effective_library_ids,
-                Some(&vscope.allowed_lowercase_types),
+                &access.visible_library_ids,
+                include_types.as_deref(),
+                parent_id,
+                recursive,
+                use_pinyin_sort,
+                access.visibility_policy(),
+                None,
+            )
+            .await?
+        }
+        ResolvedVirtualScope::Materialized(scope) => {
+            list_name_prefixes_scoped_with_policy(
+                pool,
+                &scope.effective_library_ids,
+                Some(&scope.allowed_lowercase_types),
                 None,
                 recursive,
                 use_pinyin_sort,
                 access.visibility_policy(),
-                Some(&vscope.matched_entity_ids),
+                Some(&scope.matched_entity_ids),
             )
-            .await?;
-            let items: Vec<Value> = rows
-                .into_iter()
-                .filter(|prefix| !prefix.is_empty())
-                .map(|prefix| json!({ "Name": prefix }))
-                .collect();
-            return Ok(Value::Array(items));
+            .await?
         }
-    }
-    let rows = emby_db::repo::taxonomy::list_name_prefixes_scoped_with_policy(
-        pool,
-        &access.visible_library_ids,
-        include_types.as_deref(),
-        parent_id,
-        recursive,
-        use_pinyin_sort,
-        access.visibility_policy(),
-        None,
-    )
-    .await?;
-    let items: Vec<Value> = rows
+        ResolvedVirtualScope::UnboundedRule {
+            effective_library_ids,
+            allowed_lowercase_types,
+            query,
+        } => {
+            list_name_prefixes_for_virtual_rule(
+                pool,
+                &effective_library_ids,
+                Some(&allowed_lowercase_types),
+                use_pinyin_sort,
+                access.visibility_policy(),
+                &query,
+            )
+            .await?
+        }
+    };
+    let items = rows
         .into_iter()
         .filter(|prefix| !prefix.is_empty())
         .map(|prefix| json!({ "Name": prefix }))

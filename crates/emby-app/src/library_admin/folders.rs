@@ -177,7 +177,9 @@ fn media_update_kind(update_type: Option<&str>) -> FsEventKind {
 
 pub async fn get_media_folders(state: &LibraryAdmin, user_id: uuid::Uuid) -> AppResult<Value> {
     let libs = load_visible_libraries(state, user_id).await?;
-    let items = collection_folder_items(&state.db, &state.server_id, &libs, false, true).await?;
+    let mut items =
+        collection_folder_items(&state.db, &state.server_id, &libs, false, true).await?;
+    crate::cover_generator::filter_library_tags(&state.db, user_id, &mut items).await?;
     let total = items.len();
     Ok(json!({ "Items": items, "TotalRecordCount": total }))
 }
@@ -259,6 +261,7 @@ async fn build_virtual_folder_items(state: &LibraryAdmin) -> AppResult<Vec<Value
         }
         items.push(Value::Object(folder));
     }
+    crate::cover_generator::filter_library_tags(&state.db, uuid::Uuid::nil(), &mut items).await?;
     Ok(items)
 }
 

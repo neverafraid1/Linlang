@@ -94,6 +94,132 @@ impl VirtualLibraryQuery {
     }
 }
 
+impl super::UserTasteProfile {
+    /// Fetch both kinds of capped taste seeds for a page of cover rules in
+    /// one round trip. Keep the two independent 200-row windows and the
+    /// strongest weight per entity, as in the single-user taste loader.
+    pub async fn cover_batch_tx(
+        tx: &crate::DbTransaction,
+        scopes: &[(Uuid, i32, Vec<i64>)],
+    ) -> DbResult<Vec<Self>> {
+        use sea_orm::{DbBackend, Statement};
+        if scopes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input: Vec<_> = scopes.iter().enumerate().map(|(idx, (uid, days, sources))| {
+            serde_json::json!({"idx":idx, "uid":uid, "days":(*days).clamp(1, 365), "sources":sources})
+        }).collect();
+        // arch-guard: allow-raw-sql(PostgreSQL lateral seed windows over jsonb_to_recordset batch individual cover taste scopes)
+        let stmt = Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            SELECT r.idx, seeds.* FROM jsonb_to_recordset($1) AS r(
+                idx int, uid uuid, days int, sources bigint[])
+            CROSS JOIN LATERAL (
+                (SELECT e.id, e.genres, e.studios, e.tags, u.is_favorite, u.play_count
+                 FROM user_item_data u JOIN catalog_entries e ON e.content_id=u.content_id
+                 WHERE u.user_id=r.uid AND e.library_id=ANY(r.sources)
+                   AND e.type IN ('Movie','Series')
+                   AND (u.is_favorite OR (u.played AND
+                       coalesce(u.last_played_date,u.playback_position_updated_at)
+                         >= now()-make_interval(days => r.days)))
+                 ORDER BY u.is_favorite DESC,
+                    coalesce(u.last_played_date,u.playback_position_updated_at) DESC NULLS LAST,
+                    e.id DESC LIMIT 200)
+                UNION ALL
+                (SELECT s.id, s.genres, s.studios, s.tags, bool_or(u.is_favorite),
+                        greatest(count(*)::int,coalesce(max(u.play_count),1))
+                 FROM user_item_data u JOIN catalog_entries ep ON ep.content_id=u.content_id
+                 JOIN media_entities s ON s.id=ep.series_entity_id
+                 WHERE u.user_id=r.uid AND ep.library_id=ANY(r.sources)
+                   AND s.library_id=ANY(r.sources) AND ep.type='Episode' AND s.type='Series'
+                   AND (u.is_favorite OR (u.played AND
+                       coalesce(u.last_played_date,u.playback_position_updated_at)
+                         >= now()-make_interval(days => r.days)))
+                 GROUP BY s.id ORDER BY bool_or(u.is_favorite) DESC,
+                    max(coalesce(u.last_played_date,u.playback_position_updated_at)) DESC NULLS LAST,
+                    s.id DESC LIMIT 200)
+            ) seeds"#,
+            [serde_json::Value::Array(input).into()],
+        );
+        let mut groups: Vec<std::collections::HashMap<i64, CoverSeed>> =
+            scopes.iter().map(|_| Default::default()).collect();
+        for row in crate::orm::fetch_all::<CoverSeed>(tx.conn(), stmt).await? {
+            groups[row.idx as usize]
+                .entry(row.id)
+                .and_modify(|seed| {
+                    if seed.weight() < row.weight() {
+                        seed.is_favorite = row.is_favorite;
+                        seed.play_count = row.play_count;
+                    }
+                })
+                .or_insert(row);
+        }
+        Ok(groups
+            .into_iter()
+            .map(|group| Self {
+                seed_count: group.len(),
+                top_genres: cover_terms(group.values(), |s| &s.genres, 12, 10.0),
+                top_studios: cover_terms(group.values(), |s| &s.studios, 8, 5.0),
+                top_tags: cover_terms(group.values(), |s| &s.tags, 8, 5.0),
+            })
+            .collect())
+    }
+}
+
+#[derive(sea_orm::FromQueryResult)]
+struct CoverSeed {
+    idx: i32,
+    id: i64,
+    genres: serde_json::Value,
+    studios: serde_json::Value,
+    tags: serde_json::Value,
+    is_favorite: bool,
+    play_count: i32,
+}
+
+impl CoverSeed {
+    fn weight(&self) -> f32 {
+        let base = if self.is_favorite { 3.0 } else { 2.0 };
+        base + (self.play_count.clamp(1, 4) - 1) as f32 * 0.5
+    }
+}
+
+fn cover_terms<'a>(
+    seeds: impl Iterator<Item = &'a CoverSeed>,
+    field: fn(&CoverSeed) -> &serde_json::Value,
+    limit: usize,
+    scale: f32,
+) -> Vec<(String, f32)> {
+    use std::collections::{HashMap, HashSet};
+    let mut weights = HashMap::<String, f32>::new();
+    for seed in seeds {
+        let names: HashSet<_> = field(seed)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|term| {
+                term.as_str()
+                    .or_else(|| term.get("Name").or_else(|| term.get("name"))?.as_str())
+            })
+            .map(|name| name.trim().to_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        for term in names {
+            *weights.entry(term).or_default() += seed.weight();
+        }
+    }
+    let mut ranked: Vec<_> = weights.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    if let Some(max) = ranked.first().map(|row| row.1) {
+        for (_, weight) in &mut ranked {
+            *weight = *weight / max * scale;
+        }
+    }
+    ranked
+}
+
 /// Query parameters for filtering and sorting media items.
 #[derive(Debug, Default, Clone)]
 pub struct ItemQuery {
@@ -244,6 +370,16 @@ impl ItemQuery {
         &self,
     ) -> sea_orm::sea_query::SelectStatement {
         pagination::unbounded_virtual_entity_subquery(self)
+    }
+
+    /// Pins are an OR inside the virtual rule, below the ACL. An uncapped
+    /// rule can therefore probe just the requested entities. A cap must
+    /// instead be applied to the original ranked pool before probing IDs.
+    pub(in crate::repo) fn cover_membership(
+        &self,
+        requested: Option<&[i64]>,
+    ) -> sea_orm::sea_query::SelectStatement {
+        pagination::cover_membership(self, requested)
     }
 
     /// Shifts PostgreSQL positional bind placeholders (`$1`, `$2`, ...) by

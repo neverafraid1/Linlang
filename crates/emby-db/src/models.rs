@@ -173,7 +173,7 @@ pub struct UserItemDataRow {
 // libraries
 // ============================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibraryRow {
     pub kind: String,
     pub external_list_id: Option<i64>,
@@ -514,7 +514,7 @@ pub struct ExternalListItemRow {
 // smart_collections
 // ============================================================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmartCollectionRow {
     pub collection_id: i64,
     pub name: String,

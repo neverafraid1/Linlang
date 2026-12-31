@@ -1,6 +1,5 @@
 //! A single owner for admin requests, first sync and scheduled runs.
 use super::*;
-use emby_catalog::library_admin::DeletedLibrary;
 use emby_core::state::MediaResourceKind;
 use emby_db::repo::external_lists::{NewExternalList, UpdateExternalList};
 
@@ -77,7 +76,6 @@ impl From<ExternalListRow> for ListOutcome {
 pub(super) async fn execute_sync_due_including_permanent(
     state: &LibraryAdmin,
     id: i64,
-    at: chrono::DateTime<Utc>,
     cancel: Option<&watch::Receiver<bool>>,
 ) -> AppResult<Option<ListOutcome>> {
     let Some(guard) = until_cancelled(cancel, sync_lock_for_list(id).lock_owned()).await else {
@@ -86,18 +84,10 @@ pub(super) async fn execute_sync_due_including_permanent(
     if is_cancelled(cancel) {
         return Ok(None);
     }
-    let Some(current) = external_lists::get_if_due_including_permanent(&state.db, id, at).await?
-    else {
-        match external_lists::get_by_id(&state.db, id).await? {
-            None => sync::clear_permanent_failure_record(id),
-            Some(row) if !external_lists::is_permanent_sync_error(&row) => {
-                sync::clear_permanent_failure_record(id);
-            }
-            Some(_) => {}
-        }
+    let Some(current) = external_lists::get_failed_scheduled_list(&state.db, id).await? else {
         return Ok(None);
     };
-    sync::run_locked(state, guard, &current, cancel).await
+    sync::run_locked(state, guard, &current, SyncTrigger::Automatic, cancel).await
 }
 
 /// A deleted list returns its last snapshot. A skipped or cancelled scheduled
@@ -164,16 +154,20 @@ pub async fn execute(
             remove_owned(state, guard, id, delete_target).await?;
             Ok(Some(current.into()))
         }
-        SyncDue { cancel, .. } => sync::run_locked(state, guard, &current, cancel).await,
-        Sync { .. } => sync::run_locked(state, guard, &current, None).await,
-        Create { .. } => match sync::run_locked(state, guard, &current, None).await {
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                // Initial sync failure leaves the newly created list editable.
-                warn!(list_id=id,%error,"Initial sync failed, retaining external list");
-                Ok(Some(load(state, id).await?.into()))
+        SyncDue { cancel, .. } => {
+            sync::run_locked(state, guard, &current, SyncTrigger::Automatic, cancel).await
+        }
+        Sync { .. } => sync::run_locked(state, guard, &current, SyncTrigger::Manual, None).await,
+        Create { .. } => {
+            match sync::run_locked(state, guard, &current, SyncTrigger::Automatic, None).await {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => {
+                    // Initial sync failure leaves the newly created list editable.
+                    warn!(list_id=id,%error,"Initial sync failed, retaining external list");
+                    Ok(Some(load(state, id).await?.into()))
+                }
             }
-        },
+        }
     }
 }
 
@@ -207,22 +201,26 @@ async fn create_owned(
                 auto_refresh_hours: owned_input.auto_refresh_hours,
                 enabled: owned_input.enabled,
             };
-            let (list, id, kind) = if output_mode == "collection" {
-                let (row, id) = external_lists::insert_with_collection(
+            let (result, kind) = if output_mode == "collection" {
+                let result = external_lists::insert_with_collection(
                     &owner.db,
                     &new_list,
                     adopt_col_id,
                     overview.as_deref(),
                     update_overview,
                 )
-                .await?;
-                (row, id, MediaResourceKind::Collection)
+                .await;
+                (result, MediaResourceKind::Collection)
             } else {
-                let (row, id) = external_lists::insert_with_library(&owner.db, &new_list).await?;
-                (row, id, MediaResourceKind::Library)
+                let result = external_lists::insert_with_library(&owner.db, &new_list).await;
+                (result, MediaResourceKind::Library)
             };
-            owner.media_cache.cache_media_resource_kind(id, kind);
+            if result.is_err() {
+                owner.media_cache.clear_media_resource_kinds();
+            }
             owner.invalidate_all_visible_library_ids().await;
+            let (list, id) = result?;
+            owner.media_cache.cache_media_resource_kind(id, kind);
             Ok::<_, AppError>(list)
         })
         .await
@@ -286,12 +284,17 @@ async fn update_owned(
                 overview.as_deref(),
                 update_overview,
             )
-            .await?
-            .ok_or_else(|| missing(list_id))?;
-            if updated != existing {
-                sync::clear_permanent_failure_record(list_id);
+            .await;
+            let should_invalidate = match &updated {
+                Ok(Some(row)) => {
+                    *row != existing || (update_overview && existing.output_mode == "collection")
+                }
+                Ok(None) | Err(_) => true,
+            };
+            if should_invalidate {
                 owner.invalidate_all_visible_library_ids().await;
             }
+            let updated = updated?.ok_or_else(|| missing(list_id))?;
             Ok::<_, AppError>(updated)
         })
         .await
@@ -310,10 +313,15 @@ async fn rename_owned(
         .run_owned(async move {
             let _guard = guard;
             let row =
-                external_lists::rename_library(&owner.db, current.id, library_id, &name).await?;
-            if row != current {
+                external_lists::rename_library(&owner.db, current.id, library_id, &name).await;
+            let should_invalidate = match &row {
+                Ok(saved) => *saved != current,
+                Err(_) => true,
+            };
+            if should_invalidate {
                 owner.media_cache.invalidate_media_read_cache().await;
             }
+            let row = row?;
             Ok::<_, AppError>(row)
         })
         .await
@@ -330,20 +338,21 @@ async fn remove_owned(
         .jobs
         .run_owned(async move {
             let _guard = guard;
-            let deleted = external_lists::delete_with_targets(&owner.db, list_id, delete_target)
-                .await?
-                .ok_or_else(|| missing(list_id))?;
-            sync::clear_permanent_failure_record(list_id);
-
-            if let Some((id, image_paths)) = deleted.removed_library {
-                owner
-                    .library_removed(DeletedLibrary { id, image_paths })
-                    .await;
-            } else {
-                owner.invalidate_all_visible_library_ids().await;
+            let result =
+                external_lists::delete_with_targets(&owner.db, list_id, delete_target).await;
+            owner.media_cache.clear_media_resource_kinds();
+            owner.invalidate_all_visible_library_ids().await;
+            if delete_target && result.is_err() {
+                owner.indexing.notify_library_watchers();
             }
-            if let Some(col_id) = deleted.removed_collection_id {
-                owner.media_cache.invalidate_media_resource_kind(col_id);
+            let deleted = result?.ok_or_else(|| missing(list_id))?;
+
+            if let Some((_, image_paths)) = deleted.removed_library {
+                owner.indexing.notify_library_watchers();
+                crate::image_store::remove_unreferenced_image_paths(&owner.images, &image_paths)
+                    .await;
+            }
+            if deleted.removed_collection_id.is_some() {
                 crate::image_store::remove_unreferenced_image_paths(
                     &owner.images,
                     &deleted.removed_collection_images,

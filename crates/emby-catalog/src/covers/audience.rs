@@ -3,10 +3,10 @@
 use super::CoverSource;
 use crate::user_policy::ParsedUserPolicy;
 use emby_db::{
-    DbError, DbResult, PgPool,
+    DbError, DbResult, DbTransaction,
     repo::{BlockedUnratedItems, collections, items::ItemQuery, libraries, users},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Clone, Copy)]
@@ -131,7 +131,7 @@ fn granted(source: CoverSource<'_>, policy: &ParsedUserPolicy) -> bool {
 }
 
 async fn applicable_policy(
-    pool: &PgPool,
+    tx: &DbTransaction,
     source: CoverSource<'_>,
     row: &users::CoverUserPolicy,
     audience: CoverAudience,
@@ -153,12 +153,16 @@ async fn applicable_policy(
                 if !granted(source, &grants) {
                     return Ok(None);
                 }
-                if let CoverSource::Collection(id) = source {
+                if let CoverSource::Collection(collection) = source {
                     let mut possible = initial.clone();
                     possible.intersect(&grants);
                     if possible.sources.is_empty()
-                        || !collections::has_visible_cover_member(pool, id, &possible.as_db_scope())
-                            .await?
+                        || !collections::has_visible_cover_member_tx(
+                            tx,
+                            collection.id,
+                            &possible.as_db_scope(),
+                        )
+                        .await?
                     {
                         return Ok(None);
                     }
@@ -170,83 +174,133 @@ async fn applicable_policy(
     Ok((!matches!(audience, CoverAudience::Shared) || granted(source, &policy)).then_some(policy))
 }
 
-async fn read_policy(pool: &PgPool, id: Uuid) -> DbResult<ParsedUserPolicy> {
-    let raw = users::get_policy(pool, id)
-        .await?
-        .ok_or_else(|| DbError::NotFound("Cover viewer not found".into()))?;
-    ParsedUserPolicy::parse(&raw)
+/// One load for the viewer and all private collection owners in a DTO batch.
+pub(super) struct Policies {
+    audience: CoverAudience,
+    named: HashMap<Uuid, ParsedUserPolicy>,
+    active: Vec<users::CoverUserPolicy>,
+}
+
+impl Policies {
+    pub(super) async fn load(
+        tx: &DbTransaction,
+        audience: CoverAudience,
+        mut owners: Vec<Uuid>,
+    ) -> DbResult<Self> {
+        if let CoverAudience::Viewer(id) = audience {
+            owners.push(id);
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        let named = users::cover_policies_tx(tx, &owners)
+            .await?
+            .into_iter()
+            .map(|(id, raw)| ParsedUserPolicy::parse(&raw).map(|policy| (id, policy)))
+            .collect::<DbResult<_>>()?;
+        let active = if matches!(audience, CoverAudience::Shared | CoverAudience::Anonymous) {
+            users::list_active_non_admin_cover_policies_tx(tx).await?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            audience,
+            named,
+            active,
+        })
+    }
+
+    fn read(&self, id: Uuid) -> DbResult<&ParsedUserPolicy> {
+        self.named
+            .get(&id)
+            .ok_or_else(|| DbError::NotFound("Cover viewer not found".into()))
+    }
 }
 
 pub(super) async fn recipients(
-    pool: &PgPool,
+    tx: &DbTransaction,
     source: CoverSource<'_>,
     sources: Vec<i64>,
-    audience: CoverAudience,
+    policies: &Policies,
 ) -> DbResult<Recipients> {
+    let audience = policies.audience;
     let mut result = Recipients {
         common: CoverScope::new(sources),
         viewers: vec![],
     };
-    if let CoverSource::Collection(id) = source
-        && let Some(owner) = collections::owner_id(pool, id).await?
+    if let CoverSource::Collection(collection) = source
+        && let Some(owner) = collection.user_id
     {
-        let policy = read_policy(pool, owner).await?;
-        result.common.intersect(&policy);
+        let policy = policies.read(owner)?;
+        result.common.intersect(policy);
         if policy.is_disabled || matches!(audience, CoverAudience::Anonymous) {
             result.common.sources.clear();
         }
-        if let CoverAudience::Viewer(uid) = audience
-            && uid != owner
-            && !read_policy(pool, uid).await?.is_administrator
-        {
-            result.common.sources.clear();
+        if let CoverAudience::Viewer(uid) = audience {
+            let viewer = policies.read(uid)?;
+            if viewer.is_disabled || (uid != owner && !viewer.is_administrator) {
+                result.common.sources.clear();
+            }
         }
+        result.viewers.push((owner, result.common.clone()));
         return Ok(result);
     }
     match audience {
         CoverAudience::Administrator => {}
         CoverAudience::Viewer(uid) => {
-            let policy = read_policy(pool, uid).await?;
-            if policy.is_disabled || !granted(source, &policy) {
+            let policy = policies.read(uid)?;
+            if policy.is_disabled || !granted(source, policy) {
                 result.common.sources.clear();
             }
-            result.common.intersect(&policy);
+            result.common.intersect(policy);
             if !policy.is_administrator {
                 result.viewers.push((uid, result.common.clone()));
             }
         }
         CoverAudience::Shared | CoverAudience::Anonymous => {
-            intersect_recipients(pool, source, audience, &mut result).await?;
+            // Shared generation may use administrator-visible posters in an
+            // admin-only installation. Anonymous poster delivery requires a
+            // nonempty audience. Decorative images never need a source.
+            if matches!(audience, CoverAudience::Anonymous) && policies.active.is_empty() {
+                result.common.sources.clear();
+            } else {
+                intersect_recipients(tx, source, policies, &mut result).await?;
+            }
         }
     }
     Ok(result)
 }
 
 async fn intersect_recipients(
-    pool: &PgPool,
+    tx: &DbTransaction,
     source: CoverSource<'_>,
-    audience: CoverAudience,
+    policies: &Policies,
     result: &mut Recipients,
 ) -> DbResult<()> {
+    let audience = policies.audience;
     let initial = result.common.clone();
     let mut checked = HashSet::new();
-    for row in users::list_active_non_admin_cover_policies(pool).await? {
-        let Some(policy) = applicable_policy(pool, source, &row, audience, &initial).await? else {
+    for row in &policies.active {
+        let Some(policy) = applicable_policy(tx, source, row, audience, &initial).await? else {
             continue;
         };
         match source {
-            CoverSource::Collection(id) if matches!(audience, CoverAudience::Shared) => {
+            CoverSource::Collection(collection) if matches!(audience, CoverAudience::Shared) => {
                 let mut individual = initial.clone();
                 individual.intersect(&policy);
                 if individual.sources.is_empty()
                     || !checked.insert(individual.clone())
-                    || !collections::has_visible_cover_member(pool, id, &individual.as_db_scope())
-                        .await?
+                    || !collections::has_visible_cover_member_tx(
+                        tx,
+                        collection.id,
+                        &individual.as_db_scope(),
+                    )
+                    .await?
                 {
                     continue;
                 }
+                result.viewers.push((row.user_id, individual));
             }
-            CoverSource::Virtual(_, _) => {
+            CoverSource::Virtual(_, _) | CoverSource::Collection(_) => {
                 let mut individual = initial.clone();
                 individual.intersect(&policy);
                 result.viewers.push((row.user_id, individual));

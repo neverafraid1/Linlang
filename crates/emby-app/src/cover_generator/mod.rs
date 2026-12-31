@@ -8,6 +8,7 @@ mod artwork;
 mod batch;
 mod candidates;
 mod config;
+mod delivery;
 mod dto;
 mod fonts;
 mod render;
@@ -19,6 +20,12 @@ use artwork::*;
 pub use batch::*;
 pub use candidates::*;
 pub use config::*;
+use delivery::load_config_tx;
+#[cfg(feature = "test-support")]
+pub use delivery::viewer_can_read_primary_tx;
+pub(crate) use delivery::{
+    Delivery, browse_collections, check_cover_delivery, filter_admin_tags, filter_library_tags,
+};
 pub use dto::*;
 pub use fonts::{CoverFontInfo, delete_custom_font, list_fonts, save_custom_font};
 pub use render::*;

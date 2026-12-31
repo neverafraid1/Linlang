@@ -176,12 +176,19 @@ async fn sync_rule_owned(state: &LibraryAdmin, id: i64) -> AppResult<RuleTarget>
     let guard = lock_smart_collection_sync(id).await;
     let current = load_smart_collection_for_sync(&state.db, id).await?;
     let config = parse_smart_collection_config(&current.config)?;
+    let enable_pinyin_sort = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_pinyin_sort;
     let ordered_version_ids = evaluate_smart_collection_matched_ids(
         &state.db,
         current.collection_id,
         &current.collection_type,
         &config,
         None,
+        enable_pinyin_sort,
     )
     .await?;
     let pool = state.db.clone();
@@ -233,7 +240,7 @@ pub(super) async fn sync_rule(
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<bool> {
     let invalidation = super::sync::BatchInvalidationState::new_for_test(cache.clone());
-    let ran = sync_rule_deferred(None, pool, id, None, Some(&invalidation), cancel).await?;
+    let ran = sync_rule_deferred(None, pool, id, None, false, Some(&invalidation), cancel).await?;
     if invalidation.is_dirty() {
         cache.invalidate_media_read_cache().await;
     }
@@ -245,6 +252,7 @@ pub(super) async fn sync_rule_deferred(
     pool: &emby_db::PgPool,
     id: i64,
     preloaded_physical: Option<&[(i64, String)]>,
+    enable_pinyin_sort: bool,
     invalidation: Option<&Arc<super::sync::BatchInvalidationState>>,
     cancel: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> AppResult<bool> {
@@ -261,6 +269,7 @@ pub(super) async fn sync_rule_deferred(
         &current.collection_type,
         &config,
         preloaded_physical,
+        enable_pinyin_sort,
     )
     .await?;
     // Finish the current query, then decide whether to begin publication.
@@ -415,7 +424,7 @@ async fn save_collection(
     adopt: Option<i64>,
 ) -> AppResult<RuleTarget> {
     let mut guards = Vec::with_capacity(2);
-    let (source_library_id, destination) = match existing {
+    let (source_library, destination) = match existing {
         Some((RuleTarget::SmartCollection(row), guard)) => {
             guards.push(guard);
             (None, CollectionDestination::Update(row))
@@ -455,19 +464,10 @@ async fn save_collection(
                     id: source_id,
                     _guard: reacquired_source,
                 });
-                match load(state, source_id).await? {
-                    RuleTarget::VirtualLibrary(reloaded)
-                        if reloaded
-                            .virtual_library_config()?
-                            .is_none_or(|cfg| cfg.mode != VirtualLibraryMode::ExternalList) => {}
-                    _ => {
-                        return Err(AppError::Conflict(
-                            "虚拟媒体库已被并发修改，请刷新后重试".into(),
-                        ));
-                    }
-                }
+                let current = libraries::get_by_id(&state.db, source_id).await?;
+                source.require_current_virtual_source(current.as_ref())?;
             }
-            (Some(source.id), destination)
+            (Some(source), destination)
         }
         None => {
             let destination = match adopt {
@@ -492,8 +492,21 @@ async fn save_collection(
     } = input;
     // Keep read-only evaluation outside the owned mutation boundary so a
     // client disconnect before SQL publication cleanly cancels the query.
-    let ids =
-        evaluate_smart_collection_matched_ids(&state.db, id, collection_type, config, None).await?;
+    let enable_pinyin_sort = state
+        .runtime_config
+        .read()
+        .await
+        .enhancements
+        .enable_pinyin_sort;
+    let ids = evaluate_smart_collection_matched_ids(
+        &state.db,
+        id,
+        collection_type,
+        config,
+        None,
+        enable_pinyin_sort,
+    )
+    .await?;
     let config_json =
         serde_json::to_value(config).map_err(|error| AppError::InternalError(error.to_string()))?;
     let owner = state.clone();
@@ -512,9 +525,9 @@ async fn save_collection(
                 config: &config_json,
                 ordered_version_ids: &ids,
             };
-            if let Some(source_id) = source_library_id {
+            if let Some(source) = source_library {
                 let deleted = match LibraryAdminService::new(&owner.db)
-                    .convert(source_id, destination, rule)
+                    .convert(&source, destination, rule)
                     .await
                 {
                     Ok(deleted) => deleted,

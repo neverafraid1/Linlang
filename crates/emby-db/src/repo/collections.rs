@@ -30,7 +30,7 @@ use crate::{
         media_versions::{Column as VerCol, Entity as MediaVersions},
         user_collection_data::{self, Column as UserCol, Entity as UserCollectionData},
     },
-    models::CollectionRow,
+    models::{CollectionRow, ExternalListRow},
     orm::{col_eq_any, col_in_scope, fetch_rows, fetch_values, orm_db, orm_err},
     repo::{
         can_use_bigram_index, chinese_search_terms, escape_like_substring,
@@ -362,13 +362,21 @@ async fn add_favorites(db: &impl ConnectionTrait, user_id: Uuid, ids: &[i64]) ->
 /// explicit media-ID list preserve client order themselves, so the database
 /// need not scan and return every collection first.
 pub async fn get_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<CollectionRow>> {
+    get_by_ids_on(&orm_db(pool), ids).await
+}
+
+pub async fn get_by_ids_tx(tx: &crate::DbTransaction, ids: &[i64]) -> DbResult<Vec<CollectionRow>> {
+    get_by_ids_on(tx.conn(), ids).await
+}
+
+async fn get_by_ids_on(db: &impl ConnectionTrait, ids: &[i64]) -> DbResult<Vec<CollectionRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     collection_rows()
         .filter(col_eq_any(Col::Id, ids.to_vec()))
         .into_model::<CollectionQueryRow>()
-        .all(&orm_db(pool))
+        .all(db)
         .await
         .map(|rows| rows.into_iter().map(|row| row.0).collect())
         .map_err(orm_err)
@@ -1068,24 +1076,25 @@ fn constrain_cover_entity(entity: &mut SelectStatement, scope: &PublicCollection
 
 /// Public collection recipients must have at least one visible committed
 /// member. This uses the same selected-source guard as representative selection.
-pub async fn has_visible_cover_member(
-    pool: &PgPool,
+pub async fn has_visible_cover_member_tx(
+    tx: &DbTransaction,
     collection_id: i64,
     scope: &PublicCollectionSampleScope<'_>,
 ) -> DbResult<bool> {
     CollectionItems::find()
         .filter(ItemCol::CollectionId.eq(collection_id))
         .filter(Expr::exists(sample_entity(scope)))
-        .exists(&orm_db(pool))
+        .exists(tx.conn())
         .await
         .map_err(orm_err)
 }
 
 /// A pin or persisted contributor identifies an exact entity, not just content
 /// that might also be present in a different library.
+#[derive(Clone, Copy)]
 pub enum CoverMembership<'a> {
     Physical,
-    VirtualRule(&'a crate::repo::items::ItemQuery),
+    VirtualRules(&'a [crate::repo::items::ItemQuery]),
     Ranked,
     Collection(i64),
     PublicCollections,
@@ -1100,21 +1109,32 @@ pub async fn eligible_cover_entities(
     if ids.is_empty() || scope.allowed_library_ids.is_some_and(<[i64]>::is_empty) {
         return Ok(Vec::new());
     }
+    let query = cover_entity_query(Some(ids), scope, membership);
+    fetch_values(&orm_db(pool), &query).await
+}
+
+fn cover_entity_query(
+    ids: Option<&[i64]>,
+    scope: &PublicCollectionSampleScope<'_>,
+    membership: CoverMembership<'_>,
+) -> SelectStatement {
     let mut query = Query::select();
     query
         .column(EntCol::Id)
         .from(MediaEntities)
-        .and_where(col_in_scope(EntCol::Id, ids.iter().copied()))
         .and_where(EntCol::PrimaryVersionId.is_not_null());
+    if let Some(ids) = ids {
+        query.and_where(col_in_scope(EntCol::Id, ids.iter().copied()));
+    }
     constrain_cover_entity(&mut query, scope);
     match membership {
         CoverMembership::Physical => {
             query.and_where(EntCol::Type.is_in(["Movie", "Series", "Video", "MusicVideo"]));
         }
-        CoverMembership::VirtualRule(rule) => {
-            query.and_where(
-                Expr::col(EntCol::Id).in_subquery(rule.unbounded_virtual_entity_subquery()),
-            );
+        CoverMembership::VirtualRules(rules) => {
+            for rule in rules {
+                query.and_where(Expr::col(EntCol::Id).in_subquery(rule.cover_membership(ids)));
+            }
         }
         // The catalog supplies only exact IDs from the already capped pool.
         CoverMembership::Ranked => {
@@ -1144,6 +1164,307 @@ pub async fn eligible_cover_entities(
             query.and_where(Expr::exists(member));
         }
     }
+    query
+}
+
+#[derive(FromQueryResult)]
+struct CoverListSnapshot {
+    #[sea_orm(nested)]
+    model: crate::entities::external_lists::Model,
+    source_library_ids: Option<Vec<i64>>,
+    pinned_item_ids: Vec<i64>,
+}
+
+// NULL is exclusively the explicit all-visible scope. ARRAY(SELECT ...) keeps
+// an empty selection empty, even when the last source no longer exists.
+fn cover_source_ids() -> Expr {
+    Expr::cust(
+        "CASE WHEN external_lists.source_scope = 'all_visible' THEN NULL::bigint[]
+        ELSE ARRAY(SELECT s.library_id FROM external_list_sources s
+                   WHERE s.list_id=external_lists.id ORDER BY s.library_id) END",
+    )
+}
+
+fn cover_list_query() -> Select<ExternalLists> {
+    let pins = Expr::cust(
+        "ARRAY(SELECT e.primary_version_id FROM external_list_pins p
+         JOIN media_entities e ON e.id=p.entity_id
+         WHERE p.list_id=external_lists.id AND e.primary_version_id IS NOT NULL ORDER BY p.position)",
+    );
+    ExternalLists::find()
+        .column_as(cover_source_ids(), "source_library_ids")
+        .column_as(pins, "pinned_item_ids")
+}
+
+fn cover_list_row(
+    CoverListSnapshot {
+        model,
+        source_library_ids,
+        pinned_item_ids,
+    }: CoverListSnapshot,
+) -> ExternalListRow {
+    ExternalListRow {
+        id: model.id,
+        name: model.name,
+        provider: model.provider,
+        source_url: model.source_url,
+        source_list_id: model.source_list_id,
+        output_mode: model.output_mode,
+        target_library_id: model.target_library_id,
+        target_collection_id: model.target_collection_id,
+        show_missing_items: model.show_missing_items,
+        collection_type: model.collection_type,
+        source_library_ids,
+        pinned_item_ids,
+        max_items: model.max_items,
+        auto_refresh_hours: model.auto_refresh_hours,
+        enabled: model.enabled,
+        last_synced_at: model.last_synced_at.map(Into::into),
+        last_sync_status: model.last_sync_status,
+        last_error: model.last_error,
+        total_entries: model.total_entries,
+        matched_entries: model.matched_entries,
+        created_at: model.created_at.into(),
+        updated_at: model.updated_at.into(),
+    }
+}
+
+/// Read the bindings, explicit empty source sets and ordered pin versions for
+/// every requested target through the same connection as contributor checks.
+pub async fn cover_lists_tx(
+    tx: &DbTransaction,
+    library_ids: &[i64],
+    collection_ids: &[i64],
+) -> DbResult<Vec<ExternalListRow>> {
+    if library_ids.is_empty() && collection_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = cover_list_query()
+        .filter(
+            Condition::any()
+                .add(col_in_scope(
+                    ExtListCol::TargetLibraryId,
+                    library_ids.iter().copied(),
+                ))
+                .add(col_in_scope(
+                    ExtListCol::TargetCollectionId,
+                    collection_ids.iter().copied(),
+                )),
+        )
+        .into_model::<CoverListSnapshot>()
+        .all(tx.conn())
+        .await
+        .map_err(orm_err)?;
+    Ok(rows.into_iter().map(cover_list_row).collect())
+}
+
+query_result! {
+    /// A hidden match still suppresses the corresponding missing chart slot.
+    #[derive(Debug)]
+    pub struct CoverChartRow {
+        pub id: i64,
+        pub list_id: i64,
+        pub media_type: String,
+        pub entity: Option<i64>,
+        pub version: Option<i64>,
+        pub content: Option<i64>,
+        pub visible: Option<bool>,
+    }
+
+    #[derive(FromQueryResult)]
+    struct ChartQueryRow;
+}
+
+impl crate::repo::external_lists::MatchEntry for CoverChartRow {
+    fn match_key(&self) -> (i64, &str, Option<&str>, Option<&str>) {
+        (self.id, &self.media_type, None, None)
+    }
+}
+
+fn chart_copy(policy: VisibilityPolicy<'_>, libraries: &[i64]) -> SelectStatement {
+    use crate::entities::media_entity_provider_ids as provider;
+    let allowed = if policy.is_restricted() {
+        Expr::case(seaorm_visibility_condition("media_entities", policy), true)
+            .finally(false)
+            .into()
+    } else {
+        Expr::val(true)
+    };
+    Query::select()
+        .expr_as(Expr::col((MediaEntities, EntCol::Id)), "entity")
+        .expr_as(Expr::col((MediaEntities, EntCol::PrimaryVersionId)), "version")
+        .expr_as(Expr::col((MediaEntities, EntCol::ContentId)), "content")
+        .expr_as(allowed, "visible")
+        .from(provider::Entity)
+        .inner_join(MediaEntities, Expr::cust(
+            "media_entities.id = media_entity_provider_ids.entity_id
+             AND media_entities.type = media_entity_provider_ids.media_type"))
+        .and_where(col_in_scope(provider::Column::LibraryId, libraries.iter().copied()))
+        .and_where(EntCol::PrimaryVersionId.is_not_null())
+        .and_where(Expr::cust(
+            "media_entity_provider_ids.media_type = external_list_items.media_type
+             AND ((media_entity_provider_ids.provider = 'tmdb' AND external_id = NULLIF(lower(btrim(external_list_items.tmdb_id)), ''))
+               OR (media_entity_provider_ids.provider = 'imdb' AND external_id = NULLIF(lower(btrim(external_list_items.imdb_id)), '')))
+             AND (external_lists.source_scope = 'all_visible' OR EXISTS (
+                 SELECT 1 FROM external_list_sources s WHERE s.list_id=external_lists.id
+                    AND s.library_id=media_entities.library_id))"))
+        .order_by("visible", Order::Desc)
+        .order_by(provider::Column::Provider, Order::Desc)
+        .order_by(EntCol::PrimaryVersionId, Order::Asc)
+        .limit(1)
+        .to_owned()
+}
+
+pub async fn cover_chart_rows_tx(
+    tx: &DbTransaction,
+    lists: &[i64],
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<CoverChartRow>> {
+    use crate::entities::external_list_items::{Column as Entry, Entity as Entries};
+    let mut query = Query::select();
+    query
+        .columns([Entry::Id, Entry::ListId, Entry::MediaType].map(|col| (Entries, col)))
+        .columns(["entity", "version", "content", "visible"].map(|name| ("copy", name)))
+        .from(Entries)
+        .inner_join(
+            ExternalLists,
+            Expr::col((ExternalLists, ExtListCol::Id)).equals((Entries, Entry::ListId)),
+        )
+        .join_lateral(
+            JoinType::LeftJoin,
+            chart_copy(policy, libraries),
+            "copy",
+            Expr::cust("TRUE"),
+        )
+        .and_where(col_in_scope(Entry::ListId, lists.iter().copied()))
+        .order_by((Entries, Entry::ListId), Order::Asc)
+        .order_by((Entries, Entry::Position), Order::Asc)
+        .order_by((Entries, Entry::Id), Order::Asc);
+    Ok(fetch_rows::<ChartQueryRow>(tx.conn(), &query)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub async fn visible_chart_pins_tx(
+    tx: &DbTransaction,
+    versions: &[i64],
+    libraries: &[i64],
+    policy: VisibilityPolicy<'_>,
+) -> DbResult<Vec<super::external_lists::PinnedMatchTarget>> {
+    if versions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let query = Query::select()
+        .columns([
+            EntCol::PrimaryVersionId,
+            EntCol::Id,
+            EntCol::ContentId,
+            EntCol::LibraryId,
+            EntCol::Type,
+        ])
+        .from(MediaEntities)
+        .and_where(col_in_scope(
+            EntCol::PrimaryVersionId,
+            versions.iter().copied(),
+        ))
+        .and_where(col_in_scope(EntCol::LibraryId, libraries.iter().copied()))
+        .cond_where(seaorm_visibility_condition("media_entities", policy))
+        .to_owned();
+    let rows = fetch_values(tx.conn(), &query).await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(version_id, entity_id, content_id, library_id, media_type)| {
+                super::external_lists::PinnedMatchTarget {
+                    version_id,
+                    entity_id,
+                    content_id,
+                    library_id,
+                    media_type,
+                }
+            },
+        )
+        .collect())
+}
+
+/// Group independent indexed membership probes into bounded UNION ALL batches.
+pub struct CoverCheck<'a> {
+    pub target: i64,
+    pub ids: Vec<i64>,
+    pub scope: PublicCollectionSampleScope<'a>,
+    pub membership: CoverMembership<'a>,
+}
+
+pub async fn eligible_cover_entities_tx(
+    tx: &DbTransaction,
+    checks: &[CoverCheck<'_>],
+) -> DbResult<HashMap<i64, HashSet<i64>>> {
+    use sea_orm::sea_query::UnionType;
+    let mut result = HashMap::<i64, HashSet<i64>>::new();
+    for batch in checks.chunks(32) {
+        let mut union: Option<SelectStatement> = None;
+        for check in batch {
+            if check.ids.is_empty()
+                || check
+                    .scope
+                    .allowed_library_ids
+                    .is_some_and(<[i64]>::is_empty)
+            {
+                continue;
+            }
+            let mut query = cover_entity_query(Some(&check.ids), &check.scope, check.membership);
+            query.expr(Expr::val(check.target));
+            if let Some(combined) = &mut union {
+                combined.union(UnionType::All, query);
+            } else {
+                union = Some(query);
+            }
+        }
+        if let Some(query) = union {
+            for (id, target) in fetch_values::<(i64, i64)>(tx.conn(), &query).await? {
+                result.entry(target).or_default().insert(id);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Intersect parent IDs in SQL before ranking. Each viewer may qualify via a
+/// different episode or a different set of watched items.
+pub async fn ranked_rule_cover_entities(
+    pool: &PgPool,
+    rules: &[crate::repo::items::ItemQuery],
+    scope: &PublicCollectionSampleScope<'_>,
+    excluded: &[i64],
+    order: CoverOrder,
+    offset: usize,
+    limit: usize,
+) -> DbResult<Vec<i64>> {
+    let mut query = cover_entity_query(None, scope, CoverMembership::VirtualRules(rules));
+    // Apply artwork availability outside each ranked membership pool. A
+    // non-renderable member still consumes its position in a capped rule.
+    let artwork = Query::select()
+        .expr(Expr::cust("1"))
+        .from(Images)
+        .and_where(Expr::col(ImageCol::EntityId).equals((MediaEntities, EntCol::Id)))
+        .and_where(ImageCol::ImageIndex.eq(0))
+        .and_where(ImageCol::ImageType.is_in(["Primary", "Backdrop"]))
+        .to_owned();
+    query.and_where(Expr::exists(artwork));
+    if !excluded.is_empty() {
+        query.and_where(Expr::col(EntCol::PrimaryVersionId).ne(PgFunc::all(excluded.to_vec())));
+    }
+    if order == CoverOrder::Rating {
+        query.order_by_with_nulls(EntCol::CommunityRating, Order::Desc, NullOrdering::Last);
+    }
+    query
+        .order_by(EntCol::DateCreated, Order::Desc)
+        .order_by(EntCol::Id, Order::Asc)
+        .offset(offset as u64)
+        .limit(limit as u64);
     fetch_values(&orm_db(pool), &query).await
 }
 

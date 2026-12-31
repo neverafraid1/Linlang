@@ -143,13 +143,19 @@ pub struct CollectionRule<'a> {
 /// The source library and destination collection cannot be observed half converted.
 pub async fn convert_virtual_library(
     pool: &PgPool,
-    library_id: i64,
+    source: &crate::models::LibraryRow,
     target: CollectionDestination,
     rule: CollectionRule<'_>,
 ) -> DbResult<Vec<String>> {
     use crate::repo::libraries::{LibraryDeleteScope, delete_checked_on};
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let removed = delete_checked_on(&tx, library_id, LibraryDeleteScope::RuleConversion).await?;
+    let removed = delete_checked_on(
+        &tx,
+        source.id,
+        LibraryDeleteScope::RuleConversion,
+        Some(source),
+    )
+    .await?;
     publish_on(&tx, target, rule).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(removed)
@@ -175,7 +181,7 @@ async fn publish_on(
     let smart = collections::ManagedCollection::Smart;
     match target {
         CollectionDestination::Update(expected) => {
-            let _ = lock_current_rule(tx, &expected).await?;
+            lock_current_rule(tx, &expected).await?;
             collections::update_locked_managed_collection(
                 tx,
                 collection_id,
@@ -324,27 +330,34 @@ async fn upsert_on(
 async fn lock_current_rule(
     tx: &sea_orm::DatabaseTransaction,
     expected: &SmartCollectionRow,
-) -> DbResult<smart_collections::Model> {
+) -> DbResult<()> {
     let id = expected.collection_id;
     let missing = || crate::DbError::NotFound(format!("Smart collection {id} not found"));
     collections::lock_owner(tx, id).await?.require_global()?;
     // The composite FK guarantees a rule can only reference a smart parent.
-    let current = SmartCollections::find_by_id(id)
+    let current = rules()
+        .filter(Col::CollectionId.eq(id))
         .lock_exclusive()
+        .into_model::<SmartCollectionQueryRow>()
         .one(tx)
         .await
         .map_err(orm_err)?
         .ok_or_else(missing)?;
-    let current_updated: DateTime<Utc> = current.updated_at.into();
-    if current.config != expected.config
-        || current.collection_type != expected.collection_type
-        || current_updated != expected.updated_at
-    {
+    require_current_rule(expected, &current.0)
+}
+
+// NEXT_LAST_SYNCED_AT strictly advances even for equal counts and clock rollback.
+// An unchanged no-op refresh makes no publication and needs no conflict.
+fn require_current_rule(
+    expected: &SmartCollectionRow,
+    current: &SmartCollectionRow,
+) -> DbResult<()> {
+    if current != expected {
         return Err(crate::DbError::Conflict(
-            "Smart collection changed during operation".into(),
+            "Smart collection definition or synchronization state changed during operation".into(),
         ));
     }
-    Ok(current)
+    Ok(())
 }
 
 pub async fn refresh_members(
@@ -354,22 +367,14 @@ pub async fn refresh_members(
 ) -> DbResult<bool> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let keys = collections::resolve_rule_keys(&tx, ids).await?;
-    let current = lock_current_rule(&tx, expected).await?;
-    let current_last_synced: Option<DateTime<Utc>> = current.last_synced_at.map(Into::into);
-    if current_last_synced != expected.last_synced_at
-        || current.matched_count != expected.matched_count
-    {
-        return Err(crate::DbError::Conflict(
-            "Smart collection synchronization state changed during refresh".into(),
-        ));
-    }
+    lock_current_rule(&tx, expected).await?;
     let id = expected.collection_id;
     let changed = collections::replace_locked_collection_items_orm(&tx, id, &keys).await?;
     let count = i32::try_from(keys.len()).unwrap_or(i32::MAX);
     // Keep `updated_at` exclusively for rule-definition edits. An unchanged
     // already-synced rule stays a lightweight no-op so neither `collections`
     // nor `smart_collections` is rewritten unnecessarily.
-    if changed || current.matched_count != count || current.last_synced_at.is_none() {
+    if changed || expected.matched_count != count || expected.last_synced_at.is_none() {
         SmartCollections::update_many()
             .filter(Col::CollectionId.eq(id))
             .col_expr(Col::MatchedCount, Expr::val(count))
@@ -384,7 +389,7 @@ pub async fn refresh_members(
 
 pub async fn delete(pool: &PgPool, expected: &SmartCollectionRow) -> DbResult<Vec<String>> {
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
-    let _ = lock_current_rule(&tx, expected).await?;
+    lock_current_rule(&tx, expected).await?;
     let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(removed)
@@ -401,8 +406,49 @@ pub async fn convert_to_library(
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     let id =
         crate::repo::libraries::insert_on(&tx, name, kind, &serde_json::json!([]), options).await?;
-    let _ = lock_current_rule(&tx, expected).await?;
+    lock_current_rule(&tx, expected).await?;
     let removed = collections::delete_locked_orm(&tx, expected.collection_id).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok((id, removed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_edits_conflict_even_when_member_count_is_unchanged() {
+        let now = Utc::now();
+        let expected = SmartCollectionRow {
+            collection_id: 1,
+            name: "A".into(),
+            overview: None,
+            collection_type: "movies".into(),
+            config: serde_json::json!({}),
+            matched_count: 1,
+            last_synced_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(require_current_rule(&expected, &expected).is_ok());
+        for changed in [
+            SmartCollectionRow {
+                last_synced_at: Some(now + chrono::Duration::microseconds(1)),
+                ..expected.clone()
+            },
+            SmartCollectionRow {
+                matched_count: 2,
+                ..expected.clone()
+            },
+            SmartCollectionRow {
+                name: "B".into(),
+                ..expected.clone()
+            },
+        ] {
+            assert!(matches!(
+                require_current_rule(&expected, &changed),
+                Err(crate::DbError::Conflict(_))
+            ));
+        }
+    }
 }

@@ -105,6 +105,7 @@ pub struct PersonListFields {
 pub struct PeopleFavoriteFilter<'a> {
     pub person_ids: super::taxonomy::TaxonomyIds,
     pub entity_ids: Option<&'a [i64]>,
+    pub rule: Option<&'a ItemQuery>,
     pub user_id: Uuid,
     pub is_favorite: bool,
     pub include_item_types: Option<&'a [String]>,
@@ -136,11 +137,13 @@ fn favorite_condition(user_id: Uuid) -> Condition {
 }
 
 pub struct PersonDirectoryScope<'a> {
+    pub descending: bool,
     pub video_item_types: &'a [&'a str],
     pub include_item_types: Option<&'a [String]>,
     pub parent_id: Option<i64>,
     pub recursive: bool,
     pub scoped_entity_ids: Option<&'a [i64]>,
+    pub rule: Option<&'a ItemQuery>,
     pub search: Option<&'a str>,
     pub enable_chinese_search: bool,
     pub person_ids: super::taxonomy::TaxonomyIds,
@@ -148,6 +151,7 @@ pub struct PersonDirectoryScope<'a> {
 
 fn build_entity_scope_condition(
     entity_ids: Option<&[i64]>,
+    rule: Option<&ItemQuery>,
     include_item_types: Option<&[String]>,
     parent_id: Option<i64>,
     recursive: bool,
@@ -156,6 +160,9 @@ fn build_entity_scope_condition(
     let col = |column| Expr::col((entity.clone(), column));
     let relation = |column| Expr::col((entity.clone(), column));
     let mut scope = Condition::all();
+    if let Some(rule) = rule {
+        scope = scope.add(col(EntityCol::Id).in_subquery(rule.unbounded_virtual_entity_subquery()));
+    }
     if let Some(ids) = entity_ids {
         scope = scope.add(alias_col_eq_any(
             entity.clone(),
@@ -192,6 +199,7 @@ fn build_entity_scope_condition(
 fn entity_scope(filter: &PeopleFavoriteFilter<'_>) -> Condition {
     build_entity_scope_condition(
         filter.entity_ids,
+        filter.rule,
         filter.include_item_types,
         filter.parent_id,
         filter.recursive,
@@ -587,13 +595,11 @@ pub async fn list_person_page_fast_by_date(
 
 /// Scoped non-favorite `/Persons` query sorted by `date_created` with canonical
 /// name and identity tie-breakers.
-#[allow(clippy::too_many_arguments)]
 pub async fn list_person_page_scoped_by_date(
     pool: &PgPool,
     visible_library_ids: &[i64],
     policy: VisibilityPolicy<'_>,
     scope: PersonDirectoryScope<'_>,
-    descending: bool,
     start: i64,
     limit: i64,
     fields: PersonListFields,
@@ -636,6 +642,7 @@ pub async fn list_person_page_scoped_by_date(
     let build_scope = || {
         let entity_filter = build_entity_scope_condition(
             scope.scoped_entity_ids,
+            scope.rule,
             type_filter,
             scope.parent_id,
             scope.recursive,
@@ -654,6 +661,7 @@ pub async fn list_person_page_scoped_by_date(
     let can_use_identity_count = unfiltered_types
         && scope.parent_id.is_none()
         && scope.scoped_entity_ids.is_none()
+        && scope.rule.is_none()
         && scope.person_ids.include.is_none()
         && scope.person_ids.exclude.is_empty()
         && term.is_none()
@@ -665,7 +673,7 @@ pub async fn list_person_page_scoped_by_date(
         term.is_some(),
         can_use_identity_count,
         true,
-        descending,
+        scope.descending,
         false,
         start,
         limit,
@@ -1403,6 +1411,7 @@ mod scope_tests {
             parent_id: None,
             recursive: true,
             entity_ids: Some(&[101, 202]),
+            rule: None,
         };
         let mut select = super::scoped_people(
             Some(&[10, 20]),

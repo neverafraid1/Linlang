@@ -74,6 +74,7 @@ pub async fn login(
                 std::collections::HashMap::new()
             }
         };
+        let has_active_ws = state.accounts.session_cache.has_live_session_ws(&row.id);
         let session = session_row_to_emby_json(
             &state.accounts.server_id,
             row,
@@ -81,10 +82,11 @@ pub async fn login(
             &member_names,
             login.session.internal_device_id,
             item.as_ref(),
+            has_active_ws,
         );
         let image = login.primary_image.map(UserPrimaryImage::from);
         Ok(json!({
-            "User": user_row_to_emby_json(&login.user, &state.accounts.server_id, &login.subtitle_mode, image.as_ref()),
+            "User": user_row_to_emby_json(&login.user, &state.accounts.server_id, &login.subtitle_mode, image.as_ref())?,
             "SessionInfo": session,
             "AccessToken": login.session.token,
             "ServerId": state.accounts.server_id.clone()
@@ -110,19 +112,14 @@ pub async fn logout(state: Users, auth: crate::authentication::AuthenticatedUser
                 .session_cache
                 .streams
                 .evict_session(auth.user_id, &auth.session_id);
-            state.updates.evict_session_capabilities(&auth.session_id);
-            state.updates.evict_sessions_capabilities(&evicted_ids);
-            state.updates.invalidate();
-            if !auth.session_id.is_empty() {
-                state
-                    .transcode_manager
-                    .cancel_by_auth_session(&auth.session_id);
-            }
-            for sid in evicted_ids {
-                if sid != auth.session_id {
-                    state.transcode_manager.cancel_by_auth_session(&sid);
-                }
-            }
+            revoke_sessions(
+                &state.accounts.session_cache,
+                &state.updates,
+                &state.transcode_manager,
+                evicted_ids.into_iter().chain([auth.session_id]),
+                None,
+            )
+            .await;
             result?;
             Ok(())
         })

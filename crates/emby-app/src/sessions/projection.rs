@@ -9,9 +9,12 @@ use crate::{
     AppError, AppResult,
     runtime::{JobRuntime, SessionRegistry, WsMessage},
 };
+use chrono::{DateTime, Utc};
 use emby_catalog::resource_ids::parse_media_id;
 use emby_dto::{base_item::BaseItemDto, query::QueryResult};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
+
+pub const MAX_WS_SESSIONS_SNAPSHOT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct Sessions {
@@ -45,6 +48,67 @@ pub fn canonical_session_id(value: &str) -> String {
 }
 
 impl Sessions {
+    pub fn notify_socket_change(&self) {
+        self.session_updates.invalidate();
+    }
+
+    pub fn cached_capabilities_snapshot(&self, session_id: &str) -> Option<Arc<Value>> {
+        self.session_updates.cached_session_capabilities(session_id)
+    }
+
+    pub fn clear_playback_activity_throttle(&self, session_id: &str) {
+        self.session_updates
+            .playback_activity_persisted
+            .remove(session_id);
+    }
+
+    pub async fn clear_idle_playback_activity(&self, session_id: &str) -> AppResult<()> {
+        if session_id.is_empty() {
+            return Ok(());
+        }
+        let updates = self.session_updates.clone();
+        let db = self.db.clone();
+        let id = session_id.to_owned();
+        self.jobs
+            .run_owned(async move {
+                let _guard = updates.session_runtime_lock(&id).lock_owned().await;
+                if emby_db::repo::sessions::clear_idle_playback_activity(&db, &id).await? {
+                    updates.evict_session_capabilities(&id);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn record_playback_activity(
+        &self,
+        session_id: &str,
+        occurred_at: DateTime<Utc>,
+        force: bool,
+    ) -> AppResult<()> {
+        let updates = &self.session_updates;
+        if session_id.is_empty() || !updates.playback_touch_due(session_id, force, Instant::now()) {
+            return Ok(());
+        }
+        let guard = updates.session_runtime_lock(session_id).lock_owned().await;
+        if !updates.playback_touch_due(session_id, force, Instant::now()) {
+            return Ok(());
+        }
+        let db = self.db.clone();
+        let updates = Arc::clone(updates);
+        let id = session_id.to_owned();
+        self.jobs
+            .run_owned(async move {
+                let _guard = guard;
+                let updated =
+                    emby_db::repo::sessions::touch_playback_activity(&db, &id, occurred_at).await?;
+                updates.sync_playback_activity(&id, occurred_at.timestamp_millis(), updated);
+                updates.mark_playback_touch(&id, Instant::now());
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn require_control(&self, actor: SessionActor<'_>, id: &str) -> AppResult<()> {
         actor.require_control(&self.db, id).await
     }
@@ -315,15 +379,99 @@ async fn send_sessions_snapshot(state: &Sessions) -> AppResult<()> {
     if messages.receiver_count() == 0 {
         return Ok(());
     }
+    let json = build_sessions_snapshot_message(sessions, MAX_WS_SESSIONS_SNAPSHOT_BYTES)?;
+    let _ = messages.send(json);
+    Ok(())
+}
+
+fn snapshot_error(error: serde_json::Error) -> AppError {
+    AppError::InternalError(format!("Cannot serialize sessions: {error}"))
+}
+
+fn snapshot_entry(mut session: Value, available: usize) -> AppResult<Option<String>> {
+    let entry = serde_json::to_string(&session).map_err(snapshot_error)?;
+    if entry.len() <= available {
+        return Ok(Some(entry));
+    }
+    let Some(item) = session
+        .get_mut("NowPlayingItem")
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    // Keep enough for the dashboard to identify the title and show progress.
+    item.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "Id" | "Name"
+                | "Type"
+                | "MediaType"
+                | "RunTimeTicks"
+                | "SeriesId"
+                | "SeriesName"
+                | "IndexNumber"
+                | "ParentIndexNumber"
+                | "ProductionYear"
+                | "ImageTags"
+        )
+    });
+    let compact = serde_json::to_string(&session).map_err(snapshot_error)?;
+    Ok((compact.len() <= available).then_some(compact))
+}
+
+pub(crate) fn build_sessions_snapshot_message(
+    sessions: Vec<Value>,
+    max_bytes: usize,
+) -> AppResult<String> {
     let message = WsMessage {
         message_type: "Sessions".into(),
         data: Value::Array(sessions),
         message_id: Uuid::new_v4().simple().to_string(),
     };
-    let json = serde_json::to_string(&message)
-        .map_err(|error| AppError::InternalError(format!("Cannot serialize sessions: {error}")))?;
-    let _ = messages.send(json);
-    Ok(())
+    let json = serde_json::to_string(&message).map_err(snapshot_error)?;
+    if json.len() <= max_bytes {
+        return Ok(json);
+    }
+    drop(json);
+
+    let Value::Array(mut sessions) = message.data else {
+        return Err(AppError::InternalError("Expected a session list".into()));
+    };
+    let total_sessions = sessions.len();
+    // Stable partition preserves descending activity within each group.
+    sessions.sort_by_key(|session| session.get("NowPlayingItem").is_none());
+    let mut buf = String::with_capacity(max_bytes);
+    buf.push_str(r#"{"MessageType":"Sessions","Data":["#);
+    let suffix = format!(r#"],"MessageId":"{}"}}"#, message.message_id);
+    if buf.len() + suffix.len() > max_bytes {
+        return Err(AppError::InternalError(
+            "Session frame budget cannot fit the envelope".into(),
+        ));
+    }
+    let mut included_sessions = 0;
+    for session in sessions {
+        let comma = usize::from(included_sessions != 0);
+        let remaining = max_bytes.saturating_sub(buf.len() + comma + suffix.len());
+        if remaining == 0 {
+            break;
+        }
+        if let Some(entry) = snapshot_entry(session, remaining)? {
+            if comma != 0 {
+                buf.push(',');
+            }
+            buf.push_str(&entry);
+            included_sessions += 1;
+        }
+    }
+    buf.push_str(&suffix);
+    tracing::warn!(
+        total_sessions,
+        included_sessions,
+        budget_bytes = max_bytes,
+        payload_bytes = buf.len(),
+        "Truncated oversized WebSocket Sessions snapshot to stay within frame budget"
+    );
+    Ok(buf)
 }
 
 /// The login response and session list both describe the persisted session.
@@ -335,6 +483,7 @@ pub(crate) fn session_row_to_emby_json(
     member_names: &std::collections::HashMap<Uuid, String>,
     internal_device_id: Option<i64>,
     now_playing_item: Option<&BaseItemDto>,
+    has_active_ws: bool,
 ) -> Value {
     // Only the UUID is authoritative. Older documents also contain names,
     // which can outlive a rename or deletion.
@@ -387,6 +536,7 @@ pub(crate) fn session_row_to_emby_json(
         "ApplicationVersion": row.app_version.as_deref().or(row.client_version.as_deref()).unwrap_or_default(),
         "SupportedCommands": supported_commands,
         "SupportsRemoteControl": supports_remote_control,
+        "HasActiveWebSocket": has_active_ws,
     });
     if let Some(icon_url) = session_capability_icon_url(&row.capabilities) {
         session["AppIconUrl"] = json!(icon_url);
@@ -453,6 +603,7 @@ async fn session_rows_to_emby_json(
             let item = row
                 .now_playing_item_id
                 .and_then(|id| details.now_playing_items.get(&id));
+            let has_active_ws = state.session_cache.has_live_session_ws(&row.id);
             session_row_to_emby_json(
                 &state.server_id,
                 row,
@@ -460,6 +611,7 @@ async fn session_rows_to_emby_json(
                 &details.user_names,
                 device_id,
                 item,
+                has_active_ws,
             )
         })
         .collect())
@@ -468,6 +620,68 @@ async fn session_rows_to_emby_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_snapshot_preserves_order_and_envelope() -> anyhow::Result<()> {
+        let sessions = vec![
+            json!({"Id":"idle"}),
+            json!({"Id":"playing","NowPlayingItem":{"Name":"film"}}),
+        ];
+        let text =
+            build_sessions_snapshot_message(sessions.clone(), MAX_WS_SESSIONS_SNAPSHOT_BYTES)?;
+        let parsed: Value = serde_json::from_str(&text)?;
+        assert_eq!(parsed["MessageType"], "Sessions");
+        assert_eq!(parsed["Data"], Value::Array(sessions));
+        assert!(
+            parsed["MessageId"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_over_256_kib_fits_without_truncation() -> anyhow::Result<()> {
+        let sessions = (0..250)
+            .map(|id| json!({"Id":id,"DeviceName":"x".repeat(1200)}))
+            .collect::<Vec<_>>();
+        let text =
+            build_sessions_snapshot_message(sessions.clone(), MAX_WS_SESSIONS_SNAPSHOT_BYTES)?;
+        assert!(text.len() > 256 * 1024 && text.len() <= MAX_WS_SESSIONS_SNAPSHOT_BYTES);
+        let parsed: Value = serde_json::from_str(&text)?;
+        assert_eq!(parsed["Data"], Value::Array(sessions));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_snapshot_prioritizes_playing_sessions_and_compacts_bulky_items() -> anyhow::Result<()>
+    {
+        let sessions = vec![
+            json!({"Id":"idle","DeviceName":"x".repeat(150)}),
+            json!({"Id":"active","NowPlayingItem":{"Id":"1","Name":"剧集","Overview":"大".repeat(500),"People":[1],"MediaSources":[2]}}),
+            json!({"Id":"older","NowPlayingItem":{"Id":"2"}}),
+            json!({"Id":"small"}),
+        ];
+        let text = build_sessions_snapshot_message(sessions, 256)?;
+        assert!(text.len() <= 256);
+        let parsed: Value = serde_json::from_str(&text)?;
+        assert_eq!(parsed["MessageType"], "Sessions");
+        assert_eq!(
+            parsed["Data"],
+            json!([
+                {"Id":"active","NowPlayingItem":{"Id":"1","Name":"剧集"}},
+                {"Id":"older","NowPlayingItem":{"Id":"2"}},
+                {"Id":"small"}
+            ])
+        );
+        assert!(
+            parsed["MessageId"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        );
+        assert!(build_sessions_snapshot_message(Vec::new(), 1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn queue_slots_preserve_duplicates_and_entry_ids_across_unresolved_items() {
@@ -541,7 +755,9 @@ mod tests {
             now_playing_item_id: None,
             now_playing_position_ticks: None,
             capabilities: json!({
+                "SupportsMediaControl": true,
                 SESSION_STATE_KEY: {
+                    "PlaybackActivityAtMs": 123,
                     super::super::ADDITIONAL_USERS_STATE_KEY: [
                         {"UserId": guest.simple().to_string()}
                     ]
@@ -564,7 +780,11 @@ mod tests {
             &std::collections::HashMap::new(),
             None,
             None,
+            false,
         );
+        assert_eq!(guest_json["SupportsRemoteControl"], true);
+        assert_eq!(guest_json["HasActiveWebSocket"], false);
+        assert!(!guest_json.to_string().contains("PlaybackActivityAtMs"));
         assert_eq!(guest_json["RemoteEndPoint"], "");
 
         let owner_actor = SessionActor {

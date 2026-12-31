@@ -108,6 +108,7 @@ pub mod devices;
 pub mod keys;
 pub mod limits;
 pub mod preferences;
+mod revocation;
 mod token;
 pub mod users;
 pub use token::{RequestDeviceInfo, TokenError, device_is_disabled};
@@ -365,6 +366,7 @@ async fn verify_and_issue(
         .await?
         .ok_or(LoginError::InvalidPassword)?;
     validate_login(&user, account, device, is_lan)?;
+    crate::user_helpers::validate_stored_configuration(&user.configuration)?;
     let initialized = initialize_provider(&mut user.policy)?;
     let logged_in_at =
         user_repo::touch_login_tx(&tx, user.id, initialized.then_some(&user.policy)).await?;

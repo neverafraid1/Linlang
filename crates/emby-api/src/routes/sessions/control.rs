@@ -430,26 +430,60 @@ pub(super) async fn get_play_queue(
     ))
 }
 
+fn remote_control_response(
+    target: &AuthorizedControlTarget,
+    message_type: &str,
+    delivered: usize,
+) -> impl IntoResponse {
+    if delivered == 0 {
+        tracing::warn!(
+            session_id = target.session_id(),
+            message_type,
+            "Remote-control command had no live WebSocket recipient"
+        );
+    }
+    command_acknowledgement(delivered)
+}
+
+fn command_acknowledgement(delivered: usize) -> impl IntoResponse {
+    use axum::http::header::{HeaderName, HeaderValue};
+
+    (
+        [(
+            HeaderName::from_static("x-linlang-command-delivered"),
+            HeaderValue::from_static(if delivered > 0 { "true" } else { "false" }),
+        )],
+        StatusCode::NO_CONTENT,
+    )
+}
+
+#[test]
+fn delivery_header_preserves_no_content_for_online_and_offline_targets() {
+    for (delivered, expected) in [(0, "false"), (1, "true"), (8, "true")] {
+        let response = command_acknowledgement(delivered).into_response();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.headers()["x-linlang-command-delivered"], expected);
+    }
+}
+
 pub(super) async fn send_command(
     State(state): State<SessionRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
+    let target = authorize_session_control(&state, &auth, &id).await?;
     let command = parse_optional_json_object(body)?;
     let name = command
         .get("Name")
         .and_then(Value::as_str)
-        .unwrap_or("GeneralCommand")
-        .to_string();
+        .unwrap_or("GeneralCommand");
     let arguments = command
         .get("Arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    broadcast_general_command(&state, &id, auth.user_id, &name, arguments);
-    Ok(StatusCode::NO_CONTENT)
+    let delivered = target.broadcast_general_command(&state, name, arguments);
+    Ok(remote_control_response(&target, "GeneralCommand", delivered).into_response())
 }
 
 pub(super) async fn send_named_command(
@@ -457,10 +491,9 @@ pub(super) async fn send_named_command(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((id, command)): Path<(String, String)>,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
-    send_control_general_command(&state, &id, auth.user_id, &command);
-    Ok(StatusCode::NO_CONTENT)
+    let target = authorize_session_control(&state, &auth, &id).await?;
+    let delivered = target.send_control_general_command(&state, &command);
+    Ok(remote_control_response(&target, "GeneralCommand", delivered).into_response())
 }
 
 pub(super) async fn instruct_play(
@@ -470,8 +503,7 @@ pub(super) async fn instruct_play(
     Query(q): Query<PlayInstructionQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
+    let target = authorize_session_control(&state, &auth, &id).await?;
     let mut root = parse_optional_json_object(body)?;
     if let Some(item_ids) = comma_list(q.item_ids.as_deref()) {
         root.insert("ItemIds".into(), json!(item_ids));
@@ -495,8 +527,8 @@ pub(super) async fn instruct_play(
             *value = Value::from(id);
         }
     }
-    send_play_command(&state, &id, auth.user_id, root);
-    Ok(StatusCode::NO_CONTENT)
+    let delivered = target.send_play_command(&state, root);
+    Ok(remote_control_response(&target, "Play", delivered).into_response())
 }
 
 fn parse_optional_json_object(body: Bytes) -> ApiResult<Map<String, Value>> {
@@ -520,11 +552,10 @@ pub(super) async fn playstate_command(
     Path((id, command)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
+    let target = authorize_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
-    send_playstate_command(&state, &id, auth.user_id, &command, body);
-    Ok(StatusCode::NO_CONTENT)
+    let delivered = target.send_playstate_command(&state, &command, body);
+    Ok(remote_control_response(&target, "Playstate", delivered).into_response())
 }
 
 pub(super) async fn send_message(
@@ -534,8 +565,7 @@ pub(super) async fn send_message(
     Query(query): Query<MessageQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
+    let target = authorize_session_control(&state, &auth, &id).await?;
     let body = parse_optional_json_object(body)?;
     let header = query
         .header
@@ -556,8 +586,8 @@ pub(super) async fn send_message(
         "Text": text,
         "TimeoutMs": timeout_ms.to_string(),
     });
-    send_direct_general_command(&state, &id, "DisplayMessage", command);
-    Ok(StatusCode::NO_CONTENT)
+    let delivered = target.send_direct_general_command(&state, "DisplayMessage", command);
+    Ok(remote_control_response(&target, "GeneralCommand", delivered).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -575,8 +605,7 @@ pub(super) async fn instruct_viewing(
     Query(q): Query<ViewingQuery>,
     body: Bytes,
 ) -> ApiResult<impl IntoResponse> {
-    let id = canonical_session_id(&id);
-    require_session_control(&state, &auth, &id).await?;
+    let target = authorize_session_control(&state, &auth, &id).await?;
     let mut root = parse_optional_json_object(body)?;
     if let Some(item_type) = q.item_type.as_deref() {
         root.insert("ItemType".into(), json!(item_type));
@@ -587,8 +616,9 @@ pub(super) async fn instruct_viewing(
     if let Some(item_name) = q.item_name.as_deref() {
         root.insert("ItemName".into(), json!(item_name));
     }
-    send_direct_general_command(&state, &id, "DisplayContent", Value::Object(root));
-    Ok(StatusCode::NO_CONTENT)
+    let delivered =
+        target.send_direct_general_command(&state, "DisplayContent", Value::Object(root));
+    Ok(remote_control_response(&target, "GeneralCommand", delivered).into_response())
 }
 
 pub(super) async fn add_session_user(

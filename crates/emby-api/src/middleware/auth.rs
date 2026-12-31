@@ -264,6 +264,77 @@ pub(crate) fn header_value(headers: &HeaderMap, names: &[&str]) -> Option<String
     })
 }
 
+pub(crate) const DEVICE_ID_HEADERS: &[&str] = &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"];
+pub(crate) const CLIENT_HEADERS: &[&str] = &["X-Emby-Client", "X-MediaBrowser-Client"];
+pub(crate) const DEVICE_NAME_HEADERS: &[&str] =
+    &["X-Emby-Device-Name", "X-MediaBrowser-Device-Name"];
+pub(crate) const VERSION_HEADERS: &[&str] =
+    &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"];
+
+pub(crate) struct EmbyDeviceHeaders {
+    pub(crate) device_id: Option<String>,
+    pub(crate) client_name: Option<String>,
+    pub(crate) device_name: Option<String>,
+    pub(crate) version: Option<String>,
+    has_identity: bool,
+}
+
+// Quoted auth fields keep their original spelling when non-blank.
+fn non_empty_trimmed(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
+}
+
+impl EmbyDeviceHeaders {
+    fn auth_first(headers: &HeaderMap, auth: EmbyAuthHeader) -> Self {
+        // A present but blank auth field still signals client identity to
+        // device upserts. Only the ID falls through to lightweight headers.
+        let reported_id = auth.device_id.is_some();
+        let device_id =
+            non_empty_trimmed(auth.device_id).or_else(|| header_value(headers, DEVICE_ID_HEADERS));
+        let client_name = auth
+            .client
+            .or_else(|| header_value(headers, CLIENT_HEADERS));
+        let device_name = auth
+            .device
+            .or_else(|| header_value(headers, DEVICE_NAME_HEADERS));
+        let version = auth
+            .version
+            .or_else(|| header_value(headers, VERSION_HEADERS));
+        let has_identity = reported_id
+            || device_id.is_some()
+            || client_name.is_some()
+            || device_name.is_some()
+            || version.is_some();
+        Self {
+            device_id,
+            client_name,
+            device_name,
+            version,
+            has_identity,
+        }
+    }
+
+    pub(crate) fn for_login(headers: &HeaderMap) -> Self {
+        let mut auth = parse_emby_auth_headers(headers);
+        auth.client = non_empty_trimmed(auth.client);
+        auth.device = non_empty_trimmed(auth.device);
+        auth.version = non_empty_trimmed(auth.version);
+        Self::auth_first(headers, auth)
+    }
+
+    pub(crate) fn playback_device_name(headers: &HeaderMap) -> Option<String> {
+        // Playback selects the first present alias before checking its value.
+        DEVICE_NAME_HEADERS
+            .iter()
+            .find_map(|name| headers.get(*name))
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| parse_emby_auth_headers(headers).device)
+    }
+}
+
 /// Extract token from request (header or query param).
 #[cfg(test)]
 fn extract_token(req: &Request<Body>) -> Option<String> {
@@ -331,12 +402,9 @@ fn request_device_id(
     headers: &HeaderMap,
     header: &ParsedHeader,
 ) -> Option<String> {
-    header
-        .get_or_init(|| parse_emby_auth_headers(headers))
-        .device_id
-        .clone()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]))
+    let auth = header.get_or_init(|| parse_emby_auth_headers(headers));
+    non_empty_trimmed(auth.device_id.clone())
+        .or_else(|| header_value(headers, DEVICE_ID_HEADERS))
         .or_else(|| websocket_query_device_id(uri))
 }
 
@@ -363,16 +431,7 @@ fn extract_device_info_with_networks(
     parsed: EmbyAuthHeader,
     query_device_id: Option<String>,
 ) -> RequestDeviceInfo {
-    let header_device_id = header_value(headers, &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"]);
-    let header_client = header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
-    let header_device_name = header_value(
-        headers,
-        &["X-Emby-Device-Name", "X-MediaBrowser-Device-Name"],
-    );
-    let header_version = header_value(
-        headers,
-        &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"],
-    );
+    let device = EmbyDeviceHeaders::auth_first(headers, parsed);
     let remote_end_point = crate::access::resolve_client_ip_with_networks(
         headers,
         peer_ip,
@@ -380,26 +439,16 @@ fn extract_device_info_with_networks(
         local_networks,
     )
     .map(|ip| ip.to_canonical().to_string());
-    let has_client_identity = parsed.device_id.is_some()
-        || parsed.client.is_some()
-        || parsed.device.is_some()
-        || parsed.version.is_some()
-        || header_device_id.is_some()
-        || query_device_id.is_some()
-        || header_client.is_some()
-        || header_device_name.is_some()
-        || header_version.is_some();
+    let has_client_identity = device.has_identity || query_device_id.is_some();
     let has_client_endpoint = remote_end_point.is_some();
     RequestDeviceInfo {
-        device_id: parsed
+        device_id: device
             .device_id
-            .filter(|v| !v.trim().is_empty())
-            .or(header_device_id)
             .or(query_device_id)
             .unwrap_or_else(|| "unknown".into()),
-        client_name: parsed.client.or(header_client),
-        device_name: parsed.device.or(header_device_name),
-        version: parsed.version.or(header_version),
+        client_name: device.client_name,
+        device_name: device.device_name,
+        version: device.version,
         remote_end_point,
         has_client_identity,
         has_client_endpoint,
@@ -712,6 +761,71 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(extract_token(&req).as_deref(), Some("browser-token"));
+    }
+
+    #[test]
+    fn device_precedence_is_auth_first_except_for_playback_name() -> Result<(), axum::http::Error> {
+        let req = Request::builder()
+            .uri("/socket?deviceId=query")
+            .header(
+                "X-Emby-Authorization",
+                r#"Emby DeviceId="auth", Client="app", Device="TV", Version="1""#,
+            )
+            .header("X-Emby-Device-Id", "light")
+            .header("X-Emby-Client", "other")
+            .header("X-MediaBrowser-Device-Name", "alternate")
+            .header("X-Emby-Device-Name", "  local  ")
+            .header("X-MediaBrowser-Client-Version", "2")
+            .body(Body::empty())?;
+        let device = extract_device_info(&req, false);
+        assert_eq!(extract_request_device_id(&req).as_deref(), Some("auth"));
+        assert_eq!(device.device_id, "auth");
+        assert_eq!(device.device_name.as_deref(), Some("TV"));
+        assert_eq!(device.client_name.as_deref(), Some("app"));
+        assert_eq!(device.version.as_deref(), Some("1"));
+        assert_eq!(
+            EmbyDeviceHeaders::for_login(req.headers()).device_name,
+            device.device_name
+        );
+        assert_eq!(
+            EmbyDeviceHeaders::playback_device_name(req.headers()).as_deref(),
+            Some("local")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blank_auth_fields_preserve_middleware_identity_but_login_falls_through()
+    -> Result<(), axum::http::Error> {
+        let req = Request::builder()
+            .header(
+                "X-Emby-Authorization",
+                r#"Emby DeviceId=" ", Client="", Device="TV""#,
+            )
+            .header("X-MediaBrowser-Device-Id", "dev")
+            .header("X-MediaBrowser-Client", "web")
+            .header("X-Emby-Device-Name", " ")
+            .header("X-MediaBrowser-Device-Name", "alternate")
+            .body(Body::empty())?;
+        let device = extract_device_info(&req, false);
+        assert_eq!(device.device_id, "dev");
+        assert_eq!(device.client_name.as_deref(), Some(""));
+        assert_eq!(
+            EmbyDeviceHeaders::for_login(req.headers())
+                .client_name
+                .as_deref(),
+            Some("web")
+        );
+        assert_eq!(
+            EmbyDeviceHeaders::playback_device_name(req.headers()).as_deref(),
+            Some("TV")
+        );
+        let blank = Request::builder()
+            .header("X-Emby-Authorization", r#"Emby DeviceId=" ""#)
+            .body(Body::empty())?;
+        assert!(extract_device_info(&blank, false).has_client_identity);
+        assert!(!extract_device_info(&Request::new(Body::empty()), false).has_client_identity);
+        Ok(())
     }
 
     #[test]

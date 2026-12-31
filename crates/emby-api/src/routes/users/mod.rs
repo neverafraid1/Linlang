@@ -19,9 +19,7 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::access::{parse_user_uuid, require_user_scope};
-use crate::middleware::auth::{
-    AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE, parse_emby_auth_headers,
-};
+use crate::middleware::auth::{AuthenticatedUser, DEVICE_ACCESS_DENIED_MESSAGE};
 use emby_app::authentication::users::{self, CreateLinlangUserBody, CreateUserBody, Users};
 use emby_app::resource_ids::{is_well_formed_media_id, parse_media_id};
 

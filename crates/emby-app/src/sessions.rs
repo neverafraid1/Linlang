@@ -95,6 +95,8 @@ impl SessionDetails {
 }
 
 pub const SESSION_STATE_KEY: &str = "LinlangSessionState";
+pub const PLAYBACK_ACTIVITY_AT_MS_KEY: &str = emby_db::repo::sessions::PLAYBACK_ACTIVITY_AT_MS_KEY;
+pub const PLAYBACK_ACTIVITY_TOUCH_INTERVAL: Duration = Duration::from_secs(30);
 pub const PLAY_QUEUE_STATE_KEY: &str = "PlayQueue";
 pub const ADDITIONAL_USERS_STATE_KEY: &str = "AdditionalUsers";
 pub const PLAYER_STATE_KEY: &str = "PlayerState";
@@ -141,6 +143,7 @@ pub struct SessionUpdates {
     /// repeat identical state on every heartbeat. Keep the current JSON in
     /// a sharded map so concurrent sessions do not serialize on one mutex.
     session_capabilities: Arc<DashMap<String, Arc<Value>>>,
+    playback_activity_persisted: Arc<DashMap<String, Instant>>,
     changes: watch::Sender<u64>,
     pub messages: broadcast::Sender<String>,
     running: StdMutex<bool>,
@@ -152,6 +155,7 @@ impl Default for SessionUpdates {
             active_session_snapshot: StdMutex::default(),
             session_runtime_locks: Arc::default(),
             session_capabilities: Arc::default(),
+            playback_activity_persisted: Arc::default(),
             changes: watch::channel(0).0,
             messages: broadcast::channel(1).0,
             running: StdMutex::new(false),
@@ -211,24 +215,71 @@ impl SessionUpdates {
         if !self.session_capabilities.contains_key(session_id)
             && self.session_capabilities.len() >= SESSION_CAPABILITY_CACHE_LIMIT
         {
-            self.session_capabilities.clear();
+            self.clear_session_capabilities();
         }
         self.session_capabilities
             .insert(session_id.to_string(), capabilities);
     }
 
+    fn playback_touch_due(&self, session_id: &str, force: bool, now: Instant) -> bool {
+        force
+            || self
+                .playback_activity_persisted
+                .get(session_id)
+                .is_none_or(|last| {
+                    now.saturating_duration_since(*last) >= PLAYBACK_ACTIVITY_TOUCH_INTERVAL
+                })
+    }
+
+    fn mark_playback_touch(&self, session_id: &str, now: Instant) {
+        if !self.playback_activity_persisted.contains_key(session_id)
+            && self.playback_activity_persisted.len() >= SESSION_CAPABILITY_CACHE_LIMIT
+        {
+            self.playback_activity_persisted.clear();
+        }
+        self.playback_activity_persisted
+            .insert(session_id.to_owned(), now);
+    }
+
+    // Under the per-session runtime lock, keep later full player writes from
+    // restoring the old timestamp. Never resurrect a concurrently evicted entry.
+    fn sync_playback_activity(&self, session_id: &str, at_ms: i64, updated: bool) {
+        let Some(mut cached) = self.session_capabilities.get_mut(session_id) else {
+            return;
+        };
+        let state = session_state_object(&cached);
+        let playing = state.is_some_and(|state| {
+            state.contains_key(PLAYER_STATE_KEY) || state.contains_key(PLAY_QUEUE_STATE_KEY)
+        });
+        if !updated && !playing {
+            return;
+        }
+        if state
+            .and_then(|state| state.get(PLAYBACK_ACTIVITY_AT_MS_KEY))
+            .and_then(Value::as_i64)
+            .is_some_and(|last| last >= at_ms)
+        {
+            return;
+        }
+        let caps = ensure_json_object(Arc::make_mut(cached.value_mut()));
+        let state = ensure_json_object(caps.entry(SESSION_STATE_KEY).or_insert(Value::Null));
+        state.insert(PLAYBACK_ACTIVITY_AT_MS_KEY.into(), Value::from(at_ms));
+    }
+
     pub fn evict_session_capabilities(&self, session_id: &str) {
         self.session_capabilities.remove(session_id);
+        self.playback_activity_persisted.remove(session_id);
     }
 
     pub fn evict_sessions_capabilities(&self, session_ids: &[String]) {
         for session_id in session_ids {
-            self.session_capabilities.remove(session_id);
+            self.evict_session_capabilities(session_id);
         }
     }
 
     pub fn clear_session_capabilities(&self) {
         self.session_capabilities.clear();
+        self.playback_activity_persisted.clear();
     }
 
     pub fn invalidate(&self) {
@@ -322,6 +373,88 @@ pub fn session_player_state(row: &emby_db::models::SessionRow) -> Value {
 }
 #[cfg(test)]
 mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn playback_throttle_honors_interval_force_and_evictions() {
+        let updates = SessionUpdates::default();
+        let now = Instant::now();
+        for id in ["one", "two", "three"] {
+            assert!(updates.playback_touch_due(id, false, now));
+            updates.mark_playback_touch(id, now);
+            assert!(!updates.playback_touch_due(id, false, now + Duration::from_secs(29)));
+            assert!(updates.playback_touch_due(id, false, now + Duration::from_secs(30)));
+            assert!(updates.playback_touch_due(id, true, now));
+        }
+        updates.evict_session_capabilities("one");
+        updates.evict_sessions_capabilities(&["two".into()]);
+        assert!(updates.playback_touch_due("one", false, now));
+        assert!(updates.playback_touch_due("two", false, now));
+        assert!(!updates.playback_touch_due("three", false, now));
+        updates.clear_session_capabilities();
+        assert!(updates.playback_activity_persisted.is_empty());
+    }
+
+    #[test]
+    fn cached_heartbeat_advances_without_replacing_other_state_or_reviving_evictions()
+    -> anyhow::Result<()> {
+        let updates = SessionUpdates::default();
+        let before = Arc::new(
+            json!({"SupportsMediaControl":true, "LinlangSessionState":{"PlayerState":{"IsPaused":true}}}),
+        );
+        updates.cache_session_capabilities("s", before.clone());
+        updates.sync_playback_activity("s", 100, true);
+        let after = updates
+            .cached_session_capabilities("s")
+            .ok_or_else(|| anyhow::anyhow!("cache missing"))?;
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after["SupportsMediaControl"], true);
+        assert_eq!(after[SESSION_STATE_KEY][PLAYER_STATE_KEY]["IsPaused"], true);
+        assert_eq!(after[SESSION_STATE_KEY][PLAYBACK_ACTIVITY_AT_MS_KEY], 100);
+        updates.sync_playback_activity("s", 50, false);
+        let same = updates
+            .cached_session_capabilities("s")
+            .ok_or_else(|| anyhow::anyhow!("cache missing"))?;
+        assert!(Arc::ptr_eq(&after, &same));
+        updates.sync_playback_activity("s", 150, false);
+        let latest = updates
+            .cached_session_capabilities("s")
+            .ok_or_else(|| anyhow::anyhow!("cache missing"))?;
+        assert_eq!(latest[SESSION_STATE_KEY][PLAYBACK_ACTIVITY_AT_MS_KEY], 150);
+        updates.evict_session_capabilities("s");
+        updates.sync_playback_activity("s", 200, true);
+        assert!(updates.cached_session_capabilities("s").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_progress_skips_the_database_but_start_and_post_stop_do_not()
+    -> crate::AppResult<()> {
+        let factory = crate::runtime::tests::test_state();
+        factory.db.close().await;
+        let updates = Arc::new(SessionUpdates::default());
+        let sessions = factory.sessions(updates.clone());
+        updates.mark_playback_touch("s", Instant::now());
+        let at = chrono::Utc::now();
+        sessions.record_playback_activity("", at, true).await?;
+        sessions.record_playback_activity("s", at, false).await?;
+        assert!(
+            sessions
+                .record_playback_activity("s", at, true)
+                .await
+                .is_err()
+        );
+        sessions.clear_playback_activity_throttle("s");
+        assert!(
+            sessions
+                .record_playback_activity("s", at, false)
+                .await
+                .is_err()
+        );
+        assert!(updates.playback_activity_persisted.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn session_events_coalesce_and_only_one_publisher_owns_refreshes()
     -> Result<(), Box<dyn std::error::Error>> {

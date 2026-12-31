@@ -267,6 +267,7 @@ fn session_upsert(
                 Column::RemoteEndPoint,
                 Expr::cust("COALESCE(EXCLUDED.remote_end_point, sessions.remote_end_point)"),
             )
+            .value(Column::Capabilities, ordinary_activity_capabilities())
             .value(Column::LastActivityDate, Expr::current_timestamp())
             .value(Column::IsActive, Expr::val(true))
             .to_owned(),
@@ -535,13 +536,122 @@ async fn write_access_token(
     Ok(())
 }
 
+pub const PLAYBACK_ACTIVITY_AT_MS_KEY: &str = "PlaybackActivityAtMs";
+const PLAYBACK_PATH: &str = "'{LinlangSessionState,PlaybackActivityAtMs}'";
+const PREVIOUS_ACTIVITY_MS: &str =
+    "FLOOR(EXTRACT(EPOCH FROM sessions.last_activity_date) * 1000)::bigint";
+
+// SQL fragments below take only internal expressions. Bind all request data.
+// jsonb_set does not create missing intermediate objects.
+fn set_playback_activity_sql(caps: &str, at_ms: &str) -> String {
+    format!(
+        "jsonb_set(
+            CASE WHEN jsonb_typeof({caps}) = 'object'
+                THEN {caps} ELSE '{{}}'::jsonb END,
+            '{{LinlangSessionState}}',
+            CASE WHEN jsonb_typeof({caps} -> 'LinlangSessionState') = 'object'
+                THEN {caps} -> 'LinlangSessionState' ELSE '{{}}'::jsonb END
+            || jsonb_build_object('{PLAYBACK_ACTIVITY_AT_MS_KEY}', {at_ms})
+        )"
+    )
+}
+
+fn strip_playback_activity_sql() -> String {
+    format!(
+        "CASE WHEN jsonb_typeof(sessions.capabilities -> 'LinlangSessionState') = 'object'
+                   AND sessions.capabilities #> {PLAYBACK_PATH} IS NOT NULL
+              THEN sessions.capabilities #- {PLAYBACK_PATH}
+              ELSE sessions.capabilities END"
+    )
+}
+
+// CASE also guards the numeric cast for malformed legacy documents.
+fn playback_before_sql(at_ms: &str, fallback: &str) -> String {
+    format!(
+        "CASE WHEN jsonb_typeof(sessions.capabilities #> {PLAYBACK_PATH}) = 'number'
+              THEN (sessions.capabilities #>> {PLAYBACK_PATH})::numeric < {at_ms}
+              ELSE {fallback} END"
+    )
+}
+
+// Both batch touches and login/API-key upserts advance HTTP activity. Every
+// SET expression sees the old row, so capture its original time exactly once.
+fn ordinary_activity_capabilities() -> Expr {
+    let strip = strip_playback_activity_sql();
+    let snapshot = set_playback_activity_sql("sessions.capabilities", PREVIOUS_ACTIVITY_MS);
+    Expr::cust(format!(
+        "CASE WHEN sessions.now_playing_item_id IS NULL THEN {strip}
+              WHEN jsonb_typeof(sessions.capabilities #> {PLAYBACK_PATH}) = 'number'
+                  THEN sessions.capabilities
+              ELSE {snapshot} END"
+    ))
+}
+
+fn playback_touch(session_id: &str, at_ms: i64) -> sea_orm::UpdateMany<Sessions> {
+    Sessions::update_many()
+        .col_expr(
+            Column::Capabilities,
+            Expr::cust_with_values(
+                set_playback_activity_sql("sessions.capabilities", "$1::bigint"),
+                [at_ms],
+            ),
+        )
+        .filter(Column::Id.eq(session_id))
+        .filter(session_is_active_expr())
+        .filter(Column::NowPlayingItemId.is_not_null())
+        .filter(Expr::cust_with_values(
+            playback_before_sql("$1::bigint", "TRUE"),
+            [at_ms],
+        ))
+}
+
+pub async fn touch_playback_activity(
+    pool: &PgPool,
+    session_id: &str,
+    at: DateTime<Utc>,
+) -> DbResult<bool> {
+    let result = playback_touch(session_id, at.timestamp_millis())
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(result.rows_affected > 0)
+}
+
+/// A report can clear the player independently of the sessions repository.
+/// A delayed cleanup must not strip a new player's heartbeat.
+pub async fn clear_idle_playback_activity(pool: &PgPool, session_id: &str) -> DbResult<bool> {
+    let result = Sessions::update_many()
+        .col_expr(
+            Column::Capabilities,
+            Expr::cust(strip_playback_activity_sql()),
+        )
+        .filter(Column::Id.eq(session_id))
+        .filter(Column::NowPlayingItemId.is_null())
+        .filter(Expr::cust(format!(
+            "sessions.capabilities #> {PLAYBACK_PATH} IS NOT NULL"
+        )))
+        .exec(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(result.rows_affected > 0)
+}
+
 pub async fn update_now_playing(
     pool: &PgPool,
     session_id: &str,
     item_id: Option<i64>,
     position_ticks: Option<i64>,
 ) -> DbResult<()> {
+    let capabilities = if item_id.is_some() {
+        Expr::cust_with_values(
+            set_playback_activity_sql("sessions.capabilities", "$1::bigint"),
+            [Utc::now().timestamp_millis()],
+        )
+    } else {
+        Expr::cust(strip_playback_activity_sql())
+    };
     Sessions::update_many()
+        .col_expr(Column::Capabilities, capabilities)
         .col_expr(Column::NowPlayingItemId, Expr::val(item_id))
         .col_expr(Column::NowPlayingPositionTicks, Expr::val(position_ticks))
         .col_expr(Column::LastActivityDate, Expr::current_timestamp())
@@ -561,6 +671,10 @@ pub async fn clear_now_playing_if_matches(
     expected_item_id: Option<i64>,
 ) -> DbResult<bool> {
     let mut upd = Sessions::update_many()
+        .col_expr(
+            Column::Capabilities,
+            Expr::cust(strip_playback_activity_sql()),
+        )
         .col_expr(Column::NowPlayingItemId, Expr::val(Option::<i64>::None))
         .col_expr(
             Column::NowPlayingPositionTicks,
@@ -594,21 +708,30 @@ pub async fn update_now_playing_positions_batch(
     let item_ids: Vec<i64> = updates.iter().map(|(_, iid, _)| *iid).collect();
     let positions: Vec<i64> = updates.iter().map(|(_, _, pos)| *pos).collect();
 
+    let advance = playback_before_sql("$4::bigint", "TRUE");
+    let stamp = set_playback_activity_sql("sessions.capabilities", "$4::bigint");
     // arch-guard: allow-raw-sql(PG19 3-array UNNEST batch update guarded by live now_playing_item_id)
     let stmt = Statement::from_sql_and_values(
         DbBackend::Postgres,
-        r#"WITH updates AS (
+        format!(
+            r#"WITH updates AS (
                 SELECT *
                 FROM UNNEST($1::text[], $2::bigint[], $3::bigint[])
                     AS incoming(session_id, item_id, position_ticks)
             )
-            UPDATE sessions AS session
-            SET now_playing_position_ticks = updates.position_ticks
+            UPDATE sessions
+            SET now_playing_position_ticks = updates.position_ticks,
+                capabilities = CASE WHEN {advance} THEN {stamp} ELSE sessions.capabilities END
             FROM updates
-            WHERE session.id = updates.session_id
-              AND session.now_playing_item_id = updates.item_id
-              AND session.now_playing_position_ticks IS DISTINCT FROM updates.position_ticks"#,
-        [session_ids.into(), item_ids.into(), positions.into()],
+            WHERE sessions.id = updates.session_id
+              AND sessions.now_playing_item_id = updates.item_id"#
+        ),
+        [
+            session_ids.into(),
+            item_ids.into(),
+            positions.into(),
+            Utc::now().timestamp_millis().into(),
+        ],
     );
     let res = orm_db(pool).execute_raw(stmt).await.map_err(orm_err)?;
     Ok(res.rows_affected())
@@ -620,10 +743,20 @@ pub async fn clear_stale_now_playing(
 ) -> DbResult<Vec<String>> {
     let update = Query::update()
         .table(Sessions)
+        .value(
+            Column::Capabilities,
+            Expr::cust(strip_playback_activity_sql()),
+        )
         .value(Column::NowPlayingItemId, Option::<i64>::None)
         .value(Column::NowPlayingPositionTicks, Option::<i64>::None)
         .and_where(Column::NowPlayingItemId.is_not_null())
-        .and_where(Column::LastActivityDate.lt(older_than.fixed_offset()))
+        .and_where(Expr::cust_with_exprs(
+            playback_before_sql("$1::bigint", "sessions.last_activity_date < $2"),
+            [
+                Expr::val(older_than.timestamp_millis()),
+                Expr::val(older_than.fixed_offset()),
+            ],
+        ))
         .returning_col(Column::Id)
         .take();
     orm_db(pool)
@@ -713,6 +846,10 @@ pub(super) async fn revoke_user_tx(
     let update = Query::update()
         .table(Sessions)
         .value(Column::IsActive, false)
+        .value(
+            Column::Capabilities,
+            Expr::cust(strip_playback_activity_sql()),
+        )
         .value(Column::NowPlayingItemId, Option::<i64>::None)
         .value(Column::NowPlayingPositionTicks, Option::<i64>::None)
         .value(Column::LastActivityDate, Expr::current_timestamp())
@@ -765,6 +902,7 @@ pub async fn touch_batch(pool: &PgPool, session_ids: &[String]) -> DbResult<()> 
     // of sessions that still accepted this heartbeat.
     let update = Query::update()
         .table(Sessions)
+        .value(Column::Capabilities, ordinary_activity_capabilities())
         .value(Column::LastActivityDate, now)
         .and_where(col_eq_any(Column::Id, session_ids.to_vec()))
         .and_where(session_is_active_expr())
@@ -822,13 +960,31 @@ pub async fn timeout_inactive(pool: &PgPool, cutoff: DateTime<Utc>) -> DbResult<
         .collect()
 }
 
+// Control edits read the document before writing it. The progress worker
+// may have advanced the heartbeat (or cleanup removed it) in the meantime.
+fn edited_capabilities(capabilities: &JsonValue) -> Expr {
+    let stamp = set_playback_activity_sql(
+        "incoming.caps",
+        &format!("sessions.capabilities #> {PLAYBACK_PATH}"),
+    );
+    Expr::cust_with_values(
+        format!(
+            "(SELECT CASE WHEN sessions.now_playing_item_id IS NOT NULL
+                            AND jsonb_typeof(sessions.capabilities #> {PLAYBACK_PATH}) = 'number'
+                     THEN {stamp} ELSE incoming.caps #- {PLAYBACK_PATH} END
+              FROM (VALUES ($1::jsonb)) AS incoming(caps))"
+        ),
+        [capabilities.clone()],
+    )
+}
+
 pub async fn update_capabilities(
     pool: &PgPool,
     session_id: &str,
     capabilities: &JsonValue,
 ) -> DbResult<()> {
     let result = Sessions::update_many()
-        .col_expr(Column::Capabilities, Expr::val(capabilities.clone()))
+        .col_expr(Column::Capabilities, edited_capabilities(capabilities))
         .filter(Column::Id.eq(session_id))
         .filter(session_is_active_expr())
         .exec(&orm_db(pool))
@@ -838,4 +994,37 @@ pub async fn update_capabilities(
         return Err(DbError::NotFound("Session not found".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::QueryTrait;
+
+    #[test]
+    fn playback_touch_is_monotonic_and_never_writes_http_activity() {
+        let query = playback_touch("session", 123).build(DbBackend::Postgres);
+        assert!(!query.sql.contains("last_activity_date"));
+        assert!(query.sql.contains("sessions.is_active = TRUE"));
+        assert!(query.sql.contains("now_playing_item_id\" IS NOT NULL"));
+        assert!(query.sql.contains("::numeric < $3::bigint"));
+        assert!(
+            query
+                .sql
+                .contains("jsonb_build_object('PlaybackActivityAtMs', $1::bigint)")
+        );
+    }
+
+    #[test]
+    fn ordinary_activity_snapshots_the_previous_timestamp_only_as_a_fallback() {
+        let query = Sessions::update_many()
+            .col_expr(Column::Capabilities, ordinary_activity_capabilities())
+            .build(DbBackend::Postgres);
+        let sql = query.sql;
+        assert!(sql.contains("sessions.now_playing_item_id IS NULL"));
+        assert!(sql.contains("sessions.capabilities #-"));
+        assert!(sql.contains("= 'number'"));
+        assert!(sql.contains(PREVIOUS_ACTIVITY_MS));
+        assert!(!sql.contains("CURRENT_TIMESTAMP"));
+    }
 }

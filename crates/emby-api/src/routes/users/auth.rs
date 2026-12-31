@@ -1,17 +1,23 @@
 use super::*;
+use crate::middleware::auth::{
+    CLIENT_HEADERS, DEVICE_ID_HEADERS, DEVICE_NAME_HEADERS, EmbyDeviceHeaders, VERSION_HEADERS,
+};
 use axum::extract::ConnectInfo;
 use std::net::{IpAddr, SocketAddr};
 
 use emby_app::authentication::{LoginDeviceInfo, LoginError, LoginIdentity};
 
-pub(super) fn login_query_value(query: &HashMap<String, String>, names: &[&str]) -> Option<String> {
+fn login_query_value(
+    query: &HashMap<String, String>,
+    headers: &[&str],
+    alias: &str,
+) -> Option<String> {
     query.iter().find_map(|(key, value)| {
-        names
-            .iter()
-            .any(|name| key.eq_ignore_ascii_case(name))
-            .then(|| value.trim())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
+        (key.eq_ignore_ascii_case(alias)
+            || headers.iter().any(|name| key.eq_ignore_ascii_case(name)))
+        .then(|| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
     })
 }
 
@@ -32,64 +38,19 @@ pub(super) fn login_device_info(
     query: &HashMap<String, String>,
     remote_end_point: Option<String>,
 ) -> LoginDeviceInfo {
-    let auth = parse_emby_auth_headers(headers);
-    let header_device_id = crate::middleware::auth::header_value(
-        headers,
-        &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id"],
-    );
-    let header_device_name = crate::middleware::auth::header_value(
-        headers,
-        &["X-Emby-Device-Name", "X-MediaBrowser-Device-Name"],
-    );
-    let header_client =
-        crate::middleware::auth::header_value(headers, &["X-Emby-Client", "X-MediaBrowser-Client"]);
-    let header_version = crate::middleware::auth::header_value(
-        headers,
-        &["X-Emby-Client-Version", "X-MediaBrowser-Client-Version"],
-    );
-    let query_device_id = login_query_value(
-        query,
-        &["X-Emby-Device-Id", "X-MediaBrowser-Device-Id", "DeviceId"],
-    );
-    let query_device_name = login_query_value(
-        query,
-        &[
-            "X-Emby-Device-Name",
-            "X-MediaBrowser-Device-Name",
-            "DeviceName",
-        ],
-    );
-    let query_client =
-        login_query_value(query, &["X-Emby-Client", "X-MediaBrowser-Client", "Client"]);
-    let query_version = login_query_value(
-        query,
-        &[
-            "X-Emby-Client-Version",
-            "X-MediaBrowser-Client-Version",
-            "Version",
-        ],
-    );
-
-    let device_name = auth
-        .device
-        .filter(|v| !v.trim().is_empty())
-        .or(header_device_name)
-        .or(query_device_name);
-    let client_name = auth
-        .client
-        .filter(|v| !v.trim().is_empty())
-        .or(header_client)
-        .or(query_client);
-    let version = auth
+    let device = EmbyDeviceHeaders::for_login(headers);
+    let device_name = device
+        .device_name
+        .or_else(|| login_query_value(query, DEVICE_NAME_HEADERS, "DeviceName"));
+    let client_name = device
+        .client_name
+        .or_else(|| login_query_value(query, CLIENT_HEADERS, "Client"));
+    let version = device
         .version
-        .filter(|v| !v.trim().is_empty())
-        .or(header_version)
-        .or(query_version);
-    let device_id = auth
+        .or_else(|| login_query_value(query, VERSION_HEADERS, "Version"));
+    let device_id = device
         .device_id
-        .filter(|v| !v.trim().is_empty())
-        .or(header_device_id)
-        .or(query_device_id)
+        .or_else(|| login_query_value(query, DEVICE_ID_HEADERS, "DeviceId"))
         .unwrap_or_else(|| {
             if client_name.is_some() || device_name.is_some() || version.is_some() {
                 stable_login_device_id(&[

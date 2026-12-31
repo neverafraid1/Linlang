@@ -29,7 +29,7 @@ use emby_app::{
     runtime::{
         WS_IDLE_LIVENESS_TIMEOUT, WS_PING_INTERVAL, WsAdmissionPermit, WsConnectionKind, WsLiveness,
     },
-    sessions::projection::Sessions,
+    sessions::projection::{MAX_WS_SESSIONS_SNAPSHOT_BYTES, Sessions},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -37,6 +37,8 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
+
+const WS_SESSION_MAX_WRITE_BUFFER_SIZE: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Sockets {
@@ -80,6 +82,7 @@ async fn ws_handler(
         .map_err(ws_admission_error)?;
 
     Ok(configure_ws_upgrade(ws)
+        .max_write_buffer_size(WS_SESSION_MAX_WRITE_BUFFER_SIZE)
         .on_upgrade(move |socket| handle_socket(socket, state, auth, device_id, permit)))
 }
 
@@ -96,8 +99,6 @@ async fn handle_socket(
     device_id: String,
     mut permit: WsAdmissionPermit,
 ) {
-    info!("WebSocket connected: device={device_id}");
-
     // 订阅全局广播
     let mut broadcast_rx = state.ws_broadcast_tx.subscribe();
     let mut admin_broadcast_rx = auth
@@ -109,7 +110,7 @@ async fn handle_socket(
     // `?deviceId=` before authenticating WebSocket upgrades, API-key
     // connections already carry their exact per-device `auth.session_id`.
     let session_id = auth.session_id.clone();
-    let Some(mut session_rx) = permit.register(session_id, &auth, &device_id) else {
+    let Some(mut session_rx) = permit.register_session(session_id, &auth, &device_id) else {
         send_ws_close(&mut socket).await;
         return;
     };
@@ -119,10 +120,15 @@ async fn handle_socket(
     if !is_ws_auth_still_active(&state.accounts, &auth, &device_id).await || !permit.is_registered()
     {
         info!("WebSocket token revoked during upgrade window: device={device_id}");
+        drop(session_rx);
         send_ws_close(&mut socket).await;
+        drop(permit);
+        state.sessions.notify_socket_change();
         return;
     }
 
+    state.sessions.notify_socket_change();
+    info!("WebSocket connected: device={device_id}");
     let mut liveness = WsLiveness::new(WS_IDLE_LIVENESS_TIMEOUT);
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await; // 跳过第一次立即触发
@@ -143,7 +149,6 @@ async fn handle_socket(
                 &mut socket,
                 &state,
                 &auth,
-                &device_id,
                 &permit,
                 &mut liveness,
                 &mut sessions_rx,
@@ -154,15 +159,17 @@ async fn handle_socket(
             break;
         }
     }
+    // Stop accepting commands while the admission permit still tracks the close.
+    drop(session_rx);
     send_ws_close(&mut socket).await;
+    drop(permit);
+    state.sessions.notify_socket_change();
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_socket_event(
     socket: &mut WebSocket,
     state: &Sockets,
     auth: &AuthenticatedUser,
-    device_id: &str,
     permit: &WsAdmissionPermit,
     liveness: &mut WsLiveness,
     sessions_rx: &mut Option<broadcast::Receiver<String>>,
@@ -174,10 +181,19 @@ async fn dispatch_socket_event(
             handle_client_frame(socket, state, auth, sessions_rx, message).await
         }
         SocketEvent::Client(Some(Err(error))) => {
-            warn!(%error, %device_id, "WebSocket error");
+            warn!(%error, device_id = %auth.device_id, "WebSocket error");
             false
         }
         SocketEvent::Client(None) => false,
+        SocketEvent::Broadcast("sessions", Ok(msg))
+            if msg.len() > MAX_WS_SESSIONS_SNAPSHOT_BYTES =>
+        {
+            warn!(
+                payload_bytes = msg.len(),
+                "Skipping oversized WebSocket Sessions snapshot"
+            );
+            true
+        }
         SocketEvent::Broadcast(_, Ok(msg)) => {
             send_ws_message(socket, Message::Text(msg.into())).await
         }
@@ -421,7 +437,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_key_device_id_sessions_route_remote_control_and_evict_independently() {
+    async fn api_key_device_id_sessions_route_remote_control_and_evict_independently()
+    -> Result<(), Box<dyn std::error::Error>> {
         use tokio::sync::broadcast::error::TryRecvError;
 
         let config = AppConfig {
@@ -438,7 +455,7 @@ mod tests {
             server_id: "ws-server-id".into(),
             web_dir: None,
         };
-        let app = ServiceFactory::isolated(config).unwrap();
+        let app = ServiceFactory::isolated(config)?;
         let cache = &app.session_cache;
         let user_id = Uuid::new_v4();
 
@@ -458,24 +475,23 @@ mod tests {
             ..auth_a.clone()
         };
 
-        let mut permit_a = cache
-            .try_admit_ws_connection(user_id, WsConnectionKind::Session)
-            .unwrap();
-        let mut permit_b = cache
-            .try_admit_ws_connection(user_id, WsConnectionKind::Session)
-            .unwrap();
-        let mut rx_a = permit_a
-            .register(auth_a.session_id.clone(), &auth_a, &auth_a.device_id)
-            .unwrap();
-        let mut rx_b = permit_b
-            .register(auth_b.session_id.clone(), &auth_b, &auth_b.device_id)
-            .unwrap();
+        let open = |auth: &AuthenticatedUser| -> Result<_, Box<dyn std::error::Error>> {
+            let mut permit = cache
+                .try_admit_ws_connection(user_id, WsConnectionKind::Session)
+                .map_err(|error| format!("admission failed: {error:?}"))?;
+            let rx = permit
+                .register_session(auth.session_id.clone(), auth, &auth.device_id)
+                .ok_or("registration failed")?;
+            Ok((permit, rx))
+        };
+        let (permit_a, mut rx_a) = open(&auth_a)?;
+        let (permit_b, mut rx_b) = open(&auth_b)?;
+        let (tab, mut sibling) = open(&auth_a)?;
 
-        // Remote-control lookup by exact DB `sessions.id` reaches only the target device.
-        let conn_a = cache.ws_connections.get("api-sid-a").unwrap();
-        let _ = conn_a.tx.send("play-a".into());
-        drop(conn_a);
-        assert_eq!(rx_a.try_recv().unwrap(), "play-a");
+        assert!(permit_a.is_registered() && tab.is_registered());
+        assert_eq!(cache.send_session_ws_message("api-sid-a", "play-a"), 2);
+        assert_eq!(rx_a.try_recv()?, "play-a");
+        assert_eq!(sibling.try_recv()?, "play-a");
         assert_eq!(rx_b.try_recv(), Err(TryRecvError::Empty));
 
         // Deleting the server default device ID must NOT disconnect `?deviceId=` API-key sockets.
@@ -488,8 +504,13 @@ mod tests {
         assert_eq!(rx_a.try_recv(), Err(TryRecvError::Closed));
         assert_eq!(rx_b.try_recv(), Err(TryRecvError::Empty));
 
+        assert_eq!(sibling.try_recv(), Err(TryRecvError::Closed));
+        assert!(!cache.has_live_session_ws("api-sid-a"));
+        assert!(cache.has_live_session_ws("api-sid-b"));
+        drop(tab);
         drop(permit_a);
         drop(permit_b);
         assert_eq!(cache.active_ws_count(), 0);
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@
 mod login;
 mod policy;
 mod reset;
-use super::{Accounts, limits::LoginRateLimiter};
+use super::{Accounts, limits::LoginRateLimiter, revocation::revoke_sessions};
 use crate::{
     AppError, AppResult,
     image_store::ImageStore,
@@ -103,8 +103,7 @@ pub async fn public_users(state: Users, is_lan: bool) -> AppResult<Vec<Value>> {
 
 pub async fn all_users(state: Users) -> AppResult<Vec<Value>> {
     let rows = emby_db::repo::users::get_all(&state.accounts.db).await?;
-    let items = user_rows_to_emby_json(&state, &rows).await?;
-    Ok(items)
+    user_rows_to_emby_json(&state, &rows).await
 }
 
 pub use emby_db::repo::users::UserFilter;
@@ -155,37 +154,29 @@ async fn evict_revoked_sessions(
     keep_session_id: &str,
     revoked: Vec<(String, Option<String>)>,
 ) {
-    let mut revoked_session_ids = Vec::with_capacity(revoked.len());
+    let cache = &state.accounts.session_cache;
+    let mut ids = Vec::with_capacity(revoked.len());
     for (session_id, token) in revoked {
         if let Some(token) = token {
-            state
-                .accounts
-                .session_cache
-                .remove_cached_session(&token)
-                .await;
+            ids.extend(cache.remove_cached_session_returning_ids(&token).await);
         }
-        if !revoked_session_ids.contains(&session_id) {
-            revoked_session_ids.push(session_id);
-        }
+        ids.push(session_id);
     }
-    state
-        .accounts
-        .session_cache
-        .evict_cached_sessions_by_ids(&revoked_session_ids)
-        .await;
-    state
-        .accounts
-        .session_cache
+    cache
         .evict_user_sessions_except(user_id, Some(keep_session_id))
         .await;
-    state
-        .updates
-        .evict_sessions_capabilities(&revoked_session_ids);
     state.transcode_manager.cancel_by_user_except_session(
         user_id,
         (!keep_session_id.is_empty()).then_some(keep_session_id),
     );
-    state.updates.invalidate();
+    revoke_sessions(
+        cache,
+        &state.updates,
+        &state.transcode_manager,
+        ids,
+        Some(keep_session_id),
+    )
+    .await;
 }
 
 pub async fn get(state: Users, uid: Uuid, user_id: String) -> AppResult<Value> {
@@ -194,8 +185,7 @@ pub async fn get(state: Users, uid: Uuid, user_id: String) -> AppResult<Value> {
         .ok_or_else(|| AppError::NotFound(format!("User {user_id} not found")))?;
     let mode = subtitle_mode(&state).await?;
     let images = user_primary_images(&state, &[uid]).await?;
-    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &mode, images.get(&uid));
-    Ok(user)
+    user_row_to_emby_json(&row, &state.accounts.server_id, &mode, images.get(&uid))
 }
 
 /// Enforce that only administrators can rename users, while allowing Emby
@@ -351,6 +341,7 @@ async fn finish_user_creation(
     configuration: &Value,
     copy_from: Option<Uuid>,
 ) -> AppResult<Value> {
+    crate::user_helpers::validate_stored_configuration(configuration)?;
     let mode = subtitle_mode(state).await?;
     let audit = state.accounts.activity_log().activity_context().await?;
     let tx = emby_db::begin_tx(&state.accounts.db).await?;
@@ -362,8 +353,7 @@ async fn finish_user_creation(
         .accounts
         .emit_user_change(UserWebhookKind::Created, row.id, row.name.clone());
     // Neither creation endpoint copies the avatar.
-    let user = user_row_to_emby_json(&row, &state.accounts.server_id, &mode, None);
-    Ok(user)
+    user_row_to_emby_json(&row, &state.accounts.server_id, &mode, None)
 }
 
 pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
@@ -393,7 +383,7 @@ pub async fn create(state: Users, body: CreateUserBody) -> AppResult<Value> {
             policy = user.policy;
         }
         if user_copy_option_requested(&copy_options, "UserConfiguration") {
-            configuration = crate::user_helpers::copy_user_configuration(user.configuration);
+            configuration = crate::user_helpers::copy_user_configuration(user.configuration)?;
         }
         if user_copy_option_requested(&copy_options, "UserData") {
             copy_playstate_from = Some(user.id);

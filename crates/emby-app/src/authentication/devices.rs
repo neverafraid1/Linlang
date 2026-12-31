@@ -166,30 +166,24 @@ async fn finish_delete(
     deleted_session_ids: &[String],
     commit: emby_db::DbResult<()>,
 ) -> AppResult<bool> {
-    let mut revoked_ids = state
+    let revoked_ids = state
         .session_cache
         .remove_cached_device_sessions_returning_ids(reported_id);
-    if !deleted_session_ids.is_empty() {
-        state
-            .session_cache
-            .evict_cached_sessions_by_ids(deleted_session_ids)
-            .await;
-        for sid in deleted_session_ids {
-            if !revoked_ids.iter().any(|existing| existing == sid) {
-                revoked_ids.push(sid.clone());
-            }
-        }
-    }
     state.transcode_manager.cancel_by_device(reported_id);
-    for sid in &revoked_ids {
-        state.transcode_manager.cancel_by_auth_session(sid);
-    }
-    state.updates.evict_sessions_capabilities(&revoked_ids);
     state
         .session_cache
         .remove_cached_device_disabled(reported_id)
         .await;
-    state.updates.invalidate();
+    super::revocation::revoke_sessions(
+        &state.session_cache,
+        &state.updates,
+        &state.transcode_manager,
+        revoked_ids
+            .into_iter()
+            .chain(deleted_session_ids.iter().cloned()),
+        None,
+    )
+    .await;
     commit?;
     Ok(true)
 }

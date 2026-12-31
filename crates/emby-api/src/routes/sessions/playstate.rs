@@ -1,6 +1,8 @@
 use super::*;
 use crate::access::{parse_user_uuid, require_user_scope};
+use crate::middleware::auth::EmbyDeviceHeaders;
 use axum::routing::MethodRouter;
+use std::sync::Arc;
 
 use chrono::Utc;
 use emby_app::playback::{PlaybackCaller, PlaybackClient, PlaybackReport, UserDataChange};
@@ -24,14 +26,7 @@ async fn extract_request_ip(
 }
 
 fn extract_request_device_name(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get("X-Emby-Device-Name")
-        .or_else(|| headers.get("X-MediaBrowser-Device-Name"))
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| crate::middleware::auth::parse_emby_auth_headers(headers).device)
+    EmbyDeviceHeaders::playback_device_name(headers)
 }
 
 pub(super) fn playback_user_id(
@@ -107,6 +102,9 @@ async fn handle_playback_report(
         return Ok(StatusCode::NO_CONTENT);
     }
 
+    let before_caps = state
+        .sessions
+        .cached_capabilities_snapshot(&auth.session_id);
     state
         .playback
         .clone()
@@ -125,6 +123,32 @@ async fn handle_playback_report(
             },
         )
         .await?;
+    if kind == PlaybackReportKind::Stop {
+        state
+            .sessions
+            .clear_playback_activity_throttle(&auth.session_id);
+        state
+            .sessions
+            .clear_idle_playback_activity(&auth.session_id)
+            .await?;
+    } else {
+        let after_caps = state
+            .sessions
+            .cached_capabilities_snapshot(&auth.session_id);
+        let caps_changed = match (before_caps, after_caps) {
+            (Some(before), Some(after)) => !Arc::ptr_eq(&before, &after),
+            (None, None) => false,
+            _ => true,
+        };
+        state
+            .sessions
+            .record_playback_activity(
+                &auth.session_id,
+                occurred_at,
+                kind == PlaybackReportKind::Start || caps_changed,
+            )
+            .await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -162,6 +186,10 @@ pub(super) async fn ping_playback(
 ) -> ApiResult<impl IntoResponse> {
     let play_session_id = required_play_session_id(&query)?;
 
+    state
+        .sessions
+        .record_playback_activity(&auth.session_id, Utc::now(), false)
+        .await?;
     state
         .playback
         .ping(auth.user_id, auth.session_id, play_session_id.to_owned());

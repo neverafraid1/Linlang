@@ -182,7 +182,7 @@ pub(super) fn user_row_to_emby_json(
     server_id: &str,
     subtitle_mode: &str,
     primary_image: Option<&UserPrimaryImage>,
-) -> Value {
+) -> AppResult<Value> {
     let mut item = user_summary(
         row.id,
         &row.name,
@@ -199,10 +199,10 @@ pub(super) fn user_row_to_emby_json(
     }
     item.insert(
         "Configuration".into(),
-        effective_user_configuration_with_global(&row.configuration, subtitle_mode),
+        effective_user_configuration_with_global(&row.configuration, subtitle_mode)?,
     );
     item.insert("Policy".into(), effective_user_policy(&row.policy));
-    Value::Object(item)
+    Ok(Value::Object(item))
 }
 
 pub(super) async fn user_primary_images(
@@ -224,8 +224,7 @@ pub(super) async fn user_rows_to_emby_json(
     let user_ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let primary_images = user_primary_images(state, &user_ids).await?;
     let mode = subtitle_mode(state).await?;
-    Ok(rows
-        .iter()
+    rows.iter()
         .map(|row| {
             user_row_to_emby_json(
                 row,
@@ -234,5 +233,5 @@ pub(super) async fn user_rows_to_emby_json(
                 primary_images.get(&row.id),
             )
         })
-        .collect())
+        .collect()
 }

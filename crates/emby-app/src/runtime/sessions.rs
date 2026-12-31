@@ -1,13 +1,27 @@
 use super::*;
+use crate::authentication::AuthenticatedUser;
 use std::collections::HashSet;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicUsize;
 
 pub const MAX_GLOBAL_WS_CONNECTIONS: usize = 1024;
 pub const MAX_USER_WS_CONNECTIONS: usize = 32;
+pub const MAX_SESSION_WS_CONNECTIONS: usize = 8;
 pub const MAX_LOG_STREAM_CONNECTIONS: usize = 8;
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_IDLE_LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn session_ws_routing_key(session_id: &str, connection_id: u64) -> String {
+    format!("session:{session_id}:{connection_id}")
+}
+
+fn is_session_routing_key(routing_key: &str, session_id: &str) -> bool {
+    routing_key == session_id
+        || routing_key
+            .strip_prefix("session:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .is_some_and(|(sid, _)| sid == session_id)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WsConnectionKind {
@@ -152,17 +166,37 @@ impl WsAdmissionPermit {
     pub fn register(
         &mut self,
         routing_key: String,
-        auth: &crate::authentication::AuthenticatedUser,
+        auth: &AuthenticatedUser,
         device_id: &str,
+    ) -> Option<broadcast::Receiver<String>> {
+        self.finish_register(|registry| {
+            let (id, rx) = registry.register_ws_connection(routing_key.clone(), auth, device_id);
+            (routing_key, id, rx)
+        })
+    }
+
+    pub fn register_session(
+        &mut self,
+        session_id: String,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+    ) -> Option<broadcast::Receiver<String>> {
+        self.finish_register(|registry| {
+            registry.register_session_ws_connection(&session_id, auth, device_id)
+        })
+    }
+
+    fn finish_register(
+        &mut self,
+        register: impl FnOnce(&SessionRegistry) -> (String, u64, broadcast::Receiver<String>),
     ) -> Option<broadcast::Receiver<String>> {
         let ws = &self.registry.token_loads.ws;
         let limits = ws.limits.lock().unwrap_or_else(|e| e.into_inner());
         if limits.shutting_down {
             return None;
         }
-        let (connection_id, rx) =
-            self.registry
-                .register_ws_connection(routing_key.clone(), auth, device_id);
+        // Serialize the per-session count, eviction and insertion with shutdown.
+        let (routing_key, connection_id, rx) = register(&self.registry);
         drop(limits);
         self.registration = Some((routing_key.clone(), connection_id));
         if let Some(classify) = self.classify.take() {
@@ -239,7 +273,7 @@ pub struct SessionRegistry {
     /// harmless, while an unbounded queue can grow with every media segment.
     pub activity_tx: mpsc::Sender<String>,
 
-    /// WebSocket 连接管理：session_id -> live connection record
+    /// WebSocket 连接管理：routing_key -> live connection record
     /// 用于向特定会话推送消息并在会话/用户/设备失效时立即断开连接
     pub ws_connections: Arc<DashMap<String, WsSessionConnection>>,
     pub(super) ws_connection_seq: Arc<AtomicU64>,
@@ -462,10 +496,48 @@ impl SessionRegistry {
     pub fn register_ws_connection(
         &self,
         routing_key: String,
-        auth: &crate::authentication::AuthenticatedUser,
+        auth: &AuthenticatedUser,
         device_id: &str,
     ) -> (u64, broadcast::Receiver<String>) {
         let connection_id = self.ws_connection_seq.fetch_add(1, Ordering::Relaxed);
+        let rx = self.insert_ws_connection(routing_key, connection_id, auth, device_id);
+        (connection_id, rx)
+    }
+
+    // Called with ws.limits held by the admission permit. Collect first so
+    // removal never tries to write a DashMap shard still held by the iterator.
+    fn register_session_ws_connection(
+        &self,
+        session_id: &str,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+    ) -> (String, u64, broadcast::Receiver<String>) {
+        let connection_id = self.ws_connection_seq.fetch_add(1, Ordering::Relaxed);
+        let routing_key = session_ws_routing_key(session_id, connection_id);
+        let mut existing: Vec<_> = self
+            .ws_connections
+            .iter()
+            .filter(|entry| is_session_routing_key(entry.key(), session_id))
+            .map(|entry| (entry.key().clone(), entry.connection_id))
+            .collect();
+        existing.sort_unstable_by_key(|(_, id)| *id);
+        let evict = existing
+            .len()
+            .saturating_sub(MAX_SESSION_WS_CONNECTIONS - 1);
+        for (key, id) in existing.into_iter().take(evict) {
+            self.unregister_ws_connection(&key, id);
+        }
+        let rx = self.insert_ws_connection(routing_key.clone(), connection_id, auth, device_id);
+        (routing_key, connection_id, rx)
+    }
+
+    fn insert_ws_connection(
+        &self,
+        routing_key: String,
+        connection_id: u64,
+        auth: &AuthenticatedUser,
+        device_id: &str,
+    ) -> broadcast::Receiver<String> {
         let (tx, rx) = broadcast::channel(64);
         let token_hash = Sha256::digest(auth.token.as_bytes()).into();
         self.ws_connections.insert(
@@ -480,7 +552,26 @@ impl SessionRegistry {
                 tx,
             },
         );
-        (connection_id, rx)
+        rx
+    }
+
+    pub fn has_live_session_ws(&self, session_id: &str) -> bool {
+        self.ws_connections.iter().any(|entry| {
+            is_session_routing_key(entry.key(), session_id) && entry.tx.receiver_count() > 0
+        })
+    }
+
+    pub fn send_session_ws_message(&self, session_id: &str, message: &str) -> usize {
+        let senders: Vec<_> = self
+            .ws_connections
+            .iter()
+            .filter(|entry| is_session_routing_key(entry.key(), session_id))
+            .map(|entry| entry.tx.clone())
+            .collect();
+        senders
+            .into_iter()
+            .filter(|tx| tx.send(message.to_owned()).is_ok_and(|count| count > 0))
+            .count()
     }
 
     /// Unregisters a WebSocket only if `connection_id` is still the active
@@ -736,6 +827,121 @@ mod ws_and_revocation_tests {
     use super::*;
     use crate::runtime::tests::{socket_auth, test_state};
     use tokio::sync::broadcast::error::TryRecvError;
+
+    fn open_tab(
+        cache: &SessionRegistry,
+        auth: &AuthenticatedUser,
+    ) -> anyhow::Result<(WsAdmissionPermit, broadcast::Receiver<String>)> {
+        let mut permit = cache
+            .try_admit_ws_connection(auth.user_id, WsConnectionKind::Session)
+            .map_err(|error| anyhow::anyhow!("admission failed: {error:?}"))?;
+        let rx = permit
+            .register_session(auth.session_id.clone(), auth, &auth.device_id)
+            .ok_or_else(|| anyhow::anyhow!("registration failed"))?;
+        Ok((permit, rx))
+    }
+
+    #[tokio::test]
+    async fn session_commands_reach_sibling_tabs_but_never_logs_or_other_sessions()
+    -> anyhow::Result<()> {
+        let cache = test_state().session_cache;
+        let auth = socket_auth(Uuid::new_v4(), "s:tv", "tv");
+        let other = socket_auth(auth.user_id, "s", "phone");
+        let (_other, mut phone) = open_tab(&cache, &other)?;
+        let (_, mut logs) = cache.register_ws_connection("log-stream:s:tv:1".into(), &auth, "tv");
+        assert!(!cache.has_live_session_ws("s:tv"));
+        let (first, mut a) = open_tab(&cache, &auth)?;
+        let (second, mut b) = open_tab(&cache, &auth)?;
+        assert!(first.is_registered() && second.is_registered());
+        assert!(cache.has_live_session_ws("s:tv"));
+        assert_eq!(cache.send_session_ws_message("s:tv", "play"), 2);
+        assert_eq!(a.try_recv()?, "play");
+        assert_eq!(b.try_recv()?, "play");
+        assert_eq!(logs.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(phone.try_recv(), Err(TryRecvError::Empty));
+        drop(first);
+        assert!(second.is_registered());
+        assert_eq!(a.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(cache.send_session_ws_message("s:tv", "stop"), 1);
+        assert_eq!(b.try_recv()?, "stop");
+        drop(b);
+        assert!(!cache.has_live_session_ws("s:tv"));
+        assert_eq!(cache.send_session_ws_message("s:tv", "idle"), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ninth_tab_only_displaces_oldest_registration() -> anyhow::Result<()> {
+        let cache = test_state().session_cache;
+        let auth = socket_auth(Uuid::new_v4(), "s", "phone");
+        let mut tabs = (0..9)
+            .map(|_| open_tab(&cache, &auth))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert!(!tabs[0].0.is_registered());
+        assert_eq!(tabs[0].1.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(cache.send_session_ws_message("s", "play"), 8);
+        for (permit, rx) in &mut tabs[1..] {
+            assert!(permit.is_registered());
+            assert_eq!(rx.try_recv()?, "play");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_upgrades_share_the_session_limit() -> anyhow::Result<()> {
+        let cache = test_state().session_cache;
+        let user = Uuid::new_v4();
+        let count = MAX_SESSION_WS_CONNECTIONS + 4;
+        let ready = Arc::new(tokio::sync::Barrier::new(count));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..count {
+            let cache = cache.clone();
+            let ready = ready.clone();
+            tasks.spawn(async move {
+                let auth = socket_auth(user, "s", "tv");
+                ready.wait().await;
+                open_tab(&cache, &auth)
+            });
+        }
+        let mut tabs = Vec::with_capacity(count);
+        while let Some(result) = tasks.join_next().await {
+            tabs.push(result??);
+        }
+        let live = tabs
+            .iter()
+            .filter(|(permit, _)| permit.is_registered())
+            .count();
+        assert_eq!(live, MAX_SESSION_WS_CONNECTIONS);
+        assert_eq!(cache.send_session_ws_message("s", "play"), live);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_session_and_device_revocation_each_close_every_tab() -> anyhow::Result<()> {
+        let cache = test_state().session_cache;
+        let auth = socket_auth(Uuid::new_v4(), "sid", "tv");
+        for kind in ["token", "session", "device"] {
+            let (first, mut a) = open_tab(&cache, &auth)?;
+            let (second, mut b) = open_tab(&cache, &auth)?;
+            match kind {
+                "token" => cache.remove_cached_session(&auth.token).await,
+                "session" => {
+                    cache
+                        .evict_cached_sessions_by_ids(std::slice::from_ref(&auth.session_id))
+                        .await
+                }
+                _ => assert_eq!(
+                    cache.remove_cached_device_sessions_returning_ids("tv"),
+                    ["sid"]
+                ),
+            }
+            assert!(!first.is_registered() && !second.is_registered());
+            assert_eq!(a.try_recv(), Err(TryRecvError::Closed));
+            assert_eq!(b.try_recv(), Err(TryRecvError::Closed));
+            assert!(!cache.has_live_session_ws("sid"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn revocation_removes_credentials_before_visiting_registered_sockets() {

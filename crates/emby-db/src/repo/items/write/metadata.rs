@@ -1,4 +1,7 @@
-use sea_orm::{DatabaseConnection, DatabaseTransaction, sea_query::UpdateStatement};
+use sea_orm::{
+    DatabaseConnection, DatabaseTransaction,
+    sea_query::{UpdateStatement, extension::postgres::PgExpr},
+};
 
 use super::super::versions::{
     CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, IdentityReset, MetadataLocks,
@@ -208,6 +211,15 @@ impl MediaItemUpdate {
         pool: &PgPool,
         input: MigrationMetadata<'_>,
     ) -> DbResult<MigrationOutcome> {
+        self.apply_imported_with_strm(pool, input, None).await
+    }
+
+    pub async fn apply_imported_with_strm(
+        &self,
+        pool: &PgPool,
+        input: MigrationMetadata<'_>,
+        strm: Option<MigrationStrm<'_>>,
+    ) -> DbResult<MigrationOutcome> {
         let id = input.observed.version_id;
         if let Some(request) = input.number
             && input.physical.is_none_or(|row| {
@@ -219,12 +231,26 @@ impl MediaItemUpdate {
         {
             return Err(DbError::Conflict("Invalid episode numbering target".into()));
         }
-        if input.physical.is_none() && (input.media.is_some() || input.chapters.is_some()) {
+        if input.physical.is_none()
+            && (input.media.is_some() || input.chapters.is_some() || strm.is_some())
+        {
             return Err(DbError::ValidationError(
                 "File fields require a physical target".into(),
             ));
         }
-        let source = MetadataSource::Import(input);
+        if strm.is_some_and(|change| change.target.trim().is_empty()) {
+            return Err(DbError::ValidationError("Empty STRM target".into()));
+        }
+        let marker = self
+            .extra_data
+            .as_ref()
+            .and_then(|extra| extra.get("LinlangEmbyImport"))
+            .filter(|value| value.is_object());
+        let source = MetadataSource::Import {
+            input,
+            marker,
+            strm,
+        };
         let Some((write, Some(post_bind_snapshot), _)) = update_metadata_with_status_checked(
             &orm_db(pool),
             id,
@@ -380,12 +406,66 @@ pub struct MigrationMetadata<'a> {
     pub chapters: Option<&'a JsonValue>,
 }
 
+/// The caller supplies pure source classification. The database reads the
+/// inputs only after the checked writer has locked the physical version.
+#[derive(Clone, Copy)]
+pub struct MigrationStrm<'a> {
+    pub target: &'a str,
+    pub replace_content: fn(Option<&str>, &str, Option<i64>, &JsonValue, &JsonValue) -> bool,
+}
+
 #[derive(Clone, Copy)]
 enum MetadataSource<'a> {
     Manual,
     Background,
     TitleSearch,
-    Import(MigrationMetadata<'a>),
+    Import {
+        input: MigrationMetadata<'a>,
+        marker: Option<&'a JsonValue>,
+        strm: Option<MigrationStrm<'a>>,
+    },
+}
+
+impl MigrationStrm<'_> {
+    async fn apply_locked(
+        self,
+        tx: &DatabaseTransaction,
+        id: i64,
+        update: &mut UpdateStatement,
+        local: &[String],
+    ) -> DbResult<()> {
+        let (old, size, streams, extra) = MediaVersions::find_by_id(id)
+            .select_only()
+            .columns([
+                VerCol::StrmTarget,
+                VerCol::Size,
+                VerCol::MediaStreams,
+                VerCol::ExtraData,
+            ])
+            .into_tuple::<(Option<String>, Option<i64>, JsonValue, JsonValue)>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?
+            .ok_or_else(|| DbError::Conflict("STRM version disappeared".into()))?;
+        if !extra.is_object()
+            || extra
+                .get("SourceTypeSwitched")
+                .is_some_and(|flag| !flag.is_boolean())
+        {
+            return Err(DbError::ValidationError("Invalid STRM source state".into()));
+        }
+        if (self.replace_content)(old.as_deref(), self.target, size, &streams, &extra) {
+            if field_locked(local, "Chapters") {
+                return Err(DbError::Conflict(
+                    "STRM replacement would clear locked chapters".into(),
+                ));
+            }
+            streams::replace_media_content_tx(tx, id, Some(self.target), None).await?;
+        } else if old.as_deref() != Some(self.target) {
+            update.value(VerCol::StrmTarget, self.target);
+        }
+        Ok(())
+    }
 }
 
 async fn write_version_fields(
@@ -402,9 +482,34 @@ async fn write_version_fields(
     let protect_media = ["Runtime", "MediaSources", "MediaStreams"]
         .iter()
         .any(|field| field_locked(local, field));
-    if let MetadataSource::Import(MigrationMetadata {
-        media: Some(media), ..
-    }) = source
+    let imported = match source {
+        MetadataSource::Import {
+            input,
+            marker,
+            strm,
+        } => {
+            if let Some(physical) = input.physical {
+                if physical.id != id {
+                    return Err(DbError::Conflict("Physical import version changed".into()));
+                }
+                if let Some(marker) = marker {
+                    update.value(
+                        VerCol::ExtraData,
+                        Expr::col(VerCol::ExtraData)
+                            .concatenate(serde_json::json!({"LinlangEmbyImport": marker})),
+                    );
+                }
+                if let Some(strm) = strm
+                    && !protect_media
+                {
+                    strm.apply_locked(tx, id, &mut update, local).await?;
+                }
+            }
+            Some(input)
+        }
+        _ => None,
+    };
+    if let Some(media) = imported.and_then(|input| input.media)
         && !protect_media
     {
         streams::set_media_info(tx, id, &mut update, media, None).await?;
@@ -421,10 +526,7 @@ async fn write_version_fields(
             ),
         );
     }
-    if let MetadataSource::Import(MigrationMetadata {
-        chapters: Some(entries),
-        ..
-    }) = source
+    if let Some(entries) = imported.and_then(|input| input.chapters)
         && !field_locked(local, "Chapters")
     {
         chapters::set_chapters(
@@ -563,11 +665,11 @@ async fn update_metadata_with_status_checked(
 ) -> DbResult<Option<CheckedMetadataWrite>> {
     let locks = match source {
         MetadataSource::Manual => MetadataLocks::ManualEdit,
-        MetadataSource::Import(_) => MetadataLocks::Import,
+        MetadataSource::Import { .. } => MetadataLocks::Import,
         _ => MetadataLocks::RespectItem,
     };
     let checked = match source {
-        MetadataSource::Import(input) => Some(input),
+        MetadataSource::Import { input, .. } => Some(input),
         _ => None,
     };
     let number = checked.and_then(|input| input.number);
@@ -1340,7 +1442,7 @@ mod tests {
             "\"premiere_date\" = $",
             "\"end_date\" = $",
         ] {
-            assert!(sql.contains(col), "missing {col} in {sql}");
+            assert!(str::contains(&sql, col), "missing {col} in {sql}");
         }
         let values = stmt.get_values();
         assert_eq!(values.len(), 6, "{sql}");

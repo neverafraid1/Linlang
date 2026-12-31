@@ -37,7 +37,7 @@ pub async fn until_cancelled<T>(
 /// WebSocket state.
 pub(super) enum WorkerOutcome {
     Terminal(Box<MigrationProgress>),
-    Fatal(String),
+    Fatal(&'static str),
     AlreadySettled,
 }
 
@@ -74,7 +74,7 @@ async fn begin_import_job(
         }
         Err(error) => {
             tracing::error!(%job_id, %error, "Cannot mark Emby import job as running");
-            return Err(WorkerOutcome::Fatal("无法启动后台导入任务".into()));
+            return Err(WorkerOutcome::Fatal("无法启动后台导入任务"));
         }
     }
     state.broadcast_admin_ws(crate::runtime::WsMessage {
@@ -127,7 +127,7 @@ pub(super) async fn run_import_job(
     }
     let error = "后台导入任务意外结束";
     tracing::error!(%job_id, error, "Emby import job ended without completion progress");
-    WorkerOutcome::Fatal(error.into())
+    WorkerOutcome::Fatal(error)
 }
 
 async fn import_preview(
@@ -365,12 +365,11 @@ async fn execute_import_job(
     if is_cancelled(cancel_rx) {
         return;
     }
+    let mut resolver =
+        ResolverContext::new(context, &prepared.source_library_targets, &mut import_cache);
     let resolved_users = import_users_stage(
-        state,
-        source,
+        &resolver,
         &prepared.selected_users,
-        &source_preview.server_id,
-        &prepared.source_library_targets,
         &prepared.user_mapping_by_source,
         prepared.extra_user_stages,
         cancel_rx,
@@ -382,19 +381,7 @@ async fn execute_import_job(
     }
 
     if !resolved_users.is_empty() {
-        run_user_sync_stages(
-            state,
-            source,
-            request,
-            &resolved_users,
-            &source_preview.server_id,
-            mappings,
-            &prepared.source_library_targets,
-            &mut import_cache,
-            cancel_rx,
-            reporter,
-        )
-        .await;
+        run_user_sync_stages(&mut resolver, request, &resolved_users, cancel_rx, reporter).await;
         if is_cancelled(cancel_rx) {
             return;
         }

@@ -57,6 +57,16 @@ impl SourceMediaDescriptor {
         })
     }
 
+    // A range can carry the first episode's ID. Keep the raw TmdbSeries
+    // fallback for its parent, but never require a direct binding on the span.
+    fn effective_providers(&self) -> &Value {
+        if self.normalized_index_number_end().is_some() {
+            &Value::Null
+        } else {
+            &self.provider_ids
+        }
+    }
+
     pub(super) fn normalized_index_number_end(&self) -> Option<i32> {
         emby_core::episode_range::EpisodeSpan::normalize_end(
             &self.item_type,
@@ -68,7 +78,7 @@ impl SourceMediaDescriptor {
 
 /// Batch-populates parent Series `ProviderIds` for any Season/Episode
 /// descriptors whose `series_id` is not yet cached.
-pub(super) async fn ensure_series_providers(
+async fn ensure_series_providers(
     source: &SourceEmby,
     descriptors: &[SourceMediaDescriptor],
     cache: &mut HashMap<String, Value>,
@@ -235,12 +245,7 @@ impl SourceMediaDescriptor {
         if !children.is_empty() {
             return (Vec::new(), children);
         }
-        // Multi-episode items must NEVER fall back to single-episode direct
-        // provider IDs (TMDB/TVDB episode IDs belong to the starting episode).
-        if normalized_end.is_some() {
-            return (Vec::new(), Vec::new());
-        }
-        let direct = trusted_provider_pairs_from_json(&self.provider_ids)
+        let direct = trusted_provider_pairs_from_json(self.effective_providers())
             .into_iter()
             .map(|(p, id)| (self.item_type.clone(), p, id))
             .collect();
@@ -280,7 +285,7 @@ impl Selection {
         Some(ResolvedMediaRef::local_target(
             target.clone(),
             d.item_type.clone(),
-            trusted_provider_pairs_from_json(&d.provider_ids),
+            trusted_provider_pairs_from_json(d.effective_providers()),
             series_provider_pairs_from_value(&d.provider_ids, series),
             d.parent_index_number,
             d.index_number,
@@ -289,8 +294,9 @@ impl Selection {
     }
 }
 
+#[derive(Default)]
 struct CandidateIndex<'a> {
-    markers: HashMap<String, Vec<MigrationMediaCandidate>>,
+    markers: items::EmbyImportMarkers,
     paths: HashMap<String, Vec<MigrationMediaCandidate>>,
     providers: HashMap<DirectKey, Vec<MigrationMediaCandidate>>,
     children: HashMap<TvChildKey, Vec<&'a TvChildMigrationCandidate>>,
@@ -305,9 +311,16 @@ impl CandidateIndex<'_> {
         cache: &HashMap<String, Value>,
     ) -> Selection {
         let pick = |candidates: &[MigrationMediaCandidate]| {
-            pick_unambiguous_candidate(candidates, &d.item_type, &d.provider_ids, &self.preferred)
+            pick_unambiguous_candidate(
+                candidates,
+                &d.item_type,
+                d.effective_providers(),
+                &self.preferred,
+            )
         };
-        if let Some(candidates) = self.markers.get(&d.source_item_id)
+        let physical = self.markers.physical.get(&d.source_item_id);
+        if let Some(candidates) = physical
+            && candidates.len() == 1
             && let Some((id, key)) = pick(candidates)
         {
             return Selection::Matched(id, key);
@@ -317,6 +330,18 @@ impl CandidateIndex<'_> {
             && let Some((id, key)) = pick(candidates)
         {
             return Selection::Matched(id, key);
+        }
+        // A provider hit identifies a work, not a particular sibling. Do
+        // not turn an ambiguous or conflicting marker into a primary version.
+        if physical.is_some() {
+            return Selection::Rejected;
+        }
+        if let Some(candidates) = self.markers.legacy.get(&d.source_item_id) {
+            if candidates.len() != 1 {
+                return Selection::Rejected;
+            }
+            return pick(candidates)
+                .map_or(Selection::Rejected, |(id, key)| Selection::Matched(id, key));
         }
 
         let (direct, children) = d.provider_queries(cache);
@@ -344,7 +369,7 @@ impl CandidateIndex<'_> {
             pick_unambiguous_tv_child(
                 &candidates,
                 &effective_series_provider_pairs(d, cache),
-                &d.provider_ids,
+                d.effective_providers(),
                 &self.preferred,
             )
         };
@@ -367,30 +392,75 @@ async fn join_lookups<A, B, C, D>(
     Ok((markers?, paths?, providers?, children?))
 }
 
-/// Resolves a batch of source Emby items into [`ResolvedMediaRef`] aligned 1:1
-/// with `descriptors`.
-///
-/// Resolution priority:
-/// 1. In-memory `source_item_targets` populated by media imported in this job
-/// 2. Persisted `LinlangEmbyImport` marker from a previous import from the same server
-/// 3. Remapped physical file path in `media_versions`
-/// 4. Local `media_entity_provider_ids` (Movie/Series direct or Season/Episode via parent Series + coordinates)
-/// 5. Trusted external `DeferredProviderKey` (ONLY when local DB has no match and canonical key is NOT `entity:*`)
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_media_batch(
-    state: &MigrationService,
-    source_server_id: &str,
+pub(super) struct ResolverContext<'a> {
+    pub(super) context: ImportContext<'a>,
+    pub(super) libraries: &'a HashMap<String, i64>,
+    pub(super) source_item_targets: &'a HashMap<String, i64>,
+    series_provider_ids: &'a mut HashMap<String, Value>,
+}
+
+impl<'a> ResolverContext<'a> {
+    pub(super) fn new(
+        context: ImportContext<'a>,
+        libraries: &'a HashMap<String, i64>,
+        cache: &'a mut MigrationImportCache,
+    ) -> Self {
+        Self {
+            context,
+            libraries,
+            source_item_targets: &cache.source_item_targets,
+            series_provider_ids: &mut cache.series_provider_ids,
+        }
+    }
+
+    /// Only the remote read is cancellable. Once started, all SQL reads
+    /// finish together. Outer None means cancellation, inner None a miss.
+    pub(super) async fn resolve(
+        &mut self,
+        descriptors: &[SourceMediaDescriptor],
+        cancel_rx: &mut ImportCancellation,
+    ) -> AppResult<Option<Vec<Option<ResolvedMediaRef>>>> {
+        let fetch =
+            ensure_series_providers(self.context.source, descriptors, self.series_provider_ids);
+        let Some(()) = until_cancelled(cancel_rx, fetch).await.transpose()? else {
+            return Ok(None);
+        };
+        let resolved = resolve_media_batch(self, descriptors).await?;
+        Ok((!is_cancelled(cancel_rx)).then_some(resolved))
+    }
+
+    pub(super) async fn container_refs(
+        &mut self,
+        descriptors: &[SourceMediaDescriptor],
+        malformed: usize,
+        cancel_rx: &mut ImportCancellation,
+    ) -> AppResult<Option<(Vec<ResolvedMediaRef>, usize)>> {
+        let Some(resolved) = self.resolve(descriptors, cancel_rx).await? else {
+            return Ok(None);
+        };
+        let refs: Vec<_> = resolved.into_iter().flatten().collect();
+        let unmatched = malformed + descriptors.len() - refs.len();
+        Ok(Some((refs, unmatched)))
+    }
+}
+
+async fn resolve_media_batch(
+    resolver: &ResolverContext<'_>,
     descriptors: &[SourceMediaDescriptor],
-    mappings: &[PathMapping],
-    source_item_targets: &HashMap<String, i64>,
-    source_library_targets: &HashMap<String, i64>,
-    series_provider_cache: &HashMap<String, Value>,
 ) -> AppResult<Vec<Option<ResolvedMediaRef>>> {
+    let ImportContext {
+        state,
+        source_server_id,
+        mappings,
+        ..
+    } = resolver.context;
+    let source_item_targets = resolver.source_item_targets;
+    let series_provider_cache = &*resolver.series_provider_ids;
     if descriptors.is_empty() {
         return Ok(Vec::new());
     }
 
-    let preferred_libraries: HashSet<i64> = source_library_targets.values().copied().collect();
+    let preferred_libraries: HashSet<i64> = resolver.libraries.values().copied().collect();
 
     // Collect batch lookup keys only for descriptors not already in `source_item_targets`.
     let mut marker_ids = Vec::new();
@@ -421,7 +491,7 @@ pub(super) async fn resolve_media_batch(
     tv_series_provider_queries.dedup();
 
     let (marker_map, path_map, provider_map, tv_children) = join_lookups(
-        items::version_candidates_by_emby_import(&state.db, source_server_id, &marker_ids),
+        items::emby_import_markers(&state.db, source_server_id, &marker_ids),
         items::version_candidates_by_paths(&state.db, &remapped_paths),
         items::entity_candidates_by_providers(&state.db, &direct_provider_queries),
         items::tv_child_candidates_by_series_providers(&state.db, &tv_series_provider_queries),
@@ -492,7 +562,7 @@ pub(super) fn build_deferred_provider_ref(
     if is_entity_fallback_key(&derived.canonical_key) {
         return None;
     }
-    let item_providers = trusted_provider_pairs_from_json(&d.provider_ids);
+    let item_providers = trusted_provider_pairs_from_json(d.effective_providers());
     let lookup_providers = match d.item_type.as_str() {
         "Movie" | "Series" => item_providers.clone(),
         "Season" | "Episode" => series_provider_pairs_from_value(&d.provider_ids, series_pids),
@@ -577,9 +647,13 @@ mod tests {
             Some(ResolvedMediaRef::DeferredProviderKey {
                 canonical_key,
                 index_number_end: Some(2),
+                item_providers,
+                lookup_providers,
                 ..
             })
             if canonical_key == "episode:tmdb:1396:s1:e1-e2"
+                && item_providers.is_empty()
+                && lookup_providers == [("tmdb".to_owned(), "1396".to_owned())]
         ));
         assert!(build_deferred_provider_ref(&multi, None).is_none());
         let (direct, children) = multi.provider_queries(&HashMap::new());
@@ -597,6 +671,160 @@ mod tests {
             index_number_end: None,
         };
         assert!(build_deferred_provider_ref(&home, None).is_none());
+    }
+
+    #[test]
+    fn span_matches_without_direct_ids_but_keeps_series_and_coordinates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut descriptor = SourceMediaDescriptor::from_value(&json!({
+            "Id":"episode", "Type":"Episode", "SeriesId":"series",
+            "ProviderIds":{"Tmdb":"101"}, "ParentIndexNumber":1,
+            "IndexNumber":1, "IndexNumberEnd":2
+        }))
+        .ok_or("missing descriptor")?;
+        let cache = HashMap::from([("series".to_owned(), json!({"Tmdb":"77"}))]);
+        let targets = HashMap::from([(0, MigrationTarget::default())]);
+        let child = TvChildMigrationCandidate {
+            series_provider: "tmdb".into(),
+            series_external_id: "77".into(),
+            version_id: 0,
+            entity_id: 2,
+            library_id: 3,
+            media_type: "Episode".into(),
+            content_id: 0,
+            parent_index_number: Some(1),
+            index_number: Some(1),
+            index_number_end: Some(2),
+            series_provider_ids: json!({"Tmdb":"77"}),
+            provider_ids: json!({}),
+        };
+        let mut index = CandidateIndex::default();
+        let key = tv_child_key(
+            "tmdb".into(),
+            "77".into(),
+            "Episode",
+            Some(1),
+            Some(1),
+            Some(2),
+        );
+        index.children.insert(key, vec![&child]);
+        let selected = index.select(&descriptor, &[], &cache);
+        assert_eq!(selected.version_id(), Some(0));
+        for selection in [Selection::Cached(0), selected] {
+            let Some(ResolvedMediaRef::LocalVersion {
+                expected: Some(identity),
+                ..
+            }) = selection.resolve(&descriptor, &cache, &targets)
+            else {
+                return Err("missing expected identity".into());
+            };
+            assert!(identity.trusted_providers.is_empty());
+            assert_eq!(
+                identity.series_providers,
+                [("tmdb".to_owned(), "77".to_owned())]
+            );
+            assert_eq!(identity.parent_index_number, Some(1));
+            assert_eq!(identity.index_number, Some(1));
+            assert_eq!(identity.index_number_end, Some(2));
+        }
+        let conflicting_parent = HashMap::from([(
+            "series".to_owned(),
+            json!({"Tmdb":"77", "Tvdb":"different"}),
+        )]);
+        let wrong_parent = TvChildMigrationCandidate {
+            series_provider_ids: json!({"Tmdb":"77","Tvdb":"other"}),
+            ..child.clone()
+        };
+        assert!(
+            pick_unambiguous_tv_child(
+                &[&wrong_parent],
+                &effective_series_provider_pairs(&descriptor, &conflicting_parent),
+                descriptor.effective_providers(),
+                &index.preferred,
+            )
+            .is_none()
+        );
+        descriptor.index_number_end = Some(3);
+        assert!(matches!(
+            index.select(&descriptor, &[], &cache),
+            Selection::Absent
+        ));
+        descriptor.index_number_end = Some(1);
+        assert_eq!(descriptor.effective_providers(), &json!({"Tmdb":"101"}));
+        let single = TvChildMigrationCandidate {
+            index_number_end: None,
+            provider_ids: json!({"Tmdb":"102"}),
+            ..child.clone()
+        };
+        let key = tv_child_key(
+            "tmdb".into(),
+            "77".into(),
+            "Episode",
+            Some(1),
+            Some(1),
+            None,
+        );
+        index.children.insert(key, vec![&single]);
+        assert!(matches!(
+            index.select(&descriptor, &[], &cache),
+            Selection::Rejected
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_markers_isolate_siblings_and_paths_outrank_legacy_markers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let candidate = |version_id| MigrationMediaCandidate {
+            version_id,
+            entity_id: 2,
+            library_id: 3,
+            media_type: "Movie".into(),
+            content_id: 4,
+            provider_ids: json!({"Tmdb":"77"}),
+        };
+        let mut descriptor = SourceMediaDescriptor::from_value(&json!({
+            "Id":"hd", "Type":"Movie", "Path":"/old/file.mkv", "ProviderIds":{"Tmdb":"77"}
+        }))
+        .ok_or("missing descriptor")?;
+        let mappings = [PathMapping {
+            from: "/old".into(),
+            to: "/new".into(),
+        }];
+        let mut index = CandidateIndex::default();
+        index
+            .paths
+            .insert("/new/file.mkv".into(), vec![candidate(2)]);
+        index
+            .markers
+            .physical
+            .insert("hd".into(), vec![candidate(1)]);
+        index
+            .markers
+            .physical
+            .insert("uhd".into(), vec![candidate(2)]);
+        index
+            .markers
+            .legacy
+            .insert("legacy".into(), vec![candidate(1), candidate(2)]);
+        index
+            .markers
+            .legacy
+            .insert("single".into(), vec![candidate(1)]);
+        index.providers.insert(
+            ("Movie".into(), "tmdb".into(), "77".into()),
+            vec![candidate(1)],
+        );
+        let select = |d: &SourceMediaDescriptor| index.select(d, &mappings, &HashMap::new());
+        for (source, expected) in [("hd", 1), ("uhd", 2), ("legacy", 2), ("single", 2)] {
+            descriptor.source_item_id = source.into();
+            assert_eq!(select(&descriptor).version_id(), Some(expected));
+        }
+        descriptor.path = None;
+        assert_eq!(select(&descriptor).version_id(), Some(1));
+        descriptor.source_item_id = "legacy".into();
+        assert!(matches!(select(&descriptor), Selection::Rejected));
+        Ok(())
     }
 
     #[test]

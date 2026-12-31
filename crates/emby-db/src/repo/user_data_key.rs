@@ -440,6 +440,7 @@ query_result! {
     /// Local identity observed during resolution, including evidence that the
     /// source may lack (e.g. a direct Episode ID without a SeriesId).
     #[derive(Debug, Clone, PartialEq, Eq)]
+    #[cfg_attr(feature = "test-support", derive(Default))]
     pub struct MigrationTarget {
         pub version_id: i64,
         pub content_id: i64,

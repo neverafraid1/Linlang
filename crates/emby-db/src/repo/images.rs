@@ -1176,6 +1176,114 @@ async fn accepts_scraped_images(
     }
 }
 
+/// Slots captured before network I/O. A verified local blob needs the same
+/// owner and slot checks as a download, but can never cause a write.
+pub enum StagedImportedImage<'a> {
+    Downloaded {
+        previous: Option<&'a (String, String)>,
+        image: &'a StagedImage,
+    },
+    Verified {
+        image_type: &'a str,
+        image_index: i32,
+        previous: &'a (String, String),
+    },
+}
+
+impl StagedImportedImage<'_> {
+    fn key(&self) -> (&str, i32) {
+        match self {
+            Self::Downloaded { image, .. } => (&image.image_type, image.image_index),
+            Self::Verified {
+                image_type,
+                image_index,
+                ..
+            } => (image_type, *image_index),
+        }
+    }
+}
+
+fn imported_changes<'a>(
+    batch: &[StagedImportedImage<'a>],
+    live: &ImageSlots,
+) -> DbResult<Vec<&'a StagedImage>> {
+    let mut slots = BTreeMap::new();
+    for entry in batch {
+        let key = entry.key();
+        if key.1 < 0 {
+            return Err(DbError::ValidationError("Invalid image index".into()));
+        }
+        if slots.insert(key, entry).is_some() {
+            return Err(DbError::ValidationError(
+                "Duplicate imported image slot".into(),
+            ));
+        }
+    }
+    let mut changes = Vec::new();
+    for ((kind, index), entry) in slots {
+        let current = live.0.get(kind).and_then(|images| images.get(&index));
+        match entry {
+            StagedImportedImage::Verified { previous, .. } if current == Some(*previous) => {}
+            StagedImportedImage::Downloaded { previous, image } => {
+                if (image.reused_blob || current != *previous)
+                    && current.is_some_and(|(path, tag)| path == &image.path && tag == &image.tag)
+                {
+                    continue;
+                }
+                if current != *previous {
+                    return Err(DbError::Conflict("Image changed during import".into()));
+                }
+                changes.push(*image);
+            }
+            _ => return Err(DbError::Conflict("Image changed during import".into())),
+        }
+    }
+    Ok(changes)
+}
+
+/// Publish one migration owner's complete batch under the normal upload lock.
+/// Validate every slot before writing the first chunk. Reuse the single-slot
+/// model and partial-index conflict clause, including fresh IDs on repairs.
+pub async fn publish_imported_images_tx(
+    tx: &crate::DbTransaction,
+    expected: &super::scrape_tracking::ObservedScrapeIdentity,
+    batch: &[StagedImportedImage<'_>],
+) -> DbResult<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let id = expected.entity_id;
+    let conn = tx.conn();
+    lock_image_owner(conn, "Entity", id).await?;
+    if !accepts_scraped_images(conn, "Entity", id, None, Some(expected), None, None).await? {
+        return Err(DbError::Conflict(
+            "Image owner changed during import".into(),
+        ));
+    }
+    let types: HashSet<_> = batch.iter().map(|entry| entry.key().0.to_owned()).collect();
+    let rows = Images::find()
+        .select_only()
+        .columns([Col::ImageType, Col::ImageIndex, Col::Path, Col::Tag])
+        .filter(Col::EntityId.eq(id))
+        .filter(col_in_scope(Col::ImageType, types))
+        .into_tuple::<(String, i32, String, String)>()
+        .all(conn)
+        .await
+        .map_err(orm_err)?;
+    let changes = imported_changes(batch, &ImageSlots::from_slots(rows))?;
+    for chunk in changes.chunks(250) {
+        let models = chunk
+            .iter()
+            .map(|image| image.active_model(Col::EntityId, id));
+        Images::insert_many(models)
+            .on_conflict(image_conflict(Col::EntityId))
+            .exec_without_returning(conn)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
+}
+
 /// Compare only the exact slot under the same lock as admin uploads. Distinct
 /// indices can intentionally share one blob (especially chapter thumbnails).
 pub async fn publish_imported_image_tx(
@@ -2108,7 +2216,81 @@ pub async fn list_all_version_ids(pool: &PgPool) -> DbResult<HashSet<i64>> {
 
 #[cfg(test)]
 mod replacement_tests {
-    use super::ImageSlots;
+    use super::{
+        DbError, DbResult, ImageSlots, StagedImage, StagedImportedImage, imported_changes,
+    };
+
+    fn staged(kind: &str, index: i32, reused_blob: bool) -> StagedImage {
+        StagedImage {
+            image_type: kind.into(),
+            image_index: index,
+            reused_blob,
+            path: "new.jpg".into(),
+            tag: "new".into(),
+            width: None,
+            height: None,
+            size: None,
+            format: "jpg".into(),
+        }
+    }
+
+    #[test]
+    fn import_skips_converged_slots_but_replaces_repairs_in_slot_order() -> DbResult<()> {
+        let current = ("new.jpg".to_owned(), "new".to_owned());
+        let live = ImageSlots::from_slots(
+            ["Primary", "Logo", "Thumb"]
+                .map(|kind| (kind.into(), 0, current.0.clone(), current.1.clone())),
+        );
+        let images = [
+            staged("Primary", 0, false),
+            staged("Logo", 0, true),
+            staged("Chapter", 7, true),
+            staged("Chapter", 1, false),
+            staged("Thumb", 0, false),
+        ];
+        let batch = images
+            .each_ref()
+            .map(|image| StagedImportedImage::Downloaded {
+                previous: matches!(image.image_type.as_str(), "Logo" | "Primary")
+                    .then_some(&current),
+                image,
+            });
+        let changed = imported_changes(&batch, &live)?;
+        let keys: Vec<_> = changed
+            .iter()
+            .map(|image| (image.image_type.as_str(), image.image_index))
+            .collect();
+        assert_eq!(keys, [("Chapter", 1), ("Chapter", 7), ("Primary", 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn manual_edits_and_duplicate_slots_reject_the_entire_import() {
+        let live = ImageSlots::from_slots([("Primary".into(), 0, "manual".into(), "local".into())]);
+        let image = staged("Primary", 0, true);
+        let slot = || StagedImportedImage::Downloaded {
+            previous: None,
+            image: &image,
+        };
+        assert!(matches!(
+            imported_changes(&[slot()], &live),
+            Err(DbError::Conflict(_))
+        ));
+        assert!(matches!(
+            imported_changes(&[slot(), slot()], &live),
+            Err(DbError::ValidationError(_))
+        ));
+        let previous = ("old".into(), "previous".into());
+        let verified = StagedImportedImage::Verified {
+            image_type: "Primary",
+            image_index: 0,
+            previous: &previous,
+        };
+        assert!(matches!(
+            imported_changes(&[verified], &live),
+            Err(DbError::Conflict(_))
+        ));
+    }
 
     #[test]
     fn intervening_upload_or_reorder_only_blocks_its_own_kind() {

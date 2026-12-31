@@ -35,7 +35,7 @@ pub struct MigrationService {
     images: crate::image_store::ImageStore,
     admin_ws: Arc<tokio::sync::broadcast::Sender<String>>,
     playback_reporting: Arc<PlaybackReportingState>,
-    permit: Arc<Semaphore>,
+    admission: Arc<MigrationAdmission>,
 }
 impl crate::runtime::ServiceFactory {
     pub fn migration_service(
@@ -53,13 +53,14 @@ impl crate::runtime::ServiceFactory {
             images: self.image_store(),
             admin_ws: self.ws_admin_broadcast_tx.clone(),
             playback_reporting,
-            permit: self.import_permit.clone(),
+            admission: self.import_admission.clone(),
         }
     }
 }
 impl MigrationService {
     pub fn try_begin_emby_migration(&self) -> AppResult<OwnedSemaphorePermit> {
-        self.permit
+        self.admission
+            .permit
             .clone()
             .try_acquire_owned()
             .map_err(|_| AppError::ValidationError("An Emby migration is already running".into()))
@@ -121,12 +122,14 @@ mod artwork;
 mod client;
 mod collections;
 mod engine;
+mod hierarchy_store;
 mod mapping;
 mod media_library;
 mod people;
 mod pipeline;
 mod progress;
 mod resolver;
+mod transitions;
 mod user_sync;
 mod users;
 
@@ -134,12 +137,15 @@ use artwork::*;
 use client::*;
 use collections::*;
 use engine::*;
+use hierarchy_store::*;
 use mapping::*;
 use media_library::*;
 use people::*;
 use pipeline::*;
+pub(crate) use progress::MigrationAdmission;
 use progress::*;
 use resolver::*;
+use transitions::*;
 use user_sync::*;
 use users::*;
 
@@ -581,6 +587,10 @@ pub async fn start_import_job(
     let supervisor_state = state.clone();
     state.jobs.spawn_owned(async move {
         let _permit = permit;
+        if let Err(error) = supervisor_state.recover_unowned().await {
+            let _ = created.send(Err(error));
+            return;
+        }
         let (cancel_rx, cancel_guard) = supervisor_state
             .jobs
             .register_job_cancellation(format!("import:{job_id}"));
@@ -588,21 +598,15 @@ pub async fn start_import_job(
             emby_db::repo::resource_ids::verify_public_resource_ids_integrity(&supervisor_state.db)
                 .await
         {
-            let _ = created.send(Err(error));
+            let _ = created.send(Err(AppError::from(error)));
             return;
         }
-        if let Err(error) = import_jobs::create_with_id(
-            &supervisor_state.db,
-            job_id,
-            scope,
-            source.base_url.as_str(),
-        )
-        .await
+        if let Err(error) =
+            create_import_job(&supervisor_state, job_id, scope, source.base_url.as_str()).await
         {
-            let _ = created.send(Err(error));
+            let _ = created.send(Err(error.into()));
             return;
         }
-        let _ = created.send(Ok(()));
         let handle = crate::runtime::spawn_job(run_import_job(
             supervisor_state.clone(),
             source,
@@ -611,6 +615,7 @@ pub async fn start_import_job(
             job_id,
             cancel_rx.clone(),
         ));
+        let _ = created.send(Ok(()));
         let outcome = match handle.await {
             Ok(outcome) => outcome,
             Err(join_err) => {
@@ -620,7 +625,7 @@ pub async fn start_import_job(
                     "后台导入任务被取消"
                 };
                 tracing::error!(%job_id, %join_err, "Emby import worker terminated abnormally");
-                WorkerOutcome::Fatal(reason.into())
+                WorkerOutcome::Fatal(reason)
             }
         };
         // Single authoritative supervisor settlement: invalidate caches FIRST,
@@ -658,6 +663,7 @@ pub async fn cancel_import_job(
             state: EmbyImportAcceptedState::Cancelling,
         });
     }
+    state.recover_if_idle().await?;
     let cancelled = import_jobs::mark_cancelled(&state.db, job_id, "已手动停止导入任务").await?;
     if !cancelled {
         return Err(AppError::NotFound(
@@ -736,6 +742,7 @@ pub async fn list_import_jobs_page(
     cursor: Option<Uuid>,
     limit: u64,
 ) -> AppResult<Vec<EmbyImportJob>> {
+    state.recover_if_idle().await?;
     let jobs = import_jobs::list_page(&state.db, cursor, limit).await?;
     let job_ids: Vec<_> = jobs.iter().map(|job| job.id).collect();
     let mut libraries_by_job = HashMap::<Uuid, Vec<_>>::new();
@@ -754,6 +761,7 @@ pub async fn list_import_jobs_page(
 }
 
 pub async fn delete_import_job(state: &MigrationService, job_id: Uuid) -> AppResult<()> {
+    state.recover_if_idle().await?;
     let deleted = import_jobs::delete_finished(&state.db, job_id).await?;
     if !deleted {
         return Err(AppError::NotFound(

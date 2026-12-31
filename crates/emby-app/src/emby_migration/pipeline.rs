@@ -1,19 +1,5 @@
 use super::*;
 
-pub struct PrefetchedSourcePage {
-    pub start: usize,
-    pub items: Vec<Value>,
-    pub expected_total: Option<usize>,
-}
-
-impl PrefetchedSourcePage {
-    pub(super) fn pass_total(&self) -> usize {
-        self.expected_total
-            .unwrap_or(0)
-            .max(self.start.saturating_add(self.items.len()))
-    }
-}
-
 /// Streams Emby pages through a bounded `cap = 1` channel so network fetches
 /// for page `N + 1` overlap with processing page `N` while keeping memory
 /// strictly bounded.
@@ -23,64 +9,40 @@ pub fn spawn_source_page_stream(
     library_name: String,
     include_types: &'static str,
     mut cancel_rx: ImportCancellation,
-) -> tokio::sync::mpsc::Receiver<Result<PrefetchedSourcePage, String>> {
+) -> tokio::sync::mpsc::Receiver<Result<SourcePage, String>> {
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     tokio::spawn(async move {
-        let mut tracker = PageTracker::new(format!("library {library_name} items"));
+        let mut cursor = SourcePageCursor::new(format!("library {library_name} items"));
         loop {
-            // Reserve the one lookahead slot before fetching. A dropped
-            // consumer also cancels any outstanding read-only HTTP request.
-            let Some(Ok(slot)) = until_cancelled(&mut cancel_rx, tx.reserve()).await else {
+            // Reserve before the HTTP call, including the very first page.
+            let Some(Ok(slot)) = until_cancelled(&mut cancel_rx, tx.clone().reserve_owned()).await
+            else {
                 break;
             };
-            let start = match tracker.next_start() {
-                Ok(start) => start,
-                Err(error) => {
-                    slot.send(Err(format!(
-                        "媒体库 {library_name} 的条目列表分页失败：{error}"
-                    )));
-                    break;
-                }
-            };
-            let query = source.item_page(&library_item_id, include_types, start);
-            let page_res = tokio::select! {
+            let query =
+                cursor.next(|start| source.item_page(&library_item_id, include_types, start));
+            let result = tokio::select! {
                 biased;
                 _ = tx.closed() => break,
                 _ = wait_cancelled(&mut cancel_rx) => break,
                 page = query => page,
             };
-            let page = match page_res {
-                Ok(page) => page,
+            match result {
+                Ok(Some(page)) => {
+                    let done = page.done;
+                    slot.send(Ok(page));
+                    if done {
+                        break;
+                    }
+                }
+                Ok(None) => break,
                 Err(error) => {
-                    tracing::warn!(
-                        library = %library_name,
-                        include_types,
-                        start_index = start,
-                        %error,
-                        "Emby import could not read a source item page"
-                    );
+                    tracing::warn!(library = %library_name, include_types, %error, "Cannot read Emby item page");
                     slot.send(Err(format!(
                         "媒体库 {library_name} 的条目列表读取失败：{error}"
                     )));
                     break;
                 }
-            };
-            let decision = match tracker.record_page(&page.items, page.total) {
-                Ok(decision) => decision,
-                Err(error) => {
-                    slot.send(Err(format!("媒体库 {library_name} 分页异常：{error}")));
-                    break;
-                }
-            };
-            let expected_total = tracker.expected_total();
-            let done = page.items.is_empty() || matches!(decision, PageDecision::Done);
-            slot.send(Ok(PrefetchedSourcePage {
-                start,
-                items: page.items,
-                expected_total,
-            }));
-            if done {
-                break;
             }
         }
     });
@@ -135,9 +97,10 @@ where
         }
     }
 
-    pub async fn send(&self, job: J) {
-        if let Some(tx) = &self.job_tx {
-            let _ = tx.send(job).await;
+    pub async fn send(&self, job: J) -> Result<(), J> {
+        match &self.job_tx {
+            Some(tx) => tx.send(job).await.map_err(|error| error.0),
+            None => Err(job),
         }
     }
 

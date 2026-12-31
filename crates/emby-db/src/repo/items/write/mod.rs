@@ -139,9 +139,17 @@ fn extract_insert_fields(row: &MediaItemInsert) -> ExtractedInsertFields {
     let (intro_start_ticks, intro_end_ticks, credits_start_ticks) =
         extract_skip_marker_ticks(&row.chapters);
 
+    let mut version_extra_data = serde_json::json!({});
+    if !row.is_synthetic
+        && let Some(marker) = entity_extra_data
+            .get("LinlangEmbyImport")
+            .filter(|m| m.is_object())
+    {
+        version_extra_data["LinlangEmbyImport"] = marker.clone();
+    }
     ExtractedInsertFields {
         entity_extra_data,
-        version_extra_data: serde_json::json!({}),
+        version_extra_data,
         is_locked,
         tmdb_collection_id,
         tmdb_collection_name,
@@ -935,6 +943,28 @@ mod tests {
         assert_eq!(reconciled[3]["Path"], "/m/a.en.ass");
         assert_eq!(reconciled[3]["Index"], 3);
         Ok(())
+    }
+
+    #[test]
+    fn physical_import_marker_is_copied_without_leaking_other_entity_fields() {
+        let marker = json!({"ServerId":"s","ItemId":"hd"});
+        let row = super::MediaItemInsert {
+            extra_data: json!({"LinlangEmbyImport":marker,"SeriesName":"Series"}),
+            ..Default::default()
+        };
+        let physical = super::extract_insert_fields(&row);
+        assert_eq!(physical.entity_extra_data, row.extra_data);
+        assert_eq!(
+            physical.version_extra_data,
+            json!({"LinlangEmbyImport":marker})
+        );
+        let folder = super::MediaItemInsert {
+            is_synthetic: true,
+            ..row
+        };
+        let synthetic = super::extract_insert_fields(&folder);
+        assert_eq!(synthetic.entity_extra_data, folder.extra_data);
+        assert_eq!(synthetic.version_extra_data, json!({}));
     }
 
     #[test]

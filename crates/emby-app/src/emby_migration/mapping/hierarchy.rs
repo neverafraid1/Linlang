@@ -62,12 +62,11 @@ impl EpisodeSeason {
         let parent_id = string_field(item, "ParentId");
         let parent = parent_id
             .as_deref()
-            .and_then(|id| context.prefetched_season(id));
-        let source_series_id =
-            string_field(item, "SeriesId").or_else(|| string_field(parent?, "SeriesId"));
+            .and_then(|id| context.prefetched.index.seasons.get(id));
+        let source_series_id = string_field(item, "SeriesId").or_else(|| parent?.series_id.clone());
         let explicit_parent_id = parent_id.filter(|id| Some(id) != source_series_id.as_ref());
         let number =
-            i32_field(item, "ParentIndexNumber").or_else(|| i32_field(parent?, "IndexNumber"));
+            i32_field(item, "ParentIndexNumber").or(parent.and_then(|season| season.number));
         Self {
             source_series_id,
             explicit_parent_id,
@@ -85,13 +84,17 @@ impl EpisodeSeason {
         self.number.is_none() && self.explicit_parent_id.is_none()
     }
 
-    fn prefetched<'c>(&self, context: &'c LibraryImportContext) -> Option<&'c Value> {
+    fn prefetched(&self, context: &LibraryImportContext) -> Option<usize> {
         if let Some(id) = &self.explicit_parent_id {
-            return context.prefetched_season(id);
+            return context
+                .prefetched
+                .index
+                .seasons
+                .get(id)
+                .map(|season| season.position);
         }
         let key = (self.source_series_id.clone()?, Some(self.number?));
-        let position = context.source_series_season_items.get(&key)?;
-        context.prefetched_hierarchy_items.get(*position)
+        context.prefetched.index.by_coordinate.get(&key).copied()
     }
 
     fn cached_target(
@@ -307,7 +310,7 @@ async fn match_direct_series(
             return Ok(Some(target));
         }
         let candidates =
-            items::version_candidates_by_emby_import(&state.db, source_server_id, &[id.to_owned()])
+            items::entity_versions_by_emby_import(&state.db, source_server_id, &[id.to_owned()])
                 .await?;
         if let Some(existing) = candidates.get(id).and_then(|list| {
             list.iter()
@@ -376,6 +379,13 @@ pub(in crate::emby_migration) struct PendingHierarchy {
 }
 
 impl PendingHierarchy {
+    pub(in crate::emby_migration) fn publish(&mut self, hierarchy: &mut HierarchyCoordinator) {
+        // Only a committed child makes either container eligible for finalization.
+        for observed in std::mem::take(self).snapshots {
+            hierarchy.track_folder(observed);
+        }
+    }
+
     async fn insert_folder(
         &mut self,
         pool: &emby_db::PgPool,
@@ -412,23 +422,44 @@ impl PendingHierarchy {
     }
 }
 
-struct EpisodeHierarchy {
+pub(in crate::emby_migration) struct EpisodeHierarchy {
     season: EpisodeSeason,
     series_id: i64,
     target: MigrationSeasonTarget,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl EpisodeHierarchy {
+    pub(in crate::emby_migration) fn publish(mut self, context: &mut LibraryImportContext) {
+        self.target.index_number = self.target.index_number.or(self.season.number);
+        self.season
+            .record_direct_target(self.series_id, self.target, context);
+    }
+}
+
+/// Immutable inputs shared by physical insertion and parent materialization.
+pub(in crate::emby_migration) struct PhysicalImport<'a> {
+    pub(in crate::emby_migration) state: &'a MigrationService,
+    pub(in crate::emby_migration) library_id: i64,
+    pub(in crate::emby_migration) allowed_roots: &'a [PathBuf],
+    pub(in crate::emby_migration) mappings: &'a [PathMapping],
+    pub(in crate::emby_migration) source_server_id: &'a str,
+    pub(in crate::emby_migration) people: &'a PersonImportCache,
+}
+
 async fn ensure_direct_episode_hierarchy(
-    state: &MigrationService,
-    library_id: i64,
+    import: &PhysicalImport<'_>,
     source_item: &Value,
     target_path: &Path,
-    allowed_roots: &[PathBuf],
-    source_server_id: &str,
-    context: &LibraryImportContext,
+    context: &mut LibraryImportContext,
     pending: &mut PendingHierarchy,
 ) -> AppResult<EpisodeHierarchy> {
+    let PhysicalImport {
+        state,
+        library_id,
+        source_server_id,
+        allowed_roots,
+        ..
+    } = *import;
     let season = EpisodeSeason::resolve(source_item, context);
     let source_series_id = season.source_series_id.as_deref();
     let (mut series_folder_path, season_folder_path) =
@@ -455,11 +486,12 @@ async fn ensure_direct_episode_hierarchy(
     let series_id = if let Some(id) = matched_series {
         id
     } else {
-        let prefetched = source_series_id.and_then(|id| context.prefetched_series(id));
+        let prefetched =
+            source_series_id.and_then(|id| context.prefetched.index.series.get(id).copied());
         let row = if let Some(series) = prefetched {
             build_prefetched_hierarchy_insert(
                 library_id,
-                series,
+                &context.prefetched.folder(series).await?,
                 source_server_id,
                 series_folder_path,
                 None,
@@ -510,7 +542,9 @@ async fn ensure_direct_episode_hierarchy(
         let reserve_for_explicit = season.is_implicit_unnumbered()
             && source_series_id.is_some_and(|series| {
                 context
-                    .source_series_season_items
+                    .prefetched
+                    .index
+                    .by_coordinate
                     .contains_key(&(series.to_owned(), None))
             });
         let insert_season_path = if let Some(path) = season_folder_path.as_deref()
@@ -524,7 +558,7 @@ async fn ensure_direct_episode_hierarchy(
         let row = if let Some(prefetched) = season.prefetched(context) {
             build_prefetched_hierarchy_insert(
                 library_id,
-                prefetched,
+                &context.prefetched.folder(prefetched).await?,
                 source_server_id,
                 insert_season_path,
                 Some(series_id),
@@ -568,20 +602,24 @@ async fn ensure_direct_episode_hierarchy(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::emby_migration) async fn import_new_physical_item(
-    state: &MigrationService,
-    library_id: i64,
+    import: PhysicalImport<'_>,
     source_item: &Value,
     target_path: &str,
-    allowed_roots: &[PathBuf],
-    mappings: &[PathMapping],
-    source_server_id: &str,
-    people_cache: &PersonImportCache,
     context: &mut LibraryImportContext,
     pending: &mut PendingHierarchy,
     cancel_rx: &mut ImportCancellation,
-) -> AppResult<(ExistingPhysicalTarget, items::MigrationOutcome)> {
+) -> AppResult<(
+    ExistingPhysicalTarget,
+    items::MigrationOutcome,
+    Option<EpisodeHierarchy>,
+)> {
+    let PhysicalImport {
+        state,
+        library_id,
+        source_server_id,
+        ..
+    } = import;
     let target_fs_path = Path::new(target_path);
     let item_type = match string_field(source_item, "Type").as_deref() {
         Some("Movie") => "Movie",
@@ -597,7 +635,7 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         })
         .unwrap_or_else(|| "未命名媒体".into());
     let (index_number, index_number_end, _) = import_span(source_item, item_type, None)?;
-    let (people, credits) = import_credits(source_item, source_server_id, people_cache)?;
+    let (people, credits) = import_credits(source_item, source_server_id, import.people)?;
     let mut row = items::MediaItemInsert {
         library_id,
         item_type: item_type.to_owned(),
@@ -606,11 +644,11 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         parent_index_number: i32_field(source_item, "ParentIndexNumber"),
         ..build_migrated_metadata(source_item, source_server_id, name, people)
     };
-    let root = emby_library::mount::containing_library_root(allowed_roots, target_fs_path)
+    let root = emby_library::mount::containing_library_root(import.allowed_roots, target_fs_path)
         .ok_or_else(|| AppError::ValidationError("File outside library".into()))?;
     until_cancelled(
         cancel_rx,
-        fill_file_fields(&mut row, source_item, target_path, mappings, root),
+        fill_file_fields(&mut row, source_item, target_path, import.mappings, root),
     )
     .await
     .ok_or_else(|| AppError::Conflict("Import cancelled".into()))??;
@@ -618,17 +656,9 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         return Err(AppError::Conflict("Import cancelled".into()));
     }
     let hierarchy = if item_type == "Episode" {
-        let hierarchy = ensure_direct_episode_hierarchy(
-            state,
-            library_id,
-            source_item,
-            target_fs_path,
-            allowed_roots,
-            source_server_id,
-            context,
-            pending,
-        )
-        .await?;
+        let hierarchy =
+            ensure_direct_episode_hierarchy(&import, source_item, target_fs_path, context, pending)
+                .await?;
         row.series_id = Some(hierarchy.series_id);
         row.season_id = Some(hierarchy.target.id);
         row.parent_id = row.season_id;
@@ -645,18 +675,6 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         .insert_migrated_checked(&state.db, number, &credits)
         .await?;
     let write = outcome.write;
-    // Only a committed child makes either container eligible for finalization.
-    for observed in std::mem::take(pending).snapshots {
-        context
-            .committed_folders
-            .insert(observed.version_id, observed);
-    }
-    if let Some(mut parent) = hierarchy {
-        parent.target.index_number = row.parent_index_number;
-        parent
-            .season
-            .record_direct_target(parent.series_id, parent.target, context);
-    }
     let target = ExistingPhysicalTarget {
         library_id,
         physical: true,
@@ -668,7 +686,7 @@ pub(in crate::emby_migration) async fn import_new_physical_item(
         series_id: row.series_id,
         season_id: row.season_id,
     };
-    Ok((target, outcome))
+    Ok((target, outcome, hierarchy))
 }
 
 #[cfg(test)]
@@ -701,11 +719,11 @@ mod tests {
         for n in [1, 2] {
             let id = format!("season-{n}");
             let season = json!({"Type": "Season", "Id": id, "SeriesId": "s", "IndexNumber": n});
-            context.record_prefetched_hierarchy_item(season.clone());
+            context.prefetched.index.record(&season, n as usize);
             let episode = json!({"SeriesId": "s", "ParentId": id});
             let resolved = EpisodeSeason::resolve(&episode, &context);
             assert_eq!(resolved.number, Some(n));
-            assert_eq!(resolved.prefetched(&context), Some(&season));
+            assert_eq!(resolved.prefetched(&context), Some(n as usize));
             assert_eq!(resolved.cached_target(10, &context), None);
 
             let target = season_target(i64::from(n) + 10, Some(n));
@@ -713,7 +731,7 @@ mod tests {
             let by_number = json!({"SeriesId": "s", "ParentId": "s", "ParentIndexNumber": n});
             let resolved = EpisodeSeason::resolve(&by_number, &context);
             assert_eq!(resolved.cached_target(10, &context), Some(target));
-            assert_eq!(resolved.prefetched(&context), Some(&season));
+            assert_eq!(resolved.prefetched(&context), Some(n as usize));
         }
         assert_eq!(context.implicit_season_targets[&10], 99);
     }
@@ -722,15 +740,18 @@ mod tests {
     fn explicit_unnumbered_seasons_share_neither_metadata_nor_targets() {
         let mut context = LibraryImportContext::default();
         for id in ["a", "b"] {
-            context.record_prefetched_hierarchy_item(json!({
-                "Type": "Season", "Id": id, "SeriesId": "s"
-            }));
+            context.prefetched.index.record(
+                &json!({
+                    "Type": "Season", "Id": id, "SeriesId": "s"
+                }),
+                usize::from(id == "b"),
+            );
         }
         for (id, target) in [("a", 11), ("b", 12)] {
             let episode = json!({"SeriesId": "s", "ParentId": id});
             let resolved = EpisodeSeason::resolve(&episode, &context);
             assert_eq!(resolved.number, None);
-            assert_eq!(resolved.prefetched(&context), context.prefetched_season(id));
+            assert_eq!(resolved.prefetched(&context), Some(usize::from(id == "b")));
             assert_eq!(resolved.cached_target(10, &context), None);
             let target = season_target(target, None);
             resolved.record_direct_target(10, target, &mut context);
@@ -750,13 +771,13 @@ mod tests {
         let explicit = json!({"SeriesId": "s", "ParentId": "season-u"});
         for order in [[&implicit, &explicit], [&explicit, &implicit]] {
             let mut context = LibraryImportContext::default();
-            context.record_prefetched_hierarchy_item(season.clone());
+            context.prefetched.index.record(&season, 0);
             for episode in order {
                 let resolved = EpisodeSeason::resolve(episode, &context);
                 assert_eq!(resolved.number, None);
                 assert_eq!(resolved.cached_target(10, &context), None);
                 let target = if episode == &explicit {
-                    assert_eq!(resolved.prefetched(&context), Some(&season));
+                    assert_eq!(resolved.prefetched(&context), Some(0));
                     assert_eq!(hierarchy_target(&season, &context), None);
                     12
                 } else {
@@ -777,7 +798,7 @@ mod tests {
     fn explicit_parent_retains_the_matched_season_number_for_later_episodes() {
         let mut context = LibraryImportContext::default();
         let season = json!({"Type": "Season", "Id": "volume", "SeriesId": "s"});
-        context.record_prefetched_hierarchy_item(season.clone());
+        context.prefetched.index.record(&season, 0);
         let episode = json!({"SeriesId": "s", "ParentId": "volume"});
         let resolved = EpisodeSeason::resolve(&episode, &context);
         assert_eq!(resolved.number, None);
@@ -800,10 +821,13 @@ mod tests {
         for order in [[&a, &b], [&b, &a]] {
             let mut context = LibraryImportContext::default();
             for item in order {
-                context.record_prefetched_hierarchy_item(item.clone());
+                context
+                    .prefetched
+                    .index
+                    .record(item, usize::from(item == &b));
             }
             let parent = EpisodeSeason::resolve(&episode, &context);
-            assert_eq!(parent.prefetched(&context), Some(&a));
+            assert_eq!(parent.prefetched(&context), Some(0));
             parent.record_direct_target(10, season_target(12, Some(7)), &mut context);
             for item in order {
                 let expected = (item == &a).then_some(12);
@@ -817,8 +841,8 @@ mod tests {
         let mut context = LibraryImportContext::default();
         let series = json!({"Type": "Series", "Id": "s"});
         let season = json!({"Type": "Season", "Id": "a", "SeriesId": "s", "IndexNumber": 7});
-        context.record_prefetched_hierarchy_item(series.clone());
-        context.record_prefetched_hierarchy_item(season.clone());
+        context.prefetched.index.record(&series, 1);
+        context.prefetched.index.record(&season, 0);
         let episode = json!({"ParentId": "a"});
         let parent = EpisodeSeason::resolve(&episode, &context);
         assert_eq!(parent.source_series_id.as_deref(), Some("s"));
@@ -857,8 +881,8 @@ mod tests {
         let season_b = json!({
             "Type": "Season", "Id": "src-season-b", "SeriesId": "s", "IndexNumber": 7
         });
-        context.record_prefetched_hierarchy_item(season_a.clone());
-        context.record_prefetched_hierarchy_item(season_b.clone());
+        context.prefetched.index.record(&season_a, 0);
+        context.prefetched.index.record(&season_b, 1);
 
         let existing = json!({"Id": "ep-1", "SeriesId": "s", "ParentId": "src-season-a"});
         let resolved = EpisodeSeason::resolve(&existing, &context);

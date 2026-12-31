@@ -102,7 +102,6 @@ pub(super) fn image_descriptors(item: &Value) -> Vec<(String, i32)> {
     Descriptors::parse(item).slots.into_keys().collect()
 }
 
-#[derive(Clone)]
 pub(super) enum ArtworkOwner {
     Entity(ObservedScrapeIdentity),
     Collection(collection_repo::CollectionSnapshot),
@@ -119,37 +118,64 @@ impl ArtworkOwner {
             Self::Collection(snapshot) => ("Collection", snapshot.id),
         }
     }
-
-    async fn verify(&self, state: &MigrationService) -> AppResult<()> {
-        match self {
-            Self::Entity(expected) => {
-                if !expected
-                    .matches_media_row(&migration_owner(state, expected.version_id).await?)?
-                {
-                    return Err(stale_artwork());
-                }
-            }
-            Self::Collection(snapshot) => {
-                let tx = emby_db::begin_tx(&state.db).await?;
-                snapshot.lock_for_import(&tx).await?;
-                tx.commit().await?;
-            }
-        }
-        Ok(())
-    }
 }
 
 struct PendingLock {
     observed: ObservedScrapeIdentity,
+    library_id: i64,
+    item_type: String,
     season_id: Option<i64>,
     whole: bool,
     images: bool,
 }
 
+impl PendingLock {
+    // The library, kind and season version come from the checked import
+    // target. The scrape snapshot carries the canonical owner and parent
+    // evidence. Only the physical version may differ between siblings.
+    fn compatible(
+        &self,
+        other: &ObservedScrapeIdentity,
+        library_id: i64,
+        kind: &str,
+        season_id: Option<i64>,
+    ) -> bool {
+        let first = &self.observed;
+        self.library_id == library_id
+            && self.item_type == kind
+            && self.season_id == season_id
+            && first.entity_id == other.entity_id
+            && first.is_locked == other.is_locked
+            && first.locked_fields == other.locked_fields
+            && first.normalized_provider_ids == other.normalized_provider_ids
+            && first.scrape_state == other.scrape_state
+            && first.index_number == other.index_number
+            && first.index_number_end == other.index_number_end
+            && first.parent_index_number == other.parent_index_number
+            && first.series_entity_id == other.series_entity_id
+            && first.parent_provider_ids == other.parent_provider_ids
+    }
+
+    fn patch(&self) -> MediaItemUpdate {
+        MediaItemUpdate {
+            is_locked: self.whole.then_some(true),
+            locked_fields: if self.images {
+                emby_core::metadata_fields::merged_lock_fields(
+                    &self.observed.locked_fields,
+                    &["Images".into()],
+                )
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LockPlans {
     intents: HashMap<i64, bool>,
-    pending: BTreeMap<i64, PendingLock>,
+    pending: HashMap<i64, PendingLock>,
     failed: HashSet<i64>,
     artwork: HashMap<i64, usize>,
 }
@@ -170,37 +196,16 @@ impl LockPlans {
         }
     }
 
-    pub(super) fn record_number(&mut self, change: items::SeasonNumber) {
-        for plan in self
-            .pending
-            .values_mut()
-            .filter(|plan| plan.season_id == Some(change.season_id))
-        {
-            plan.observed.parent_index_number = Some(change.number);
-        }
-    }
-
-    pub(super) fn record_series_update(
-        &mut self,
-        old_series_entity_id: i64,
-        series: &ObservedScrapeIdentity,
-    ) {
-        for plan in self
-            .pending
-            .values_mut()
-            .filter(|plan| plan.observed.series_entity_id == Some(old_series_entity_id))
-        {
-            plan.observed.series_entity_id = Some(series.entity_id);
-            if plan.observed.parent_provider_ids.is_some() {
-                plan.observed.parent_provider_ids = Some(series.normalized_provider_ids.clone());
-            }
-        }
+    pub(super) fn observation_mut(&mut self, id: i64) -> Option<&mut ObservedScrapeIdentity> {
+        self.pending.get_mut(&id).map(|plan| &mut plan.observed)
     }
 
     pub(super) fn prepare(
         &mut self,
         item: &Value,
         outcome: items::MigrationOutcome,
+        hierarchy: &mut HierarchyCoordinator,
+        library_id: i64,
         season_id: Option<i64>,
     ) -> AppResult<Option<ArtworkOwner>> {
         let items::MigrationOutcome {
@@ -234,7 +239,9 @@ impl LockPlans {
             && (item.get("ImageTags").is_some()
                 || item.get("BackdropImageTags").is_some()
                 || item.get("Chapters").is_some());
-        if !whole && !images && !download {
+        let merge_lock =
+            whole || images || (!write.attachment && self.pending.contains_key(&write.entity_id));
+        if !merge_lock && !download {
             return Ok(None);
         }
         if observed.version_id != write.version_id
@@ -243,17 +250,20 @@ impl LockPlans {
         {
             return Err(stale_artwork());
         }
-        if whole || images {
-            let plan = self
-                .pending
-                .entry(write.entity_id)
-                .or_insert_with(|| PendingLock {
+        if merge_lock {
+            let kind = string_field(item, "Type").ok_or_else(stale_artwork)?;
+            let plan = self.pending.entry(write.entity_id).or_insert_with(|| {
+                hierarchy.track_lock(&observed, season_id);
+                PendingLock {
                     observed: observed.clone(),
+                    library_id,
+                    item_type: kind.clone(),
                     season_id,
                     whole: false,
                     images: false,
-                });
-            if !plan.observed.matches_live(&observed) || plan.season_id != season_id {
+                }
+            });
+            if !plan.compatible(&observed, library_id, &kind, season_id) {
                 return Err(stale_artwork());
             }
             plan.whole |= whole;
@@ -275,7 +285,9 @@ impl LockPlans {
         cancel_rx: &ImportCancellation,
     ) -> Vec<(i64, AppError)> {
         let mut errors = Vec::new();
-        for (id, plan) in self.pending {
+        let mut pending: Vec<_> = self.pending.into_iter().collect();
+        pending.sort_unstable_by_key(|(id, _)| *id);
+        for (id, plan) in pending {
             if is_cancelled(cancel_rx) {
                 break;
             }
@@ -286,33 +298,21 @@ impl LockPlans {
                 errors.push((id, AppError::Conflict("Incomplete artwork".into())));
                 continue;
             }
-            if let Err(error) =
-                Self::finish_owner(state, plan.observed, plan.whole, plan.images).await
-            {
+            if let Err(error) = Self::finish_owner(state, plan).await {
                 errors.push((id, error));
             }
         }
         errors
     }
 
-    async fn finish_owner(
-        state: &MigrationService,
-        observed: ObservedScrapeIdentity,
-        whole: bool,
-        images: bool,
-    ) -> AppResult<()> {
-        let patch = MediaItemUpdate {
-            is_locked: whole.then_some(true),
-            locked_fields: if images {
-                emby_core::metadata_fields::merged_lock_fields(
-                    &observed.locked_fields,
-                    &["Images".into()],
-                )
-            } else {
-                None
-            },
-            ..Default::default()
-        };
+    async fn finish_owner(state: &MigrationService, plan: PendingLock) -> AppResult<()> {
+        let patch = plan.patch();
+        let PendingLock {
+            observed,
+            whole,
+            images,
+            ..
+        } = plan;
         let outcome = patch
             .apply_scraped_if_unchanged(&state.db, &observed)
             .await?
@@ -338,15 +338,30 @@ struct ArtworkSlot {
     previous: Slot,
 }
 
-impl ArtworkSlot {
-    async fn current(&self, state: &MigrationService, owner: &ArtworkOwner) -> AppResult<Slot> {
-        let (kind, id) = owner.key();
-        Ok(
-            images::get_owner_image_path_and_tag(&state.db, kind, id, &self.kind, self.index)
-                .await?,
-        )
-    }
+type VerifiedSlot<'a> = (&'a ArtworkSlot, &'a (String, String));
 
+fn entity_batch<'a>(
+    staged: &'a [(&'a ArtworkSlot, images::StagedImage)],
+    verified: Vec<VerifiedSlot<'a>>,
+) -> Vec<images::StagedImportedImage<'a>> {
+    let mut batch = Vec::with_capacity(staged.len() + verified.len());
+    for (slot, previous) in verified {
+        batch.push(images::StagedImportedImage::Verified {
+            image_type: &slot.kind,
+            image_index: slot.index,
+            previous,
+        });
+    }
+    for (slot, image) in staged {
+        batch.push(images::StagedImportedImage::Downloaded {
+            previous: slot.previous.as_ref(),
+            image,
+        });
+    }
+    batch
+}
+
+impl ArtworkSlot {
     async fn stage(
         &self,
         state: &MigrationService,
@@ -437,7 +452,7 @@ impl ArtworkPlan {
     }
 
     pub(super) async fn import(
-        self,
+        &self,
         state: &MigrationService,
         source: &SourceEmby,
         server_id: &str,
@@ -448,13 +463,25 @@ impl ArtworkPlan {
             .rejected
             .then(|| AppError::BadGateway("Invalid or excessive artwork descriptors".into()));
         let mut staged = Vec::new();
+        let mut verified = Vec::new();
         for slot in &self.slots {
             if is_cancelled(&cancel_rx) {
                 break;
             }
-            let result = self
-                .download(state, source, server_id, slot, &mut cancel_rx)
-                .await;
+            if let Some(previous) = &slot.previous {
+                match self.cached(server_id, slot, previous, &mut cancel_rx).await {
+                    Ok(true) => {
+                        verified.push((slot, previous));
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            let result = self.download(state, source, slot, &mut cancel_rx).await;
             match result {
                 Ok(Some(image)) => staged.push((slot, image)),
                 Ok(None) => {}
@@ -465,41 +492,54 @@ impl ArtworkPlan {
         }
         // No database transaction spans a network or filesystem operation.
         // Finish every accepted write even if cancellation arrived during staging.
-        if !staged.is_empty() {
+        if !staged.is_empty() || !verified.is_empty() {
             let _guard = cache.locks.lock_owned(self.owner.key()).await;
-            self.publish(state, server_id, &staged).await?;
+            self.publish(state, server_id, &staged, verified).await?;
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    async fn cached(
+        &self,
+        server: &str,
+        slot: &ArtworkSlot,
+        (path, tag): &(String, String),
+        cancel: &mut ImportCancellation,
+    ) -> AppResult<bool> {
+        let proof = self.proof(server, slot, path, tag);
+        if !PROVENANCE.lock().await.contains(&proof) {
+            return Ok(false);
+        }
+        let owned = std::path::PathBuf::from(path);
+        let verify = mount_probe(Path::new(path), move || {
+            let bytes = read_regular_file(&owned, MAX_SOURCE_IMAGE_BYTES as u64)?;
+            Ok(emby_metadata::images::image_content_tag(&bytes))
+        });
+        // Missing or damaged entries and busy probes need fresh staging.
+        // A sibling version can be verifying this same blob concurrently.
+        use std::io::ErrorKind;
+        match until_cancelled(cancel, verify).await {
+            None => Ok(false),
+            Some(Ok(live)) => Ok(live == *tag),
+            Some(Err(error))
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Some(Err(error)) => Err(error.into()),
+        }
     }
 
     async fn download(
         &self,
         state: &MigrationService,
         source: &SourceEmby,
-        server_id: &str,
         slot: &ArtworkSlot,
         cancel: &mut ImportCancellation,
     ) -> AppResult<Option<images::StagedImage>> {
-        if let Some((path, tag)) = &slot.previous {
-            let proof = self.proof(server_id, slot, path, tag);
-            if PROVENANCE.lock().await.contains(&proof) {
-                let owned = std::path::PathBuf::from(path);
-                let verify = mount_probe(Path::new(path), move || {
-                    let bytes = read_regular_file(&owned, MAX_SOURCE_IMAGE_BYTES as u64)?;
-                    Ok(emby_metadata::images::image_content_tag(&bytes))
-                });
-                if until_cancelled(cancel, verify)
-                    .await
-                    .is_some_and(|r| r.is_ok_and(|live| live == *tag))
-                {
-                    self.owner.verify(state).await?;
-                    if slot.current(state, &self.owner).await? != slot.previous {
-                        return Err(stale_artwork());
-                    }
-                    return Ok(None);
-                }
-            }
-        }
         let download = source.image("Items", &self.source_id, &slot.kind, slot.index);
         let Some(response) = until_cancelled(cancel, download).await else {
             return Ok(None);
@@ -539,23 +579,37 @@ impl ArtworkPlan {
         digest.finalize().into()
     }
 
+    pub(super) async fn adopt_collection_lock(self, state: &MigrationService) -> AppResult<()> {
+        let ArtworkOwner::Collection(snapshot) = self.owner else {
+            return Err(AppError::MissingObject);
+        };
+        snapshot.adopt_lock(&state.db).await?;
+        Ok(())
+    }
+
     async fn publish(
         &self,
         state: &MigrationService,
         server: &str,
         staged: &[(&ArtworkSlot, images::StagedImage)],
+        verified: Vec<VerifiedSlot<'_>>,
     ) -> AppResult<()> {
         let (kind, id) = self.owner.key();
         let tx = emby_db::begin_tx(&state.db).await?;
         match &self.owner {
             ArtworkOwner::Entity(expected) => {
-                for (slot, image) in staged {
-                    images::publish_imported_image_tx(&tx, expected, slot.previous.as_ref(), image)
-                        .await?;
-                }
+                let batch = entity_batch(staged, verified);
+                images::publish_imported_images_tx(&tx, expected, &batch).await?;
             }
             ArtworkOwner::Collection(snapshot) => {
                 snapshot.lock_for_import(&tx).await?;
+                for (slot, previous) in verified {
+                    let live =
+                        images::get_owner_image_tx(&tx, kind, id, &slot.kind, slot.index).await?;
+                    if live.map(|row| (row.path, row.tag)).as_ref() != Some(previous) {
+                        return Err(stale_artwork());
+                    }
+                }
                 for (slot, image) in staged {
                     if images::lock_owner_image_tx(&tx, kind, id, image).await? != slot.previous {
                         return Err(stale_artwork());
@@ -672,6 +726,144 @@ mod tests {
         ));
     }
 
+    fn existing(version_id: i64) -> items::MigrationOutcome {
+        let mut write = items::MigrationWrite::preserved(version_id, 2);
+        write.preserved_locked_target = false;
+        write.artwork = items::MigrationArtwork::Import;
+        let post_bind_snapshot = ObservedScrapeIdentity {
+            version_id,
+            entity_id: 2,
+            normalized_provider_ids: vec![("tmdb".into(), "42".into())],
+            is_locked: false,
+            locked_fields: vec!["Name".into()],
+            scrape_state: None,
+            series_entity_id: None,
+            parent_provider_ids: None,
+            parent_index_number: None,
+            index_number: None,
+            index_number_end: None,
+        };
+        items::MigrationOutcome {
+            write,
+            post_bind_snapshot,
+        }
+    }
+
+    #[test]
+    fn existing_versions_share_one_lock_patch_and_keep_distinct_artwork_snapshots() -> AppResult<()>
+    {
+        let mut plans = LockPlans::default();
+        let mut hierarchy = HierarchyCoordinator::default();
+        let item = json!({"Type":"Movie", "LockedFields":["Images"],"ImageTags":{"Primary":"p"}});
+        for version in [11, 12] {
+            let owner = plans.prepare(&item, existing(version), &mut hierarchy, 1, None)?;
+            let Some(ArtworkOwner::Entity(snapshot)) = owner else {
+                return Err(stale_artwork());
+            };
+            assert_eq!(snapshot.version_id, version);
+        }
+        assert_eq!(plans.pending.len(), 1);
+        let plan = &plans.pending[&2];
+        assert_eq!(plan.observed.version_id, 11);
+        assert!(!plan.observed.matches_live(&existing(12).post_bind_snapshot));
+        assert_eq!(plan.patch().locked_fields, Some(json!(["Name", "Images"])));
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_lock_rejects_provider_lock_or_parent_drift() -> AppResult<()> {
+        let item = json!({"Type":"Movie","LockedFields":["Images"]});
+        let mut plans = LockPlans::default();
+        let mut hierarchy = HierarchyCoordinator::default();
+        assert!(
+            plans
+                .prepare(&item, existing(1), &mut hierarchy, 1, None)?
+                .is_none()
+        );
+        for (kind, library_id, season) in [
+            ("Video", 1, None),
+            ("Movie", 2, None),
+            ("Movie", 1, Some(3)),
+        ] {
+            assert!(matches!(
+                plans.prepare(
+                    &json!({"Type":kind}),
+                    existing(2),
+                    &mut hierarchy,
+                    library_id,
+                    season
+                ),
+                Err(AppError::Conflict(_))
+            ));
+        }
+        for change in 0..3 {
+            let mut sibling = existing(2);
+            let snapshot = &mut sibling.post_bind_snapshot;
+            match change {
+                0 => snapshot.normalized_provider_ids.clear(),
+                1 => snapshot.locked_fields.clear(),
+                _ => snapshot.parent_provider_ids = Some(vec![]),
+            }
+            assert!(matches!(
+                plans.prepare(&item, sibling, &mut hierarchy, 1, None),
+                Err(AppError::Conflict(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn entity_batch_keeps_cache_evidence_and_same_path_repair_distinct() -> AppResult<()> {
+        let slot = |kind: &str| ArtworkSlot {
+            kind: kind.into(),
+            index: 0,
+            source_tag: "src".into(),
+            previous: Some((format!("{kind}.jpg"), "tag".into())),
+        };
+        let cached = slot("Logo");
+        let repair = slot("Primary");
+        let previous = cached.previous.as_ref().ok_or(AppError::MissingObject)?;
+        let staged = [(
+            &repair,
+            images::StagedImage {
+                reused_blob: false,
+                image_type: repair.kind.clone(),
+                image_index: 0,
+                path: "Primary.jpg".into(),
+                tag: "tag".into(),
+                width: None,
+                height: None,
+                size: None,
+                format: "jpg".into(),
+            },
+        )];
+        let batch = entity_batch(&staged, vec![(&cached, previous)]);
+        assert!(matches!(
+            batch.as_slice(),
+            [images::StagedImportedImage::Verified { image_type: "Logo", previous: observed, .. },
+             images::StagedImportedImage::Downloaded { previous: Some(old), image }]
+                if *observed == previous && !image.reused_blob && old.0 == image.path && old.1 == image.tag
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_artwork_descriptors_are_unique_and_in_slot_order() {
+        assert_eq!(
+            image_descriptors(&json!({
+                "ImageTags":{"Primary":"p","Backdrop":"b","Logo":"l"},
+                "BackdropImageTags":["b","next"], "Chapters":[{},{"ImageTag":"c"}]
+            })),
+            [
+                ("Backdrop".into(), 0),
+                ("Backdrop".into(), 1),
+                ("Chapter".into(), 1),
+                ("Logo".into(), 0),
+                ("Primary".into(), 0)
+            ]
+        );
+    }
+
     #[test]
     fn preserved_attachment_cannot_adopt_owner_lock() -> AppResult<()> {
         let mut plans = LockPlans::default();
@@ -698,6 +890,8 @@ mod tests {
                 write,
                 post_bind_snapshot,
             },
+            &mut HierarchyCoordinator::default(),
+            1,
             None,
         )?;
         assert!(owner.is_none());

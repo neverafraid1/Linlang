@@ -574,7 +574,7 @@ async fn bounded_stream_pipeline_runs_workers_concurrently_and_drains_all_result
 
     let mut seen = Vec::new();
     for i in 0..100 {
-        pipeline.send(i).await;
+        assert!(pipeline.send(i).await.is_ok());
         while let Some(res) = pipeline.try_recv() {
             seen.push(res);
         }
@@ -696,7 +696,8 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
             identity: "tmdb-person-608".into(),
             id: Some(101),
             tag: Some("tag-608".into()),
-            completed: true,
+            profile_completed: true,
+            portrait: PortraitImportState::Persisted,
         },
     );
     assert_eq!(uncached_people(&items, &cache).len(), 1);
@@ -707,14 +708,21 @@ fn normalized_people_includes_cached_primary_image_tag_and_skips_completed_chunk
             identity: "tmdb-person-609".into(),
             id: Some(102),
             tag: None,
-            completed: false,
+            profile_completed: false,
+            portrait: PortraitImportState::NotDeclared,
         },
     );
     assert!(uncached_people(&items, &cache).contains_key("p2"));
     cache
         .get_mut("p2")
         .ok_or("missing fixture value")?
-        .completed = true;
+        .profile_completed = true;
+    assert!(uncached_people(&items, &cache).is_empty());
+    cache.get_mut("p2").ok_or("missing fixture value")?.portrait =
+        PortraitImportState::TransientFailure { attempts: 1 };
+    assert!(uncached_people(&items, &cache).contains_key("p2"));
+    cache.get_mut("p2").ok_or("missing fixture value")?.portrait =
+        PortraitImportState::PermanentFailure;
     assert!(uncached_people(&items, &cache).is_empty());
     assert!(uncached_people(&[json!({"Name": "NoPeople"})], &cache).is_empty());
 
@@ -950,7 +958,8 @@ fn protected_cast_requires_complete_local_identities() -> AppResult<()> {
             id: Some(7),
             identity: "local".into(),
             tag: None,
-            completed: true,
+            profile_completed: true,
+            portrait: PortraitImportState::NotDeclared,
         },
     );
     let (_, pins) = import_credits(

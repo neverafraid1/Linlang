@@ -79,6 +79,131 @@ fn progress_update<'s>(
     }
 }
 
+// Admission and deferred settlement share one lifetime across all clones
+// of the host service. The permit owner drains the slot before creating a
+// new job, so even a prolonged outage cannot evict a pending settlement.
+pub(crate) struct MigrationAdmission {
+    pub(super) permit: Arc<Semaphore>,
+    pending: Mutex<Option<Arc<PendingSettlement>>>,
+}
+
+impl Default for MigrationAdmission {
+    fn default() -> Self {
+        Self {
+            permit: Arc::new(Semaphore::new(1)),
+            pending: Mutex::new(None),
+        }
+    }
+}
+
+struct PendingSettlement {
+    job_id: Uuid,
+    progress: Option<MigrationProgress>,
+    failure: &'static str,
+}
+
+impl MigrationAdmission {
+    async fn reconcile<F, Fut>(&self, settle: F) -> AppResult<()>
+    where
+        F: FnOnce(Arc<PendingSettlement>) -> Fut,
+        Fut: Future<Output = AppResult<()>>,
+    {
+        let pending = self.pending.lock().await.clone();
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        let result = settle(pending).await;
+        if !matches!(&result, Err(error) if error.is_retryable_db_error()) {
+            *self.pending.lock().await = None;
+        }
+        result
+    }
+}
+
+impl MigrationService {
+    /// Called with the exclusive permit. Recovery has no cancellation
+    /// registration and never touches the active worker's channel.
+    pub(super) async fn recover_unowned(&self) -> AppResult<()> {
+        self.admission
+            .reconcile(|pending| async move {
+                let job_id = pending.job_id;
+                if let Some(progress) = &pending.progress {
+                    match publish_progress(self, job_id, progress).await {
+                        Ok(_) => return Ok(()),
+                        Err(error) if error.is_retryable_db_error() => return Err(error),
+                        Err(error) => {
+                            tracing::error!(%job_id, %error, "Cannot recover Emby import result");
+                            // Only the fallback is eligible for another attempt.
+                            *self.admission.pending.lock().await =
+                                Some(Arc::new(PendingSettlement {
+                                    job_id,
+                                    progress: None,
+                                    failure: pending.failure,
+                                }));
+                        }
+                    }
+                }
+                fail_job_and_broadcast(self, job_id, pending.failure).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub(super) async fn recover_if_idle(&self) -> AppResult<()> {
+        if self.admission.pending.lock().await.is_none() {
+            return Ok(());
+        }
+        let Ok(permit) = self.admission.permit.clone().try_acquire_owned() else {
+            return Ok(());
+        };
+        let state = self.clone();
+        self.jobs
+            .run_owned(async move {
+                let _permit = permit;
+                state.recover_unowned().await
+            })
+            .await
+    }
+}
+
+async fn retry_creation<F, Fut, T>(job_id: Uuid, mut create: F) -> emby_db::DbResult<T>
+where
+    F: FnMut(Uuid) -> Fut,
+    Fut: Future<Output = emby_db::DbResult<T>>,
+{
+    for _ in 0..2 {
+        match create(job_id).await {
+            Err(error) if error.is_retryable_db_error() => tokio::task::yield_now().await,
+            result => return result,
+        }
+    }
+    create(job_id).await
+}
+
+pub(super) async fn create_import_job(
+    state: &MigrationService,
+    job_id: Uuid,
+    scope: &str,
+    source_url: &str,
+) -> emby_db::DbResult<()> {
+    let result = retry_creation(job_id, |id| {
+        import_jobs::create_with_id(&state.db, id, scope, source_url)
+    })
+    .await;
+    match result {
+        Ok(row) if row.state == "Queued" => Ok(()),
+        Ok(_) => Err(emby_db::DbError::Conflict(
+            "Emby import job already started".into(),
+        )),
+        // A different owner of the UUID must never be marked failed.
+        Err(error @ emby_db::DbError::Conflict(_)) => Err(error),
+        Err(error) => {
+            record_failure(state, job_id, "无法确认导入任务创建结果", None).await;
+            Err(error)
+        }
+    }
+}
+
 // A lost COMMIT acknowledgement is not evidence of a failed transition.
 // Read back the job UUID before trying the guarded update again. Never
 // regenerate the summary, or retry a permanent failure.
@@ -208,30 +333,58 @@ pub(super) async fn settle_import_job(
             // A request already acknowledged by the registry still wins.
             let (receiver, registration) = cancellation;
             drop(registration);
+            let reason = *receiver.borrow();
             let mut progress = match outcome {
                 WorkerOutcome::Terminal(progress) => *progress,
-                WorkerOutcome::Fatal(reason) => {
-                    let mut progress = MigrationProgress::default();
-                    progress.fail(reason);
-                    progress
+                WorkerOutcome::Fatal(failure) if reason.is_none() => {
+                    record_failure(state, job_id, failure, None).await;
+                    return;
                 }
+                WorkerOutcome::Fatal(_) => MigrationProgress::default(),
                 WorkerOutcome::AlreadySettled => return,
             };
-            let reason = *receiver.borrow();
             if let Some(reason) = reason {
                 progress.cancel(reason);
             }
             if let Err(error) = publish_progress(state, job_id, &progress).await {
                 tracing::error!(%job_id,%error,"Cannot settle Emby import, recording failure");
-                fail_job_and_broadcast(state, job_id, "无法持久化导入结果，请检查数据库和服务日志")
-                    .await;
+                let retry = error.is_retryable_db_error().then_some(progress);
+                record_failure(
+                    state,
+                    job_id,
+                    "无法持久化导入结果，请检查数据库和服务日志",
+                    retry,
+                )
+                .await;
             }
         },
     )
     .await;
 }
 
-async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: &str) {
+async fn record_failure(
+    state: &MigrationService,
+    job_id: Uuid,
+    failure: &'static str,
+    progress: Option<MigrationProgress>,
+) {
+    if let Err(error) = fail_job_and_broadcast(state, job_id, failure).await {
+        tracing::error!(%job_id, %error, "Cannot mark Emby import job as failed");
+        if error.is_retryable_db_error() {
+            *state.admission.pending.lock().await = Some(Arc::new(PendingSettlement {
+                job_id,
+                progress,
+                failure,
+            }));
+        }
+    }
+}
+
+async fn fail_job_and_broadcast(
+    state: &MigrationService,
+    job_id: Uuid,
+    reason: &str,
+) -> emby_db::DbResult<()> {
     let reason = sanitized_display(reason, MAX_DETAIL_CHARS);
     let settled = terminal_transition(
         || import_jobs::mark_failed(&state.db, job_id, &reason),
@@ -246,14 +399,9 @@ async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: 
             })
         },
     )
-    .await;
-    match settled {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(update_error) => {
-            tracing::error!(%job_id, %update_error, "Cannot mark Emby import job as failed");
-            return;
-        }
+    .await?;
+    if !settled {
+        return Ok(());
     }
     state.broadcast_admin_ws(crate::runtime::WsMessage {
         message_type: "EmbyMigrationProgress".into(),
@@ -265,6 +413,7 @@ async fn fail_job_and_broadcast(state: &MigrationService, job_id: Uuid, reason: 
         }),
         message_id: Uuid::new_v4().to_string(),
     });
+    Ok(())
 }
 
 /// Tracks a library's reserved `1` placeholder slot in `MigrationProgress.total`
@@ -475,6 +624,85 @@ impl ProgressReporter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn creation_retries_the_same_uuid_only_for_transient_errors() {
+        use std::future::ready;
+        let id = Uuid::new_v4();
+        for (code, attempts) in [("40003", 2), ("08006", 2), ("23505", 1), ("08P01", 1)] {
+            let mut ids = Vec::new();
+            let result = retry_creation(id, |observed| {
+                ids.push(observed);
+                ready(if ids.len() == 1 {
+                    Err(emby_db::DbError::test_sqlstate(code))
+                } else {
+                    Ok(observed)
+                })
+            })
+            .await;
+            assert_eq!(ids, vec![id; attempts]);
+            assert_eq!(result.ok(), (attempts == 2).then_some(id));
+        }
+        let mut calls = 0;
+        let exhausted = retry_creation(id, |_| {
+            calls += 1;
+            ready(Err::<(), _>(emby_db::DbError::test_sqlstate("08006")))
+        })
+        .await;
+        assert!(exhausted.is_err());
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_the_intended_result_until_acknowledged() -> AppResult<()> {
+        let admission = MigrationAdmission::default();
+        let job_id = Uuid::new_v4();
+        *admission.pending.lock().await = Some(Arc::new(PendingSettlement {
+            job_id,
+            progress: Some(MigrationProgress {
+                done: true,
+                imported: 42,
+                ..Default::default()
+            }),
+            failure: "failed",
+        }));
+        let outage = admission
+            .reconcile(|pending| async move {
+                assert_eq!(pending.job_id, job_id);
+                Err(emby_db::DbError::test_sqlstate("08006").into())
+            })
+            .await;
+        assert!(outage.is_err());
+        assert!(admission.pending.lock().await.is_some());
+        admission
+            .reconcile(|pending| async move {
+                assert_eq!(pending.job_id, job_id);
+                assert_eq!(pending.progress.as_ref().map(|p| p.imported), Some(42));
+                Ok(())
+            })
+            .await?;
+        assert!(admission.pending.lock().await.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovery_skips_a_live_worker_and_keeps_its_cancellation_channel() -> AppResult<()> {
+        let state = crate::runtime::tests::test_state().migration_service(Default::default());
+        let _permit = state.try_begin_emby_migration()?;
+        let id = Uuid::new_v4();
+        let key = format!("import:{id}");
+        let (receiver, _registration) = state.jobs.register_job_cancellation(key.clone());
+        *state.admission.pending.lock().await = Some(Arc::new(PendingSettlement {
+            job_id: id,
+            progress: None,
+            failure: "failed",
+        }));
+        state.recover_if_idle().await?;
+        assert!(state.admission.pending.lock().await.is_some());
+        assert!(state.jobs.cancel_job(&key, CancelReason::UserRequested));
+        assert!(is_cancelled(&receiver));
+        Ok(())
+    }
 
     #[test]
     fn repeated_failures_wait_for_the_interval_but_phase_changes_and_terminal_states_flush() {

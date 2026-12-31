@@ -170,18 +170,18 @@ fn merge_source_user_item_states(
 
 /// Imports watched status, resume positions, play counts, and favorites
 /// (including favorite BoxSets) for one resolved user.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_user_data_for_user(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &mut ResolverContext<'_>,
     user: &ResolvedMigrationUser,
-    source_server_id: &str,
-    mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, i64>,
-    import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
+    let ImportContext {
+        state,
+        source,
+        source_server_id,
+        ..
+    } = resolver.context;
     let mut by_source_id: HashMap<String, SourceUserItemState> = HashMap::new();
 
     for kind in [
@@ -215,22 +215,9 @@ pub(super) async fn sync_user_data_for_user(
             return Ok(());
         }
         let descriptors: Vec<_> = chunk.iter().map(|item| item.media.clone()).collect();
-        let providers =
-            ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids);
-        let Some(()) = until_cancelled(cancel_rx, providers).await.transpose()? else {
+        let Some(resolved) = resolver.resolve(&descriptors, cancel_rx).await? else {
             return Ok(());
         };
-        let resolved = resolve_media_batch(
-            state,
-            source_server_id,
-            &descriptors,
-            mappings,
-            &import_cache.source_item_targets,
-            source_library_targets,
-            &import_cache.series_provider_ids,
-        )
-        .await?;
-
         for (item, maybe_ref) in chunk.iter().zip(resolved) {
             let Some(media_ref) = maybe_ref else {
                 stats.record_skipped(1);
@@ -352,20 +339,20 @@ async fn sync_favorite_collections(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn sync_single_playlist_for_user(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &mut ResolverContext<'_>,
     user: &ResolvedMigrationUser,
     pl: &SourcePlaylistSummary,
-    source_server_id: &str,
-    mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, i64>,
     replace_existing_playlists: bool,
-    import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<bool> {
+    let ImportContext {
+        state,
+        source,
+        source_server_id,
+        ..
+    } = resolver.context;
     if pl
         .media_type
         .as_deref()
@@ -404,30 +391,12 @@ async fn sync_single_playlist_for_user(
         stats.record_skipped(1);
         return Ok(true);
     }
-    let providers =
-        ensure_series_providers(source, &descriptors, &mut import_cache.series_provider_ids);
-    let Some(()) = until_cancelled(cancel_rx, providers).await.transpose()? else {
+    let Some((refs, unresolved)) = resolver
+        .container_refs(&descriptors, malformed_members, cancel_rx)
+        .await?
+    else {
         return Ok(false);
     };
-    let resolved = resolve_media_batch(
-        state,
-        source_server_id,
-        &descriptors,
-        mappings,
-        &import_cache.source_item_targets,
-        source_library_targets,
-        &import_cache.series_provider_ids,
-    )
-    .await?;
-
-    let mut refs = Vec::with_capacity(resolved.len());
-    let mut unresolved = malformed_members;
-    for maybe_ref in resolved {
-        match maybe_ref {
-            Some(r) => refs.push(r),
-            None => unresolved += 1,
-        }
-    }
 
     // Never overwrite an already-imported playlist if any playable member
     // failed to resolve (or had malformed DTOs) on a re-run.
@@ -483,20 +452,14 @@ async fn sync_single_playlist_for_user(
 /// Imports personal video playlists for one resolved user, preserving exact
 /// order and legitimate duplicates. Protects existing local playlists against
 /// accidental overwrite or incomplete source fetches.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playlists_for_user(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &mut ResolverContext<'_>,
     user: &ResolvedMigrationUser,
-    source_server_id: &str,
-    mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, i64>,
     replace_existing_playlists: bool,
-    import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
-    let query = source.user_playlists(&user.source_user_id);
+    let query = resolver.context.source.user_playlists(&user.source_user_id);
     let Some(source_playlists) = until_cancelled(cancel_rx, query).await.transpose()? else {
         return Ok(());
     };
@@ -506,15 +469,10 @@ pub(super) async fn sync_playlists_for_user(
             return Ok(());
         }
         match sync_single_playlist_for_user(
-            state,
-            source,
+            resolver,
             user,
             &pl,
-            source_server_id,
-            mappings,
-            source_library_targets,
             replace_existing_playlists,
-            import_cache,
             cancel_rx,
             stats,
         )
@@ -632,20 +590,61 @@ fn extract_episode_series_name_fallback(item_type: &str, item_name: &str) -> Opt
     None
 }
 
+/// Reporting rows lack a path and provider evidence. Only use a version
+/// imported in this job or one uniquely identified by a persisted marker.
+async fn playback_history_targets(
+    resolver: &ResolverContext<'_>,
+    rows: &[(SourcePlaybackHistoryRow, DateTime<Utc>)],
+) -> AppResult<HashMap<String, items::PlaybackHistoryItemMeta>> {
+    let db = &resolver.context.state.db;
+    let mut versions = HashMap::new();
+    let mut missing = Vec::new();
+    for (row, _) in rows {
+        if row.item_id.is_empty() {
+            continue;
+        }
+        if let Some(&id) = resolver.source_item_targets.get(&row.item_id) {
+            versions.insert(row.item_id.clone(), id);
+        } else {
+            missing.push(row.item_id.clone());
+        }
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    let markers =
+        items::version_candidates_by_emby_import(db, resolver.context.source_server_id, &missing)
+            .await?;
+    for (source_id, candidates) in markers {
+        if let [only] = candidates.as_slice() {
+            versions.insert(source_id, only.version_id);
+        }
+    }
+    let mut ids: Vec<_> = versions.values().copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let meta = items::playback_history_item_meta_by_versions(db, &ids).await?;
+    Ok(versions
+        .into_iter()
+        .filter_map(|(source, id)| meta.get(&id).map(|row| (source, row.clone())))
+        .collect())
+}
+
 /// Imports Playback Reporting history for one resolved user across non-overlapping
 /// closed date windows, using a duration-independent idempotency fingerprint.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn sync_playback_history_for_user(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &ResolverContext<'_>,
     user: &ResolvedMigrationUser,
-    source_server_id: &str,
     history_days: i32,
     source_tz_offset_minutes: Option<i32>,
-    import_cache: &MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     stats: &mut UserSyncProgress<'_>,
 ) -> AppResult<()> {
+    let ImportContext {
+        state,
+        source,
+        source_server_id,
+        ..
+    } = resolver.context;
     let now = Utc::now();
     let tz_mins = match source_tz_offset_minutes {
         Some(minutes) => minutes,
@@ -706,44 +705,7 @@ pub(super) async fn sync_playback_history_for_user(
                 .then_with(|| a.duration_secs.cmp(&b.duration_secs))
         });
 
-        // Resolve local media metadata for any source item IDs known via this job
-        // or previous `LinlangEmbyImport` markers.
-        let mut marker_lookup_ids: Vec<String> = valid_rows
-            .iter()
-            .filter(|(r, _)| !r.item_id.is_empty())
-            .map(|(r, _)| r.item_id.clone())
-            .filter(|id| !import_cache.source_item_targets.contains_key(id))
-            .collect();
-        marker_lookup_ids.sort();
-        marker_lookup_ids.dedup();
-        let marker_map = items::version_candidates_by_emby_import(
-            &state.db,
-            source_server_id,
-            &marker_lookup_ids,
-        )
-        .await?;
-
-        let mut version_ids_to_load: Vec<i64> = Vec::new();
-        let mut source_to_version: HashMap<String, i64> = HashMap::new();
-        for (r, _) in &valid_rows {
-            if r.item_id.is_empty() || source_to_version.contains_key(&r.item_id) {
-                continue;
-            }
-            if let Some(&vid) = import_cache.source_item_targets.get(&r.item_id) {
-                source_to_version.insert(r.item_id.clone(), vid);
-                version_ids_to_load.push(vid);
-            } else if let Some(cands) = marker_map.get(&r.item_id)
-                && cands.len() == 1
-            {
-                let vid = cands[0].version_id;
-                source_to_version.insert(r.item_id.clone(), vid);
-                version_ids_to_load.push(vid);
-            }
-        }
-        version_ids_to_load.sort_unstable();
-        version_ids_to_load.dedup();
-        let meta_map =
-            items::playback_history_item_meta_by_versions(&state.db, &version_ids_to_load).await?;
+        let targets = playback_history_targets(resolver, &valid_rows).await?;
 
         let mut occ_counter: HashMap<(String, String, String), usize> = HashMap::new();
         let mut entries = Vec::with_capacity(valid_rows.len());
@@ -761,9 +723,7 @@ pub(super) async fn sync_playback_history_for_user(
                 &row.time,
                 *occ,
             );
-            let local_meta = source_to_version
-                .get(&row.item_id)
-                .and_then(|vid| meta_map.get(vid));
+            let local_meta = targets.get(&row.item_id);
             let play_secs = row.duration_secs.max(0);
             let updated_at = started_at + ChronoDuration::seconds(i64::from(play_secs));
             let series_name = local_meta

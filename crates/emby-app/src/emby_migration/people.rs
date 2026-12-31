@@ -2,11 +2,44 @@ use super::*;
 use crate::image_store::remove_unreferenced_image_paths;
 use emby_db::repo::people as people_repo;
 
+const MAX_PORTRAIT_TRANSIENT_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortraitImportState {
+    NotDeclared,
+    Declared,
+    Persisted,
+    PermanentFailure,
+    TransientFailure { attempts: u8 },
+}
+
+impl PortraitImportState {
+    fn can_retry(self) -> bool {
+        matches!(
+            self,
+            Self::TransientFailure { attempts } if attempts < MAX_PORTRAIT_TRANSIENT_ATTEMPTS
+        )
+    }
+
+    fn failed(self, retryable: bool) -> Self {
+        if !retryable {
+            return Self::PermanentFailure;
+        }
+        let attempts = match self {
+            Self::TransientFailure { attempts } => attempts.saturating_add(1),
+            _ => 1,
+        };
+        Self::TransientFailure { attempts }
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct CachedPerson {
     pub(super) identity: String,
     pub(super) id: Option<i64>,
     pub(super) tag: Option<String>,
-    pub(super) completed: bool,
+    pub(super) profile_completed: bool,
+    pub(super) portrait: PortraitImportState,
 }
 
 pub(super) type PersonImportCache = HashMap<String, CachedPerson>;
@@ -24,7 +57,9 @@ pub(super) fn uncached_people<'a>(
             .flatten()
         {
             if let Some(id) = string_field(person, "Id")
-                && !cache.get(&id).is_some_and(|p| p.completed)
+                && cache
+                    .get(&id)
+                    .is_none_or(|p| !p.profile_completed || p.portrait.can_retry())
             {
                 missing.entry(id).or_insert(person);
             }
@@ -54,67 +89,278 @@ async fn person_image_exists(name: &str, path: &str) -> AppResult<bool> {
 
 async fn live_person(
     state: &MigrationService,
-    expected: &people_repo::PersonRow,
+    id: i64,
+    identity: &str,
 ) -> AppResult<people_repo::PersonRow> {
-    people_repo::get_by_id(&state.db, expected.id)
+    people_repo::get_by_id(&state.db, id)
         .await?
-        .filter(|row| row.identity_key == expected.identity_key)
+        .filter(|row| row.identity_key == identity)
         .ok_or_else(|| AppError::Conflict("Person changed during import".into()))
 }
 
-// Keep the observed NULL/empty-string distinctions through the conditional
-// update. Never copy an uncommitted candidate tag into a credit.
-async fn publish_portrait(
-    state: &MigrationService,
-    observed: &people_repo::PersonRow,
-    path: &str,
-    tag: &str,
-) -> AppResult<people_repo::PersonRow> {
-    Ok(people_repo::import_portrait(&state.db, observed, path, tag).await?)
+fn portrait_declaration(detail: &Value, id: i64) -> PortraitImportState {
+    let primary = detail.get("ImageTags").and_then(|tags| tags.get("Primary"));
+    let tag = detail.get("PrimaryImageTag");
+    if primary.is_none() && tag.is_none() {
+        return PortraitImportState::NotDeclared;
+    }
+    if [primary, tag]
+        .into_iter()
+        .flatten()
+        .any(|value| value.as_str().is_some_and(|tag| !tag.trim().is_empty()))
+    {
+        return PortraitImportState::Declared;
+    }
+    tracing::warn!(person = id, "Emby portrait has no valid image tag");
+    PortraitImportState::PermanentFailure
 }
 
-async fn portrait_candidate(
+fn portrait_retryable(error: &AppError) -> bool {
+    error.is_retryable_db_error()
+        || matches!(error, AppError::GatewayTimeout(_))
+        || (matches!(error, AppError::IoError(_))
+            && emby_core::outbound::transient_network_cause(error))
+}
+
+async fn download_portrait(
+    state: &MigrationService,
+    source: &SourceEmby,
+    source_id: &str,
+    cancel_rx: &mut ImportCancellation,
+) -> Result<Option<(String, String)>, ImageFetchError> {
+    let download = source.image_classified("Items", source_id, "Primary", 0);
+    let Some(result) = until_cancelled(cancel_rx, download).await else {
+        return Ok(None);
+    };
+    let image = result?.ok_or_else(|| AppError::NotFound("Missing person portrait".into()))?;
+    save_person_image(state, image)
+        .await
+        .map(Some)
+        .map_err(|error| ImageFetchError {
+            retryable: portrait_retryable(&error),
+            error,
+        })
+}
+
+fn persisted_portrait(row: &people_repo::PersonRow) -> PortraitImportState {
+    if row.image_path.is_some()
+        && row
+            .primary_image_tag
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    {
+        return PortraitImportState::Persisted;
+    }
+    tracing::warn!(
+        person = row.id,
+        "Person portrait changed or missing its tag"
+    );
+    PortraitImportState::PermanentFailure
+}
+
+async fn import_portrait(
     state: &MigrationService,
     source: &SourceEmby,
     source_id: &str,
     row: &mut people_repo::PersonRow,
-    has_primary_image: bool,
+    previous: PortraitImportState,
     cancel_rx: &mut ImportCancellation,
-) -> AppResult<Option<(String, String)>> {
+) -> AppResult<PortraitImportState> {
     if let Some(path) = row.image_path.as_deref() {
         let check = person_image_exists(&row.name, path);
         let Some(exists) = until_cancelled(cancel_rx, check).await else {
-            return Ok(None);
+            return Ok(previous);
         };
         if exists? {
-            return Ok(None);
+            return Ok(persisted_portrait(row));
         }
         let cleared = people_repo::clear_missing_import_image(&state.db, row, path).await?;
-        *row = live_person(state, row).await?;
+        *row = live_person(state, row.id, &row.identity_key).await?;
         if !cleared || row.image_path.is_some() {
-            return Ok(None);
+            return Ok(persisted_portrait(row));
         }
     }
-    if !has_primary_image {
-        return Ok(None);
+    if previous != PortraitImportState::Declared && !previous.can_retry() {
+        return Ok(previous);
     }
-    let download = source.image("Items", source_id, "Primary", 0);
-    // Stale Emby portrait routes can return 500. Keep the biography and
-    // canonical credits available and retry optional artwork on a later pass.
-    match until_cancelled(cancel_rx, download).await {
-        Some(Ok(Some(image))) => match save_person_image(state, image).await {
-            Ok(saved) => Ok(Some(saved)),
-            Err(error) => {
-                tracing::warn!(person = row.id, %error, "Cannot store imported person image");
-                Ok(None)
-            }
+    let (path, tag) = match download_portrait(state, source, source_id, cancel_rx).await {
+        Ok(Some(saved)) => saved,
+        Ok(None) => return Ok(previous),
+        Err(failure) => {
+            let outcome = previous.failed(failure.retryable);
+            tracing::warn!(
+                person = row.id, error = %failure.error, ?outcome, "Cannot import Emby portrait"
+            );
+            return Ok(outcome);
+        }
+    };
+    // Complete the conditional publication even on cancellation. Only the
+    // winning persisted snapshot can supply a tag for the credit.
+    let result = people_repo::import_portrait(&state.db, row, &path, &tag).await;
+    if !result
+        .as_ref()
+        .is_ok_and(|r| r.image_path.as_ref() == Some(&path))
+    {
+        remove_unreferenced_image_paths(&state.images, &[path]).await;
+    }
+    *row = result?;
+    Ok(persisted_portrait(row))
+}
+
+async fn refresh_profile(
+    state: &MigrationService,
+    row: &people_repo::PersonRow,
+    detail: &Value,
+    stub: &PersonStub,
+) -> AppResult<bool> {
+    let overview = string_field(detail, "Overview").or_else(|| row.overview.clone());
+    let external_urls = detail
+        .get("ExternalUrls")
+        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+        .unwrap_or(&row.external_urls);
+    let premiere_date = date_field(detail, "PremiereDate").or(row.premiere_date);
+    let production_locations = detail
+        .get("ProductionLocations")
+        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+        .unwrap_or(&row.production_locations);
+    // Keep the refresh schedule intact unless an outstanding claim needs
+    // superseding or the biography has changed.
+    if row.metadata_refreshed_at.is_some()
+        && row.metadata_refresh_attempted_at <= row.metadata_refreshed_at
+        && row.name == stub.name.trim()
+        && row.overview == overview
+        && &row.external_urls == external_urls
+        && row.premiere_date == premiere_date
+        && &row.production_locations == production_locations
+    {
+        return Ok(false);
+    }
+    people_repo::import_profile(
+        &state.db,
+        row,
+        people_repo::PersonMetadataRefresh {
+            name: &stub.name,
+            overview: overview.as_deref(),
+            provider_ids: &stub.provider_ids,
+            external_urls,
+            premiere_date,
+            production_locations,
+            image_url: None,
+            image_path: None,
+            primary_image_tag: None,
         },
-        Some(Err(error)) => {
-            tracing::debug!(person = row.id, %error, "Source person image unavailable");
-            Ok(None)
+    )
+    .await?;
+    Ok(true)
+}
+
+struct PersonTask {
+    source_id: String,
+    person: CachedPerson,
+    profile: Option<(PersonStub, Value, people_repo::PersonRow)>,
+}
+
+impl PersonTask {
+    async fn run(
+        &mut self,
+        state: &MigrationService,
+        source: &SourceEmby,
+        mut cancel_rx: ImportCancellation,
+    ) -> AppResult<()> {
+        if is_cancelled(&cancel_rx) {
+            return Ok(());
         }
-        _ => Ok(None),
+        let mut row = match self.profile.take() {
+            Some((stub, detail, row)) => {
+                let refreshed = refresh_profile(state, &row, &detail, &stub).await?;
+                self.person.profile_completed = true;
+                self.person.portrait = portrait_declaration(&detail, row.id);
+                if refreshed {
+                    live_person(state, row.id, &row.identity_key).await?
+                } else {
+                    row
+                }
+            }
+            None => {
+                // Reload only the local publication snapshot. Never upsert
+                // the stub or re-fetch a biography on a portrait retry.
+                let id = self.person.id.ok_or(AppError::MissingObject)?;
+                live_person(state, id, &self.person.identity).await?
+            }
+        };
+        let result = import_portrait(
+            state,
+            source,
+            &self.source_id,
+            &mut row,
+            self.person.portrait,
+            &mut cancel_rx,
+        )
+        .await;
+        self.person.tag = row.primary_image_tag.filter(|tag| !tag.is_empty());
+        self.person.portrait = result?;
+        Ok(())
     }
+}
+
+async fn run_person_tasks(
+    state: &MigrationService,
+    source: &SourceEmby,
+    tasks: Vec<PersonTask>,
+    cache: &mut PersonImportCache,
+    cancel_rx: &ImportCancellation,
+    first_error: &mut Option<AppError>,
+) {
+    let completed = futures_util::stream::iter(tasks.into_iter().map(|mut task| {
+        let cancel_rx = cancel_rx.clone();
+        async move {
+            let result = task.run(state, source, cancel_rx).await;
+            (task, result)
+        }
+    }))
+    .buffer_unordered(IMPORT_IMAGE_CONCURRENCY)
+    .collect::<Vec<_>>()
+    .await;
+    for (mut task, result) in completed {
+        if let Err(error) = result {
+            if task.person.profile_completed {
+                let declared = task.person.portrait == PortraitImportState::Declared
+                    || task.person.portrait.can_retry();
+                task.person.portrait = task
+                    .person
+                    .portrait
+                    .failed(declared && portrait_retryable(&error));
+            }
+            tracing::warn!(%error, "Emby import person sync failed");
+            first_error.get_or_insert(error);
+        }
+        cache.insert(task.source_id, task.person);
+    }
+}
+
+fn split_people<'a>(
+    source_people: HashMap<String, &'a Value>,
+    cache: &PersonImportCache,
+) -> (Vec<(String, &'a Value)>, Vec<PersonTask>) {
+    let mut profiles = Vec::new();
+    let mut portraits = Vec::new();
+    for (source_id, fallback) in source_people {
+        let Some(person) = cache
+            .get(&source_id)
+            .filter(|person| person.profile_completed)
+        else {
+            profiles.push((source_id, fallback));
+            continue;
+        };
+        if person.portrait.can_retry() {
+            portraits.push(PersonTask {
+                source_id,
+                person: person.clone(),
+                profile: None,
+            });
+        }
+    }
+    (profiles, portraits)
 }
 
 pub(super) async fn prepare_people(
@@ -126,7 +372,8 @@ pub(super) async fn prepare_people(
     cancel_rx: &mut ImportCancellation,
 ) -> AppResult<()> {
     let mut first_error = None;
-    let missing: Vec<_> = source_people.into_iter().collect();
+    let (missing, retries) = split_people(source_people, cache);
+    run_person_tasks(state, source, retries, cache, cancel_rx, &mut first_error).await;
     for batch in missing.chunks(PERSON_BATCH_SIZE) {
         let ids: Vec<_> = batch.iter().map(|(id, _)| id.as_str()).collect();
         // Do not silently turn a transient source error into permanently
@@ -177,134 +424,25 @@ pub(super) async fn prepare_people(
             .into_iter()
             .map(|row| (row.identity_key.clone(), row))
             .collect::<HashMap<_, _>>();
-        for ((source_id, _), stub) in staged.iter().zip(&stubs) {
-            let row = rows.get(&stub.identity_key);
-            cache.insert(
-                source_id.clone(),
-                CachedPerson {
+        let mut tasks = Vec::with_capacity(staged.len());
+        for ((source_id, detail), stub) in staged.into_iter().zip(stubs) {
+            let Some(row) = rows.get(&stub.identity_key) else {
+                first_error.get_or_insert(AppError::MissingObject);
+                continue;
+            };
+            tasks.push(PersonTask {
+                source_id,
+                person: CachedPerson {
                     identity: stub.identity_key.clone(),
-                    id: row.map(|r| r.id),
-                    tag: row
-                        .and_then(|r| r.primary_image_tag.clone())
-                        .filter(|tag| !tag.is_empty()),
-                    completed: false,
+                    id: Some(row.id),
+                    tag: row.primary_image_tag.clone().filter(|tag| !tag.is_empty()),
+                    profile_completed: false,
+                    portrait: PortraitImportState::NotDeclared,
                 },
-            );
+                profile: Some((stub, detail, row.clone())),
+            });
         }
-        let completed = futures_util::stream::iter(staged.into_iter().zip(stubs).map(
-            |((source_id, detail), stub)| {
-                let PersonStub {
-                    identity_key: identity,
-                    name,
-                    provider_ids,
-                    ..
-                } = stub;
-                let state = state.clone();
-                let source = source.clone();
-                let row = rows.get(&identity).cloned();
-                let mut cancel_rx = cancel_rx.clone();
-                async move {
-                    if is_cancelled(&cancel_rx) {
-                        return Ok((source_id, None, false));
-                    }
-                    let mut row = row.ok_or(AppError::MissingObject)?;
-                    let has_primary_image = detail
-                        .get("ImageTags")
-                        .and_then(|value| value.get("Primary"))
-                        .and_then(Value::as_str)
-                        .or_else(|| detail.get("PrimaryImageTag").and_then(Value::as_str))
-                        .is_some_and(|tag| !tag.is_empty());
-                    let overview =
-                        string_field(&detail, "Overview").or_else(|| row.overview.clone());
-                    let external_urls = detail
-                        .get("ExternalUrls")
-                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-                        .cloned()
-                        .unwrap_or_else(|| row.external_urls.clone());
-                    let premiere_date = date_field(&detail, "PremiereDate").or(row.premiere_date);
-                    let production_locations = detail
-                        .get("ProductionLocations")
-                        .filter(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-                        .cloned()
-                        .unwrap_or_else(|| row.production_locations.clone());
-                    // The batch upsert has already resolved and attached provider IDs.
-                    // A cold rerun must not restart the refresh schedule for each actor.
-                    // An outstanding refresh claim still needs to be superseded.
-                    let current = row.metadata_refreshed_at.is_some()
-                        && row.metadata_refresh_attempted_at <= row.metadata_refreshed_at
-                        && row.name == name.trim()
-                        && row.overview == overview
-                        && row.external_urls == external_urls
-                        && row.premiere_date == premiere_date
-                        && row.production_locations == production_locations;
-                    if !current {
-                        people_repo::import_profile(
-                            &state.db,
-                            &row,
-                            people_repo::PersonMetadataRefresh {
-                                name: &name,
-                                overview: overview.as_deref(),
-                                provider_ids: &provider_ids,
-                                external_urls: &external_urls,
-                                premiere_date,
-                                production_locations: &production_locations,
-                                image_url: None,
-                                image_path: None,
-                                primary_image_tag: None,
-                            },
-                        )
-                        .await?;
-                        row = live_person(&state, &row).await?;
-                    }
-                    let candidate = portrait_candidate(
-                        &state,
-                        &source,
-                        &source_id,
-                        &mut row,
-                        has_primary_image,
-                        &mut cancel_rx,
-                    )
-                    .await?;
-                    if is_cancelled(&cancel_rx) && candidate.is_none() {
-                        return Ok((source_id, None, false));
-                    }
-                    let committed = if let Some((path, tag)) = candidate {
-                        let result = publish_portrait(&state, &row, &path, &tag).await;
-                        if !result
-                            .as_ref()
-                            .is_ok_and(|r| r.image_path.as_ref() == Some(&path))
-                        {
-                            remove_unreferenced_image_paths(&state.images, &[path]).await;
-                        }
-                        result?
-                    } else {
-                        row
-                    };
-                    let final_tag = committed.primary_image_tag;
-                    let complete = !has_primary_image
-                        || (committed.image_path.is_some()
-                            && final_tag.as_ref().is_some_and(|t| !t.is_empty()));
-                    Ok::<_, AppError>((source_id, final_tag, complete))
-                }
-            },
-        ))
-        .buffer_unordered(IMPORT_IMAGE_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-        for result in completed {
-            match result {
-                Ok((source_id, final_tag, complete)) => {
-                    if let Some(person) = cache.get_mut(&source_id) {
-                        person.tag = final_tag.filter(|t| !t.is_empty());
-                        person.completed = complete;
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "Emby import person sync failed");
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
+        run_person_tasks(state, source, tasks, cache, cancel_rx, &mut first_error).await;
     }
     first_error.map_or(Ok(()), Err)
 }
@@ -445,4 +583,65 @@ pub(super) async fn save_person_image(
     )
     .await?;
     Ok((stored.path.to_string_lossy().into_owned(), stored.tag))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_failures_only_schedule_remaining_portrait_work() {
+        let item = json!({"People":[{"Id":"p","Name":"Person"}]});
+        let declared = portrait_declaration(&json!({"ImageTags":{"Primary":"tag"}}), 7);
+        let mut person = CachedPerson {
+            identity: "identity".into(),
+            id: Some(7),
+            tag: None,
+            profile_completed: true,
+            portrait: declared,
+        };
+        for attempts in 1..=MAX_PORTRAIT_TRANSIENT_ATTEMPTS {
+            person.portrait = person.portrait.failed(true);
+            assert_eq!(
+                person.portrait,
+                PortraitImportState::TransientFailure { attempts }
+            );
+            let cache = HashMap::from([("p".into(), person.clone())]);
+            let (profiles, retries) = split_people(uncached_people([&item], &cache), &cache);
+            assert!(profiles.is_empty());
+            assert_eq!(
+                retries.len(),
+                usize::from(attempts < MAX_PORTRAIT_TRANSIENT_ATTEMPTS)
+            );
+            assert!(retries.iter().all(|task| task.profile.is_none()));
+        }
+        for outcome in [
+            PortraitImportState::Persisted,
+            portrait_declaration(&json!({}), 7),
+            portrait_declaration(&json!({"PrimaryImageTag":" "}), 7),
+            declared.failed(false),
+        ] {
+            person.portrait = outcome;
+            let cache = HashMap::from([("p".into(), person.clone())]);
+            assert!(uncached_people([&item], &cache).is_empty());
+        }
+        assert_eq!(uncached_people([&item], &PersonImportCache::new()).len(), 1);
+    }
+
+    #[test]
+    fn corrupt_portraits_and_permanent_io_failures_are_not_transient() {
+        use std::io::ErrorKind;
+        assert!(!portrait_retryable(&AppError::ValidationError(
+            "corrupt".into()
+        )));
+        assert!(!portrait_retryable(&AppError::IoError(
+            ErrorKind::PermissionDenied.into()
+        )));
+        assert!(portrait_retryable(&AppError::IoError(
+            ErrorKind::TimedOut.into()
+        )));
+        assert!(portrait_retryable(&AppError::GatewayTimeout(
+            "timeout".into()
+        )));
+    }
 }

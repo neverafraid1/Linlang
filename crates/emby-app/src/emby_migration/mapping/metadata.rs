@@ -1,4 +1,5 @@
 use super::*;
+use emby_library::source::{SourceChange, source_type_switched};
 
 fn build_item_extra_data(source_item: &Value, source_server_id: &str) -> Map<String, Value> {
     let mut extra_data = Map::new();
@@ -186,7 +187,18 @@ pub(super) fn import_span(
     Ok((start, end, clear))
 }
 
+fn strm_change(
+    old: Option<&str>,
+    target: &str,
+    size: Option<i64>,
+    streams: &Value,
+    extra: &Value,
+) -> SourceChange {
+    SourceChange::for_strm_existing(old, target, size, streams, source_type_switched(extra))
+}
+
 pub(in crate::emby_migration) struct MetadataTarget<'a> {
+    pub(in crate::emby_migration) strm_target: Option<String>,
     pub(in crate::emby_migration) physical: Option<&'a items::MigrationTargetRow>,
     pub(in crate::emby_migration) library_id: i64,
     pub(in crate::emby_migration) observed: ObservedScrapeIdentity,
@@ -258,8 +270,17 @@ pub(in crate::emby_migration) async fn import_source_item(
             ));
         }
     }
+    let strm = target
+        .strm_target
+        .as_deref()
+        .map(|target| items::MigrationStrm {
+            target,
+            replace_content: |old, target, size, streams, extra| {
+                strm_change(old, target, size, streams, extra) == SourceChange::Replaced
+            },
+        });
     update
-        .apply_imported_checked(
+        .apply_imported_with_strm(
             &state.db,
             items::MigrationMetadata {
                 observed,
@@ -269,6 +290,7 @@ pub(in crate::emby_migration) async fn import_source_item(
                 media: media.as_ref(),
                 chapters: chapters.as_ref(),
             },
+            strm,
         )
         .await
         .map_err(Into::into)
@@ -277,6 +299,37 @@ pub(in crate::emby_migration) async fn import_source_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strm_refresh_distinguishes_rotation_replacement_and_source_switch() {
+        let old = "https://cdn.test/movie?token=old";
+        let rotated = "https://cdn.test/movie?token=new";
+        let streams = json!([{"Type":"Video"}]);
+        for (target, expected) in [
+            (old, SourceChange::Unchanged),
+            (rotated, SourceChange::Updated),
+            ("https://cdn.test/movie?edition=2", SourceChange::Replaced),
+        ] {
+            assert_eq!(
+                strm_change(Some(old), target, None, &streams, &json!({})),
+                expected
+            );
+        }
+        assert_eq!(
+            strm_change(None, old, None, &streams, &json!({})),
+            SourceChange::Replaced
+        );
+        assert_eq!(
+            strm_change(
+                Some(old),
+                old,
+                None,
+                &json!([]),
+                &json!({"SourceTypeSwitched":true})
+            ),
+            SourceChange::Replaced
+        );
+    }
 
     #[test]
     fn episode_edits_distinguish_clear_absent_invalid_and_protected() -> AppResult<()> {

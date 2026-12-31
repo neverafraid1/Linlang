@@ -162,10 +162,10 @@ fn deduplicate_imports(
         }
         existing.play_duration_secs = existing.play_duration_secs.max(entry.play_duration_secs);
         existing.updated_at = existing.updated_at.max(entry.updated_at);
-        existing.item_id = existing.item_id.or(entry.item_id);
-        existing.entity_id = existing.entity_id.or(entry.entity_id);
-        existing.series_id = existing.series_id.or(entry.series_id);
-        if existing.series_name.is_none() {
+        existing.item_id = entry.item_id.or(existing.item_id);
+        existing.entity_id = entry.entity_id.or(existing.entity_id);
+        existing.series_id = entry.series_id.or(existing.series_id);
+        if entry.series_name.is_some() {
             existing.series_name.clone_from(&entry.series_name);
         }
     }
@@ -210,10 +210,10 @@ pub async fn insert_imported_activities_batch(
                WHERE p.source_import_key = inc.source_import_key AND p.user_id = inc.user_id
                  AND p.play_duration_secs >= inc.play_duration_secs
                  AND p.updated_at >= inc.updated_at
-                 AND (p.item_id IS NOT NULL OR inc.item_id IS NULL)
-                 AND (p.entity_id IS NOT NULL OR inc.entity_id IS NULL)
-                 AND (p.series_id IS NOT NULL OR inc.series_id IS NULL)
-                 AND (p.series_name IS NOT NULL OR inc.series_name IS NULL)
+                 AND (inc.item_id IS NULL OR p.item_id = inc.item_id)
+                 AND (inc.entity_id IS NULL OR p.entity_id = inc.entity_id)
+                 AND (inc.series_id IS NULL OR p.series_id = inc.series_id)
+                 AND (inc.series_name IS NULL OR p.series_name = inc.series_name)
            ) AS unchanged
            FROM jsonb_to_recordset($1::jsonb) AS inc(
                source_import_key text, started_at timestamptz, updated_at timestamptz,
@@ -238,10 +238,10 @@ pub async fn insert_imported_activities_batch(
            DO UPDATE SET
                play_duration_secs = GREATEST(playback_activity.play_duration_secs, EXCLUDED.play_duration_secs),
                updated_at = GREATEST(playback_activity.updated_at, EXCLUDED.updated_at),
-               item_id = COALESCE(playback_activity.item_id, EXCLUDED.item_id),
-               entity_id = COALESCE(playback_activity.entity_id, EXCLUDED.entity_id),
-               series_id = COALESCE(playback_activity.series_id, EXCLUDED.series_id),
-               series_name = COALESCE(playback_activity.series_name, EXCLUDED.series_name)
+               item_id = COALESCE(EXCLUDED.item_id, playback_activity.item_id),
+               entity_id = COALESCE(EXCLUDED.entity_id, playback_activity.entity_id),
+               series_id = COALESCE(EXCLUDED.series_id, playback_activity.series_id),
+               series_name = COALESCE(EXCLUDED.series_name, playback_activity.series_name)
            WHERE playback_activity.user_id = EXCLUDED.user_id
            RETURNING OLD.id IS NULL AS inserted
            )

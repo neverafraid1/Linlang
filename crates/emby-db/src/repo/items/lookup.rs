@@ -761,9 +761,9 @@ async fn keyed_candidates(
     Ok(map)
 }
 
-/// Resolves source Emby item IDs previously imported from `source_server_id`
-/// using `media_entities.extra_data->'LinlangEmbyImport'`.
-pub async fn version_candidates_by_emby_import(
+/// A shared entity marker cannot distinguish siblings. Return all its versions
+/// so a caller can use a physical path or decline an ambiguous association.
+pub async fn entity_versions_by_emby_import(
     pool: &PgPool,
     source_server_id: &str,
     source_item_ids: &[String],
@@ -775,19 +775,74 @@ pub async fn version_candidates_by_emby_import(
     let server = Expr::cust("media_entities.extra_data->'LinlangEmbyImport'->>'ServerId'");
     keyed_candidates(
         &orm_db(pool),
-        Query::select()
+        versions()
             .expr_as(source.clone(), "lookup_key")
-            .expr_as(Expr::col(EntCol::PrimaryVersionId), "version_id")
-            .column(EntCol::LibraryId)
-            .from_as(Catalog::Table, MediaEntities)
+            .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
+            .column((MediaVersions, VerCol::LibraryId))
             .and_where(EntCol::PrimaryVersionId.is_not_null())
             .and_where(server.clone().is_not_null())
             .and_where(server.eq(source_server_id))
             .and_where(source.eq(PgFunc::any(source_item_ids.to_vec())))
-            .order_by(EntCol::DateCreated, Order::Asc)
-            .order_by(EntCol::Id, Order::Asc),
+            .order_by((MediaEntities, EntCol::DateCreated), Order::Asc)
+            .order_by((MediaVersions, VerCol::Id), Order::Asc),
     )
     .await
+}
+
+#[derive(Default)]
+pub struct EmbyImportMarkers {
+    pub physical: HashMap<String, Vec<MigrationMediaCandidate>>,
+    pub legacy: HashMap<String, Vec<MigrationMediaCandidate>>,
+}
+
+pub async fn emby_import_markers(
+    pool: &PgPool,
+    server_id: &str,
+    ids: &[String],
+) -> DbResult<EmbyImportMarkers> {
+    if ids.is_empty() {
+        return Ok(EmbyImportMarkers::default());
+    }
+    // arch-guard: allow-raw-sql(PostgreSQL nested JSONB text extraction mirrors the entity marker)
+    let source = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ItemId'");
+    // arch-guard: allow-raw-sql(Keep the JSONB server key literal for the marker predicate)
+    let server = Expr::cust("media_versions.extra_data->'LinlangEmbyImport'->>'ServerId'");
+    let physical = keyed_candidates(
+        &orm_db(pool),
+        versions()
+            .expr_as(source.clone(), "lookup_key")
+            .expr_as(Expr::col((MediaVersions, VerCol::Id)), "version_id")
+            .column((MediaVersions, VerCol::LibraryId))
+            .and_where(VerCol::IsSynthetic.eq(false))
+            .and_where(server.eq(server_id))
+            .and_where(source.eq(PgFunc::any(ids.to_vec())))
+            .order_by((MediaVersions, VerCol::Id), Order::Asc),
+    )
+    .await?;
+    let missing: Vec<_> = ids
+        .iter()
+        .filter(|id| !physical.contains_key(*id))
+        .cloned()
+        .collect();
+    let legacy = entity_versions_by_emby_import(pool, server_id, &missing).await?;
+    Ok(EmbyImportMarkers { physical, legacy })
+}
+
+/// Marker-only consumers (playback history) have no path to disambiguate
+/// legacy siblings. Never substitute the entity's primary version.
+pub async fn version_candidates_by_emby_import(
+    pool: &PgPool,
+    source_server_id: &str,
+    source_item_ids: &[String],
+) -> DbResult<HashMap<String, Vec<MigrationMediaCandidate>>> {
+    let mut markers = emby_import_markers(pool, source_server_id, source_item_ids).await?;
+    markers.physical.extend(
+        markers
+            .legacy
+            .into_iter()
+            .filter(|(_, rows)| rows.len() == 1),
+    );
+    Ok(markers.physical)
 }
 
 /// Resolves remapped physical file paths to candidate versions with their

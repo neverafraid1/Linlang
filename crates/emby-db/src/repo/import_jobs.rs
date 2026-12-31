@@ -137,6 +137,22 @@ impl ProgressUpdate<'_> {
     }
 }
 
+fn verify_creation(
+    stored_scope: &str,
+    stored_url: &str,
+    scope: &str,
+    source_url: &str,
+) -> DbResult<()> {
+    if stored_scope != scope || stored_url != source_url {
+        return Err(crate::DbError::Conflict(
+            "Emby import job ID already belongs to another request".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A retry after a lost acknowledgement must never reset a running or
+/// terminal row. A separate read also sees a concurrent INSERT that won.
 pub async fn create_with_id(
     pool: &PgPool,
     id: Uuid,
@@ -151,10 +167,18 @@ pub async fn create_with_id(
         message: Set("等待后台任务启动".to_owned()),
         ..Default::default()
     })
-    .exec_with_returning(&db)
+    .on_conflict(OnConflict::column(JobCol::Id).do_nothing().to_owned())
+    .exec_with_returning_many(&db)
     .await
     .map_err(orm_err)?;
-    Ok(inserted.into())
+    if let Some(row) = inserted.into_iter().next() {
+        return Ok(row.into());
+    }
+    let row = get(pool, id)
+        .await?
+        .ok_or_else(|| crate::DbError::Conflict("Emby import job disappeared".into()))?;
+    verify_creation(&row.scope, &row.source_url, scope, source_url)?;
+    Ok(row)
 }
 
 pub async fn mark_running(pool: &PgPool, id: Uuid) -> DbResult<bool> {
@@ -490,4 +514,21 @@ pub async fn delete_finished(pool: &PgPool, job_id: Uuid) -> DbResult<bool> {
         .await
         .map_err(orm_err)?;
     Ok(res.rows_affected > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_reconciliation_requires_both_scope_and_source() {
+        let url = "https://source.example/";
+        assert!(verify_creation("Users", url, "Users", url).is_ok());
+        for (scope, source) in [("Libraries", url), ("Users", "https://elsewhere.example/")] {
+            assert!(matches!(
+                verify_creation("Users", url, scope, source),
+                Err(crate::DbError::Conflict(_))
+            ));
+        }
+    }
 }

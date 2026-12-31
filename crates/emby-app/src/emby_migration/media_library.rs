@@ -51,30 +51,117 @@ struct MediaTarget<'a> {
 }
 
 #[derive(Default)]
-struct PageTargets {
+pub(super) struct PageTargets {
     existing_by_path: HashMap<String, (ExistingPhysicalTarget, ObservedScrapeIdentity)>,
+    by_season: HashMap<(i64, i64), Vec<String>>,
     locked_hierarchy: HashMap<i64, i64>,
     incompatible_paths: HashSet<String>,
 }
 
 impl PageTargets {
-    // Carry forward only the parent coordinate changed by our own commit.
-    // Provider bindings, lock state and every other observation remain pinned.
-    fn record_number(&mut self, change: items::SeasonNumber) {
-        for (row, observed) in self.existing_by_path.values_mut() {
-            if row.season_id == Some(change.season_id) && row.series_id == Some(change.series_id) {
-                observed.parent_index_number = Some(change.number);
+    pub(super) fn insert(
+        &mut self,
+        row: ExistingPhysicalTarget,
+        observed: ObservedScrapeIdentity,
+    ) -> AppResult<()> {
+        if !row.physical {
+            self.incompatible_paths.insert(row.path);
+            return Ok(());
+        }
+        let std::collections::hash_map::Entry::Vacant(entry) =
+            self.existing_by_path.entry(row.path.clone())
+        else {
+            return Err(AppError::Conflict("Ambiguous physical import path".into()));
+        };
+        if let (Some(series), Some(season)) = (row.series_id, row.season_id) {
+            self.by_season
+                .entry((series, season))
+                .or_default()
+                .push(row.path.clone());
+        }
+        entry.insert((row, observed));
+        Ok(())
+    }
+
+    pub(super) fn for_season_children(
+        &mut self,
+        change: items::SeasonNumber,
+        mut visit: impl FnMut(&mut ObservedScrapeIdentity),
+    ) {
+        if let Some(paths) = self.by_season.get(&(change.series_id, change.season_id)) {
+            for path in paths {
+                if let Some((_, observed)) = self.existing_by_path.get_mut(path) {
+                    visit(observed);
+                }
             }
         }
     }
 }
 
+enum ItemCommitOutcome {
+    Skipped,
+    Committed(Box<CommittedItem>),
+}
+
+struct CommittedItem {
+    outcome: items::MigrationOutcome,
+    transition: Option<HierarchyTransition>,
+    existing_parent: Option<ExistingHierarchy>,
+    inserted: Option<(ExistingPhysicalTarget, Option<EpisodeHierarchy>)>,
+}
+
+impl CommittedItem {
+    fn physical(
+        outcome: items::MigrationOutcome,
+        existing_parent: Option<ExistingHierarchy>,
+        inserted: Option<(ExistingPhysicalTarget, Option<EpisodeHierarchy>)>,
+    ) -> ItemCommitOutcome {
+        ItemCommitOutcome::Committed(Box::new(Self {
+            transition: outcome
+                .write
+                .numbered_season
+                .map(HierarchyTransition::Numbered),
+            outcome,
+            existing_parent,
+            inserted,
+        }))
+    }
+
+    fn register(
+        self,
+        context: &mut LibraryImportContext,
+        targets: &mut PageTargets,
+        locks: &mut LockPlans,
+        pending: &mut PendingHierarchy,
+        info: &MediaItemInfo,
+    ) -> AppResult<items::MigrationOutcome> {
+        if let Some((row, parent)) = self.inserted {
+            pending.publish(&mut context.hierarchy);
+            if let Some(parent) = parent {
+                parent.publish(context);
+            }
+            targets.insert(row, self.outcome.post_bind_snapshot.clone())?;
+        } else if let Some((existing, observed)) = info
+            .path
+            .as_ref()
+            .and_then(|path| targets.existing_by_path.get_mut(path))
+            && existing.id == self.outcome.write.version_id
+        {
+            existing.entity_id = self.outcome.write.entity_id;
+            *observed = self.outcome.post_bind_snapshot.clone();
+        }
+        if let Some(parent) = self.existing_parent {
+            parent.publish(context);
+        }
+        if let Some(change) = self.transition {
+            context.hierarchy.apply(change, locks, targets);
+        }
+        Ok(self.outcome)
+    }
+}
+
 impl MediaTarget<'_> {
-    async fn page_targets(
-        &self,
-        page: &PrefetchedSourcePage,
-        hierarchy: bool,
-    ) -> AppResult<PageTargets> {
+    async fn page_targets(&self, page: &SourcePage, hierarchy: bool) -> AppResult<PageTargets> {
         let db = &self.state.db;
         if hierarchy {
             // Resolve locks for all materialized folders, regardless of how
@@ -96,118 +183,147 @@ impl MediaTarget<'_> {
             .map(|path| remap_path(&path, self.mappings))
             .collect();
         let rows = items::migration_targets_by_paths(db, self.library_id, &paths).await?;
-        let mut incompatible_paths = HashSet::new();
-        let mut existing_by_path = HashMap::with_capacity(rows.len());
+        let mut targets = PageTargets::default();
         for (target, observed) in rows {
-            if !target.physical {
-                incompatible_paths.insert(target.path);
-            } else if existing_by_path
-                .insert(target.path.clone(), (target, observed))
-                .is_some()
-            {
-                return Err(AppError::Conflict("Ambiguous physical import path".into()));
-            }
+            targets.insert(target, observed)?;
         }
-        Ok(PageTargets {
-            existing_by_path,
-            incompatible_paths,
-            ..Default::default()
-        })
+        Ok(targets)
     }
 
-    async fn import_item(
+    async fn commit_folder(
+        &self,
+        item: &Value,
+        info: &MediaItemInfo,
+        targets: &PageTargets,
+        people: &PersonImportCache,
+    ) -> AppResult<ItemCommitOutcome> {
+        let Some(id) = hierarchy_target(item, &self.context) else {
+            return Ok(ItemCommitOutcome::Skipped);
+        };
+        let row = migration_owner(self.state, id).await?;
+        if row.library_id != self.library_id || row.r#type != info.item_type {
+            return Err(AppError::Conflict("Hierarchy owner changed".into()));
+        }
+        let observed = match self.context.hierarchy.folder(id) {
+            Some(snapshot) => snapshot.clone(),
+            None => ObservedScrapeIdentity::from_row(&row)?,
+        };
+        let outcome = if targets.locked_hierarchy.contains_key(&id) || observed.is_locked {
+            items::MigrationOutcome {
+                write: items::MigrationWrite::preserved(id, row.entity_id),
+                post_bind_snapshot: observed.clone(),
+            }
+        } else {
+            let target = MetadataTarget {
+                library_id: self.library_id,
+                physical: None,
+                strm_target: None,
+                observed: observed.clone(),
+                number: None,
+            };
+            import_source_item(
+                self.state,
+                item,
+                target,
+                self.mappings,
+                self.source_server_id,
+                people,
+            )
+            .await?
+        };
+        let transition = if info.item_type == "Series" {
+            HierarchyTransition::series(&observed, &outcome.post_bind_snapshot)
+        } else {
+            None
+        };
+        Ok(ItemCommitOutcome::Committed(Box::new(CommittedItem {
+            outcome,
+            transition,
+            existing_parent: None,
+            inserted: None,
+        })))
+    }
+
+    async fn commit_physical(
         &mut self,
         item: &Value,
         info: &MediaItemInfo,
-        hierarchy: bool,
-        targets: &mut PageTargets,
+        targets: &PageTargets,
         people: &PersonImportCache,
         pending: &mut PendingHierarchy,
-    ) -> AppResult<Option<(items::MigrationOutcome, Option<i64>)>> {
-        let mut existing_episode = None;
-        let mut prior_series_entity_id = None;
-        let target = if hierarchy {
-            let Some(id) = hierarchy_target(item, &self.context) else {
-                return Ok(None);
-            };
-            let row = migration_owner(self.state, id).await?;
-            if row.library_id != self.library_id || row.r#type != info.item_type {
-                return Err(AppError::Conflict("Hierarchy owner changed".into()));
-            }
-            let observed = match self.context.committed_folders.get(&id) {
-                Some(snapshot) => snapshot.clone(),
-                None => ObservedScrapeIdentity::from_row(&row)?,
-            };
-            if info.item_type == "Series" {
-                prior_series_entity_id = Some(observed.entity_id);
-            }
-            if targets.locked_hierarchy.contains_key(&id) || observed.is_locked {
-                return Ok(Some((
-                    items::MigrationOutcome {
-                        write: items::MigrationWrite::preserved(id, row.entity_id),
-                        post_bind_snapshot: observed,
-                    },
-                    prior_series_entity_id,
-                )));
-            }
-            MetadataTarget {
-                library_id: self.library_id,
-                physical: None,
-                observed,
-                number: None,
-            }
+    ) -> AppResult<ItemCommitOutcome> {
+        let Some(path) = info.path.as_deref() else {
+            return Ok(ItemCommitOutcome::Skipped);
+        };
+        let file = Path::new(path);
+        if !matches!(info.item_type.as_str(), "Movie" | "Episode" | "Video")
+            || targets.incompatible_paths.contains(path)
+            || !path_is_within_roots(file, &self.allowed_roots)
+        {
+            return Err(AppError::ValidationError(
+                "Invalid physical import target".into(),
+            ));
+        }
+        let probe = probe_media_file(file, &self.allowed_roots);
+        if until_cancelled(&mut self.cancel_rx, probe)
+            .await
+            .transpose()?
+            != Some(true)
+        {
+            return Ok(ItemCommitOutcome::Skipped);
+        }
+        let Some((existing, observed)) = targets.existing_by_path.get(path) else {
+            let (row, outcome, parent) = import_new_physical_item(
+                PhysicalImport {
+                    state: self.state,
+                    library_id: self.library_id,
+                    allowed_roots: &self.allowed_roots,
+                    mappings: self.mappings,
+                    source_server_id: self.source_server_id,
+                    people,
+                },
+                item,
+                path,
+                &mut self.context,
+                pending,
+                &mut self.cancel_rx,
+            )
+            .await?;
+            return Ok(CommittedItem::physical(outcome, None, Some((row, parent))));
+        };
+        if info.item_type != existing.item_type {
+            return Err(AppError::Conflict(
+                "Incompatible physical import target".into(),
+            ));
+        }
+        let root = emby_library::mount::containing_library_root(&self.allowed_roots, file)
+            .ok_or_else(|| AppError::ValidationError("File outside library".into()))?;
+        let read = resolve_strm_target_if_applicable(root, file);
+        let Some(strm_target) = until_cancelled(&mut self.cancel_rx, read)
+            .await
+            .transpose()?
+        else {
+            return Ok(ItemCommitOutcome::Skipped);
+        };
+        let parent = if existing.item_type == "Episode" {
+            plan_episode_hierarchy(
+                &self.state.db,
+                self.library_id,
+                self.source_server_id,
+                item,
+                existing,
+                &self.context,
+            )
+            .await?
         } else {
-            let Some(path) = info.path.as_deref() else {
-                return Ok(None);
-            };
-            if !matches!(info.item_type.as_str(), "Movie" | "Episode" | "Video")
-                || targets.incompatible_paths.contains(path)
-                || !path_is_within_roots(Path::new(path), &self.allowed_roots)
-            {
-                return Err(AppError::ValidationError(
-                    "Invalid physical import target".into(),
-                ));
-            }
-            let probe = probe_media_file(Path::new(path), &self.allowed_roots);
-            let Some(present) = until_cancelled(&mut self.cancel_rx, probe)
-                .await
-                .transpose()?
-            else {
-                return Ok(None);
-            };
-            if !present {
-                return Ok(None);
-            }
-            let Some((existing, observed)) = targets.existing_by_path.get(path) else {
-                return self
-                    .import_new(item, path, &mut targets.existing_by_path, people, pending)
-                    .await
-                    .map(|opt| opt.map(|outcome| (outcome, None)));
-            };
-            if info.item_type != existing.item_type {
-                return Err(AppError::Conflict(
-                    "Incompatible physical import target".into(),
-                ));
-            }
-            if existing.item_type == "Episode" {
-                existing_episode = plan_episode_hierarchy(
-                    &self.state.db,
-                    self.library_id,
-                    self.source_server_id,
-                    item,
-                    existing,
-                    &self.context,
-                )
-                .await?;
-            }
-            MetadataTarget {
-                library_id: self.library_id,
-                physical: Some(existing),
-                observed: observed.clone(),
-                number: existing_episode
-                    .as_ref()
-                    .and_then(ExistingHierarchy::number),
-            }
+            None
+        };
+        let target = MetadataTarget {
+            library_id: self.library_id,
+            physical: Some(existing),
+            strm_target,
+            observed: observed.clone(),
+            number: parent.as_ref().and_then(ExistingHierarchy::number),
         };
         let outcome = import_source_item(
             self.state,
@@ -218,67 +334,7 @@ impl MediaTarget<'_> {
             people,
         )
         .await?;
-        if let Some(old_series_entity_id) = prior_series_entity_id {
-            propagate_series_snapshot(
-                &mut self.context.committed_folders,
-                old_series_entity_id,
-                &outcome.post_bind_snapshot,
-            );
-        }
-        if let Some(plan) = existing_episode {
-            plan.publish(&mut self.context);
-        }
-        if let Some((existing, observed)) = info
-            .path
-            .as_ref()
-            .and_then(|path| targets.existing_by_path.get_mut(path))
-            && existing.id == outcome.write.version_id
-        {
-            existing.entity_id = outcome.write.entity_id;
-            *observed = outcome.post_bind_snapshot.clone();
-        }
-        Ok(Some((outcome, prior_series_entity_id)))
-    }
-
-    async fn import_new(
-        &mut self,
-        item: &Value,
-        path: &str,
-        existing_by_path: &mut HashMap<String, (ExistingPhysicalTarget, ObservedScrapeIdentity)>,
-        people: &PersonImportCache,
-        pending: &mut PendingHierarchy,
-    ) -> AppResult<Option<items::MigrationOutcome>> {
-        let (target, write) = import_new_physical_item(
-            self.state,
-            self.library_id,
-            item,
-            path,
-            &self.allowed_roots,
-            self.mappings,
-            self.source_server_id,
-            people,
-            &mut self.context,
-            pending,
-            &mut self.cancel_rx,
-        )
-        .await?;
-        existing_by_path.insert(path.to_owned(), (target, write.post_bind_snapshot.clone()));
-        Ok(Some(write))
-    }
-}
-
-fn propagate_series_snapshot(
-    folders: &mut HashMap<i64, ObservedScrapeIdentity>,
-    old_series_entity_id: i64,
-    series: &ObservedScrapeIdentity,
-) {
-    for folder in folders.values_mut() {
-        if folder.series_entity_id == Some(old_series_entity_id) {
-            folder.series_entity_id = Some(series.entity_id);
-            if folder.parent_provider_ids.is_some() {
-                folder.parent_provider_ids = Some(series.normalized_provider_ids.clone());
-            }
-        }
+        Ok(CommittedItem::physical(outcome, parent, None))
     }
 }
 
@@ -462,19 +518,32 @@ impl MediaLibraryProgress<'_> {
         );
     }
 
+    fn complete(
+        &mut self,
+        progress: &mut MigrationProgress,
+        item: &MediaItemInfo,
+        failure: Option<(&str, &AppError)>,
+    ) {
+        self.budget.record_item_processed(progress);
+        if let Some((stage, error)) = failure {
+            self.record_item_failure(progress, stage, item, error);
+        }
+    }
+
     fn record_artwork(
         &mut self,
         progress: &mut MigrationProgress,
         item: &MediaItemInfo,
         result: &AppResult<()>,
     ) {
-        self.budget.record_item_processed(progress);
         if let Some(id) = item.entity_id {
             self.locks.complete_artwork(id);
         }
-        if let Err(error) = result {
-            self.record_item_failure(progress, "artwork", item, error);
-        }
+        self.complete(
+            progress,
+            item,
+            result.as_ref().err().map(|error| ("artwork", error)),
+        );
     }
 
     fn collect_artwork(&mut self, progress: &mut MigrationProgress) {
@@ -513,10 +582,10 @@ impl MediaLibraryProgress<'_> {
 
     async fn next_page(
         &mut self,
-        pages: &mut tokio::sync::mpsc::Receiver<Result<PrefetchedSourcePage, String>>,
+        pages: &mut tokio::sync::mpsc::Receiver<Result<SourcePage, String>>,
         cancel_rx: &mut ImportCancellation,
         reporter: &mut ProgressReporter<'_>,
-    ) -> Option<PrefetchedSourcePage> {
+    ) -> Option<SourcePage> {
         match until_cancelled(cancel_rx, pages.recv()).await?? {
             Ok(page) => Some(page),
             Err(message) => {
@@ -551,8 +620,13 @@ impl MediaLibraryProgress<'_> {
             cancel_rx.clone(),
         );
         while let Some(page) = self.next_page(&mut pages, cancel_rx, reporter).await {
-            for item in page.items {
-                context.record_prefetched_hierarchy_item(item);
+            if let Err(error) = context.prefetched.append(page.items).await {
+                self.failed = true;
+                reporter
+                    .progress
+                    .record_library_failure("library", self.library, error);
+                reporter.report_progress(true).await;
+                break;
             }
         }
     }
@@ -560,7 +634,7 @@ impl MediaLibraryProgress<'_> {
     async fn prepare_page_people(
         &mut self,
         source: &SourceEmby,
-        page: &PrefetchedSourcePage,
+        page: &SourcePage,
         eligible: impl Fn(&Value) -> bool,
         people: &mut PersonImportCache,
         cancel_rx: &mut ImportCancellation,
@@ -627,148 +701,177 @@ impl MediaLibraryProgress<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn import_media_page_item(
-    target: &mut MediaTarget<'_>,
-    progress: &mut MediaLibraryProgress<'_>,
-    import_cache: &mut MigrationImportCache,
-    targets: &mut PageTargets,
-    source_item: Value,
+struct MediaPage<'a> {
+    targets: PageTargets,
+    cache: &'a mut MigrationImportCache,
     hierarchy: bool,
-    global_index: usize,
-    pass_total: usize,
-    cancel_rx: &mut ImportCancellation,
-    reporter: &mut ProgressReporter<'_>,
-) -> bool {
-    progress.collect_artwork(&mut reporter.progress);
-    let mut info = MediaItemInfo::new(&source_item, target.mappings);
-    info.entity_id = info
-        .path
-        .as_ref()
-        .and_then(|path| targets.existing_by_path.get(path))
-        .map(|(row, _)| row.entity_id);
-    let name = &info.name;
-    reporter.progress.enter_phase(
-        "metadata",
-        Some(name),
-        Some(&info.item_type),
-        format!(
-            "正在导入：{name}（{} / {pass_total}）",
-            global_index.min(pass_total)
-        ),
-    );
-
-    match target
-        .import_item(
-            &source_item,
-            &info,
-            hierarchy,
-            targets,
-            &import_cache.people,
-            &mut reporter.pending_hierarchy,
-        )
-        .await
-    {
-        Ok(Some((outcome, prior_series_entity_id))) => {
-            if let Some(old_series_entity_id) = prior_series_entity_id {
-                progress
-                    .locks
-                    .record_series_update(old_series_entity_id, &outcome.post_bind_snapshot);
-            }
-            let write = outcome.write;
-            if let Some(number) = write.numbered_season {
-                targets.record_number(number);
-                progress.locks.record_number(number);
-                if let Some(folder) = target.context.committed_folders.get_mut(&number.season_id) {
-                    folder.index_number = Some(number.number);
-                }
-            }
-            info.entity_id = Some(write.entity_id);
-            if let Some(source_id) = string_field(&source_item, "Id") {
-                import_cache
-                    .source_item_targets
-                    .insert(source_id, write.version_id);
-            }
-            reporter.progress.imported += 1;
-            reporter.progress.set_message(format!(
-                "已导入：{name}（{} / {pass_total}）",
-                global_index.min(pass_total)
-            ));
-            let plan = async {
-                let season_id = info
-                    .path
-                    .as_ref()
-                    .and_then(|path| targets.existing_by_path.get(path))
-                    .and_then(|(row, _)| row.season_id);
-                let Some(owner) = progress.locks.prepare(&source_item, outcome, season_id)? else {
-                    return Ok(None);
-                };
-                ArtworkPlan::capture(target.state, owner, &source_item)
-                    .await
-                    .map(Some)
-            }
-            .await;
-            match plan {
-                Ok(Some(plan)) => {
-                    progress.locks.begin_artwork(write.entity_id);
-                    if until_cancelled(cancel_rx, progress.artwork.send((plan, info)))
-                        .await
-                        .is_none()
-                    {
-                        return false;
-                    }
-                }
-                Ok(None) => progress
-                    .budget
-                    .record_item_processed(&mut reporter.progress),
-                Err(error) => {
-                    progress.record_item_failure(&mut reporter.progress, "artwork", &info, &error);
-                    progress
-                        .budget
-                        .record_item_processed(&mut reporter.progress);
-                }
-            }
-        }
-        Ok(None) => {
-            reporter.progress.skipped += 1;
-            progress
-                .budget
-                .record_item_processed(&mut reporter.progress);
-            reporter
-                .progress
-                .set_message(format!("未找到对应的本地媒体文件，已跳过：{name}"));
-        }
-        Err(error) => {
-            progress.record_item_failure(&mut reporter.progress, "metadata", &info, &error);
-            reporter
-                .progress
-                .set_message(format!("导入失败 {name}：{error}"));
-            progress
-                .budget
-                .record_item_processed(&mut reporter.progress);
-            reporter.pending_hierarchy.cleanup(&target.state.db).await;
-        }
-    }
-    reporter.report_progress(false).await;
-    true
+    total: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl MediaPage<'_> {
+    async fn follow_up(
+        &mut self,
+        item: &Value,
+        info: &MediaItemInfo,
+        committed: CommittedItem,
+        target: &mut MediaTarget<'_>,
+        locks: &mut LockPlans,
+        pending: &mut PendingHierarchy,
+    ) -> AppResult<Option<ArtworkPlan>> {
+        if let Some(id) = string_field(item, "Id") {
+            self.cache
+                .source_item_targets
+                .insert(id, committed.outcome.write.version_id);
+        }
+        let outcome =
+            committed.register(&mut target.context, &mut self.targets, locks, pending, info)?;
+        let season = info
+            .path
+            .as_ref()
+            .and_then(|path| self.targets.existing_by_path.get(path))
+            .and_then(|(row, _)| row.season_id);
+        let Some(owner) = locks.prepare(
+            item,
+            outcome,
+            &mut target.context.hierarchy,
+            target.library_id,
+            season,
+        )?
+        else {
+            return Ok(None);
+        };
+        ArtworkPlan::capture(target.state, owner, item)
+            .await
+            .map(Some)
+    }
+
+    async fn import_item(
+        &mut self,
+        target: &mut MediaTarget<'_>,
+        progress: &mut MediaLibraryProgress<'_>,
+        item: Value,
+        index: usize,
+        reporter: &mut ProgressReporter<'_>,
+    ) -> bool {
+        progress.collect_artwork(&mut reporter.progress);
+        let mut info = MediaItemInfo::new(&item, target.mappings);
+        info.entity_id = info
+            .path
+            .as_ref()
+            .and_then(|path| self.targets.existing_by_path.get(path))
+            .map(|(row, _)| row.entity_id);
+        let position = format!("（{} / {}）", index.min(self.total), self.total);
+        reporter.progress.enter_phase(
+            "metadata",
+            Some(&info.name),
+            Some(&info.item_type),
+            format!("正在导入：{}{position}", info.name),
+        );
+        let result = if self.hierarchy {
+            target
+                .commit_folder(&item, &info, &self.targets, &self.cache.people)
+                .await
+        } else {
+            target
+                .commit_physical(
+                    &item,
+                    &info,
+                    &self.targets,
+                    &self.cache.people,
+                    &mut reporter.pending_hierarchy,
+                )
+                .await
+        };
+        match result {
+            Ok(ItemCommitOutcome::Committed(committed)) => {
+                info.entity_id = Some(committed.outcome.write.entity_id);
+                reporter.progress.imported += 1;
+                reporter
+                    .progress
+                    .set_message(format!("已导入：{}{position}", info.name));
+                let plan = self
+                    .follow_up(
+                        &item,
+                        &info,
+                        *committed,
+                        target,
+                        &mut progress.locks,
+                        &mut reporter.pending_hierarchy,
+                    )
+                    .await;
+                if !progress
+                    .schedule(plan, info, &mut target.cancel_rx, &mut reporter.progress)
+                    .await
+                {
+                    return false;
+                }
+            }
+            Ok(ItemCommitOutcome::Skipped) => {
+                reporter.progress.skipped += 1;
+                reporter
+                    .progress
+                    .set_message(format!("未找到对应的本地媒体文件，已跳过：{}", info.name));
+                progress.complete(&mut reporter.progress, &info, None);
+            }
+            Err(error) => {
+                reporter
+                    .progress
+                    .set_message(format!("导入失败 {}：{error}", info.name));
+                progress.complete(&mut reporter.progress, &info, Some(("metadata", &error)));
+                reporter.pending_hierarchy.cleanup(&target.state.db).await;
+            }
+        }
+        reporter.report_progress(false).await;
+        true
+    }
+}
+
+impl MediaLibraryProgress<'_> {
+    // A successful send transfers the sole completion to record_artwork.
+    async fn schedule(
+        &mut self,
+        plan: AppResult<Option<ArtworkPlan>>,
+        info: MediaItemInfo,
+        cancel: &mut ImportCancellation,
+        progress: &mut MigrationProgress,
+    ) -> bool {
+        match plan {
+            Ok(Some(plan)) => {
+                let id = info.entity_id;
+                match until_cancelled(cancel, self.artwork.send((plan, info))).await {
+                    Some(Ok(())) => {
+                        if let Some(id) = id {
+                            self.locks.begin_artwork(id);
+                        }
+                    }
+                    Some(Err((_, info))) => {
+                        let error = AppError::InternalError("Artwork worker stopped".into());
+                        self.complete(progress, &info, Some(("artwork", &error)));
+                    }
+                    None => return false,
+                }
+            }
+            Ok(None) => self.complete(progress, &info, None),
+            Err(error) => self.complete(progress, &info, Some(("artwork", &error))),
+        }
+        true
+    }
+}
+
 async fn import_media_page(
     source: &SourceEmby,
     target: &mut MediaTarget<'_>,
     progress: &mut MediaLibraryProgress<'_>,
     import_cache: &mut MigrationImportCache,
-    page: PrefetchedSourcePage,
+    page: SourcePage,
     hierarchy: bool,
-    cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> bool {
     let start = page.start;
     let page_len = page.items.len();
     let pass_total = page.pass_total();
     let page_started_at = Instant::now();
-    let mut targets = match target.page_targets(&page, hierarchy).await {
+    let targets = match target.page_targets(&page, hierarchy).await {
         Ok(targets) => targets,
         Err(error) => {
             progress.failed = true;
@@ -797,25 +900,27 @@ async fn import_media_page(
                         .is_some_and(|id| !targets.locked_hierarchy.contains_key(&id))
             },
             &mut import_cache.people,
-            cancel_rx,
+            &mut target.cancel_rx,
             reporter,
         )
         .await;
+    let mut batch = MediaPage {
+        targets,
+        cache: import_cache,
+        hierarchy,
+        total: pass_total,
+    };
     for (offset, item) in page.items.into_iter().enumerate() {
-        if is_cancelled(cancel_rx)
-            || !import_media_page_item(
-                target,
-                progress,
-                import_cache,
-                &mut targets,
-                item,
-                hierarchy,
-                start.saturating_add(offset + 1),
-                pass_total,
-                cancel_rx,
-                reporter,
-            )
-            .await
+        if is_cancelled(&target.cancel_rx)
+            || !batch
+                .import_item(
+                    target,
+                    progress,
+                    item,
+                    start.saturating_add(offset + 1),
+                    reporter,
+                )
+                .await
         {
             return false;
         }
@@ -839,40 +944,30 @@ async fn finalize_hierarchy(
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
-    let prefetched = std::mem::take(&mut target.context.prefetched_hierarchy_items);
-    if prefetched.is_empty() || is_cancelled(cancel_rx) {
+    let mut store = std::mem::take(&mut target.context.prefetched);
+    if is_cancelled(cancel_rx) {
         return;
     }
-    // The ordered values now belong to the finalization pages.
-    target.context.source_series_items.clear();
-    target.context.source_season_items.clear();
-    target.context.source_series_season_items.clear();
-    let total = prefetched.len();
+    store.index = HierarchyIndex::default();
+    let total = store.record_count();
     progress
         .budget
         .add_pass_estimate(&mut reporter.progress, total);
-    let mut items = prefetched.into_iter();
-    for start in (0..total).step_by(SOURCE_PAGE_SIZE) {
-        if is_cancelled(cancel_rx) {
-            return;
-        }
-        let page = PrefetchedSourcePage {
-            start,
-            items: items.by_ref().take(SOURCE_PAGE_SIZE).collect(),
-            expected_total: Some(total),
+    let mut start = 0;
+    while start < total && !is_cancelled(cancel_rx) {
+        let page = match store.page(start).await {
+            Ok(page) => page,
+            Err(error) => {
+                progress.failed = true;
+                reporter
+                    .progress
+                    .record_library_failure("library", progress.library, error);
+                reporter.report_progress(true).await;
+                return;
+            }
         };
-        if !import_media_page(
-            source,
-            target,
-            progress,
-            import_cache,
-            page,
-            true,
-            cancel_rx,
-            reporter,
-        )
-        .await
-        {
+        start += page.items.len();
+        if !import_media_page(source, target, progress, import_cache, page, true, reporter).await {
             return;
         }
     }
@@ -966,7 +1061,6 @@ pub(super) async fn import_media_library(
                 import_cache,
                 page,
                 false,
-                cancel_rx,
                 reporter,
             )
             .await
@@ -1099,16 +1193,20 @@ mod tests {
         }];
         let info = MediaItemInfo::new(&item, &mappings);
         let mut progress = MigrationProgress::default();
-        media.record_item_failure(
-            &mut progress,
-            "metadata",
-            &info,
-            &AppError::ValidationError("invalid metadata".into()),
-        );
+        let error = AppError::ValidationError("invalid metadata".into());
+        media.complete(&mut progress, &info, Some(("metadata", &error)));
         let plan = ArtworkPlan::test_plan();
-        media.artwork.send((plan, info)).await;
+        let (_sender, mut cancel) = tokio::sync::watch::channel(None);
+        assert!(
+            media
+                .schedule(Ok(Some(plan)), info, &mut cancel, &mut progress)
+                .await
+        );
+        assert_eq!(progress.processed, 1);
         media.artwork.join().await?;
         media.collect_artwork(&mut progress);
+        media.collect_artwork(&mut progress);
+        assert_eq!(progress.processed, 2);
 
         assert!(media.failed);
         assert_eq!(progress.failed, 2);

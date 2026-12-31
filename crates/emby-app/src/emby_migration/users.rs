@@ -284,18 +284,20 @@ pub fn rewrite_user_library_configuration(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn import_users_stage(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &ResolverContext<'_>,
     selected_users: &[&SourceUser],
-    source_server_id: &str,
-    source_library_targets: &HashMap<String, i64>,
     user_mapping_by_source: &HashMap<String, Option<Uuid>>,
     extra_user_stages: usize,
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) -> Vec<ResolvedMigrationUser> {
+    let ImportContext {
+        state,
+        source,
+        source_server_id,
+        ..
+    } = resolver.context;
     let mut resolved_users = Vec::new();
     for source_user in selected_users {
         if is_cancelled(cancel_rx) {
@@ -318,7 +320,7 @@ pub(super) async fn import_users_stage(
             source,
             source_user,
             source_server_id,
-            source_library_targets,
+            resolver.libraries,
             explicit_target,
             cancel_rx,
         )
@@ -460,16 +462,10 @@ impl UserSyncStage {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_user_sync_stages(
-    state: &MigrationService,
-    source: &SourceEmby,
+    resolver: &mut ResolverContext<'_>,
     request: &MigrationRequest,
     resolved_users: &[ResolvedMigrationUser],
-    source_server_id: &str,
-    mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, i64>,
-    import_cache: &mut MigrationImportCache,
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
@@ -482,29 +478,13 @@ pub(super) async fn run_user_sync_stages(
             let mut stats = UserSyncProgress::new(&mut reporter.progress, stage, &user.target_name);
             let sync_res = match stage {
                 UserSyncStage::UserData => {
-                    sync_user_data_for_user(
-                        state,
-                        source,
-                        user,
-                        source_server_id,
-                        mappings,
-                        source_library_targets,
-                        import_cache,
-                        cancel_rx,
-                        &mut stats,
-                    )
-                    .await
+                    sync_user_data_for_user(resolver, user, cancel_rx, &mut stats).await
                 }
                 UserSyncStage::Playlists => {
                     sync_playlists_for_user(
-                        state,
-                        source,
+                        resolver,
                         user,
-                        source_server_id,
-                        mappings,
-                        source_library_targets,
                         request.replace_existing_playlists,
-                        import_cache,
                         cancel_rx,
                         &mut stats,
                     )
@@ -512,13 +492,10 @@ pub(super) async fn run_user_sync_stages(
                 }
                 UserSyncStage::PlaybackHistory => {
                     sync_playback_history_for_user(
-                        state,
-                        source,
+                        resolver,
                         user,
-                        source_server_id,
                         request.playback_history_days.unwrap_or(90),
                         request.source_tz_offset_minutes,
-                        import_cache,
                         cancel_rx,
                         &mut stats,
                     )

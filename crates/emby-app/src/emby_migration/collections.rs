@@ -1,329 +1,276 @@
 use super::*;
-use emby_db::repo::collections as collection_repo;
+use emby_db::repo::collections::{self as collection_repo, CollectionUpsertOutcome};
 
+// The plan already owns the checked collection snapshot. Keep it through lock
+// adoption without cloning the owner or retaining the original source record.
 struct CollectionArtwork {
-    item: Value,
-    server_id: String,
-    lock: bool,
-    snapshot: AppResult<(ArtworkOwner, ArtworkPlan)>,
+    name: String,
+    plan: AppResult<ArtworkPlan>,
+    adopt_lock: bool,
 }
 
 impl CollectionArtwork {
-    async fn capture(
-        state: &MigrationService,
-        snapshot: Option<collection_repo::CollectionSnapshot>,
-        item: &Value,
-    ) -> AppResult<(ArtworkOwner, ArtworkPlan)> {
-        let owner = ArtworkOwner::Collection(snapshot.ok_or(AppError::MissingObject)?);
-        let plan = ArtworkPlan::capture(state, owner.clone(), item).await?;
-        Ok((owner, plan))
-    }
-
     async fn finish(
         self,
-        state: &MigrationService,
-        source: &SourceEmby,
+        context: ImportContext<'_>,
         images: &ImportedImageCache,
-        cancel_rx: ImportCancellation,
-    ) -> AppResult<()> {
-        let (owner, plan) = self.snapshot?;
-        plan.import(state, source, &self.server_id, images, cancel_rx.clone())
+        cancel: ImportCancellation,
+    ) -> (String, AppResult<()>) {
+        let result = async {
+            let plan = self.plan?;
+            plan.import(
+                context.state,
+                context.source,
+                context.source_server_id,
+                images,
+                cancel.clone(),
+            )
             .await?;
-        if self.lock && !is_cancelled(&cancel_rx) {
-            let ArtworkOwner::Collection(snapshot) = owner else {
-                return Err(AppError::MissingObject);
-            };
-            snapshot.adopt_lock(&state.db).await?;
+            if self.adopt_lock && !is_cancelled(&cancel) {
+                plan.adopt_collection_lock(context.state).await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        (self.name, result)
     }
 }
 
-async fn next_collection_page(
-    source: &SourceEmby,
-    library: &SourceLibrary,
-    tracker: &mut PageTracker,
-) -> Result<(usize, SourcePage, PageDecision), String> {
-    let start = tracker
-        .next_start()
-        .map_err(|error| format!("合集列表分页失败：{error}"))?;
-    let page = source
-        .collection_page(&library.item_id, start)
+struct CollectionCommit {
+    result: collection_repo::CollectionImport,
+    unmatched: usize,
+    lock: bool,
+}
+
+async fn commit_collection(
+    resolver: &mut ResolverContext<'_>,
+    item: &Value,
+    name: &str,
+    cancel: &mut ImportCancellation,
+) -> AppResult<Option<CollectionCommit>> {
+    let ImportContext {
+        state,
+        source,
+        source_server_id,
+        ..
+    } = resolver.context;
+    let id =
+        string_field(item, "Id").ok_or_else(|| AppError::BadGateway("合集缺少源 ID".into()))?;
+    let lock = source_lock(item)? == Some(true);
+    let Some(members) = until_cancelled(cancel, source.collection_members(&id))
         .await
-        .map_err(|error| {
-            tracing::warn!(
-                library = %library.name,
-                start_index = start,
-                %error,
-                "Emby import could not read a collection page"
-            );
-            format!("合集列表读取失败：{error}")
-        })?;
-    let decision = tracker
-        .record_page(&page.items, page.total)
-        .map_err(|error| format!("合集列表分页异常：{error}"))?;
-    Ok((start, page, decision))
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let Some((refs, unmatched)) = resolver
+        .container_refs(&members.descriptors, members.malformed, cancel)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let providers = item
+        .get("ProviderIds")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if is_cancelled(cancel) {
+        return Ok(None);
+    }
+    let result = collection_repo::upsert_imported_checked(
+        &state.db,
+        source_server_id,
+        &id,
+        name,
+        string_field(item, "Overview").as_deref(),
+        &providers,
+        false,
+        &refs,
+        unmatched == 0,
+    )
+    .await?;
+    let unmatched = unmatched + result.unresolved_after_lock;
+    Ok(Some(CollectionCommit {
+        result,
+        unmatched,
+        lock: lock && unmatched == 0,
+    }))
 }
 
-async fn collection_members_for_import(
-    source: &SourceEmby,
-    source_id: &str,
-    cache: &mut MigrationImportCache,
-) -> AppResult<(Vec<SourceMediaDescriptor>, usize)> {
-    let members = source.collection_members(source_id).await?;
-    let descriptors: Vec<_> = members
-        .iter()
-        .filter_map(SourceMediaDescriptor::from_value)
-        .collect();
-    let unmatched = members.len() - descriptors.len();
-    ensure_series_providers(source, &descriptors, &mut cache.series_provider_ids).await?;
-    Ok((descriptors, unmatched))
+impl CollectionCommit {
+    async fn follow_up(
+        self,
+        state: &MigrationService,
+        name: String,
+        item: &Value,
+        progress: &mut MigrationProgress,
+    ) -> Option<CollectionArtwork> {
+        let unmatched = self.unmatched;
+        let adopt_lock = match self.result.outcome {
+            CollectionUpsertOutcome::Created {
+                member_count,
+                deferred_count,
+                ..
+            }
+            | CollectionUpsertOutcome::Replaced {
+                member_count,
+                deferred_count,
+                ..
+            } => {
+                progress.imported += 1;
+                progress.summary.collections.imported += 1;
+                if deferred_count > 0 {
+                    progress.summary.collections.deferred += 1;
+                }
+                progress.set_message(if unmatched == 0 {
+                    format!("已导入合集：{name}（{member_count} 部）")
+                } else {
+                    format!("已导入合集：{name}（{member_count} 部，{unmatched} 部未匹配）")
+                });
+                self.lock
+            }
+            CollectionUpsertOutcome::PreservedLocked { .. } => {
+                Self::skip(progress, format!("合集 {name} 已锁定，保留本地内容"));
+                return None;
+            }
+            CollectionUpsertOutcome::PreservedManaged { .. } => {
+                Self::skip(
+                    progress,
+                    format!("合集 {name} 已由智能编排接管，已跳过覆盖"),
+                );
+                return None;
+            }
+            CollectionUpsertOutcome::PreservedIncomplete { .. } => {
+                Self::skip(
+                    progress,
+                    format!("合集 {name} 存在未解析成员，已保留现有成员"),
+                );
+                false
+            }
+        };
+        let plan = match self.result.snapshot {
+            Some(snapshot) => {
+                ArtworkPlan::capture(state, ArtworkOwner::Collection(snapshot), item).await
+            }
+            None => Err(AppError::MissingObject),
+        };
+        Some(CollectionArtwork {
+            name,
+            plan,
+            adopt_lock,
+        })
+    }
+
+    fn skip(progress: &mut MigrationProgress, message: String) {
+        progress.skipped += 1;
+        progress.summary.collections.skipped += 1;
+        progress.set_message(message);
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn import_single_collection(
-    source_library: &SourceLibrary,
-    source: &SourceEmby,
-    source_collection: Value,
-    source_server_id: &str,
-    mappings: &[PathMapping],
-    source_library_targets: &HashMap<String, i64>,
-    import_cache: &mut MigrationImportCache,
-    budget: &mut LibraryProgressBudget,
-    library_failed: &mut bool,
-    page_artwork: &mut Vec<CollectionArtwork>,
-    cancel_rx: &mut ImportCancellation,
-    reporter: &mut ProgressReporter<'_>,
-) -> bool {
-    let state = reporter.state;
-    let name = string_field(&source_collection, "Name").unwrap_or_else(|| "未命名合集".into());
-    let Some(source_id) = string_field(&source_collection, "Id") else {
-        reporter.progress.record_collection_failure(
-            "collection",
-            source_library,
-            &name,
-            "BoxSet",
-            "合集缺少源 ID",
-        );
-        *library_failed = true;
-        budget.record_item_processed(&mut reporter.progress);
+struct CollectionProgress<'a> {
+    library: &'a SourceLibrary,
+    budget: LibraryProgressBudget,
+    failed: bool,
+    artwork_done: usize,
+}
+
+impl CollectionProgress<'_> {
+    fn complete(&mut self, progress: &mut MigrationProgress) {
+        self.budget.record_item_processed(progress);
+    }
+
+    async fn import_item(
+        &mut self,
+        resolver: &mut ResolverContext<'_>,
+        item: Value,
+        artwork: &mut Vec<CollectionArtwork>,
+        cancel: &mut ImportCancellation,
+        reporter: &mut ProgressReporter<'_>,
+    ) -> bool {
+        let name = string_field(&item, "Name").unwrap_or_else(|| "未命名合集".into());
         reporter.progress.enter_phase(
             "collection",
             Some(&name),
             Some("BoxSet"),
-            format!("合集 {name} 缺少源 ID，已跳过"),
+            format!("正在导入合集：{name}"),
         );
         reporter.report_progress(false).await;
-        return true;
-    };
-    reporter.progress.enter_phase(
-        "collection",
-        Some(&name),
-        Some("BoxSet"),
-        format!("正在导入合集：{name}"),
-    );
-    reporter.report_progress(false).await;
-
-    let result = async {
-        let members = collection_members_for_import(source, &source_id, import_cache);
-        let Some((descriptors, mut unmatched)) =
-            until_cancelled(cancel_rx, members).await.transpose()?
-        else {
-            return Ok(None);
-        };
-        let resolved = resolve_media_batch(
-            state,
-            source_server_id,
-            &descriptors,
-            mappings,
-            &import_cache.source_item_targets,
-            source_library_targets,
-            &import_cache.series_provider_ids,
-        )
-        .await?;
-        let mut member_refs = Vec::with_capacity(resolved.len());
-        for maybe_ref in resolved {
-            match maybe_ref {
-                Some(r) => member_refs.push(r),
-                None => unmatched += 1,
+        match commit_collection(resolver, &item, &name, cancel).await {
+            Ok(None) => return false,
+            Ok(Some(commit)) => {
+                if let Some(task) = commit
+                    .follow_up(resolver.context.state, name, &item, &mut reporter.progress)
+                    .await
+                {
+                    artwork.push(task);
+                } else {
+                    self.complete(&mut reporter.progress);
+                }
+            }
+            Err(error) => {
+                self.failed = true;
+                reporter.progress.record_collection_failure(
+                    "collection",
+                    self.library,
+                    &name,
+                    "BoxSet",
+                    &error,
+                );
+                reporter
+                    .progress
+                    .set_message(format!("合集 {name} 导入失败：{error}"));
+                self.complete(&mut reporter.progress);
+                tracing::warn!(collection = %name, %error, "Emby collection import failed");
             }
         }
-        let provider_ids = source_collection
-            .get("ProviderIds")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let is_locked = source_lock(&source_collection)? == Some(true);
-        if is_cancelled(cancel_rx) {
-            return Ok(None);
-        }
-        let replace_existing_members = unmatched == 0;
-        let outcome = collection_repo::upsert_imported_checked(
-            &state.db,
-            source_server_id,
-            &source_id,
-            &name,
-            string_field(&source_collection, "Overview").as_deref(),
-            &provider_ids,
-            false, // Only the completion step can establish a source lock.
-            &member_refs,
-            replace_existing_members,
-        )
-        .await?;
-        Ok::<_, AppError>(Some((outcome, unmatched, is_locked)))
+        reporter.report_progress(false).await;
+        true
     }
-    .await;
 
-    match result {
-        Ok(None) => return !is_cancelled(cancel_rx),
-        Ok(Some((result, unmatched, is_locked))) => {
-            let collection_repo::CollectionImport {
-                outcome,
-                snapshot,
-                unresolved_after_lock,
-            } = result;
-            let lock = is_locked && unmatched == 0 && unresolved_after_lock == 0;
-            let unmatched = unmatched + unresolved_after_lock;
-            match outcome {
-                emby_db::repo::collections::CollectionUpsertOutcome::Created {
-                    member_count,
-                    deferred_count,
-                    ..
-                }
-                | emby_db::repo::collections::CollectionUpsertOutcome::Replaced {
-                    member_count,
-                    deferred_count,
-                    ..
-                } => {
-                    reporter.progress.imported += 1;
-                    reporter.progress.summary.collections.imported += 1;
-                    if deferred_count > 0 {
-                        reporter.progress.summary.collections.deferred += 1;
-                    }
-                    reporter.progress.set_message(if unmatched == 0 {
-                        format!("已导入合集：{name}（{member_count} 部）")
-                    } else {
-                        format!("已导入合集：{name}（{member_count} 部，{unmatched} 部未匹配）")
-                    });
-                    page_artwork.push(CollectionArtwork {
-                        snapshot: CollectionArtwork::capture(state, snapshot, &source_collection)
-                            .await,
-                        item: source_collection,
-                        server_id: source_server_id.into(),
-                        lock,
-                    });
-                }
-                emby_db::repo::collections::CollectionUpsertOutcome::PreservedIncomplete {
-                    ..
-                } => {
-                    reporter.progress.skipped += 1;
-                    reporter.progress.summary.collections.skipped += 1;
-                    reporter
-                        .progress
-                        .set_message(format!("合集 {name} 存在未解析成员，已保留现有成员"));
-                    page_artwork.push(CollectionArtwork {
-                        snapshot: CollectionArtwork::capture(state, snapshot, &source_collection)
-                            .await,
-                        item: source_collection,
-                        server_id: source_server_id.into(),
-                        lock: false,
-                    });
-                }
-                collection_repo::CollectionUpsertOutcome::PreservedLocked { .. } => {
-                    reporter.progress.skipped += 1;
-                    reporter.progress.summary.collections.skipped += 1;
-                    budget.record_item_processed(&mut reporter.progress);
-                    reporter
-                        .progress
-                        .set_message(format!("合集 {name} 已锁定，保留本地内容"));
-                }
-                emby_db::repo::collections::CollectionUpsertOutcome::PreservedManaged {
-                    ..
-                } => {
-                    reporter.progress.skipped += 1;
-                    reporter.progress.summary.collections.skipped += 1;
-                    budget.record_item_processed(&mut reporter.progress);
-                    reporter
-                        .progress
-                        .set_message(format!("合集 {name} 已由智能编排接管，已跳过覆盖"));
-                }
+    async fn finish_artwork(
+        &mut self,
+        context: ImportContext<'_>,
+        tasks: Vec<CollectionArtwork>,
+        images: &ImportedImageCache,
+        total: usize,
+        cancel: &ImportCancellation,
+        reporter: &mut ProgressReporter<'_>,
+    ) {
+        let results = futures_util::stream::iter(
+            tasks
+                .into_iter()
+                .map(|task| task.finish(context, images, cancel.clone())),
+        )
+        .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
+        tokio::pin!(results);
+        while let Some((name, result)) = results.next().await {
+            if is_cancelled(cancel) {
+                continue;
             }
-        }
-        Err(error) => {
-            reporter.progress.record_collection_failure(
-                "collection",
-                source_library,
-                &name,
-                "BoxSet",
-                &error,
-            );
-            *library_failed = true;
-            budget.record_item_processed(&mut reporter.progress);
+            self.artwork_done += 1;
+            self.complete(&mut reporter.progress);
+            let msg = if let Err(error) = result {
+                self.failed = true;
+                reporter.progress.record_collection_failure(
+                    "artwork",
+                    self.library,
+                    &name,
+                    "Collection",
+                    &error,
+                );
+                tracing::warn!(collection = %name, %error, "Emby collection artwork failed");
+                format!(
+                    "合集图片导入失败 {name}（{} / {total}）：{error}",
+                    self.artwork_done.min(total)
+                )
+            } else {
+                format_collection_artwork_progress(&name, self.artwork_done, total)
+            };
             reporter
                 .progress
-                .set_message(format!("合集 {name} 导入失败：{error}"));
-            tracing::warn!(collection = %name, %error, "Emby collection import failed");
+                .enter_phase("artwork", Some(&name), Some("CollectionImage"), msg);
+            reporter.report_progress(false).await;
         }
-    }
-    reporter.report_progress(false).await;
-    true
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn import_collection_page_artwork(
-    source_library: &SourceLibrary,
-    source: &SourceEmby,
-    page_artwork: Vec<CollectionArtwork>,
-    imported_images: &Arc<ImportedImageCache>,
-    pass_total: usize,
-    collection_artwork_done: &mut usize,
-    budget: &mut LibraryProgressBudget,
-    library_failed: &mut bool,
-    cancel_rx: &mut ImportCancellation,
-    reporter: &mut ProgressReporter<'_>,
-) {
-    let state = reporter.state;
-    let artwork_results = futures_util::stream::iter(page_artwork.into_iter().map(|task| {
-        let state = state.clone();
-        let source = source.clone();
-        let imported_images = Arc::clone(imported_images);
-        let cancel_rx = cancel_rx.clone();
-        let name = string_field(&task.item, "Name").unwrap_or_else(|| "未命名合集".into());
-        async move {
-            let result = task
-                .finish(&state, &source, &imported_images, cancel_rx)
-                .await;
-            (name, result)
-        }
-    }))
-    .buffer_unordered(IMPORT_IMAGE_CONCURRENCY);
-    tokio::pin!(artwork_results);
-    while let Some((name, result)) = artwork_results.next().await {
-        if is_cancelled(cancel_rx) {
-            continue;
-        }
-        *collection_artwork_done += 1;
-        budget.record_item_processed(&mut reporter.progress);
-        let msg = if let Err(error) = result {
-            reporter.progress.record_collection_failure(
-                "artwork",
-                source_library,
-                &name,
-                "Collection",
-                &error,
-            );
-            *library_failed = true;
-            tracing::warn!(collection = %name, %error, "Emby import could not import collection artwork");
-            format!(
-                "合集图片导入失败 {name}（{} / {pass_total}）：{error}",
-                (*collection_artwork_done).min(pass_total)
-            )
-        } else {
-            format_collection_artwork_progress(&name, *collection_artwork_done, pass_total)
-        };
-        reporter
-            .progress
-            .enter_phase("artwork", Some(&name), Some("CollectionImage"), msg);
-        reporter.report_progress(false).await;
     }
 }
 
@@ -335,12 +282,9 @@ pub(super) async fn import_collection_library(
     cancel_rx: &mut ImportCancellation,
     reporter: &mut ProgressReporter<'_>,
 ) {
-    let ImportContext {
-        state,
-        source,
-        source_server_id,
-        mappings,
-    } = context;
+    let ImportContext { state, source, .. } = context;
+    let images = Arc::clone(&import_cache.imported_images);
+    let mut resolver = ResolverContext::new(context, source_library_targets, import_cache);
     reporter.progress.enter_phase(
         "collection",
         Some(&source_library.name),
@@ -348,24 +292,21 @@ pub(super) async fn import_collection_library(
         format!("正在读取合集：{}", source_library.name),
     );
     reporter.report_progress(true).await;
-
-    let mut tracker = PageTracker::new(format!("collection library {}", source_library.name));
-    let mut total_added = false;
-    let mut library_failed = false;
-    let mut budget = LibraryProgressBudget::new();
-    let mut collection_artwork_done = 0usize;
-
+    let mut cursor = SourcePageCursor::new(format!("collection library {}", source_library.name));
+    let mut progress = CollectionProgress {
+        library: source_library,
+        failed: false,
+        budget: LibraryProgressBudget::new(),
+        artwork_done: 0,
+    };
     loop {
-        if is_cancelled(cancel_rx) {
-            return;
-        }
-        let fetch = next_collection_page(source, source_library, &mut tracker);
-        let Some(result) = until_cancelled(cancel_rx, fetch).await else {
-            return;
-        };
-        let (start, page, decision) = match result {
-            Ok(page) => page,
-            Err(message) => {
+        let fetch = cursor.next(|start| source.collection_page(&source_library.item_id, start));
+        let page = match until_cancelled(cancel_rx, fetch).await {
+            None => return,
+            Some(Ok(None)) => break,
+            Some(Ok(Some(page))) => page,
+            Some(Err(error)) => {
+                let message = format!("合集列表读取失败：{error}");
                 reporter.progress.record_collection_failure(
                     "collection",
                     source_library,
@@ -373,70 +314,33 @@ pub(super) async fn import_collection_library(
                     "CollectionLibrary",
                     &message,
                 );
-                library_failed = true;
+                progress.failed = true;
                 reporter.progress.set_message(message);
                 reporter.report_progress(true).await;
                 break;
             }
         };
-        if !total_added {
-            let est = tracker.expected_total().unwrap_or(page.items.len());
-            budget.add_pass_estimate(&mut reporter.progress, est);
-            total_added = true;
+        if page.start == 0 {
+            progress.budget.add_pass_estimate(
+                &mut reporter.progress,
+                page.expected_total.unwrap_or(page.items.len()),
+            );
         }
-        if page.items.is_empty() {
-            break;
-        }
-        let page_len = page.items.len();
-        let pass_total = tracker
-            .expected_total()
-            .unwrap_or(start.saturating_add(page_len))
-            .max(start.saturating_add(page_len));
-        let mut page_artwork = Vec::with_capacity(page_len);
-        for source_collection in page.items {
+        let total = page.pass_total();
+        let mut tasks = Vec::with_capacity(page.items.len());
+        for item in page.items {
             if is_cancelled(cancel_rx)
-                || !import_single_collection(
-                    source_library,
-                    source,
-                    source_collection,
-                    source_server_id,
-                    mappings,
-                    source_library_targets,
-                    import_cache,
-                    &mut budget,
-                    &mut library_failed,
-                    &mut page_artwork,
-                    cancel_rx,
-                    reporter,
-                )
-                .await
+                || !progress
+                    .import_item(&mut resolver, item, &mut tasks, cancel_rx, reporter)
+                    .await
             {
                 return;
             }
         }
-
-        import_collection_page_artwork(
-            source_library,
-            source,
-            page_artwork,
-            &import_cache.imported_images,
-            pass_total,
-            &mut collection_artwork_done,
-            &mut budget,
-            &mut library_failed,
-            cancel_rx,
-            reporter,
-        )
-        .await;
-
-        if is_cancelled(cancel_rx) {
-            return;
-        }
-        if matches!(decision, PageDecision::Done) {
-            break;
-        }
+        progress
+            .finish_artwork(context, tasks, &images, total, cancel_rx, reporter)
+            .await;
     }
-
     if is_cancelled(cancel_rx) {
         return;
     }
@@ -451,7 +355,7 @@ pub(super) async fn import_collection_library(
                 source,
                 source_library,
                 boxsets_lib.id,
-                &mut library_failed,
+                &mut progress.failed,
                 cancel_rx,
                 reporter,
             )
@@ -465,7 +369,7 @@ pub(super) async fn import_collection_library(
             reporter
                 .progress
                 .record_library_failure("artwork", source_library, &error);
-            library_failed = true;
+            progress.failed = true;
             tracing::warn!(
                 library = %source_library.name,
                 %error,
@@ -475,8 +379,8 @@ pub(super) async fn import_collection_library(
         }
     }
 
-    budget.finish(&mut reporter.progress);
+    progress.budget.finish(&mut reporter.progress);
     reporter
-        .finish_library(source_library, LibraryStage::Collections, library_failed)
+        .finish_library(source_library, LibraryStage::Collections, progress.failed)
         .await;
 }

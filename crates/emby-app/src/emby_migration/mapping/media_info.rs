@@ -234,7 +234,7 @@ pub(super) fn media_info_for_insert(
     }
 }
 
-async fn resolve_strm_target_if_applicable(
+pub(in crate::emby_migration) async fn resolve_strm_target_if_applicable(
     root: &Path,
     target_path: &Path,
 ) -> AppResult<Option<String>> {
@@ -251,12 +251,12 @@ async fn resolve_strm_target_if_applicable(
     .await?;
     let content = String::from_utf8(bytes)
         .map_err(|_| AppError::ValidationError("Invalid STRM encoding".into()))?;
-    Ok(
-        emby_media::strm::resolve_strm_target(target_path, &content).map(|src| match src {
-            emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
-            emby_media::strm::MediaSource::Remote { url } => url,
-        }),
-    )
+    let target = emby_media::strm::resolve_strm_target(target_path, &content)
+        .ok_or_else(|| AppError::ValidationError("Invalid STRM target".into()))?;
+    Ok(Some(match target {
+        emby_media::strm::MediaSource::Local { path } => path.to_string_lossy().into_owned(),
+        emby_media::strm::MediaSource::Remote { url } => url,
+    }))
 }
 
 impl From<PreparedMediaInfo> for emby_core::media_info::ProbedMediaFields {
@@ -319,6 +319,20 @@ pub fn remap_media_stream_paths(streams: &mut Value, mappings: &[PathMapping]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_strm_wrappers_fail_the_file_read() -> AppResult<()> {
+        let root = tempfile::tempdir()?;
+        let file = root.path().join("movie.strm");
+        for invalid in [b"  ".as_slice(), &[0xff]] {
+            tokio::fs::write(&file, invalid).await?;
+            assert!(matches!(
+                resolve_strm_target_if_applicable(root.path(), &file).await,
+                Err(AppError::ValidationError(_))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn chapter_offsets_roundtrip_through_the_existing_dto() -> Result<(), Box<dyn std::error::Error>>

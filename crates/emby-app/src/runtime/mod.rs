@@ -285,7 +285,7 @@ pub struct ServiceFactory {
     pub indexing: IndexingState,
     pub jobs: JobRuntime,
     pub actor_enrichment: emby_scraping::scraper::ActorEnrichmentRuntime,
-    pub(crate) import_permit: Arc<tokio::sync::Semaphore>,
+    pub(crate) import_admission: Arc<crate::emby_migration::MigrationAdmission>,
     pub providers: emby_metadata::provider::ProviderResources,
 
     /// 防止手动/后台中文搜索索引重建并发重入
@@ -406,7 +406,7 @@ impl ServiceFactory {
             },
             jobs,
             actor_enrichment,
-            import_permit: Arc::new(tokio::sync::Semaphore::new(1)),
+            import_admission: Arc::default(),
             db,
             search_index_rebuild_running: Arc::new(AtomicBool::new(false)),
             config,

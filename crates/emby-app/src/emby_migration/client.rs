@@ -65,6 +65,32 @@ pub struct SourcePlaybackHistoryRow {
     pub(super) remote_address: String,
 }
 
+/// Keep status and transport evidence until the portrait retry decision.
+/// Other image consumers retain the same public AppError classification.
+#[derive(Debug)]
+pub(super) struct ImageFetchError {
+    pub(super) error: AppError,
+    pub(super) retryable: bool,
+}
+
+impl ImageFetchError {
+    fn http(status: StatusCode, base_url: &Url) -> Self {
+        Self {
+            retryable: crate::error::transient_http_status(status),
+            error: classify_source_http_status("image download", status, base_url),
+        }
+    }
+}
+
+impl From<AppError> for ImageFetchError {
+    fn from(error: AppError) -> Self {
+        Self {
+            error,
+            retryable: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum JsonFetchError {
     Http(StatusCode, AppError),
@@ -331,22 +357,29 @@ impl SourceEmby {
         M: FnMut(&Value) -> AppResult<T>,
     {
         let mut out = Vec::new();
-        let mut tracker = PageTracker::new(operation);
-        loop {
-            let start_index = tracker.next_start()?;
-            let url = build_url(start_index)?;
-            let value = self.get_json(url, operation).await?;
-            let page = strict_value_items(&value, operation)?;
-            let total = usize_field(&value, "TotalRecordCount").filter(|t| *t > 0);
-            let decision = tracker.record_page(page, total)?;
-            out.reserve(page.len());
-            for item in page {
-                out.push(map_item(item)?);
-            }
-            if matches!(decision, PageDecision::Done) {
-                return Ok(out);
-            }
+        let mut cursor = SourcePageCursor::new(operation);
+        while let Some(page) = cursor
+            .next_mapped(
+                |start| {
+                    let url = build_url(start);
+                    async move { self.list_page(url?, operation).await }
+                },
+                |items| {
+                    items
+                        .iter()
+                        .map(&mut map_item)
+                        .collect::<AppResult<Vec<T>>>()
+                },
+            )
+            .await?
+        {
+            out.extend(page.items);
         }
+        Ok(out)
+    }
+
+    async fn list_page(&self, url: Url, operation: &str) -> AppResult<SourcePageData> {
+        SourcePageData::parse(self.get_json(url, operation).await?, operation)
     }
 
     #[doc(hidden)]
@@ -362,35 +395,39 @@ impl SourceEmby {
             .await
     }
 
+    async fn user_page(&self, start: usize) -> AppResult<SourcePageData> {
+        let mut url = self.endpoint(&["Users", "Query"])?;
+        url.query_pairs_mut()
+            .append_pair("StartIndex", &start.to_string())
+            .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
+        match self.get_json_bounded(url, "user listing", None).await {
+            Ok(value) => SourcePageData::parse(value, "user listing"),
+            Err(JsonFetchError::Http(
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED,
+                _,
+            )) if start == 0 => {
+                // The legacy endpoint returns one complete list without offsets.
+                let mut page = self
+                    .list_page(self.endpoint(&["Users"])?, "user listing")
+                    .await?;
+                if page.total.is_some_and(|n| n > 0 && n != page.items.len()) {
+                    return Err(AppError::BadGateway(
+                        "Incomplete legacy user listing".into(),
+                    ));
+                }
+                page.total = Some(page.items.len());
+                Ok(page)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn preview_users(&self) -> AppResult<Vec<SourceUser>> {
         let mut users = Vec::new();
         let mut ids = HashSet::new();
-        let mut tracker = PageTracker::new("user listing");
-        loop {
-            let start = tracker.next_start()?;
-            let mut url = self.endpoint(&["Users", "Query"])?;
-            url.query_pairs_mut()
-                .append_pair("StartIndex", &start.to_string())
-                .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string());
-            let (value, legacy) = match self.get_json_bounded(url, "user listing", None).await {
-                Ok(value) => (value, false),
-                Err(JsonFetchError::Http(
-                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED,
-                    _,
-                )) if start == 0 => (
-                    self.get_json(self.endpoint(&["Users"])?, "user listing")
-                        .await?,
-                    true,
-                ),
-                Err(error) => return Err(error.into()),
-            };
-            let page = strict_value_items(&value, "user listing")?;
-            let total = usize_field(&value, "TotalRecordCount");
-            if total.is_none() && value.get("TotalRecordCount").is_some_and(|v| !v.is_null()) {
-                return Err(AppError::BadGateway("Invalid user listing count".into()));
-            }
-            let decision = tracker.record_page(page, total)?;
-            for item in page {
+        let mut cursor = SourcePageCursor::new("user listing");
+        while let Some(page) = cursor.next(|start| self.user_page(start)).await? {
+            for item in &page.items {
                 let user = source_user(item)
                     .filter(|user| ids.insert(user.id.clone()))
                     .ok_or_else(|| {
@@ -398,19 +435,8 @@ impl SourceEmby {
                     })?;
                 users.push(user);
             }
-            if legacy
-                && tracker
-                    .expected_total()
-                    .is_some_and(|total| total != users.len())
-            {
-                return Err(AppError::BadGateway(
-                    "Incomplete legacy user listing".into(),
-                ));
-            }
-            if legacy || decision == PageDecision::Done {
-                return Ok(users);
-            }
         }
+        Ok(users)
     }
 
     async fn preview_libraries(&self) -> AppResult<Vec<SourceLibrary>> {
@@ -533,7 +559,7 @@ impl SourceEmby {
         parent_id: &str,
         include_types: &str,
         start_index: usize,
-    ) -> AppResult<SourcePage> {
+    ) -> AppResult<SourcePageData> {
         let mut url = self.endpoint(&["Items"])?;
         url.query_pairs_mut()
             .append_pair("ParentId", parent_id)
@@ -551,7 +577,7 @@ impl SourceEmby {
         &self,
         parent_id: &str,
         start_index: usize,
-    ) -> AppResult<SourcePage> {
+    ) -> AppResult<SourcePageData> {
         let mut url = self.endpoint(&["Items"])?;
         url.query_pairs_mut()
             .append_pair("ParentId", parent_id)
@@ -572,7 +598,7 @@ impl SourceEmby {
         start_index: usize,
         fields: &str,
         operation: &str,
-    ) -> AppResult<SourcePage> {
+    ) -> AppResult<SourcePageData> {
         url.query_pairs_mut()
             .append_pair("EnableTotalRecordCount", "true")
             .append_pair("Fields", fields)
@@ -582,30 +608,35 @@ impl SourceEmby {
                 "EnableImageTypes",
                 "Primary,Backdrop,Thumb,Logo,Banner,Art,Disc",
             );
-        let value = self.get_json(url, operation).await?;
-        let items = strict_value_items(&value, operation)?.to_vec();
-        Ok(SourcePage {
-            total: usize_field(&value, "TotalRecordCount").filter(|t| *t > 0),
-            items,
-        })
+        self.list_page(url, operation).await
     }
 
-    pub(super) async fn collection_members(&self, collection_id: &str) -> AppResult<Vec<Value>> {
-        self.fetch_paginated_items("collection members", |start| {
-            let mut url = self.endpoint(&["Items"])?;
-            url.query_pairs_mut()
-                .append_pair("ParentId", collection_id)
-                .append_pair("Recursive", "false")
-                .append_pair("IncludeItemTypes", "Movie,Series,Episode,Video")
-                .append_pair("GroupItems", "false")
-                .append_pair("EnableTotalRecordCount", "true")
-                .append_pair("Fields", SOURCE_COLLECTION_MEMBER_FIELDS)
-                .append_pair("StartIndex", &start.to_string())
-                .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string())
-                .append_pair("EnableImages", "false");
-            Ok(url)
-        })
-        .await
+    pub(super) async fn collection_members(
+        &self,
+        collection_id: &str,
+    ) -> AppResult<CollectionMembers> {
+        let mut members = CollectionMembers::default();
+        let mut cursor = SourcePageCursor::new("collection members");
+        while let Some(page) = cursor
+            .next(|start| async move {
+                let mut url = self.endpoint(&["Items"])?;
+                url.query_pairs_mut()
+                    .append_pair("ParentId", collection_id)
+                    .append_pair("Recursive", "false")
+                    .append_pair("IncludeItemTypes", "Movie,Series,Episode,Video")
+                    .append_pair("GroupItems", "false")
+                    .append_pair("EnableTotalRecordCount", "true")
+                    .append_pair("Fields", SOURCE_COLLECTION_MEMBER_FIELDS)
+                    .append_pair("StartIndex", &start.to_string())
+                    .append_pair("Limit", &SOURCE_PAGE_SIZE.to_string())
+                    .append_pair("EnableImages", "false");
+                self.list_page(url, "collection members").await
+            })
+            .await?
+        {
+            members.extend(page);
+        }
+        Ok(members)
     }
 
     /// Batch-fetches `ProviderIds` for parent Series IDs (or generic item IDs)
@@ -870,11 +901,23 @@ impl SourceEmby {
         image_type: &str,
         index: i32,
     ) -> AppResult<Option<DownloadedImage>> {
+        self.image_classified(prefix, item_id, image_type, index)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(super) async fn image_classified(
+        &self,
+        prefix: &str,
+        item_id: &str,
+        image_type: &str,
+        index: i32,
+    ) -> Result<Option<DownloadedImage>, ImageFetchError> {
         let _permit =
             self.image_semaphore.acquire().await.map_err(|_| {
                 AppError::ServiceUnavailable("源 Emby 图片下载并发队列暂不可用".into())
             })?;
-        self.image_resized(
+        self.fetch_image(
             prefix,
             item_id,
             image_type,
@@ -894,6 +937,20 @@ impl SourceEmby {
         max_size: Option<u32>,
         max_bytes: usize,
     ) -> AppResult<Option<DownloadedImage>> {
+        self.fetch_image(prefix, item_id, image_type, index, max_size, max_bytes)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn fetch_image(
+        &self,
+        prefix: &str,
+        item_id: &str,
+        image_type: &str,
+        index: i32,
+        max_size: Option<u32>,
+        max_bytes: usize,
+    ) -> Result<Option<DownloadedImage>, ImageFetchError> {
         let index_text = index.to_string();
         let indexed_image = image_type.eq_ignore_ascii_case("Backdrop")
             || image_type.eq_ignore_ascii_case("Chapter");
@@ -913,22 +970,15 @@ impl SourceEmby {
         if max_size.is_some() {
             request = request.timeout(Duration::from_secs(15));
         }
-        let response = request.send().await.map_err(|error| {
-            AppError::from(classify_source_transport_error(
-                "image download",
-                error,
-                &self.base_url,
-            ))
+        let response = request.send().await.map_err(|error| ImageFetchError {
+            retryable: crate::error::transient_http_transport(&error),
+            error: classify_source_transport_error("image download", error, &self.base_url).into(),
         })?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(classify_source_http_status(
-                "image download",
-                response.status(),
-                &self.base_url,
-            ));
+            return Err(ImageFetchError::http(response.status(), &self.base_url));
         }
         if response
             .content_length()
@@ -936,7 +986,8 @@ impl SourceEmby {
         {
             return Err(AppError::ValidationError(format!(
                 "Source image exceeds {max_bytes} bytes"
-            )));
+            ))
+            .into());
         }
         let content_type = response
             .headers()
@@ -946,14 +997,13 @@ impl SourceEmby {
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| {
-                let is_timeout = error.is_timeout();
-                tracing::warn!(error = %error.without_url(), "Source Emby image body read failed");
-                if is_timeout {
+            let chunk = chunk.map_err(|error| ImageFetchError {
+                retryable: crate::error::transient_http_transport(&error),
+                error: if error.is_timeout() {
                     AppError::GatewayTimeout("读取源 Emby 图片响应超时".into())
                 } else {
                     AppError::BadGateway("读取源 Emby 图片响应失败".into())
-                }
+                },
             })?;
             if bytes
                 .len()
@@ -962,7 +1012,8 @@ impl SourceEmby {
             {
                 return Err(AppError::ValidationError(format!(
                     "Source image exceeds {max_bytes} bytes"
-                )));
+                ))
+                .into());
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -990,9 +1041,115 @@ pub(super) fn playlist_member(item: &Value) -> Option<SourceMediaDescriptor> {
     }
 }
 
-pub struct SourcePage {
-    pub(super) items: Vec<Value>,
-    pub(super) total: Option<usize>,
+pub struct SourcePageData {
+    items: Vec<Value>,
+    total: Option<usize>,
+}
+
+impl SourcePageData {
+    fn parse(mut value: Value, operation: &str) -> AppResult<Self> {
+        let total = usize_field(&value, "TotalRecordCount");
+        if total.is_none() && value.get("TotalRecordCount").is_some_and(|v| !v.is_null()) {
+            return Err(AppError::BadGateway(format!("Invalid {operation} count")));
+        }
+        let items = match &mut value {
+            Value::Array(items) => Some(items),
+            Value::Object(object) => object.get_mut("Items").and_then(Value::as_array_mut),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            AppError::BadGateway(format!(
+                "源 Emby {operation} 响应缺少 Items 数组，请确认源服务器接口正常"
+            ))
+        })?;
+        Ok(Self {
+            items: std::mem::take(items),
+            total,
+        })
+    }
+}
+
+pub struct SourcePage<T = Value> {
+    // The streaming adapter's public test API calls this offset "start".
+    pub start: usize,
+    pub items: Vec<T>,
+    pub expected_total: Option<usize>,
+    pub(super) done: bool,
+}
+
+impl SourcePage {
+    pub(super) fn pass_total(&self) -> usize {
+        self.expected_total
+            .unwrap_or(0)
+            .max(self.start.saturating_add(self.items.len()))
+    }
+}
+
+pub(super) struct SourcePageCursor {
+    tracker: PageTracker,
+    done: bool,
+}
+
+impl SourcePageCursor {
+    pub(super) fn new(operation: impl Into<String>) -> Self {
+        Self {
+            tracker: PageTracker::new(operation),
+            done: false,
+        }
+    }
+
+    pub(super) async fn next<Fut>(
+        &mut self,
+        fetch: impl FnOnce(usize) -> Fut,
+    ) -> AppResult<Option<SourcePage>>
+    where
+        Fut: Future<Output = AppResult<SourcePageData>>,
+    {
+        self.next_mapped(fetch, Ok).await
+    }
+
+    async fn next_mapped<T, Fut>(
+        &mut self,
+        fetch: impl FnOnce(usize) -> Fut,
+        convert: impl FnOnce(Vec<Value>) -> AppResult<Vec<T>>,
+    ) -> AppResult<Option<SourcePage<T>>>
+    where
+        Fut: Future<Output = AppResult<SourcePageData>>,
+    {
+        if self.done {
+            return Ok(None);
+        }
+        // Errors are terminal. Only a validated non-final page reopens the cursor.
+        self.done = true;
+        let start = self.tracker.next_start()?;
+        let SourcePageData { items, total } = fetch(start).await?;
+        let done = self.tracker.record_page(&items, total)? == PageDecision::Done;
+        let items = convert(items)?;
+        self.done = done;
+        Ok(Some(SourcePage {
+            start,
+            items,
+            expected_total: self.tracker.expected_total(),
+            done,
+        }))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CollectionMembers {
+    pub(super) descriptors: Vec<SourceMediaDescriptor>,
+    pub(super) malformed: usize,
+}
+
+impl CollectionMembers {
+    fn extend(&mut self, page: SourcePage) {
+        for item in page.items {
+            match SourceMediaDescriptor::from_value(&item) {
+                Some(descriptor) => self.descriptors.push(descriptor),
+                None => self.malformed += 1,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1001,8 +1158,7 @@ pub enum PageDecision {
     Done,
 }
 
-/// Shared safe pagination state machine used by both `fetch_paginated_mapped`
-/// and streaming library/collection page loops in `engine.rs`.
+/// Validation and offset state for `SourcePageCursor`.
 ///
 /// Guarantees:
 /// - Rejects exceeding `MAX_PAGINATION_PAGES`.
@@ -1179,7 +1335,8 @@ pub(super) struct ImportedImageCache {
 
 #[derive(Default)]
 pub struct LibraryImportContext {
-    pub(super) committed_folders: HashMap<i64, ObservedScrapeIdentity>,
+    pub(super) hierarchy: HierarchyCoordinator,
+    pub(super) prefetched: HierarchyStore,
     pub source_series_targets: HashMap<String, i64>,
     pub source_season_targets: HashMap<String, items::MigrationSeasonTarget>,
     pub source_series_season_targets: HashMap<(String, i32), i64>,
@@ -1187,63 +1344,26 @@ pub struct LibraryImportContext {
     pub implicit_season_targets: HashMap<i64, i64>,
     /// Explicit ownership takes precedence over a shared series/number coordinate.
     pub explicit_season_owners: HashMap<i64, String>,
-    pub source_series_items: HashMap<String, usize>,
-    pub source_season_items: HashMap<String, usize>,
-    pub source_series_season_items: HashMap<(String, Option<i32>), usize>,
-    pub prefetched_hierarchy_items: Vec<Value>,
-}
-
-impl LibraryImportContext {
-    pub(super) fn prefetched_series(&self, id: &str) -> Option<&Value> {
-        self.prefetched_hierarchy_items
-            .get(*self.source_series_items.get(id)?)
-    }
-
-    pub(super) fn prefetched_season(&self, id: &str) -> Option<&Value> {
-        self.prefetched_hierarchy_items
-            .get(*self.source_season_items.get(id)?)
-    }
-
-    pub fn record_prefetched_hierarchy_item(&mut self, mut item: Value) {
-        // Keep all fields consumed by hierarchy resolution and finalization.
-        // Folder metadata never uses per-file tracks or alternate sources.
-        if let Some(object) = item.as_object_mut() {
-            for field in [
-                "MediaSources",
-                "MediaStreams",
-                "UserData",
-                "UserDataList",
-                "ChildItems",
-            ] {
-                object.remove(field);
-            }
-        }
-        let position = self.prefetched_hierarchy_items.len();
-        match string_field(&item, "Type").as_deref() {
-            Some("Series") => {
-                if let Some(id) = string_field(&item, "Id") {
-                    self.source_series_items.insert(id, position);
-                }
-            }
-            Some("Season") => {
-                if let Some(id) = string_field(&item, "Id") {
-                    self.source_season_items.insert(id, position);
-                }
-                if let Some(series_id) = string_field(&item, "SeriesId") {
-                    let key = (series_id, i32_field(&item, "IndexNumber"));
-                    self.source_series_season_items.insert(key, position);
-                }
-            }
-            _ => {}
-        }
-        // Keep source order and account for every item, including skipped folders.
-        self.prefetched_hierarchy_items.push(item);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portrait_http_retry_allowlist_is_independent_of_gateway_messages() -> anyhow::Result<()> {
+        let url = Url::parse("https://source.test/")?;
+        for code in [
+            400, 401, 403, 404, 410, 413, 415, 422, 408, 429, 500, 501, 502, 503, 504, 505, 599,
+        ] {
+            let failure = ImageFetchError::http(StatusCode::from_u16(code)?, &url);
+            assert_eq!(
+                failure.retryable,
+                matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn preview_enforces_the_byte_budget_even_without_content_length() -> anyhow::Result<()> {
@@ -1274,31 +1394,61 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prefetch_indexes_hierarchy_without_creating_targets_or_reordering_items() {
-        let mut context = LibraryImportContext::default();
-        let series = json!({"Type": "Series", "Id": "s"});
-        let season = json!({"Type": "Season", "Id": "a", "SeriesId": "s", "IndexNumber": "0"});
-        let unknown = json!({"Type": "Season", "Id": "b", "SeriesId": "s"});
-        for item in [&season, &series, &unknown] {
-            context.record_prefetched_hierarchy_item(item.clone());
+    #[tokio::test]
+    async fn cursor_advances_by_received_length_and_maps_members_before_the_next_fetch()
+    -> AppResult<()> {
+        let mut members = CollectionMembers::default();
+        let mut cursor = SourcePageCursor::new("members");
+        let mut starts = Vec::new();
+        while let Some(page) = cursor
+            .next(|start| {
+                starts.push(start);
+                let response = match start {
+                    0 => json!({"Items":[{"Id":"b","Overview":"unused"},{}],"TotalRecordCount":3}),
+                    2 => json!({"Items":[{"Id":"a"}],"TotalRecordCount":2}),
+                    _ => panic!("cursor fetched beyond completion"),
+                };
+                std::future::ready(SourcePageData::parse(response, "members"))
+            })
+            .await?
+        {
+            assert_eq!(page.expected_total, Some(3));
+            assert_eq!(page.done, page.start == 2);
+            members.extend(page);
+            assert_eq!(members.malformed, 1);
         }
+        assert_eq!(starts, [0, 2]);
+        assert_eq!(members.descriptors[0].source_item_id, "b");
+        assert_eq!(members.descriptors[1].source_item_id, "a");
+        Ok(())
+    }
 
-        assert_eq!(context.source_series_items["s"], 1);
-        assert_eq!(context.source_season_items["a"], 0);
-        assert_eq!(
-            context.source_series_season_items[&("s".into(), Some(0))],
-            0
-        );
-        assert_eq!(context.source_series_season_items[&("s".into(), None)], 2);
-        assert_eq!(context.prefetched_series("s"), Some(&series));
-        assert_eq!(context.prefetched_season("a"), Some(&season));
-        assert_eq!(hierarchy_target(&series, &context), None);
-        assert_eq!(hierarchy_target(&season, &context), None);
-        assert_eq!(
-            context.prefetched_hierarchy_items,
-            [season, series, unknown]
-        );
+    #[tokio::test]
+    async fn cursor_rejects_truncation_and_cycles_and_stops_after_an_error() -> AppResult<()> {
+        for items in [vec![], vec![json!({"Id":"a"})]] {
+            let mut cursor = SourcePageCursor::new("test");
+            cursor
+                .next(|_| async {
+                    Ok(SourcePageData {
+                        items: vec![json!({"Id":"a"})],
+                        total: Some(2),
+                    })
+                })
+                .await?;
+            assert!(
+                cursor
+                    .next(|_| async move { Ok(SourcePageData { items, total: None }) })
+                    .await
+                    .is_err()
+            );
+            assert!(
+                cursor
+                    .next(|_| std::future::ready(Err(AppError::MissingObject)))
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
     }
 
     #[test]

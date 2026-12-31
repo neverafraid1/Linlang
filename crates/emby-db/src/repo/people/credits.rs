@@ -2,8 +2,8 @@
 //! shared across titles, but a display name is never an identity.
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, ExprTrait,
-    QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    ExprTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
     sea_query::{Expr, Query},
 };
 use serde_json::Value;
@@ -23,13 +23,63 @@ use crate::{
 
 type ProviderId = (String, String);
 
-fn provider_ids(ids: &Value) -> DbResult<BTreeMap<String, String>> {
+pub(super) fn normalize_provider_pair(
+    provider: &str,
+    external_id: &str,
+) -> Option<(String, String)> {
+    let mut name = provider.trim().to_ascii_lowercase();
+    if name.is_empty() || name == "official website" {
+        return None;
+    }
+    if name == "tvdbperson" {
+        name = "tvdb".into();
+    }
+    let trimmed = external_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = if name == "imdb" {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
+    };
+    Some((name, id))
+}
+
+/// Infer an implicit primary lookup identity when a caller omits an explicit
+/// lookup pair (for example, `identity_key = "tmdb-person-42"` paired with
+/// `provider_ids["Tmdb"] = "42"`).
+pub(super) fn inferred_primary_lookup(
+    identity_key: &str,
+    providers: &BTreeMap<String, String>,
+) -> Option<(String, String)> {
+    for (prefix, provider) in [
+        ("tmdb-person-", "tmdb"),
+        ("tvdb-person-", "tvdb"),
+        ("bangumi-person-", "bangumi"),
+    ] {
+        if let Some(id) = identity_key.strip_prefix(prefix) {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && providers.get(provider).is_some_and(|v| v == trimmed) {
+                return Some((provider.to_owned(), trimmed.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn provider_ids(ids: &Value) -> DbResult<BTreeMap<String, String>> {
     let fields = ids
         .as_object()
         .ok_or_else(|| DbError::ValidationError("Invalid person provider IDs".into()))?;
     let mut result = BTreeMap::new();
     for (name, value) in fields {
         let mut name = name.trim().to_ascii_lowercase();
+        // Official homepage URLs belong strictly in `external_urls`, never as
+        // globally unique person identities in `person_provider_ids`.
+        if name == "official website" {
+            continue;
+        }
         if name == "tvdbperson" {
             name = "tvdb".into();
         }
@@ -91,6 +141,22 @@ impl Profile {
     }
 }
 
+async fn lock_identity_names(tx: &DatabaseTransaction, locks: Vec<String>) -> DbResult<()> {
+    if locks.is_empty() {
+        return Ok(());
+    }
+    // arch-guard: allow-raw-sql(PostgreSQL sorted transaction advisory locks over a batch of UNNESTed person identities)
+    let stmt = Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock(k) FROM (
+            SELECT DISTINCT hashtextextended(name, 0) k FROM unnest($1::text[]) names(name) ORDER BY k
+         ) locks",
+        [locks.into()],
+    );
+    tx.execute_raw(stmt).await.map_err(orm_err)?;
+    Ok(())
+}
+
 // Lock even currently unbound keys. Two concurrent scrapes can introduce
 // different local keys for the same external person. Acquire the entire batch
 // in a deterministic order before deciding which key will own the profile.
@@ -105,13 +171,26 @@ async fn lock_identities(
             locks.push(format!("person:provider:{provider}:{id}"));
         }
     }
-    // arch-guard: allow-raw-sql(PostgreSQL sorted transaction advisory locks over a batch of UNNESTed person identities)
-    let stmt = Statement::from_sql_and_values(DbBackend::Postgres,
-        "SELECT pg_advisory_xact_lock(k) FROM (
-            SELECT DISTINCT hashtextextended(name, 0) k FROM unnest($1::text[]) names(name) ORDER BY k
-         ) locks", [locks.into()]);
-    tx.execute_raw(stmt).await.map_err(orm_err)?;
-    Ok(())
+    lock_identity_names(tx, locks).await
+}
+
+/// Acquire the same sorted advisory lock set as [`lock_identities`] strictly
+/// BEFORE mutating `people` during metadata enrichment to prevent AB-BA deadlocks.
+pub(super) async fn lock_person_identities(
+    tx: &DatabaseTransaction,
+    identity_key: &str,
+    providers: &BTreeMap<String, String>,
+    primary_lookup: Option<&ProviderId>,
+) -> DbResult<()> {
+    let mut locks = Vec::with_capacity(1 + providers.len() + usize::from(primary_lookup.is_some()));
+    locks.push(format!("person:key:{identity_key}"));
+    for (provider, id) in providers {
+        locks.push(format!("person:provider:{provider}:{id}"));
+    }
+    if let Some((provider, id)) = primary_lookup {
+        locks.push(format!("person:provider:{provider}:{id}"));
+    }
+    lock_identity_names(tx, locks).await
 }
 
 async fn canonical_keys(
@@ -218,12 +297,156 @@ async fn insert_bindings(
     Ok(())
 }
 
-pub(super) async fn add_provider_ids(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BindingConflict {
+    pub(super) provider: String,
+    pub(super) external_id: String,
+    pub(super) owner_person_id: Option<i64>,
+    pub(super) existing_external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RefreshBindingPlan {
+    pub(super) to_insert: Vec<ProviderId>,
+    pub(super) skipped_conflicts: Vec<BindingConflict>,
+}
+
+pub(super) fn classify_refresh_bindings(
+    target_person_id: i64,
+    providers: &BTreeMap<String, String>,
+    primary_lookup: Option<&ProviderId>,
+    target_existing: &HashMap<String, String>,
+    pair_owners: &HashMap<ProviderId, i64>,
+) -> Result<RefreshBindingPlan, BindingConflict> {
+    if let Some((primary_provider, primary_id)) = primary_lookup {
+        if let Some(&owner_id) = pair_owners.get(&(primary_provider.clone(), primary_id.clone()))
+            && owner_id != target_person_id
+        {
+            return Err(BindingConflict {
+                provider: primary_provider.clone(),
+                external_id: primary_id.clone(),
+                owner_person_id: Some(owner_id),
+                existing_external_id: None,
+            });
+        }
+        if let Some(existing_id) = target_existing.get(primary_provider)
+            && existing_id != primary_id
+        {
+            return Err(BindingConflict {
+                provider: primary_provider.clone(),
+                external_id: primary_id.clone(),
+                owner_person_id: Some(target_person_id),
+                existing_external_id: Some(existing_id.clone()),
+            });
+        }
+    }
+
+    let mut to_insert = Vec::new();
+    let mut skipped_conflicts = Vec::new();
+    for (provider, external_id) in providers {
+        if target_existing
+            .get(provider)
+            .is_some_and(|existing| existing == external_id)
+        {
+            continue;
+        }
+        if let Some(&owner_id) = pair_owners.get(&(provider.clone(), external_id.clone()))
+            && owner_id != target_person_id
+        {
+            skipped_conflicts.push(BindingConflict {
+                provider: provider.clone(),
+                external_id: external_id.clone(),
+                owner_person_id: Some(owner_id),
+                existing_external_id: None,
+            });
+            continue;
+        }
+        if let Some(existing_id) = target_existing.get(provider) {
+            skipped_conflicts.push(BindingConflict {
+                provider: provider.clone(),
+                external_id: external_id.clone(),
+                owner_person_id: Some(target_person_id),
+                existing_external_id: Some(existing_id.clone()),
+            });
+            continue;
+        }
+        to_insert.push((provider.clone(), external_id.clone()));
+    }
+    Ok(RefreshBindingPlan {
+        to_insert,
+        skipped_conflicts,
+    })
+}
+
+/// Verify under the held identity advisory locks that `primary` does not
+/// already belong to a different person (and does not contradict this person's
+/// own binding for the same provider) before writing biography/portrait edits.
+pub(super) async fn primary_identity_available(
     tx: &DatabaseTransaction,
     key: &str,
-    ids: &Value,
+    expected_person_id: Option<i64>,
+    primary: &ProviderId,
+) -> DbResult<bool> {
+    let mut query = people::Entity::find()
+        .select_only()
+        .column(people::Column::Id)
+        .filter(people::Column::IdentityKey.eq(key));
+    if let Some(pid) = expected_person_id {
+        query = query.filter(people::Column::Id.eq(pid));
+    }
+    let Some(target_id) = query.into_tuple::<i64>().one(tx).await.map_err(orm_err)? else {
+        return Ok(true);
+    };
+    let existing = bindings::Entity::find()
+        .filter(
+            Condition::any()
+                .add(
+                    bindings::Column::Provider
+                        .eq(primary.0.as_str())
+                        .and(bindings::Column::ExternalId.eq(primary.1.as_str())),
+                )
+                .add(
+                    bindings::Column::PersonId
+                        .eq(target_id)
+                        .and(bindings::Column::Provider.eq(primary.0.as_str())),
+                ),
+        )
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    for row in existing {
+        if row.provider == primary.0 && row.external_id == primary.1 && row.person_id != target_id {
+            tracing::warn!(
+                identity_key = key,
+                person_id = target_id,
+                owner_person_id = row.person_id,
+                provider = %primary.0,
+                external_id = %primary.1,
+                "Aborting person metadata refresh because primary identity belongs to another person"
+            );
+            return Ok(false);
+        }
+        if row.person_id == target_id && row.provider == primary.0 && row.external_id != primary.1 {
+            tracing::warn!(
+                identity_key = key,
+                person_id = target_id,
+                provider = %primary.0,
+                expected_external_id = %primary.1,
+                existing_external_id = %row.external_id,
+                "Aborting person metadata refresh because person already owns a different primary identity"
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) async fn add_provider_ids_checked(
+    tx: &DatabaseTransaction,
+    key: &str,
+    providers: &BTreeMap<String, String>,
+    primary_lookup: Option<&ProviderId>,
 ) -> DbResult<()> {
-    let providers = provider_ids(ids)?;
     if providers.is_empty() {
         return Ok(());
     }
@@ -236,14 +459,85 @@ pub(super) async fn add_provider_ids(
         .await
         .map_err(orm_err)?
         .ok_or_else(|| DbError::NotFound("Person".into()))?;
-    insert_bindings(
-        tx,
-        providers
-            .into_iter()
-            .map(|(name, id_string)| ((id, name), id_string))
-            .collect(),
-    )
-    .await
+    let mut scope = Condition::any().add(bindings::Column::PersonId.eq(id));
+    for (provider, external_id) in providers
+        .iter()
+        .map(|(p, id)| (p.as_str(), id.as_str()))
+        .chain(primary_lookup.map(|(p, id)| (p.as_str(), id.as_str())))
+    {
+        scope = scope.add(
+            bindings::Column::Provider
+                .eq(provider)
+                .and(bindings::Column::ExternalId.eq(external_id)),
+        );
+    }
+    let existing = bindings::Entity::find()
+        .filter(scope)
+        .all(tx)
+        .await
+        .map_err(orm_err)?;
+    let mut target_existing = HashMap::new();
+    let mut pair_owners = HashMap::new();
+    for binding in existing {
+        if binding.person_id == id {
+            target_existing.insert(binding.provider.clone(), binding.external_id.clone());
+        }
+        pair_owners.insert((binding.provider, binding.external_id), binding.person_id);
+    }
+    let plan = match classify_refresh_bindings(
+        id,
+        providers,
+        primary_lookup,
+        &target_existing,
+        &pair_owners,
+    ) {
+        Ok(plan) => plan,
+        Err(conflict) => {
+            tracing::warn!(
+                identity_key = key,
+                person_id = id,
+                owner_person_id = conflict.owner_person_id,
+                provider = %conflict.provider,
+                external_id = %conflict.external_id,
+                existing_external_id = conflict.existing_external_id.as_deref(),
+                "Aborting person provider binding because primary identity conflicts"
+            );
+            return Err(DbError::Conflict(format!(
+                "Primary person identity {}:{} conflicts with an existing binding",
+                conflict.provider, conflict.external_id
+            )));
+        }
+    };
+    for conflict in &plan.skipped_conflicts {
+        tracing::warn!(
+            identity_key = key,
+            person_id = id,
+            owner_person_id = conflict.owner_person_id,
+            provider = %conflict.provider,
+            external_id = %conflict.external_id,
+            existing_external_id = conflict.existing_external_id.as_deref(),
+            "Skipping conflicting supplementary person provider binding"
+        );
+    }
+    if plan.to_insert.is_empty() {
+        return Ok(());
+    }
+    let models = plan
+        .to_insert
+        .into_iter()
+        .map(|(provider, external_id)| bindings::ActiveModel {
+            person_id: Set(id),
+            provider: Set(provider),
+            external_id: Set(external_id),
+        })
+        .collect::<Vec<_>>();
+    for chunk in models.chunks(1000) {
+        bindings::Entity::insert_many(chunk.iter().cloned())
+            .exec_without_returning(tx)
+            .await
+            .map_err(orm_err)?;
+    }
+    Ok(())
 }
 
 /// Map each incoming key to the canonical profile and public ID. The common
@@ -522,4 +816,97 @@ pub(crate) async fn replace_credits(
         .map_err(orm_err)?
         .rows_affected();
     Ok(removed + changed != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn person_provider_ids_excludes_official_website_case_insensitively() -> DbResult<()> {
+        let ids = json!({
+            "Tmdb": "1234",
+            "Imdb": "NM0001234",
+            "TvdbPerson": "5678",
+            "Official Website": "https://actor.example.com",
+            " official website ": ""
+        });
+        let parsed = provider_ids(&ids)?;
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("tmdb").map(String::as_str), Some("1234"));
+        assert_eq!(parsed.get("imdb").map(String::as_str), Some("nm0001234"));
+        assert_eq!(parsed.get("tvdb").map(String::as_str), Some("5678"));
+        assert!(!parsed.contains_key("official website"));
+        assert!(normalize_provider_pair("Official Website", "https://example.com").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn classify_refresh_bindings_skips_supplementary_conflicts_and_aborts_primary_conflict() {
+        let providers = BTreeMap::from([
+            ("tmdb".to_string(), "42".to_string()),
+            ("imdb".to_string(), "nm0000042".to_string()),
+            ("tvdb".to_string(), "77".to_string()),
+        ]);
+        let primary = ("tmdb".to_string(), "42".to_string());
+
+        // Case 1: Another person owns supplementary IMDb ID -> skip IMDb, still insert TVDB.
+        let target_existing = HashMap::from([("tmdb".to_string(), "42".to_string())]);
+        let pair_owners = HashMap::from([
+            (("tmdb".to_string(), "42".to_string()), 10),
+            (("imdb".to_string(), "nm0000042".to_string()), 20),
+        ]);
+        let plan = classify_refresh_bindings(
+            10,
+            &providers,
+            Some(&primary),
+            &target_existing,
+            &pair_owners,
+        );
+        let Ok(plan) = plan else {
+            panic!("supplementary conflict must not abort refresh");
+        };
+        assert_eq!(plan.to_insert, vec![("tvdb".to_string(), "77".to_string())]);
+        assert_eq!(plan.skipped_conflicts.len(), 1);
+        assert_eq!(plan.skipped_conflicts[0].provider, "imdb");
+        assert_eq!(plan.skipped_conflicts[0].owner_person_id, Some(20));
+
+        // Case 2: Another person owns the primary lookup identity -> abort enrichment.
+        let wrong_owner = HashMap::from([(("tmdb".to_string(), "42".to_string()), 99)]);
+        let conflict = classify_refresh_bindings(
+            10,
+            &providers,
+            Some(&primary),
+            &HashMap::new(),
+            &wrong_owner,
+        );
+        assert!(matches!(
+            conflict,
+            Err(BindingConflict {
+                ref provider,
+                ref external_id,
+                owner_person_id: Some(99),
+                ..
+            }) if provider == "tmdb" && external_id == "42"
+        ));
+
+        // Case 3: Target already has a different primary ID -> abort enrichment.
+        let conflicting_target = HashMap::from([("tmdb".to_string(), "100".to_string())]);
+        let target_conflict = classify_refresh_bindings(
+            10,
+            &providers,
+            Some(&primary),
+            &conflicting_target,
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            target_conflict,
+            Err(BindingConflict {
+                ref provider,
+                existing_external_id: Some(ref existing),
+                ..
+            }) if provider == "tmdb" && existing == "100"
+        ));
+    }
 }

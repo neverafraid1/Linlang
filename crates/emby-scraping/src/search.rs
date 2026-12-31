@@ -67,11 +67,12 @@ pub async fn search(
     let mut successful_provider_requests = 0usize;
     let mut provider_errors: Vec<(&str, emby_metadata::MetadataError)> = Vec::new();
     let sources = provider_cfg.providers.scrape_sources();
-    let selected_sources = select_remote_search_sources(
+    let selected_sources = select_remote_search_sources_for_query(
         &sources,
         &scrape_opts.metadata_fetcher_order,
         media_type,
         search_provider_filter,
+        &query,
     );
     for source in selected_sources {
         match source.provider.search(&query).await {
@@ -141,14 +142,87 @@ pub fn select_remote_search_indices(
     selected
 }
 
-fn select_remote_search_sources<'a, 'b>(
+fn has_non_empty_provider_id(
+    provider_ids: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> bool {
+    provider_ids
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty())
+}
+
+fn source_matches_direct_provider_id(
+    source_name: &str,
+    media_type: MediaType,
+    provider_ids: &std::collections::HashMap<String, String>,
+) -> bool {
+    match source_name {
+        "TheMovieDb" => {
+            has_non_empty_provider_id(provider_ids, "Tmdb")
+                || has_non_empty_provider_id(provider_ids, "Imdb")
+        }
+        "TheTvDb" => {
+            has_non_empty_provider_id(provider_ids, "Tvdb")
+                || (matches!(media_type, MediaType::Movie | MediaType::Series)
+                    && has_non_empty_provider_id(provider_ids, "Imdb"))
+        }
+        "Bangumi" => has_non_empty_provider_id(provider_ids, "Bangumi"),
+        _ => false,
+    }
+}
+
+fn source_explicit_id_key(source_name: &str) -> Option<&'static str> {
+    match source_name {
+        "TheMovieDb" => Some("Tmdb"),
+        "TheTvDb" => Some("Tvdb"),
+        "Bangumi" => Some("Bangumi"),
+        _ => None,
+    }
+}
+
+fn select_remote_search_sources_for_query<'a, 'b>(
     sources: &'a [crate::scraper::ScrapeSource<'b>],
     fetcher_order: &[String],
     media_type: MediaType,
     search_provider_filter: Option<&str>,
+    query: &emby_metadata::provider::MetadataSearchQuery,
 ) -> Vec<&'a crate::scraper::ScrapeSource<'b>> {
     let names: Vec<&str> = sources.iter().map(|source| source.name).collect();
-    select_remote_search_indices(&names, fetcher_order, media_type, search_provider_filter)
+    let mut indices =
+        select_remote_search_indices(&names, fetcher_order, media_type, search_provider_filter);
+
+    // Allow manual RemoteSearch by direct ProviderIds (`Tvdb` / `Bangumi` /
+    // `Tmdb`, or explicit TVDB filter + `Imdb`) even when the library fetcher
+    // list omits that provider or defaults to TMDB-only.
+    for (idx, source) in sources.iter().enumerate() {
+        if indices.contains(&idx) || !source.provider.supports(media_type) {
+            continue;
+        }
+        if let Some(filter) = search_provider_filter
+            && !fetcher_matches(filter, source.name)
+        {
+            continue;
+        }
+        let explicit_own_id = source_explicit_id_key(source.name)
+            .is_some_and(|key| has_non_empty_provider_id(&query.provider_ids, key));
+        let explicit_filtered_imdb = search_provider_filter.is_some()
+            && source_matches_direct_provider_id(source.name, media_type, &query.provider_ids);
+        if explicit_own_id || explicit_filtered_imdb {
+            indices.push(idx);
+        }
+    }
+
+    // When `Name` is blank (ID-only manual RemoteSearch), only query providers
+    // that have a matching direct external ID in `query.provider_ids`.
+    if query.name.trim().is_empty() {
+        indices.retain(|&idx| {
+            sources.get(idx).is_some_and(|source| {
+                source_matches_direct_provider_id(source.name, media_type, &query.provider_ids)
+            })
+        });
+    }
+
+    indices
         .into_iter()
         .filter_map(|idx| sources.get(idx))
         .collect()
@@ -213,4 +287,149 @@ fn combine_metadata_search_errors_preserves_single_error_and_avoids_500() {
     assert!(matches!(multi, MetadataError::BadGateway(_)));
     let msg = multi.to_string();
     assert!(msg.contains("TheMovieDb") && msg.contains("TheTvDb"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use async_trait::async_trait;
+    use emby_metadata::error::ProviderResult;
+    use emby_metadata::provider::{
+        MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery, MetadataSearchResult,
+        RemoteImageResult,
+    };
+
+    use super::select_remote_search_sources_for_query;
+    use crate::scraper::ScrapeSource;
+
+    struct StubProvider(&'static str);
+
+    #[async_trait]
+    impl MetadataProvider for StubProvider {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn priority(&self) -> u32 {
+            1
+        }
+        fn supports(&self, media_type: MediaType) -> bool {
+            match self.0 {
+                "TheMovieDb" => true,
+                "TheTvDb" | "Bangumi" => !matches!(media_type, MediaType::Person),
+                _ => false,
+            }
+        }
+        async fn search(
+            &self,
+            _query: &MetadataSearchQuery,
+        ) -> ProviderResult<Vec<MetadataSearchResult>> {
+            Ok(Vec::new())
+        }
+        async fn get_metadata(
+            &self,
+            _external_id: &str,
+            _media_type: MediaType,
+            _language: Option<&str>,
+        ) -> ProviderResult<MetadataResult> {
+            Ok(MetadataResult::default())
+        }
+        async fn get_images(
+            &self,
+            _external_id: &str,
+            _media_type: MediaType,
+        ) -> ProviderResult<Vec<RemoteImageResult>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn id_only_remote_search_routes_to_matching_providers_only() {
+        let tmdb = StubProvider("TheMovieDb");
+        let tvdb = StubProvider("TheTvDb");
+        let bgm = StubProvider("Bangumi");
+        let sources = [
+            ScrapeSource {
+                name: "TheMovieDb",
+                priority: 1,
+                provider: &tmdb,
+            },
+            ScrapeSource {
+                name: "TheTvDb",
+                priority: 2,
+                provider: &tvdb,
+            },
+            ScrapeSource {
+                name: "Bangumi",
+                priority: 3,
+                provider: &bgm,
+            },
+        ];
+        let tmdb_only = ["TheMovieDb".to_string()];
+        let all_order = [
+            "TheMovieDb".to_string(),
+            "TheTVDB".to_string(),
+            "Bangumi".to_string(),
+        ];
+
+        let pick = |order: &[String],
+                    media_type: MediaType,
+                    filter: Option<&str>,
+                    ids: &[(&str, &str)]|
+         -> Vec<&str> {
+            let query = MetadataSearchQuery {
+                name: String::new(),
+                media_type: Some(media_type),
+                provider_ids: ids
+                    .iter()
+                    .map(|&(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+                ..Default::default()
+            };
+            select_remote_search_sources_for_query(&sources, order, media_type, filter, &query)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+
+        assert_eq!(
+            pick(&tmdb_only, MediaType::Series, None, &[("Tvdb", "81189")]),
+            ["TheTvDb"]
+        );
+        assert_eq!(
+            pick(&tmdb_only, MediaType::Movie, None, &[("Tvdb", "100")]),
+            ["TheTvDb"]
+        );
+        assert_eq!(
+            pick(
+                &tmdb_only,
+                MediaType::Series,
+                None,
+                &[("Bangumi", "400602")]
+            ),
+            ["Bangumi"]
+        );
+        assert_eq!(
+            pick(
+                &all_order,
+                MediaType::Series,
+                None,
+                &[("Imdb", "tt0903747")]
+            ),
+            ["TheMovieDb", "TheTvDb"]
+        );
+        assert_eq!(
+            pick(&all_order, MediaType::Series, None, &[("Tmdb", "1396")]),
+            ["TheMovieDb"]
+        );
+        assert!(
+            pick(
+                &all_order,
+                MediaType::Series,
+                Some("Bangumi"),
+                &[("Tvdb", "81189")]
+            )
+            .is_empty()
+        );
+    }
 }

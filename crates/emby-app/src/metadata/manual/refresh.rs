@@ -83,7 +83,15 @@ pub async fn refresh(state: Metadata, item_id: i64, q: RefreshQuery) -> AppResul
         return Ok(());
     };
     if let Some(collection) = emby_db::repo::collections::get_by_id(&state.db, item_id).await? {
-        refresh_collection(state, collection, replace_images, refresh_claim, false).await?;
+        refresh_collection_with_cache_policy(
+            state,
+            collection,
+            replace_images,
+            replace_metadata || replace_images,
+            refresh_claim,
+            false,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -201,10 +209,37 @@ impl RefreshQuery {
     }
 }
 
+fn select_collection_image<'a>(
+    images: &'a [emby_metadata::provider::RemoteImageResult],
+    kind: &str,
+    language: &str,
+) -> Option<&'a emby_metadata::provider::RemoteImageResult> {
+    emby_scraping::scraper::best_remote_image(images, kind, language, 0)
+}
+
 pub(super) async fn refresh_collection(
     state: Metadata,
     collection: emby_db::models::CollectionRow,
     replace_images: bool,
+    refresh_claim: emby_core::concurrency::InflightGuard<i64>,
+    identify: bool,
+) -> AppResult<()> {
+    refresh_collection_with_cache_policy(
+        state,
+        collection,
+        replace_images,
+        replace_images || identify,
+        refresh_claim,
+        identify,
+    )
+    .await
+}
+
+async fn refresh_collection_with_cache_policy(
+    state: Metadata,
+    collection: emby_db::models::CollectionRow,
+    replace_images: bool,
+    bypass_cache: bool,
     refresh_claim: emby_core::concurrency::InflightGuard<i64>,
     identify: bool,
 ) -> AppResult<()> {
@@ -221,7 +256,12 @@ pub(super) async fn refresh_collection(
     else {
         return Ok(());
     };
-    let cfg = metadata_provider_config(&state.service, &Value::Null).await?;
+    let mut cfg = metadata_provider_config(&state.service, &Value::Null).await?;
+    if bypass_cache {
+        cfg.providers = cfg.providers.without_response_cache();
+    }
+    let tmdb = cfg.providers.tmdb;
+    let language = cfg.language;
     let collection_id = collection.id;
     let db = state.db.clone();
     let cache = state.media_cache.clone();
@@ -234,11 +274,11 @@ pub(super) async fn refresh_collection(
             }
             cache.invalidate_media_read_cache().await;
         }
-        Ok(cfg.providers.tmdb)
+        Ok(tmdb)
     }, move |state, provider| async move {
         let result = async {
             let _permit = state.acquire_metadata_refresh_permit().await?;
-            let metadata = provider.get_collection_metadata(&tmdb_id, Some(&cfg.language)).await?;
+            let metadata = provider.get_collection_metadata(&tmdb_id, Some(&language)).await?;
             let existing = if replace_images {
                 Vec::new()
             } else {
@@ -267,7 +307,7 @@ pub(super) async fn refresh_collection(
             }
             state.media_cache.invalidate_media_read_cache().await;
             for kind in wanted {
-                if let Some(image) = images.iter().find(|image| image.image_type == kind)
+                if let Some(image) = select_collection_image(&images, kind, &language)
                     && let Err(error) = state.remote.change(
                         ImageOwner {storage_type: "Collection", storage_id: collection_id}, kind,
                         ImageChange::Refresh { url: image.url.clone(), tmdb_id: tmdb_id.clone(), replace: replace_images }, None,
@@ -290,4 +330,45 @@ pub(super) async fn refresh_collection(
             }
         }
     }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use emby_metadata::provider::RemoteImageResult;
+
+    use super::select_collection_image;
+
+    fn img(kind: &str, url: &str, language: Option<&str>, rating: f64) -> RemoteImageResult {
+        RemoteImageResult {
+            url: url.into(),
+            thumbnail_url: None,
+            image_type: kind.into(),
+            width: Some(1920),
+            height: Some(1080),
+            language: language.map(str::to_string),
+            provider_name: "TheMovieDb".into(),
+            rating: Some(rating),
+            vote_count: Some(20),
+        }
+    }
+
+    #[test]
+    fn box_set_refresh_selects_best_ranked_remote_image_instead_of_first_match() {
+        let images = [
+            img("Primary", "https://img/en-first.jpg", Some("en"), 9.5),
+            img("Primary", "https://img/zh-low.jpg", Some("zh"), 6.0),
+            img("Primary", "https://img/zh-high.jpg", Some("zh"), 8.5),
+            img("Backdrop", "https://img/bg-en-first.jpg", Some("en"), 9.0),
+            img("Backdrop", "https://img/bg-textless.jpg", None, 7.0),
+        ];
+
+        assert_eq!(
+            select_collection_image(&images, "Primary", "zh-CN").map(|i| i.url.as_str()),
+            Some("https://img/zh-high.jpg")
+        );
+        assert_eq!(
+            select_collection_image(&images, "Backdrop", "zh-CN").map(|i| i.url.as_str()),
+            Some("https://img/bg-textless.jpg")
+        );
+    }
 }

@@ -374,7 +374,7 @@ async fn bangumi_episode_cooldown_is_scoped_to_subject_type_page_and_auth() -> P
 
     let page = serde_json::json!({
         "total": 101,
-        "data": vec![serde_json::json!({"id":1,"ep":1}); 100]
+        "data": vec![serde_json::json!({"id":1,"ep":99}); 100]
     });
     let server = MockServer::start([
         (503, None, String::new()),

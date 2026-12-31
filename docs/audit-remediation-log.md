@@ -16,7 +16,7 @@
 | **M2：播放、转码、直链、CloudDrive2、字幕** | 已完成 | `32e3fb1`、`5815adc`、`05b0928` | 播放/转码/文件授权/CD2/字幕全链路加固 + 按 B 方案对齐原版 Emby 语义 |
 | **M1：认证、鉴权、会话与 WebSocket** | 已完成 | `e6d0b1c` | 11 P1 + 3 P2 全部根因重构，定向单测 177/177 + 4 套 PG19 集成 68/68 |
 | **M3：扫描、Watcher、挂载健康、CD2 监听与入库编排** | 已完成 | `cbe365b`、`c541a70`、`9d27db5` | 3 路审查 + 2 路 Skeptic + Codex 两轮复审闭环：1 P0 + 11 P1 + 9 P2 + 8 项优化 + 12 项复审必改 + 3 项预提交自审修复全清（含 PG19 `008` 前缀索引与零 1s 强杀协作取消） |
-| **M4：刮削编排、元数据 Provider 与封面/图片托管** | 实施中（Wave 1 已完成） | 本 Wave 1 提交 | 3 路审查 + 2 路 Skeptic + Codex 交叉复审收敛；Wave 1 落地图片渲染/磁盘预算、出站 SSRF/DNS 防护、流式上限、解码限流与封面生成加固 |
+| **M4：刮削编排、元数据 Provider 与封面/图片托管** | 实施中（Wave 1–2 已完成） | `d1fd5e4`、本 Wave 2 提交 | 3 路审查 + 2 路 Skeptic + Codex 交叉复审收敛；Wave 1–2 落地图片/封面/出站防护、身份快照/字段锁/Bangumi S00-S01/演员锁序与全 Provider 正确性 |
 | **M5–M8：浏览/发现/虚拟库、任务/备份/Webhook、Emby 迁移、Admin UI** | 推进中 | — | M5 三路审查进行中，M6–M8 依次推进 |
 
 ---
@@ -153,7 +153,7 @@
 
 经 3 路专职审查 + 2 路 Skeptic + Codex 6.3 Astra Ultra 交叉复审（0 证伪，补采纳 7 项 `M4-NEW-1..7` 与多项 Emby 兼容/锁序裁决），分 3 波实施：
 
-### Wave 1：图片托管与资源预算、出站 SSRF/客户端加固与封面生成（41 个源码与测试文件）
+### Wave 1：图片托管与资源预算、出站 SSRF/客户端加固与封面生成（提交 `d1fd5e4`，43 个文件）
 - **图片渲染、磁盘预算、调度器与匿名读隔离**（`M4-P0-1` / `M4-P1-2` / `M4-P1-7` / `M4-P1-8` / `M4-P1-13` / `M4-P2-1` / `M4-P2-2` / `M4-NEW-4` / `M4-OPT-10`）：
   - 解耦源图上限（8192）与按需输出像素/工作内存预算（4096×2160 像素 / 64 MiB 溢出检查，保留 `8192×80` 与 4K Fill 兼容、拒绝 `8192×8192` OOM），在 `PreparedImageVariant::prepare` 与 `resize_dynamic_image` 双重守卫；
   - 新增 `RenderedDiskCacheBudget` 实时字节预留与 512 MiB 默认上限（保持 `rendered_image_disk_cache_bytes` 缺失 `None` / 损坏报错语义），匿名渲染可复用内存/磁盘缓存但不落盘（认证跟随者加入可升级落盘）；
@@ -165,3 +165,16 @@
   - 批刷取消传导至锁/信号量/候选读取（渲染许可与发布事务不中途丢弃），本地读图改 Unix `O_NONBLOCK` + 打开后 `fstat`；封顶合集候选分页步长与扫描总量；统一 Preview/Generate/SaveConfig 归一化配置与冻结副标题决策（保留持久化 Fail-Closed 解析）；渲染前后双重限制标题/副标题长度防 O(N²) 测量；`emby-cover-render` 切 SIMD `fast_image_resize::Resizer` 并去多余全图 RGBA 拷贝；候选有界并发预取保序消费 + 锁后提前跳过重检；字体 Base64 下沉 `spawn_blocking`。
 - **预提交自审拦截 3 项阻断修复**：① `artwork/remote.rs` 统一委托 `validate_public_http_url` 补齐 `metadata.goog`/单标主机拦截并仅跟随 `301|302|303|307|308`；② `workers.rs` 修复 `ensure_seeded` 注册时序与双计竞态并将 `RenderedDiskReservation` 移入 `spawn_blocking` 防取消漂移（同步修复 `prune_rendered_image_cache` 并发 `NotFound`）；③ `scheduler.rs` 取消末等待者同步移除 `in_ring`/`ring` 防公平性倒挂与队列增长。
 - **验证（M4 Wave 1）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 416/416 全过（`emby-core` 71、`emby-cover-render` 27、`emby-metadata` 127、`emby-scraping` 71、`emby-app` `artwork` 28 + `cover_generator` 28 + `workers::tests` 19、`emby-api` `artwork` 46 + `cover_generator` 全过）；独立临时 PG 19.0 库 6 套集成（`images_test` / `cover_generator_test` / `resilience_test` / `posterizarr_test` / `scrape_governance_test` / `module4_metadata_images_test`）36/36 全过，自审复验 `images_test` + `cover_generator_test` + `module4_metadata_images_test` 14/14 全过。
+
+### Wave 2：身份快照与字段锁、Bangumi S00/S01 隔离、演员锁序与元数据 Provider 正确性（23 个源码与测试文件）
+- **身份一致性、字段锁、FillMissing、Bangumi S00-S01 与演员锁序**（`M4-NEW-3` / `M4-P1-9` / `M4-NEW-2` / `M4-NEW-5` / `M4-P1-10`）：
+  - `bind_scraped_if_unchanged` / `attach_version_if_unchanged` / `apply_scraped_if_unchanged` 在远端元数据与抓图 I/O 后复核实体 ID、规范化 ProviderIds 与字段锁，并发手工编辑/识别时零写入回滚且不误结算新队列；
+  - 修复 `MetadataLocks::RespectItem` 全 4 阶段语义（查源前屏蔽锁定 `ProviderIds` 冲突 NFO、禁迁带字段锁源实体、保留 DB 旧锁并合并 NFO 新锁、守 `ExternalUrls` 锁、NFO 回写按有效 DB 锁保护且不向磁盘写 DB 专有 `<lockedfields>`）；
+  - `FillMissing` 追更模式守住非空 `Status`/`ProductionLocations`/`SortName`/`ExternalUrls`/合集字段；
+  - `provider_bindings` 与 `user_data_key` 统一排除 `BangumiSeries` 及季级裸 `Bangumi` subject ID（保留 `subject:season` 坐标键），并在 Season 匹配、锁后核验、插入与迁移路径强制匹配有效季号，根治 Bangumi 特别篇（S00）与第一季（S01）实体与用户数据键合并；
+  - 全链路移除 `"Official Website"` 出 `person_provider_ids`（仅入外链），`repo/people.rs` 与 `credits.rs` 统一「Tier 1 排序咨询锁 → Tier 2 人物行 → Tier 3 身份表」消除 AB-BA 死锁，主身份冲突回滚、补充身份跨人冲突告警跳过不触发 `23505`。
+- **Metadata Providers 正确性与目录完整性**（`M4-P2-10` / `M4-P1-3` / `M4-NEW-7` / `M4-P1-4` / `M4-P2-6` / `M4-P2-7` / `M4-P2-8` / `M4-P2-11` / `M4-P2-15`）：
+  - Bangumi 拆分全量目录遍历（提至 50 页，翻页耗尽/短页/总数漂移/超 20 季续集显式报错不截断覆写旧目录）与单集早退查找（保持 `ep > sort` 优先级）；`include_adult == true` 省略 `filter.nsfw`、`false` 传 `"nsfw": false`；数字单集 ID 刷新普通集不再臆造季号 1（仅 SP 返 0，正常集返 `None`）；
+  - TVDB `get_images` 按 Movie/Series/Season 显式映射 v4 类型（丢未知类型与空白 URL）并归一化 ISO 639-3 语言；电影切 `?meta=translations`、跳过空白翻译、繁体优先 `zhtw -> zho -> eng`、季 `aired` 滤空、演职员稳定排序并设 50/10 上限；TMDB 过滤 `vote_average <= 0` 与 `runtime <= 0`；FanArt `"00"` 映射 `None`；TVDB/Bangumi 支持空名按 ID 手动搜索；季/集选图仅采信当前已验证 `TmdbSeries`（不盲信历史行且跨剧集不混父 TVDB ID）；BoxSet 手动刷新改用 `best_remote_image` 并尊重 `bypass_cache`。
+- **预提交自审拦截 3 项阻断 + 4 项细节修复**：① `user_data_key.rs` + `insertion.rs` 同步按 `is_unique_binding` 过滤裸 `Bangumi` 季键防 NFO 重扫 `content_id` 碰撞；② `apply_scraped_if_unchanged` 区分 Step 4 抓图期并发手工识别与真正 `LockData`，防止误删新队列；③ `tvdb.rs` `Movie.characters`/`Series.characters`/`SeasonImageData.artwork` 改 `Option<Vec<_>>` 防 TVDB JSON `null` 反序列化失败；④ `lock_data`/`ordered_providers` 移至 `drop_conflicting_locked_nfo` 后计算、`migration.rs`/`insertion.rs` 传季号、跨剧集 `asset_ids` 隔离父 TVDB ID、补齐 `user_data_decoupling_test.rs` 7 处本地 mock 测试 `AllowLoopbackForTests`。
+- **验证（M4 Wave 2）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -- -D warnings` 0 警告；单元测试 355/355 全过（`emby-db` 136、`emby-metadata` 140、`emby-scraping` 78、`emby-app` 1）；独立临时 PG 19.0 库 4 套集成（`user_data_decoupling_test` / `scrape_governance_test` / `module4_metadata_images_test` / `seaorm_batch3_people_test`）43/43 全过。

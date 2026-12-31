@@ -8,7 +8,7 @@ mod hierarchy;
 pub(in crate::repo) use hierarchy::series_parent_ids;
 mod lookup;
 mod provider_bindings;
-pub(super) use provider_bindings::provider_snapshot_matches;
+pub(super) use provider_bindings::{is_unique_binding, provider_snapshot_matches};
 mod query;
 mod series_metadata;
 mod sort;

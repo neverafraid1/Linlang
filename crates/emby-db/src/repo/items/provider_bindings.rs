@@ -33,6 +33,42 @@ pub(in crate::repo) fn provider_snapshot_matches(expected: &JsonValue) -> Expr {
     )
 }
 
+/// A Bangumi subject ID without season coordinates (`400602`) is shared by
+/// Season 0 (Specials) and Season 1, so it cannot uniquely identify a `Season`
+/// entity in `media_entity_provider_ids`. Coordinate-qualified manual lookup
+/// keys (`400602:0`, `400602:1`) remain distinct per season.
+pub(crate) fn is_unique_binding(item_type: &str, provider: &str, external_id: &str) -> bool {
+    !(item_type.eq_ignore_ascii_case("Season")
+        && provider.eq_ignore_ascii_case("bangumi")
+        && !external_id.contains(':'))
+}
+
+fn filter_unique_identities(item_type: &str, identities: &[Identity]) -> Vec<Identity> {
+    identities
+        .iter()
+        .filter(|(provider, external_id)| is_unique_binding(item_type, provider, external_id))
+        .cloned()
+        .collect()
+}
+
+fn strip_non_unique_season_provider_ids(ids: &mut JsonValue) {
+    if let Some(obj) = ids.as_object_mut() {
+        obj.retain(|name, value| {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower == "bangumiseries" {
+                return false;
+            }
+            if lower == "bangumi" {
+                return value
+                    .as_str()
+                    .map(str::trim)
+                    .is_some_and(|id| id.contains(':'));
+            }
+            true
+        });
+    }
+}
+
 /// A series/season hint on an episode is not the episode's external ID.
 /// Only identifiers of the item itself belong in the unique binding relation.
 pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
@@ -44,7 +80,7 @@ pub(crate) fn provider_pairs(value: &JsonValue) -> DbResult<Vec<Identity>> {
         let provider = name.trim().to_ascii_lowercase();
         if matches!(
             provider.as_str(),
-            "tmdbseries" | "tmdbseason" | "tvdbseries" | "tmdbcollection"
+            "tmdbseries" | "tmdbseason" | "tvdbseries" | "bangumiseries" | "tmdbcollection"
         ) {
             continue;
         }
@@ -119,13 +155,15 @@ pub(super) async fn bindings_for_entities(
 
 /// Only matching is scoped to the same Series. A different Series can
 /// still own a library-wide binding, which prevents us from writing it.
-pub(super) async fn provider_owners(
+pub(super) async fn provider_owners_with_season(
     tx: &DatabaseTransaction,
     library_id: i64,
     item_type: &str,
     source: ProviderSource,
     identities: &[Identity],
+    effective_season_number: Option<i32>,
 ) -> DbResult<Vec<Binding>> {
+    let identities = filter_unique_identities(item_type, identities);
     if identities.is_empty() {
         return Ok(Vec::new());
     }
@@ -144,7 +182,7 @@ pub(super) async fn provider_owners(
     query
         .columns(BINDING_COLUMNS.map(|col| (Providers, col)))
         .from(Providers)
-        .cond_where(candidates(library_id, item_type, identities));
+        .cond_where(candidates(library_id, item_type, &identities));
     if item_type == "Season" {
         query.inner_join(
             MediaEntities,
@@ -158,9 +196,26 @@ pub(super) async fn provider_owners(
                     "source",
                     Expr::col(("source", EntCol::Id)).eq(id),
                 );
+                match effective_season_number {
+                    Some(number) => {
+                        query.and_where(Expr::col((MediaEntities, EntCol::IndexNumber)).eq(number));
+                    }
+                    None => {
+                        query.and_where(Expr::cust_with_exprs(
+                            "$1 IS NOT DISTINCT FROM $2",
+                            [
+                                Expr::col((MediaEntities, EntCol::IndexNumber)),
+                                Expr::col(("source", EntCol::IndexNumber)),
+                            ],
+                        ));
+                    }
+                }
                 Expr::col(("source", EntCol::TvParentId))
             }
             ProviderSource::Incoming { series_id, .. } => {
+                if let Some(number) = effective_season_number {
+                    query.and_where(Expr::col((MediaEntities, EntCol::IndexNumber)).eq(number));
+                }
                 use crate::entities::media_versions as v;
                 let parent = Query::select()
                     .column(v::Column::EntityId)
@@ -219,14 +274,24 @@ fn conflicts(bindings: &[Binding], entity_id: i64, (provider, external_id): &Ide
 }
 
 /// A weaker match cannot override a disagreement on a stronger provider.
-pub(super) async fn matching_provider_owner(
+pub(super) async fn matching_provider_owner_with_season(
     tx: &DatabaseTransaction,
     library_id: i64,
     item_type: &str,
     source: ProviderSource,
     identities: &[Identity],
+    effective_season_number: Option<i32>,
 ) -> DbResult<Option<i64>> {
-    let owners = provider_owners(tx, library_id, item_type, source, identities).await?;
+    let identities = filter_unique_identities(item_type, identities);
+    let owners = provider_owners_with_season(
+        tx,
+        library_id,
+        item_type,
+        source,
+        &identities,
+        effective_season_number,
+    )
+    .await?;
     if owners.is_empty() {
         return Ok(None);
     }
@@ -260,11 +325,15 @@ pub(super) async fn unclaimed_provider_ids(
     identities: &[Identity],
     mut ids: JsonValue,
 ) -> DbResult<JsonValue> {
-    if !identities.is_empty() {
+    let filtered = filter_unique_identities(item_type, identities);
+    if item_type.eq_ignore_ascii_case("Season") {
+        strip_non_unique_season_provider_ids(&mut ids);
+    }
+    if !filtered.is_empty() {
         let claimed = Providers::find()
             .select_only()
             .column(ProviderCol::Provider)
-            .filter(candidates(library_id, item_type, identities))
+            .filter(candidates(library_id, item_type, &filtered))
             .into_tuple::<String>()
             .all(tx)
             .await
@@ -281,6 +350,10 @@ pub(super) async fn insert_bindings(
     item_type: &str,
     identities: Vec<Identity>,
 ) -> DbResult<()> {
+    let identities: Vec<_> = identities
+        .into_iter()
+        .filter(|(provider, external_id)| is_unique_binding(item_type, provider, external_id))
+        .collect();
     if identities.is_empty() {
         return Ok(());
     }
@@ -309,6 +382,10 @@ pub(super) async fn bind_canonical_provider_ids(
     identities: Vec<Identity>,
     replace_existing: bool,
 ) -> DbResult<bool> {
+    let identities: Vec<_> = identities
+        .into_iter()
+        .filter(|(provider, external_id)| is_unique_binding(item_type, provider, external_id))
+        .collect();
     if identities.is_empty() && !replace_existing {
         return Ok(false);
     }
@@ -360,4 +437,95 @@ pub(super) async fn bind_canonical_provider_ids(
     let changed = changed || !pending.is_empty();
     insert_bindings(tx, entity_id, library_id, item_type, pending).await?;
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_pairs_excludes_bangumi_series_and_other_parent_hints() -> DbResult<()> {
+        let ids = json!({
+            "Bangumi": "400602",
+            "BangumiSeries": "400602",
+            "TmdbSeries": "209867",
+            "TmdbSeason": "1",
+            "TvdbSeries": "424536",
+            "TmdbCollection": "99",
+            "Tmdb": "12345"
+        });
+        let pairs = provider_pairs(&ids)?;
+        assert_eq!(
+            pairs,
+            vec![
+                ("bangumi".to_string(), "400602".to_string()),
+                ("tmdb".to_string(), "12345".to_string()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn season_unique_binding_excludes_shared_bangumi_subject_id_only() -> DbResult<()> {
+        let season_ids = json!({
+            "Bangumi": "400602",
+            "BangumiSeries": "400602",
+            "Tmdb": "98765"
+        });
+        let pairs = provider_pairs(&season_ids)?;
+        let season_unique = filter_unique_identities("Season", &pairs);
+        assert_eq!(
+            season_unique,
+            vec![("tmdb".to_string(), "98765".to_string())]
+        );
+
+        // Coordinate-qualified Bangumi Season lookup keys stay unique per season.
+        let s0_key = provider_pairs(&json!({ "Bangumi": "400602:0" }))?;
+        let s1_key = provider_pairs(&json!({ "Bangumi": "400602:1" }))?;
+        assert_eq!(
+            filter_unique_identities("Season", &s0_key),
+            vec![("bangumi".to_string(), "400602:0".to_string())]
+        );
+        assert_eq!(
+            filter_unique_identities("Season", &s1_key),
+            vec![("bangumi".to_string(), "400602:1".to_string())]
+        );
+
+        // Movie, Series, and Episode retain bare Bangumi IDs.
+        for kind in ["Movie", "Series", "Episode"] {
+            assert!(is_unique_binding(kind, "bangumi", "400602"));
+        }
+
+        // Unclaimed season ID stripping keeps S00 and S01 user_data_keys distinct.
+        let series_ids = json!({ "Bangumi": "400602" });
+        let mut s0_json = json!({ "Bangumi": "400602", "BangumiSeries": "400602" });
+        let mut s1_json = json!({ "Bangumi": "400602", "BangumiSeries": "400602" });
+        strip_non_unique_season_provider_ids(&mut s0_json);
+        strip_non_unique_season_provider_ids(&mut s1_json);
+        assert_eq!(s0_json, json!({}));
+        assert_eq!(s1_json, json!({}));
+
+        let s0_keys = crate::repo::user_data_key::derive_entity_user_data_keys(
+            1,
+            "Season",
+            &s0_json,
+            Some(&series_ids),
+            None,
+            Some(0),
+        );
+        let s1_keys = crate::repo::user_data_key::derive_entity_user_data_keys(
+            2,
+            "Season",
+            &s1_json,
+            Some(&series_ids),
+            None,
+            Some(1),
+        );
+        assert_eq!(s0_keys.canonical_key, "season:bangumi:400602:s0");
+        assert_eq!(s1_keys.canonical_key, "season:bangumi:400602:s1");
+        assert!(s0_keys.alias_keys.is_empty());
+        assert!(s1_keys.alias_keys.is_empty());
+        Ok(())
+    }
 }

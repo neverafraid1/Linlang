@@ -1216,6 +1216,7 @@ mod decoupling_unit_tests {
             allow_dedup_reuse: false,
             retrying: false,
             catalog_written: AtomicBool::new(false),
+            stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
         }
     }
@@ -1629,6 +1630,7 @@ mod decoupling_unit_tests {
             allow_dedup_reuse: true,
             retrying: false,
             catalog_written: AtomicBool::new(false),
+            stale_snapshot: AtomicBool::new(false),
             provider_guard: None,
         };
         let tvdb = ScrapeSource {
@@ -2200,6 +2202,328 @@ mod decoupling_unit_tests {
         .expect_err("closed pool fails initial row load");
         assert!(err.to_string().to_ascii_lowercase().contains("closed"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn locked_provider_ids_blocks_conflicting_nfo_and_unanchored_search() -> anyhow::Result<()>
+    {
+        let pool = closed_pool().await?;
+        let conflicting_nfo = MetadataResult {
+            title: Some("Wrong Film".into()),
+            overview: Some("Wrong Plot".into()),
+            provider_ids: HashMap::from([("Tmdb".into(), "222".into())]),
+            ..Default::default()
+        };
+        let options = ScrapeOptions {
+            read_local_metadata: true,
+            force_title_search: true,
+            ..Default::default()
+        };
+        let path = Path::new("/movies/Other [tmdbid-333].mkv");
+        let identity = IdentityResolution::new_with_lock(
+            &json!({"Tmdb": "111"}),
+            Some(&conflicting_nfo),
+            Some(path),
+            "Movie",
+            &options,
+            true,
+        );
+        assert!(identity.provider_ids_locked);
+        assert!(!identity.replace_stored);
+        assert!(!identity.replaces_bindings());
+        assert_eq!(identity.ids.get("Tmdb").map(String::as_str), Some("111"));
+        assert!(!identity.ids.contains_key("Imdb"));
+
+        // Conflicting NFO is dropped before merge when DB ProviderIds is locked.
+        let mut row = sample_row("Movie");
+        row.provider_ids = json!({"Tmdb": "111"});
+        row.locked_fields = json!(["ProviderIds"]);
+        let mut all_results = vec![(0, conflicting_nfo)];
+        drop_conflicting_locked_nfo(&mut all_results, &row, true);
+        assert!(all_results.is_empty());
+
+        // When DB ProviderIds is locked empty, provider_lookup must not search remotely.
+        let empty_locked = IdentityResolution::new_with_lock(
+            &json!({}),
+            None,
+            Some(path),
+            "Movie",
+            &options,
+            true,
+        );
+        assert!(!empty_locked.is_anchored());
+        let session = artwork_session(&pool, &row, &options, Path::new("."));
+        let source = ScrapeSource {
+            name: "TheMovieDb",
+            priority: 1,
+            provider: &FixtureProvider("TheMovieDb"),
+        };
+        let mut error = None;
+        let lookup = session
+            .provider_lookup(
+                &SeriesLookup::new(&pool, 1),
+                &source,
+                &empty_locked,
+                "Other",
+                Some(2020),
+                &mut error,
+            )
+            .await?;
+        assert!(lookup.is_none());
+        assert!(error.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locked_external_urls_and_nfo_writeback_respect_db_locks_without_writing_db_locks_to_disk()
+    -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Movie");
+        row.name = "DB Locked Name".into();
+        row.overview = Some("DB Locked Overview".into());
+        row.genres = json!(["DB Locked Genre"]);
+        row.provider_ids = json!({"Tmdb": "111"});
+        row.external_urls = json!([{"Name": "Custom", "Url": "https://keep.example/1"}]);
+        row.extra_data = json!({"Status": "Ended", "ProductionLocations": ["Japan"]});
+        row.tmdb_collection_id = Some("55".into());
+        row.tmdb_collection_name = Some("DB Collection".into());
+        row.people = json!([{
+            "Name": "DB Actor",
+            "Type": "Actor",
+            "Role": "Hero",
+            "SortOrder": 0,
+            "ProviderIds": {"Tmdb": "42"}
+        }]);
+        row.locked_fields = json!([
+            "Name",
+            "Overview",
+            "Genres",
+            "ProviderIds",
+            "ExternalUrls",
+            "Status",
+            "ProductionLocations",
+            "Collection",
+            "Cast"
+        ]);
+        let options = ScrapeOptions {
+            replace_metadata: true,
+            ..Default::default()
+        };
+        let session = artwork_session(&pool, &row, &options, Path::new("."));
+        let scraped = MetadataResult {
+            title: Some("Scraped Name".into()),
+            overview: Some("Scraped Overview".into()),
+            tagline: Some("Unlocked Tagline".into()),
+            genres: vec!["Scraped Genre".into()],
+            status: Some("Continuing".into()),
+            production_locations: vec!["USA".into()],
+            collection_id: Some("999".into()),
+            collection_name: Some("Scraped Collection".into()),
+            actors: vec![PersonInfo {
+                name: "Scraped Actor".into(),
+                role: Some("Villain".into()),
+                ..Default::default()
+            }],
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "222".into()),
+                ("Imdb".into(), "tt9999999".into()),
+            ]),
+            ..Default::default()
+        };
+
+        let update = metadata_update(&session, &row, &scraped);
+        assert!(update.name.is_none());
+        assert!(update.overview.is_none());
+        assert!(update.genres.is_none());
+        assert!(update.external_urls.is_none());
+        assert!(update.extra_data.is_none());
+        assert!(update.tmdb_collection_id.is_none());
+        assert!(update.tmdb_collection_name.is_none());
+        assert!(update.people.is_none());
+        assert_eq!(update.tagline.as_deref(), Some("Unlocked Tagline"));
+
+        // NFO writeback uses DB-locked values rather than rejected scraped
+        // candidates and never serializes DB-only locks into <lockedfields>.
+        let nfo_data = build_effective_nfo_data(&row, &scraped, &update, "Movie");
+        let fresh_xml = emby_scanner::nfo_writer::patch_nfo_xml(&nfo_data, None);
+        assert!(!fresh_xml.contains("<lockedfields>"));
+        let parsed = emby_scanner::nfo::parse_str(&fresh_xml)?;
+        assert_eq!(parsed.title.as_deref(), Some("DB Locked Name"));
+        assert_eq!(parsed.plot.as_deref(), Some("DB Locked Overview"));
+        assert_eq!(parsed.tagline.as_deref(), Some("Unlocked Tagline"));
+        assert_eq!(parsed.genres, vec!["DB Locked Genre"]);
+        assert_eq!(parsed.status.as_deref(), Some("Ended"));
+        assert_eq!(parsed.countries, vec!["Japan"]);
+        assert_eq!(parsed.collection_tmdb_id.as_deref(), Some("55"));
+        assert_eq!(parsed.collection_name.as_deref(), Some("DB Collection"));
+        assert_eq!(parsed.actors.len(), 1);
+        assert_eq!(parsed.actors[0].name, "DB Actor");
+        assert_eq!(
+            parsed.provider_ids.get("Tmdb").map(String::as_str),
+            Some("111")
+        );
+        assert!(!parsed.provider_ids.contains_key("Imdb"));
+        assert!(parsed.locked_fields.is_empty());
+
+        // Existing disk NFO with no <lockedfields> keeps DB-locked values intact
+        // and still does not gain a <lockedfields> tag.
+        let existing_xml = "<movie><title>DB Locked Name</title><plot>DB Locked Overview</plot><tmdbid>111</tmdbid></movie>";
+        let patched = emby_scanner::nfo_writer::patch_nfo_xml(&nfo_data, Some(existing_xml));
+        assert!(!patched.contains("<lockedfields>"));
+        assert!(!patched.contains("Scraped Name"));
+        assert!(!patched.contains("Scraped Overview"));
+        assert!(patched.contains("<tagline>Unlocked Tagline</tagline>"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fill_missing_preserves_non_empty_extra_data_sort_name_external_urls_and_collection()
+    -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Episode");
+        row.name = "Pilot".into();
+        row.sort_name = Some("custom-sort-key".into());
+        row.external_urls = json!([{"Name": "Existing", "Url": "https://existing.example/ep"}]);
+        row.extra_data = json!({
+            "Status": "Continuing",
+            "ProductionLocations": ["Japan"]
+        });
+        row.tmdb_collection_id = Some("10".into());
+        row.tmdb_collection_name = Some("Existing Collection".into());
+        row.locked_fields = json!([]);
+
+        let options = ScrapeOptions {
+            fill_missing_only: true,
+            refresh_non_chinese_title: true,
+            ..Default::default()
+        };
+        let session = ScrapeSession {
+            item_type: "Episode",
+            media_type: MediaType::Episode,
+            ..artwork_session(&pool, &row, &options, Path::new("."))
+        };
+        let scraped = MetadataResult {
+            title: Some("试播集".into()),
+            sort_title: Some("new-sort".into()),
+            status: Some("Ended".into()),
+            production_locations: vec!["USA".into()],
+            collection_id: Some("99".into()),
+            collection_name: Some("New Collection".into()),
+            season_number: Some(1),
+            episode_number: Some(1),
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "27205".into()),
+                ("TmdbSeries".into(), "100".into()),
+            ]),
+            ..Default::default()
+        };
+
+        // Even with zero field locks, FillMissing must preserve non-empty fields.
+        let update = metadata_update(&session, &row, &scraped);
+        drop(session);
+        assert_eq!(update.name.as_deref(), Some("试播集"));
+        assert_eq!(update.sort_name, None);
+        assert_eq!(update.extra_data, None);
+        assert_eq!(update.external_urls, None);
+        assert_eq!(update.tmdb_collection_id, None);
+        assert_eq!(update.tmdb_collection_name, None);
+
+        // Individual missing keys inside extra_data, empty sort_name, and empty
+        // external_urls ARE filled without touching already-populated siblings.
+        row.sort_name = None;
+        row.external_urls = json!([]);
+        row.extra_data = json!({"Status": "Continuing"});
+        row.tmdb_collection_id = None;
+        row.tmdb_collection_name = None;
+        let session_missing = ScrapeSession {
+            item_type: "Episode",
+            media_type: MediaType::Episode,
+            ..artwork_session(&pool, &row, &options, Path::new("."))
+        };
+        let partial_fill = metadata_update(&session_missing, &row, &scraped);
+        assert_eq!(partial_fill.sort_name.as_deref(), Some("new-sort"));
+        assert_eq!(
+            partial_fill.extra_data,
+            Some(json!({"ProductionLocations": ["USA"]}))
+        );
+        assert_eq!(
+            partial_fill.external_urls,
+            Some(json!([
+                {"Name": "TheMovieDb", "Url": "https://www.themoviedb.org/tv/100/season/1/episode/1"},
+                {"Name": "Trakt", "Url": "https://trakt.tv/search/tmdb/27205?id_type=show"}
+            ]))
+        );
+        assert_eq!(partial_fill.tmdb_collection_id.as_deref(), Some("99"));
+        assert_eq!(
+            partial_fill.tmdb_collection_name.as_deref(),
+            Some("New Collection")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn person_provider_ids_exclude_official_website_while_keeping_external_url() {
+        let provider_ids = HashMap::from([
+            ("Tmdb".into(), "42".into()),
+            ("Imdb".into(), "nm0000042".into()),
+            (
+                "Official Website".into(),
+                "https://actor.example.com".into(),
+            ),
+            (
+                " official website ".into(),
+                "https://dup.example.com".into(),
+            ),
+        ]);
+        let stored = person_provider_ids_json(&provider_ids);
+        assert_eq!(stored, json!({"Tmdb": "42", "Imdb": "nm0000042"}));
+
+        let urls = person_external_urls(&provider_ids);
+        assert_eq!(
+            urls,
+            json!([
+                {"Name": "IMDb", "Url": "https://www.imdb.com/name/nm0000042"},
+                {"Name": "TheMovieDb", "Url": "https://www.themoviedb.org/person/42"},
+                {"Name": "Official Website", "Url": "https://actor.example.com"}
+            ])
+        );
+
+        let meta = MetadataResult {
+            actors: vec![PersonInfo {
+                name: "Actor".into(),
+                provider_ids,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let credits = people_json(&meta);
+        assert_eq!(
+            credits[0]["ProviderIds"],
+            json!({"Tmdb": "42", "Imdb": "nm0000042"})
+        );
+    }
+
+    #[test]
+    fn row_identity_and_locks_match_detects_concurrent_edits() {
+        let base = sample_row("Movie");
+        let same = base.clone();
+        assert!(row_identity_and_locks_match(&base, &same));
+
+        let mut moved = base.clone();
+        moved.entity_id += 1;
+        assert!(!row_identity_and_locks_match(&base, &moved));
+
+        let mut reidentified = base.clone();
+        reidentified.provider_ids = json!({"Tmdb": "99999"});
+        assert!(!row_identity_and_locks_match(&base, &reidentified));
+
+        let mut locked = base.clone();
+        locked.is_locked = true;
+        assert!(!row_identity_and_locks_match(&base, &locked));
+
+        let mut field_locked = base.clone();
+        field_locked.locked_fields = json!(["ProviderIds"]);
+        assert!(!row_identity_and_locks_match(&base, &field_locked));
     }
 }
 

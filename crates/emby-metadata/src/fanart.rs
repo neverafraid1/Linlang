@@ -197,7 +197,12 @@ fn append_images(
                 continue;
             }
         }
-        let Some(url) = item.get("url").and_then(Value::as_str) else {
+        let Some(url) = item
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         out.push(RemoteImageResult {
@@ -206,16 +211,20 @@ fn append_images(
             image_type: image_type.into(),
             width: None,
             height: None,
-            language: item
-                .get("lang")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            language: normalize_fanart_language(item.get("lang").and_then(Value::as_str)),
             provider_name: provider_name.into(),
             rating: parse_likes(item.get("likes")),
             vote_count: parse_likes(item.get("likes")).map(|v| v as u32),
         });
     }
+}
+
+fn normalize_fanart_language(lang: Option<&str>) -> Option<String> {
+    let trimmed = lang?.trim();
+    if trimmed.is_empty() || trimmed == "00" {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn parse_likes(value: Option<&Value>) -> Option<f64> {
@@ -273,6 +282,37 @@ mod tests {
         assert_eq!(
             urls(MediaType::Episode, 2),
             vec!["hd", "logo", "background"]
+        );
+    }
+
+    #[test]
+    fn textless_00_and_blank_fanart_languages_normalize_to_none() {
+        let value = serde_json::json!({
+            "moviebackground": [
+                {"url": "textless-00", "lang": "00", "likes": 5},
+                {"url": "textless-padded", "lang": " 00 ", "likes": 4},
+                {"url": "textless-blank", "lang": "   ", "likes": 3},
+                {"url": "textless-missing", "likes": 2},
+                {"url": "english", "lang": "en", "likes": 1},
+                {"url": "chinese", "lang": "zh", "likes": 0},
+                {"url": "   ", "lang": "en", "likes": 9}
+            ]
+        });
+        let images = parse_images(&value, MediaType::Movie, None, "FanArt");
+        let summary: Vec<(&str, Option<&str>)> = images
+            .iter()
+            .map(|img| (img.url.as_str(), img.language.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("textless-00", None),
+                ("textless-padded", None),
+                ("textless-blank", None),
+                ("textless-missing", None),
+                ("english", Some("en")),
+                ("chinese", Some("zh")),
+            ]
         );
     }
 }

@@ -42,8 +42,14 @@ impl ScrapeSession<'_> {
         &self,
         providers: &[&ScrapeSource<'_>],
     ) -> anyhow::Result<ScrapeOutcome> {
+        let mut provider_ids = provider_ids_json_to_map(&self.row.provider_ids);
+        if matches!(self.media_type, MediaType::Season | MediaType::Episode) {
+            // `images_only` never validates child metadata against TMDB;
+            // do not trust a potentially stale historical `TmdbSeries`.
+            provider_ids.remove("TmdbSeries");
+        }
         let merged = MetadataResult {
-            provider_ids: provider_ids_json_to_map(&self.row.provider_ids),
+            provider_ids,
             ..Default::default()
         };
         let language = self
@@ -98,34 +104,128 @@ pub(super) struct ArtworkResult {
     pub(super) dispatch: bool,
 }
 
+fn validated_tmdb_series_id(merged: &MetadataResult) -> Option<&str> {
+    let series_id = merged
+        .provider_ids
+        .get("TmdbSeries")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| emby_metadata::merge::is_numeric_provider_id(id))?;
+    // A real TMDB Season/Episode lookup always returns a numeric child `Tmdb`
+    // ID alongside `TmdbSeries`.
+    let has_child_tmdb = merged
+        .provider_ids
+        .get("Tmdb")
+        .map(String::as_str)
+        .map(str::trim)
+        .is_some_and(emby_metadata::merge::is_numeric_provider_id);
+    has_child_tmdb.then_some(series_id)
+}
+
+fn has_stale_historical_tmdb_series(session: &ScrapeSession<'_>, merged: &MetadataResult) -> bool {
+    if !matches!(session.media_type, MediaType::Season | MediaType::Episode) {
+        return false;
+    }
+    let Some(merged_series) = merged
+        .provider_ids
+        .get("TmdbSeries")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return false;
+    };
+    let stored = provider_ids_json_to_map(&session.row.provider_ids);
+    let stored_series = stored.get("TmdbSeries").map(String::as_str).map(str::trim);
+    let stored_tmdb = stored.get("Tmdb").map(String::as_str).map(str::trim);
+    let merged_tmdb = merged
+        .provider_ids
+        .get("Tmdb")
+        .map(String::as_str)
+        .map(str::trim);
+    // When both `TmdbSeries` and numeric `Tmdb` are unchanged from the pre-scrape
+    // DB row (not promoted from a `series:season[:ep]` hierarchy key in this run),
+    // TMDB cannot have validated a different series ID during this scrape.
+    stored_series == Some(merged_series)
+        && stored_tmdb == merged_tmdb
+        && stored_tmdb.is_some_and(emby_metadata::merge::is_numeric_provider_id)
+}
+
+fn parse_positive_u64(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|n| *n > 0)
+}
+
 async fn asset_ids(
     series: &SeriesLookup<'_>,
     media_type: MediaType,
     merged: &MetadataResult,
 ) -> anyhow::Result<AssetIds> {
-    let (ids, season, episode) = if matches!(media_type, MediaType::Season | MediaType::Episode) {
-        let Some(row) = series.get().await? else {
+    if matches!(media_type, MediaType::Season | MediaType::Episode) {
+        let row = series.get().await?;
+        let validated_tmdb = validated_tmdb_series_id(merged).and_then(parse_positive_u64);
+        if validated_tmdb.is_none() && row.is_none() {
             return Ok(AssetIds::default());
-        };
-        if media_type == MediaType::Season {
-            (&row.ids, row.index_number, None)
-        } else {
-            (&row.ids, row.parent_index_number, row.index_number)
         }
-    } else {
-        (&merged.provider_ids, None, None)
-    };
+        let parent_tmdb = row
+            .and_then(|r| r.ids.get("Tmdb"))
+            .map(String::as_str)
+            .and_then(parse_positive_u64);
+        let tmdb = validated_tmdb.or(parent_tmdb);
+        let cross_series_tmdb =
+            validated_tmdb.is_some() && parent_tmdb.is_some() && validated_tmdb != parent_tmdb;
+        let tvdb = (!cross_series_tmdb)
+            .then(|| {
+                row.and_then(|r| r.ids.get("Tvdb"))
+                    .map(String::as_str)
+                    .and_then(parse_positive_u64)
+            })
+            .flatten();
+        let (season, episode) =
+            child_asset_coords(media_type, validated_tmdb.is_some(), merged, row);
+        return Ok(AssetIds {
+            tmdb,
+            tvdb,
+            season,
+            episode,
+        });
+    }
     let number = |name: &str| {
-        ids.get(name)
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n > 0)
+        merged
+            .provider_ids
+            .get(name)
+            .map(String::as_str)
+            .and_then(parse_positive_u64)
     };
     Ok(AssetIds {
         tmdb: number("Tmdb"),
         tvdb: number("Tvdb"),
-        season,
-        episode,
+        season: None,
+        episode: None,
     })
+}
+
+fn child_asset_coords(
+    media_type: MediaType,
+    prefer_merged: bool,
+    merged: &MetadataResult,
+    row: Option<&SeriesContext>,
+) -> (Option<i32>, Option<i32>) {
+    if media_type == MediaType::Season {
+        let season = prefer_merged
+            .then(|| merged.season_number.filter(|&n| n >= 0))
+            .flatten()
+            .or_else(|| row.and_then(|r| r.index_number));
+        return (season, None);
+    }
+    let season = prefer_merged
+        .then(|| merged.season_number.filter(|&n| n >= 0))
+        .flatten()
+        .or_else(|| row.and_then(|r| r.parent_index_number));
+    let episode = prefer_merged
+        .then(|| merged.episode_number.filter(|&n| n > 0))
+        .flatten()
+        .or_else(|| row.and_then(|r| r.index_number));
+    (season, episode)
 }
 
 pub(super) fn row_has_locked_field(row: &MediaItemRow, field: &str) -> bool {
@@ -185,6 +285,15 @@ pub(super) async fn refresh_artwork(
         changed: local.added,
         dispatch: false,
     };
+    let sanitized_merged;
+    let artwork_merged = if has_stale_historical_tmdb_series(session, merged) {
+        let mut copy = merged.clone();
+        copy.provider_ids.remove("TmdbSeries");
+        sanitized_merged = copy;
+        &sanitized_merged
+    } else {
+        merged
+    };
     let mut artwork = ArtworkRefresh {
         changed: false,
         tags: local.tags,
@@ -200,19 +309,20 @@ pub(super) async fn refresh_artwork(
         }
         if let Some(fetcher) = src.provider.posterizarr() {
             result.dispatch |= artwork
-                .fill_posterizarr(session, &series, fetcher, merged)
+                .fill_posterizarr(session, &series, fetcher, artwork_merged)
                 .await?;
             continue;
         }
         if src.name == "TheMovieDb"
             && media_type == MediaType::Episode
             && artwork
-                .fill_episode_still(session, merged, image_lang)
+                .fill_episode_still(session, artwork_merged, image_lang)
                 .await?
         {
             continue;
         }
-        let Some(ext_id) = image_external_id(&series, media_type, src.name, merged).await? else {
+        let Some(ext_id) = image_external_id(&series, media_type, src.name, artwork_merged).await?
+        else {
             continue;
         };
         let images = match src.provider.get_images(&ext_id, media_type).await {
@@ -620,6 +730,33 @@ pub(super) fn build_http_client_with_policy(
     })
 }
 
+async fn tmdb_child_image_key(
+    series: &SeriesLookup<'_>,
+    media_type: MediaType,
+    merged: &MetadataResult,
+) -> anyhow::Result<Option<String>> {
+    if let Some(series_id) = validated_tmdb_series_id(merged) {
+        match media_type {
+            MediaType::Season => {
+                if let Some(season) = merged.season_number.filter(|&n| n >= 0) {
+                    return Ok(Some(format!("{series_id}:{season}")));
+                }
+            }
+            MediaType::Episode => {
+                if let Some((season, episode)) = merged
+                    .season_number
+                    .filter(|&n| n >= 0)
+                    .zip(merged.episode_number.filter(|&n| n > 0))
+                {
+                    return Ok(Some(format!("{series_id}:{season}:{episode}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(series.key(media_type, "Tmdb").await?)
+}
+
 pub(super) async fn image_external_id(
     series: &SeriesLookup<'_>,
     media_type: MediaType,
@@ -628,7 +765,9 @@ pub(super) async fn image_external_id(
 ) -> anyhow::Result<Option<String>> {
     let id = match provider_name {
         "TheMovieDb" => match media_type {
-            MediaType::Season | MediaType::Episode => series.key(media_type, "Tmdb").await?,
+            MediaType::Season | MediaType::Episode => {
+                tmdb_child_image_key(series, media_type, merged).await?
+            }
             _ => merged.provider_ids.get("Tmdb").cloned(),
         },
         "TheTvDb" => match media_type {
@@ -703,7 +842,7 @@ pub(super) async fn existing_image_tags(
     Ok((parsed_image_tags, parsed_backdrop_tags))
 }
 
-pub(super) fn best_remote_image<'a>(
+pub fn best_remote_image<'a>(
     images: &'a [RemoteImageResult],
     image_type: &str,
     language: &str,
@@ -793,5 +932,108 @@ pub(super) fn stage_image(
         height: height.and_then(|h| i32::try_from(h).ok()),
         format: stored.format.clone(),
         size: Some(stored.size),
+    }
+}
+
+#[cfg(test)]
+mod artwork_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn closed_pool() -> anyhow::Result<PgPool> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused")?;
+        pool.close().await;
+        Ok(pool)
+    }
+
+    fn series_lookup_with_parent<'a>(
+        pool: &'a PgPool,
+        tmdb: &str,
+        tvdb: &str,
+        parent_index: Option<i32>,
+        index: Option<i32>,
+    ) -> SeriesLookup<'a> {
+        let series = SeriesLookup::new(pool, 42);
+        let row = emby_db::repo::items::SeriesHierarchy {
+            provider_ids: json!({ "Tmdb": tmdb, "Tvdb": tvdb }),
+            parent_index_number: parent_index,
+            index_number: index,
+        };
+        assert!(series.row.set(Some(row.into())).is_ok());
+        series
+    }
+
+    #[tokio::test]
+    async fn child_tmdb_artwork_uses_validated_tmdb_series_and_falls_back_otherwise()
+    -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let ep_series = series_lookup_with_parent(&pool, "12", "34", Some(0), Some(5));
+
+        // Validated current-run TMDB episode lookup prefers `merged["TmdbSeries"]`.
+        let validated_ep = MetadataResult {
+            season_number: Some(2),
+            episode_number: Some(3),
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "98765".into()),
+                ("TmdbSeries".into(), "42".into()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            image_external_id(&ep_series, MediaType::Episode, "TheMovieDb", &validated_ep)
+                .await?
+                .as_deref(),
+            Some("42:2:3")
+        );
+        let validated_assets = asset_ids(&ep_series, MediaType::Episode, &validated_ep).await?;
+        assert_eq!(validated_assets.tmdb, Some(42));
+        assert_eq!(validated_assets.tvdb, None);
+        assert_eq!(validated_assets.season, Some(2));
+        assert_eq!(validated_assets.episode, Some(3));
+
+        // Unvalidated / images_only style metadata (missing child Tmdb or coords) falls back to parent series.
+        let unvalidated_ep = MetadataResult {
+            provider_ids: HashMap::from([("TmdbSeries".into(), "999".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            image_external_id(
+                &ep_series,
+                MediaType::Episode,
+                "TheMovieDb",
+                &unvalidated_ep
+            )
+            .await?
+            .as_deref(),
+            Some("12:0:5")
+        );
+        let fallback_assets = asset_ids(&ep_series, MediaType::Episode, &unvalidated_ep).await?;
+        assert_eq!(fallback_assets.tmdb, Some(12));
+        assert_eq!(fallback_assets.tvdb, Some(34));
+        assert_eq!(fallback_assets.season, Some(0));
+        assert_eq!(fallback_assets.episode, Some(5));
+
+        // Season validated `TmdbSeries` works identically.
+        let season_series = series_lookup_with_parent(&pool, "12", "34", None, Some(1));
+        let validated_season = MetadataResult {
+            season_number: Some(2),
+            provider_ids: HashMap::from([
+                ("Tmdb".into(), "55555".into()),
+                ("TmdbSeries".into(), "42".into()),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            image_external_id(
+                &season_series,
+                MediaType::Season,
+                "TheMovieDb",
+                &validated_season
+            )
+            .await?
+            .as_deref(),
+            Some("42:2")
+        );
+        Ok(())
     }
 }

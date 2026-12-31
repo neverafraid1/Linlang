@@ -24,6 +24,22 @@ use crate::provider::{
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
 const TVDB_LOGIN_BACKOFF_INITIAL: Duration = Duration::from_secs(15);
 const TVDB_LOGIN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+const MAX_TVDB_ACTORS: usize = 50;
+const MAX_TVDB_DIRECTORS: usize = 10;
+
+fn non_empty_str(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn non_empty_owned(value: Option<String>) -> Option<String> {
+    non_empty_str(value.as_deref()).map(str::to_owned)
+}
+
+fn provider_id_ci<'a>(ids: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    ids.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, v)| non_empty_str(Some(v.as_str())))
+}
 
 #[derive(Clone)]
 enum LoginBackoffError {
@@ -157,15 +173,39 @@ impl TvdbTranslationSet {
     fn localized_name(&self, language: &str) -> Option<String> {
         self.names
             .iter()
-            .find(|translation| translation.language.as_deref() == Some(language))
-            .and_then(|translation| translation.name.clone())
+            .filter(|translation| {
+                translation
+                    .language
+                    .as_deref()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case(language))
+            })
+            .find_map(|translation| non_empty_str(translation.name.as_deref()))
+            .map(str::to_owned)
     }
 
     fn localized_overview(&self, language: &str) -> Option<String> {
         self.overviews
             .iter()
-            .find(|translation| translation.language.as_deref() == Some(language))
-            .and_then(|translation| translation.overview.clone())
+            .filter(|translation| {
+                translation
+                    .language
+                    .as_deref()
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case(language))
+            })
+            .find_map(|translation| non_empty_str(translation.overview.as_deref()))
+            .map(str::to_owned)
+    }
+
+    fn localized_name_for(&self, languages: &[&str]) -> Option<String> {
+        languages
+            .iter()
+            .find_map(|language| self.localized_name(language))
+    }
+
+    fn localized_overview_for(&self, languages: &[&str]) -> Option<String> {
+        languages
+            .iter()
+            .find_map(|language| self.localized_overview(language))
     }
 }
 
@@ -290,17 +330,33 @@ impl TvdbProvider {
         }
     }
 
+    fn is_traditional_chinese(language: &str) -> bool {
+        let normalized = language.trim().to_ascii_lowercase().replace('_', "-");
+        matches!(
+            normalized.as_str(),
+            "zhtw" | "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "cht"
+        ) || normalized.starts_with("zh-hant-")
+            || normalized.starts_with("zh-tw-")
+            || normalized.starts_with("zh-hk-")
+    }
+
     /// TVDB stores translations under ISO 639-3 codes while the Emby API and
     /// library options use BCP 47 language tags.
     fn translation_language(language: Option<&str>) -> &str {
         let language = language.unwrap_or("zho").trim();
+        if language.is_empty() {
+            return "zho";
+        }
+        if Self::is_traditional_chinese(language) {
+            return "zhtw";
+        }
         let base = language
             .split(['-', '_'])
             .next()
             .unwrap_or(language)
             .to_ascii_lowercase();
         match base.as_str() {
-            "zh" | "zho" | "chi" | "chs" | "cht" => "zho",
+            "zh" | "zho" | "chi" | "chs" => "zho",
             "en" | "eng" => "eng",
             "ja" | "jpn" => "jpn",
             "ko" | "kor" => "kor",
@@ -312,6 +368,20 @@ impl TvdbProvider {
             "ru" | "rus" => "rus",
             _ => language,
         }
+    }
+
+    fn translation_languages(language: Option<&str>) -> Vec<&str> {
+        let primary = Self::translation_language(language);
+        let mut candidates = vec![primary];
+        if primary == "zhtw" {
+            candidates.push("zho");
+        } else if primary == "zho" {
+            candidates.push("zhtw");
+        }
+        if primary != "eng" {
+            candidates.push("eng");
+        }
+        candidates
     }
 
     /// Authenticate and get a JWT token.
@@ -540,7 +610,7 @@ impl TvdbProvider {
     async fn season_metadata(
         &self,
         external_id: &str,
-        language: &str,
+        languages: &[&str],
     ) -> ProviderResult<MetadataResult> {
         let season_id = self.resolve_season_id(external_id).await?;
 
@@ -565,14 +635,16 @@ impl TvdbProvider {
         let premiere_date = season
             .episodes
             .iter()
-            .filter_map(|episode| episode.aired.as_deref())
+            .filter_map(|episode| non_empty_str(episode.aired.as_deref()))
             .min()
             .map(str::to_string);
         let year = provider_year(season.year.as_deref(), premiere_date.as_deref());
 
         Ok(MetadataResult {
-            title: translations.localized_name(language).or(season.name),
-            overview: translations.localized_overview(language),
+            title: translations
+                .localized_name_for(languages)
+                .or_else(|| non_empty_owned(season.name)),
+            overview: translations.localized_overview_for(languages),
             year,
             premiere_date,
             season_number: season.number,
@@ -584,7 +656,7 @@ impl TvdbProvider {
     async fn episode_metadata(
         &self,
         external_id: &str,
-        language: &str,
+        languages: &[&str],
     ) -> ProviderResult<MetadataResult> {
         let episode_id = self.resolve_episode_id(external_id).await?;
 
@@ -609,17 +681,20 @@ impl TvdbProvider {
             .await?;
         let episode = response.data;
         let translations = episode.translations.unwrap_or_default();
-        let year = provider_year(None, episode.aired.as_deref());
+        let premiere_date = non_empty_owned(episode.aired);
+        let year = provider_year(None, premiere_date.as_deref());
         let mut provider_ids = HashMap::from([("Tvdb".into(), episode_id.to_string())]);
         merge_tvdb_remote_ids(&mut provider_ids, episode.remote_ids);
 
         Ok(MetadataResult {
-            title: translations.localized_name(language).or(episode.name),
+            title: translations
+                .localized_name_for(languages)
+                .or_else(|| non_empty_owned(episode.name)),
             overview: translations
-                .localized_overview(language)
-                .or(episode.overview),
+                .localized_overview_for(languages)
+                .or_else(|| non_empty_owned(episode.overview)),
             year,
-            premiere_date: episode.aired,
+            premiere_date,
             runtime_minutes: episode.runtime,
             season_number: episode.season_number,
             episode_number: episode.number,
@@ -633,6 +708,15 @@ impl TvdbProvider {
             Some(MediaType::Movie) => "movie",
             _ => "series",
         };
+        let imdb_id = provider_id_ci(&query.provider_ids, "Imdb");
+        if query.name.trim().is_empty()
+            && let Some(imdb_id) = imdb_id
+        {
+            return format!(
+                "/search?remote_id={}&type={media_type}",
+                urlencoding::encode(imdb_id)
+            );
+        }
         let mut path = format!(
             "/search?query={}&type={media_type}",
             urlencoding::encode(&query.name)
@@ -643,7 +727,7 @@ impl TvdbProvider {
         // TVDB accepts IMDb IDs as remote_id. It is substantially safer than
         // a title-only movie search, especially for translated titles.
         if matches!(query.media_type, Some(MediaType::Movie))
-            && let Some(imdb_id) = query.provider_ids.get("Imdb")
+            && let Some(imdb_id) = imdb_id
         {
             path.push_str("&remote_id=");
             path.push_str(&urlencoding::encode(imdb_id));
@@ -651,11 +735,57 @@ impl TvdbProvider {
         path
     }
 
-    async fn movie_metadata(&self, external_id: &str) -> ProviderResult<MetadataResult> {
+    async fn direct_tvdb_id_search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Option<Vec<MetadataSearchResult>>> {
+        let Some(tvdb_id) = provider_id_ci(&query.provider_ids, "Tvdb") else {
+            return Ok(None);
+        };
+        let media_type = query.media_type.unwrap_or(MediaType::Series);
+        if !self.supports(media_type) {
+            return Ok(None);
+        }
+        let has_fallback =
+            !query.name.trim().is_empty() || provider_id_ci(&query.provider_ids, "Imdb").is_some();
+        match self
+            .get_metadata(tvdb_id, media_type, query.language.as_deref())
+            .await
+        {
+            Ok(meta) => {
+                let external_id = meta
+                    .provider_ids
+                    .get("Tvdb")
+                    .cloned()
+                    .unwrap_or_else(|| tvdb_id.to_owned());
+                Ok(Some(vec![MetadataSearchResult {
+                    provider_name: self.name().into(),
+                    external_id,
+                    name: meta.title.unwrap_or_default(),
+                    original_name: meta.original_title,
+                    alternate_names: Vec::new(),
+                    year: meta.year,
+                    premiere_date: meta.premiere_date,
+                    overview: meta.overview,
+                    image_url: meta.primary_image_url,
+                    provider_ids: meta.provider_ids,
+                }]))
+            }
+            Err(MetadataError::NotFound(_)) if has_fallback => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn movie_metadata(
+        &self,
+        external_id: &str,
+        languages: &[&str],
+    ) -> ProviderResult<MetadataResult> {
         #[derive(Deserialize)]
         struct Movie {
             name: Option<String>,
             overview: Option<String>,
+            image: Option<String>,
             year: Option<String>,
             runtime: Option<i32>,
             score: Option<f32>,
@@ -665,6 +795,8 @@ impl TvdbProvider {
             first_release: Option<Release>,
             #[serde(rename = "remoteIds")]
             remote_ids: Option<Vec<TvdbRemoteId>>,
+            characters: Option<Vec<TvdbCharacter>>,
+            translations: Option<TvdbTranslationSet>,
         }
         #[derive(Deserialize)]
         struct NamedValue {
@@ -677,17 +809,23 @@ impl TvdbProvider {
 
         let external_id = validate_numeric_external_id(external_id, "TVDB movie")?;
         let response: TvdbDetail<Movie> = self
-            .get(&format!("/movies/{external_id}/extended?short=true"))
+            .get(&format!("/movies/{external_id}/extended?meta=translations"))
             .await?;
         let movie = response.require("movie")?;
-        let premiere_date = movie.first_release.and_then(|release| release.date);
+        let translations = movie.translations.unwrap_or_default();
+        let premiere_date = non_empty_owned(movie.first_release.and_then(|release| release.date));
         let year = provider_year(movie.year.as_deref(), premiere_date.as_deref());
         let mut provider_ids = HashMap::from([("Tvdb".into(), external_id.to_string())]);
         merge_tvdb_remote_ids(&mut provider_ids, movie.remote_ids.unwrap_or_default());
+        let (actors, directors) = parse_tvdb_characters(movie.characters.as_deref().unwrap_or(&[]));
 
         Ok(MetadataResult {
-            title: movie.name,
-            overview: movie.overview,
+            title: translations
+                .localized_name_for(languages)
+                .or_else(|| non_empty_owned(movie.name)),
+            overview: translations
+                .localized_overview_for(languages)
+                .or_else(|| non_empty_owned(movie.overview)),
             year,
             premiere_date,
             runtime_minutes: movie.runtime,
@@ -704,9 +842,69 @@ impl TvdbProvider {
                 .into_iter()
                 .map(|studio| studio.name)
                 .collect(),
+            directors,
+            actors,
+            primary_image_url: non_empty_owned(movie.image),
             provider_ids,
             ..Default::default()
         })
+    }
+
+    async fn season_images(&self, external_id: &str) -> ProviderResult<Vec<RemoteImageResult>> {
+        #[derive(Deserialize)]
+        struct SeasonImageData {
+            image: Option<String>,
+            artwork: Option<Vec<TvdbArtwork>>,
+        }
+        let id = self.resolve_season_id(external_id).await?;
+        let response: TvdbData<SeasonImageData> =
+            self.get(&format!("/seasons/{id}/extended")).await?;
+        let mut images = map_tvdb_artworks(
+            response.data.artwork.unwrap_or_default(),
+            MediaType::Season,
+            self.name(),
+        );
+        if !images.iter().any(|img| img.image_type == "Primary")
+            && let Some(url) = non_empty_owned(response.data.image)
+        {
+            images.push(RemoteImageResult {
+                url,
+                thumbnail_url: None,
+                image_type: "Primary".into(),
+                width: None,
+                height: None,
+                language: None,
+                provider_name: self.name().into(),
+                rating: None,
+                vote_count: None,
+            });
+        }
+        Ok(images)
+    }
+
+    async fn episode_images(&self, external_id: &str) -> ProviderResult<Vec<RemoteImageResult>> {
+        #[derive(Deserialize)]
+        struct EpisodeImageData {
+            image: Option<String>,
+        }
+        let id = self.resolve_episode_id(external_id).await?;
+        let response: TvdbData<EpisodeImageData> =
+            self.get(&format!("/episodes/{id}/extended")).await?;
+        Ok(non_empty_owned(response.data.image)
+            .map(|url| {
+                vec![RemoteImageResult {
+                    url,
+                    thumbnail_url: None,
+                    image_type: "Primary".into(),
+                    width: None,
+                    height: None,
+                    language: None,
+                    provider_name: self.name().into(),
+                    rating: None,
+                    vote_count: None,
+                }]
+            })
+            .unwrap_or_default())
     }
 }
 
@@ -860,10 +1058,20 @@ impl MetadataProvider for TvdbProvider {
         &self,
         query: &MetadataSearchQuery,
     ) -> ProviderResult<Vec<MetadataSearchResult>> {
+        if let Some(results) = self.direct_tvdb_id_search(query).await? {
+            return Ok(results);
+        }
+        let used_imdb_remote_id = (matches!(query.media_type, Some(MediaType::Movie))
+            || query.name.trim().is_empty())
+        .then(|| provider_id_ci(&query.provider_ids, "Imdb"))
+        .flatten();
+        if query.name.trim().is_empty()
+            && !query.provider_ids.is_empty()
+            && used_imdb_remote_id.is_none()
+        {
+            return Ok(Vec::new());
+        }
         let path = Self::search_path(query);
-        let used_imdb_remote_id = matches!(query.media_type, Some(MediaType::Movie))
-            .then(|| query.provider_ids.get("Imdb").map(String::as_str))
-            .flatten();
 
         #[derive(Deserialize)]
         struct TvdbSearchItem {
@@ -937,17 +1145,21 @@ impl MetadataProvider for TvdbProvider {
         media_type: MediaType,
         language: Option<&str>,
     ) -> ProviderResult<MetadataResult> {
-        let translation_language = Self::translation_language(language);
+        let translation_languages = Self::translation_languages(language);
         match media_type {
-            MediaType::Movie => return self.movie_metadata(external_id).await,
+            MediaType::Movie => {
+                return self
+                    .movie_metadata(external_id, &translation_languages)
+                    .await;
+            }
             MediaType::Season => {
                 return self
-                    .season_metadata(external_id, translation_language)
+                    .season_metadata(external_id, &translation_languages)
                     .await;
             }
             MediaType::Episode => {
                 return self
-                    .episode_metadata(external_id, translation_language)
+                    .episode_metadata(external_id, &translation_languages)
                     .await;
             }
             MediaType::Series => {}
@@ -967,6 +1179,7 @@ impl MetadataProvider for TvdbProvider {
             remote_ids: Option<Vec<TvdbRemoteId>>,
             name: Option<String>,
             overview: Option<String>,
+            image: Option<String>,
             #[serde(rename = "firstAired")]
             first_aired: Option<String>,
             #[serde(rename = "lastAired")]
@@ -979,8 +1192,7 @@ impl MetadataProvider for TvdbProvider {
             genres: Vec<TvdbGenre>,
             #[serde(default)]
             companies: Vec<TvdbCompany>,
-            #[serde(default)]
-            characters: Vec<TvdbCharacter>,
+            characters: Option<Vec<TvdbCharacter>>,
             translations: Option<TvdbTranslationSet>,
         }
         #[derive(Deserialize)]
@@ -999,31 +1211,35 @@ impl MetadataProvider for TvdbProvider {
         let resp: TvdbDetail<TvdbSeries> = self.get(&format!("{path}?meta=translations")).await?;
         let series = resp.require("series")?;
         let translations = series.translations.unwrap_or_default();
-        let year = provider_year(None, series.first_aired.as_deref());
+        let premiere_date = non_empty_owned(series.first_aired);
+        let end_date = non_empty_owned(series.last_aired);
+        let year = provider_year(None, premiere_date.as_deref());
 
         let mut provider_ids = HashMap::new();
         provider_ids.insert("Tvdb".into(), external_id.to_string());
         merge_tvdb_remote_ids(&mut provider_ids, series.remote_ids.unwrap_or_default());
 
-        let (actors, directors) = parse_tvdb_characters(&series.characters);
+        let (actors, directors) =
+            parse_tvdb_characters(series.characters.as_deref().unwrap_or(&[]));
 
         Ok(MetadataResult {
             title: translations
-                .localized_name(translation_language)
-                .or(series.name),
+                .localized_name_for(&translation_languages)
+                .or_else(|| non_empty_owned(series.name)),
             overview: translations
-                .localized_overview(translation_language)
-                .or(series.overview),
+                .localized_overview_for(&translation_languages)
+                .or_else(|| non_empty_owned(series.overview)),
             year,
-            premiere_date: series.first_aired,
-            end_date: series.last_aired,
-            status: series.status.and_then(|s| s.name),
+            premiere_date,
+            end_date,
+            status: series.status.and_then(|s| non_empty_owned(s.name)),
             runtime_minutes: series.average_runtime,
             community_rating: emby_community_rating(series.score),
             genres: series.genres.into_iter().map(|g| g.name).collect(),
             studios: series.companies.into_iter().map(|c| c.name).collect(),
             directors,
             actors,
+            primary_image_url: non_empty_owned(series.image),
             provider_ids,
             ..Default::default()
         })
@@ -1034,95 +1250,24 @@ impl MetadataProvider for TvdbProvider {
         external_id: &str,
         media_type: MediaType,
     ) -> ProviderResult<Vec<RemoteImageResult>> {
-        if matches!(media_type, MediaType::Season | MediaType::Episode) {
-            #[derive(Deserialize)]
-            struct ImageData {
-                image: Option<String>,
-            }
-
-            let (entity, id) = match media_type {
-                MediaType::Season => ("seasons", self.resolve_season_id(external_id).await?),
-                MediaType::Episode => ("episodes", self.resolve_episode_id(external_id).await?),
-                _ => return Ok(Vec::new()),
-            };
-            let response: TvdbData<ImageData> =
-                self.get(&format!("/{entity}/{id}/extended")).await?;
-            return Ok(response
-                .data
-                .image
-                .filter(|url| !url.trim().is_empty())
-                .map(|url| {
-                    vec![RemoteImageResult {
-                        url,
-                        thumbnail_url: None,
-                        image_type: "Primary".into(),
-                        width: None,
-                        height: None,
-                        language: None,
-                        provider_name: self.name().into(),
-                        rating: None,
-                        vote_count: None,
-                    }]
-                })
-                .unwrap_or_default());
+        match media_type {
+            MediaType::Season => return self.season_images(external_id).await,
+            MediaType::Episode => return self.episode_images(external_id).await,
+            MediaType::Movie | MediaType::Series => {}
+            MediaType::Person => return Ok(Vec::new()),
         }
 
-        let entity = match media_type {
-            MediaType::Movie => "movies",
-            MediaType::Series => "series",
-            MediaType::Season | MediaType::Episode | MediaType::Person => return Ok(Vec::new()),
+        let entity = if media_type == MediaType::Movie {
+            "movies"
+        } else {
+            "series"
         };
         let external_id = validate_numeric_external_id(external_id, "TVDB")?;
         let path = format!("/{entity}/{external_id}/artworks");
 
-        #[derive(Deserialize, Default)]
-        struct TvdbArtwork {
-            image: Option<String>,
-            thumbnail: Option<String>,
-            #[serde(rename = "type")]
-            artwork_type: Option<i32>,
-            width: Option<u32>,
-            height: Option<u32>,
-            score: Option<f64>,
-        }
-
         let resp: TvdbDetail<serde_json::Value> = self.get(&path).await?;
-        let artworks: Vec<TvdbArtwork> = match resp.data {
-            Some(serde_json::Value::Array(items)) => items
-                .into_iter()
-                .filter_map(|item| serde_json::from_value(item).ok())
-                .collect(),
-            Some(serde_json::Value::Object(mut obj)) => obj
-                .remove("artworks")
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-
-        Ok(artworks
-            .into_iter()
-            .filter_map(|a| {
-                let url = a.image?;
-                // TVDB artwork types: 1=banner, 2=poster, 3=background, 22=season poster
-                let image_type = match a.artwork_type {
-                    Some(2) | Some(22) => "Primary",
-                    Some(3) => "Backdrop",
-                    Some(1) => "Banner",
-                    _ => "Primary",
-                };
-                Some(RemoteImageResult {
-                    url,
-                    thumbnail_url: a.thumbnail,
-                    image_type: image_type.into(),
-                    width: a.width,
-                    height: a.height,
-                    language: None,
-                    provider_name: self.name().into(),
-                    rating: a.score,
-                    vote_count: None,
-                })
-            })
-            .collect())
+        let artworks = extract_tvdb_artworks(resp.data);
+        Ok(map_tvdb_artworks(artworks, media_type, self.name()))
     }
 
     async fn get_episode_catalog(
@@ -1177,6 +1322,115 @@ impl MetadataProvider for TvdbProvider {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct TvdbArtwork {
+    image: Option<String>,
+    thumbnail: Option<String>,
+    #[serde(rename = "type")]
+    artwork_type: Option<i32>,
+    language: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    score: Option<f64>,
+}
+
+fn extract_tvdb_artworks(data: Option<serde_json::Value>) -> Vec<TvdbArtwork> {
+    match data {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        Some(serde_json::Value::Object(mut obj)) => obj
+            .remove("artworks")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Map documented TVDB v4 artwork type IDs per `MediaType`. Unknown or
+/// unmapped type IDs are skipped instead of being mislabeled as `"Primary"`.
+fn tvdb_artwork_type(media_type: MediaType, artwork_type: Option<i32>) -> Option<&'static str> {
+    match (media_type, artwork_type?) {
+        (MediaType::Movie, 14) | (MediaType::Series, 2) | (MediaType::Season, 7) => Some("Primary"),
+        (MediaType::Movie, 15) | (MediaType::Series, 3) | (MediaType::Season, 8) => {
+            Some("Backdrop")
+        }
+        (MediaType::Movie, 16) | (MediaType::Series, 1) | (MediaType::Season, 6) => Some("Banner"),
+        (MediaType::Movie, 24) | (MediaType::Series, 22) => Some("Art"),
+        (MediaType::Movie, 25) | (MediaType::Series, 23) => Some("Logo"),
+        _ => None,
+    }
+}
+
+/// Normalize TVDB ISO 639-3 artwork language codes to BCP-47 tags so
+/// `remote_image_score` ranks artwork languages accurately.
+fn normalize_tvdb_language(raw: Option<&str>) -> Option<String> {
+    let trimmed = non_empty_str(raw)?;
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "eng" | "en" => "en",
+        "zho" | "chi" | "zh" | "zh-cn" | "zh-hans" | "chs" => "zh",
+        "zhtw" | "zh-tw" | "zh-hant" | "cht" => "zh-TW",
+        "zhhk" | "zh-hk" => "zh-HK",
+        "jpn" | "ja" => "ja",
+        "kor" | "ko" => "ko",
+        "fra" | "fre" | "fr" => "fr",
+        "deu" | "ger" | "de" => "de",
+        "spa" | "es" => "es",
+        "ita" | "it" => "it",
+        "rus" | "ru" => "ru",
+        "por" | "pt" => "pt",
+        "pt-br" | "pob" => "pt-BR",
+        "nld" | "dut" | "nl" => "nl",
+        "pol" | "pl" => "pl",
+        "swe" | "sv" => "sv",
+        "nor" | "no" => "no",
+        "dan" | "da" => "da",
+        "fin" | "fi" => "fi",
+        "tur" | "tr" => "tr",
+        "ara" | "ar" => "ar",
+        "heb" | "he" => "he",
+        "tha" | "th" => "th",
+        "vie" | "vi" => "vi",
+        "hin" | "hi" => "hi",
+        "ind" | "id" => "id",
+        "ces" | "cze" | "cs" => "cs",
+        "hun" | "hu" => "hu",
+        "ukr" | "uk" => "uk",
+        "ell" | "gre" | "el" => "el",
+        "ron" | "rum" | "ro" => "ro",
+        "yue" => "yue",
+        _ => return Some(trimmed.to_owned()),
+    };
+    Some(normalized.to_owned())
+}
+
+fn map_tvdb_artworks(
+    artworks: Vec<TvdbArtwork>,
+    media_type: MediaType,
+    provider_name: &str,
+) -> Vec<RemoteImageResult> {
+    artworks
+        .into_iter()
+        .filter_map(|a| {
+            let url = non_empty_owned(a.image)?;
+            let image_type = tvdb_artwork_type(media_type, a.artwork_type)?;
+            Some(RemoteImageResult {
+                url,
+                thumbnail_url: non_empty_owned(a.thumbnail),
+                image_type: image_type.into(),
+                width: a.width,
+                height: a.height,
+                language: normalize_tvdb_language(a.language.as_deref()),
+                provider_name: provider_name.into(),
+                rating: a.score,
+                vote_count: None,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct TvdbCharacter {
     /// Character/role name in TVDB v4 (e.g. "Walter White")
     name: Option<String>,
@@ -1188,7 +1442,7 @@ struct TvdbCharacter {
     /// TVDB v4 people type ID: 1 = Director, 3 = Actor
     #[serde(rename = "type")]
     char_type: Option<i32>,
-    sort: Option<i32>,
+    sort: Option<i64>,
     image: Option<String>,
     #[serde(rename = "personImgURL")]
     person_img_url: Option<String>,
@@ -1197,8 +1451,8 @@ struct TvdbCharacter {
 }
 
 fn parse_tvdb_characters(characters: &[TvdbCharacter]) -> (Vec<PersonInfo>, Vec<PersonInfo>) {
-    let mut actors = Vec::new();
-    let mut directors = Vec::new();
+    let mut actors: Vec<(i64, PersonInfo)> = Vec::new();
+    let mut directors: Vec<(i64, PersonInfo)> = Vec::new();
     for c in characters {
         let is_actor = c.char_type == Some(3)
             || c.people_type
@@ -1240,20 +1494,28 @@ fn parse_tvdb_characters(characters: &[TvdbCharacter]) -> (Vec<PersonInfo>, Vec<
         if let Some(pid) = c.people_id {
             provider_ids.insert("TvdbPerson".into(), pid.to_string());
         }
+        let sort_key = c.sort.unwrap_or(i64::MAX);
         let info = PersonInfo {
             name: person_name,
             role,
-            order: c.sort,
+            order: c.sort.and_then(|v| i32::try_from(v).ok()),
             image_url,
             provider_ids,
         };
         if is_actor {
-            actors.push(info);
+            actors.push((sort_key, info));
         } else if is_director {
-            directors.push(info);
+            directors.push((sort_key, info));
         }
     }
-    (actors, directors)
+    actors.sort_by_key(|(sort, _)| *sort);
+    directors.sort_by_key(|(sort, _)| *sort);
+    actors.truncate(MAX_TVDB_ACTORS);
+    directors.truncate(MAX_TVDB_DIRECTORS);
+    (
+        actors.into_iter().map(|(_, info)| info).collect(),
+        directors.into_iter().map(|(_, info)| info).collect(),
+    )
 }
 
 #[cfg(test)]
@@ -1317,7 +1579,17 @@ mod shared_limiter_tests {
     #[test]
     fn translation_language_normalizes_regional_and_legacy_codes() {
         assert_eq!(TvdbProvider::translation_language(Some("zh-cn")), "zho");
-        assert_eq!(TvdbProvider::translation_language(Some("ZH_Hant")), "zho");
+        assert_eq!(TvdbProvider::translation_language(Some("ZH_Hant")), "zhtw");
+        assert_eq!(TvdbProvider::translation_language(Some("zh-TW")), "zhtw");
+        assert_eq!(TvdbProvider::translation_language(Some("zh-HK")), "zhtw");
+        assert_eq!(
+            TvdbProvider::translation_languages(Some("ZH_Hant")),
+            ["zhtw", "zho", "eng"]
+        );
+        assert_eq!(
+            TvdbProvider::translation_languages(Some("zh-CN")),
+            ["zho", "zhtw", "eng"]
+        );
         assert_eq!(TvdbProvider::translation_language(Some("en-US")), "eng");
         assert_eq!(TvdbProvider::translation_language(Some("fre")), "fra");
         assert_eq!(TvdbProvider::translation_language(Some("pt-BR")), "por");
@@ -1420,5 +1692,370 @@ mod shared_limiter_tests {
         assert!(backoff.check_at(&bad_a, now).is_err());
         backoff.clear(&bad_a);
         assert!(backoff.check_at(&bad_a, now).is_ok());
+    }
+
+    async fn start_mock_tvdb_server(
+        handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let target = parts.next().unwrap_or_default().to_owned();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr == "\r\n"
+                            || hdr == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = hdr.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_length > 0 {
+                        let mut body = vec![0u8; content_length];
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    drop(reader);
+                    let (status, body) = handler(&method, &target);
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nConnection: close\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, handle)
+    }
+
+    fn tvdb_for_mock(base_url: &str) -> TvdbProvider {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
+        let mut provider = TvdbProvider::new(
+            "test-key".into(),
+            client.clone(),
+            limiter.clone(),
+            Default::default(),
+        );
+        provider.http = crate::provider::ProviderHttp::new("TVDB", base_url, client, limiter);
+        provider
+    }
+
+    #[test]
+    fn artwork_mapping_is_explicit_per_media_type_filters_blanks_and_normalizes_languages() {
+        use super::{TvdbArtwork, map_tvdb_artworks};
+        use crate::provider::MediaType;
+
+        let movie_raw: Vec<TvdbArtwork> = serde_json::from_value(serde_json::json!([
+            { "image": "https://img/poster.jpg", "thumbnail": "  ", "type": 14, "language": "zhtw", "width": 1000, "height": 1500, "score": 9.0 },
+            { "image": "https://img/bg.jpg", "type": 15, "language": "   " },
+            { "image": "https://img/banner.jpg", "type": 16, "language": "eng" },
+            { "image": "https://img/art.png", "type": 24, "language": "jpn" },
+            { "image": "https://img/logo.png", "type": 25, "language": "chi" },
+            { "image": "https://img/unknown.jpg", "type": 2, "language": "eng" },
+            { "image": "https://img/missing-type.jpg", "language": "eng" },
+            { "image": "   ", "type": 14, "language": "eng" }
+        ]))
+        .unwrap();
+        let movie_imgs = map_tvdb_artworks(movie_raw, MediaType::Movie, "TheTvDb");
+        let movie_summary: Vec<_> = movie_imgs
+            .iter()
+            .map(|i| {
+                (
+                    i.image_type.as_str(),
+                    i.language.as_deref(),
+                    i.thumbnail_url.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            movie_summary,
+            [
+                ("Primary", Some("zh-TW"), None),
+                ("Backdrop", None, None),
+                ("Banner", Some("en"), None),
+                ("Art", Some("ja"), None),
+                ("Logo", Some("zh"), None),
+            ]
+        );
+
+        let series_raw: Vec<TvdbArtwork> = serde_json::from_value(serde_json::json!([
+            { "image": "https://img/s-poster.jpg", "type": 2, "language": "zho" },
+            { "image": "https://img/s-bg.jpg", "type": 3, "language": "fra" },
+            { "image": "https://img/s-banner.jpg", "type": 1, "language": "ger" },
+            { "image": "https://img/s-art.png", "type": 22, "language": "kor" },
+            { "image": "https://img/s-logo.png", "type": 23, "language": "spa" },
+            { "image": "https://img/movie-poster-on-series.jpg", "type": 14, "language": "eng" }
+        ]))
+        .unwrap();
+        let series_imgs = map_tvdb_artworks(series_raw, MediaType::Series, "TheTvDb");
+        let series_summary: Vec<_> = series_imgs
+            .iter()
+            .map(|i| (i.image_type.as_str(), i.language.as_deref()))
+            .collect();
+        assert_eq!(
+            series_summary,
+            [
+                ("Primary", Some("zh")),
+                ("Backdrop", Some("fr")),
+                ("Banner", Some("de")),
+                ("Art", Some("ko")),
+                ("Logo", Some("es")),
+            ]
+        );
+
+        let season_raw: Vec<TvdbArtwork> = serde_json::from_value(serde_json::json!([
+            { "image": "https://img/sea-poster.jpg", "type": 7, "language": "ita" },
+            { "image": "https://img/sea-banner.jpg", "type": 6, "language": "rus" },
+            { "image": "https://img/sea-bg.jpg", "type": 8, "language": "por" },
+            { "image": "https://img/sea-unknown.jpg", "type": 99, "language": "eng" }
+        ]))
+        .unwrap();
+        let season_imgs = map_tvdb_artworks(season_raw, MediaType::Season, "TheTvDb");
+        let season_summary: Vec<_> = season_imgs
+            .iter()
+            .map(|i| (i.image_type.as_str(), i.language.as_deref()))
+            .collect();
+        assert_eq!(
+            season_summary,
+            [
+                ("Primary", Some("it")),
+                ("Banner", Some("ru")),
+                ("Backdrop", Some("pt")),
+            ]
+        );
+    }
+
+    #[test]
+    fn translations_ignore_blanks_and_fallback_zhtw_to_zho_and_eng() {
+        use super::TvdbTranslationSet;
+
+        let translations: TvdbTranslationSet = serde_json::from_value(serde_json::json!({
+            "nameTranslations": [
+                { "language": "zhtw", "name": "   " },
+                { "language": "zho", "name": "简体标题" },
+                { "language": "eng", "name": "English Title" }
+            ],
+            "overviewTranslations": [
+                { "language": "zhtw", "overview": "" },
+                { "language": "zho", "overview": "  \t " },
+                { "language": "eng", "overview": "English Overview" }
+            ]
+        }))
+        .unwrap();
+
+        let zh_tw = TvdbProvider::translation_languages(Some("zh-TW"));
+        assert_eq!(
+            translations.localized_name_for(&zh_tw).as_deref(),
+            Some("简体标题")
+        );
+        assert_eq!(
+            translations.localized_overview_for(&zh_tw).as_deref(),
+            Some("English Overview")
+        );
+    }
+
+    #[test]
+    fn parse_tvdb_characters_sorts_stably_and_caps_actors_and_directors() {
+        use super::{MAX_TVDB_ACTORS, MAX_TVDB_DIRECTORS};
+
+        let mut raw = vec![
+            serde_json::json!({ "type": 3, "personName": "NoSort1" }),
+            serde_json::json!({ "type": 3, "personName": "TieFirst", "sort": 2 }),
+            serde_json::json!({ "type": 3, "personName": "Lead", "sort": 0 }),
+            serde_json::json!({ "type": 3, "personName": "TieSecond", "sort": 2 }),
+        ];
+        for i in 10..70 {
+            raw.push(serde_json::json!({
+                "type": 3,
+                "personName": format!("ExtraActor{i}"),
+                "sort": i
+            }));
+        }
+        for i in (0..15).rev() {
+            raw.push(serde_json::json!({
+                "type": 1,
+                "personName": format!("Director{i}"),
+                "sort": i
+            }));
+        }
+        let characters: Vec<TvdbCharacter> =
+            serde_json::from_value(serde_json::Value::Array(raw)).unwrap();
+        let (actors, directors) = parse_tvdb_characters(&characters);
+
+        assert_eq!(actors.len(), MAX_TVDB_ACTORS);
+        assert_eq!(actors[0].name, "Lead");
+        assert_eq!(actors[1].name, "TieFirst");
+        assert_eq!(actors[2].name, "TieSecond");
+        assert!(!actors.iter().any(|a| a.name == "NoSort1"));
+
+        assert_eq!(directors.len(), MAX_TVDB_DIRECTORS);
+        assert_eq!(directors[0].name, "Director0");
+        assert_eq!(directors[9].name, "Director9");
+    }
+
+    #[tokio::test]
+    async fn movie_translations_season_aired_min_and_id_only_search_work()
+    -> crate::error::ProviderResult<()> {
+        use crate::provider::{MediaType, MetadataProvider, MetadataSearchQuery};
+        use std::collections::HashMap;
+
+        let (base_url, handle) = start_mock_tvdb_server(|method, target| match (method, target) {
+            ("POST", "/login") => (200, r#"{"data":{"token":"jwt-test"}}"#.into()),
+            ("GET", "/movies/100/extended?meta=translations") => (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "name": "Original Movie",
+                        "overview": "Original Overview",
+                        "image": "https://img/movie.jpg",
+                        "year": "2024",
+                        "score": 8.4,
+                        "translations": {
+                            "nameTranslations": [
+                                { "language": "zhtw", "name": "繁體電影" },
+                                { "language": "zho", "name": "简体电影" }
+                            ],
+                            "overviewTranslations": [
+                                { "language": "zhtw", "overview": "   " },
+                                { "language": "zho", "overview": "简体简介" }
+                            ]
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            ("GET", "/seasons/200/extended?meta=translations") => (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "name": "Season 1",
+                        "number": 1,
+                        "episodes": [
+                            { "aired": "" },
+                            { "aired": "   " },
+                            { "aired": "2024-05-10" },
+                            { "aired": "2024-03-01" }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            ("GET", "/series/81189/extended?meta=translations") => (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "name": "Breaking Bad",
+                        "overview": "Chemistry teacher",
+                        "image": "https://img/bb.jpg",
+                        "firstAired": "2008-01-20",
+                        "remoteIds": [{ "sourceName": "IMDB", "id": "tt0903747" }]
+                    }
+                })
+                .to_string(),
+            ),
+            ("GET", "/search?remote_id=tt0903747&type=series") => (
+                200,
+                serde_json::json!({
+                    "data": [{
+                        "tvdb_id": "81189",
+                        "name": "Breaking Bad",
+                        "year": "2008"
+                    }]
+                })
+                .to_string(),
+            ),
+            ("GET", "/seasons/200/extended") => (
+                200,
+                serde_json::json!({
+                    "data": {
+                        "image": "https://img/season-fallback.jpg",
+                        "artwork": [
+                            { "image": "https://img/s1-poster.jpg", "type": 7, "language": "zho" },
+                            { "image": "https://img/s1-banner.jpg", "type": 6, "language": "eng" },
+                            { "image": "https://img/s1-unknown.jpg", "type": 99, "language": "eng" }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => (404, r#"{"data":null}"#.into()),
+        })
+        .await;
+
+        let provider = tvdb_for_mock(&base_url);
+
+        let movie = provider
+            .get_metadata("100", MediaType::Movie, Some("zh-TW"))
+            .await?;
+        assert_eq!(movie.title.as_deref(), Some("繁體電影"));
+        assert_eq!(movie.overview.as_deref(), Some("简体简介"));
+
+        let season = provider
+            .get_metadata("200", MediaType::Season, Some("zh-CN"))
+            .await?;
+        assert_eq!(season.premiere_date.as_deref(), Some("2024-03-01"));
+
+        let by_tvdb = provider
+            .search(&MetadataSearchQuery {
+                name: String::new(),
+                media_type: Some(MediaType::Series),
+                provider_ids: HashMap::from([("Tvdb".into(), "81189".into())]),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_tvdb.len(), 1);
+        assert_eq!(by_tvdb[0].external_id, "81189");
+        assert_eq!(by_tvdb[0].name, "Breaking Bad");
+        assert_eq!(by_tvdb[0].image_url.as_deref(), Some("https://img/bb.jpg"));
+        assert_eq!(
+            by_tvdb[0].provider_ids.get("Imdb").map(String::as_str),
+            Some("tt0903747")
+        );
+
+        let by_imdb = provider
+            .search(&MetadataSearchQuery {
+                name: String::new(),
+                media_type: Some(MediaType::Series),
+                provider_ids: HashMap::from([("Imdb".into(), "tt0903747".into())]),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(by_imdb.len(), 1);
+        assert_eq!(by_imdb[0].external_id, "81189");
+        assert_eq!(
+            by_imdb[0].provider_ids.get("Imdb").map(String::as_str),
+            Some("tt0903747")
+        );
+
+        let season_imgs = provider.get_images("200", MediaType::Season).await?;
+        assert_eq!(season_imgs.len(), 2);
+        assert_eq!(season_imgs[0].image_type, "Primary");
+        assert_eq!(season_imgs[0].language.as_deref(), Some("zh"));
+        assert_eq!(season_imgs[1].image_type, "Banner");
+        assert_eq!(season_imgs[1].language.as_deref(), Some("en"));
+
+        handle.abort();
+        Ok(())
     }
 }

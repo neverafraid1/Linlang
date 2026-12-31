@@ -25,7 +25,7 @@ use crate::provider::{
 const BANGUMI_BASE: &str = "https://api.bgm.tv";
 const BANGUMI_USER_AGENT: &str = "Linlang/0.1 (https://github.com/neverafraid1/Linlang)";
 const EPISODE_PAGE_LIMIT: usize = 100;
-const MAX_EPISODE_PAGES: usize = 10;
+const MAX_EPISODE_PAGES: usize = 50;
 const MAX_SEQUEL_SEASON: i32 = 50;
 const MAX_CATALOG_SEASONS: i32 = 20;
 const MAX_GENRES: usize = 6;
@@ -250,7 +250,7 @@ struct BangumiRelatedSubject {
 #[derive(Debug, Default, Deserialize)]
 struct BangumiEpisodesResponse {
     #[serde(default)]
-    total: usize,
+    total: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     data: Vec<BangumiEpisode>,
 }
@@ -360,15 +360,20 @@ impl BangumiProvider {
         keyword: &str,
         include_adult: bool,
     ) -> ProviderResult<BangumiSearchResponse> {
+        // In Bangumi v0 `/v0/search/subjects`, `filter.nsfw = true` returns ONLY
+        // R18 subjects, `filter.nsfw = false` returns only non-R18 subjects, and
+        // omitting `filter.nsfw` returns both normal and R18 subjects.
+        let mut filter = serde_json::Map::new();
+        filter.insert("type".to_string(), serde_json::json!([2]));
+        if !include_adult {
+            filter.insert("nsfw".to_string(), serde_json::Value::Bool(false));
+        }
         let body = serde_json::json!({
             "keyword": keyword,
             "sort": "match",
-            "filter": {
-                "type": [2],
-                "nsfw": include_adult,
-            }
+            "filter": serde_json::Value::Object(filter),
         });
-        let nsfw = if include_adult { "true" } else { "false" };
+        let include_adult_key = if include_adult { "all" } else { "false" };
         let request =
             self.http
                 .send_with_rate_limit_retry(Method::POST, "/v0/search/subjects", |req| {
@@ -381,7 +386,7 @@ impl BangumiProvider {
                 "/search/bangumi",
                 &[
                     ("query", keyword),
-                    ("include_adult", nsfw),
+                    ("include_adult", include_adult_key),
                     ("meta", self.auth_scope()),
                 ],
                 request,
@@ -426,25 +431,141 @@ impl BangumiProvider {
             .await
     }
 
-    async fn fetch_subject_episodes(
+    async fn fetch_subject_episodes_complete(
         &self,
         subject_id: &str,
         ep_type: u8,
     ) -> ProviderResult<Vec<BangumiEpisode>> {
         let mut all = Vec::new();
+        let mut expected_total: Option<usize> = None;
+
+        for page in 0..MAX_EPISODE_PAGES {
+            let offset = page * EPISODE_PAGE_LIMIT;
+            let resp = self.get_episodes_page(subject_id, ep_type, offset).await?;
+            if let Some(total) = resp.total {
+                if let Some(expected) = expected_total
+                    && expected != total
+                {
+                    return Err(MetadataError::BadGateway(format!(
+                        "Bangumi episode catalog total changed mid-pagination for subject {subject_id} (type={ep_type}): {expected} -> {total}"
+                    )));
+                }
+                expected_total = Some(total);
+            }
+            let page_len = resp.data.len();
+            all.extend(resp.data);
+
+            if page_len < EPISODE_PAGE_LIMIT {
+                if let Some(total) = expected_total
+                    && all.len() != total
+                {
+                    return Err(MetadataError::BadGateway(format!(
+                        "Incomplete Bangumi episode catalog for subject {subject_id} (type={ep_type}): received {} of {total} episodes",
+                        all.len()
+                    )));
+                }
+                return Ok(all);
+            }
+
+            if let Some(total) = expected_total {
+                if all.len() == total {
+                    return Ok(all);
+                }
+                if all.len() > total {
+                    return Err(MetadataError::BadGateway(format!(
+                        "Inconsistent Bangumi episode catalog for subject {subject_id} (type={ep_type}): received {} episodes exceeding total {total}",
+                        all.len()
+                    )));
+                }
+            }
+        }
+
+        Err(MetadataError::BadGateway(format!(
+            "Incomplete Bangumi episode catalog for subject {subject_id} (type={ep_type}): exceeded {MAX_EPISODE_PAGES} pages ({} episodes fetched)",
+            all.len()
+        )))
+    }
+
+    async fn find_subject_episode(
+        &self,
+        subject_id: &str,
+        ep_type: u8,
+        episode_num: i32,
+    ) -> ProviderResult<Option<BangumiEpisode>> {
+        let target = f64::from(episode_num);
+        let mut collected = 0usize;
+        let mut sort_fallback: Option<BangumiEpisode> = None;
+
         for page in 0..MAX_EPISODE_PAGES {
             let offset = page * EPISODE_PAGE_LIMIT;
             let resp = self.get_episodes_page(subject_id, ep_type, offset).await?;
             let page_len = resp.data.len();
-            all.extend(resp.data);
-            if page_len == 0
-                || page_len < EPISODE_PAGE_LIMIT
-                || (resp.total > 0 && all.len() >= resp.total)
+            collected += page_len;
+
+            for ep in resp.data {
+                if ep.ep.is_some_and(|n| (n - target).abs() < 0.001) {
+                    return Ok(Some(ep));
+                }
+                if sort_fallback.is_none() && (ep.sort - target).abs() < 0.001 {
+                    sort_fallback = Some(ep);
+                }
+            }
+
+            if page_len < EPISODE_PAGE_LIMIT
+                || resp
+                    .total
+                    .is_some_and(|total| total > 0 && collected >= total)
             {
                 break;
             }
         }
-        Ok(all)
+
+        Ok(sort_fallback)
+    }
+
+    async fn direct_id_search(
+        &self,
+        query: &MetadataSearchQuery,
+    ) -> ProviderResult<Option<Vec<MetadataSearchResult>>> {
+        let Some(bangumi_id) = query
+            .provider_ids
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("bangumi"))
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(None);
+        };
+        let media_type = query.media_type.unwrap_or(MediaType::Series);
+        if !self.supports(media_type) {
+            return Ok(None);
+        }
+        match self
+            .get_metadata(bangumi_id, media_type, query.language.as_deref())
+            .await
+        {
+            Ok(meta) => {
+                let external_id = meta
+                    .provider_ids
+                    .get("Bangumi")
+                    .cloned()
+                    .unwrap_or_else(|| bangumi_id.to_string());
+                Ok(Some(vec![MetadataSearchResult {
+                    provider_name: self.name().into(),
+                    external_id,
+                    name: meta.title.unwrap_or_default(),
+                    original_name: meta.original_title,
+                    alternate_names: Vec::new(),
+                    year: meta.year,
+                    premiere_date: meta.premiere_date,
+                    overview: meta.overview,
+                    image_url: meta.primary_image_url,
+                    provider_ids: meta.provider_ids,
+                }]))
+            }
+            Err(MetadataError::NotFound(_)) if !query.name.trim().is_empty() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     async fn fetch_related_subjects(
@@ -534,7 +655,10 @@ impl BangumiProvider {
         if !external_id.contains(':') {
             let ep_id = validate_numeric_external_id(external_id, "Bangumi")?;
             let ep: BangumiEpisode = self.get_cached(&format!("/v0/episodes/{ep_id}")).await?;
-            let season = Some(if ep.ep_type == 1 { 0 } else { 1 });
+            // Bangumi's `/v0/episodes/{id}` endpoint reliably identifies specials
+            // (`type == 1` -> Season 0), whereas main episodes (`type == 0`) can
+            // belong to Season 2, 3, etc. Never fabricate `Some(1)`.
+            let season = (ep.ep_type == 1).then_some(0);
             let episode = positive_episode_number(&ep);
             return Ok(build_episode_metadata(&ep, ep_id, None, season, episode));
         }
@@ -544,15 +668,17 @@ impl BangumiProvider {
             .resolve_season_subject_id(series_id, season_num)
             .await?;
         let ep_type = if season_num == 0 { 1 } else { 0 };
-        let episodes = self.fetch_subject_episodes(&subject_id, ep_type).await?;
-        let ep = find_matching_episode(&episodes, episode_num).ok_or_else(|| {
-            MetadataError::NotFound(format!(
-                "Bangumi episode S{season_num:02}E{episode_num:02} not found for subject {subject_id}"
-            ))
-        })?;
+        let ep = self
+            .find_subject_episode(&subject_id, ep_type, episode_num)
+            .await?
+            .ok_or_else(|| {
+                MetadataError::NotFound(format!(
+                    "Bangumi episode S{season_num:02}E{episode_num:02} not found for subject {subject_id}"
+                ))
+            })?;
         let ep_id = ep.id.to_string();
         Ok(build_episode_metadata(
-            ep,
+            &ep,
             &ep_id,
             Some(series_id),
             Some(season_num),
@@ -582,6 +708,9 @@ impl MetadataProvider for BangumiProvider {
         &self,
         query: &MetadataSearchQuery,
     ) -> ProviderResult<Vec<MetadataSearchResult>> {
+        if let Some(results) = self.direct_id_search(query).await? {
+            return Ok(results);
+        }
         let keyword = query.name.trim();
         if keyword.is_empty() {
             return Ok(Vec::new());
@@ -671,7 +800,7 @@ impl MetadataProvider for BangumiProvider {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
 
-        let sp_eps = match self.fetch_subject_episodes(subject_id, 1).await {
+        let sp_eps = match self.fetch_subject_episodes_complete(subject_id, 1).await {
             Ok(eps) => eps,
             Err(MetadataError::NotFound(_)) => Vec::new(),
             Err(error) => return Err(error),
@@ -681,17 +810,19 @@ impl MetadataProvider for BangumiProvider {
         let mut current_id = subject_id.to_string();
         let mut visited = HashSet::from([current_id.clone()]);
         for season_num in 1..=MAX_CATALOG_SEASONS {
-            // The caller replaces the entire persisted catalog. A failed
-            // sequel fetch must never look like the end of the series.
-            let main_eps = self.fetch_subject_episodes(&current_id, 0).await?;
+            // The caller replaces the entire persisted catalog. A failed or
+            // truncated sequel fetch must never look like the end of the series.
+            let main_eps = self.fetch_subject_episodes_complete(&current_id, 0).await?;
             append_catalog_entries(&mut entries, &mut seen, season_num, main_eps);
-            if season_num == MAX_CATALOG_SEASONS {
-                break;
-            }
             let relations = self.fetch_related_subjects(&current_id).await?;
             let Some(next_id) = pick_sequel(&relations, &visited) else {
                 break;
             };
+            if season_num == MAX_CATALOG_SEASONS {
+                return Err(MetadataError::BadGateway(format!(
+                    "Incomplete Bangumi episode catalog for subject {subject_id}: sequel chain exceeded {MAX_CATALOG_SEASONS} seasons (next sequel {next_id})"
+                )));
+            }
             visited.insert(next_id.clone());
             current_id = next_id;
         }
@@ -1167,14 +1298,6 @@ fn parse_episode_external_id(external_id: &str) -> ProviderResult<(&str, i32, i3
     Ok((series_id, season, episode))
 }
 
-fn find_matching_episode(episodes: &[BangumiEpisode], episode_num: i32) -> Option<&BangumiEpisode> {
-    let target = f64::from(episode_num);
-    episodes
-        .iter()
-        .find(|ep| ep.ep.is_some_and(|n| (n - target).abs() < 0.001))
-        .or_else(|| episodes.iter().find(|ep| (ep.sort - target).abs() < 0.001))
-}
-
 fn positive_episode_number(ep: &BangumiEpisode) -> Option<i32> {
     let candidate = ep.ep.filter(|v| *v >= 1.0).unwrap_or(ep.sort);
     if (1.0..=f64::from(i32::MAX)).contains(&candidate) && candidate.fract().abs() < 0.001 {
@@ -1489,7 +1612,13 @@ mod tests {
             Some("Bearer bgm-secret-token")
         );
         let body1: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
-        assert_eq!(body1["filter"]["nsfw"], serde_json::json!(true));
+        assert_eq!(body1["filter"]["type"], serde_json::json!([2]));
+        assert!(
+            body1["filter"]
+                .as_object()
+                .is_some_and(|filter| !filter.contains_key("nsfw")),
+            "include_adult=true must omit filter.nsfw so both normal and R18 subjects are returned"
+        );
         Ok(())
     }
 
@@ -1816,12 +1945,14 @@ mod tests {
         assert_eq!(s0e1.provider_ids["Bangumi"], "900001");
         assert_eq!(s0e1.provider_ids["BangumiSeries"], "400602");
 
-        // Direct numeric episode ID lookup
+        // Direct numeric episode ID lookup (SP -> Some(0))
         let direct = provider
             .get_metadata("900001", MediaType::Episode, None)
             .await?;
         assert_eq!(direct.title.as_deref(), Some("圆滚滚魔法"));
         assert_eq!(direct.runtime_minutes, Some(24));
+        assert_eq!(direct.season_number, Some(0));
+        assert_eq!(direct.episode_number, Some(1));
         assert_eq!(direct.provider_ids["Bangumi"], "900001");
 
         // Episode images return empty (Bangumi has no episode stills)
@@ -2041,6 +2172,361 @@ mod tests {
                 .count(),
             2
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_numeric_episode_lookup_does_not_fabricate_season_one() -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            "/v0/episodes/910203" => (
+                200,
+                serde_json::json!({
+                    "id": 910203,
+                    "type": 0,
+                    "name": "Episode 3",
+                    "name_cn": "第二季第三话",
+                    "sort": 31.0,
+                    "ep": 3.0,
+                    "airdate": "2026-01-30",
+                    "duration": "24m"
+                })
+                .to_string(),
+            ),
+            "/v0/episodes/910001" => (
+                200,
+                serde_json::json!({
+                    "id": 910001,
+                    "type": 1,
+                    "name": "Special 1",
+                    "name_cn": "特别篇 1",
+                    "sort": 1.0,
+                    "ep": 1.0,
+                    "airdate": "2026-02-01",
+                    "duration": "12m"
+                })
+                .to_string(),
+            ),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+
+        let main_ep = provider
+            .get_metadata("910203", MediaType::Episode, None)
+            .await?;
+        assert_eq!(main_ep.season_number, None);
+        assert_eq!(main_ep.episode_number, Some(3));
+        assert_eq!(main_ep.provider_ids["Bangumi"], "910203");
+
+        let special_ep = provider
+            .get_metadata("910001", MediaType::Episode, None)
+            .await?;
+        assert_eq!(special_ep.season_number, Some(0));
+        assert_eq!(special_ep.episode_number, Some(1));
+        Ok(())
+    }
+
+    fn ep_page_json(total: usize, items: Vec<serde_json::Value>) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({ "total": total, "data": items }).to_string(),
+        )
+    }
+
+    fn sequential_eps(id_base: i64, start: i64, end: i64, offset: i64) -> Vec<serde_json::Value> {
+        (start..=end)
+            .map(|i| {
+                serde_json::json!({
+                    "id": id_base + i,
+                    "type": 0,
+                    "name": format!("Ep {i}"),
+                    "sort": (i + offset) as f64,
+                    "ep": (i + offset) as f64
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn episode_metadata_exits_early_on_exact_ep_and_prefers_ep_over_sort()
+    -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            // Early exit test: page 0 contains exact ep=3; page 1 must never be requested.
+            "/v0/episodes?subject_id=710001&type=0&limit=100&offset=0" => {
+                ep_page_json(200, sequential_eps(710_000, 1, 100, 0))
+            }
+            "/v0/episodes?subject_id=710001&type=0&limit=100&offset=100" => (500, r#"{}"#.into()),
+            // Priority test: page 0 only has a sort=3 match; page 1 has exact ep=3.
+            "/v0/episodes?subject_id=710002&type=0&limit=100&offset=0" => {
+                let mut data = vec![serde_json::json!({
+                    "id": 710201, "type": 0, "name": "Sort Match Only", "sort": 3.0, "ep": 99.0
+                })];
+                data.extend(sequential_eps(710_200, 2, 100, 100));
+                ep_page_json(101, data)
+            }
+            "/v0/episodes?subject_id=710002&type=0&limit=100&offset=100" => ep_page_json(
+                101,
+                vec![serde_json::json!({
+                    "id": 710299, "type": 0, "name": "Exact Ep Match", "sort": 103.0, "ep": 3.0
+                })],
+            ),
+            // Fallback test: no exact ep=3 on any page -> returns sort=3 match from page 0.
+            "/v0/episodes?subject_id=710003&type=0&limit=100&offset=0" => {
+                let mut data = vec![serde_json::json!({
+                    "id": 710301, "type": 0, "name": "Sort Fallback", "sort": 3.0, "ep": 99.0
+                })];
+                data.extend(sequential_eps(710_300, 2, 100, 100));
+                ep_page_json(101, data)
+            }
+            "/v0/episodes?subject_id=710003&type=0&limit=100&offset=100" => ep_page_json(
+                101,
+                vec![serde_json::json!({
+                    "id": 710399, "type": 0, "name": "Episode 4", "sort": 4.0, "ep": 4.0
+                })],
+            ),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+
+        let early = provider
+            .get_metadata("710001:1:3", MediaType::Episode, None)
+            .await?;
+        assert_eq!(early.provider_ids["Bangumi"], "710003");
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.target.contains("subject_id=710001"))
+                .count(),
+            1
+        );
+
+        let ep_wins = provider
+            .get_metadata("710002:1:3", MediaType::Episode, None)
+            .await?;
+        assert_eq!(ep_wins.provider_ids["Bangumi"], "710299");
+        assert_eq!(ep_wins.title.as_deref(), Some("Exact Ep Match"));
+
+        let sort_fallback = provider
+            .get_metadata("710003:1:3", MediaType::Episode, None)
+            .await?;
+        assert_eq!(sort_fallback.provider_ids["Bangumi"], "710301");
+        assert_eq!(sort_fallback.title.as_deref(), Some("Sort Fallback"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn episode_catalog_rejects_short_pages_and_inconsistent_totals() {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            // Short page: upstream claims total=150 but returns only 2 items on page 0.
+            "/v0/episodes?subject_id=720001&type=0&limit=100&offset=0" => (
+                200,
+                serde_json::json!({
+                    "total": 150,
+                    "data": [
+                        { "id": 1, "type": 0, "name": "E1", "sort": 1.0, "ep": 1.0 },
+                        { "id": 2, "type": 0, "name": "E2", "sort": 2.0, "ep": 2.0 }
+                    ]
+                })
+                .to_string(),
+            ),
+            // Mid-pagination total drift: page 0 says 200, page 1 says 205.
+            "/v0/episodes?subject_id=720002&type=0&limit=100&offset=0" => {
+                let data: Vec<_> = (1..=100)
+                    .map(|i| {
+                        serde_json::json!({
+                            "id": i, "type": 0, "name": format!("E{i}"), "sort": i as f64, "ep": i as f64
+                        })
+                    })
+                    .collect();
+                (
+                    200,
+                    serde_json::json!({ "total": 200, "data": data }).to_string(),
+                )
+            }
+            "/v0/episodes?subject_id=720002&type=0&limit=100&offset=100" => (
+                200,
+                serde_json::json!({ "total": 205, "data": [] }).to_string(),
+            ),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+        assert!(matches!(
+            provider.get_episode_catalog("720001", None).await,
+            Err(MetadataError::BadGateway(_))
+        ));
+        assert!(matches!(
+            provider.get_episode_catalog("720002", None).await,
+            Err(MetadataError::BadGateway(_))
+        ));
+    }
+
+    fn build_paged_episodes_response(offset: usize, total: usize) -> (u16, String) {
+        let count = total.saturating_sub(offset).min(EPISODE_PAGE_LIMIT);
+        let data: Vec<_> = (0..count)
+            .map(|i| {
+                let ep = offset + i + 1;
+                serde_json::json!({
+                    "id": ep as i64,
+                    "type": 0,
+                    "name": format!("Ep {ep}"),
+                    "sort": ep as f64,
+                    "ep": ep as f64
+                })
+            })
+            .collect();
+        (
+            200,
+            serde_json::json!({ "total": total, "data": data }).to_string(),
+        )
+    }
+
+    fn parse_query_usize(target: &str, key: &str) -> Option<usize> {
+        let query = target.split_once('?')?.1;
+        query
+            .split('&')
+            .find_map(|pair| pair.split_once('=').filter(|(k, _)| *k == key))
+            .and_then(|(_, v)| v.parse().ok())
+    }
+
+    #[tokio::test]
+    async fn episode_catalog_supports_over_1000_episodes_and_rejects_page_cap_overflow()
+    -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| {
+            if req
+                .target
+                .starts_with("/v0/episodes?subject_id=730001&type=0&")
+                && let Some(offset) = parse_query_usize(&req.target, "offset")
+            {
+                return build_paged_episodes_response(offset, 1200);
+            }
+            if req
+                .target
+                .starts_with("/v0/episodes?subject_id=730002&type=0&")
+                && let Some(offset) = parse_query_usize(&req.target, "offset")
+            {
+                return build_paged_episodes_response(offset, 5001);
+            }
+            if req.target == "/v0/subjects/730001/subjects"
+                || req.target == "/v0/subjects/730002/subjects"
+            {
+                return (200, "[]".into());
+            }
+            (404, r#"{}"#.into())
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+
+        let large = provider.get_episode_catalog("730001", None).await?;
+        assert_eq!(large.len(), 1200);
+        assert_eq!(large.first().map(|e| e.episode_number), Some(1));
+        assert_eq!(large.last().map(|e| e.episode_number), Some(1200));
+
+        assert!(matches!(
+            provider.get_episode_catalog("730002", None).await,
+            Err(MetadataError::BadGateway(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn episode_catalog_rejects_sequel_chain_exceeding_max_seasons() -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| {
+            // Chain A: 800001..=800021 (21 seasons -> must error on season 20!)
+            // Chain B: 810001..=810020 (20 seasons -> valid complete catalog!)
+            if let Some(rest) = req.target.strip_prefix("/v0/episodes?subject_id=")
+                && let Some((id_str, tail)) = rest.split_once('&')
+                && tail.starts_with("type=0&")
+                && let Ok(id) = id_str.parse::<i64>()
+                && ((800_001..=800_021).contains(&id) || (810_001..=810_020).contains(&id))
+            {
+                return (
+                    200,
+                    serde_json::json!({
+                        "total": 1,
+                        "data": [{ "id": id * 10, "type": 0, "name": "Ep 1", "sort": 1.0, "ep": 1.0 }]
+                    })
+                    .to_string(),
+                );
+            }
+            if let Some(rest) = req.target.strip_prefix("/v0/subjects/")
+                && let Some(id_str) = rest.strip_suffix("/subjects")
+                && let Ok(id) = id_str.parse::<i64>()
+            {
+                let next = if (800_001..=800_020).contains(&id) || (810_001..810_020).contains(&id)
+                {
+                    Some(id + 1)
+                } else {
+                    None
+                };
+                let body = match next {
+                    Some(next_id) => serde_json::json!([
+                        { "id": next_id, "type": 2, "relation": "续集", "name": "Next", "platform": "TV" }
+                    ])
+                    .to_string(),
+                    None => "[]".into(),
+                };
+                return (200, body);
+            }
+            (404, r#"{}"#.into())
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+
+        let err = provider.get_episode_catalog("800001", None).await;
+        assert!(matches!(err, Err(MetadataError::BadGateway(_))));
+
+        let exact_20 = provider.get_episode_catalog("810001", None).await?;
+        assert_eq!(exact_20.len(), 20);
+        assert_eq!(exact_20.last().map(|e| e.season_number), Some(20));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn id_only_search_resolves_bangumi_subject_directly() -> ProviderResult<()> {
+        let server = MockBangumiServer::start(|req| match req.target.as_str() {
+            "/v0/subjects/400602" => (
+                200,
+                serde_json::json!({
+                    "id": 400602,
+                    "name": "葬送のフリーレン",
+                    "name_cn": "葬送的芙莉莲",
+                    "summary": "旅途开始",
+                    "date": "2023-09-29",
+                    "images": { "large": "https://img.example/frieren.jpg" }
+                })
+                .to_string(),
+            ),
+            "/v0/subjects/400602/characters" | "/v0/subjects/400602/persons" => (200, "[]".into()),
+            _ => (404, r#"{}"#.into()),
+        })
+        .await;
+
+        let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
+        let query = MetadataSearchQuery {
+            name: String::new(),
+            media_type: Some(MediaType::Series),
+            provider_ids: HashMap::from([("Bangumi".into(), "400602".into())]),
+            ..Default::default()
+        };
+        let results = provider.search(&query).await?;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].provider_name, "Bangumi");
+        assert_eq!(results[0].external_id, "400602");
+        assert_eq!(results[0].name, "葬送的芙莉莲");
+        assert_eq!(results[0].year, Some(2023));
+        assert_eq!(
+            results[0].image_url.as_deref(),
+            Some("https://img.example/frieren.jpg")
+        );
+        assert_eq!(results[0].provider_ids["Bangumi"], "400602");
         Ok(())
     }
 }

@@ -1212,6 +1212,7 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
     let scrape_opts = ScrapeOptions {
         read_local_metadata: true,
         reuse_existing_canonical: true,
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
 
@@ -1718,6 +1719,8 @@ async fn multi_version_scrape_deduplication_and_single_flight() {
                     options: &ScrapeOptions {
                         replace_images,
                         replace_metadata: true,
+                        outbound_policy:
+                            emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
                         ..Default::default()
                     },
                 },
@@ -2632,6 +2635,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
     let scan_opts = ScrapeOptions {
         read_local_metadata: true,
         reuse_existing_canonical: true,
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
     scrape_item_full(
@@ -2757,6 +2761,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         read_local_metadata: false,
         replace_metadata: true,
         reuse_existing_canonical: false,
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
     scrape_item_full(
@@ -2796,6 +2801,7 @@ async fn scraper_safety_conflict_guard_manual_identify_misplaced_movie_and_nfo_r
         read_local_metadata: true,
         replace_metadata: false,
         reuse_existing_canonical: false,
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
     scrape_item_full(
@@ -3479,6 +3485,7 @@ async fn round2_identity_absorption_protection_series_reset_and_single_episode_r
     let scan_reuse_opts = ScrapeOptions {
         read_local_metadata: true,
         reuse_existing_canonical: true,
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
         ..Default::default()
     };
 
@@ -5125,6 +5132,7 @@ async fn round3_all_p1a_through_p1h_barriers_and_catalog_protection() {
         let scan_opts = ScrapeOptions {
             read_local_metadata: true,
             reuse_existing_canonical: true,
+            outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
             ..Default::default()
         };
 

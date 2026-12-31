@@ -27,11 +27,12 @@ use emby_db::repo::{
     episode_catalog::{RemoteEpisodeCatalogEntry, publish_scraped_catalog},
     images::{StagedImage, publish_scraped_image},
     items::{
-        AttachCanonicalOutcome, MediaItemUpdate, MigrationWrite, attach_version_to_existing_entity,
-        entity_id_for_version, find_canonical_entity_row_by_provider,
-        find_scraped_episode_by_hierarchy,
+        AttachCanonicalOutcome, MediaItemUpdate, MigrationWrite, entity_id_for_version,
+        find_canonical_entity_row_by_provider, find_scraped_episode_by_hierarchy,
     },
-    people::{PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh},
+    people::{
+        PersonMetadataRefresh, PortraitSnapshot, complete_claimed_metadata_refresh_with_primary,
+    },
     scrape_tracking::{ScrapeResult, finish_scrape_attempt, sanitize_scrape_error, scrape_target},
 };
 use emby_metadata::images::{StoredImageBlob, download_image};
@@ -163,6 +164,9 @@ struct ScrapeSession<'a> {
     // Artwork helpers share &self across awaits. A later failure must not
     // hide catalog writes that already committed.
     catalog_written: AtomicBool,
+    // Set when a concurrent manual edit/identify/lock superseded this scrape's
+    // pre-remote-I/O snapshot so we neither overwrite nor settle scrape history.
+    stale_snapshot: AtomicBool,
     // Held until persistence completes, strictly after the entity lock.
     provider_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -208,6 +212,7 @@ pub(crate) async fn scrape_tracked(
     catalog_written: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
     let mut version_id = request.item_id;
+    let mut stale_snapshot = false;
     let options = request.options;
     let result = scrape_version(
         pool,
@@ -216,9 +221,10 @@ pub(crate) async fn scrape_tracked(
         artwork,
         request,
         catalog_written,
+        &mut stale_snapshot,
     )
     .await;
-    if !options.local_sidecar_only {
+    if !options.local_sidecar_only && !stale_snapshot {
         let error;
         let status = match &result {
             Ok(ScrapeOutcome::Updated { .. } | ScrapeOutcome::ReusedExisting) => ScrapeResult::Ok,
@@ -250,6 +256,40 @@ pub(crate) async fn scrape_tracked(
     result
 }
 
+fn row_identity_and_locks_match(expected: &MediaItemRow, live: &MediaItemRow) -> bool {
+    expected.entity_id == live.entity_id
+        && expected.is_locked == live.is_locked
+        && expected.locked_fields == live.locked_fields
+        && expected.provider_ids == live.provider_ids
+}
+
+async fn observed_row_changed(pool: &PgPool, version_id: i64, expected: &MediaItemRow) -> bool {
+    match emby_db::repo::items::get_by_id(pool, version_id).await {
+        Ok(Some(live)) => !row_identity_and_locks_match(expected, &live),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+fn drop_conflicting_locked_nfo(
+    all_results: &mut Vec<(u32, MetadataResult)>,
+    current_row: &MediaItemRow,
+    provider_ids_locked: bool,
+) {
+    if provider_ids_locked
+        && all_results.first().is_some_and(|(_, nfo)| {
+            has_conflicting_provider_id(&current_row.provider_ids, &nfo.provider_ids)
+        })
+    {
+        warn!(
+            item_id = %current_row.id,
+            entity_id = %current_row.entity_id,
+            "Ignoring local NFO with conflicting provider IDs because ProviderIds is locked in DB"
+        );
+        all_results.remove(0);
+    }
+}
+
 async fn scrape_version(
     pool: &PgPool,
     version_id: &mut i64,
@@ -257,6 +297,7 @@ async fn scrape_version(
     artwork: &dyn crate::artwork::ArtworkPort,
     request: ScrapeRequest<'_>,
     catalog_written: &mut bool,
+    stale_snapshot: &mut bool,
 ) -> anyhow::Result<ScrapeOutcome> {
     let ScrapeRequest {
         name,
@@ -316,18 +357,7 @@ async fn scrape_version(
 
     // ── Step 1: 读取 NFO（priority=0，最高优先级）与路径 Provider ID 标记 ──
     let local_nfo = LocalNfo::prepare(media_path, nfo_path, item_type, options).await?;
-    let local = local_nfo.metadata.as_ref();
-    let lock_data = local.is_some_and(|nfo| nfo.lock_data);
-    let allow_dedup_reuse =
-        allow_dedup_reuse && !lock_data && local.is_none_or(|nfo| nfo.locked_fields.is_empty());
     let mut all_results: Vec<_> = local_nfo.metadata.into_iter().map(|nfo| (0, nfo)).collect();
-
-    let ordered_providers = ordered_metadata_sources(providers, options, lock_data);
-    let image_providers = ordered_images(providers, options);
-    let has_image_providers = !image_providers.is_empty();
-    let tvdb_available = ordered_providers
-        .iter()
-        .any(|src| src.name == "TheTvDb" && src.provider.supports(media_type));
 
     // Reload after acquiring the Level-1 entity lock so a sibling that finished
     // scraping while we waited is observed immediately.
@@ -339,6 +369,27 @@ async fn scrape_version(
     if current_row.is_locked() {
         return Ok(ScrapeOutcome::SkippedLocked);
     }
+    let current_has_locked_fields = current_row
+        .locked_fields
+        .as_array()
+        .is_some_and(|fields| !fields.is_empty());
+    let provider_ids_locked = row_has_locked_field(&current_row, "ProviderIds");
+    drop_conflicting_locked_nfo(&mut all_results, &current_row, provider_ids_locked);
+
+    let local = all_results.first().map(|(_, nfo)| nfo);
+    let lock_data = local.is_some_and(|nfo| nfo.lock_data);
+    let allow_dedup_reuse = allow_dedup_reuse
+        && !lock_data
+        && local.is_none_or(|nfo| nfo.locked_fields.is_empty())
+        && !current_has_locked_fields;
+
+    let ordered_providers = ordered_metadata_sources(providers, options, lock_data);
+    let image_providers = ordered_images(providers, options);
+    let has_image_providers = !image_providers.is_empty();
+    let tvdb_available = ordered_providers
+        .iter()
+        .any(|src| src.name == "TheTvDb" && src.provider.supports(media_type));
+
     let mut session = ScrapeSession {
         pool,
         item_id,
@@ -361,16 +412,18 @@ async fn scrape_version(
         allow_dedup_reuse,
         retrying,
         catalog_written: AtomicBool::new(false),
+        stale_snapshot: AtomicBool::new(false),
         provider_guard: None,
     };
-    let mut identity = IdentityResolution::new(
+    let mut identity = IdentityResolution::new_with_lock(
         &current_row.provider_ids,
         all_results.first().map(|(_, result)| result),
         media_path,
         item_type,
         options,
+        provider_ids_locked,
     );
-    let result = async {
+    let mut result = async {
         if let Some(outcome) = session.reuse_local(&identity).await? {
             return Ok(outcome);
         }
@@ -396,7 +449,9 @@ async fn scrape_version(
         }
         // A path tag can guide lookup, but only a verified provider or local
         // metadata may persist it. Preserve aliases from the accepted DB identity.
-        if !identity.replace_stored {
+        if provider_ids_locked {
+            merged.provider_ids = provider_ids_json_to_map(&current_row.provider_ids);
+        } else if !identity.replace_stored {
             let stored = provider_ids_json_to_map(&current_row.provider_ids);
             merge_provider_ids(&mut merged.provider_ids, &stored);
         }
@@ -412,7 +467,29 @@ async fn scrape_version(
         .await
     }
     .await;
-    *catalog_written = session.catalog_written.into_inner();
+    let wrote_catalog = session.catalog_written.into_inner();
+    let mut is_stale = session.stale_snapshot.into_inner();
+    let unwritten_non_cancel_miss_or_err = !is_stale
+        && !wrote_catalog
+        && (matches!(result, Ok(ScrapeOutcome::NoMatch))
+            || matches!(
+                &result,
+                Err(err) if !err
+                    .downcast_ref::<MetadataError>()
+                    .is_some_and(MetadataError::is_cancelled)
+            ));
+    if unwritten_non_cancel_miss_or_err && observed_row_changed(pool, item_id, &current_row).await {
+        info!(
+            item_id = %item_id,
+            entity_id = %current_row.entity_id,
+            name = %name,
+            "Skipping stale scrape settlement because entity identity or locks changed concurrently"
+        );
+        is_stale = true;
+        result = Ok(ScrapeOutcome::SkippedLocked);
+    }
+    *catalog_written = wrote_catalog;
+    *stale_snapshot = is_stale;
     *version_id = session.item_id;
     result
 }
@@ -438,13 +515,23 @@ async fn persist_scrape(
     // This makes two parallel version scrapes share one entity, normalized
     // identity mapping, image records, and cache filename prefix.
     let provider_ids_json = serde_json::to_value(&merged.provider_ids)?;
-    let binding = MediaItemUpdate {
+    let Some(binding) = MediaItemUpdate {
         provider_ids: Some(provider_ids_json),
         replace_provider_ids,
         ..Default::default()
     }
-    .bind_scraped(pool, session.item_id, session.options.force_title_search)
-    .await?;
+    .bind_scraped_if_unchanged(pool, session.row, session.options.force_title_search)
+    .await?
+    else {
+        info!(
+            item_id = %session.item_id,
+            entity_id = %session.row.entity_id,
+            name = %name,
+            "Aborting stale scrape bind because entity identity or locks changed concurrently during remote lookup"
+        );
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        return Ok(ScrapeOutcome::SkippedLocked);
+    };
     let item_id = binding.version_id;
     session.item_id = item_id;
     let rebound = binding.entity_id != session.row.entity_id || item_id != session.row.id;
@@ -474,8 +561,22 @@ async fn persist_scrape(
         refresh_artwork(session, &existing_row, image_providers, image_lang, merged).await?;
     let dispatch = artwork.dispatch;
     let update = metadata_update(session, &existing_row, merged);
-    // The artwork fetch may have overlapped a user's full or per-field lock.
-    let write = update.apply_scraped(pool, &existing_row).await?;
+    // The artwork fetch may have overlapped a user's manual re-identification,
+    // reset, or field-lock edit. Abort cleanly without settling the scrape
+    // queue if the snapshot drifted.
+    let Some(write) = update
+        .apply_scraped_if_unchanged(pool, &existing_row)
+        .await?
+    else {
+        session.stale_snapshot.store(true, Ordering::Relaxed);
+        info!(
+            item_id = %item_id,
+            entity_id = %existing_row.entity_id,
+            name = %name,
+            "Entity identity or field locks changed during artwork refresh; discarding stale metadata patch without settling queue"
+        );
+        return Ok(ScrapeOutcome::SkippedLocked);
+    };
     let metadata_item_id = write.version_id;
     session.item_id = metadata_item_id;
     if write.preserved_locked_target {
@@ -489,7 +590,8 @@ async fn persist_scrape(
     refresh_related_metadata(session, write, ordered_providers, merged, &update).await;
     // ── Step 6: 写入 NFO（SaveLocalMetadata；FillMissing 追更模式不覆盖用户 NFO）──
     if !merged.lock_data {
-        save_local_nfo(nfo_write_path, merged, item_type).await?;
+        let nfo_data = build_effective_nfo_data(&existing_row, merged, &update, item_type);
+        save_local_nfo_data(nfo_write_path, &nfo_data).await?;
     }
     info!("Scraped '{}' successfully", name);
 
@@ -536,6 +638,72 @@ async fn refresh_related_metadata(
     }
 }
 
+fn resolve_sort_name(
+    existing_row: &MediaItemRow,
+    merged: &MetadataResult,
+    resolved_name: Option<&str>,
+    locked: &[String],
+    fill_missing_only: bool,
+) -> Option<String> {
+    if field_locked(locked, "SortName")
+        || (field_locked(&merged.locked_fields, "SortName") && merged.sort_title.is_none())
+    {
+        return None;
+    }
+    if fill_missing_only {
+        let missing = existing_row
+            .sort_name
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty());
+        if !missing {
+            return None;
+        }
+    }
+    merged
+        .sort_title
+        .clone()
+        .or_else(|| resolved_name.map(str::to_lowercase))
+}
+
+fn resolve_collection_fields(
+    existing_row: &MediaItemRow,
+    merged: &MetadataResult,
+    locked: &[String],
+    fill_missing_only: bool,
+) -> (Option<String>, Option<String>) {
+    if field_locked(locked, "Collection") {
+        return (None, None);
+    }
+    let existing_id_missing = existing_row
+        .tmdb_collection_id
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty());
+    let existing_name_missing = existing_row
+        .tmdb_collection_name
+        .as_deref()
+        .is_none_or(|v| v.trim().is_empty());
+    let incoming_id = merged
+        .collection_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let can_fill_name = existing_name_missing
+        && (existing_id_missing
+            || incoming_id
+                .is_some_and(|id| existing_row.tmdb_collection_id.as_deref() == Some(id)));
+    let id = incoming_id
+        .filter(|_| !fill_missing_only || existing_id_missing)
+        .map(str::to_string);
+    let name = merged
+        .collection_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .filter(|_| !fill_missing_only || can_fill_name)
+        .map(str::to_string);
+    (id, name)
+}
+
 fn metadata_update(
     session: &ScrapeSession<'_>,
     existing_row: &MediaItemRow,
@@ -566,7 +734,12 @@ fn metadata_update(
         .filter_map(|v| v.as_str().map(str::to_owned))
         .collect();
     let is_locked = |field: &str| field_locked(&locked, field);
-    let extra_data = metadata_extra_data(merged, &locked);
+    let extra_data = metadata_extra_data(
+        merged,
+        &locked,
+        &existing_row.extra_data,
+        options.fill_missing_only,
+    );
     let can_update = |missing: bool| !options.fill_missing_only || missing;
     let existing_json_array_empty =
         |value: &serde_json::Value| value.as_array().is_none_or(Vec::is_empty);
@@ -584,18 +757,13 @@ fn metadata_update(
         .clone()
         .filter(|_| replace_title && !is_locked("Name"));
 
-    let resolved_sort_name = if is_locked("SortName")
-        || (field_locked(&merged.locked_fields, "SortName") && merged.sort_title.is_none())
-    {
-        None
-    } else if options.fill_missing_only {
-        resolved_name.as_ref().map(|t| t.to_lowercase())
-    } else {
-        merged
-            .sort_title
-            .clone()
-            .or_else(|| resolved_name.as_ref().map(|t| t.to_lowercase()))
-    };
+    let resolved_sort_name = resolve_sort_name(
+        existing_row,
+        merged,
+        resolved_name.as_deref(),
+        &locked,
+        options.fill_missing_only,
+    );
 
     let resolved_run_time_ticks = if is_locked("Runtime") || existing_row.run_time_ticks.is_some() {
         None
@@ -635,6 +803,10 @@ fn metadata_update(
     let resolved_genres = choose_array("Genres", &existing_row.genres, genres_val);
     let resolved_studios = choose_array("Studios", &existing_row.studios, studios_val);
     let resolved_tags = choose_array("Tags", &existing_row.tags, tags_val);
+    let resolved_external_urls =
+        choose_array("ExternalUrls", &existing_row.external_urls, external_urls);
+    let (tmdb_collection_id, tmdb_collection_name) =
+        resolve_collection_fields(existing_row, merged, &locked, options.fill_missing_only);
 
     let index_number = match item_type {
         "Season" => merged.season_number,
@@ -682,22 +854,10 @@ fn metadata_update(
         genres: resolved_genres,
         studios: resolved_studios,
         tags: resolved_tags,
-        external_urls: Some(external_urls),
+        external_urls: resolved_external_urls,
         extra_data,
-        tmdb_collection_id: merged
-            .collection_id
-            .as_deref()
-            .filter(|_| !is_locked("Collection"))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
-        tmdb_collection_name: merged
-            .collection_name
-            .as_deref()
-            .filter(|_| !is_locked("Collection"))
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        tmdb_collection_id,
+        tmdb_collection_name,
         ..Default::default()
     }
 }
@@ -800,9 +960,36 @@ fn normalize_series_status(status: &str) -> String {
     }
 }
 
-fn metadata_extra_data(meta: &MetadataResult, locked: &[String]) -> Option<serde_json::Value> {
+fn extra_data_string_missing(existing: &serde_json::Value, key: &str) -> bool {
+    existing
+        .as_object()
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(|value| value.trim().is_empty())
+}
+
+fn extra_data_array_missing(existing: &serde_json::Value, key: &str) -> bool {
+    existing
+        .as_object()
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_array)
+        .is_none_or(|arr| {
+            arr.iter()
+                .all(|value| value.as_str().is_none_or(|s| s.trim().is_empty()))
+        })
+}
+
+fn metadata_extra_data(
+    meta: &MetadataResult,
+    locked: &[String],
+    existing_extra_data: &serde_json::Value,
+    fill_missing_only: bool,
+) -> Option<serde_json::Value> {
     let mut object = serde_json::Map::new();
+    let can_fill_status =
+        !fill_missing_only || extra_data_string_missing(existing_extra_data, "Status");
     if !field_locked(locked, "Status")
+        && can_fill_status
         && let Some(status) = meta
             .status
             .as_deref()
@@ -811,7 +998,12 @@ fn metadata_extra_data(meta: &MetadataResult, locked: &[String]) -> Option<serde
     {
         object.insert("Status".into(), serde_json::Value::String(status));
     }
-    if !field_locked(locked, "ProductionLocations") && !meta.production_locations.is_empty() {
+    let can_fill_locations =
+        !fill_missing_only || extra_data_array_missing(existing_extra_data, "ProductionLocations");
+    if !field_locked(locked, "ProductionLocations")
+        && can_fill_locations
+        && !meta.production_locations.is_empty()
+    {
         object.insert(
             "ProductionLocations".into(),
             serde_json::json!(meta.production_locations),

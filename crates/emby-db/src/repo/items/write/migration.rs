@@ -125,7 +125,10 @@ impl MigrationPlan {
     ) -> DbResult<Self> {
         let index_number_end =
             normalized_episode_end(&row.item_type, row.index_number, row.index_number_end);
-        let owner_id = provider_bindings::matching_provider_owner(
+        let effective_season_number = (row.item_type == "Season")
+            .then_some(row.index_number)
+            .flatten();
+        let owner_id = provider_bindings::matching_provider_owner_with_season(
             tx,
             row.library_id,
             &row.item_type,
@@ -134,6 +137,7 @@ impl MigrationPlan {
                 index_number_end,
             },
             identities,
+            effective_season_number,
         )
         .await?;
         let owner = if let Some(id) = owner_id {

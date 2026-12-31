@@ -1,8 +1,9 @@
 use sea_orm::{DatabaseConnection, DatabaseTransaction, sea_query::UpdateStatement};
 
 use super::super::versions::{
-    CanonicalResolution, CanonicalResolveOptions, CanonicalVersion, IdentityReset, MetadataLocks,
-    canonical_entity_for_version_with_options,
+    AttachCanonicalOutcome, CanonicalResolution, CanonicalResolveOptions, CanonicalVersion,
+    IdentityReset, MetadataLocks, ObservedScrapeIdentity,
+    attach_version_to_existing_entity_checked, canonical_entity_for_version_with_options,
 };
 use super::*;
 use emby_core::media_info::ProbedMediaFields;
@@ -38,6 +39,17 @@ pub async fn update_metadata(pool: &PgPool, id: i64, row: &MediaItemUpdate) -> D
     Ok(write.version_id)
 }
 
+fn validate_title_search_provider_ids(provider_ids: Option<&JsonValue>) -> DbResult<()> {
+    if provider_ids
+        .is_none_or(|ids| user_data_key::trusted_provider_pairs_from_json(ids).is_empty())
+    {
+        return Err(DbError::ValidationError(
+            "A title match requires a trusted provider ID".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl MediaItemUpdate {
     fn affects_identity(&self) -> bool {
         self.provider_ids.is_some()
@@ -64,16 +76,58 @@ impl MediaItemUpdate {
         if !force_title_search {
             return self.apply_unlocked(pool, id).await;
         }
-        if self
-            .provider_ids
-            .as_ref()
-            .is_none_or(|ids| user_data_key::trusted_provider_pairs_from_json(ids).is_empty())
-        {
-            return Err(DbError::ValidationError(
-                "A title match requires a trusted provider ID".into(),
-            ));
-        }
+        validate_title_search_provider_ids(self.provider_ids.as_ref())?;
         update_metadata_with_status(&orm_db(pool), id, self, MetadataSource::TitleSearch).await
+    }
+
+    /// Bind a scraped identity only while the version's entity ID, normalized
+    /// provider IDs, and lock state still match `observed` captured before
+    /// remote provider lookups began. Returns `Ok(None)` without mutating
+    /// anything when a concurrent manual edit, re-identification, reset, or
+    /// lock superseded this scrape attempt.
+    pub async fn bind_scraped_if_unchanged(
+        &self,
+        pool: &PgPool,
+        observed: &crate::models::MediaItemRow,
+        force_title_search: bool,
+    ) -> DbResult<Option<MigrationWrite>> {
+        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
+        let source = if force_title_search {
+            validate_title_search_provider_ids(self.provider_ids.as_ref())?;
+            MetadataSource::TitleSearch
+        } else {
+            MetadataSource::Background
+        };
+        update_metadata_with_status_checked(
+            &orm_db(pool),
+            observed.id,
+            self,
+            source,
+            Some(&snapshot),
+        )
+        .await
+    }
+
+    /// Conditionally attach a version onto an existing canonical entity only
+    /// while the version's pre-remote-I/O identity and locks still match
+    /// `observed`. Returns `Ok(None)` when `observed` changed concurrently.
+    pub async fn attach_version_if_unchanged(
+        pool: &PgPool,
+        observed: &crate::models::MediaItemRow,
+        expected_target_entity_id: i64,
+        incoming_provider_ids: &JsonValue,
+        expected_episode_coords: Option<emby_core::episode_range::EpisodeCoords>,
+    ) -> DbResult<Option<AttachCanonicalOutcome>> {
+        let snapshot = ObservedScrapeIdentity::from_row(observed)?;
+        attach_version_to_existing_entity_checked(
+            pool,
+            observed.id,
+            expected_target_entity_id,
+            incoming_provider_ids,
+            expected_episode_coords,
+            Some(&snapshot),
+        )
+        .await
     }
 
     /// Store the imported file facts with their metadata, after resolving
@@ -165,11 +219,29 @@ impl MediaItemUpdate {
         pool: &PgPool,
         observed: &crate::models::MediaItemRow,
     ) -> DbResult<MigrationWrite> {
-        update_metadata_with_status(
+        let entity_id = observed.entity_id;
+        let version_id = observed.id;
+        Ok(self
+            .apply_scraped_if_unchanged(pool, observed)
+            .await?
+            .unwrap_or_else(|| MigrationWrite::preserved(version_id, entity_id)))
+    }
+
+    /// Apply the final scrape patch only while the version's entity,
+    /// provider bindings, and field locks still match `observed`. Returns
+    /// `Ok(None)` without mutating anything when a concurrent edit, manual
+    /// re-identification, or reset changed the snapshot during artwork I/O.
+    pub async fn apply_scraped_if_unchanged(
+        &self,
+        pool: &PgPool,
+        observed: &crate::models::MediaItemRow,
+    ) -> DbResult<Option<MigrationWrite>> {
+        update_metadata_with_status_checked(
             &orm_db(pool),
             observed.id,
             self,
             MetadataSource::Scrape(observed),
+            None,
         )
         .await
     }
@@ -247,13 +319,27 @@ async fn update_metadata_with_status(
     row: &MediaItemUpdate,
     source: MetadataSource<'_>,
 ) -> DbResult<MigrationWrite> {
+    update_metadata_with_status_checked(db, id, row, source, None)
+        .await?
+        .ok_or_else(|| DbError::Conflict("Observed entity snapshot changed unexpectedly".into()))
+}
+
+async fn update_metadata_with_status_checked(
+    db: &DatabaseConnection,
+    id: i64,
+    row: &MediaItemUpdate,
+    source: MetadataSource<'_>,
+    observed_bind: Option<&ObservedScrapeIdentity>,
+) -> DbResult<Option<MigrationWrite>> {
     let locks = match source {
         MetadataSource::Manual => MetadataLocks::ManualEdit,
         MetadataSource::Import { .. } => MetadataLocks::Import,
         _ => MetadataLocks::RespectItem,
     };
     let incoming = match (locks, &row.locked_fields) {
-        (MetadataLocks::Import, Some(fields)) => decode_locked_fields(fields)?,
+        (MetadataLocks::Import | MetadataLocks::RespectItem, Some(fields)) => {
+            decode_locked_fields(fields)?
+        }
         _ => Vec::new(),
     };
     let observed = match source {
@@ -288,6 +374,7 @@ async fn update_metadata_with_status(
                     row.index_number_end,
                     row.clear_index_number_end,
                 ),
+                observed_source: observed_bind,
             },
         )
         .await?
@@ -296,6 +383,10 @@ async fn update_metadata_with_status(
             CanonicalResolution::TargetChanged => {
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
+            }
+            CanonicalResolution::StaleSnapshot => {
+                transaction.rollback().await.map_err(orm_err)?;
+                return Ok(None);
             }
             CanonicalResolution::SourceLocked(entity_id, local) => {
                 // LockData protects shared metadata. A physical file may still
@@ -312,7 +403,7 @@ async fn update_metadata_with_status(
                 } else {
                     transaction.rollback().await.map_err(orm_err)?;
                 }
-                return Ok(MigrationWrite::preserved(id, entity_id));
+                return Ok(Some(MigrationWrite::preserved(id, entity_id)));
             }
         };
         let entity_id = canonical.entity_id;
@@ -338,8 +429,10 @@ async fn update_metadata_with_status(
             .await?
         {
             // Canonical resolution may have changed bindings in this transaction.
+            // Signal snapshot drift cleanly via `Ok(None)` so callers do not
+            // settle or clear newly enqueued manual-identify work.
             transaction.rollback().await.map_err(orm_err)?;
-            return Ok(MigrationWrite::preserved(id, entity_id));
+            return Ok(None);
         }
 
         // Resolve with the full candidate scope, then sync only identities
@@ -362,7 +455,7 @@ async fn update_metadata_with_status(
             .await?;
         }
         transaction.commit().await.map_err(orm_err)?;
-        return Ok(MigrationWrite {
+        return Ok(Some(MigrationWrite {
             version_id: canonical.version_id,
             entity_id,
             created: false,
@@ -372,7 +465,7 @@ async fn update_metadata_with_status(
             } else {
                 MigrationArtwork::Import
             },
-        });
+        }));
     }
 
     Err(DbError::InternalError(
@@ -643,6 +736,7 @@ pub async fn apply_manual_identification(
                 locks: MetadataLocks::RespectItem,
                 reset: IdentityReset::Manual,
                 episode_index_update: (None, None, false),
+                observed_source: None,
             },
         )
         .await?
@@ -652,7 +746,7 @@ pub async fn apply_manual_identification(
                 transaction.rollback().await.map_err(orm_err)?;
                 continue;
             }
-            CanonicalResolution::SourceLocked(..) => {
+            CanonicalResolution::SourceLocked(..) | CanonicalResolution::StaleSnapshot => {
                 transaction.rollback().await.map_err(orm_err)?;
                 return Ok(None);
             }
@@ -745,6 +839,51 @@ mod tests {
                 "Year",
                 "Unrecognized",
                 "Overview"
+            ]))
+        );
+    }
+
+    #[test]
+    fn preserve_import_fields_honors_provider_ids_and_external_urls_while_merging_nfo_locks() {
+        let mut update = MediaItemUpdate {
+            name: Some("Local NFO Title".into()),
+            overview: Some("Rejected Overview".into()),
+            provider_ids: Some(json!({"Tmdb": "222"})),
+            external_urls: Some(json!([{"Name": "TheMovieDb", "Url": "https://example.com"}])),
+            locked_fields: Some(json!([
+                "Overview",
+                "ProviderIds",
+                "ExternalUrls",
+                "Name",
+                "Cast"
+            ])),
+            ..Default::default()
+        };
+        let db_locks = [
+            "Overview".to_string(),
+            "ProviderIds".to_string(),
+            "ExternalUrls".to_string(),
+        ];
+        let incoming = [
+            "Overview".to_string(),
+            "ProviderIds".to_string(),
+            "ExternalUrls".to_string(),
+            "Name".to_string(),
+            "Cast".to_string(),
+        ];
+        update.preserve_import_fields(&db_locks, &incoming);
+        assert_eq!(update.name.as_deref(), Some("Local NFO Title"));
+        assert_eq!(update.overview, None);
+        assert_eq!(update.provider_ids, None);
+        assert_eq!(update.external_urls, None);
+        assert_eq!(
+            update.locked_fields,
+            Some(json!([
+                "Overview",
+                "ProviderIds",
+                "ExternalUrls",
+                "Name",
+                "Cast"
             ]))
         );
     }

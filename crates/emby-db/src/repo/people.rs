@@ -12,7 +12,7 @@ pub use credits::{
 pub use items::{filtered_people_page, requested_person_ids};
 pub(in crate::repo) use items::{person_item_scope, profile_sort_key};
 
-use crate::error::DbResult;
+use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::Set,
@@ -839,6 +839,23 @@ pub async fn complete_claimed_metadata_refresh(
     observed: &PortraitSnapshot,
     refresh: PersonMetadataRefresh<'_>,
 ) -> DbResult<()> {
+    complete_claimed_metadata_refresh_with_primary(pool, observed, refresh, None).await
+}
+
+/// Same as [`complete_claimed_metadata_refresh`], additionally enforcing that
+/// `primary_lookup` (when supplied or inferred from `observed.identity_key`) is
+/// not owned by another person before writing biography/portrait edits, and
+/// acquiring identity advisory locks strictly BEFORE mutating `people`.
+pub async fn complete_claimed_metadata_refresh_with_primary(
+    pool: &PgPool,
+    observed: &PortraitSnapshot,
+    refresh: PersonMetadataRefresh<'_>,
+    primary_lookup: Option<(&str, &str)>,
+) -> DbResult<()> {
+    let providers = credits::provider_ids(refresh.provider_ids)?;
+    let effective_primary = primary_lookup
+        .and_then(|(provider, external_id)| credits::normalize_provider_pair(provider, external_id))
+        .or_else(|| credits::inferred_primary_lookup(&observed.identity_key, &providers));
     let trimmed_name = refresh.name.trim();
     let mut target = Condition::all().add(Col::IdentityKey.eq(&observed.identity_key));
     if let Some(id) = observed.person_id {
@@ -896,8 +913,39 @@ pub async fn complete_claimed_metadata_refresh(
         }
     }
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    // Acquire identity advisory locks in deterministic sorted order strictly
+    // BEFORE mutating `people`, matching `credits::resolve_stubs` so concurrent
+    // cast writes and person refreshes cannot AB-BA deadlock.
+    credits::lock_person_identities(
+        &tx,
+        &observed.identity_key,
+        &providers,
+        effective_primary.as_ref(),
+    )
+    .await?;
+    if let Some(primary) = effective_primary.as_ref()
+        && !credits::primary_identity_available(
+            &tx,
+            &observed.identity_key,
+            observed.person_id,
+            primary,
+        )
+        .await?
+    {
+        tx.rollback().await.map_err(orm_err)?;
+        return Err(DbError::Conflict(format!(
+            "Primary person identity {}:{} belongs to a different person",
+            primary.0, primary.1
+        )));
+    }
     if update.exec(&tx).await.map_err(orm_err)?.rows_affected > 0 {
-        credits::add_provider_ids(&tx, &observed.identity_key, refresh.provider_ids).await?;
+        credits::add_provider_ids_checked(
+            &tx,
+            &observed.identity_key,
+            &providers,
+            effective_primary.as_ref(),
+        )
+        .await?;
     }
     tx.commit().await.map_err(orm_err)
 }

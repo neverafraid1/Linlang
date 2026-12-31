@@ -206,6 +206,9 @@ pub fn derive_entity_user_data_keys_with_range(
             }
             if valid_end.is_none() {
                 for (provider, id) in trusted_provider_ids(provider_ids) {
+                    if !crate::repo::items::is_unique_binding(item_type, provider, &id) {
+                        continue;
+                    }
                     push_unique(
                         &mut candidates,
                         &mut seen,

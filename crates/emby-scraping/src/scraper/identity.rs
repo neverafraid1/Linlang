@@ -166,6 +166,7 @@ pub(super) struct IdentityResolution {
     pub(super) ids: HashMap<String, String>,
     pub(super) hierarchy: HashMap<&'static str, HierarchyLookup>,
     pub(super) replace_stored: bool,
+    pub(super) provider_ids_locked: bool,
 }
 
 impl IdentityResolution {
@@ -191,6 +192,7 @@ impl IdentityResolution {
         hierarchy
     }
 
+    #[cfg(test)]
     pub(super) fn new(
         stored: &serde_json::Value,
         nfo: Option<&MetadataResult>,
@@ -198,12 +200,33 @@ impl IdentityResolution {
         item_type: &str,
         options: &ScrapeOptions,
     ) -> Self {
+        Self::new_with_lock(stored, nfo, media_path, item_type, options, false)
+    }
+
+    pub(super) fn new_with_lock(
+        stored: &serde_json::Value,
+        nfo: Option<&MetadataResult>,
+        media_path: Option<&Path>,
+        item_type: &str,
+        options: &ScrapeOptions,
+        provider_ids_locked: bool,
+    ) -> Self {
+        let mut stored = provider_ids_json_to_map(stored);
+        let mut hierarchy = Self::take_hierarchy(&mut stored, item_type);
+        if provider_ids_locked {
+            // When DB `ProviderIds` is locked, never adopt conflicting NFO,
+            // path-tag, or title-reset identities to query remote providers.
+            return Self {
+                ids: stored,
+                hierarchy,
+                replace_stored: false,
+                provider_ids_locked: true,
+            };
+        }
         let mut ids = HashMap::new();
         if let Some(nfo) = nfo {
             merge_provider_ids(&mut ids, &nfo.provider_ids);
         }
-        let mut stored = provider_ids_json_to_map(stored);
-        let mut hierarchy = Self::take_hierarchy(&mut stored, item_type);
         let replace_stored = options.force_title_search
             || compare_identity(&stored, &ids) == IdentityMatch::Conflict;
         if replace_stored {
@@ -215,6 +238,7 @@ impl IdentityResolution {
             ids,
             hierarchy,
             replace_stored,
+            provider_ids_locked: false,
         };
         if options.read_local_metadata
             && !options.replace_metadata
@@ -236,6 +260,9 @@ impl IdentityResolution {
     }
 
     pub(super) fn replaces_bindings(&self) -> bool {
+        if self.provider_ids_locked {
+            return false;
+        }
         // Promoting even a secondary ID must replace its old normalized
         // binding. An enrichment-only write would reject it as a conflict.
         self.replace_stored || self.hierarchy.keys().any(|key| self.ids.contains_key(*key))
@@ -493,6 +520,12 @@ impl ScrapeSession<'_> {
             };
             let provider = provider.to_ascii_lowercase();
             let id = id.to_ascii_lowercase();
+            if self.item_type.eq_ignore_ascii_case("Season")
+                && provider == "bangumi"
+                && !id.contains(':')
+            {
+                continue;
+            }
             if self.provider_guard.is_none() {
                 let key = format!(
                     "provider:{}:{}:{provider}:{id}",
@@ -606,6 +639,12 @@ impl ScrapeSession<'_> {
         if target_row.entity_id == self.row.entity_id {
             return Ok(None);
         }
+        if self.item_type.eq_ignore_ascii_case("Season")
+            && (target_row.series_id != self.row.series_id
+                || target_row.index_number != self.row.index_number)
+        {
+            return Ok(None);
+        }
         if has_conflicting_provider_id(&target_row.provider_ids, incoming_provider_ids) {
             return Ok(None);
         }
@@ -623,17 +662,28 @@ impl ScrapeSession<'_> {
                 .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
                 .collect(),
         );
-        let bound_id = match attach_version_to_existing_entity(
+        let bound_id = match MediaItemUpdate::attach_version_if_unchanged(
             pool,
-            item_id,
+            self.row,
             target_row.entity_id,
             &incoming_json,
             expected_episode_coords,
         )
         .await?
         {
-            AttachCanonicalOutcome::Attached(bound_id) => bound_id,
-            AttachCanonicalOutcome::TargetChanged => {
+            None => {
+                info!(
+                    item_id = %item_id,
+                    entity_id = %self.row.entity_id,
+                    name = %name,
+                    reason = %reason,
+                    "Aborting stale canonical reuse because entity identity or locks changed concurrently"
+                );
+                self.stale_snapshot.store(true, Ordering::Relaxed);
+                return Ok(Some(ScrapeOutcome::SkippedLocked));
+            }
+            Some(AttachCanonicalOutcome::Attached(bound_id)) => bound_id,
+            Some(AttachCanonicalOutcome::TargetChanged) => {
                 debug!(
                     item_id = %item_id,
                     target_entity_id = %target_row.entity_id,
@@ -687,6 +737,9 @@ impl ScrapeSession<'_> {
             return Ok(Some(lookup));
         }
         if key.is_some() && matches!(self.media_type, MediaType::Season | MediaType::Episode) {
+            return Ok(None);
+        }
+        if identity.provider_ids_locked && !identity.is_anchored() {
             return Ok(None);
         }
         let query = MetadataSearchQuery {

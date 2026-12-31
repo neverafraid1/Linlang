@@ -191,8 +191,8 @@ impl TmdbEpisodeDetail {
                 .still_path
                 .filter(|path| !path.is_empty())
                 .map(|path| tmdb_image_url(&path, "original")),
-            runtime_minutes: self.runtime,
-            community_rating: self.vote_average,
+            runtime_minutes: tmdb_runtime_minutes(self.runtime),
+            community_rating: tmdb_community_rating(self.vote_average),
             season_number: Some(season),
             episode_number: Some(self.episode_number),
             actors,
@@ -228,6 +228,14 @@ struct TmdbFallbackText {
 
 fn tmdb_image_url(path: &str, size: &str) -> String {
     format!("{TMDB_IMAGE_BASE}/{size}{path}")
+}
+
+fn tmdb_community_rating(score: Option<f32>) -> Option<f32> {
+    score.filter(|value| value.is_finite() && *value > 0.0 && *value <= 10.0)
+}
+
+fn tmdb_runtime_minutes(runtime: Option<i32>) -> Option<i32> {
+    runtime.filter(|minutes| *minutes > 0)
 }
 
 fn push_tmdb_images(
@@ -1113,7 +1121,6 @@ impl MetadataProvider for TmdbProvider {
             name: Option<String>,
             original_title: Option<String>,
             original_name: Option<String>,
-            homepage: Option<String>,
             overview: Option<String>,
             biography: Option<String>,
             tagline: Option<String>,
@@ -1222,9 +1229,6 @@ impl MetadataProvider for TmdbProvider {
         {
             provider_ids.insert("Tvdb".into(), tvdb.to_string());
         }
-        if let Some(homepage) = detail.homepage.as_ref().filter(|v| !v.trim().is_empty()) {
-            provider_ids.insert("Official Website".into(), homepage.clone());
-        }
 
         let credits = detail.credits.unwrap_or_default();
         let (actors, directors, writers) = map_tmdb_credits(credits.cast, credits.crew);
@@ -1267,7 +1271,7 @@ impl MetadataProvider for TmdbProvider {
             None => (None, None),
         };
 
-        let runtime_minutes = detail.runtime.or_else(|| {
+        let runtime_minutes = tmdb_runtime_minutes(detail.runtime).or_else(|| {
             detail
                 .episode_run_time
                 .into_iter()
@@ -1310,7 +1314,7 @@ impl MetadataProvider for TmdbProvider {
             end_date: detail.last_air_date,
             status: detail.status,
             runtime_minutes,
-            community_rating: detail.vote_average,
+            community_rating: tmdb_community_rating(detail.vote_average),
             official_rating,
             genres: detail
                 .genres
@@ -1537,8 +1541,9 @@ mod tests {
     };
 
     use super::{
-        CatalogSeason, CatalogSeasonDetail, CatalogSeries, TmdbProvider,
+        CatalogSeason, CatalogSeasonDetail, CatalogSeries, TmdbEpisodeDetail, TmdbProvider,
         certification_country_chain, fallback_languages, pick_rating_for_countries,
+        tmdb_community_rating, tmdb_runtime_minutes,
     };
 
     #[test]
@@ -1667,6 +1672,118 @@ mod tests {
                 "expected ValidationError for collection '{bad_id}', got {col_err:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn filters_non_positive_rating_and_runtime_on_episode_and_helpers() {
+        assert_eq!(tmdb_community_rating(Some(0.0)), None);
+        assert_eq!(tmdb_community_rating(Some(-1.0)), None);
+        assert_eq!(tmdb_community_rating(Some(f32::NAN)), None);
+        assert_eq!(tmdb_community_rating(Some(10.5)), None);
+        assert_eq!(tmdb_community_rating(Some(8.4)), Some(8.4));
+        assert_eq!(tmdb_community_rating(Some(10.0)), Some(10.0));
+
+        assert_eq!(tmdb_runtime_minutes(Some(0)), None);
+        assert_eq!(tmdb_runtime_minutes(Some(-10)), None);
+        assert_eq!(tmdb_runtime_minutes(Some(42)), Some(42));
+
+        let ep: TmdbEpisodeDetail = serde_json::from_value(serde_json::json!({
+            "id": 99,
+            "episode_number": 1,
+            "runtime": 0,
+            "vote_average": 0.0
+        }))
+        .unwrap();
+        let meta = ep.into_metadata("42", 1);
+        assert_eq!(meta.runtime_minutes, None);
+        assert_eq!(meta.community_rating, None);
+    }
+
+    #[tokio::test]
+    async fn metadata_filters_zero_rating_runtime_and_omits_official_website_provider_id()
+    -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let target = line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr == "\r\n"
+                            || hdr == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    drop(reader);
+                    let body = if target.starts_with("/movie/550?") {
+                        serde_json::json!({
+                            "title": "Zero Rated Movie",
+                            "homepage": "https://studio.example/movie",
+                            "runtime": 0,
+                            "vote_average": 0.0
+                        })
+                        .to_string()
+                    } else if target.starts_with("/person/287?") {
+                        serde_json::json!({
+                            "name": "Example Actor",
+                            "homepage": "https://agency.example/shared",
+                            "imdb_id": "nm0000093"
+                        })
+                        .to_string()
+                    } else {
+                        r#"{}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let limiter = Arc::new(ProviderRateLimiter::new(2, std::time::Duration::ZERO));
+        let mut provider = TmdbProvider::new("key".into(), client.clone(), limiter.clone());
+        provider.http = crate::provider::ProviderHttp::new("TMDB", &base_url, client, limiter);
+
+        let movie = provider
+            .get_metadata("550", MediaType::Movie, Some("en-US"))
+            .await?;
+        assert_eq!(movie.runtime_minutes, None);
+        assert_eq!(movie.community_rating, None);
+        assert!(!movie.provider_ids.contains_key("Official Website"));
+
+        let person = provider
+            .get_metadata("287", MediaType::Person, Some("en-US"))
+            .await?;
+        assert_eq!(
+            person.provider_ids.get("Tmdb").map(String::as_str),
+            Some("287")
+        );
+        assert_eq!(
+            person.provider_ids.get("Imdb").map(String::as_str),
+            Some("nm0000093")
+        );
+        assert!(!person.provider_ids.contains_key("Official Website"));
+
+        server.abort();
         Ok(())
     }
 }

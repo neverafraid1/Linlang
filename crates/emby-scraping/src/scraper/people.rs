@@ -95,8 +95,7 @@ pub(super) async fn refresh_person(
         },
         None => (None, None),
     };
-    let provider_ids =
-        serde_json::to_value(&detail.provider_ids).unwrap_or_else(|_| serde_json::json!({}));
+    let provider_ids = person_provider_ids_json(&detail.provider_ids);
     let external_urls = person_external_urls(&detail.provider_ids);
     let premiere_date = parse_metadata_date(detail.premiere_date.as_deref());
     let production_locations = serde_json::json!(detail.production_locations);
@@ -111,12 +110,32 @@ pub(super) async fn refresh_person(
         image_path: image.0.as_deref(),
         primary_image_tag: image.1.as_deref(),
     };
-    if let Err(error) = complete_claimed_metadata_refresh(pool, &observed, refresh).await {
+    if let Err(error) = complete_claimed_metadata_refresh_with_primary(
+        pool,
+        &observed,
+        refresh,
+        Some(("Tmdb", tmdb_id)),
+    )
+    .await
+    {
         warn!(%error, person = %credit.name, "Cannot store person metadata");
     }
 }
 
-fn person_external_urls(provider_ids: &HashMap<String, String>) -> serde_json::Value {
+pub(super) fn person_provider_ids_json(
+    provider_ids: &HashMap<String, String>,
+) -> serde_json::Value {
+    let filtered: serde_json::Map<String, serde_json::Value> = provider_ids
+        .iter()
+        .filter(|(key, value)| {
+            !key.trim().eq_ignore_ascii_case("Official Website") && !value.trim().is_empty()
+        })
+        .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+        .collect();
+    serde_json::Value::Object(filtered)
+}
+
+pub(super) fn person_external_urls(provider_ids: &HashMap<String, String>) -> serde_json::Value {
     let mut urls = Vec::new();
     if let Some(imdb) = provider_id(provider_ids, "Imdb") {
         push_external_url(
@@ -163,7 +182,7 @@ pub(super) fn people_json(metadata: &MetadataResult) -> serde_json::Value {
                 credit["SortOrder"] = serde_json::json!(person.order);
             }
             credit["ImageUrl"] = serde_json::json!(person.image_url);
-            credit["ProviderIds"] = serde_json::json!(person.provider_ids);
+            credit["ProviderIds"] = person_provider_ids_json(&person.provider_ids);
             credits.push(credit);
         }
     }

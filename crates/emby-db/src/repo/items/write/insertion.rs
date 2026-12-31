@@ -240,6 +240,11 @@ async fn insert_or_replace(
         Vec::new()
     } else {
         provider_bindings::provider_pairs(&row.provider_ids)?
+            .into_iter()
+            .filter(|(provider, external_id)| {
+                provider_bindings::is_unique_binding(&row.item_type, provider, external_id)
+            })
+            .collect()
     };
     for _ in 0..4 {
         let tx = db.begin().await.map_err(orm_err)?;
@@ -386,7 +391,10 @@ async fn insert_destination(
     } else {
         user_data_key::trusted_provider_pairs_from_json(&row.provider_ids)
     };
-    let owner = provider_bindings::matching_provider_owner(
+    let effective_season_number = (row.item_type == "Season")
+        .then_some(row.index_number)
+        .flatten();
+    let owner = provider_bindings::matching_provider_owner_with_season(
         tx,
         row.library_id,
         &row.item_type,
@@ -395,6 +403,7 @@ async fn insert_destination(
             index_number_end,
         },
         &trusted,
+        effective_season_number,
     )
     .await?;
     // A confirmed local identity may own several groups. Never infer that

@@ -1170,10 +1170,22 @@ impl RenderedDiskCacheBudget {
         state.committed_bytes = disk_bytes;
     }
 
-    fn record_file_removed(&self, file_name: &OsStr) {
+    fn begin_external_removal(&self, file_name: &OsStr, removed_bytes: u64) {
         let mut state = lock_unpoisoned(&self.state);
-        for (_, window) in &mut state.reconcile_windows {
-            window.committed_files.insert(file_name.to_owned(), 0);
+        state
+            .active_writes
+            .entry(file_name.to_owned())
+            .or_insert(removed_bytes);
+    }
+
+    fn finish_external_removal(&self, file_name: &OsStr, removed_bytes: u64, removed: bool) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.active_writes.remove(file_name);
+        if removed {
+            state.committed_bytes = state.committed_bytes.saturating_sub(removed_bytes);
+            for (_, window) in &mut state.reconcile_windows {
+                window.committed_files.insert(file_name.to_owned(), 0);
+            }
         }
     }
 
@@ -1227,6 +1239,10 @@ impl RenderedDiskCacheBudget {
     }
 
     async fn ensure_seeded(self: &Arc<Self>, rendered_dir: &Path) -> io::Result<()> {
+        // Register before scanning so any concurrent retention pruner that
+        // removes files while or right after this budget seeds always delivers
+        // removal notifications to it (closing P2-02 late-registration drift).
+        register_rendered_disk_budget(rendered_dir, self);
         let dir = rendered_dir.to_path_buf();
         self.initialized
             .get_or_try_init(|| async move {
@@ -1240,12 +1256,17 @@ impl RenderedDiskCacheBudget {
                 Ok::<(), io::Error>(())
             })
             .await?;
-        register_rendered_disk_budget(rendered_dir, self);
         Ok(())
     }
 }
 
-type RenderedDiskBudgetRegistry = HashMap<PathBuf, Vec<Weak<RenderedDiskCacheBudget>>>;
+#[derive(Default)]
+struct RegisteredDirBudgets {
+    budgets: Vec<Weak<RenderedDiskCacheBudget>>,
+    in_flight_removals: HashMap<OsString, u64>,
+}
+
+type RenderedDiskBudgetRegistry = HashMap<PathBuf, RegisteredDirBudgets>;
 
 static RENDERED_DISK_BUDGETS: LazyLock<StdMutex<RenderedDiskBudgetRegistry>> =
     LazyLock::new(StdMutex::default);
@@ -1254,51 +1275,100 @@ fn register_rendered_disk_budget(rendered_dir: &Path, budget: &Arc<RenderedDiskC
     let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
     let entry = registry.entry(rendered_dir.to_path_buf()).or_default();
     let candidate = Arc::downgrade(budget);
-    entry.retain(|existing| existing.strong_count() > 0);
-    if !entry.iter().any(|existing| existing.ptr_eq(&candidate)) {
-        entry.push(candidate);
+    entry.budgets.retain(|existing| existing.strong_count() > 0);
+    if !entry
+        .budgets
+        .iter()
+        .any(|existing| existing.ptr_eq(&candidate))
+    {
+        entry.budgets.push(candidate);
+    }
+    if !entry.in_flight_removals.is_empty() {
+        let mut state = lock_unpoisoned(&budget.state);
+        for (name, &len) in &entry.in_flight_removals {
+            state.active_writes.entry(name.clone()).or_insert(len);
+        }
     }
     if registry.len() > 64 {
-        registry.retain(|_, list| {
-            list.retain(|existing| existing.strong_count() > 0);
-            !list.is_empty()
+        registry.retain(|_, dir_state| {
+            dir_state
+                .budgets
+                .retain(|existing| existing.strong_count() > 0);
+            !dir_state.budgets.is_empty() || !dir_state.in_flight_removals.is_empty()
         });
     }
 }
 
 fn begin_reconcile_rendered_disk_budgets(rendered_dir: &Path) -> Vec<RenderedDiskReconcileGuard> {
     let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-    let Some(list) = registry.get_mut(rendered_dir) else {
+    let Some(entry) = registry.get_mut(rendered_dir) else {
         return Vec::new();
     };
-    let mut guards = Vec::with_capacity(list.len());
-    list.retain(|weak| {
+    let mut guards = Vec::with_capacity(entry.budgets.len());
+    entry.budgets.retain(|weak| {
         let Some(budget) = weak.upgrade() else {
             return false;
         };
         guards.push(budget.begin_reconcile());
         true
     });
-    if list.is_empty() {
+    if entry.budgets.is_empty() && entry.in_flight_removals.is_empty() {
         registry.remove(rendered_dir);
     }
     guards
 }
 
-fn notify_rendered_file_removed(rendered_dir: &Path, file_name: &OsStr) {
-    let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
-    let Some(list) = registry.get_mut(rendered_dir) else {
-        return;
-    };
-    list.retain(|weak| {
-        let Some(budget) = weak.upgrade() else {
-            return false;
+struct InFlightRenderedRemoval {
+    rendered_dir: PathBuf,
+    file_name: OsString,
+    removed_bytes: u64,
+    removed: bool,
+}
+
+impl InFlightRenderedRemoval {
+    fn begin(rendered_dir: &Path, file_name: &OsStr, removed_bytes: u64) -> Self {
+        let dir = rendered_dir.to_path_buf();
+        let name = file_name.to_owned();
+        let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
+        let entry = registry.entry(dir.clone()).or_default();
+        entry.in_flight_removals.insert(name.clone(), removed_bytes);
+        entry.budgets.retain(|weak| {
+            let Some(budget) = weak.upgrade() else {
+                return false;
+            };
+            budget.begin_external_removal(&name, removed_bytes);
+            true
+        });
+        Self {
+            rendered_dir: dir,
+            file_name: name,
+            removed_bytes,
+            removed: false,
+        }
+    }
+
+    fn mark_removed(&mut self) {
+        self.removed = true;
+    }
+}
+
+impl Drop for InFlightRenderedRemoval {
+    fn drop(&mut self) {
+        let mut registry = lock_unpoisoned(&RENDERED_DISK_BUDGETS);
+        let Some(entry) = registry.get_mut(&self.rendered_dir) else {
+            return;
         };
-        budget.record_file_removed(file_name);
-        true
-    });
-    if list.is_empty() {
-        registry.remove(rendered_dir);
+        entry.in_flight_removals.remove(&self.file_name);
+        entry.budgets.retain(|weak| {
+            let Some(budget) = weak.upgrade() else {
+                return false;
+            };
+            budget.finish_external_removal(&self.file_name, self.removed_bytes, self.removed);
+            true
+        });
+        if entry.budgets.is_empty() && entry.in_flight_removals.is_empty() {
+            registry.remove(&self.rendered_dir);
+        }
     }
 }
 
@@ -1441,9 +1511,13 @@ fn remove_rendered_variant(path: &Path, modified: SystemTime, len: u64) -> io::R
     if !metadata.is_file() || metadata.modified()? != modified || metadata.len() != len {
         return Ok(false);
     }
+    let mut removal_guard = path
+        .parent()
+        .zip(path.file_name())
+        .map(|(dir, name)| InFlightRenderedRemoval::begin(dir, name, len));
     std::fs::remove_file(path)?;
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-        notify_rendered_file_removed(dir, name);
+    if let Some(guard) = removal_guard.as_mut() {
+        guard.mark_removed();
     }
     Ok(true)
 }
@@ -2249,6 +2323,51 @@ mod tests {
         res.commit(replaced);
         assert_eq!(budget3.committed_bytes(), 9);
         assert_eq!(budget3.reserved_bytes(), 0);
+
+        // 4. Budget seeded DURING an active prune pass (after prune captured
+        //    its initial reconcile_guards, before evictions execute) must still
+        //    observe subsequent evictions accurately without over- or under-counting.
+        let root4 = tempfile::tempdir().unwrap();
+        let dir4 = root4.path().join("images/rendered");
+        std::fs::create_dir_all(&dir4).unwrap();
+        let now = SystemTime::now();
+        let oldest = dir4.join("oldest.jpg");
+        let newest = dir4.join("newest.jpg");
+        std::fs::write(&oldest, b"123456").unwrap();
+        std::fs::write(&newest, b"1234").unwrap();
+        set_file_mtime(&oldest, now - Duration::from_secs(5 * 86_400));
+        set_file_mtime(&newest, now - Duration::from_secs(86_400));
+
+        let (before_scan_tx, before_scan_rx) = oneshot::channel();
+        let (resume_scan_tx, resume_scan_rx) = oneshot::channel();
+        let prune_dir4 = dir4.clone();
+        let prune_task4 = tokio::task::spawn_blocking(move || {
+            prune_rendered_image_cache_with_hooks(
+                &prune_dir4,
+                30,
+                NonZeroU64::new(5),
+                move || {
+                    before_scan_tx.send(()).unwrap();
+                    resume_scan_rx.blocking_recv().unwrap();
+                },
+                || {},
+            )
+        });
+
+        before_scan_rx.await.unwrap();
+        let late_budget = Arc::new(RenderedDiskCacheBudget::new(10));
+        late_budget.ensure_seeded(&dir4).await.unwrap();
+        assert_eq!(late_budget.committed_bytes(), 10);
+
+        resume_scan_tx.send(()).unwrap();
+        assert_eq!(prune_task4.await.unwrap().unwrap(), 1);
+        assert!(!oldest.exists());
+        assert!(newest.exists());
+        assert_eq!(
+            late_budget.committed_bytes(),
+            4,
+            "late-registered budget must account for evictions performed by an already-started prune pass"
+        );
     }
 
     #[test]

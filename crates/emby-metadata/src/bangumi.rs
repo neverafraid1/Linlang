@@ -440,7 +440,16 @@ impl BangumiProvider {
 
         for page in 0..MAX_EPISODE_PAGES {
             let offset = page * EPISODE_PAGE_LIMIT;
-            let resp = self.get_episodes_page(subject_id, ep_type, offset).await?;
+            let resp = match self.get_episodes_page(subject_id, ep_type, offset).await {
+                // Only a missing first page can mean the subject has no specials.
+                Err(MetadataError::NotFound(_)) if ep_type == 1 && offset == 0 => return Ok(all),
+                Err(MetadataError::NotFound(_)) if offset > 0 => {
+                    return Err(MetadataError::BadGateway(format!(
+                        "Missing Bangumi episode catalog page for subject {subject_id} (type={ep_type}, offset={offset})"
+                    )));
+                }
+                response => response?,
+            };
             let total = resp.total;
             if let Some(expected) = expected_total
                 && expected != total
@@ -803,12 +812,8 @@ impl MetadataProvider for BangumiProvider {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
 
-        let sp_eps = match self.fetch_subject_episodes_complete(subject_id, 1).await {
-            Ok(eps) => eps,
-            Err(MetadataError::NotFound(_)) => Vec::new(),
-            Err(error) => return Err(error),
-        };
-        append_catalog_entries(&mut entries, &mut seen, 0, sp_eps);
+        let sp_eps = self.fetch_subject_episodes_complete(subject_id, 1).await?;
+        append_catalog_entries(&mut entries, &mut seen, 0, sp_eps)?;
 
         let mut current_id = subject_id.to_string();
         let mut visited = HashSet::from([current_id.clone()]);
@@ -816,7 +821,7 @@ impl MetadataProvider for BangumiProvider {
             // The caller replaces the entire persisted catalog. A failed or
             // truncated sequel fetch must never look like the end of the series.
             let main_eps = self.fetch_subject_episodes_complete(&current_id, 0).await?;
-            append_catalog_entries(&mut entries, &mut seen, season_num, main_eps);
+            append_catalog_entries(&mut entries, &mut seen, season_num, main_eps)?;
             let relations = self.fetch_related_subjects(&current_id).await?;
             let Some(next_id) = pick_sequel(&relations, &visited) else {
                 break;
@@ -1301,12 +1306,28 @@ fn parse_episode_external_id(external_id: &str) -> ProviderResult<(&str, i32, i3
     Ok((series_id, season, episode))
 }
 
-fn positive_episode_number(ep: &BangumiEpisode) -> Option<i32> {
+enum BangumiEpisodeNumber {
+    Integer(i32),
+    Fractional,
+    Malformed,
+}
+
+fn classify_episode_number(ep: &BangumiEpisode) -> BangumiEpisodeNumber {
     let candidate = ep.ep.filter(|v| *v >= 1.0).unwrap_or(ep.sort);
-    if (1.0..=f64::from(i32::MAX)).contains(&candidate) && candidate.fract().abs() < 0.001 {
-        Some(candidate.round() as i32)
+    if !candidate.is_finite() || candidate <= 0.0 || candidate > f64::from(i32::MAX) {
+        return BangumiEpisodeNumber::Malformed;
+    }
+    if candidate >= 1.0 && candidate.fract().abs() < 0.001 {
+        BangumiEpisodeNumber::Integer(candidate.round() as i32)
     } else {
-        None
+        BangumiEpisodeNumber::Fractional
+    }
+}
+
+fn positive_episode_number(ep: &BangumiEpisode) -> Option<i32> {
+    match classify_episode_number(ep) {
+        BangumiEpisodeNumber::Integer(n) => Some(n),
+        BangumiEpisodeNumber::Fractional | BangumiEpisodeNumber::Malformed => None,
     }
 }
 
@@ -1315,10 +1336,19 @@ fn append_catalog_entries(
     seen: &mut HashSet<(i32, i32)>,
     season_number: i32,
     episodes: Vec<BangumiEpisode>,
-) {
+) -> ProviderResult<()> {
     for ep in episodes {
-        let Some(episode_number) = positive_episode_number(&ep) else {
-            continue;
+        let episode_number = match classify_episode_number(&ep) {
+            BangumiEpisodeNumber::Integer(n) => n,
+            // Bangumi legitimately uses fractional numbers (e.g. 0.5 / 1.5 / 12.5)
+            // for recaps/PVs that do not map to integer episode slots.
+            BangumiEpisodeNumber::Fractional => continue,
+            BangumiEpisodeNumber::Malformed => {
+                return Err(MetadataError::BadGateway(format!(
+                    "Malformed Bangumi episode coordinate in season {season_number}: ep={:?}, sort={}",
+                    ep.ep, ep.sort
+                )));
+            }
         };
         if !seen.insert((season_number, episode_number)) {
             continue;
@@ -1337,6 +1367,7 @@ fn append_catalog_entries(
             production_year,
         });
     }
+    Ok(())
 }
 
 fn parse_duration_minutes(raw: &str) -> Option<i32> {
@@ -2403,13 +2434,19 @@ mod tests {
                 ep_page_json(0, Vec::new())
             }
             "/v0/subjects/725006/subjects" => (200, "[]".into()),
+            "/v0/episodes?subject_id=725007&type=1&limit=100&offset=0" => {
+                ep_page_json(101, sequential_eps(725_700, 1, 100, 0))
+            }
+            "/v0/episodes?subject_id=725007&type=1&limit=100&offset=100" => (404, "{}".into()),
+            "/v0/episodes?subject_id=725007&type=0&limit=100&offset=0" => ep_page_json(0, vec![]),
+            "/v0/subjects/725007/subjects" => (200, "[]".into()),
             _ => (404, r#"{}"#.into()),
         })
         .await;
 
         let provider = BangumiProvider::with_base_url(None, &server.base_url, 2);
 
-        for bad_subject in ["725001", "725002", "725003", "725004", "725005"] {
+        for bad_subject in ["725001", "725002", "725003", "725004", "725005", "725007"] {
             let result = provider.get_episode_catalog(bad_subject, None).await;
             assert!(
                 matches!(result, Err(MetadataError::BadGateway(_))),
@@ -2596,5 +2633,39 @@ mod tests {
         );
         assert_eq!(results[0].provider_ids["Bangumi"], "400602");
         Ok(())
+    }
+
+    #[test]
+    fn bangumi_catalog_rejects_malformed_coordinates_while_skipping_fractional_recaps() {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let fractional = BangumiEpisode {
+            id: 1,
+            name: "Recap".into(),
+            sort: 1.5,
+            ep: Some(1.5),
+            ..Default::default()
+        };
+        assert!(append_catalog_entries(&mut entries, &mut seen, 1, vec![fractional]).is_ok());
+        assert!(entries.is_empty());
+
+        for bad_sort in [
+            0.0,
+            -2.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::from(i32::MAX) + 10.0,
+        ] {
+            let malformed = BangumiEpisode {
+                id: 2,
+                name: "Bad".into(),
+                sort: bad_sort,
+                ep: None,
+                ..Default::default()
+            };
+            let err = append_catalog_entries(&mut entries, &mut seen, 1, vec![malformed])
+                .expect_err("malformed Bangumi coordinate must fail instead of wiping catalog");
+            assert!(matches!(err, MetadataError::BadGateway(_)), "{err:?}");
+        }
     }
 }

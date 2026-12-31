@@ -159,6 +159,14 @@ async fn replace_locked(
     provider: &str,
     entries: &[RemoteEpisodeCatalogEntry],
 ) -> DbResult<()> {
+    if entries
+        .iter()
+        .any(|entry| entry.season_number < 0 || entry.episode_number <= 0)
+    {
+        return Err(crate::DbError::ValidationError(
+            "Invalid episode coordinates".into(),
+        ));
+    }
     // Duplicate coordinates cannot specify a complete catalogue, even if
     // both happen to match an unchanged row and MERGE would skip both.
     let mut positions = std::collections::HashSet::with_capacity(entries.len());

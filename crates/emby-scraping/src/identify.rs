@@ -2,7 +2,13 @@ use crate::execution::{ScrapeError, ScrapeService, lock_version_scrape};
 use crate::refresh::{MetadataProviderConfig, refresh_library_config};
 use crate::scraper::{ScrapeOptions, ScrapeRequest, ScrapeSource, ScrapeSources, fetcher_matches};
 use emby_core::concurrency::until_cancelled;
-use emby_db::{models::MediaItemRow, repo::items};
+use emby_db::{
+    models::MediaItemRow,
+    repo::{
+        items,
+        scrape_tracking::{QueueRowSnapshot, queue_row_snapshot},
+    },
+};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +35,7 @@ fn can_reidentify(row: &MediaItemRow) -> bool {
 
 pub struct Identification {
     row: MediaItemRow,
+    owned_queue: Option<QueueRowSnapshot>,
     descendants: Vec<i64>,
     guard: OwnedMutexGuard<()>,
     lib_opts: Value,
@@ -69,12 +76,22 @@ impl ScrapeService {
 
         let (lib_opts, mut providers) = refresh_library_config(self, row.library_id).await?;
         providers.providers = providers.providers.with_task_scoped_refresh();
+        // Identify can supersede a deferred metadata-only attempt, but it
+        // neither reads watcher NFOs nor imports the watcher's image paths.
+        let mut owned_queue = queue_row_snapshot(&self.db, requested_item_id)
+            .await?
+            .filter(|job| {
+                job.nfo_path.is_none()
+                    && job.image_paths.is_empty()
+                    && job.replace_local_image_paths.is_empty()
+            });
         let Some((item_id, descendants)) =
             items::apply_manual_identification(&self.db, item_id, &provider_ids).await?
         else {
             return Ok(None);
         };
         if item_id != requested_item_id {
+            owned_queue = None;
             drop(guard);
             guard = lock_version_scrape(item_id).await;
             let Some(surviving) =
@@ -106,6 +123,7 @@ impl ScrapeService {
         row.production_year = selected_year;
         Ok(Some(Identification {
             row,
+            owned_queue,
             descendants,
             guard,
             lib_opts,
@@ -159,7 +177,8 @@ enum DescendantOutcome {
 async fn scrape_identified_row(
     ctx: IdentifyScrapeContext<'_>,
     row: &MediaItemRow,
-    guard: Option<OwnedMutexGuard<()>>,
+    guard: OwnedMutexGuard<()>,
+    owned_queue: Option<QueueRowSnapshot>,
 ) -> ScrapeResult<()> {
     let mut options = ScrapeOptions::from_library_options(ctx.lib_opts, &row.r#type);
     options.library_name.clone_from(&ctx.providers.library_name);
@@ -182,7 +201,10 @@ async fn scrape_identified_row(
         proxy_url: ctx.providers.proxy_url.as_deref(),
         options: &options,
     };
-    ctx.service.manual(request, guard).await.map(|_| ())
+    ctx.service
+        .refresh_identified(request, guard, owned_queue)
+        .await
+        .map(|_| ())
 }
 
 async fn load_descendants_batched(
@@ -257,7 +279,7 @@ async fn scrape_descendant_row(
         return Ok(DescendantOutcome::Skipped);
     }
     let item_type = live.r#type.clone();
-    scrape_identified_row(ctx, &live, Some(guard))
+    scrape_identified_row(ctx, &live, guard, None)
         .await
         .map(|()| DescendantOutcome::Updated {
             id: live.id,
@@ -370,6 +392,7 @@ impl Identification {
     pub async fn complete(self, service: &ScrapeService) -> ScrapeResult<Vec<String>> {
         let Self {
             row,
+            owned_queue,
             descendants,
             guard,
             lib_opts,
@@ -391,7 +414,7 @@ impl Identification {
         let root_type = row.r#type.clone();
         let mut state = IdentifyRunState::default();
 
-        match scrape_identified_row(ctx, &row, Some(guard)).await {
+        match scrape_identified_row(ctx, &row, guard, owned_queue).await {
             Ok(()) => state.record_success(root_id, &root_type),
             Err(err) => state.record_failure(root_id, err),
         }

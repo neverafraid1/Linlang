@@ -972,6 +972,51 @@ pub async fn publish_imported_entity_image(
     Ok(allowed)
 }
 
+/// The entity is already locked. Pin the observed version once, in catalog
+/// lock order, before validating its path and the authoritative identity.
+async fn matches_scraped_image_owner(
+    tx: &DatabaseTransaction,
+    entity_id: i64,
+    expected_version: Option<(i64, Option<&str>)>,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
+) -> DbResult<bool> {
+    let Some(version_id) = expected_version
+        .map(|(id, _)| id)
+        .or_else(|| expected_identity.map(|identity| identity.version_id))
+    else {
+        return Ok(true);
+    };
+    if expected_identity.is_some_and(|identity| {
+        identity.entity_id != entity_id || identity.version_id != version_id
+    }) {
+        return Ok(false);
+    }
+    let Some((owner, path)) = MediaVersions::find_by_id(version_id)
+        .select_only()
+        .columns([VerCol::EntityId, VerCol::Path])
+        .lock_shared()
+        .into_tuple::<(i64, Option<String>)>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(false);
+    };
+    if owner != entity_id
+        || expected_version.is_some_and(|(_, expected_path)| expected_path != path.as_deref())
+    {
+        return Ok(false);
+    }
+    let Some(expected) = expected_identity else {
+        return Ok(true);
+    };
+    Ok(
+        super::scrape_tracking::load_observed_scrape_identity_tx(tx, version_id, entity_id)
+            .await?
+            .is_some_and(|live| expected.matches_live(&live)),
+    )
+}
+
 /// Only automatic imports obey LockData. Read this under the same owner lock
 /// that protects the slot write, after any network download has completed.
 async fn accepts_scraped_images(
@@ -980,6 +1025,7 @@ async fn accepts_scraped_images(
     owner_id: i64,
     expected_provider_ids: Option<&JsonValue>,
     expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
+    expected_version: Option<(i64, Option<&str>)>,
     fill: Option<&StagedImage>,
 ) -> DbResult<bool> {
     // The decision to fill a gap precedes the download. An intervening manual
@@ -1001,31 +1047,10 @@ async fn accepts_scraped_images(
     };
     match owner_type {
         "Entity" => {
-            if let Some(expected) = expected_identity {
-                if expected.entity_id != owner_id {
-                    return Ok(false);
-                }
-                let live_version_entity = MediaVersions::find_by_id(expected.version_id)
-                    .select_only()
-                    .column(VerCol::EntityId)
-                    .lock_shared()
-                    .into_tuple::<i64>()
-                    .one(tx)
-                    .await
-                    .map_err(orm_err)?;
-                if live_version_entity != Some(owner_id) {
-                    return Ok(false);
-                }
-                let matches = super::scrape_tracking::load_observed_scrape_identity_tx(
-                    tx,
-                    expected.version_id,
-                    owner_id,
-                )
+            if !matches_scraped_image_owner(tx, owner_id, expected_version, expected_identity)
                 .await?
-                .is_some_and(|live| expected.matches_live(&live));
-                if !matches {
-                    return Ok(false);
-                }
+            {
+                return Ok(false);
             }
             let mut query = MediaEntities::find_by_id(owner_id).filter(vacant);
             if let Some(ids) = expected_provider_ids {
@@ -1094,6 +1119,7 @@ pub async fn publish_scraped_image(
         owner_id,
         Some(expected_provider_ids),
         expected_identity,
+        None,
         (!replace).then_some(image),
     )
     .await?;
@@ -1110,6 +1136,7 @@ pub async fn publish_local_images(
     pool: &PgPool,
     entity_id: i64,
     expected_version: Option<(i64, Option<&str>)>,
+    expected_identity: Option<&super::scrape_tracking::ObservedScrapeIdentity>,
     images: &[StagedImage],
     replacements: &[std::path::PathBuf],
 ) -> DbResult<Option<(HashMap<String, String>, Vec<String>)>> {
@@ -1119,34 +1146,22 @@ pub async fn publish_local_images(
     let tx = orm_db(pool).begin().await.map_err(orm_err)?;
     if !lock_image_owner_exists(&tx, "Entity", entity_id).await? {
         tx.commit().await.map_err(orm_err)?;
-        if expected_version.is_some() {
+        if expected_version.is_some() || expected_identity.is_some() {
             return Ok(None);
         }
         return Err(DbError::NotFound(format!("Entity {entity_id} not found")));
     }
-    if let Some((version_id, expected_path)) = expected_version {
-        // Strict catalog lock order: `media_entities` (already locked above) ->
-        // `media_versions` FOR SHARE to block concurrent rename/detach TOCTOU.
-        let Some((live_entity_id, live_path)) = MediaVersions::find_by_id(version_id)
-            .select_only()
-            .columns([VerCol::EntityId, VerCol::Path])
-            .lock_shared()
-            .into_tuple::<(i64, Option<String>)>()
-            .one(&tx)
-            .await
-            .map_err(orm_err)?
-        else {
-            tx.commit().await.map_err(orm_err)?;
-            return Ok(None);
-        };
-        if live_entity_id != entity_id
-            || expected_path.is_some_and(|expected| live_path.as_deref() != Some(expected))
-        {
-            tx.commit().await.map_err(orm_err)?;
-            return Ok(None);
-        }
-    }
-    if !accepts_scraped_images(&tx, "Entity", entity_id, None, None, None).await? {
+    if !accepts_scraped_images(
+        &tx,
+        "Entity",
+        entity_id,
+        None,
+        expected_identity,
+        expected_version,
+        None,
+    )
+    .await?
+    {
         tx.commit().await.map_err(orm_err)?;
         return Ok(None);
     }
@@ -1343,6 +1358,7 @@ pub async fn replace_entity_images(
         entity_id,
         Some(&observed.provider_ids),
         expected_identity,
+        None,
         None,
     )
     .await?

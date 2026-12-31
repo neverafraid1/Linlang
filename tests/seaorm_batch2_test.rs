@@ -454,7 +454,8 @@ async fn content_key_merge_takes_key_share_on_each_affected_owner() {
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
-async fn images_compaction_reference_checks_and_user_collection_lock_order() {
+async fn images_compaction_reference_checks_and_user_collection_lock_order() -> anyhow::Result<()> {
+    use emby_db::repo::scrape_tracking::ObservedScrapeIdentity;
     let pool = test_pool().await;
     let name = format!("artwork-{}", Uuid::new_v4());
     let library = insert_test_library(&pool, &name, "movies").await;
@@ -482,29 +483,41 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
         local("Primary", "poster", "poster"),
     ];
     let replacements = [std::path::PathBuf::from(path("poster"))];
-    let first = images::publish_local_images(&pool, entity, None, &artwork, &replacements)
-        .await
-        .unwrap()
-        .unwrap();
+    let initial = items::get_by_id(&pool, version)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("missing movie"))?;
+    let original = ObservedScrapeIdentity::from_row(&initial)?;
+    let first = images::publish_local_images(
+        &pool,
+        entity,
+        Some((version, initial.path.as_deref())),
+        Some(&original),
+        &artwork,
+        &replacements,
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("matching local images rejected"))?;
     assert_eq!(first.0["Primary"], "poster");
     assert_eq!(first.1, ["a", "b", "c"]);
     assert!(
-        images::publish_local_images(&pool, entity, None, &artwork[2..], &replacements)
+        images::publish_local_images(&pool, entity, None, None, &artwork[2..], &replacements)
             .await
             .unwrap()
             .is_none()
     );
-    // Stale version path or detached version must be rejected atomically inside publish_local_images.
+    // The old path must fail even with a current identity and an authorized
+    // replacement for a slot that would otherwise actually change.
+    items::update_version_path(&pool, version, &format!("/renamed/{name}.mkv")).await?;
     assert!(
         images::publish_local_images(
             &pool,
             entity,
-            Some((version, Some("/renamed/path/movie.mkv"))),
+            Some((version, initial.path.as_deref())),
+            Some(&original),
             &artwork[..1],
-            &replacements,
+            &[path("old").into()],
         )
-        .await
-        .unwrap()
+        .await?
         .is_none()
     );
     assert_movie_artwork(&pool, entity, &["a", "b", "c"]).await;
@@ -642,6 +655,19 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
     let current = items::get_by_id(&pool, version).await.unwrap().unwrap();
     assert_eq!(current.entity_id, entity);
     assert_ne!(current.provider_ids, snapshot.provider_ids);
+    let before_identify = ObservedScrapeIdentity::from_row(&snapshot)?;
+    assert!(
+        images::publish_local_images(
+            &pool,
+            entity,
+            Some((version, current.path.as_deref())),
+            Some(&before_identify),
+            &artwork[..1],
+            &[path("old").into()],
+        )
+        .await?
+        .is_none()
+    );
     let staged = images::StagedImage {
         reused_blob: true,
         image_type: "Primary".into(),
@@ -938,6 +964,7 @@ async fn images_compaction_reference_checks_and_user_collection_lock_order() {
                 .is_none()
         );
     }
+    Ok(())
 }
 
 #[tokio::test]

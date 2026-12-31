@@ -106,7 +106,8 @@ impl ObservedScrapeIdentity {
     }
 
     pub fn matches_live(&self, live: &Self) -> bool {
-        if self.entity_id != live.entity_id
+        if self.version_id != live.version_id
+            || self.entity_id != live.entity_id
             || self.is_locked != live.is_locked
             || self.locked_fields != live.locked_fields
             || self.normalized_provider_ids != live.normalized_provider_ids
@@ -195,7 +196,8 @@ pub struct QueueRowSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueSettlement {
     /// Queued scrape: acknowledge/advance only this exact observed queue row
-    /// snapshot if still present and unchanged under row lock.
+    /// snapshot if still present and unchanged under row lock. None means
+    /// ownership was lost on transfer, even if the survivor has since settled.
     Queued(Option<QueueRowSnapshot>),
     /// Manual scrape: acknowledge only a pre-existing queue row captured before
     /// remote I/O if still unchanged under row lock; never delete a job
@@ -226,7 +228,7 @@ impl QueueSettlement {
             }
             TransferredScrapeQueue::CoalescedIntoExisting { from, .. } => {
                 if slot.as_ref().is_some_and(|s| s.version_id == from) {
-                    *slot = None;
+                    *self = Self::Queued(None);
                 }
             }
         }
@@ -1288,62 +1290,43 @@ async fn apply_owned_queue_settlement(
     target: &ScrapeTargetLock,
     result: &ScrapeResult<'_>,
     expected_q: &QueueRowSnapshot,
-    allow_missing_for_failure: bool,
 ) -> DbResult<Option<Option<DateTime<Utc>>>> {
-    let live = MetadataScrapeQueue::find_by_id(expected_q.version_id)
+    let Some(model) = MetadataScrapeQueue::find_by_id(expected_q.version_id)
         .lock_exclusive()
         .one(tx)
         .await
-        .map_err(orm_err)?;
-    match live {
-        Some(model) => {
-            let live_snapshot = queue_model_to_snapshot(&model)?;
-            if live_snapshot != *expected_q {
-                // Concurrent watcher/rename/admin updated the queue row; never
-                // acknowledge or suppress the newer payload.
-                return Ok(matches!(result, ScrapeResult::Ok).then_some(None));
-            }
-            if let ScrapeResult::RetryableFailure(error) = result {
-                let retry = retry_delay(Some(model.attempts), target.previous_minutes)
-                    .map(|delay| target.now + delay);
-                if let Some(at) = retry {
-                    MetadataScrapeQueue::update_many()
-                        .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
-                        .col_expr(QueueCol::NextRetryAt, Expr::val(at))
-                        .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
-                        .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
-                        .filter(QueueCol::VersionId.eq(expected_q.version_id))
-                        .exec(tx)
-                        .await
-                        .map_err(orm_err)?;
-                } else {
-                    complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
-                }
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    // Ownership governs both acknowledgement and entity history. A newer
+    // worker's failure or confirmation must survive even an older success.
+    if queue_model_to_snapshot(&model)? != *expected_q {
+        return Ok(None);
+    }
+    let retry = match result {
+        ScrapeResult::RetryableFailure(error) => {
+            let retry = retry_delay(Some(model.attempts), target.previous_minutes)
+                .map(|delay| target.now + delay);
+            if let Some(at) = retry {
+                MetadataScrapeQueue::update_many()
+                    .col_expr(QueueCol::Attempts, Expr::col(QueueCol::Attempts).add(1))
+                    .col_expr(QueueCol::NextRetryAt, Expr::val(at))
+                    .col_expr(QueueCol::LastError, Expr::val(sanitize_scrape_error(error)))
+                    .col_expr(QueueCol::UpdatedAt, Expr::current_timestamp())
+                    .filter(QueueCol::VersionId.eq(expected_q.version_id))
+                    .exec(tx)
+                    .await
+                    .map_err(orm_err)?;
                 return Ok(Some(retry));
             }
-            complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
-            let retry =
-                matches!(result, ScrapeResult::NoMatch).then(|| target.now + Duration::hours(24));
-            Ok(Some(retry))
+            None
         }
-        None => {
-            if !matches!(result, ScrapeResult::Ok)
-                && (!allow_missing_for_failure
-                    || entity_has_competing_queue_row(tx, target.entity_id, &target.item_type)
-                        .await?)
-            {
-                return Ok(None);
-            }
-            let retry = match result {
-                ScrapeResult::RetryableFailure(_) => {
-                    retry_delay(None, target.previous_minutes).map(|delay| target.now + delay)
-                }
-                ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
-                _ => None,
-            };
-            Ok(Some(retry))
-        }
-    }
+        ScrapeResult::NoMatch => Some(target.now + Duration::hours(24)),
+        _ => None,
+    };
+    complete_scrape_queue_item_on(tx, expected_q.version_id).await?;
+    Ok(Some(retry))
 }
 
 fn scrape_result_status<'a>(result: &ScrapeResult<'a>) -> Option<(&'static str, Option<&'a str>)> {
@@ -1374,26 +1357,22 @@ fn default_entity_retry(
 async fn settle_locked_attempt_tx(
     tx: &sea_orm::DatabaseTransaction,
     target: &ScrapeTargetLock,
-    observed: Option<&ObservedScrapeIdentity>,
+    _observed: Option<&ObservedScrapeIdentity>,
     queue: &QueueSettlement,
 ) -> DbResult<bool> {
-    if observed.is_none()
-        && !target.is_locked
-        && target.scrape_status.as_deref() != Some("needs_confirmation")
-    {
+    if !target.is_locked && target.scrape_status.as_deref() != Some("needs_confirmation") {
         return Ok(false);
     }
     match queue {
         QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
             Ok(
-                apply_owned_queue_settlement(tx, target, &ScrapeResult::Locked, expected_q, false)
+                apply_owned_queue_settlement(tx, target, &ScrapeResult::Locked, expected_q)
                     .await?
                     .is_some(),
             )
         }
-        QueueSettlement::Queued(None)
-        | QueueSettlement::Manual(None)
-        | QueueSettlement::CatchUp => Ok(true),
+        QueueSettlement::Queued(None) => Ok(false),
+        QueueSettlement::Manual(None) | QueueSettlement::CatchUp => Ok(true),
     }
 }
 
@@ -1404,22 +1383,12 @@ async fn resolve_settlement_retry_tx(
     queue: &QueueSettlement,
 ) -> DbResult<Option<Option<DateTime<Utc>>>> {
     match queue {
-        QueueSettlement::CatchUp => {
+        QueueSettlement::Queued(Some(expected_q)) | QueueSettlement::Manual(Some(expected_q)) => {
+            apply_owned_queue_settlement(tx, target, result, expected_q).await
+        }
+        QueueSettlement::Queued(None) => Ok(None),
+        QueueSettlement::Manual(None) | QueueSettlement::CatchUp => {
             if entity_has_competing_queue_row(tx, target.entity_id, &target.item_type).await? {
-                return Ok(None);
-            }
-            Ok(Some(default_entity_retry(target, result)))
-        }
-        QueueSettlement::Queued(Some(expected_q)) => {
-            apply_owned_queue_settlement(tx, target, result, expected_q, false).await
-        }
-        QueueSettlement::Manual(Some(expected_q)) => {
-            apply_owned_queue_settlement(tx, target, result, expected_q, true).await
-        }
-        QueueSettlement::Queued(None) | QueueSettlement::Manual(None) => {
-            if !matches!(result, ScrapeResult::Ok)
-                && entity_has_competing_queue_row(tx, target.entity_id, &target.item_type).await?
-            {
                 return Ok(None);
             }
             Ok(Some(default_entity_retry(target, result)))
@@ -1437,6 +1406,11 @@ pub async fn settle_scrape_attempt(
     observed: Option<&ObservedScrapeIdentity>,
     queue: &QueueSettlement,
 ) -> DbResult<SettlementOutcome> {
+    if let QueueSettlement::Queued(Some(snapshot)) | QueueSettlement::Manual(Some(snapshot)) = queue
+        && snapshot.version_id != version_id
+    {
+        return Ok(SettlementOutcome::SkippedStaleOrSuperseded);
+    }
     let db = orm_db(pool);
     let tx = db.begin().await.map_err(orm_err)?;
     let entity_id = match super::items::lock_item_for_edit(&tx, version_id).await {

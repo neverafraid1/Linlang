@@ -67,7 +67,7 @@ fn classify_local_image_error(path: &Path, error: std::io::Error) -> LocalImageE
 pub(super) async fn apply_local_images(
     pool: &PgPool,
     item_id: i64,
-    expected_entity_id: i64,
+    expected_identity: &ObservedScrapeIdentity,
     expected_version_path: Option<&str>,
     media_type: MediaType,
     media_path: Option<&Path>,
@@ -135,8 +135,9 @@ pub(super) async fn apply_local_images(
     staged.sort_by_key(|image| backdrop_number(Path::new(&image.path)));
     let Some((tags, backdrops)) = emby_db::repo::images::publish_local_images(
         pool,
-        expected_entity_id,
+        expected_identity.entity_id,
         Some((item_id, expected_version_path)),
+        Some(expected_identity),
         &staged,
         replace_local_image_paths,
     )

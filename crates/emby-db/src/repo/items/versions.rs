@@ -34,6 +34,7 @@ use super::{
     provider_bindings::{
         ProviderSource, bind_canonical_provider_ids, bindings_for_entities, is_unique_binding,
         matching_provider_owner_with_season, provider_owners_with_season,
+        validate_provider_bindings,
     },
     version_locks as locks,
 };
@@ -132,6 +133,7 @@ pub(super) struct CanonicalResolveOptions<'a> {
 struct LockedEntitySnapshot {
     id: i64,
     item_type: String,
+    scrape_status: Option<String>,
     is_locked: bool,
     locked_fields: JsonValue,
     provider_ids: JsonValue,
@@ -223,6 +225,7 @@ async fn load_locked_entity_snapshots(
         .column((MediaEntities, EntCol::Id))
         .column((MediaEntities, EntCol::LockedFields))
         .column((MediaEntities, EntCol::IsLocked))
+        .column((MediaEntities, EntCol::ScrapeStatus))
         .column((MediaEntities, Entry::SeriesEntityId))
         .expr_as(Expr::col((MediaEntities, EntCol::Type)), "item_type")
         .and_where(col_eq_any(EntCol::Id, ids.clone()));
@@ -871,8 +874,8 @@ async fn prepare_canonical_pre_lock(
     } else {
         identities
             .retain(|(provider, external_id)| is_unique_binding(&item_type, provider, external_id));
-        bindings
-            .retain(|(provider, external_id)| is_unique_binding(&item_type, provider, external_id));
+        // Keep non-unique hints until binding so a filtered replacement
+        // cannot be mistaken for an explicit reset of all providers.
     }
     if bindings.is_empty()
         && !replace_provider_ids
@@ -1175,6 +1178,13 @@ pub(super) async fn canonical_entity_for_version_with_options(
             return Ok(CanonicalResolution::StaleSnapshot);
         }
     }
+    validate_provider_bindings(
+        &source_snapshot.item_type,
+        &bindings,
+        reset == IdentityReset::Manual
+            || (locks == MetadataLocks::ManualEdit
+                && source_snapshot.scrape_status.as_deref() == Some("needs_confirmation")),
+    )?;
     let mut source_trusted_bindings: Vec<(String, String)> = source_snapshot
         .normalized_identities
         .iter()

@@ -325,14 +325,9 @@ pub fn merge_queued_metadata_item(existing: &mut QueuedMetadataItem, incoming: Q
         (Some(old), Some(new)) => old != new,
         _ => false,
     };
-    let media_changed = match (
-        existing.media_path.as_deref(),
-        incoming.media_path.as_deref(),
-    ) {
-        (Some(old), Some(new)) => old != new,
-        _ => false,
-    };
-    if observed_changed || media_changed {
+    // A synthetic Series/Season can be discovered in multiple folders. Only
+    // a change to the authoritative version path invalidates its companions.
+    if observed_changed {
         // The version moved to a new path in the same batch: discard path-bound
         // pre-rename sidecar hints instead of mixing old and new locations.
         existing.media_path = incoming.media_path;
@@ -801,6 +796,42 @@ mod tests {
             queue.media_items[0].observed_version_path.as_deref(),
             Some("/media/example.mkv")
         );
+    }
+
+    #[test]
+    fn hierarchy_discovery_folders_share_sidecars_until_the_version_moves() {
+        for item_type in ["Series", "Season"] {
+            for observed in [Some("/tv1/show"), None] {
+                let mut existing = QueuedMetadataItem {
+                    item_type: item_type.into(),
+                    observed_version_path: observed.map(str::to_owned),
+                    media_path: Some("/tv1/show".into()),
+                    nfo_path: Some("/tv1/show/tvshow.nfo".into()),
+                    image_paths: vec!["/tv1/show/poster.jpg".into()],
+                    replace_local_image_paths: vec!["/tv1/show/poster.jpg".into()],
+                    ..Default::default()
+                };
+                merge_queued_metadata_item(
+                    &mut existing,
+                    QueuedMetadataItem {
+                        item_type: item_type.into(),
+                        observed_version_path: observed.map(str::to_owned),
+                        media_path: Some("/tv2/show".into()),
+                        replace_local_image_paths: vec!["/tv2/show/fanart.jpg".into()],
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(existing.nfo_path, Some("/tv1/show/tvshow.nfo".into()));
+                assert_eq!(
+                    existing.image_paths,
+                    [
+                        PathBuf::from("/tv1/show/poster.jpg"),
+                        PathBuf::from("/tv2/show/fanart.jpg"),
+                    ]
+                );
+                assert_eq!(existing.replace_local_image_paths, existing.image_paths);
+            }
+        }
     }
 
     #[test]

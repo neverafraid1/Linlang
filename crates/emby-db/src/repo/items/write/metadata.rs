@@ -393,18 +393,11 @@ async fn maybe_clear_needs_confirmation_on_manual_provider_change(
     tx: &DatabaseTransaction,
     entity_id: i64,
     item_type: &str,
-    submitted_provider_ids: Option<&JsonValue>,
     before_trusted: &[(String, String)],
     bindings_changed: bool,
     redirected_to_existing_entity: bool,
 ) -> DbResult<()> {
     if !bindings_changed && !redirected_to_existing_entity {
-        return Ok(());
-    }
-    let Some(submitted) = submitted_provider_ids else {
-        return Ok(());
-    };
-    if !has_validated_trusted_provider_ids_for_type(item_type, submitted) {
         return Ok(());
     }
     let post_rows = load_trusted_bindings_for_entity_raw(tx, entity_id).await?;
@@ -612,12 +605,18 @@ async fn update_metadata_with_status_checked(
             )
             .await?;
         }
-        if track_manual_provider_confirmation && !preserved_locked_target {
+        // Canonical resolution already validated the incoming bindings under
+        // lock. An empty or custom-only edit cannot confirm an identity.
+        if track_manual_provider_confirmation
+            && !preserved_locked_target
+            && provider_ids_obj.is_some_and(|ids| {
+                has_validated_trusted_provider_ids_for_type(&canonical.item_type, ids)
+            })
+        {
             maybe_clear_needs_confirmation_on_manual_provider_change(
                 &transaction,
                 entity_id,
                 &canonical.item_type,
-                provider_ids_obj,
                 &canonical.source_trusted_bindings,
                 canonical.bindings_changed,
                 canonical.redirected_to_existing_entity,

@@ -170,6 +170,31 @@ pub(super) struct IdentityResolution {
     pub(super) is_season: bool,
 }
 
+/// A legacy season NFO may contain the shared subject, including a sequel's
+/// subject. It cannot identify a season or supersede its qualified binding.
+pub(super) fn discard_shared_season_subject(
+    item_type: &str,
+    stored: &serde_json::Value,
+    ids: &mut HashMap<String, String>,
+) {
+    if item_type.eq_ignore_ascii_case("Season")
+        && stored.as_object().is_some_and(|providers| {
+            providers.iter().any(|(key, value)| {
+                key.trim().eq_ignore_ascii_case("Bangumi")
+                    && value
+                        .as_str()
+                        .and_then(|id| HierarchyLookup::parse(id.trim(), MediaType::Season))
+                        .is_some()
+            })
+        })
+    {
+        ids.retain(|key, id| {
+            !key.trim().eq_ignore_ascii_case("Bangumi")
+                || !emby_metadata::merge::is_numeric_provider_id(id.trim())
+        });
+    }
+}
+
 impl IdentityResolution {
     fn take_hierarchy(
         ids: &mut HashMap<String, String>,
@@ -213,6 +238,11 @@ impl IdentityResolution {
         provider_ids_locked: bool,
     ) -> Self {
         let is_season = item_type.eq_ignore_ascii_case("Season");
+        let mut ids = HashMap::new();
+        if let Some(nfo) = nfo {
+            merge_provider_ids(&mut ids, &nfo.provider_ids);
+            discard_shared_season_subject(item_type, stored, &mut ids);
+        }
         let mut stored = provider_ids_json_to_map(stored);
         let mut hierarchy = Self::take_hierarchy(&mut stored, item_type);
         if provider_ids_locked {
@@ -225,10 +255,6 @@ impl IdentityResolution {
                 provider_ids_locked: true,
                 is_season,
             };
-        }
-        let mut ids = HashMap::new();
-        if let Some(nfo) = nfo {
-            merge_provider_ids(&mut ids, &nfo.provider_ids);
         }
         let replace_stored = options.force_title_search
             || compare_identity(&stored, &ids) == IdentityMatch::Conflict;
@@ -606,8 +632,7 @@ impl ScrapeSession<'_> {
             )
         {
             if !self.local_image_paths.is_empty() {
-                self.load_local_artwork(self.item_id, self.row.path.as_deref())
-                    .await?;
+                self.load_local_artwork().await?;
             }
             info!(
                 item_id = self.item_id,
@@ -717,8 +742,7 @@ impl ScrapeSession<'_> {
                         reason = %reason,
                         "Aborting stale canonical reuse because entity identity, hierarchy, or locks changed concurrently"
                     );
-                    self.stale_snapshot.store(true, Ordering::Relaxed);
-                    return Ok(Some(ScrapeOutcome::SkippedLocked));
+                    return Ok(Some(self.stale_outcome()));
                 }
                 Some(ScrapeAttachOutcome::Attached {
                     version_id,
@@ -740,6 +764,9 @@ impl ScrapeSession<'_> {
         self.item_id = bound_id;
         self.observed_identity = post_attach_snapshot;
         self.record_queue_transfer(transferred_queue);
+        if self.path_drifted(target_row) {
+            return Ok(Some(self.stale_outcome()));
+        }
         if target_row.is_locked() {
             info!(
                 item_id = %bound_id,
@@ -751,14 +778,7 @@ impl ScrapeSession<'_> {
             return Ok(Some(ScrapeOutcome::LockedAfterChange));
         }
         if !self.local_image_paths.is_empty() && !row_has_locked_field(target_row, "Images") {
-            let expected_path = if bound_id == self.row.id {
-                self.row.path.as_deref()
-            } else if bound_id == target_row.id {
-                target_row.path.as_deref()
-            } else {
-                None
-            };
-            self.load_local_artwork(bound_id, expected_path).await?;
+            self.load_local_artwork().await?;
         }
         info!(
             item_id = %bound_id,
@@ -853,25 +873,32 @@ impl ScrapeSession<'_> {
         }
     }
 
-    fn sync_series_snapshot(&mut self, series: &SeriesLookup<'_>) -> bool {
-        let Some(Some(ctx)) = series.loaded() else {
+    /// The first lookup may be artwork-only. Record its parent IDs before
+    /// fetching bytes and never replace a snapshot acquired during binding.
+    pub(super) fn sync_series_snapshot(&mut self, series: &SeriesLookup<'_>) -> bool {
+        let Some(loaded) = series.loaded() else {
             return true;
         };
-        if ctx.parent_index_number != self.observed_identity.parent_index_number
-            || ctx.index_number != self.observed_identity.index_number
-        {
+        let expected = &mut self.observed_identity;
+        let drifted = match loaded {
+            Some(ctx) => {
+                let parent = expected
+                    .parent_provider_ids
+                    .get_or_insert_with(|| ctx.normalized_provider_ids.clone());
+                *parent != ctx.normalized_provider_ids
+                    || ctx.parent_index_number != expected.parent_index_number
+                    || ctx.index_number != expected.index_number
+            }
+            None => expected.parent_provider_ids.is_some() || expected.series_entity_id.is_some(),
+        };
+        if drifted {
             info!(
-                item_id = %self.item_id,
-                entity_id = %self.observed_identity.entity_id,
-                "Aborting child scrape because hierarchy coordinates changed before remote lookup"
+                item_id = self.item_id,
+                "Parent identity or coordinates changed during child scrape"
             );
             self.stale_snapshot.store(true, Ordering::Relaxed);
-            return false;
         }
-        if self.observed_identity.parent_provider_ids.is_none() {
-            self.observed_identity.parent_provider_ids = Some(ctx.normalized_provider_ids.clone());
-        }
-        true
+        !drifted
     }
 
     pub(super) async fn resolve_providers(

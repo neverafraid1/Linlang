@@ -1,5 +1,5 @@
 //! Per-version serialization and intake policy for all scrape entry points.
-use crate::scraper::{ScrapeOutcome, ScrapeRequest, scrape_tracked};
+use crate::scraper::{ScrapeAttempt, ScrapeOutcome, ScrapeRequest, scrape_tracked};
 use emby_core::concurrency::{DynamicGate, KeyedAsyncLocks, until_cancelled};
 use emby_db::{PgPool, repo::scrape_tracking};
 use std::{
@@ -168,17 +168,37 @@ impl ScrapeService {
         request: ScrapeRequest<'_>,
         guard: Option<OwnedMutexGuard<()>>,
     ) -> Result<ScrapeOutcome, ScrapeError> {
-        self.execute(request, ScrapeMode::Manual, None, guard)
+        self.execute(request, ScrapeMode::Manual, None, guard, None)
             .await?
             .ok_or(ScrapeError::Cancelled)
     }
+
+    // Identify has already changed the binding. Never acquire queue ownership
+    // from the surviving version after that change.
+    pub(crate) async fn refresh_identified(
+        &self,
+        request: ScrapeRequest<'_>,
+        guard: OwnedMutexGuard<()>,
+        owned: Option<scrape_tracking::QueueRowSnapshot>,
+    ) -> Result<ScrapeOutcome, ScrapeError> {
+        self.execute(
+            request,
+            ScrapeMode::Manual,
+            None,
+            Some(guard),
+            Some(scrape_tracking::QueueSettlement::Manual(owned)),
+        )
+        .await?
+        .ok_or(ScrapeError::Cancelled)
+    }
+
     pub async fn run(
         &self,
         request: ScrapeRequest<'_>,
         mode: ScrapeMode,
         cancel: Option<&watch::Receiver<bool>>,
     ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
-        self.execute(request, mode, cancel, None).await
+        self.execute(request, mode, cancel, None, None).await
     }
     async fn execute(
         &self,
@@ -186,6 +206,7 @@ impl ScrapeService {
         mode: ScrapeMode,
         cancel: Option<&watch::Receiver<bool>>,
         existing_guard: Option<OwnedMutexGuard<()>>,
+        manual_queue: Option<scrape_tracking::QueueSettlement>,
     ) -> Result<Option<ScrapeOutcome>, ScrapeError> {
         let _guard = match existing_guard {
             Some(guard) => guard,
@@ -207,6 +228,7 @@ impl ScrapeService {
         let mut options = Cow::Borrowed(request.options);
         let job;
         let images;
+        let mut observed_version_path = None;
         let mut queue_settlement = scrape_tracking::QueueSettlement::Manual(None);
         let request = match mode {
             ScrapeMode::Queued => {
@@ -216,6 +238,7 @@ impl ScrapeService {
                     return Ok(None);
                 };
                 job = current;
+                observed_version_path = job.observed_version_path.as_deref();
                 queue_settlement = scrape_tracking::QueueSettlement::Queued(Some(snapshot));
                 images = apply_queued_job_options(&mut options, &job);
                 ScrapeRequest {
@@ -242,12 +265,15 @@ impl ScrapeService {
                 request
             }
             ScrapeMode::Manual => {
-                let preexisting = if options.local_sidecar_only {
-                    None
+                queue_settlement = if let Some(owned) = manual_queue {
+                    owned
+                } else if options.local_sidecar_only {
+                    scrape_tracking::QueueSettlement::Manual(None)
                 } else {
-                    scrape_tracking::queue_row_snapshot(&self.db, item_id).await?
+                    scrape_tracking::QueueSettlement::Manual(
+                        scrape_tracking::queue_row_snapshot(&self.db, item_id).await?,
+                    )
                 };
-                queue_settlement = scrape_tracking::QueueSettlement::Manual(preexisting);
                 request
             }
         };
@@ -257,7 +283,7 @@ impl ScrapeService {
         if is_cancelled_any(cancel, &self.shutdown) {
             return Ok(None);
         }
-        let mut catalog_written = false;
+        let mut attempt = ScrapeAttempt::new(queue_settlement, observed_version_path);
         let result = scrape_tracked(
             &self.db,
             &self.cache_dir,
@@ -267,11 +293,10 @@ impl ScrapeService {
                 ..request
             },
             Some(&self.actor_enrichment),
-            queue_settlement,
-            &mut catalog_written,
+            &mut attempt,
         )
         .await;
-        if result.is_err() && catalog_written {
+        if result.is_err() && attempt.catalog_written {
             self.hooks.invalidate().await;
         }
         if result

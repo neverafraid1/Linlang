@@ -1206,6 +1206,7 @@ mod decoupling_unit_tests {
             item_type: "Movie",
             media_type: MediaType::Movie,
             media_path: None,
+            expected_version_path: row.path.as_deref(),
             local_image_paths: &[],
             cache_dir,
             lang: "en",
@@ -1624,6 +1625,7 @@ mod decoupling_unit_tests {
             item_type: "Movie",
             media_type: MediaType::Movie,
             media_path: None,
+            expected_version_path: row.path.as_deref(),
             local_image_paths: &[],
             cache_dir: Path::new("."),
             lang: "en",
@@ -1955,13 +1957,20 @@ mod decoupling_unit_tests {
             ..Default::default()
         };
         persist_series_episode_catalog(&pool, 1, &[&tmdb, &tvdb], &series, "en").await?;
-        let invalid = EpisodeCatalogEntry {
-            season_number: -1,
+        let valid = EpisodeCatalogEntry {
+            season_number: 1,
+            episode_number: 1,
             ..Default::default()
         };
-        assert!(catalog_for_replacement(vec![EpisodeCatalogEntry::default(), invalid]).is_err());
+        let invalid = EpisodeCatalogEntry {
+            season_number: -1,
+            episode_number: 1,
+            ..Default::default()
+        };
+        assert!(catalog_for_replacement(vec![valid.clone(), invalid]).is_err());
+        assert!(catalog_for_replacement(vec![EpisodeCatalogEntry::default()]).is_err());
         assert!(catalog_for_replacement(Vec::new())?.is_empty());
-        assert!(catalog_for_replacement(vec![EpisodeCatalogEntry::default()]).is_ok());
+        assert!(catalog_for_replacement(vec![valid]).is_ok());
         Ok(())
     }
 
@@ -2141,14 +2150,14 @@ mod decoupling_unit_tests {
             locked_images_row.locked_fields = json!([variant]);
             assert!(artwork_is_locked(&locked_images_row, &merged));
 
-            let session = artwork_session(
+            let mut session = artwork_session(
                 &pool,
                 &locked_images_row,
                 &full_refresh_opts,
                 Path::new("."),
             );
             let outcome = refresh_artwork(
-                &session,
+                &mut session,
                 &locked_images_row,
                 &[&tmdb_source],
                 "zh-CN",
@@ -2163,9 +2172,9 @@ mod decoupling_unit_tests {
         let mut locked_row = sample_row("Movie");
         locked_row.is_locked = true;
         assert!(artwork_is_locked(&locked_row, &merged));
-        let session = artwork_session(&pool, &locked_row, &full_refresh_opts, Path::new("."));
+        let mut session = artwork_session(&pool, &locked_row, &full_refresh_opts, Path::new("."));
         let outcome =
-            refresh_artwork(&session, &locked_row, &[&tmdb_source], "zh-CN", &merged).await?;
+            refresh_artwork(&mut session, &locked_row, &[&tmdb_source], "zh-CN", &merged).await?;
         assert!(!outcome.changed);
         assert!(!outcome.dispatch);
 
@@ -2509,6 +2518,89 @@ mod decoupling_unit_tests {
             credits[0]["ProviderIds"],
             json!({"Tmdb": "42", "Imdb": "nm0000042"})
         );
+    }
+
+    #[tokio::test]
+    async fn artwork_only_parent_snapshot_detects_reidentification_and_keeps_committed_changes()
+    -> anyhow::Result<()> {
+        let pool = closed_pool().await?;
+        let mut row = sample_row("Season");
+        row.series_entity_id = Some(40);
+        row.index_number = Some(1);
+        let options = ScrapeOptions::default();
+        let mut session = ScrapeSession {
+            item_type: "Season",
+            media_type: MediaType::Season,
+            ..artwork_session(&pool, &row, &options, Path::new("."))
+        };
+        for (tmdb, matches) in [("42", true), ("43", false)] {
+            let series = SeriesLookup::new(&pool, row.id);
+            let parent = emby_db::repo::items::SeriesHierarchy {
+                provider_ids: json!({"Tmdb": tmdb, "Tvdb": "12"}),
+                parent_index_number: None,
+                index_number: Some(1),
+            };
+            assert!(
+                series
+                    .row
+                    .set(Some(SeriesContext::try_from(parent)?))
+                    .is_ok()
+            );
+            assert_eq!(session.sync_series_snapshot(&series), matches);
+            assert_eq!(
+                session.observed_identity.parent_provider_ids,
+                Some(vec![
+                    ("tmdb".into(), "42".into()),
+                    ("tvdb".into(), "12".into())
+                ])
+            );
+        }
+        assert!(session.stale_snapshot.load(Ordering::Relaxed));
+        assert_eq!(session.stale_outcome(), ScrapeOutcome::SkippedLocked);
+        session.catalog_written.store(true, Ordering::Relaxed);
+        assert_eq!(session.stale_outcome(), ScrapeOutcome::LockedAfterChange);
+        assert!(session.stale_outcome().catalog_changed());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_season_nfo_cannot_override_a_qualified_bangumi_binding() {
+        let mut row = sample_row("Season");
+        row.provider_ids = json!({"Bangumi": "400602:1"});
+        let nfo = MetadataResult {
+            title: Some("Local title".into()),
+            provider_ids: HashMap::from([("bangumi".into(), "400602".into())]),
+            ..Default::default()
+        };
+        let mut identity = IdentityResolution::new(
+            &row.provider_ids,
+            Some(&nfo),
+            None,
+            "Season",
+            &ScrapeOptions::default(),
+        );
+        assert!(!identity.replaces_bindings());
+        let lookup = ProviderLookup::Hierarchy {
+            provider: "Bangumi",
+            key: identity.hierarchy["Bangumi"].clone(),
+        };
+        let mut result = MetadataResult {
+            provider_ids: HashMap::from([("Bangumi".into(), "400602".into())]),
+            season_number: Some(1),
+            ..Default::default()
+        };
+        assert!(identity.accept(&lookup, &result));
+        assert!(!identity.replaces_bindings());
+        result.provider_ids =
+            identity.canonicalize_accepted_provider_ids(&lookup, &result.provider_ids);
+        for locked in [false, true] {
+            let mut results = vec![(0, nfo.clone())];
+            drop_conflicting_locked_nfo(&mut results, &row, locked);
+            results.push((1, result.clone()));
+            let merged = merge(&results);
+            assert_eq!(merged.title.as_deref(), Some("Local title"));
+            assert_eq!(merged.provider_ids["Bangumi"], "400602:1");
+        }
     }
 
     #[tokio::test]

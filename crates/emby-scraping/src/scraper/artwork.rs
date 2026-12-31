@@ -8,11 +8,8 @@ pub(super) struct LocalArtwork {
 }
 
 impl ScrapeSession<'_> {
-    pub(super) async fn load_local_artwork(
-        &self,
-        item_id: i64,
-        expected_version_path: Option<&str>,
-    ) -> anyhow::Result<LocalArtwork> {
+    pub(super) async fn load_local_artwork(&self) -> anyhow::Result<LocalArtwork> {
+        let item_id = self.item_id;
         let (mut tags, mut backdrops) = existing_image_tags(self.pool, item_id).await?;
         if self.row.is_locked() || row_has_locked_field(self.row, "Images") {
             return Ok(LocalArtwork {
@@ -24,8 +21,8 @@ impl ScrapeSession<'_> {
         let changed = apply_local_images(
             self.pool,
             item_id,
-            self.observed_identity.entity_id,
-            expected_version_path,
+            &self.observed_identity,
+            self.expected_version_path,
             self.media_type,
             self.media_path,
             self.local_image_paths,
@@ -45,7 +42,7 @@ impl ScrapeSession<'_> {
     }
 
     pub(super) async fn images_only(
-        &self,
+        &mut self,
         providers: &[&ScrapeSource<'_>],
     ) -> anyhow::Result<ScrapeOutcome> {
         let mut provider_ids = provider_ids_json_to_map(&self.row.provider_ids);
@@ -63,7 +60,11 @@ impl ScrapeSession<'_> {
             .preferred_image_language
             .as_deref()
             .unwrap_or(self.lang);
-        let result = refresh_artwork(self, self.row, providers, language, &merged).await?;
+        let row = self.row;
+        let result = refresh_artwork(self, row, providers, language, &merged).await?;
+        if self.stale_snapshot.load(Ordering::Relaxed) {
+            return Ok(self.stale_outcome());
+        }
         if !result.changed && !result.dispatch {
             return Ok(ScrapeOutcome::NoMatch);
         }
@@ -83,9 +84,7 @@ impl ScrapeSession<'_> {
         // newly found file to another work. Local artwork can still be stored
         // against its provisional entity, while existing metadata & artwork
         // remain untouched even during forced refreshes.
-        let artwork = self
-            .load_local_artwork(self.item_id, self.row.path.as_deref())
-            .await?;
+        let artwork = self.load_local_artwork().await?;
         // Successfully importing a poster says nothing about a failed lookup.
         if let Some(error) = last_provider_error {
             return Err(error);
@@ -255,7 +254,7 @@ pub(super) fn artwork_is_locked(row: &MediaItemRow, merged: &MetadataResult) -> 
 }
 
 pub(super) async fn refresh_artwork(
-    session: &ScrapeSession<'_>,
+    session: &mut ScrapeSession<'_>,
     existing_row: &MediaItemRow,
     image_providers: &[&ScrapeSource<'_>],
     image_lang: &str,
@@ -278,9 +277,7 @@ pub(super) async fn refresh_artwork(
     let local = if options.replace_images {
         LocalArtwork::default()
     } else {
-        session
-            .load_local_artwork(item_id, existing_row.path.as_deref())
-            .await?
+        session.load_local_artwork().await?
     };
     // Already committed slots do not enter the download plan again. Complete
     // missing local copies on a retry, without replacing the user's files.
@@ -337,17 +334,16 @@ pub(super) async fn refresh_artwork(
         {
             continue;
         }
-        let Some(ext_id) = image_external_id(&series, media_type, src.name, artwork_merged).await?
-        else {
-            continue;
-        };
-        if series_lookup_drifted(&series, &session.observed_identity) {
-            session.stale_snapshot.store(true, Ordering::Relaxed);
+        let ext_id = image_external_id(&series, media_type, src.name, artwork_merged).await?;
+        if !session.sync_series_snapshot(&series) {
             return Ok(ArtworkResult {
                 changed: result.changed,
                 dispatch: false,
             });
         }
+        let Some(ext_id) = ext_id else {
+            continue;
+        };
         let images = match src.provider.get_images(&ext_id, media_type).await {
             Ok(images) => images,
             Err(error) if error.is_cancelled() => return Err(error.into()),
@@ -363,34 +359,8 @@ pub(super) async fn refresh_artwork(
         artwork.fill(session, &images, image_lang).await?;
     }
 
-    if series_lookup_drifted(&series, &session.observed_identity) {
-        session.stale_snapshot.store(true, Ordering::Relaxed);
-        return Ok(ArtworkResult {
-            changed: result.changed,
-            dispatch: false,
-        });
-    }
     result.changed |= artwork.commit(session).await?;
     Ok(result)
-}
-
-fn series_lookup_drifted(series: &SeriesLookup<'_>, expected: &ObservedScrapeIdentity) -> bool {
-    let Some(loaded) = series.loaded() else {
-        return false;
-    };
-    match (loaded, &expected.parent_provider_ids) {
-        (Some(ctx), Some(expected_parent)) => {
-            ctx.normalized_provider_ids != *expected_parent
-                || ctx.parent_index_number != expected.parent_index_number
-                || ctx.index_number != expected.index_number
-        }
-        (Some(ctx), None) => {
-            ctx.parent_index_number != expected.parent_index_number
-                || ctx.index_number != expected.index_number
-        }
-        (None, Some(_)) => true,
-        (None, None) => false,
-    }
 }
 
 pub(super) struct ArtworkRefresh<'a> {
@@ -459,7 +429,7 @@ impl<'a> ArtworkDownload<'a> {
 impl ArtworkRefresh<'_> {
     async fn fill_posterizarr(
         &mut self,
-        session: &ScrapeSession<'_>,
+        session: &mut ScrapeSession<'_>,
         series: &SeriesLookup<'_>,
         fetcher: &PosterizarrImageFetcher,
         merged: &MetadataResult,
@@ -473,8 +443,7 @@ impl ArtworkRefresh<'_> {
             return Ok(false);
         }
         let ids = asset_ids(series, session.media_type, merged).await?;
-        if series_lookup_drifted(series, &session.observed_identity) {
-            session.stale_snapshot.store(true, Ordering::Relaxed);
+        if !session.sync_series_snapshot(series) {
             return Ok(false);
         }
         if ids.tmdb.is_none() && ids.tvdb.is_none() {

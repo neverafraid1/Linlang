@@ -43,6 +43,29 @@ pub(crate) fn is_unique_binding(item_type: &str, provider: &str, external_id: &s
         && !external_id.contains(':'))
 }
 
+/// Older imports can carry opaque direct IDs. Coordinates are always typed,
+/// and a manual identification or confirmation must use valid direct IDs too.
+pub(super) fn validate_provider_bindings(
+    item_type: &str,
+    bindings: &[Identity],
+    require_valid_direct: bool,
+) -> DbResult<()> {
+    for (provider, id) in bindings {
+        if crate::repo::user_data_key::TRUSTED_PROVIDERS.contains(&provider.as_str())
+            && (require_valid_direct || id.contains(':'))
+            && crate::repo::scrape_tracking::normalize_validated_trusted_provider_id_for_type(
+                item_type, provider, id,
+            )
+            .is_none()
+        {
+            return Err(crate::DbError::ValidationError(format!(
+                "Invalid {provider} identifier for {item_type}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn filter_unique_identities(item_type: &str, identities: &[Identity]) -> Vec<Identity> {
     identities
         .iter()
@@ -382,6 +405,12 @@ pub(super) async fn bind_canonical_provider_ids(
     identities: Vec<Identity>,
     replace_existing: bool,
 ) -> DbResult<bool> {
+    // Filtering an ambiguous season hint is never permission to delete an
+    // existing qualified binding. An explicitly empty replacement still clears.
+    let replace_existing = replace_existing
+        && identities
+            .iter()
+            .all(|(provider, id)| is_unique_binding(item_type, provider, id));
     let identities: Vec<_> = identities
         .into_iter()
         .filter(|(provider, external_id)| is_unique_binding(item_type, provider, external_id))

@@ -8,6 +8,10 @@ use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use emby_db::PgPool;
 use emby_db::models::{EntityScrapeState, ScrapeQueueItem};
+use emby_db::repo::scrape_tracking::{
+    ObservedScrapeIdentity, QueueSettlement, ScrapeResult, SettlementOutcome,
+    TransferredScrapeQueue,
+};
 use emby_db::repo::{images, items, libraries, scrape_tracking as tracking, users};
 use emby_metadata::error::{MetadataError, ProviderResult};
 use emby_metadata::provider::{
@@ -25,7 +29,7 @@ use uuid::Uuid;
 
 use crate::common::{
     TestApp, empty_media_insert, insert_test_library, insert_test_series_and_episodes, test_pool,
-    test_pool_with_size, unique_tmdb_id,
+    test_pool_with_size, unique_tmdb_id, wait_for_blocked_query,
 };
 
 async fn history(pool: &PgPool, item_id: i64) -> Result<EntityScrapeState> {
@@ -325,7 +329,7 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
         read_local_metadata: true,
         ..Default::default()
     };
-    let request = ScrapeRequest {
+    let request = || ScrapeRequest {
         item_id: job.item_id,
         name: &job.name,
         year: None,
@@ -338,17 +342,43 @@ async fn verify_queued_sidecar_after_rescan(app: &TestApp, lib: i64) -> Result<(
         proxy_url: None,
         options: &opts,
     };
-    let result = app
-        .state
-        .scraping()
-        .run(request, ScrapeMode::Queued, None)
-        .await?;
+    let service = app.state.scraping();
+    let result = service.run(request(), ScrapeMode::Queued, None).await?;
     assert!(matches!(result, Some(ScrapeOutcome::Updated { .. })));
     let saved = items::get_by_id(pool, job.item_id)
         .await?
         .context("movie")?;
     assert_eq!(saved.overview.as_deref(), Some("current plot"));
     assert!(!tracking::scrape_queue_item_due(pool, job.item_id).await?);
+
+    // A regular file cannot contain this NFO. Stage a field lock change
+    // invisible to intake, then commit it while the read error is settling.
+    job.nfo_path = Some(latest.join("child.nfo").to_string_lossy().into_owned());
+    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&job)).await?;
+    let mut gate = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar(
+        r#"UPDATE media_entities SET locked_fields = '["Name"]'::jsonb
+           WHERE id = $1 RETURNING pg_backend_pid()"#,
+    )
+    .bind(saved.entity_id)
+    .fetch_one(&mut *gate)
+    .await?;
+    let (scraped, edited) = tokio::join!(
+        service.run(request(), ScrapeMode::Queued, None),
+        async move {
+            wait_for_blocked_query(&mut gate, blocker).await?;
+            gate.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        }
+    );
+    edited?;
+    assert_eq!(scraped?, Some(ScrapeOutcome::SkippedLocked));
+    assert_eq!(
+        history(pool, job.item_id).await?.status.as_deref(),
+        Some("ok")
+    );
+    assert!(tracking::scrape_queue_item_due(pool, job.item_id).await?);
+    tracking::complete_scrape_queue_item(pool, job.item_id).await?;
     Ok(())
 }
 
@@ -564,42 +594,44 @@ async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> 
         priority: 1,
         provider: &OfflineProvider::Poster(poster.url),
     }];
-    // Missing Primary forces the first scrape. The retry sees a complete
-    // catalog, which must not be mistaken for a completed sidecar export.
+    // Missing Primary forces the first scrape. Only artwork copy failure
+    // occurs before the metadata commit and remains a failed job.
     let mut options = ScrapeOptions::from_library_options(&opts, "Movie");
     options.reuse_existing_canonical = true;
     options.outbound_policy = emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests;
     let service = app.state.scraping();
-    let run = || {
-        service.run(
-            ScrapeRequest {
-                item_id: id,
-                name: "Film",
-                year: None,
-                item_type: "Movie",
-                sources: &sources,
-                media_path: Some(&media),
-                nfo_path: None,
-                image_paths: &[],
-                language: "en",
-                proxy_url: None,
-                options: &options,
-            },
-            ScrapeMode::Queued,
-            None,
-        )
+    let request = || ScrapeRequest {
+        item_id: id,
+        name: "Film",
+        year: None,
+        item_type: "Movie",
+        sources: &sources,
+        media_path: Some(&media),
+        nfo_path: None,
+        image_paths: &[],
+        language: "en",
+        proxy_url: None,
+        options: &options,
     };
-    assert!(run().await.is_err());
-    assert_eq!(poster.requests.load(Ordering::Relaxed), 1);
+    let run = || service.run(request(), ScrapeMode::Queued, None);
+    let result = run().await;
     let state = history(pool, id).await?;
-    assert_eq!(state.status.as_deref(), Some("failed"));
-    let error = state.error.context("sidecar write error")?;
-    assert!(
-        error.contains(if save_nfo { "NFO" } else { "artwork" }),
-        "{error}"
-    );
+    if save_nfo {
+        assert!(matches!(result?, Some(ScrapeOutcome::Updated { .. })));
+        assert_eq!(state.status.as_deref(), Some("ok"));
+        assert!(state.error.is_none());
+        assert!(tracking::queue_row_snapshot(pool, id).await?.is_none());
+    } else {
+        assert!(result.is_err());
+        assert_eq!(state.status.as_deref(), Some("failed"));
+        let error = state.error.context("artwork write error")?;
+        assert!(error.contains("artwork"), "{error}");
+        if mount.is_some() {
+            assert!(error.contains("os error 28"), "{error}");
+        }
+    }
+    assert_eq!(poster.requests.load(Ordering::Relaxed), 1);
     if mount.is_some() {
-        assert!(error.contains("os error 28"), "{error}");
         fs::remove_file(filler).await?;
     } else {
         assert_eq!(fs::read(&dir).await?, b"blocked");
@@ -607,7 +639,10 @@ async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> 
         fs::rename(dir.with_extension("saved"), &dir).await?;
     }
     assert!(state.next_retry_at.is_none());
-    assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 1, 0));
+    assert_eq!(
+        tracking::scrape_counts(pool, Some(lib)).await?,
+        (0, i64::from(!save_nfo), 0)
+    );
     assert!(run().await?.is_none());
     assert_eq!(fs::read_to_string(dir.join("Film.nfo")).await?, original);
     assert_eq!(fs::read(&media).await?, b"original video");
@@ -627,8 +662,28 @@ async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> 
         .error_for_status()?
         .json()
         .await?;
-    assert_eq!(retry["EnqueuedCount"], 1);
-    assert!(run().await?.is_some());
+    if save_nfo {
+        // A post-commit NFO export is not a failed metadata job. Only an
+        // explicit refresh should run again once the directory is writable.
+        assert_eq!(retry["EnqueuedCount"], 0);
+        assert!(run().await?.is_none());
+        let manual = ScrapeOptions {
+            reuse_existing_canonical: false,
+            ..options.clone()
+        };
+        service
+            .manual(
+                ScrapeRequest {
+                    options: &manual,
+                    ..request()
+                },
+                None,
+            )
+            .await?;
+    } else {
+        assert_eq!(retry["EnqueuedCount"], 1);
+        assert!(run().await?.is_some());
+    }
     assert!(run().await?.is_none());
     let state = history(pool, id).await?;
     assert_eq!(state.status.as_deref(), Some("ok"));
@@ -911,6 +966,369 @@ async fn scrape_queue_retains_paths_and_retry_budget_until_expiry_or_completion(
     assert!(tracking::scrape_target(&reopened, id).await?.is_none());
     assert!(item_library_options(&reopened, id).await?.is_none());
     assert_eq!(tracking::scrape_counts(&pool, Some(lib)).await?, (0, 0, 0));
+    let library = insert_test_library(&pool, &Uuid::new_v4().to_string(), "mixed").await;
+    verify_superseded_success(&pool, library).await?;
+    verify_competing_sibling(&pool, library).await?;
+    for coalesced in [false, true] {
+        verify_synthetic_transfer(&pool, library, coalesced).await?;
+    }
+    libraries::delete(&pool, library).await?;
+    Ok(())
+}
+
+async fn observe(pool: &PgPool, version: i64) -> Result<ObservedScrapeIdentity> {
+    let row = items::get_by_id(pool, version)
+        .await?
+        .context("observe version")?;
+    Ok(ObservedScrapeIdentity::from_row(&row)?)
+}
+
+// Force the newer settlement to hold the entity lock while it waits for
+// the queue row. Release it only once the old success is blocked behind it.
+async fn race_settlements(
+    pool: &PgPool,
+    observed: &ObservedScrapeIdentity,
+    newer_result: ScrapeResult<'_>,
+) -> Result<()> {
+    let version = observed.version_id;
+    let snapshot = tracking::queue_row_snapshot(pool, version)
+        .await?
+        .context("pending row")?;
+    let newer = QueueSettlement::Queued(Some(snapshot.clone()));
+    let older = QueueSettlement::Manual(Some(snapshot));
+    let mut gate = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM metadata_scrape_queue WHERE version_id = $1 FOR UPDATE",
+    )
+    .bind(version)
+    .fetch_one(&mut *gate)
+    .await?;
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let release = async move {
+        let (writer, _) = wait_for_blocked_query(&mut gate, blocker).await?;
+        ready
+            .send(())
+            .map_err(|_| anyhow::anyhow!("older settlement stopped"))?;
+        wait_for_blocked_query(&mut gate, writer).await?;
+        gate.rollback().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let stale_success = async {
+        waiting.await?;
+        let outcome = tracking::settle_scrape_attempt(
+            pool,
+            version,
+            ScrapeResult::Ok,
+            Some(observed),
+            &older,
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(outcome)
+    };
+    let (writer, stale, released) = tokio::join!(
+        tracking::settle_scrape_attempt(pool, version, newer_result, Some(observed), &newer),
+        stale_success,
+        release,
+    );
+    released?;
+    assert_eq!(writer?, SettlementOutcome::Settled);
+    assert_eq!(stale?, SettlementOutcome::SkippedStaleOrSuperseded);
+    assert_eq!(
+        tracking::settle_scrape_attempt(pool, version, ScrapeResult::Ok, Some(observed), &newer,)
+            .await?,
+        SettlementOutcome::SkippedStaleOrSuperseded
+    );
+    Ok(())
+}
+
+async fn verify_superseded_success(pool: &PgPool, library: i64) -> Result<()> {
+    let job = movie(pool, library, "Concurrent", false).await?;
+    let id = job.item_id;
+    tracking::enqueue_scrape_queue_items(pool, &[job]).await?;
+    let observed = observe(pool, id).await?;
+    race_settlements(
+        pool,
+        &observed,
+        ScrapeResult::RetryableFailure("new failure"),
+    )
+    .await?;
+    let failed = history(pool, id).await?;
+    assert_eq!(failed.status.as_deref(), Some("failed"));
+    assert_eq!(failed.error.as_deref(), Some("new failure"));
+    assert_eq!(
+        failed.next_retry_at,
+        Some(failed.attempted_at.context("attempt")? + Duration::minutes(5))
+    );
+    assert_eq!(
+        tracking::queue_row_snapshot(pool, id)
+            .await?
+            .context("retry")?
+            .attempts,
+        1
+    );
+
+    race_settlements(pool, &observed, ScrapeResult::NeedsConfirmation("new tie")).await?;
+    assert!(tracking::queue_row_snapshot(pool, id).await?.is_none());
+    let pending = history(pool, id).await?;
+    assert_eq!(pending.status.as_deref(), Some("needs_confirmation"));
+    assert_eq!(pending.error.as_deref(), Some("new tie"));
+    assert!(pending.next_retry_at.is_none());
+
+    let edit = |ids| items::MediaItemUpdate {
+        name: Some("Edited".into()),
+        provider_ids: Some(ids),
+        replace_provider_ids: true,
+        clear_needs_confirmation_on_provider_change: true,
+        ..Default::default()
+    };
+    for invalid in [
+        json!({"Tmdb": "1396:1"}),
+        json!({"Tmdb": "123", "Tvdb": "0"}),
+    ] {
+        assert!(matches!(
+            items::update_metadata(pool, id, &edit(invalid)).await,
+            Err(emby_db::DbError::ValidationError(_))
+        ));
+    }
+    let row = items::get_by_id(pool, id).await?.context("movie")?;
+    assert_eq!(row.name, "Concurrent");
+    assert_eq!(row.provider_ids, json!({}));
+    items::update_metadata(pool, id, &edit(json!({"Custom": "case:Sensitive"}))).await?;
+    assert_eq!(history(pool, id).await?.error, pending.error);
+    items::update_metadata(
+        pool,
+        id,
+        &edit(json!({"Tmdb": unique_tmdb_id().to_string()})),
+    )
+    .await?;
+    assert!(history(pool, id).await?.status.is_none());
+    Ok(())
+}
+
+async fn verify_competing_sibling(pool: &PgPool, library: i64) -> Result<()> {
+    let first = movie(pool, library, "Original", true).await?;
+    let id = first.item_id;
+    let sibling = movie(pool, library, "Sibling", false).await?;
+    items::update_metadata(
+        pool,
+        sibling.item_id,
+        &items::MediaItemUpdate {
+            provider_ids: items::get_provider_ids_for_version(pool, id).await?,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let observed = observe(pool, id).await?;
+    assert_eq!(
+        observe(pool, sibling.item_id).await?.entity_id,
+        observed.entity_id
+    );
+    assert!(tracking::can_catch_up(pool, id).await?);
+    let sibling_id = sibling.item_id;
+    tracking::enqueue_scrape_queue_items(pool, &[sibling]).await?;
+    for queue in [QueueSettlement::CatchUp, QueueSettlement::Manual(None)] {
+        assert_eq!(
+            tracking::settle_scrape_attempt(pool, id, ScrapeResult::Ok, Some(&observed), &queue,)
+                .await?,
+            SettlementOutcome::SkippedStaleOrSuperseded
+        );
+    }
+    assert!(history(pool, id).await?.attempted_at.is_none());
+    assert!(
+        tracking::queue_row_snapshot(pool, sibling_id)
+            .await?
+            .is_some()
+    );
+    Ok(())
+}
+
+async fn synthetic_show(pool: &PgPool, library: i64, ids: Value) -> Result<ScrapeQueueItem> {
+    let mut row = empty_media_insert(Uuid::new_v4().to_string(), "Series", library);
+    row.is_folder = true;
+    row.is_synthetic = true;
+    row.path = Some(format!("/media/{library}/{}", row.name));
+    row.provider_ids = ids;
+    let poster = format!("/media/{library}/{}/poster.jpg", row.name);
+    Ok(ScrapeQueueItem {
+        item_id: items::insert(pool, &row).await?,
+        library_id: library,
+        item_type: row.item_type,
+        name: row.name,
+        observed_version_path: row.path.clone(),
+        media_path: row.path,
+        image_paths: vec![poster.clone()],
+        replace_local_image_paths: vec![poster],
+        ..Default::default()
+    })
+}
+
+async fn verify_synthetic_transfer(pool: &PgPool, library: i64, coalesced: bool) -> Result<()> {
+    let ids = json!({"Tmdb": unique_tmdb_id().to_string()});
+    let source = synthetic_show(pool, library, json!({})).await?;
+    let target = synthetic_show(pool, library, ids.clone()).await?;
+    let (from, to) = (source.item_id, target.item_id);
+    tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&source)).await?;
+    let original = tracking::queue_row_snapshot(pool, from)
+        .await?
+        .context("source")?;
+    let mut owned = QueueSettlement::Queued(Some(original));
+    let observed = observe(pool, from).await?;
+    // The target's independent watcher can enqueue during the source lookup.
+    if coalesced {
+        tracking::enqueue_scrape_queue_items(pool, std::slice::from_ref(&target)).await?;
+    }
+    let bound = items::MediaItemUpdate {
+        provider_ids: Some(ids),
+        ..Default::default()
+    }
+    .bind_scraped_if_unchanged(pool, &observed, false)
+    .await?
+    .context("bind source")?;
+    assert_eq!(bound.write.version_id, to);
+    let transfer = if coalesced {
+        TransferredScrapeQueue::CoalescedIntoExisting { from, to }
+    } else {
+        TransferredScrapeQueue::MovedUncontested { from, to }
+    };
+    assert_eq!(bound.transferred_queue, transfer);
+    owned.apply_transfer(bound.transferred_queue);
+    assert!(tracking::queue_row_snapshot(pool, from).await?.is_none());
+    let live = tracking::queue_row_snapshot(pool, to)
+        .await?
+        .context("transferred row")?;
+    assert!(
+        live.replace_local_image_paths
+            .contains(&source.image_paths[0])
+    );
+    let settled = tracking::settle_scrape_attempt(
+        pool,
+        to,
+        ScrapeResult::Ok,
+        Some(&bound.post_bind_snapshot),
+        &owned,
+    )
+    .await?;
+    if coalesced {
+        assert!(
+            live.replace_local_image_paths
+                .contains(&target.image_paths[0])
+        );
+        assert_eq!(settled, SettlementOutcome::SkippedStaleOrSuperseded);
+        assert_eq!(tracking::queue_row_snapshot(pool, to).await?, Some(live));
+        assert!(history(pool, to).await?.attempted_at.is_none());
+    } else {
+        assert_eq!(settled, SettlementOutcome::Settled);
+        assert!(tracking::queue_row_snapshot(pool, to).await?.is_none());
+        assert_eq!(history(pool, to).await?.status.as_deref(), Some("ok"));
+    }
+    Ok(())
+}
+
+async fn verify_identification_keeps_watcher(app: &TestApp) -> Result<()> {
+    let pool = &app.state.db;
+    let library = insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+    let tmdb = unique_tmdb_id().to_string();
+    let source = synthetic_show(pool, library, json!({})).await?;
+    let mut target = synthetic_show(pool, library, json!({"Tmdb": tmdb})).await?;
+    target.nfo_path = Some(format!("/media/{library}/{}/tvshow.nfo", target.name));
+    let id = target.item_id;
+    tracking::enqueue_scrape_queue_items(pool, &[target]).await?;
+    let watcher = tracking::queue_row_snapshot(pool, id)
+        .await?
+        .context("watcher job")?;
+    let service = app.state.scraping();
+    let identification = service
+        .identify(source.item_id, &json!({}), [("Tmdb", tmdb)].into(), false)
+        .await?
+        .context("identified source")?;
+    assert!(items::get_by_id(pool, source.item_id).await?.is_none());
+    identification.complete(&service).await?;
+    assert_eq!(tracking::queue_row_snapshot(pool, id).await?, Some(watcher));
+    assert!(tracking::scrape_queue_item_due(pool, id).await?);
+    libraries::delete(pool, library).await?;
+    Ok(())
+}
+
+async fn verify_season_identity(app: &TestApp) -> Result<()> {
+    let pool = &app.state.db;
+    let library = insert_test_library(pool, &Uuid::new_v4().to_string(), "tvshows").await;
+    let series = synthetic_show(pool, library, json!({"Bangumi": "400602"})).await?;
+    let mut season = empty_media_insert("Season 1".into(), "Season", library);
+    season.is_synthetic = true;
+    season.is_folder = true;
+    season.parent_id = Some(series.item_id);
+    season.series_id = Some(series.item_id);
+    season.index_number = Some(1);
+    season.provider_ids = json!({"Bangumi": "400602:1"});
+    let version = items::insert(pool, &season).await?;
+    let observed = observe(pool, version).await?;
+    let bound = items::MediaItemUpdate {
+        provider_ids: Some(json!({"Bangumi": "400602"})),
+        replace_provider_ids: true,
+        ..Default::default()
+    }
+    .bind_scraped_if_unchanged(pool, &observed, false)
+    .await?
+    .context("season")?;
+    assert_eq!(
+        items::get_provider_ids_for_version(pool, version).await?,
+        Some(season.provider_ids)
+    );
+    let prior = bound.post_bind_snapshot;
+    assert_eq!(
+        prior.parent_provider_ids,
+        Some(vec![("bangumi".into(), "400602".into())])
+    );
+    items::update_metadata(
+        pool,
+        series.item_id,
+        &items::MediaItemUpdate {
+            provider_ids: Some(json!({"Bangumi": "500001"})),
+            replace_provider_ids: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let staged = images::StagedImage {
+        reused_blob: false,
+        image_type: "Primary".into(),
+        image_index: 0,
+        path: format!("/media/{library}/stale-poster.jpg"),
+        tag: "stale".into(),
+        width: None,
+        height: None,
+        size: Some(42),
+        format: "jpg".into(),
+    };
+    let unchanged_child_ids = items::get_provider_ids_for_version(pool, version)
+        .await?
+        .context("season IDs")?;
+    assert!(
+        !images::publish_scraped_image(
+            pool,
+            "Entity",
+            prior.entity_id,
+            Some(0),
+            &staged,
+            &unchanged_child_ids,
+            Some(&prior),
+            false,
+        )
+        .await?
+    );
+    assert_eq!(
+        tracking::settle_scrape_attempt(
+            pool,
+            version,
+            ScrapeResult::RetryableFailure("early read failed"),
+            Some(&prior),
+            &QueueSettlement::Manual(None),
+        )
+        .await?,
+        SettlementOutcome::SkippedStaleOrSuperseded
+    );
+    assert!(history(pool, version).await?.attempted_at.is_none());
+    libraries::delete(pool, library).await?;
     Ok(())
 }
 
@@ -1316,6 +1734,8 @@ async fn scrape_apply_bypasses_a_deferred_job_and_acknowledges_it() -> Result<()
         .context("identified movie")?;
     assert_eq!(row.provider_ids["Tmdb"], tmdb);
     assert_eq!(tracking::scrape_counts(pool, Some(lib)).await?, (0, 0, 1));
+    verify_identification_keeps_watcher(&app).await?;
+    verify_season_identity(&app).await?;
     libraries::delete(pool, lib).await?;
     users::delete(pool, admin).await?;
     Ok(())

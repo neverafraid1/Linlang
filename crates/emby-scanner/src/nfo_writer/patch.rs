@@ -174,18 +174,32 @@ fn is_managed_uniqueid_element(xml: &str) -> bool {
     }
 }
 
-fn patch(
-    original: Document<'_>,
-    generated: &str,
+fn field_locked_with_aliases(locks: &[String], name: &str) -> bool {
+    if field_locked(locks, name) {
+        return true;
+    }
+    match name {
+        "plot" => field_locked(locks, "outline") || field_locked(locks, "description"),
+        "premiered" => field_locked(locks, "aired") || field_locked(locks, "releasedate"),
+        "mpaa" => field_locked(locks, "contentrating") || field_locked(locks, "certification"),
+        "credits" => field_locked(locks, "writer"),
+        _ => false,
+    }
+}
+
+type GeneratedFields<'a> = (
+    BTreeMap<String, VecDeque<&'a str>>,
+    Vec<(NfoActor, &'a str)>,
+);
+
+fn collect_generated_fields<'a>(
+    generated: &'a str,
     locks: &[String],
-    actor: bool,
-    identity_changed: bool,
-    actor_names: &HashMap<String, usize>,
-) -> Option<String> {
-    let mut fields = BTreeMap::<String, VecDeque<&str>>::new();
+) -> Option<GeneratedFields<'a>> {
+    let mut fields = BTreeMap::<String, VecDeque<&'a str>>::new();
     let mut actors = Vec::new();
     for item in Document::parse(generated)?.children {
-        if field_locked(locks, &item.name) {
+        if field_locked_with_aliases(locks, &item.name) {
             continue;
         }
         if item.name == "actor" {
@@ -196,6 +210,35 @@ fn patch(
             fields.entry(item.name).or_default().push_back(item.xml);
         }
     }
+    Some((fields, actors))
+}
+
+fn replace_or_remove_from_queue(
+    out: &mut String,
+    fields: &mut BTreeMap<String, VecDeque<&str>>,
+    key: &str,
+    original_xml: &str,
+    after: &str,
+) -> bool {
+    let Some(values) = fields.get_mut(key) else {
+        return false;
+    };
+    match values.pop_front() {
+        Some(replacement) => replace_field(out, original_xml, Some(replacement)),
+        None => remove_element(out, original_xml, after),
+    }
+    true
+}
+
+fn patch(
+    original: Document<'_>,
+    generated: &str,
+    locks: &[String],
+    actor: bool,
+    identity_changed: bool,
+    actor_names: &HashMap<String, usize>,
+) -> Option<String> {
+    let (mut fields, mut actors) = collect_generated_fields(generated, locks)?;
 
     let replace_provider_ids = !actor
         && !field_locked(locks, "providerids")
@@ -207,6 +250,8 @@ fn patch(
     }
     let replace_actors =
         !actor && !field_locked(locks, "actor") && (!actors.is_empty() || identity_changed);
+    let replace_writers =
+        !actor && !field_locked_with_aliases(locks, "credits") && fields.contains_key("credits");
 
     let mut out = String::with_capacity(original.xml.len());
     let mut cursor = 0;
@@ -224,17 +269,15 @@ fn patch(
             && is_managed_uniqueid_element(item.xml)
         {
             remove_element(&mut out, item.xml, after);
+        } else if item.name == "writer" && replace_writers {
+            replace_or_remove_from_queue(&mut out, &mut fields, "credits", item.xml, after);
         } else if item.name == "set"
             || (actor && (item.name == "thumb" || PROVIDERS.iter().any(|p| p.tag == item.name)))
         {
             fields.remove(&item.name);
             out.push_str(item.xml);
-        } else if let Some(values) = fields.get_mut(&item.name) {
-            match values.pop_front() {
-                Some(replacement) => replace_field(&mut out, item.xml, Some(replacement)),
-                None => remove_element(&mut out, item.xml, after),
-            }
-        } else {
+        } else if !replace_or_remove_from_queue(&mut out, &mut fields, &item.name, item.xml, after)
+        {
             out.push_str(item.xml);
         }
     }
@@ -508,5 +551,39 @@ mod tests {
             assert!(locked_patched.contains(r#"<uniqueid type="imdb">tt0468569</uniqueid>"#));
             assert!(!locked_patched.contains("27205"));
         }
+    }
+
+    #[test]
+    fn patch_respects_alias_locks_and_replaces_writer_with_credits() {
+        let existing = r#"<movie>
+  <lockedfields>outline|certification|releasedate|writer</lockedfields>
+  <outline>Locked Outline</outline>
+  <certification>US:PG</certification>
+  <releasedate>2019-01-01</releasedate>
+  <writer>Locked Writer</writer>
+</movie>"#;
+        let generated = r#"<movie>
+  <plot>New Plot</plot>
+  <mpaa>R</mpaa>
+  <premiered>2024-01-01</premiered>
+  <credits>New Writer</credits>
+</movie>"#;
+        let locked = apply(existing, generated).expect("locked patch succeeds");
+        assert!(!locked.contains("<plot>New Plot</plot>"));
+        assert!(!locked.contains("<mpaa>R</mpaa>"));
+        assert!(!locked.contains("<premiered>2024-01-01</premiered>"));
+        assert!(!locked.contains("<credits>New Writer</credits>"));
+        assert!(locked.contains("<writer>Locked Writer</writer>"));
+
+        let unlocked_existing = r#"<movie>
+  <writer>Writer A</writer>
+  <writer>Writer B</writer>
+  <credits>Writer C</credits>
+</movie>"#;
+        let unlocked_generated = "<movie><credits>Final Writer</credits></movie>";
+        let patched = apply(unlocked_existing, unlocked_generated).expect("writer patch succeeds");
+        let parsed = parse_str(&patched).unwrap();
+        assert_eq!(parsed.writers, vec!["Final Writer"]);
+        assert!(!patched.contains("<writer>"));
     }
 }

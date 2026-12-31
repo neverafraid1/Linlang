@@ -250,6 +250,10 @@ pub struct IndexingState {
     /// libraries or their realtime/auto-refresh options change.
     pub library_watchers_notify: Arc<Notify>,
 
+    /// Dedicated invalidation signal for cached physical library roots in the
+    /// CloudDrive2 bridge (never competes with `library_watchers_notify`).
+    cloud_roots_tx: watch::Sender<u64>,
+
     /// Wakes the metadata scrape resume worker when new durable scrape rows
     /// are enqueued or deferred so an empty queue incurs zero idle wakeups.
     pub scrape_queue_notify: Arc<Notify>,
@@ -345,6 +349,7 @@ impl ServiceFactory {
         let (ws_broadcast_tx, _) = broadcast::channel(256);
         let (ws_admin_broadcast_tx, _) = broadcast::channel(256);
         let (log_broadcast_tx, _) = broadcast::channel(LOG_BROADCAST_CAPACITY);
+        let (cloud_roots_tx, _cloud_roots_rx) = watch::channel(0_u64);
         let defaults = EnhancementConfig::default();
         let runtime_config = Arc::new(RuntimeConfigStore::default());
         let auth_cache_epoch = Arc::new(AtomicU64::new(0));
@@ -387,6 +392,7 @@ impl ServiceFactory {
                 pending_tv_orphan_prunes: Arc::new(DashMap::new()),
                 fs_event_tx,
                 library_watchers_notify: Arc::new(Notify::new()),
+                cloud_roots_tx,
                 scrape_queue_notify: Arc::new(Notify::new()),
             },
             jobs: JobRuntime::default(),

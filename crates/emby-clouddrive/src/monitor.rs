@@ -20,8 +20,32 @@ use crate::{
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const DEFAULT_STABLE_CONNECTION_DURATION: Duration = Duration::from_secs(30);
+const MAX_MONITOR_JWT_REFRESHES_PER_CYCLE: u8 = 1;
+const MAX_MOUNT_LOOKUP_RETRIES: u8 = 3;
+const MAX_PENDING_MOUNT_RETRY_CHANGES: usize = 64;
 const MAX_RECENT_ENTRIES: usize = 20;
 const MAX_RECENT_ENTRY_BYTES: usize = 512;
+
+/// Push-stream reconnect policy: retry generic transient errors AND server-sent
+/// `GrpcStatus::Cancelled` (e.g. CloudDrive2 server restart), while keeping
+/// `GrpcStatus::Cancelled` outside generic unary retry whitelists. Local
+/// shutdown or config reload cancels `monitor_snapshot` via `select!` directly.
+fn is_transient_push_error(error: &GrpcWebError) -> bool {
+    error.is_transient()
+        || matches!(
+            error,
+            GrpcWebError::Grpc {
+                status: GrpcStatus::Cancelled,
+                ..
+            }
+        )
+}
+
+struct PendingMountRetry {
+    change: FileSystemChange,
+    attempts: u8,
+    retry_at: tokio::time::Instant,
+}
 
 fn truncate_recent_entry(entry: &str) -> String {
     if entry.len() <= MAX_RECENT_ENTRY_BYTES {
@@ -77,6 +101,7 @@ struct MonitorState {
     connected: bool,
     changes_received: i64,
     paths_reported: i64,
+    dropped_changes: u64,
     last_change_utc: Option<String>,
     last_error: Option<String>,
     recent: VecDeque<String>,
@@ -101,6 +126,7 @@ pub struct FileSystemChangeMonitor {
     initial_backoff: Duration,
     max_backoff: Duration,
     stable_connection_duration: Duration,
+    mount_retry_delay: Duration,
 }
 
 impl Default for FileSystemChangeMonitor {
@@ -116,7 +142,27 @@ impl FileSystemChangeMonitor {
             initial_backoff,
             max_backoff,
             stable_connection_duration: DEFAULT_STABLE_CONNECTION_DURATION,
+            mount_retry_delay: crate::client::MOUNT_FAILURE_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    fn with_mount_retry_delay(mut self, delay: Duration) -> Self {
+        self.mount_retry_delay = delay;
+        self
+    }
+
+    #[cfg(test)]
+    fn dropped_changes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dropped_changes
+    }
+
+    fn record_dropped_changes(&self, count: usize) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dropped_changes = guard.dropped_changes.saturating_add(count as u64);
     }
 
     pub fn status(&self) -> ChangeMonitorStatusDto {
@@ -203,7 +249,7 @@ impl FileSystemChangeMonitor {
             return;
         }
         let mut delay = self.initial_backoff;
-        let mut refreshed = false;
+        let mut jwt_refreshes_remaining = MAX_MONITOR_JWT_REFRESHES_PER_CYCLE;
         loop {
             self.set_connecting();
             let client = match &snapshot.client {
@@ -215,9 +261,9 @@ impl FileSystemChangeMonitor {
             };
             client.mark_mount_cache_stale().await;
             let result = self
-                .monitor_stream(client, tx, &mut delay, &mut refreshed)
+                .monitor_stream(client, tx, &mut delay, &mut jwt_refreshes_remaining)
                 .await;
-            let retry = result.as_ref().err().is_none_or(GrpcWebError::is_transient);
+            let retry = result.as_ref().err().is_none_or(is_transient_push_error);
             if let Err(error) = &result {
                 warn!(%error, retry, url = %cfg.redacted_url(), "CloudDrive2 push stream failed");
             }
@@ -235,61 +281,200 @@ impl FileSystemChangeMonitor {
         client: &CloudDriveClient,
         tx: &mpsc::Sender<CloudFsChange>,
         delay: &mut Duration,
-        refreshed: &mut bool,
+        jwt_refreshes_remaining: &mut u8,
     ) -> Result<(), GrpcWebError> {
-        let (mut stream, used_token) = client.open_push_stream().await?;
+        let (mut stream, used_token, open_refreshes) = client
+            .open_push_stream_with_budget(*jwt_refreshes_remaining)
+            .await?;
+        *jwt_refreshes_remaining = jwt_refreshes_remaining.saturating_sub(open_refreshes);
         self.set_connected();
         if let Err(error) = client.get_mount_points_cached().await {
             debug!(%error, "Initial mount refresh after CloudDrive2 push connect failed");
         }
         info!("Connected to CloudDrive2 file-system change stream");
         let connected_at = Instant::now();
+        let mut mount_retries: VecDeque<PendingMountRetry> = VecDeque::new();
         loop {
-            let message = stream.next_message().await;
-            // Headers alone do not establish a usable stream. Keep a bounded
-            // JWT renewal budget across immediate trailer failures.
-            if matches!(message, Ok(Some(_)))
-                || connected_at.elapsed() >= self.stable_connection_duration
-            {
-                *delay = self.initial_backoff;
-                *refreshed = false;
-            }
-            if matches!(
-                message,
-                Err(GrpcWebError::Grpc {
-                    status: GrpcStatus::Unauthenticated,
-                    ..
-                })
-            ) && !*refreshed
-                && client.uses_password_auth()
-            {
-                client.invalidate_jwt_if_matches(&used_token).await;
-                *refreshed = true;
-                return Ok(());
-            }
-            let Some(push_msg) = message? else {
-                return Ok(());
-            };
-            if push_msg.is_file_system_change()
-                && let Some(change) = push_msg.file_system_change
-            {
-                self.handle_change(client, change, tx).await;
+            let next_retry_at = mount_retries.iter().map(|item| item.retry_at).min();
+            tokio::select! {
+                _ = async {
+                    if let Some(deadline) = next_retry_at {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if next_retry_at.is_some() => {
+                    self.drain_due_mount_retries(client, tx, &mut mount_retries).await;
+                }
+                message = stream.next_message() => {
+                    if matches!(message, Ok(Some(_)))
+                        || connected_at.elapsed() >= self.stable_connection_duration
+                    {
+                        *delay = self.initial_backoff;
+                    }
+                    // Only replenish the password-auth JWT renewal budget after
+                    // a genuinely sustained connection so immediate trailer
+                    // rejections (even after a heartbeat/data frame) stay bounded.
+                    if connected_at.elapsed() >= self.stable_connection_duration {
+                        *jwt_refreshes_remaining = MAX_MONITOR_JWT_REFRESHES_PER_CYCLE;
+                    }
+                    if matches!(
+                        message,
+                        Err(GrpcWebError::Grpc {
+                            status: GrpcStatus::Unauthenticated,
+                            ..
+                        })
+                    ) && *jwt_refreshes_remaining > 0
+                        && client.uses_password_auth()
+                    {
+                        client.invalidate_jwt_if_matches(&used_token).await;
+                        *jwt_refreshes_remaining = jwt_refreshes_remaining.saturating_sub(1);
+                        self.drop_pending_mount_retries(&mut mount_retries, "stream_reauth_reconnect");
+                        return Ok(());
+                    }
+                    match message {
+                        Ok(Some(push_msg)) => {
+                            if push_msg.is_file_system_change()
+                                && let Some(change) = push_msg.file_system_change
+                            {
+                                self.handle_change(client, change, 0, tx, &mut mount_retries)
+                                    .await;
+                            }
+                        }
+                        Ok(None) => {
+                            self.drop_pending_mount_retries(&mut mount_retries, "stream_ended");
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.drop_pending_mount_retries(&mut mount_retries, "stream_failed");
+                            return Err(error);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    fn drop_pending_mount_retries(
+        &self,
+        mount_retries: &mut VecDeque<PendingMountRetry>,
+        reason: &'static str,
+    ) {
+        let dropped_count = mount_retries.len();
+        if dropped_count == 0 {
+            return;
+        }
+        mount_retries.clear();
+        self.record_dropped_changes(dropped_count);
+        warn!(
+            dropped_count,
+            reason, "Dropping buffered CloudDrive2 push changes awaiting mount lookup retry"
+        );
+    }
+
+    async fn drain_due_mount_retries(
+        &self,
+        client: &CloudDriveClient,
+        tx: &mpsc::Sender<CloudFsChange>,
+        mount_retries: &mut VecDeque<PendingMountRetry>,
+    ) {
+        let now = tokio::time::Instant::now();
+        let mut due = Vec::new();
+        let mut deferred = VecDeque::with_capacity(mount_retries.len());
+        while let Some(item) = mount_retries.pop_front() {
+            if item.retry_at <= now {
+                due.push(item);
+            } else {
+                deferred.push_back(item);
+            }
+        }
+        *mount_retries = deferred;
+        for item in due {
+            self.handle_change(client, item.change, item.attempts, tx, mount_retries)
+                .await;
+        }
+    }
+
+    fn enqueue_mount_retry(
+        &self,
+        mount_retries: &mut VecDeque<PendingMountRetry>,
+        change: FileSystemChange,
+        kind: CloudFsChangeKind,
+        attempt: u8,
+        error: &GrpcWebError,
+    ) {
+        if !error.is_transient() {
+            self.record_dropped_changes(1);
+            warn!(
+                dropped_count = 1,
+                reason = "permanent_mount_lookup_error",
+                kind = kind.label(),
+                path = %change.path,
+                %error,
+                "Dropping CloudDrive2 push change after permanent mount lookup failure"
+            );
+            return;
+        }
+        let next_attempt = attempt.saturating_add(1);
+        if next_attempt > MAX_MOUNT_LOOKUP_RETRIES {
+            self.record_dropped_changes(1);
+            warn!(
+                dropped_count = 1,
+                reason = "mount_lookup_retries_exhausted",
+                attempts = attempt,
+                kind = kind.label(),
+                path = %change.path,
+                %error,
+                "Dropping CloudDrive2 push change after exhausting bounded mount lookup retries"
+            );
+            return;
+        }
+        if mount_retries.len() >= MAX_PENDING_MOUNT_RETRY_CHANGES
+            && let Some(evicted) = mount_retries.pop_front()
+        {
+            self.record_dropped_changes(1);
+            warn!(
+                dropped_count = 1,
+                reason = "mount_retry_queue_full",
+                queue_capacity = MAX_PENDING_MOUNT_RETRY_CHANGES,
+                kind = CloudFsChangeKind::from_proto(evicted.change.change_type).label(),
+                path = %evicted.change.path,
+                "Evicting oldest CloudDrive2 push change from bounded mount retry queue"
+            );
+        }
+        let retry_delay = self
+            .mount_retry_delay
+            .saturating_mul(u32::from(next_attempt));
+        warn!(
+            attempt = next_attempt,
+            max_attempts = MAX_MOUNT_LOOKUP_RETRIES,
+            kind = kind.label(),
+            path = %change.path,
+            %error,
+            "Transient CloudDrive2 mount lookup failure; scheduling bounded retry for push change"
+        );
+        mount_retries.push_back(PendingMountRetry {
+            change,
+            attempts: next_attempt,
+            retry_at: tokio::time::Instant::now() + retry_delay,
+        });
     }
 
     async fn handle_change(
         &self,
         client: &CloudDriveClient,
         change: FileSystemChange,
+        attempt: u8,
         tx: &mpsc::Sender<CloudFsChange>,
+        mount_retries: &mut VecDeque<PendingMountRetry>,
     ) {
         let kind = CloudFsChangeKind::from_proto(change.change_type);
         let mounts = match client.get_mount_points_cached().await {
             Ok(mounts) => mounts,
             Err(error) => {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.last_error = Some(format!("mount lookup failed: {error}"));
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.last_error = Some(format!("mount lookup failed: {error}"));
+                }
+                self.enqueue_mount_retry(mount_retries, change, kind, attempt, &error);
                 return;
             }
         };
@@ -711,6 +896,225 @@ mod tests {
             None,
             "clearing CloudDriveUrl must clear stale last_error even when EnableLibraryRefresh=true"
         );
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
+    }
+
+    fn raw_trailer_frame(status: i32, message: &str) -> Vec<u8> {
+        let block = format!(
+            "grpc-status:{status}\r\ngrpc-message:{}\r\n",
+            urlencoding::encode(message)
+        );
+        let bytes = block.as_bytes();
+        let mut out = Vec::with_capacity(5 + bytes.len());
+        out.push(crate::grpc_web::TRAILER_FRAME_FLAG);
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    #[tokio::test]
+    async fn monitor_reconnects_on_server_cancelled_push_trailer_while_preserving_mounts() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            local_mount: true,
+            read_only: false,
+            is_mounted: true,
+        }];
+        let server = MockServer::start(state.clone()).await;
+
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let client = Arc::new(CloudDriveClient::new(cfg.clone()).unwrap());
+        let monitor = Arc::new(FileSystemChangeMonitor::new(Duration::ZERO, Duration::ZERO));
+
+        let (_snap_tx, snap_rx) = watch::channel(test_snapshot(cfg, Arc::clone(&client)));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn({
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.run(snap_rx, tx, shut_rx).await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !monitor.status().connected || client.last_known_good_mounts().await.is_none() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert!(client.last_known_good_mounts().await.is_some());
+
+        // Server sends gRPC Cancelled trailer (code 1) on the push stream.
+        {
+            let push_tx = state.push_tx.lock().unwrap().take().unwrap();
+            push_tx
+                .send(raw_trailer_frame(1, "Server shutting down"))
+                .unwrap();
+        }
+
+        // Monitor must reconnect instead of permanently stopping, and last_good mounts stay intact.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while state.push_stream_calls.load(Ordering::SeqCst) < 2 || !monitor.status().connected {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected reconnect after server Cancelled trailer: status={:?}",
+                monitor.status()
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(client.last_known_good_mounts().await.is_some());
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn monitor_bounds_jwt_refresh_budget_across_header_and_immediate_trailer_auth_failures() {
+        let state = MockState::new();
+        state.valid_tokens.lock().unwrap().clear();
+        *state.minted_tokens.lock().unwrap() = vec!["jwt-1".into(), "jwt-2".into(), "jwt-3".into()];
+        let server = MockServer::start(state.clone()).await;
+
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            username: "alice".into(),
+            password: "secret".into(),
+            enable_library_refresh: true,
+            ..Default::default()
+        };
+        let client = Arc::new(CloudDriveClient::new(cfg.clone()).unwrap());
+        // Seed jwt-1 via an initial mount lookup, then force header Unauthenticated once
+        // (consuming the 1-refresh budget inside open_push_stream_with_budget -> mints jwt-2),
+        // followed immediately by a trailer Unauthenticated on that opened stream.
+        let _ = client.get_mount_points_cached().await.unwrap();
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 1);
+        state.push_fail_auth_count.store(1, Ordering::SeqCst);
+        state
+            .push_fail_auth_via_trailer_count
+            .store(100, Ordering::SeqCst);
+
+        let monitor = Arc::new(FileSystemChangeMonitor::new(Duration::ZERO, Duration::ZERO));
+        let (_snap_tx, snap_rx) = watch::channel(test_snapshot(cfg, client));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let (tx, _rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn({
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.run(snap_rx, tx, shut_rx).await;
+            }
+        });
+
+        wait_for_terminal_error(&monitor).await;
+        // Budget is strictly bounded: jwt-1 (initial) + jwt-2 (1 refresh), NEVER jwt-3!
+        assert_eq!(state.get_token_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.push_stream_calls.load(Ordering::SeqCst), 2);
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn monitor_retries_transient_mount_lookup_and_counts_drops_when_exhausted() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            local_mount: true,
+            read_only: false,
+            is_mounted: true,
+        }];
+        // Fail initial connect mount refresh (1) + first handle_change lookup (2), then succeed!
+        state.get_mount_points_fail_count.store(2, Ordering::SeqCst);
+        let server = MockServer::start(state.clone()).await;
+
+        let cfg = CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            enable_library_refresh: true,
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
+            ..Default::default()
+        };
+        let mut client = CloudDriveClient::new(cfg.clone()).unwrap();
+        client.set_mount_failure_backoff_for_test(Duration::ZERO);
+        let client = Arc::new(client);
+        let monitor = Arc::new(
+            FileSystemChangeMonitor::new(Duration::ZERO, Duration::ZERO)
+                .with_mount_retry_delay(Duration::ZERO),
+        );
+
+        let (_snap_tx, snap_rx) = watch::channel(test_snapshot(cfg, Arc::clone(&client)));
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(16);
+
+        let handle = tokio::spawn({
+            let monitor = Arc::clone(&monitor);
+            async move {
+                monitor.run(snap_rx, tx, shut_rx).await;
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !monitor.status().connected || state.get_mount_points_calls.load(Ordering::SeqCst) < 1
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+
+        // Emit a push change while mount lookup is transiently failing -> must retry and deliver!
+        {
+            let push_tx = state.push_tx.lock().unwrap().clone().unwrap();
+            push_tx
+                .send(MockState::encode_fs_change_frame(
+                    FileSystemChangeType::Create,
+                    false,
+                    "/115/Movies/recovered.mkv",
+                    None,
+                ))
+                .unwrap();
+        }
+        let delivered = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delivered.server_paths,
+            vec!["/media/115/Movies/recovered.mkv"]
+        );
+        assert_eq!(monitor.dropped_changes(), 0);
+
+        // Now clear last_good and fail GetMountPoints permanently beyond retry cap -> must drop with count.
+        client.invalidate_mount_cache().await;
+        state
+            .get_mount_points_fail_count
+            .store(100, Ordering::SeqCst);
+        {
+            let push_tx = state.push_tx.lock().unwrap().clone().unwrap();
+            push_tx
+                .send(MockState::encode_fs_change_frame(
+                    FileSystemChangeType::Create,
+                    false,
+                    "/115/Movies/dropped.mkv",
+                    None,
+                ))
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while monitor.dropped_changes() == 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(monitor.dropped_changes(), 1);
+        assert!(rx.try_recv().is_err());
 
         let _ = shut_tx.send(true);
         let _ = handle.await;

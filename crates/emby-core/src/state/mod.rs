@@ -30,8 +30,15 @@ pub enum FsEventKind {
     Created,
     Modified,
     Deleted,
-    Renamed { from: std::path::PathBuf },
+    Renamed {
+        from: std::path::PathBuf,
+    },
+    /// Full library-wide manual/scheduled refresh.
     ManualRefresh,
+    /// Scoped manual directory refresh (`POST /Library/Refresh?Directory=<subdir>`):
+    /// traverses only the targeted subdirectory while preserving full manual
+    /// metadata/artwork/TVDB refresh semantics for items inside that directory.
+    ManualDirectoryRefresh,
 }
 
 /// Debounced filesystem event carrying any active RAII path-protection handle

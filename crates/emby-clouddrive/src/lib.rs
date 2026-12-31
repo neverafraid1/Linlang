@@ -24,4 +24,4 @@ pub use models::*;
 pub use monitor::{CloudFsChange, CloudFsChangeKind, FileSystemChangeMonitor};
 pub use path::{PathFormat, PathResolver, PrefixOverride};
 pub use prefetch::{PlaybackInstanceKey, PlaybackPrefetchService};
-pub use service::{CloudDriveService, TestConnectionResult};
+pub use service::{CloudDriveService, ConfigReloadWatcher, TestConnectionResult};

@@ -8,10 +8,14 @@ pub mod source;
 
 use emby_core::concurrency::{lock_unpoisoned, wait_for_shutdown};
 use emby_library::reconcile::{LibraryIndexer, MountUnavailable, RemovalSink, ScanChanges};
-use std::collections::{HashMap, HashSet};
+use emby_scanner::watcher::{
+    FailedWatchRoot, FsWatcherManager, RootWatchOutcome, WatchFailureKind, WatchedRootHandle,
+};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::runtime::{IndexingState, JobRuntime, LibraryEvents, ResourceBudget, ServiceFactory};
@@ -237,60 +241,12 @@ pub async fn start_fs_watcher(
     ));
 
     // ── 注册实际的文件系统监听（事件驱动，库配置变更时立即刷新）──
-    let watcher_state = app_state;
-    let mut watcher_shutdown_rx = shutdown_rx;
-    let watcher = tokio::spawn(async move {
-        let mut manager = emby_scanner::watcher::FsWatcherManager::with_path_protection(
-            watcher_tx,
-            path_protection,
-        );
-        let mut registered = std::collections::HashMap::<i64, Vec<PathBuf>>::new();
-        let mut scheduled_refreshes = std::collections::HashMap::new();
-        let mut initial_reconciliation = true;
-        loop {
-            if *watcher_shutdown_rx.borrow() {
-                break;
-            }
-            // Enable the notification listener before querying PostgreSQL so a
-            // concurrent library update cannot be missed between the read and wait.
-            let notified = watcher_state.indexing.library_watchers_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let retry = match libraries::get_all(&watcher_state.db).await {
-                Ok(libraries) => {
-                    reconcile_library_watchers(
-                        &watcher_state,
-                        &libraries,
-                        &mut manager,
-                        &mut registered,
-                        initial_reconciliation,
-                    )
-                    .await;
-                    reconcile_scheduled_refreshes(
-                        &watcher_state,
-                        &libraries,
-                        &mut scheduled_refreshes,
-                        &watcher_shutdown_rx,
-                    );
-                    initial_reconciliation = false;
-                    false
-                }
-                Err(error) => {
-                    warn!("Cannot reconcile library watchers and refresh schedules: {error}");
-                    true
-                }
-            };
-            tokio::select! {
-                _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
-                _ = notified => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)), if retry => {}
-            }
-        }
-        for (_, entry) in scheduled_refreshes.drain() {
-            let _ = entry.task.await;
-        }
-    });
+    let watcher = tokio::spawn(run_library_watcher_loop(
+        app_state,
+        watcher_tx,
+        path_protection,
+        shutdown_rx,
+    ));
 
     info!("Filesystem watcher started (debounce: {debounce_secs}s)");
     (
@@ -305,70 +261,559 @@ pub async fn start_fs_watcher(
     )
 }
 
-pub async fn reconcile_library_watchers(
+async fn run_library_watcher_loop(
+    watcher_state: IndexingService,
+    watcher_tx: mpsc::Sender<emby_scanner::watcher::WatcherEvent>,
+    path_protection: emby_core::state::PathProtectionRegistry,
+    mut watcher_shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut manager = FsWatcherManager::with_path_protection(watcher_tx, path_protection);
+    let mut reconcile_state = WatcherReconcileState::default();
+    let mut scheduled_refreshes = std::collections::HashMap::new();
+    let mut initial_reconciliation = true;
+    let mut reset_degraded = true;
+    loop {
+        if *watcher_shutdown_rx.borrow() {
+            break;
+        }
+        // Enable the notification listener before querying PostgreSQL so a
+        // concurrent library update cannot be missed between the read and wait.
+        let notified = watcher_state.indexing.library_watchers_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (interrupt, db_retry) = match libraries::get_all(&watcher_state.db).await {
+            Ok(libraries) => {
+                reconcile_scheduled_refreshes(
+                    &watcher_state,
+                    &libraries,
+                    &mut scheduled_refreshes,
+                    &watcher_shutdown_rx,
+                );
+                let mut cancel_shutdown = watcher_shutdown_rx.clone();
+                let desired =
+                    desired_library_watches(&watcher_state, &libraries, initial_reconciliation);
+                let interrupt = reconcile_watchers_with_backend(
+                    &desired,
+                    &mut reconcile_state,
+                    &mut manager,
+                    tokio::time::Instant::now(),
+                    reset_degraded,
+                    MOUNT_PROBE_TIMEOUT,
+                    async {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut cancel_shutdown) => ReconcileInterrupt::Shutdown,
+                            _ = notified.as_mut() => ReconcileInterrupt::Reload,
+                        }
+                    },
+                )
+                .await;
+                initial_reconciliation = false;
+                reset_degraded = false;
+                (interrupt, false)
+            }
+            Err(error) => {
+                warn!("Cannot reconcile library watchers and refresh schedules: {error}");
+                (ReconcileInterrupt::None, true)
+            }
+        };
+        match interrupt {
+            ReconcileInterrupt::Shutdown => break,
+            ReconcileInterrupt::Reload => {
+                reset_degraded = true;
+                continue;
+            }
+            ReconcileInterrupt::None => {}
+        }
+        let retry_deadline = if db_retry {
+            Some(tokio::time::Instant::now() + WATCH_RETRY_BASE_BACKOFF)
+        } else {
+            reconcile_state.next_retry_at()
+        };
+        tokio::select! {
+            _ = wait_for_shutdown(&mut watcher_shutdown_rx) => break,
+            _ = &mut notified => {
+                reset_degraded = true;
+            }
+            _ = async {
+                if let Some(deadline) = retry_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if retry_deadline.is_some() => {}
+        }
+    }
+    for (_, entry) in scheduled_refreshes.drain() {
+        let _ = entry.task.await;
+    }
+}
+
+const MAX_CONCURRENT_WATCH_REGISTRATIONS: usize = 4;
+const WATCH_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(5);
+const WATCH_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileInterrupt {
+    None,
+    Reload,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+struct DesiredLibraryWatch {
+    name: String,
+    paths: Vec<PathBuf>,
+    suppress_initial_scan: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchRetryState {
+    attempts: u32,
+    next_retry_at: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct WatcherReconcileState {
+    registered: HashMap<i64, Vec<PathBuf>>,
+    failed_retries: HashMap<(i64, PathBuf), WatchRetryState>,
+    degraded_roots: HashSet<(i64, PathBuf)>,
+}
+
+impl WatcherReconcileState {
+    fn next_retry_at(&self) -> Option<tokio::time::Instant> {
+        self.failed_retries
+            .values()
+            .map(|entry| entry.next_retry_at)
+            .min()
+    }
+}
+
+fn watch_retry_backoff(attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(6);
+    WATCH_RETRY_BASE_BACKOFF
+        .saturating_mul(1_u32 << shift)
+        .min(WATCH_RETRY_MAX_BACKOFF)
+}
+
+enum WatchRootAttempt<H> {
+    Watched(H),
+    Failed(FailedWatchRoot),
+    Cancelled,
+    AlreadyInFlight,
+}
+
+trait WatchRootBackend {
+    type Handle: Send + 'static;
+
+    fn unwatch_library(&mut self, library_id: i64);
+    fn retain_library_roots(&mut self, library_id: i64, desired_roots: &[PathBuf]);
+    fn is_root_watched(&self, library_id: i64, path: &Path) -> bool;
+    fn watched_roots(&self, library_id: i64) -> Vec<PathBuf>;
+    fn install_watched_root(&mut self, handle: Self::Handle);
+    fn start_watch_root(
+        &mut self,
+        library_id: i64,
+        path: PathBuf,
+        all_library_roots: &[PathBuf],
+        cancelled: Arc<AtomicBool>,
+    ) -> futures_util::future::BoxFuture<'static, WatchRootAttempt<Self::Handle>>;
+    fn trigger_initial_scan(
+        &self,
+        library_id: i64,
+        path: PathBuf,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>>;
+}
+
+impl WatchRootBackend for FsWatcherManager {
+    type Handle = WatchedRootHandle;
+
+    fn unwatch_library(&mut self, library_id: i64) {
+        FsWatcherManager::unwatch_library(self, library_id);
+    }
+
+    fn retain_library_roots(&mut self, library_id: i64, desired_roots: &[PathBuf]) {
+        FsWatcherManager::retain_library_roots(self, library_id, desired_roots);
+    }
+
+    fn is_root_watched(&self, library_id: i64, path: &Path) -> bool {
+        FsWatcherManager::is_root_watched(self, library_id, path)
+    }
+
+    fn watched_roots(&self, library_id: i64) -> Vec<PathBuf> {
+        FsWatcherManager::watched_roots(self, library_id)
+    }
+
+    fn install_watched_root(&mut self, handle: Self::Handle) {
+        FsWatcherManager::install_watched_root(self, handle);
+    }
+
+    fn start_watch_root(
+        &mut self,
+        library_id: i64,
+        path: PathBuf,
+        all_library_roots: &[PathBuf],
+        cancelled: Arc<AtomicBool>,
+    ) -> futures_util::future::BoxFuture<'static, WatchRootAttempt<Self::Handle>> {
+        let fut = FsWatcherManager::start_watch_root(
+            self,
+            library_id,
+            path,
+            all_library_roots,
+            cancelled,
+        );
+        Box::pin(async move {
+            match fut.await {
+                RootWatchOutcome::Watched(handle) => WatchRootAttempt::Watched(handle),
+                RootWatchOutcome::Failed(failure) => WatchRootAttempt::Failed(failure),
+                RootWatchOutcome::Cancelled => WatchRootAttempt::Cancelled,
+                RootWatchOutcome::AlreadyInFlight => WatchRootAttempt::AlreadyInFlight,
+            }
+        })
+    }
+
+    fn trigger_initial_scan(
+        &self,
+        library_id: i64,
+        path: PathBuf,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.trigger_manual_refresh(Some(library_id), path)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+fn desired_library_watches(
     state: &IndexingService,
     libraries: &[LibraryRow],
-    manager: &mut emby_scanner::watcher::FsWatcherManager,
-    registered: &mut std::collections::HashMap<i64, Vec<PathBuf>>,
     initial_reconciliation: bool,
-) {
-    let mut desired = std::collections::HashMap::<i64, (String, Vec<PathBuf>, bool)>::new();
+) -> BTreeMap<i64, DesiredLibraryWatch> {
+    let mut desired = BTreeMap::new();
     for library in libraries {
         if library.is_virtual() {
             continue;
         }
-        let realtime = library_option_bool(&library.options, "EnableRealtimeMonitor", false);
-        if !realtime {
+        if !library_option_bool(&library.options, "EnableRealtimeMonitor", false) {
             continue;
         }
-        let paths = configured_library_root_paths(&library.paths);
-        if !paths.is_empty() {
-            let recently_scanned = library.last_scan_at.is_some_and(|last_scan_at| {
-                last_scan_at > chrono::Utc::now() - chrono::Duration::minutes(1)
+        let mut paths = Vec::new();
+        for path in configured_library_root_paths(&library.paths) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        if paths.is_empty() {
+            continue;
+        }
+        let recently_scanned = library.last_scan_at.is_some_and(|last_scan_at| {
+            last_scan_at > chrono::Utc::now() - chrono::Duration::minutes(1)
+        });
+        desired.insert(
+            library.id,
+            DesiredLibraryWatch {
+                name: library.name.clone(),
+                paths,
+                suppress_initial_scan: initial_reconciliation
+                    || state.indexing.is_library_import_active(library.id)
+                    || recently_scanned,
+            },
+        );
+    }
+    desired
+}
+
+struct DueWatchRoot {
+    library_id: i64,
+    path: PathBuf,
+    all_roots: Vec<PathBuf>,
+}
+
+fn prune_watcher_state_and_collect_due<B: WatchRootBackend>(
+    desired: &BTreeMap<i64, DesiredLibraryWatch>,
+    state: &mut WatcherReconcileState,
+    backend: &mut B,
+    now: tokio::time::Instant,
+    reset_degraded: bool,
+) -> VecDeque<DueWatchRoot> {
+    if reset_degraded {
+        state.degraded_roots.clear();
+        for retry in state.failed_retries.values_mut() {
+            retry.next_retry_at = now;
+        }
+    }
+    let mut obsolete: HashSet<i64> = state.registered.keys().copied().collect();
+    obsolete.extend(state.failed_retries.keys().map(|(id, _)| *id));
+    obsolete.extend(state.degraded_roots.iter().map(|(id, _)| *id));
+    for library_id in obsolete {
+        if !desired.contains_key(&library_id) {
+            backend.unwatch_library(library_id);
+            state.registered.remove(&library_id);
+            state.failed_retries.retain(|(id, _), _| *id != library_id);
+            state.degraded_roots.retain(|(id, _)| *id != library_id);
+        }
+    }
+
+    let mut due = VecDeque::new();
+    for (&library_id, spec) in desired {
+        backend.retain_library_roots(library_id, &spec.paths);
+        state
+            .failed_retries
+            .retain(|(id, path), _| *id != library_id || spec.paths.contains(path));
+        state
+            .degraded_roots
+            .retain(|(id, path)| *id != library_id || spec.paths.contains(path));
+        sync_registered_roots(state, backend, library_id);
+
+        for path in &spec.paths {
+            let key = (library_id, path.clone());
+            if backend.is_root_watched(library_id, path) || state.degraded_roots.contains(&key) {
+                continue;
+            }
+            if state
+                .failed_retries
+                .get(&key)
+                .is_some_and(|retry| retry.next_retry_at > now)
+            {
+                continue;
+            }
+            due.push_back(DueWatchRoot {
+                library_id,
+                path: path.clone(),
+                all_roots: spec.paths.clone(),
             });
-            desired.insert(
-                library.id,
-                (
-                    library.name.clone(),
-                    paths,
-                    initial_reconciliation
-                        || state.indexing.is_library_import_active(library.id)
-                        || recently_scanned,
-                ),
+        }
+    }
+    due
+}
+
+fn sync_registered_roots<B: WatchRootBackend>(
+    state: &mut WatcherReconcileState,
+    backend: &B,
+    library_id: i64,
+) {
+    let watched = backend.watched_roots(library_id);
+    if watched.is_empty() {
+        state.registered.remove(&library_id);
+    } else {
+        state.registered.insert(library_id, watched);
+    }
+}
+
+fn record_transient_watch_retry(
+    state: &mut WatcherReconcileState,
+    library_id: i64,
+    path: PathBuf,
+    now: tokio::time::Instant,
+) -> Duration {
+    let entry = state
+        .failed_retries
+        .entry((library_id, path))
+        .or_insert(WatchRetryState {
+            attempts: 0,
+            next_retry_at: now,
+        });
+    entry.attempts = entry.attempts.saturating_add(1);
+    let backoff = watch_retry_backoff(entry.attempts);
+    entry.next_retry_at = now + backoff;
+    backoff
+}
+
+fn apply_watch_root_attempt<B: WatchRootBackend>(
+    library_id: i64,
+    path: PathBuf,
+    attempt: WatchRootAttempt<B::Handle>,
+    state: &mut WatcherReconcileState,
+    backend: &mut B,
+    newly_watched: &mut BTreeMap<i64, Vec<PathBuf>>,
+) {
+    let now = tokio::time::Instant::now();
+    match attempt {
+        WatchRootAttempt::Watched(handle) => {
+            backend.install_watched_root(handle);
+            state.failed_retries.remove(&(library_id, path.clone()));
+            state.degraded_roots.remove(&(library_id, path.clone()));
+            sync_registered_roots(state, backend, library_id);
+            newly_watched.entry(library_id).or_default().push(path);
+        }
+        WatchRootAttempt::Failed(failure) => match failure.kind {
+            WatchFailureKind::Degraded => {
+                warn!(
+                    library_id,
+                    path = %failure.path.display(),
+                    reason = %failure.reason,
+                    "Realtime watcher degraded for library root; disabling retries until configuration changes"
+                );
+                state.failed_retries.remove(&(library_id, path.clone()));
+                state.degraded_roots.insert((library_id, path));
+            }
+            WatchFailureKind::Transient => {
+                let backoff = record_transient_watch_retry(state, library_id, path, now);
+                warn!(
+                    library_id,
+                    path = %failure.path.display(),
+                    reason = %failure.reason,
+                    retry_in_secs = backoff.as_secs(),
+                    "Failed to watch library root; scheduled bounded retry"
+                );
+            }
+        },
+        WatchRootAttempt::AlreadyInFlight => {
+            let backoff = record_transient_watch_retry(state, library_id, path.clone(), now);
+            debug!(
+                library_id,
+                path = %path.display(),
+                retry_in_secs = backoff.as_secs(),
+                "Previous watcher registration is still in flight; deferring retry"
             );
         }
+        WatchRootAttempt::Cancelled => {}
     }
+}
 
-    let obsolete: Vec<i64> = registered
-        .keys()
-        .filter(|library_id| !desired.contains_key(library_id))
-        .copied()
-        .collect();
-    for library_id in obsolete {
-        manager.unwatch_library(library_id);
-        registered.remove(&library_id);
-    }
+async fn reconcile_watchers_with_backend<B, C>(
+    desired: &BTreeMap<i64, DesiredLibraryWatch>,
+    state: &mut WatcherReconcileState,
+    backend: &mut B,
+    now: tokio::time::Instant,
+    reset_degraded: bool,
+    root_timeout: Duration,
+    cancel: C,
+) -> ReconcileInterrupt
+where
+    B: WatchRootBackend,
+    C: Future<Output = ReconcileInterrupt>,
+{
+    let mut pending =
+        prune_watcher_state_and_collect_due(desired, state, backend, now, reset_degraded);
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut active_cancellations: HashMap<(i64, PathBuf), Arc<AtomicBool>> = HashMap::new();
+    let mut newly_watched: BTreeMap<i64, Vec<PathBuf>> = BTreeMap::new();
+    let mut interrupt = ReconcileInterrupt::None;
 
-    for (library_id, (name, paths, suppress_initial_scan)) in desired {
-        if registered.get(&library_id) == Some(&paths) {
-            continue;
+    tokio::pin!(cancel);
+    while !pending.is_empty() || !in_flight.is_empty() {
+        while in_flight.len() < MAX_CONCURRENT_WATCH_REGISTRATIONS {
+            let Some(item) = pending.pop_front() else {
+                break;
+            };
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            active_cancellations.insert(
+                (item.library_id, item.path.clone()),
+                Arc::clone(&cancel_flag),
+            );
+            let fut = backend.start_watch_root(
+                item.library_id,
+                item.path.clone(),
+                &item.all_roots,
+                Arc::clone(&cancel_flag),
+            );
+            in_flight.spawn(async move {
+                match tokio::time::timeout(root_timeout, fut).await {
+                    Ok(attempt) => (item.library_id, item.path, attempt),
+                    Err(_) => {
+                        cancel_flag.store(true, Ordering::Release);
+                        (
+                            item.library_id,
+                            item.path.clone(),
+                            WatchRootAttempt::Failed(FailedWatchRoot {
+                                path: item.path,
+                                kind: WatchFailureKind::Transient,
+                                reason: format!(
+                                    "Timed out after {}s registering native watcher",
+                                    root_timeout.as_secs()
+                                ),
+                            }),
+                        )
+                    }
+                }
+            });
         }
-        manager.watch_library_async(library_id, paths.clone()).await;
+        if in_flight.is_empty() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            signal = &mut cancel => {
+                interrupt = signal;
+                for flag in active_cancellations.values() {
+                    flag.store(true, Ordering::Release);
+                }
+                in_flight.abort_all();
+                break;
+            }
+            Some(joined) = in_flight.join_next() => {
+                match joined {
+                    Ok((library_id, path, attempt)) => {
+                        active_cancellations.remove(&(library_id, path.clone()));
+                        apply_watch_root_attempt(
+                            library_id,
+                            path,
+                            attempt,
+                            state,
+                            backend,
+                            &mut newly_watched,
+                        );
+                    }
+                    Err(error) => {
+                        warn!(%error, "Watcher registration worker failed");
+                    }
+                }
+            }
+        }
+    }
+
+    if interrupt == ReconcileInterrupt::None {
+        trigger_initial_scans_for_newly_watched(desired, backend, newly_watched).await;
+    }
+    interrupt
+}
+
+async fn trigger_initial_scans_for_newly_watched<B: WatchRootBackend>(
+    desired: &BTreeMap<i64, DesiredLibraryWatch>,
+    backend: &B,
+    newly_watched: BTreeMap<i64, Vec<PathBuf>>,
+) {
+    for (library_id, added_roots) in newly_watched {
+        let Some(spec) = desired.get(&library_id) else {
+            continue;
+        };
         // Native watchers only receive changes made after registration. Queue
-        // one reconciliation scan so files written in the registration window
-        // are not permanently missed.
-        if !suppress_initial_scan
-            && let Some(path) = paths.first()
-            && let Err(error) = manager
-                .trigger_manual_refresh(Some(library_id), path.clone())
-                .await
+        // one reconciliation scan so files written during registration or
+        // while a mount was offline are not permanently missed.
+        if !spec.suppress_initial_scan
+            && let Some(path) = added_roots.first()
+            && let Err(error) = backend.trigger_initial_scan(library_id, path.clone()).await
         {
             warn!("Cannot queue initial real-time scan for library {library_id}: {error}");
-            continue;
         }
-        registered.insert(library_id, paths);
-        info!("Realtime monitor configured for library: {name}");
+        info!("Realtime monitor configured for library: {}", spec.name);
     }
+}
+
+pub async fn reconcile_library_watchers(
+    state: &IndexingService,
+    libraries: &[LibraryRow],
+    manager: &mut FsWatcherManager,
+    registered: &mut std::collections::HashMap<i64, Vec<PathBuf>>,
+    initial_reconciliation: bool,
+) {
+    let desired = desired_library_watches(state, libraries, initial_reconciliation);
+    let mut reconcile_state = WatcherReconcileState {
+        registered: std::mem::take(registered),
+        ..WatcherReconcileState::default()
+    };
+    let _ = reconcile_watchers_with_backend(
+        &desired,
+        &mut reconcile_state,
+        manager,
+        tokio::time::Instant::now(),
+        true,
+        MOUNT_PROBE_TIMEOUT,
+        std::future::pending::<ReconcileInterrupt>(),
+    )
+    .await;
+    *registered = reconcile_state.registered;
 }
 
 pub const MAX_INCREMENTAL_SCAN_PATHS: usize = 64;
@@ -537,6 +982,7 @@ async fn process_scan_request(
                             collapsed: request.collapsed,
                         }),
                     Some(&request.changed_sidecars),
+                    request.manual_metadata_refresh,
                     false,
                     false,
                     cancel_rx,
@@ -595,6 +1041,7 @@ pub struct PendingScan {
     refresh_token: Option<Arc<()>>,
     has_non_scheduled_work: bool,
     collapsed: bool,
+    pub manual_metadata_refresh: bool,
     pub incremental_paths: Vec<PathBuf>,
     pub changed_sidecars: std::collections::HashSet<PathBuf>,
     pub full_scan: bool,
@@ -785,6 +1232,7 @@ pub struct ScanRequest {
     pub refresh: Option<ScheduledRefresh>,
     has_non_scheduled_work: bool,
     collapsed: bool,
+    pub manual_metadata_refresh: bool,
     pub incremental_paths: Option<std::collections::HashSet<PathBuf>>,
     pub changed_sidecars: std::collections::HashSet<PathBuf>,
 }
@@ -862,7 +1310,7 @@ async fn queue_scan_request_with_token(
         Some((refresh, token)) => (Some(refresh), Some(token)),
         None => (None, None),
     };
-    queue_scan_request_inner(pending, library_id, refresh, token, None).await;
+    queue_scan_request_inner(pending, library_id, refresh, token, None, false).await;
 }
 
 pub async fn queue_incremental_scan_request(
@@ -871,6 +1319,14 @@ pub async fn queue_incremental_scan_request(
     path: PathBuf,
 ) {
     queue_scan_request_with_path(pending, Some(library_id), None, Some(path)).await;
+}
+
+pub async fn queue_manual_directory_refresh_request(
+    pending: &tokio::sync::Mutex<PendingScanQueue>,
+    library_id: i64,
+    dir: PathBuf,
+) {
+    queue_scan_request_inner(pending, Some(library_id), None, None, Some(dir), true).await;
 }
 
 fn coalesce_full_scan(
@@ -1027,8 +1483,11 @@ fn enqueue_library_incremental_path(
             record_changed_sidecar_bounded(&mut existing_batch.changed_sidecars, &path);
             return;
         }
-        if requests.is_empty() {
-            if total_batches >= max_total {
+        let tail_is_manual_dir = requests
+            .back()
+            .is_some_and(|request| request.manual_metadata_refresh);
+        if requests.is_empty() || tail_is_manual_dir {
+            if requests.len() >= max_per_lib || total_batches >= max_total {
                 if let Some(refresh) = refresh.take() {
                     let _ = refresh.completion.send(Ok(()));
                 }
@@ -1091,13 +1550,81 @@ fn enqueue_library_incremental_path(
     }
 }
 
+fn enqueue_library_manual_directory_refresh(
+    queue: &mut PendingScanQueue,
+    library_id: i64,
+    refresh: Option<ScheduledRefresh>,
+    token: Option<Arc<()>>,
+    dir: PathBuf,
+) {
+    let max_per_lib = queue.max_batches_per_library;
+    let max_total = queue.max_total_batches;
+    let total_batches = queue.total_incremental_batches();
+    let mut refresh = refresh;
+
+    let overflow_dropped = {
+        let requests = queue.queue_for(Some(library_id));
+        if let Some(full) = requests.iter_mut().find(|entry| entry.full_scan) {
+            full.merge_work(refresh, token);
+            return;
+        }
+        if let Some(existing_batch) = requests.iter_mut().find(|batch| {
+            batch.manual_metadata_refresh
+                && !batch.collapsed
+                && batch
+                    .incremental_paths
+                    .iter()
+                    .any(|existing| existing == &dir || dir.starts_with(existing))
+        }) {
+            existing_batch.merge_work(refresh, token);
+            return;
+        }
+        if let Some(tail) = requests.back_mut()
+            && tail.manual_metadata_refresh
+            && !tail.collapsed
+            && tail.incremental_paths.len() < MAX_INCREMENTAL_SCAN_PATHS
+        {
+            tail.merge_work(refresh, token);
+            tail.incremental_paths.push(dir);
+            return;
+        }
+        if requests.len() < max_per_lib && total_batches < max_total {
+            let mut next = PendingScan {
+                manual_metadata_refresh: true,
+                incremental_paths: vec![dir],
+                ..PendingScan::default()
+            };
+            next.merge_work(refresh, token);
+            requests.push_back(next);
+            0
+        } else {
+            if let Some(refresh) = refresh.take() {
+                let _ = refresh.completion.send(Ok(()));
+            }
+            1
+        }
+    };
+
+    if overflow_dropped > 0 {
+        if queue
+            .requests
+            .get(&Some(library_id))
+            .is_some_and(std::collections::VecDeque::is_empty)
+        {
+            queue.requests.remove(&Some(library_id));
+            queue.fifo_order.retain(|id| *id != library_id);
+        }
+        queue.record_overflow_drop(library_id, overflow_dropped);
+    }
+}
+
 pub async fn queue_scan_request_with_path(
     pending: &tokio::sync::Mutex<PendingScanQueue>,
     library_id: Option<i64>,
     refresh: Option<ScheduledRefresh>,
     incremental_path: Option<PathBuf>,
 ) {
-    queue_scan_request_inner(pending, library_id, refresh, None, incremental_path).await;
+    queue_scan_request_inner(pending, library_id, refresh, None, incremental_path, false).await;
 }
 
 async fn queue_scan_request_inner(
@@ -1106,6 +1633,7 @@ async fn queue_scan_request_inner(
     refresh: Option<ScheduledRefresh>,
     token: Option<Arc<()>>,
     incremental_path: Option<PathBuf>,
+    manual_metadata_refresh: bool,
 ) {
     let mut pending = pending.lock().await;
     if pending.is_closed() {
@@ -1146,6 +1674,9 @@ async fn queue_scan_request_inner(
         return;
     }
     match incremental_path {
+        Some(path) if manual_metadata_refresh => {
+            enqueue_library_manual_directory_refresh(&mut pending, lib_id, refresh, token, path);
+        }
         Some(path) => enqueue_library_incremental_path(&mut pending, lib_id, refresh, token, path),
         None => {
             let requests = pending.queue_for(Some(lib_id));
@@ -1199,6 +1730,7 @@ pub async fn take_next_runnable_scan_request(
         has_non_scheduled_work: request.has_non_scheduled_work,
         incremental_paths,
         collapsed: request.collapsed,
+        manual_metadata_refresh: request.full_scan || request.manual_metadata_refresh,
         changed_sidecars: request.changed_sidecars,
     })
 }
@@ -1273,18 +1805,32 @@ impl QueuedLibraryEvent {
 struct LibraryEventBucket {
     events: std::collections::VecDeque<QueuedLibraryEvent>,
     manual_refresh: bool,
+    manual_refresh_dirs: Vec<PathBuf>,
     overflowed_sidecars: HashSet<PathBuf>,
     active: bool,
 }
 
 impl LibraryEventBucket {
     fn is_empty(&self) -> bool {
-        self.events.is_empty() && !self.manual_refresh && self.overflowed_sidecars.is_empty()
+        self.events.is_empty()
+            && !self.manual_refresh
+            && self.manual_refresh_dirs.is_empty()
+            && self.overflowed_sidecars.is_empty()
     }
 
     fn push_fs(&mut self, debounced: DebouncedFsEvent, limit: usize) {
         if matches!(debounced.event.kind, FsEventKind::ManualRefresh) {
             self.manual_refresh = true;
+            self.manual_refresh_dirs.clear();
+            return;
+        }
+        if matches!(debounced.event.kind, FsEventKind::ManualDirectoryRefresh) {
+            if !self.manual_refresh
+                && self.manual_refresh_dirs.len() < limit
+                && !self.manual_refresh_dirs.contains(&debounced.event.path)
+            {
+                self.manual_refresh_dirs.push(debounced.event.path);
+            }
             return;
         }
         if self.events.len() < limit {
@@ -1305,6 +1851,7 @@ impl LibraryEventBucket {
         DrainedLibraryBatch {
             events: std::mem::take(&mut self.events),
             manual_refresh: std::mem::take(&mut self.manual_refresh),
+            manual_refresh_dirs: std::mem::take(&mut self.manual_refresh_dirs),
             overflowed_sidecars: std::mem::take(&mut self.overflowed_sidecars),
         }
     }
@@ -1313,12 +1860,17 @@ impl LibraryEventBucket {
 struct DrainedLibraryBatch {
     events: std::collections::VecDeque<QueuedLibraryEvent>,
     manual_refresh: bool,
+    manual_refresh_dirs: Vec<PathBuf>,
     overflowed_sidecars: HashSet<PathBuf>,
 }
 
 impl DrainedLibraryBatch {
     fn record_interrupted(&self, library_id: Option<i64>, interrupted: &mut InterruptedScans) {
-        if self.events.is_empty() && !self.manual_refresh && self.overflowed_sidecars.is_empty() {
+        if self.events.is_empty()
+            && !self.manual_refresh
+            && self.manual_refresh_dirs.is_empty()
+            && self.overflowed_sidecars.is_empty()
+        {
             return;
         }
         let target = interrupted.entry(library_id).or_default();
@@ -1480,18 +2032,51 @@ async fn run_fs_event_router(
         }
     }
 
-    let unstarted = lock_unpoisoned(&queues).close_and_drain_unstarted();
-    merge_interrupted(&mut interrupted, unstarted);
-    while let Some(joined) = worker_tasks.join_next().await {
-        match joined {
-            Ok(worker_interrupted) => merge_interrupted(&mut interrupted, worker_interrupted),
-            Err(error) => warn!(%error, "Library event worker ended with error during shutdown"),
-        }
-    }
+    drain_router_workers(&queues, &ctx, &mut worker_tasks, &mut interrupted).await;
     for retry in lock_unpoisoned(&delete_retries).drain(..) {
         interrupted.entry(retry.library_id).or_default();
     }
     let _ = events_done.send(interrupted);
+}
+
+async fn drain_router_workers(
+    queues: &Arc<std::sync::Mutex<LibraryEventQueues>>,
+    ctx: &EventRouterContext,
+    worker_tasks: &mut tokio::task::JoinSet<InterruptedScans>,
+    interrupted: &mut InterruptedScans,
+) {
+    let mut shutdown_rx = ctx.shutdown_rx.clone();
+    let mut jobs_shutdown_rx = ctx.jobs_shutdown_rx.clone();
+    while !worker_tasks.is_empty() {
+        if ctx.is_shutting_down() {
+            let unstarted = lock_unpoisoned(queues).close_and_drain_unstarted();
+            merge_interrupted(interrupted, unstarted);
+            while let Some(joined) = worker_tasks.join_next().await {
+                record_joined_router_worker(joined, interrupted);
+            }
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {}
+            _ = wait_for_shutdown(&mut jobs_shutdown_rx) => {}
+            Some(joined) = worker_tasks.join_next() => {
+                record_joined_router_worker(joined, interrupted);
+            }
+        }
+    }
+    let unstarted = lock_unpoisoned(queues).close_and_drain_unstarted();
+    merge_interrupted(interrupted, unstarted);
+}
+
+fn record_joined_router_worker(
+    joined: Result<InterruptedScans, tokio::task::JoinError>,
+    interrupted: &mut InterruptedScans,
+) {
+    match joined {
+        Ok(worker_interrupted) => merge_interrupted(interrupted, worker_interrupted),
+        Err(error) => warn!(%error, "Library event worker ended with error during shutdown"),
+    }
 }
 
 fn route_due_delete_retries(
@@ -1571,6 +2156,7 @@ struct ClassifiedLibraryBatch {
     mutations: Vec<LibraryMutation>,
     incremental_paths: Vec<PathBuf>,
     manual_refresh: bool,
+    manual_refresh_dirs: Vec<PathBuf>,
     overflowed_sidecars: HashSet<PathBuf>,
 }
 
@@ -1579,6 +2165,7 @@ impl ClassifiedLibraryBatch {
         let has_work = !self.mutations.is_empty()
             || !self.incremental_paths.is_empty()
             || self.manual_refresh
+            || !self.manual_refresh_dirs.is_empty()
             || !self.overflowed_sidecars.is_empty();
         if !has_work {
             return;
@@ -1683,6 +2270,7 @@ async fn classify_library_batch(
 ) -> Option<ClassifiedLibraryBatch> {
     let mut classified = ClassifiedLibraryBatch {
         manual_refresh: batch.manual_refresh,
+        manual_refresh_dirs: batch.manual_refresh_dirs,
         overflowed_sidecars: batch.overflowed_sidecars,
         ..ClassifiedLibraryBatch::default()
     };
@@ -1692,6 +2280,7 @@ async fn classify_library_batch(
             let remaining = DrainedLibraryBatch {
                 events,
                 manual_refresh: classified.manual_refresh,
+                manual_refresh_dirs: std::mem::take(&mut classified.manual_refresh_dirs),
                 overflowed_sidecars: std::mem::take(&mut classified.overflowed_sidecars),
             };
             item.record_interrupted(interrupted.entry(Some(library_id)).or_default());
@@ -1760,6 +2349,14 @@ async fn classify_library_batch(
                 }
                 FsEventKind::ManualRefresh => {
                     classified.manual_refresh = true;
+                    classified.manual_refresh_dirs.clear();
+                }
+                FsEventKind::ManualDirectoryRefresh => {
+                    if !classified.manual_refresh
+                        && !classified.manual_refresh_dirs.contains(&event.path)
+                    {
+                        classified.manual_refresh_dirs.push(event.path);
+                    }
                 }
             },
         }
@@ -1871,15 +2468,7 @@ async fn run_library_event_worker(
 
         // Hand off target directories to PendingScanQueue ONLY AFTER all renames
         // in this batch have committed in PostgreSQL (M3-P0-1).
-        handoff_library_batch_scans(
-            &ctx,
-            library_id,
-            classified.manual_refresh,
-            classified.overflowed_sidecars,
-            effects.rescan_paths,
-            classified.incremental_paths,
-        )
-        .await;
+        handoff_library_batch_scans(&ctx, library_id, classified, effects.rescan_paths).await;
     }
 
     interrupted
@@ -1888,15 +2477,25 @@ async fn run_library_event_worker(
 async fn handoff_library_batch_scans(
     ctx: &EventRouterContext,
     library_id: i64,
-    manual_refresh: bool,
-    overflowed_sidecars: HashSet<PathBuf>,
+    classified: ClassifiedLibraryBatch,
     rescan_paths: Vec<PathBuf>,
-    incremental_paths: Vec<PathBuf>,
 ) {
+    let ClassifiedLibraryBatch {
+        manual_refresh,
+        manual_refresh_dirs,
+        overflowed_sidecars,
+        incremental_paths,
+        ..
+    } = classified;
     let mut queued_any = false;
     if manual_refresh {
         queue_scan_request(&ctx.pending_scans, Some(library_id), None).await;
         queued_any = true;
+    } else {
+        for dir in manual_refresh_dirs {
+            queue_manual_directory_refresh_request(&ctx.pending_scans, library_id, dir).await;
+            queued_any = true;
+        }
     }
     for path in rescan_paths {
         queue_incremental_scan_request(&ctx.pending_scans, library_id, path).await;
@@ -1977,7 +2576,9 @@ async fn process_unresolved_event_item(
                 !is_sidecar_file(&event.path)
                     || !emby_scanner::was_recently_written_by_linlang(&event.path).await
             }
-            FsEventKind::Renamed { .. } | FsEventKind::ManualRefresh => true,
+            FsEventKind::Renamed { .. }
+            | FsEventKind::ManualRefresh
+            | FsEventKind::ManualDirectoryRefresh => true,
         },
     }
 }
@@ -1998,13 +2599,14 @@ async fn run_unresolved_event_worker(
             batch.record_interrupted(None, &mut interrupted);
             break;
         }
-        let mut trigger_global_scan = batch.manual_refresh;
+        let mut trigger_global_scan = batch.manual_refresh || !batch.manual_refresh_dirs.is_empty();
         let mut events = batch.events;
         while let Some(item) = events.pop_front() {
             if ctx.is_shutting_down() {
                 let remaining = DrainedLibraryBatch {
                     events,
                     manual_refresh: trigger_global_scan,
+                    manual_refresh_dirs: Vec::new(),
                     overflowed_sidecars: batch.overflowed_sidecars,
                 };
                 item.record_interrupted(interrupted.entry(None).or_default());
@@ -3375,6 +3977,47 @@ async fn remove_indexed_media_row_locked(
     })
 }
 
+const OVERDUE_REFRESH_STAGGER_STEP: Duration = Duration::from_secs(15);
+const MAX_OVERDUE_REFRESH_STAGGER: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialRefreshDelay {
+    DueIn(Duration),
+    Overdue,
+}
+
+fn classify_initial_automatic_refresh(
+    now: chrono::DateTime<chrono::Utc>,
+    last_scan_at: Option<chrono::DateTime<chrono::Utc>>,
+    interval: Duration,
+) -> InitialRefreshDelay {
+    let Some(last_scan_at) = last_scan_at else {
+        return InitialRefreshDelay::DueIn(interval);
+    };
+    let Ok(elapsed) = now.signed_duration_since(last_scan_at).to_std() else {
+        // Future timestamp (clock skew): clamp cleanly to a full interval.
+        return InitialRefreshDelay::DueIn(interval);
+    };
+    match interval.checked_sub(elapsed) {
+        Some(remaining) if !remaining.is_zero() => InitialRefreshDelay::DueIn(remaining),
+        _ => InitialRefreshDelay::Overdue,
+    }
+}
+
+fn compute_initial_automatic_refresh_delay(
+    now: chrono::DateTime<chrono::Utc>,
+    last_scan_at: Option<chrono::DateTime<chrono::Utc>>,
+    interval: Duration,
+    overdue_slot: usize,
+) -> Duration {
+    match classify_initial_automatic_refresh(now, last_scan_at, interval) {
+        InitialRefreshDelay::DueIn(remaining) => remaining,
+        InitialRefreshDelay::Overdue => OVERDUE_REFRESH_STAGGER_STEP
+            .saturating_mul(u32::try_from(overdue_slot).unwrap_or(u32::MAX))
+            .min(MAX_OVERDUE_REFRESH_STAGGER),
+    }
+}
+
 pub struct ScheduledLibraryRefresh {
     pub interval_days: u64,
     pub task: tokio::task::JoinHandle<()>,
@@ -3386,7 +4029,23 @@ fn reconcile_scheduled_refreshes(
     scheduled: &mut std::collections::HashMap<i64, ScheduledLibraryRefresh>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    let desired: std::collections::HashMap<i64, u64> = libraries
+    reconcile_scheduled_refreshes_at(
+        &state.indexing.fs_event_tx,
+        libraries,
+        scheduled,
+        shutdown_rx,
+        chrono::Utc::now(),
+    );
+}
+
+fn reconcile_scheduled_refreshes_at(
+    fs_event_tx: &mpsc::Sender<FsEvent>,
+    libraries: &[LibraryRow],
+    scheduled: &mut std::collections::HashMap<i64, ScheduledLibraryRefresh>,
+    shutdown_rx: &watch::Receiver<bool>,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let desired: BTreeMap<i64, (u64, Option<chrono::DateTime<chrono::Utc>>)> = libraries
         .iter()
         .filter(|library| !library.is_virtual())
         .filter_map(|library| {
@@ -3395,13 +4054,13 @@ fn reconcile_scheduled_refreshes(
                 .get("AutomaticRefreshIntervalDays")
                 .and_then(|value| value.as_i64())?;
             let days = u64::try_from(days).ok().filter(|days| *days > 0)?;
-            Some((library.id, days))
+            Some((library.id, (days, library.last_scan_at)))
         })
         .collect();
 
     let existing_ids: Vec<i64> = scheduled.keys().copied().collect();
     for library_id in existing_ids {
-        let keep = desired.get(&library_id).is_some_and(|days| {
+        let keep = desired.get(&library_id).is_some_and(|(days, _)| {
             scheduled
                 .get(&library_id)
                 .is_some_and(|entry| entry.interval_days == *days)
@@ -3411,7 +4070,8 @@ fn reconcile_scheduled_refreshes(
         }
     }
 
-    for (library_id, interval_days) in desired {
+    let mut overdue_slot = 0usize;
+    for (library_id, (interval_days, last_scan_at)) in desired {
         if scheduled.contains_key(&library_id) {
             continue;
         }
@@ -3419,14 +4079,32 @@ fn reconcile_scheduled_refreshes(
             warn!("Automatic refresh interval is too large for library {library_id}");
             continue;
         };
-        let event_tx = state.indexing.fs_event_tx.clone();
+        let interval = Duration::from_secs(interval_secs);
+        let initial_delay = match classify_initial_automatic_refresh(now, last_scan_at, interval) {
+            InitialRefreshDelay::DueIn(remaining) => remaining,
+            InitialRefreshDelay::Overdue => {
+                let slot = overdue_slot;
+                overdue_slot = overdue_slot.saturating_add(1);
+                compute_initial_automatic_refresh_delay(now, last_scan_at, interval, slot)
+            }
+        };
+        let event_tx = fs_event_tx.clone();
         let mut task_shutdown_rx = shutdown_rx.clone();
+        let first_deadline = if initial_delay.is_zero() {
+            None
+        } else {
+            Some(tokio::time::Instant::now() + initial_delay)
+        };
         let task = tokio::spawn(async move {
-            let interval = Duration::from_secs(interval_secs);
+            let mut next_deadline = first_deadline;
             loop {
-                tokio::select! {
-                    _ = wait_for_shutdown(&mut task_shutdown_rx) => break,
-                    _ = tokio::time::sleep(interval) => {}
+                if let Some(deadline) = next_deadline {
+                    tokio::select! {
+                        _ = wait_for_shutdown(&mut task_shutdown_rx) => break,
+                        _ = tokio::time::sleep_until(deadline) => {}
+                    }
+                } else if *task_shutdown_rx.borrow() {
+                    break;
                 }
                 info!("AutomaticRefresh: triggering scheduled scan for library {library_id}");
                 if event_tx
@@ -3440,6 +4118,7 @@ fn reconcile_scheduled_refreshes(
                 {
                     break;
                 }
+                next_deadline = Some(tokio::time::Instant::now() + interval);
             }
         });
         scheduled.insert(
@@ -3491,6 +4170,7 @@ pub struct LibraryScan {
     opts: serde_json::Value,
     cancel_rx: Option<watch::Receiver<bool>>,
     is_incremental_scan: bool,
+    manual_metadata_refresh: bool,
     changed_sidecars: HashSet<PathBuf>,
     skip_enrichment: bool,
     refresh_metadata: bool,
@@ -3525,6 +4205,7 @@ pub async fn run_library_scan(
             collapsed: false,
         }),
         None,
+        incremental_paths.is_none(),
         skip_enrichment,
         include_active_imports,
         cancel_rx,
@@ -3598,6 +4279,7 @@ async fn run_library_scan_with_sidecars(
     library_id: Option<i64>,
     incremental: Option<IncrementalScan<'_>>,
     extra_changed_sidecars: Option<&std::collections::HashSet<PathBuf>>,
+    manual_metadata_refresh: bool,
     skip_enrichment: bool,
     include_active_imports: bool,
     cancel_rx: Option<watch::Receiver<bool>>,
@@ -3637,20 +4319,24 @@ async fn run_library_scan_with_sidecars(
         let protection = &protection;
         let rt = &rt;
         async move {
-            let missing = scan_single_library(
+            let missing = Box::pin(scan_single_library_inner(
                 state,
                 target_id,
                 include_active_imports,
                 incremental,
                 changed_sidecars,
+                manual_metadata_refresh,
                 skip_enrichment,
                 cancel_rx,
                 protection,
                 rt,
-            )
+            ))
             .await?;
             if !missing.is_empty() && !scan_is_cancelled(cancel_rx) {
-                recovery::rescan_missing(state, target_id, missing, protection, cancel_rx).await?;
+                Box::pin(recovery::rescan_missing(
+                    state, target_id, missing, protection, cancel_rx,
+                ))
+                .await?;
             }
             Ok(())
         }
@@ -3665,6 +4351,34 @@ async fn scan_single_library(
     include_active_imports: bool,
     incremental: Option<IncrementalScan<'_>>,
     changed_sidecars: &HashSet<PathBuf>,
+    skip_enrichment: bool,
+    cancel_rx: &Option<watch::Receiver<bool>>,
+    protection: &SharedMountProtection,
+    rt: &RuntimeConfig,
+) -> anyhow::Result<HashSet<PathBuf>> {
+    Box::pin(scan_single_library_inner(
+        state,
+        library_id,
+        include_active_imports,
+        incremental,
+        changed_sidecars,
+        incremental.is_none(),
+        skip_enrichment,
+        cancel_rx,
+        protection,
+        rt,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_single_library_inner(
+    state: &IndexingService,
+    library_id: i64,
+    include_active_imports: bool,
+    incremental: Option<IncrementalScan<'_>>,
+    changed_sidecars: &HashSet<PathBuf>,
+    manual_metadata_refresh: bool,
     skip_enrichment: bool,
     cancel_rx: &Option<watch::Receiver<bool>>,
     protection: &SharedMountProtection,
@@ -3733,6 +4447,7 @@ async fn scan_single_library(
         protection,
     )
     .await?;
+    scan.manual_metadata_refresh = !is_incremental_scan || manual_metadata_refresh;
     if let Some(input) = incremental.filter(|input| !input.collapsed) {
         scan.reconcile_dirs =
             recovery::eligible_dirs(&scan.library_paths, input.paths, &scan_targets);
@@ -3807,6 +4522,7 @@ impl LibraryScan {
             opts: effective_options,
             cancel_rx: Some(cancel_rx),
             is_incremental_scan,
+            manual_metadata_refresh: !is_incremental_scan,
             reconcile_dirs: Vec::new(),
             changed_sidecars,
             skip_enrichment,
@@ -5092,5 +5808,628 @@ mod tests {
                 .to_string()
                 .contains("Invalid LinlangAllowMassDelete")
         );
+    }
+
+    enum MockWatchBehavior {
+        Succeed,
+        Fail(WatchFailureKind, &'static str),
+        Hang {
+            started_tx: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+            captured_cancel: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+        },
+    }
+
+    struct MockWatchBackend {
+        watched: HashMap<i64, HashSet<PathBuf>>,
+        behaviors: HashMap<(i64, PathBuf), MockWatchBehavior>,
+        attempts: HashMap<(i64, PathBuf), usize>,
+        removed_roots: Vec<(i64, PathBuf)>,
+        triggered_scans: Arc<std::sync::Mutex<Vec<(i64, PathBuf)>>>,
+        install_tx: Option<mpsc::UnboundedSender<(i64, PathBuf)>>,
+    }
+
+    impl MockWatchBackend {
+        fn new() -> Self {
+            Self {
+                watched: HashMap::new(),
+                behaviors: HashMap::new(),
+                attempts: HashMap::new(),
+                removed_roots: Vec::new(),
+                triggered_scans: Arc::new(std::sync::Mutex::new(Vec::new())),
+                install_tx: None,
+            }
+        }
+    }
+
+    impl WatchRootBackend for MockWatchBackend {
+        type Handle = (i64, PathBuf);
+
+        fn unwatch_library(&mut self, library_id: i64) {
+            if let Some(roots) = self.watched.remove(&library_id) {
+                for root in roots {
+                    self.removed_roots.push((library_id, root));
+                }
+            }
+        }
+
+        fn retain_library_roots(&mut self, library_id: i64, desired_roots: &[PathBuf]) {
+            if let Some(roots) = self.watched.get_mut(&library_id) {
+                let mut removed = Vec::new();
+                roots.retain(|root| {
+                    let keep = desired_roots.iter().any(|desired| desired == root);
+                    if !keep {
+                        removed.push((library_id, root.clone()));
+                    }
+                    keep
+                });
+                self.removed_roots.extend(removed);
+                if roots.is_empty() {
+                    self.watched.remove(&library_id);
+                }
+            }
+        }
+
+        fn is_root_watched(&self, library_id: i64, path: &Path) -> bool {
+            self.watched
+                .get(&library_id)
+                .is_some_and(|roots| roots.contains(path))
+        }
+
+        fn watched_roots(&self, library_id: i64) -> Vec<PathBuf> {
+            let mut roots: Vec<PathBuf> = self
+                .watched
+                .get(&library_id)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            roots.sort();
+            roots
+        }
+
+        fn install_watched_root(&mut self, handle: Self::Handle) {
+            self.watched
+                .entry(handle.0)
+                .or_default()
+                .insert(handle.1.clone());
+            if let Some(tx) = &self.install_tx {
+                let _ = tx.send(handle);
+            }
+        }
+
+        fn start_watch_root(
+            &mut self,
+            library_id: i64,
+            path: PathBuf,
+            _all_library_roots: &[PathBuf],
+            cancelled: Arc<AtomicBool>,
+        ) -> futures_util::future::BoxFuture<'static, WatchRootAttempt<Self::Handle>> {
+            let key = (library_id, path.clone());
+            *self.attempts.entry(key.clone()).or_default() += 1;
+            match self.behaviors.get(&key) {
+                Some(MockWatchBehavior::Fail(kind, reason)) => {
+                    let kind = *kind;
+                    let reason = (*reason).to_owned();
+                    Box::pin(async move {
+                        WatchRootAttempt::Failed(FailedWatchRoot { path, kind, reason })
+                    })
+                }
+                Some(MockWatchBehavior::Hang {
+                    started_tx,
+                    captured_cancel,
+                }) => {
+                    let started_tx = lock_unpoisoned(started_tx).take();
+                    *lock_unpoisoned(captured_cancel) = Some(cancelled);
+                    Box::pin(async move {
+                        if let Some(tx) = started_tx {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<WatchRootAttempt<Self::Handle>>().await
+                    })
+                }
+                _ => Box::pin(async move { WatchRootAttempt::Watched((library_id, path)) }),
+            }
+        }
+
+        fn trigger_initial_scan(
+            &self,
+            library_id: i64,
+            path: PathBuf,
+        ) -> futures_util::future::BoxFuture<'_, Result<(), String>> {
+            let scans = Arc::clone(&self.triggered_scans);
+            Box::pin(async move {
+                lock_unpoisoned(&scans).push((library_id, path));
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watcher_reconcile_retries_failed_root_with_backoff_without_tearing_down_healthy_root_and_halts_degraded()
+     {
+        let healthy = PathBuf::from("/media/a_healthy");
+        let transient = PathBuf::from("/media/b_mount_pending");
+        let degraded = PathBuf::from("/media/c_enospc");
+
+        let mut backend = MockWatchBackend::new();
+        backend
+            .behaviors
+            .insert((1, healthy.clone()), MockWatchBehavior::Succeed);
+        backend.behaviors.insert(
+            (1, transient.clone()),
+            MockWatchBehavior::Fail(WatchFailureKind::Transient, "NotFound"),
+        );
+        backend.behaviors.insert(
+            (1, degraded.clone()),
+            MockWatchBehavior::Fail(WatchFailureKind::Degraded, "ENOSPC"),
+        );
+
+        let mut desired = BTreeMap::new();
+        desired.insert(
+            1,
+            DesiredLibraryWatch {
+                name: "Movies".into(),
+                paths: vec![healthy.clone(), transient.clone(), degraded.clone()],
+                suppress_initial_scan: false,
+            },
+        );
+        let mut state = WatcherReconcileState::default();
+
+        // Pass 1: healthy succeeds; transient schedules 5s backoff; degraded stops retrying.
+        let t0 = tokio::time::Instant::now();
+        reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            t0,
+            true,
+            Duration::from_secs(5),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(state.registered.get(&1), Some(&vec![healthy.clone()]));
+        assert_eq!(state.next_retry_at(), Some(t0 + Duration::from_secs(5)));
+        assert!(state.degraded_roots.contains(&(1, degraded.clone())));
+        assert_eq!(backend.attempts[&(1, healthy.clone())], 1);
+        assert_eq!(backend.attempts[&(1, transient.clone())], 1);
+        assert_eq!(backend.attempts[&(1, degraded.clone())], 1);
+        assert!(backend.removed_roots.is_empty());
+
+        // Pass 2 after 5s: transient fails again (backoff doubles to 10s); healthy untouched;
+        // degraded is NOT retried.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let t1 = tokio::time::Instant::now();
+        reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            t1,
+            false,
+            Duration::from_secs(5),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(state.registered.get(&1), Some(&vec![healthy.clone()]));
+        assert_eq!(state.next_retry_at(), Some(t1 + Duration::from_secs(10)));
+        assert_eq!(backend.attempts[&(1, healthy.clone())], 1);
+        assert_eq!(backend.attempts[&(1, transient.clone())], 2);
+        assert_eq!(backend.attempts[&(1, degraded.clone())], 1);
+        assert!(backend.removed_roots.is_empty());
+
+        // Pass 3 after 10s: transient mount comes online -> watched & registered;
+        // next_retry_at() becomes None because degraded root does NOT spin!
+        backend
+            .behaviors
+            .insert((1, transient.clone()), MockWatchBehavior::Succeed);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let t2 = tokio::time::Instant::now();
+        reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            t2,
+            false,
+            Duration::from_secs(5),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(
+            state.registered.get(&1),
+            Some(&vec![healthy.clone(), transient.clone()])
+        );
+        assert_eq!(state.next_retry_at(), None);
+        assert_eq!(backend.attempts[&(1, healthy.clone())], 1);
+        assert_eq!(backend.attempts[&(1, degraded.clone())], 1);
+        assert!(backend.removed_roots.is_empty());
+
+        // Explicit config reload (`reset_degraded = true`) allows degraded root to retry once.
+        reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            tokio::time::Instant::now(),
+            true,
+            Duration::from_secs(5),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(backend.attempts[&(1, degraded)], 2);
+        assert_eq!(state.next_retry_at(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watcher_reconcile_concurrent_and_cancelable_when_fuse_mount_hangs() {
+        let hung_root = PathBuf::from("/mnt/hung_fuse");
+        let healthy_root = PathBuf::from("/media/healthy_lib");
+        let (hung_started_tx, hung_started_rx) = oneshot::channel();
+        let (install_tx, mut install_rx) = mpsc::unbounded_channel();
+
+        let mut backend = MockWatchBackend::new();
+        backend.install_tx = Some(install_tx);
+        backend.behaviors.insert(
+            (1, hung_root.clone()),
+            MockWatchBehavior::Hang {
+                started_tx: std::sync::Mutex::new(Some(hung_started_tx)),
+                captured_cancel: std::sync::Mutex::new(None),
+            },
+        );
+        backend
+            .behaviors
+            .insert((2, healthy_root.clone()), MockWatchBehavior::Succeed);
+
+        let mut desired = BTreeMap::new();
+        desired.insert(
+            1,
+            DesiredLibraryWatch {
+                name: "HungFuse".into(),
+                paths: vec![hung_root.clone()],
+                suppress_initial_scan: true,
+            },
+        );
+        desired.insert(
+            2,
+            DesiredLibraryWatch {
+                name: "Healthy".into(),
+                paths: vec![healthy_root.clone()],
+                suppress_initial_scan: true,
+            },
+        );
+
+        let mut state = WatcherReconcileState::default();
+        {
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let mut fut = std::pin::pin!(reconcile_watchers_with_backend(
+                &desired,
+                &mut state,
+                &mut backend,
+                tokio::time::Instant::now(),
+                true,
+                Duration::from_secs(30),
+                async move { cancel_rx.await.unwrap_or(ReconcileInterrupt::Shutdown) },
+            ));
+
+            // Drive deterministically until BOTH the hung FUSE mount has started AND
+            // the concurrent healthy sibling library has been installed!
+            let mut started_rx = std::pin::pin!(hung_started_rx);
+            let mut hung_started = false;
+            let mut healthy_installed = false;
+            while !hung_started || !healthy_installed {
+                assert!(futures_util::poll!(&mut fut).is_pending());
+                if !hung_started && futures_util::poll!(&mut started_rx).is_ready() {
+                    hung_started = true;
+                }
+                if !healthy_installed && let Ok(installed) = install_rx.try_recv() {
+                    assert_eq!(installed, (2, healthy_root.clone()));
+                    healthy_installed = true;
+                }
+                tokio::task::yield_now().await;
+            }
+
+            // Shutdown interrupts immediately without waiting for the 30s timeout or hung FUSE mount.
+            let _ = cancel_tx.send(ReconcileInterrupt::Shutdown);
+            let interrupt = fut.await;
+            assert_eq!(interrupt, ReconcileInterrupt::Shutdown);
+        }
+        let cancel_flag = match backend.behaviors.get(&(1, hung_root.clone())) {
+            Some(MockWatchBehavior::Hang {
+                captured_cancel, ..
+            }) => lock_unpoisoned(captured_cancel)
+                .clone()
+                .expect("hung worker must have received a cancel flag"),
+            _ => panic!("expected Hang behavior"),
+        };
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "hung root worker must observe cancellation flag so watcher is dropped on unblock"
+        );
+        assert_eq!(
+            state.registered.get(&2),
+            Some(&vec![healthy_root.clone()]),
+            "healthy sibling library must already be registered while hung FUSE mount stalled"
+        );
+        assert!(!state.registered.contains_key(&1));
+
+        // Without external cancel, hung FUSE mount hits bounded root_timeout and schedules retry.
+        let (hung_started_tx2, _rx2) = oneshot::channel();
+        backend.behaviors.insert(
+            (1, hung_root.clone()),
+            MockWatchBehavior::Hang {
+                started_tx: std::sync::Mutex::new(Some(hung_started_tx2)),
+                captured_cancel: std::sync::Mutex::new(None),
+            },
+        );
+        let before = tokio::time::Instant::now();
+        let interrupt = reconcile_watchers_with_backend(
+            &desired,
+            &mut state,
+            &mut backend,
+            before,
+            false,
+            Duration::from_secs(5),
+            std::future::pending(),
+        )
+        .await;
+        assert_eq!(interrupt, ReconcileInterrupt::None);
+        assert_eq!(before.elapsed(), Duration::from_secs(5));
+        let timeout_cancel_flag = match backend.behaviors.get(&(1, hung_root)) {
+            Some(MockWatchBehavior::Hang {
+                captured_cancel, ..
+            }) => lock_unpoisoned(captured_cancel)
+                .clone()
+                .expect("timed-out hung worker must have received a cancel flag"),
+            _ => panic!("expected Hang behavior"),
+        };
+        assert!(timeout_cancel_flag.load(Ordering::Acquire));
+        assert!(!state.registered.contains_key(&1));
+        assert!(state.next_retry_at().is_some());
+    }
+
+    #[test]
+    fn automatic_refresh_initial_delay_aligns_to_last_scan_at_and_staggers_overdue_libraries() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let day = Duration::from_secs(86_400);
+
+        // Past scan within interval -> waits exact remaining duration.
+        let ten_hours_ago = now - chrono::Duration::hours(10);
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(ten_hours_ago), day, 0),
+            Duration::from_secs(14 * 3600)
+        );
+
+        // Overdue (exact boundary and strictly overdue) -> deterministic stagger starting at 0s,
+        // capped at MAX_OVERDUE_REFRESH_STAGGER.
+        let exactly_due = now - chrono::Duration::hours(24);
+        let overdue = now - chrono::Duration::hours(48);
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(exactly_due), day, 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(overdue), day, 1),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(overdue), day, 2),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(overdue), day, 100),
+            MAX_OVERDUE_REFRESH_STAGGER
+        );
+
+        // Never scanned (`None`) or future clock skew -> cleanly clamped to full interval.
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, None, day, 0),
+            day
+        );
+        let future_skew = now + chrono::Duration::hours(2);
+        assert_eq!(
+            compute_initial_automatic_refresh_delay(now, Some(future_skew), day, 0),
+            day
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_scheduled_refreshes_fires_overdue_promptly_and_waits_remaining_for_recent() {
+        use chrono::TimeZone;
+        let now = chrono::Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let make_lib = |id: i64, last_scan_at| LibraryRow {
+            id,
+            name: format!("Lib {id}"),
+            r#type: "movies".into(),
+            kind: "physical".into(),
+            external_list_id: None,
+            paths: serde_json::json!(["/media"]),
+            options: serde_json::json!({ "AutomaticRefreshIntervalDays": 1 }),
+            created_at: now - chrono::Duration::days(30),
+            last_scan_at,
+        };
+        let libs = vec![
+            make_lib(1, Some(now - chrono::Duration::hours(30))),
+            make_lib(2, Some(now - chrono::Duration::hours(25))),
+            make_lib(3, Some(now - chrono::Duration::hours(23))),
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut scheduled = HashMap::new();
+
+        reconcile_scheduled_refreshes_at(&tx, &libs, &mut scheduled, &shutdown_rx, now);
+
+        // Library 1 (overdue slot 0) fires immediately.
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("overdue slot 0 must fire immediately")
+            .expect("event delivered");
+        assert_eq!(first.library_id, Some(1));
+        assert!(matches!(first.kind, FsEventKind::ManualRefresh));
+
+        // Library 2 (overdue slot 1) fires at +15s; Library 3 has 1h remaining.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("overdue slot 1 must fire after 15s stagger")
+            .expect("event delivered");
+        assert_eq!(second.library_id, Some(2));
+        assert!(rx.try_recv().is_err(), "recent library 3 must still wait");
+
+        // Advance remaining 59m45s -> Library 3 fires right on schedule.
+        tokio::time::advance(Duration::from_secs(3600 - 15)).await;
+        let third = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("recent library 3 must fire at remaining interval")
+            .expect("event delivered");
+        assert_eq!(third.library_id, Some(3));
+
+        shutdown_tx.send_replace(true);
+        for (_, entry) in scheduled.drain() {
+            let _ = entry.task.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_directory_refresh_preserves_scoped_metadata_refresh_without_full_scan_or_mixing()
+    -> anyhow::Result<()> {
+        let state = crate::runtime::tests::test_state();
+        let indexer = state.indexer();
+        let pending_scans = Arc::new(tokio::sync::Mutex::new(PendingScanQueue::new()));
+        let scan_notify = Arc::new(tokio::sync::Notify::new());
+        let (deleted_tx, _deleted_rx) = mpsc::channel(16);
+        let protection = Arc::new(std::sync::Mutex::new(MountProtectionState::new()));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_jobs_tx, jobs_shutdown_rx) = watch::channel(false);
+        let (debounced_tx, debounced_rx) = mpsc::channel(16);
+        let (events_done, _events_drained) = oneshot::channel();
+
+        let ctx = EventRouterContext {
+            state: indexer,
+            pending_scans: Arc::clone(&pending_scans),
+            scan_notify: Arc::clone(&scan_notify),
+            deleted_media_tx: deleted_tx,
+            mount_protection: protection,
+            shutdown_rx,
+            jobs_shutdown_rx,
+        };
+        let router = tokio::spawn(run_fs_event_router(debounced_rx, ctx, events_done));
+
+        let lib_id = 77_i64;
+        let scoped_dir = PathBuf::from("/media/movies/Action");
+        let unrelated_file = PathBuf::from("/media/movies/Drama/film.mkv");
+
+        debounced_tx
+            .send(DebouncedFsEvent::from(FsEvent {
+                library_id: Some(lib_id),
+                path: scoped_dir.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            }))
+            .await?;
+        debounced_tx
+            .send(DebouncedFsEvent::from(FsEvent {
+                library_id: Some(lib_id),
+                path: unrelated_file.clone(),
+                kind: FsEventKind::Created,
+            }))
+            .await?;
+        drop(debounced_tx);
+        tokio::time::timeout(Duration::from_secs(2), router).await??;
+        shutdown_tx.send_replace(true);
+
+        let mut drained = Vec::new();
+        while let Some(req) = take_scan_request(&pending_scans).await {
+            drained.push(req);
+        }
+        assert_eq!(
+            drained.len(),
+            2,
+            "scoped manual directory refresh must stay separate from unrelated normal incremental events"
+        );
+
+        let manual_req = drained
+            .iter()
+            .find(|req| req.manual_metadata_refresh)
+            .expect("expected scoped manual directory refresh request");
+        assert_eq!(manual_req.library_id, Some(lib_id));
+        assert!(!manual_req.collapsed);
+        assert_eq!(
+            manual_req.incremental_paths,
+            Some(HashSet::from([scoped_dir]))
+        );
+
+        let normal_req = drained
+            .iter()
+            .find(|req| !req.manual_metadata_refresh)
+            .expect("expected normal incremental request for unrelated file");
+        assert_eq!(normal_req.library_id, Some(lib_id));
+        assert_eq!(
+            normal_req.incremental_paths,
+            Some(HashSet::from([unrelated_file]))
+        );
+
+        // Verify planner metadata policy: scoped manual refresh passes
+        // `is_incremental_scan && !manual_metadata_refresh == false`, preserving full
+        // remote scrape, missing art backfill, and TVDB crosswalk backfill without
+        // requiring local sidecars.
+        let is_incremental = true;
+        let scoped_incremental_flag = is_incremental && !manual_req.manual_metadata_refresh;
+        let normal_incremental_flag = is_incremental && !normal_req.manual_metadata_refresh;
+        assert!(!scoped_incremental_flag);
+        assert!(normal_incremental_flag);
+        assert!(existing_item_needs_metadata_refresh(
+            scoped_incremental_flag,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(existing_item_needs_metadata_refresh(
+            scoped_incremental_flag,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(existing_item_needs_metadata_refresh(
+            scoped_incremental_flag,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!existing_item_needs_metadata_refresh(
+            normal_incremental_flag,
+            true,
+            true,
+            true,
+            false,
+            false
+        ));
+        let folder_missing_art = HierarchyItem {
+            id: 1,
+            version_path: None,
+            catalog_changed: false,
+            needs_scrape: false,
+            force_title_search: false,
+            display_name: None,
+            image_tags: serde_json::json!({}),
+            backdrop_image_tags: serde_json::json!([]),
+            has_provider_ids: true,
+        };
+        let opts = effective_library_options(&serde_json::json!({}), "tvshows");
+        assert!(planner::needs_metadata_or_artwork(
+            &folder_missing_art,
+            "Series",
+            &opts,
+            &[],
+            scoped_incremental_flag,
+        ));
+        assert!(!planner::needs_metadata_or_artwork(
+            &folder_missing_art,
+            "Series",
+            &opts,
+            &[],
+            normal_incremental_flag,
+        ));
+        Ok(())
     }
 }

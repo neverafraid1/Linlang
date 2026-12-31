@@ -37,12 +37,7 @@ async fn local_series_provider_ids(
     read_local_metadata: bool,
 ) -> Result<Vec<(String, String)>, ScanReadError> {
     let mut raw = std::collections::HashMap::new();
-    if read_local_metadata
-        && let Some(path) = series_nfo_path
-        && probe_path_exists(path)
-            .await
-            .map_err(|e| ScanReadError::new(path, e))?
-    {
+    if read_local_metadata && let Some(path) = series_nfo_path {
         match emby_scanner::nfo::parse_file(path).await {
             Ok(nfo) => {
                 for (provider, value) in nfo.provider_ids {
@@ -52,6 +47,8 @@ async fn local_series_provider_ids(
                     }
                 }
             }
+            Err(emby_scanner::ScannerError::IoError(error))
+                if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(emby_scanner::ScannerError::IoError(error)) => {
                 return Err(ScanReadError::new(path, error));
             }
@@ -439,6 +436,12 @@ mod tests {
             nfo_anchors_identity,
             vec![("bangumi".into(), "400602".into())]
         );
+
+        // A missing NFO falls back cleanly to folder-name provider IDs without a prior stat.
+        let missing_nfo = other_folder.join("missing.nfo");
+        let fallback =
+            local_series_provider_ids(Some(&other_folder), Some(&missing_nfo), true).await?;
+        assert_eq!(fallback, vec![("tmdb".into(), "999999".into())]);
         Ok(())
     }
 }

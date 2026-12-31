@@ -95,7 +95,7 @@ fn reserve_subtitle_index(used: &mut HashSet<i64>, last: &mut i64) -> i64 {
 
 /// Probes retain even legacy path-only tracks. This broader preservation
 /// rule must never be used to authorize a scanner deletion.
-fn is_external_subtitle(stream: &JsonValue) -> bool {
+pub(super) fn is_external_subtitle(stream: &JsonValue) -> bool {
     stream
         .get("Type")
         .and_then(JsonValue::as_str)
@@ -537,11 +537,13 @@ pub(super) async fn replace_media_content_tx(
         .value(VerCol::RunTimeTicks, None::<i64>)
         .value(
             VerCol::ExtraData,
-            extra_data.sub(Expr::val("ChaptersProbedEmpty").cast_as("text")),
-        );
-    if let Some(target) = new_target {
-        update.value(VerCol::StrmTarget, target);
-    }
+            extra_data
+                .sub(Expr::val("ChaptersProbedEmpty").cast_as("text"))
+                .sub(Expr::val("SourceTypeSwitched").cast_as("text")),
+        )
+        // Explicitly clear `strm_target = NULL` when replacing with or switching
+        // to a local source (`new_target == None`) so stale STRM URLs never survive.
+        .value(VerCol::StrmTarget, new_target);
     tx.execute(&update).await.map_err(orm_err)?;
     Ok(())
 }

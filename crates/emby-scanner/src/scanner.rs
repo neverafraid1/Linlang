@@ -31,6 +31,25 @@ pub struct DiscoveredItem {
     pub mediainfo_sidecar_path: Option<PathBuf>,
 }
 
+/// Complete TV folder-level metadata assets discovered in a directory after
+/// reading the directory listing to EOF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedDirAssets {
+    pub dir: PathBuf,
+    pub series_nfo: Option<PathBuf>,
+    pub series_images: Vec<PathBuf>,
+    pub season_nfo: Option<PathBuf>,
+    pub season_images: Vec<PathBuf>,
+}
+
+/// Streaming scan output combining discovered media items with completed
+/// directory-level TV folder asset snapshots.
+#[derive(Debug, Clone)]
+pub enum ScanEvent {
+    Item(DiscoveredItem),
+    DirAssets(ScannedDirAssets),
+}
+
 /// Result of a directory scan.
 #[derive(Debug, Default)]
 pub struct ScanResult {
@@ -163,12 +182,76 @@ pub async fn scan_directory(
     Ok(ScanResult { items, ..result? })
 }
 
+#[derive(Clone, Copy)]
+enum ScanEventSink<'a> {
+    Items(&'a mpsc::Sender<DiscoveredItem>),
+    Events(&'a mpsc::Sender<ScanEvent>),
+}
+
+impl ScanEventSink<'_> {
+    fn collect_dir_assets(self) -> bool {
+        matches!(self, Self::Events(_))
+    }
+
+    async fn send_item(self, item: DiscoveredItem) -> bool {
+        match self {
+            Self::Items(tx) => tx.send(item).await.is_ok(),
+            Self::Events(tx) => tx.send(ScanEvent::Item(item)).await.is_ok(),
+        }
+    }
+
+    async fn send_dir_assets(self, assets: ScannedDirAssets) -> bool {
+        match self {
+            Self::Items(_) => true,
+            Self::Events(tx) => tx.send(ScanEvent::DirAssets(assets)).await.is_ok(),
+        }
+    }
+}
+
 /// Cancel-aware streaming scan supporting both recursive and shallow directory targets.
 pub async fn scan_targets_stream_with_options_cancelable(
     targets: &[ScanTarget],
     semaphore: Arc<Semaphore>,
     options: &ScanOptions,
     sender: &mpsc::Sender<DiscoveredItem>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> ScannerResult<ScanResult> {
+    scan_targets_stream_inner(
+        targets,
+        semaphore,
+        options,
+        ScanEventSink::Items(sender),
+        cancel_rx,
+    )
+    .await
+}
+
+/// Cancel-aware streaming scan that also emits a [`ScannedDirAssets`] record
+/// after each directory completes reading to EOF without missing entries,
+/// allowing TV hierarchy ingestion to reuse directory entries without a second
+/// `read_dir`.
+pub async fn scan_targets_stream_with_assets_cancelable(
+    targets: &[ScanTarget],
+    semaphore: Arc<Semaphore>,
+    options: &ScanOptions,
+    sender: &mpsc::Sender<ScanEvent>,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> ScannerResult<ScanResult> {
+    scan_targets_stream_inner(
+        targets,
+        semaphore,
+        options,
+        ScanEventSink::Events(sender),
+        cancel_rx,
+    )
+    .await
+}
+
+async fn scan_targets_stream_inner(
+    targets: &[ScanTarget],
+    semaphore: Arc<Semaphore>,
+    options: &ScanOptions,
+    sink: ScanEventSink<'_>,
     cancel_rx: Option<watch::Receiver<bool>>,
 ) -> ScannerResult<ScanResult> {
     let mut combined = ScanResult::default();
@@ -185,7 +268,7 @@ pub async fn scan_targets_stream_with_options_cancelable(
             &mut combined,
             options,
             &ignored_extensions,
-            sender,
+            sink,
             cancel_rx.as_ref(),
         )
         .await
@@ -220,10 +303,51 @@ fn directory_error(result: &mut ScanResult, dir: &Path, error: std::io::Error) {
 }
 
 #[derive(Default)]
+struct DirTvAssets {
+    series_nfo: Option<PathBuf>,
+    series_images: Vec<PathBuf>,
+    season_nfo: Option<PathBuf>,
+    season_images: Vec<PathBuf>,
+}
+
+#[derive(Default)]
 struct DirectoryFiles {
     media: Vec<PathBuf>,
     companions: Vec<PathBuf>,
     subdirs: Vec<PathBuf>,
+    tv_assets: DirTvAssets,
+}
+
+fn record_tv_folder_asset(assets: &mut DirTvAssets, path: &Path) {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    if file_name.eq_ignore_ascii_case("tvshow.nfo") {
+        if assets
+            .series_nfo
+            .as_ref()
+            .is_none_or(|current| path < current.as_path())
+        {
+            assets.series_nfo = Some(path.to_path_buf());
+        }
+        return;
+    }
+    if file_name.eq_ignore_ascii_case("season.nfo") {
+        if assets
+            .season_nfo
+            .as_ref()
+            .is_none_or(|current| path < current.as_path())
+        {
+            assets.season_nfo = Some(path.to_path_buf());
+        }
+        return;
+    }
+    if is_tv_folder_artwork(path, "Series") {
+        assets.series_images.push(path.to_path_buf());
+    }
+    if is_tv_folder_artwork(path, "Season") {
+        assets.season_images.push(path.to_path_buf());
+    }
 }
 
 async fn classify_file(
@@ -231,6 +355,7 @@ async fn classify_file(
     path: PathBuf,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
+    collect_tv_assets: bool,
     timeout: Duration,
 ) -> std::io::Result<()> {
     // IgnoreFileExtensions
@@ -258,16 +383,22 @@ async fn classify_file(
             }
         }
         files.media.push(path);
-    } else if is_nfo_file(&path)
-        || is_subtitle_file(&path)
-        || crate::formats::is_image_file(&path)
-        || is_mediainfo_sidecar_file(&path)
-    {
-        files.companions.push(path);
+    } else {
+        if collect_tv_assets {
+            record_tv_folder_asset(&mut files.tv_assets, &path);
+        }
+        if is_nfo_file(&path)
+            || is_subtitle_file(&path)
+            || crate::formats::is_image_file(&path)
+            || is_mediainfo_sidecar_file(&path)
+        {
+            files.companions.push(path);
+        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_directory_entry(
     dir: &Path,
     entry: tokio::fs::DirEntry,
@@ -275,6 +406,7 @@ async fn process_directory_entry(
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
+    collect_tv_assets: bool,
     timeout: Duration,
 ) -> Option<()> {
     result.total_files_scanned += 1;
@@ -328,8 +460,15 @@ async fn process_directory_entry(
         if target_meta.is_dir() {
             files.subdirs.push(path);
         } else if target_meta.is_file()
-            && let Err(error) =
-                classify_file(files, path, options, ignored_extensions, timeout).await
+            && let Err(error) = classify_file(
+                files,
+                path,
+                options,
+                ignored_extensions,
+                collect_tv_assets,
+                timeout,
+            )
+            .await
         {
             if error.kind() == std::io::ErrorKind::NotFound {
                 result.incomplete = true;
@@ -339,7 +478,15 @@ async fn process_directory_entry(
             return None;
         }
     } else if ft.is_file()
-        && let Err(error) = classify_file(files, path, options, ignored_extensions, timeout).await
+        && let Err(error) = classify_file(
+            files,
+            path,
+            options,
+            ignored_extensions,
+            collect_tv_assets,
+            timeout,
+        )
+        .await
     {
         if error.kind() == std::io::ErrorKind::NotFound {
             result.incomplete = true;
@@ -384,6 +531,7 @@ async fn read_directory_files(
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
+    collect_tv_assets: bool,
 ) -> Option<DirectoryFiles> {
     let entries = match traversal_io(TRAVERSAL_TIMEOUT, tokio::fs::read_dir(dir)).await {
         Ok(entries) => entries,
@@ -400,6 +548,7 @@ async fn read_directory_files(
         result,
         options,
         ignored_extensions,
+        collect_tv_assets,
         TRAVERSAL_TIMEOUT,
         DirEntryStream::Fs(entries),
     )
@@ -411,6 +560,7 @@ async fn read_directory_files_with(
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
+    collect_tv_assets: bool,
     timeout: Duration,
     mut stream: DirEntryStream,
 ) -> Option<DirectoryFiles> {
@@ -435,6 +585,7 @@ async fn read_directory_files_with(
             result,
             options,
             ignored_extensions,
+            collect_tv_assets,
             timeout,
         )
         .await?;
@@ -493,7 +644,7 @@ async fn emit_discovered_directory_items(
     dir: &Path,
     media_files: Vec<PathBuf>,
     companion_files: Vec<PathBuf>,
-    sender: &mpsc::Sender<DiscoveredItem>,
+    sink: ScanEventSink<'_>,
 ) -> bool {
     if media_files.is_empty() {
         return true;
@@ -501,7 +652,7 @@ async fn emit_discovered_directory_items(
     let companion_index = CompanionIndex::for_directory(&media_files, companion_files);
     for media_path in media_files {
         let item = build_discovered_item(dir, media_path, &companion_index);
-        if sender.send(item).await.is_err() {
+        if !sink.send_item(item).await {
             return false;
         }
     }
@@ -547,7 +698,7 @@ async fn scan_tree(
     result: &mut ScanResult,
     options: &ScanOptions,
     ignored_extensions: &HashSet<String>,
-    sender: &mpsc::Sender<DiscoveredItem>,
+    sink: ScanEventSink<'_>,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> bool {
     let mut stack = vec![TraversalStep::Enter {
@@ -605,11 +756,16 @@ async fn scan_tree(
         }
 
         let timeouts_before = result.timed_out_directories.len();
+        let incomplete_before = result.incomplete;
+        let errors_before = result.errors.len();
+        let collect_tv_assets = sink.collect_dir_assets();
         let Some(DirectoryFiles {
             media: mut media_files,
             companions: mut companion_files,
             mut subdirs,
-        }) = read_directory_files(&dir, result, options, ignored_extensions).await
+            mut tv_assets,
+        }) = read_directory_files(&dir, result, options, ignored_extensions, collect_tv_assets)
+            .await
         else {
             if result.timed_out_directories.len() != timeouts_before {
                 // Stop this target's stack, but let the caller scan sibling roots.
@@ -636,7 +792,27 @@ async fn scan_tree(
             continue;
         }
 
-        if !emit_discovered_directory_items(&dir, media_files, companion_files, sender).await {
+        if collect_tv_assets
+            && result.incomplete == incomplete_before
+            && result.errors.len() == errors_before
+        {
+            tv_assets.series_images.sort();
+            tv_assets.season_images.sort();
+            if !sink
+                .send_dir_assets(ScannedDirAssets {
+                    dir: dir.clone(),
+                    series_nfo: tv_assets.series_nfo,
+                    series_images: tv_assets.series_images,
+                    season_nfo: tv_assets.season_nfo,
+                    season_images: tv_assets.season_images,
+                })
+                .await
+            {
+                return false;
+            }
+        }
+
+        if !emit_discovered_directory_items(&dir, media_files, companion_files, sink).await {
             return false;
         }
 
@@ -911,6 +1087,7 @@ impl CompanionIndex {
             &mut result,
             options,
             &normalized_ignored_extensions(options),
+            false,
             TRAVERSAL_TIMEOUT,
             DirEntryStream::Fs(entries),
         )
@@ -1265,6 +1442,7 @@ mod tests {
                     &mut result,
                     &ScanOptions::default(),
                     &HashSet::new(),
+                    false,
                     Duration::from_millis(10),
                     DirEntryStream::Scripted(scripted.into_iter()),
                 ),
@@ -1684,6 +1862,7 @@ mod tests {
                 ..Default::default()
             },
             &HashSet::new(),
+            false,
             Duration::from_secs(1),
             DirEntryStream::Scripted(scripted.into_iter()),
         )
@@ -1986,5 +2165,97 @@ mod tests {
             !result.excluded_prefixes.contains(&root),
             "must record logical cycle path, never the ancestor target root"
         );
+    }
+
+    #[tokio::test]
+    async fn asset_stream_emits_tv_dir_assets_before_items_including_tbn_and_empty_dirs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let root = temp_dir.path();
+        let show = root.join("Show");
+        let season1 = show.join("Season 1");
+        let empty_show = root.join("EmptyShow");
+        std::fs::create_dir_all(&season1).unwrap();
+        std::fs::create_dir_all(&empty_show).unwrap();
+
+        let tvshow_nfo = show.join("tvshow.nfo");
+        let show_poster_tbn = show.join("poster.tbn");
+        let show_tiff = show.join("poster.tiff");
+        let season_nfo = season1.join("season.nfo");
+        let season_poster_tbn = season1.join("Season01-poster.tbn");
+        let episode = season1.join("Show S01E01.mkv");
+        std::fs::write(&tvshow_nfo, "<tvshow/>").unwrap();
+        std::fs::write(&show_poster_tbn, b"img").unwrap();
+        std::fs::write(&show_tiff, b"tiff").unwrap();
+        std::fs::write(&season_nfo, "<season/>").unwrap();
+        std::fs::write(&season_poster_tbn, b"img").unwrap();
+        std::fs::write(&episode, b"video").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let root_target = root.to_path_buf();
+        let scan = async move {
+            scan_targets_stream_with_assets_cancelable(
+                &[ScanTarget::RecursiveDir(root_target)],
+                Arc::new(Semaphore::new(4)),
+                &ScanOptions::default(),
+                &tx,
+                None,
+            )
+            .await
+        };
+        let collect = async {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        };
+        let (result, events) = tokio::join!(scan, collect);
+        let result = result.unwrap();
+        assert!(!result.incomplete);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+        let show_pos = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::DirAssets(a) if a.dir == show))
+            .expect("Show DirAssets emitted");
+        let season_pos = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::DirAssets(a) if a.dir == season1))
+            .expect("Season 1 DirAssets emitted");
+        let episode_pos = events
+            .iter()
+            .position(|e| matches!(e, ScanEvent::Item(i) if i.media_path == episode))
+            .expect("Episode item emitted");
+        assert!(show_pos < season_pos && season_pos < episode_pos);
+
+        let ScanEvent::DirAssets(show_assets) = &events[show_pos] else {
+            panic!("expected DirAssets for Show");
+        };
+        assert_eq!(show_assets.series_nfo.as_ref(), Some(&tvshow_nfo));
+        assert_eq!(show_assets.series_images, vec![show_poster_tbn.clone()]);
+        assert!(
+            !show_assets.series_images.contains(&show_tiff),
+            "TV folder artwork policy excludes .tiff"
+        );
+
+        let ScanEvent::DirAssets(season_assets) = &events[season_pos] else {
+            panic!("expected DirAssets for Season 1");
+        };
+        assert_eq!(season_assets.season_nfo.as_ref(), Some(&season_nfo));
+        assert_eq!(season_assets.season_images, vec![season_poster_tbn.clone()]);
+        assert!(
+            !season_assets.series_images.contains(&season_poster_tbn),
+            "season*-poster.* belongs to Season artwork only"
+        );
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ScanEvent::DirAssets(a)
+                if a.dir == empty_show
+                    && a.series_nfo.is_none()
+                    && a.series_images.is_empty()
+                    && a.season_nfo.is_none()
+                    && a.season_images.is_empty()
+        )));
     }
 }

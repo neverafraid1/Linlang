@@ -40,6 +40,50 @@ pub(crate) fn should_ingest_created_file(path: &Path) -> bool {
         || emby_scanner::formats::is_image_file(path)
 }
 
+/// Pre-filter confirmed no-op CloudDrive2 push events (such as empty directory
+/// creations or non-media/non-sidecar temporary files) BEFORE querying or
+/// matching library roots.
+pub(crate) fn is_relevant_cloud_change(change: &CloudFsChange) -> bool {
+    match change.kind {
+        CloudFsChangeKind::Create => {
+            !change.is_directory
+                && change
+                    .server_paths
+                    .iter()
+                    .any(|p| should_ingest_created_file(Path::new(p)))
+        }
+        CloudFsChangeKind::Delete => {
+            if change.is_directory {
+                !change.server_paths.is_empty()
+            } else {
+                change
+                    .server_paths
+                    .iter()
+                    .any(|p| should_ingest_created_file(Path::new(p)))
+            }
+        }
+        CloudFsChangeKind::Rename => {
+            if change.is_directory {
+                !change.rename_pairs.is_empty()
+                    || !change.server_paths.is_empty()
+                    || !change.new_server_paths.is_empty()
+            } else {
+                change.rename_pairs.iter().any(|(old, new)| {
+                    should_ingest_created_file(Path::new(old))
+                        || should_ingest_created_file(Path::new(new))
+                }) || change
+                    .server_paths
+                    .iter()
+                    .any(|p| should_ingest_created_file(Path::new(p)))
+                    || change
+                        .new_server_paths
+                        .iter()
+                        .any(|p| should_ingest_created_file(Path::new(p)))
+            }
+        }
+    }
+}
+
 // Preserve the original event path through debounce. Only the scanner
 // knows whether parent-directory discovery authorizes reconciliation.
 fn delete_event(library_id: i64, path: &Path, is_directory: bool) -> Option<FsEvent> {
@@ -129,7 +173,9 @@ pub fn start_clouddrive_bridge(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let (change_tx, mut change_rx) = mpsc::channel::<CloudFsChange>(512);
+    let mut config_reload = service.subscribe_config_reload();
     let monitor_handle = service.start_monitor(change_tx, shutdown_rx.clone());
+    let mut roots_cache = CloudRootsCache::new(indexing.subscribe_cloud_roots());
     let bridge = CloudEvents {
         db,
         indexing,
@@ -142,25 +188,28 @@ pub fn start_clouddrive_bridge(
         retry_interval.tick().await;
 
         let mut retries: VecDeque<RetryChange> = VecDeque::new();
-
-        // Consume only changes already queued. No timer or long-lived root cache
-        // is needed to share one physical path lookup across a burst.
         let mut changes = Vec::new();
         loop {
             tokio::select! {
                 _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                reloaded = config_reload.changed() => {
+                    if !reloaded {
+                        break;
+                    }
+                    clear_retries_on_config_reload(&mut retries);
+                }
                 _ = retry_interval.tick(), if !retries.is_empty() => {
                     let now = Instant::now();
                     let (due, deferred): (VecDeque<_>, _) = retries.drain(..)
                         .partition(|item| item.retry_at <= now);
                     retries = deferred;
-                    dispatch_batch(&bridge, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
+                    dispatch_batch(&bridge, &mut roots_cache, due.into_iter().map(|item| (item.change, item.attempts)), &mut retries).await;
                 }
                 count = change_rx.recv_many(&mut changes, MAX_BRIDGE_RETRY_EVENTS) => {
                     if count == 0 {
                         break;
                     }
-                    dispatch_batch(&bridge, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
+                    dispatch_batch(&bridge, &mut roots_cache, changes.drain(..).map(|change| (change, 0)), &mut retries).await;
                 }
             }
         }
@@ -193,13 +242,56 @@ async fn sweep_loop<F: Future<Output = ()>>(
     }
 }
 
-fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, attempts: u8) {
-    if attempts > MAX_BRIDGE_RETRY_ATTEMPTS {
-        warn!("Dropping CloudDrive2 change after {MAX_BRIDGE_RETRY_ATTEMPTS} failed DB retries");
-        return;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RetryQueueOutcome {
+    dropped_exhausted: usize,
+    dropped_evicted: usize,
+}
+
+fn clear_retries_on_config_reload(retries: &mut VecDeque<RetryChange>) -> usize {
+    let dropped_count = retries.len();
+    if dropped_count > 0 {
+        retries.clear();
+        warn!(
+            dropped_count,
+            reason = "config_reloaded",
+            "Dropping stale CloudDrive2 retry events after configuration reload"
+        );
     }
-    if retries.len() >= MAX_BRIDGE_RETRY_EVENTS {
-        retries.pop_front();
+    dropped_count
+}
+
+fn enqueue_retry(
+    retries: &mut VecDeque<RetryChange>,
+    change: CloudFsChange,
+    attempts: u8,
+) -> RetryQueueOutcome {
+    if attempts > MAX_BRIDGE_RETRY_ATTEMPTS {
+        warn!(
+            dropped_count = 1,
+            reason = "max_retries_exceeded",
+            attempts,
+            kind = ?change.kind,
+            "Dropping CloudDrive2 change after {MAX_BRIDGE_RETRY_ATTEMPTS} failed DB retries"
+        );
+        return RetryQueueOutcome {
+            dropped_exhausted: 1,
+            dropped_evicted: 0,
+        };
+    }
+    let mut dropped_evicted = 0;
+    if retries.len() >= MAX_BRIDGE_RETRY_EVENTS
+        && let Some(evicted) = retries.pop_front()
+    {
+        dropped_evicted = 1;
+        warn!(
+            dropped_count = 1,
+            reason = "retry_queue_full",
+            queue_capacity = MAX_BRIDGE_RETRY_EVENTS,
+            kind = ?evicted.change.kind,
+            attempts = evicted.attempts,
+            "Evicting oldest queued CloudDrive2 change from bounded retry queue"
+        );
     }
     let delay = BRIDGE_RETRY_INTERVAL.saturating_mul(u32::from(attempts));
     retries.push_back(RetryChange {
@@ -207,6 +299,10 @@ fn enqueue_retry(retries: &mut VecDeque<RetryChange>, change: CloudFsChange, att
         attempts,
         retry_at: Instant::now() + delay,
     });
+    RetryQueueOutcome {
+        dropped_exhausted: 0,
+        dropped_evicted,
+    }
 }
 
 // A bad library must not disable the monitor for every other library.
@@ -234,27 +330,95 @@ impl CloudRoots {
     }
 }
 
+/// Caches decoded physical library roots for the CloudDrive2 bridge,
+/// invalidated via a dedicated `watch::Receiver<u64>` on [`IndexingState`]
+/// without competing with `library_watchers_notify`.
+struct CloudRootsCache {
+    roots_rx: watch::Receiver<u64>,
+    cached: Option<(u64, Arc<CloudRoots>)>,
+}
+
+impl CloudRootsCache {
+    fn new(roots_rx: watch::Receiver<u64>) -> Self {
+        Self {
+            roots_rx,
+            cached: None,
+        }
+    }
+
+    async fn get_or_load<F, Fut>(&mut self, mut load: F) -> emby_db::DbResult<Arc<CloudRoots>>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = emby_db::DbResult<Vec<(i64, serde_json::Value)>>>,
+    {
+        let before = *self.roots_rx.borrow_and_update();
+        if let Some((cached_seq, roots)) = &self.cached
+            && *cached_seq == before
+        {
+            return Ok(Arc::clone(roots));
+        }
+
+        let rows = load().await?;
+        let roots = Arc::new(CloudRoots::decode(rows));
+        if *self.roots_rx.borrow() == before {
+            self.cached = Some((before, Arc::clone(&roots)));
+            return Ok(roots);
+        }
+
+        // Library roots mutated while our query was in flight; reject stale cache
+        // fill and reload once against the latest invalidation sequence.
+        let latest = *self.roots_rx.borrow_and_update();
+        let fresh_rows = load().await?;
+        let fresh_roots = Arc::new(CloudRoots::decode(fresh_rows));
+        if *self.roots_rx.borrow() == latest {
+            self.cached = Some((latest, Arc::clone(&fresh_roots)));
+        } else {
+            self.cached = None;
+        }
+        Ok(fresh_roots)
+    }
+}
+
 async fn dispatch_batch(
     bridge: &CloudEvents,
-    changes: impl ExactSizeIterator<Item = (CloudFsChange, u8)>,
+    roots_cache: &mut CloudRootsCache,
+    changes: impl IntoIterator<Item = (CloudFsChange, u8)>,
     retries: &mut VecDeque<RetryChange>,
 ) {
-    if changes.len() == 0 {
+    let relevant: Vec<(CloudFsChange, u8)> = changes
+        .into_iter()
+        .filter(|(change, _)| is_relevant_cloud_change(change))
+        .collect();
+    if relevant.is_empty() {
         return;
     }
-    match emby_db::repo::libraries::physical_paths(&bridge.db, None).await {
-        Ok(rows) => {
-            let roots = CloudRoots::decode(rows);
-            for (change, _) in changes {
+    let db = &bridge.db;
+    match roots_cache
+        .get_or_load(|| emby_db::repo::libraries::physical_paths(db, None))
+        .await
+    {
+        Ok(roots) => {
+            for (change, _) in relevant {
                 dispatch_cloud_change(bridge, &roots, &change).await;
             }
         }
         Err(error) => {
-            warn!(%error, count = changes.len(), "Cannot load library roots for CloudDrive changes");
             if error.is_retryable_db_error() {
-                for (change, attempts) in changes {
-                    enqueue_retry(retries, change, attempts.saturating_add(1));
+                warn!(
+                    %error,
+                    count = relevant.len(),
+                    "Cannot load library roots for CloudDrive changes; scheduling bounded retry"
+                );
+                for (change, attempts) in relevant {
+                    let _ = enqueue_retry(retries, change, attempts.saturating_add(1));
                 }
+            } else {
+                warn!(
+                    %error,
+                    dropped_count = relevant.len(),
+                    reason = "non_retryable_db_error",
+                    "Dropping CloudDrive2 changes after permanent database error while loading library roots"
+                );
             }
         }
     }
@@ -676,5 +840,207 @@ mod tests {
             matches!(e.kind, FsEventKind::Created)
                 && e.path == Path::new("/media/Movies/Inception/Inception.nfo")
         }));
+    }
+
+    #[test]
+    fn noop_cloud_changes_are_prefiltered_before_matching_library_roots() {
+        let mk = |kind, is_directory, paths: &[&str]| CloudFsChange {
+            kind,
+            is_directory,
+            server_paths: paths.iter().map(|s| (*s).to_owned()).collect(),
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+
+        // Confirmed no-ops: empty dir creates, non-media/non-sidecar temp files, empty path lists.
+        assert!(!is_relevant_cloud_change(&mk(
+            CloudFsChangeKind::Create,
+            true,
+            &["/media/Movies/NewDir"],
+        )));
+        assert!(!is_relevant_cloud_change(&mk(
+            CloudFsChangeKind::Create,
+            false,
+            &["/media/Movies/.DS_Store", "/media/Movies/movie.mkv.part"],
+        )));
+        assert!(!is_relevant_cloud_change(&mk(
+            CloudFsChangeKind::Delete,
+            false,
+            &["/media/Movies/movie.mkv.tmp"],
+        )));
+        assert!(!is_relevant_cloud_change(&CloudFsChange {
+            kind: CloudFsChangeKind::Rename,
+            is_directory: false,
+            server_paths: vec!["/media/a.tmp".into()],
+            new_server_paths: vec!["/media/b.part".into()],
+            rename_pairs: vec![("/media/a.tmp".into(), "/media/b.part".into())],
+        }));
+
+        // Relevant changes: media/sidecar creates/deletes, directory deletes, dir & media renames.
+        assert!(is_relevant_cloud_change(&mk(
+            CloudFsChangeKind::Create,
+            false,
+            &["/media/Movies/.DS_Store", "/media/Movies/movie.mkv"],
+        )));
+        assert!(is_relevant_cloud_change(&mk(
+            CloudFsChangeKind::Delete,
+            true,
+            &["/media/Movies/RemovedDir"],
+        )));
+        assert!(is_relevant_cloud_change(&CloudFsChange {
+            kind: CloudFsChangeKind::Rename,
+            is_directory: false,
+            server_paths: vec!["/media/a.part".into()],
+            new_server_paths: vec!["/media/a.mkv".into()],
+            rename_pairs: vec![("/media/a.part".into(), "/media/a.mkv".into())],
+        }));
+        assert!(is_relevant_cloud_change(&CloudFsChange {
+            kind: CloudFsChangeKind::Rename,
+            is_directory: true,
+            server_paths: vec!["/media/OldDir".into()],
+            new_server_paths: vec!["/media/NewDir".into()],
+            rename_pairs: vec![("/media/OldDir".into(), "/media/NewDir".into())],
+        }));
+    }
+
+    #[tokio::test]
+    async fn cloud_roots_cache_invalidates_via_watch_without_stealing_watcher_notify_or_caching_stale_loads()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::oneshot;
+
+        let state = crate::runtime::tests::test_state();
+        let indexing = state.indexing.clone();
+        let mut cache = CloudRootsCache::new(indexing.subscribe_cloud_roots());
+        let loads = Arc::new(AtomicUsize::new(0));
+
+        // 1. Cold load caches snapshot; second lookup hits cache with 0 extra DB calls.
+        let r1 = cache
+            .get_or_load(|| {
+                loads.fetch_add(1, Ordering::SeqCst);
+                async { Ok(vec![(1, serde_json::json!(["/movies"]))]) }
+            })
+            .await
+            .unwrap();
+        let r2 = cache
+            .get_or_load(|| {
+                loads.fetch_add(1, Ordering::SeqCst);
+                async { Ok(vec![(99, serde_json::json!(["/unexpected"]))]) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.valid, vec![(1, vec!["/movies".to_string()])]);
+        assert_eq!(r2.valid, r1.valid);
+
+        // 2. notify_library_watchers invalidates CloudRootsCache AND still delivers
+        //    library_watchers_notify to the watcher reconciler (never stolen!).
+        let watcher_wait = indexing.library_watchers_notify.notified();
+        tokio::pin!(watcher_wait);
+        watcher_wait.as_mut().enable();
+        indexing.notify_library_watchers();
+
+        let r3 = cache
+            .get_or_load(|| {
+                loads.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok(vec![
+                        (1, serde_json::json!(["/movies", null])),
+                        (2, serde_json::json!(["/tv"])),
+                    ])
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        assert!(r3.incomplete);
+        assert_eq!(r3.valid, vec![(2, vec!["/tv".to_string()])]);
+        assert!(futures_util::poll!(&mut watcher_wait).is_ready());
+
+        // 3. Invalidation arriving while a DB load is in flight rejects the stale snapshot
+        //    and reloads against the latest sequence.
+        indexing.invalidate_cloud_roots();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut entered_tx = Some(entered_tx);
+        let mut release_rx = Some(release_rx);
+        let attempt = Arc::new(AtomicUsize::new(0));
+        let load_fut = cache.get_or_load(|| {
+            let call = attempt.fetch_add(1, Ordering::SeqCst);
+            let entered = entered_tx.take();
+            let release = release_rx.take();
+            async move {
+                if call == 0 {
+                    if let Some(tx) = entered {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    Ok(vec![(1, serde_json::json!(["/stale"]))])
+                } else {
+                    Ok(vec![(3, serde_json::json!(["/fresh"]))])
+                }
+            }
+        });
+        tokio::pin!(load_fut);
+        assert!(futures_util::poll!(&mut load_fut).is_pending());
+        entered_rx.await.unwrap();
+        indexing.invalidate_cloud_roots();
+        release_tx.send(()).unwrap();
+        let fresh = load_fut.await.unwrap();
+        assert_eq!(fresh.valid, vec![(3, vec!["/fresh".to_string()])]);
+        assert_eq!(attempt.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn retry_queue_eviction_exhaustion_and_config_reload_clear_are_explicitly_accounted() {
+        let mk_change = |idx: usize| CloudFsChange {
+            kind: CloudFsChangeKind::Create,
+            is_directory: false,
+            server_paths: vec![format!("/media/Movies/film-{idx}.mkv")],
+            new_server_paths: Vec::new(),
+            rename_pairs: Vec::new(),
+        };
+
+        let mut retries = VecDeque::new();
+        for idx in 0..MAX_BRIDGE_RETRY_EVENTS {
+            let out = enqueue_retry(&mut retries, mk_change(idx), 1);
+            assert_eq!(out, RetryQueueOutcome::default());
+        }
+        assert_eq!(retries.len(), MAX_BRIDGE_RETRY_EVENTS);
+
+        // Overflow evicts oldest entry explicitly.
+        let evicted = enqueue_retry(&mut retries, mk_change(MAX_BRIDGE_RETRY_EVENTS), 1);
+        assert_eq!(
+            evicted,
+            RetryQueueOutcome {
+                dropped_exhausted: 0,
+                dropped_evicted: 1,
+            }
+        );
+        assert_eq!(retries.len(), MAX_BRIDGE_RETRY_EVENTS);
+        assert_eq!(
+            retries.front().unwrap().change.server_paths,
+            vec!["/media/Movies/film-1.mkv"]
+        );
+
+        // Exhausted attempts drop without entering queue.
+        let exhausted = enqueue_retry(&mut retries, mk_change(999), MAX_BRIDGE_RETRY_ATTEMPTS + 1);
+        assert_eq!(
+            exhausted,
+            RetryQueueOutcome {
+                dropped_exhausted: 1,
+                dropped_evicted: 0,
+            }
+        );
+
+        // Config reload drops all stale queued retries cleanly.
+        assert_eq!(
+            clear_retries_on_config_reload(&mut retries),
+            MAX_BRIDGE_RETRY_EVENTS
+        );
+        assert!(retries.is_empty());
+        assert_eq!(clear_retries_on_config_reload(&mut retries), 0);
     }
 }

@@ -139,7 +139,17 @@ impl IndexingState {
         self.pending_tv_orphan_prunes.remove(&library_id).is_some()
     }
 
+    pub fn invalidate_cloud_roots(&self) {
+        self.cloud_roots_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    pub fn subscribe_cloud_roots(&self) -> watch::Receiver<u64> {
+        self.cloud_roots_tx.subscribe()
+    }
+
     pub fn notify_library_watchers(&self) {
+        self.invalidate_cloud_roots();
         self.library_watchers_notify.notify_one();
     }
 

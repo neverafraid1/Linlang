@@ -29,6 +29,34 @@ pub struct RefreshLibraryQuery {
     library_id: Option<String>,
 }
 
+/// Returns `true` iff `dir` is strictly inside at least one configured physical
+/// root of the library and does NOT equal or enclose any configured root.
+fn is_strict_library_subdir(roots: &[String], dir: &Path) -> bool {
+    if !dir.is_absolute()
+        || dir
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let contained = roots.iter().any(|root| dir.starts_with(Path::new(root)));
+    let equals_or_encloses_root = roots.iter().any(|root| Path::new(root).starts_with(dir));
+    contained && !equals_or_encloses_root
+}
+
+fn plan_refresh_event(
+    roots: &[String],
+    directory: Option<&Path>,
+) -> (std::path::PathBuf, FsEventKind) {
+    match directory {
+        Some(dir) if is_strict_library_subdir(roots, dir) => {
+            (dir.to_path_buf(), FsEventKind::ManualDirectoryRefresh)
+        }
+        Some(dir) => (dir.to_path_buf(), FsEventKind::ManualRefresh),
+        None => (std::path::PathBuf::from("/"), FsEventKind::ManualRefresh),
+    }
+}
+
 pub async fn refresh_library(state: &LibraryAdmin, query: RefreshLibraryQuery) -> AppResult<()> {
     let directory = query
         .directory
@@ -41,19 +69,28 @@ pub async fn refresh_library(state: &LibraryAdmin, query: RefreshLibraryQuery) -
         if library.is_virtual() || emby_db::repo::libraries::is_boxsets_library(&library) {
             return Ok(());
         }
-        enqueue_library_refresh(
-            state,
-            Some(library.id),
-            directory.unwrap_or_else(|| std::path::PathBuf::from("/")),
-        )
-        .await?;
+        let roots = library_paths(&library)?;
+        let (path, kind) = plan_refresh_event(&roots, directory.as_deref());
+        enqueue_library_refresh(state, Some(library.id), path, kind).await?;
     } else if let Some(directory) = directory {
         let libraries = physical_library_paths(&state.db, None).await?;
         for library_id in libraries_for_media_path(&libraries, &directory) {
-            enqueue_library_refresh(state, Some(library_id), directory.clone()).await?;
+            let roots = libraries
+                .iter()
+                .find(|(id, _)| *id == library_id)
+                .map(|(_, paths)| paths.as_slice())
+                .unwrap_or(&[]);
+            let (path, kind) = plan_refresh_event(roots, Some(&directory));
+            enqueue_library_refresh(state, Some(library_id), path, kind).await?;
         }
     } else {
-        enqueue_library_refresh(state, None, std::path::PathBuf::from("/")).await?;
+        enqueue_library_refresh(
+            state,
+            None,
+            std::path::PathBuf::from("/"),
+            FsEventKind::ManualRefresh,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -62,6 +99,7 @@ async fn enqueue_library_refresh(
     state: &LibraryAdmin,
     library_id: Option<i64>,
     path: impl Into<std::path::PathBuf>,
+    kind: FsEventKind,
 ) -> AppResult<()> {
     state
         .indexing
@@ -69,7 +107,7 @@ async fn enqueue_library_refresh(
         .send(FsEvent {
             library_id,
             path: path.into(),
-            kind: FsEventKind::ManualRefresh,
+            kind,
         })
         .await
         .map_err(|_| AppError::ServiceUnavailable("媒体库扫描队列暂不可用".into()))
@@ -328,7 +366,13 @@ pub async fn create_virtual_folder(
     state.invalidate_all_visible_library_ids().await;
     state.indexing.notify_library_watchers();
     if refresh_library {
-        enqueue_library_refresh(state, Some(id), std::path::PathBuf::from("/")).await?;
+        enqueue_library_refresh(
+            state,
+            Some(id),
+            std::path::PathBuf::from("/"),
+            FsEventKind::ManualRefresh,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -541,7 +585,8 @@ async fn commit_locations(
                 }
                 if refresh && let Some(path) = updated_paths.as_ref().and_then(|paths| paths.last())
                 {
-                    enqueue_library_refresh(&owner, Some(id), path).await?;
+                    enqueue_library_refresh(&owner, Some(id), path, FsEventKind::ManualRefresh)
+                        .await?;
                 }
             }
             Ok(())
@@ -985,5 +1030,51 @@ mod tests {
             json!("smb://nas/share/movies")
         );
         Ok(())
+    }
+
+    #[test]
+    fn refresh_library_scopes_only_strict_subdirectories_and_keeps_roots_full() {
+        let roots = vec![
+            "/media/movies".to_owned(),
+            "/media/archive/nested".to_owned(),
+        ];
+
+        // Strict subdirectories emit ManualDirectoryRefresh.
+        let (path, kind) = super::plan_refresh_event(
+            &roots,
+            Some(std::path::Path::new("/media/movies/Action (2024)")),
+        );
+        assert_eq!(path, std::path::Path::new("/media/movies/Action (2024)"));
+        assert!(matches!(kind, FsEventKind::ManualDirectoryRefresh));
+
+        let (nested_sub, nested_kind) = super::plan_refresh_event(
+            &roots,
+            Some(std::path::Path::new("/media/archive/nested/Classic")),
+        );
+        assert_eq!(
+            nested_sub,
+            std::path::Path::new("/media/archive/nested/Classic")
+        );
+        assert!(matches!(nested_kind, FsEventKind::ManualDirectoryRefresh));
+
+        // Exact root (with or without trailing slash), ancestor enclosing a root,
+        // parent-dir traversal, relative path, outside path, or None -> full ManualRefresh.
+        for full_case in [
+            None,
+            Some("/media/movies"),
+            Some("/media/movies/"),
+            Some("/media/movies/."),
+            Some("/media/archive/nested"),
+            Some("/media/archive"),
+            Some("/media/movies/../shows"),
+            Some("relative/Action"),
+            Some("/media/movies-extra/Action"),
+        ] {
+            let (_, kind) = super::plan_refresh_event(&roots, full_case.map(std::path::Path::new));
+            assert!(
+                matches!(kind, FsEventKind::ManualRefresh),
+                "expected ManualRefresh for {full_case:?}, got {kind:?}"
+            );
+        }
     }
 }

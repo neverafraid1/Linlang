@@ -141,7 +141,8 @@ pub use lookup::{
     playback_history_item_meta_by_versions, playback_versions, playlist_targets,
     playlist_targets_with_policy, removal_candidates, removal_is_visible,
     tv_child_candidates_by_series_providers, version_candidates_by_emby_import,
-    version_candidates_by_paths, version_paths_for_entity, visible_version_ids,
+    version_candidates_by_paths, version_paths_by_ids, version_paths_for_entity,
+    visible_version_ids,
 };
 pub use query::{
     ItemQuery, MixedPage, VirtualLibraryQuery, canonical_item_type, count_rule_libraries,
@@ -165,14 +166,15 @@ pub use write::{
     ScannedEpisode, StagedDeletion, TagAction, apply_manual_identification, delete, delete_many,
     delete_many_matching_paths, delete_orphaned_synthetic_tv_containers, detach_library_root,
     edit_media_streams, edit_media_streams_and_check_paths, has_stream_path, insert,
-    insert_independent_scan_files, insert_migrated_item, insert_with_status,
-    invalidate_media_info_for_version, is_managed_subtitle_path, mark_chapters_probed_empty,
-    merge_chapter_images, merge_intro_markers, migrate_renamed_directory_paths,
-    migrate_renamed_file_path, persist_probed_media, replace_media_content,
-    replace_scanned_version, replace_version_with_insert, reset_metadata_fields_for_versions,
-    reset_provider_identity_for_version, set_item_public, stage_planned_versions,
-    sync_external_subtitles, update_chapters, update_item_tags, update_media_info, update_metadata,
-    update_strm_target, update_tv_episode_structure, update_version_path,
+    insert_independent_scan_files, insert_migrated_item, insert_scan_files_partitioned,
+    insert_with_status, invalidate_media_info_for_version, is_managed_subtitle_path,
+    mark_chapters_probed_empty, merge_chapter_images, merge_intro_markers,
+    migrate_renamed_directory_paths, migrate_renamed_file_path, persist_probed_media,
+    replace_media_content, replace_scanned_version, replace_version_with_insert,
+    reset_metadata_fields_for_versions, reset_provider_identity_for_version, set_item_public,
+    stage_planned_versions, sync_external_subtitles, update_chapters, update_item_tags,
+    update_media_info, update_metadata, update_strm_target, update_tv_episode_structure,
+    update_version_path,
 };
 
 pub(super) use crate::repo::visibility::inherited_official_rating_sql;

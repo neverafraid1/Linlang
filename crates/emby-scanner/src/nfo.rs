@@ -62,6 +62,7 @@ pub struct NfoActor {
 
 #[derive(Default)]
 struct NfoParseState {
+    root_tag: String,
     current_tag: String,
     current_text: String,
     current_actor: NfoActor,
@@ -72,11 +73,49 @@ struct NfoParseState {
     rating_votes: Option<i32>,
     rating_is_default: bool,
     selected_rating_is_default: bool,
+    plot_priority: u8,
+    premiered_priority: u8,
+    mpaa_priority: u8,
 }
 
 /// Parse an NFO file from disk.
 pub async fn parse_file(path: &Path) -> ScannerResult<NfoMetadata> {
     parse_str(&read_xml(path).await?)
+}
+
+/// Synchronous bounded NFO XML reader used exclusively inside the path-locked
+/// sidecar ownership worker during `nfo_writer::write_nfo`.
+// runtime-guard: allow-blocking(spawn_blocking-nfo-read-modify-write)
+pub(crate) fn read_xml_sync(path: &Path) -> ScannerResult<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| {
+        ScannerError::IoError(std::io::Error::new(
+            e.kind(),
+            format!("Cannot read NFO {}: {e}", path.display()),
+        ))
+    })?;
+    let mut content = Vec::new();
+    file.take(MAX_NFO_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|e| {
+            ScannerError::IoError(std::io::Error::new(
+                e.kind(),
+                format!("Cannot read NFO {}: {e}", path.display()),
+            ))
+        })?;
+    if content.len() as u64 > MAX_NFO_BYTES {
+        return Err(ScannerError::ValidationError(format!(
+            "NFO {} exceeds the {} MiB size limit",
+            path.display(),
+            MAX_NFO_BYTES / 1024 / 1024
+        )));
+    }
+    String::from_utf8(content).map_err(|error| {
+        ScannerError::ValidationError(format!(
+            "NFO {} is not valid UTF-8: {error}",
+            path.display()
+        ))
+    })
 }
 
 pub(crate) async fn read_xml(path: &Path) -> ScannerResult<String> {
@@ -118,7 +157,17 @@ pub fn parse_str(content: &str) -> ScannerResult<NfoMetadata> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => state.start(&e),
-            Ok(Event::End(_)) => state.end(&mut meta),
+            Ok(Event::Empty(e)) => {
+                if state.depth == 0 && e.name().as_ref().eq_ignore_ascii_case("episodedetails") {
+                    break;
+                }
+            }
+            Ok(Event::End(_)) => {
+                state.end(&mut meta);
+                if state.depth == 0 && state.root_tag == "episodedetails" {
+                    break;
+                }
+            }
             Ok(Event::Text(e)) if !state.current_tag.is_empty() => {
                 state.current_text.push_str(&e.xml10_content());
             }
@@ -148,7 +197,9 @@ impl NfoParseState {
         self.depth += 1;
         self.current_tag = tag.name().as_ref().to_ascii_lowercase();
         self.current_text.clear();
-        if self.depth == 2 {
+        if self.depth == 1 {
+            self.root_tag.clone_from(&self.current_tag);
+        } else if self.depth == 2 {
             self.section.clone_from(&self.current_tag);
             self.unique_id_type = xml_attribute(tag, "type");
             if self.section == "actor" {
@@ -237,7 +288,7 @@ fn xml_attribute(event: &quick_xml::events::BytesStart<'_>, name: &str) -> Optio
         .map(|attribute| attribute.value.into_owned())
 }
 
-fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
+fn apply_nfo_text(meta: &mut NfoMetadata, state: &mut NfoParseState, text: String) {
     let tag = state.current_tag.as_str();
     match tag {
         "lockdata" => meta.lock_data = text == "1" || text.eq_ignore_ascii_case("true"),
@@ -263,22 +314,56 @@ fn apply_nfo_text(meta: &mut NfoMetadata, state: &NfoParseState, text: String) {
         "sorttitle" | "sort_title" => meta.sort_title = Some(text),
         "year" => meta.year = text.parse().ok(),
         "plot" | "description" | "outline" => {
-            if meta.plot.is_none() {
+            let priority = match tag {
+                "plot" => 3,
+                "description" => 2,
+                _ => 1,
+            };
+            if priority > state.plot_priority {
                 meta.plot = Some(text);
+                state.plot_priority = priority;
             }
         }
         "tagline" => meta.tagline = Some(text),
         "rating" => meta.rating = text.parse().ok(),
         "votes" => meta.votes = parse_integer(&text),
-        "mpaa" | "contentrating" => meta.mpaa = Some(text),
+        "mpaa" | "contentrating" | "certification" => {
+            let priority = match tag {
+                "mpaa" => 3,
+                "contentrating" => 2,
+                _ => 1,
+            };
+            if priority > state.mpaa_priority {
+                meta.mpaa = Some(text);
+                state.mpaa_priority = priority;
+            }
+        }
         "runtime" => meta.runtime = text.parse().ok(),
         "genre" => meta.genres.push(text),
         "tag" => meta.tags.push(text),
         "studio" => meta.studios.push(text),
         "director" => meta.directors.push(text),
-        "credits" | "writer" => meta.writers.push(text),
-        "premiered" | "releasedate" => meta.premiered = Some(text),
-        "aired" => meta.aired = Some(text),
+        "credits" | "writer" => {
+            if !meta
+                .writers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&text))
+            {
+                meta.writers.push(text);
+            }
+        }
+        "premiered" | "releasedate" => {
+            let priority = if tag == "premiered" { 2 } else { 1 };
+            if priority > state.premiered_priority {
+                meta.premiered = Some(text);
+                state.premiered_priority = priority;
+            }
+        }
+        "aired" => {
+            if meta.aired.is_none() {
+                meta.aired = Some(text);
+            }
+        }
         "status" => meta.status = Some(text),
         "season" => meta.season = text.parse().ok(),
         "episode" => meta.episode = text.parse().ok(),
@@ -554,6 +639,105 @@ mod tests {
             meta.provider_ids.get("Tmdb").map(String::as_str),
             Some("155")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tag_alias_priority_and_writer_dedup_are_order_independent() -> ScannerResult<()> {
+        let outline_first = parse_str(
+            r#"<movie>
+                <outline>Short outline</outline>
+                <description>Medium description</description>
+                <plot>Full plot</plot>
+                <certification>US:R</certification>
+                <contentrating>TV-MA</contentrating>
+                <mpaa>PG-13</mpaa>
+                <releasedate>2019-01-01</releasedate>
+                <premiered>2020-02-02</premiered>
+                <aired>2018-03-03</aired>
+                <writer>Jonathan Nolan</writer>
+                <credits>jonathan nolan</credits>
+                <credits>Christopher Nolan</credits>
+            </movie>"#,
+        )?;
+        assert_eq!(outline_first.plot.as_deref(), Some("Full plot"));
+        assert_eq!(outline_first.mpaa.as_deref(), Some("PG-13"));
+        assert_eq!(outline_first.premiered.as_deref(), Some("2020-02-02"));
+        assert_eq!(outline_first.aired.as_deref(), Some("2018-03-03"));
+        assert_eq!(
+            outline_first.writers,
+            vec!["Jonathan Nolan", "Christopher Nolan"]
+        );
+
+        // Reverse order: lower-priority aliases appearing AFTER primary tags never overwrite them.
+        let primary_first = parse_str(
+            r#"<movie>
+                <plot>Full plot</plot>
+                <description>Medium description</description>
+                <outline>Short outline</outline>
+                <mpaa>PG-13</mpaa>
+                <contentrating>TV-MA</contentrating>
+                <certification>US:R</certification>
+                <premiered>2020-02-02</premiered>
+                <releasedate>2019-01-01</releasedate>
+                <credits>Jonathan Nolan</credits>
+                <writer>Jonathan Nolan</writer>
+            </movie>"#,
+        )?;
+        assert_eq!(primary_first.plot.as_deref(), Some("Full plot"));
+        assert_eq!(primary_first.mpaa.as_deref(), Some("PG-13"));
+        assert_eq!(primary_first.premiered.as_deref(), Some("2020-02-02"));
+        assert_eq!(primary_first.writers, vec!["Jonathan Nolan"]);
+
+        // Fallbacks work cleanly when primary tags are absent.
+        let fallback_only = parse_str(
+            r#"<movie>
+                <outline>Outline fallback</outline>
+                <certification>US:PG</certification>
+                <releasedate>2019-01-01</releasedate>
+                <writer>Only Writer</writer>
+            </movie>"#,
+        )?;
+        assert_eq!(fallback_only.plot.as_deref(), Some("Outline fallback"));
+        assert_eq!(fallback_only.mpaa.as_deref(), Some("US:PG"));
+        assert_eq!(fallback_only.premiered.as_deref(), Some("2019-01-01"));
+        assert_eq!(fallback_only.writers, vec!["Only Writer"]);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_root_episodedetails_parses_only_first_episode_without_blending() -> ScannerResult<()> {
+        let multi = r#"<?xml version="1.0" encoding="UTF-8"?>
+<episodedetails>
+  <title>Part One</title>
+  <season>1</season>
+  <episode>1</episode>
+  <plot>First episode plot.</plot>
+  <aired>2024-01-01</aired>
+  <actor><name>Alice</name></actor>
+</episodedetails>
+<episodedetails>
+  <title>Part Two</title>
+  <season>1</season>
+  <episode>2</episode>
+  <plot>Second episode plot.</plot>
+  <premiered>2024-01-08</premiered>
+  <actor><name>Bob</name></actor>
+</episodedetails>"#;
+        let meta = parse_str(multi)?;
+        assert_eq!(meta.title.as_deref(), Some("Part One"));
+        assert_eq!(meta.season, Some(1));
+        assert_eq!(meta.episode, Some(1));
+        assert_eq!(meta.plot.as_deref(), Some("First episode plot."));
+        assert_eq!(meta.aired.as_deref(), Some("2024-01-01"));
+        assert_eq!(meta.premiered, None);
+        assert_eq!(meta.actors.len(), 1);
+        assert_eq!(meta.actors[0].name, "Alice");
+
+        // Self-closing first <episodedetails/> must also stop before a second root.
+        let empty_first =
+            parse_str("<episodedetails/><episodedetails><title>Second</title></episodedetails>")?;
+        assert!(empty_first.title.is_none());
         Ok(())
     }
 }

@@ -40,6 +40,20 @@ pub(crate) struct RuntimeSnapshot {
     pub(crate) prefetch: Arc<PlaybackPrefetchService>,
 }
 
+/// Subscribes to live [`CloudDriveService::reconfigure`] updates without
+/// exposing internal runtime snapshots.
+pub struct ConfigReloadWatcher {
+    snapshot_rx: watch::Receiver<Arc<RuntimeSnapshot>>,
+}
+
+impl ConfigReloadWatcher {
+    /// Resolves with `true` when a new configuration snapshot is published,
+    /// or `false` if the service was dropped.
+    pub async fn changed(&mut self) -> bool {
+        self.snapshot_rx.changed().await.is_ok()
+    }
+}
+
 pub struct CloudDriveService {
     snapshot_tx: watch::Sender<Arc<RuntimeSnapshot>>,
     reconfigure_lock: StdMutex<()>,
@@ -164,6 +178,12 @@ impl CloudDriveService {
         tokio::spawn(async move {
             monitor.run(snapshot_rx, tx, shutdown_rx).await;
         })
+    }
+
+    pub fn subscribe_config_reload(&self) -> ConfigReloadWatcher {
+        ConfigReloadWatcher {
+            snapshot_rx: self.snapshot_tx.subscribe(),
+        }
     }
 
     pub fn monitor_status(&self) -> ChangeMonitorStatusDto {

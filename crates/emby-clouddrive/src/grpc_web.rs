@@ -87,6 +87,8 @@ pub enum GrpcWebError {
     Grpc { status: GrpcStatus, message: String },
     #[error("gRPC-Web framing error: {0}")]
     Framing(String),
+    #[error("gRPC-Web stream truncated: {0}")]
+    StreamTruncated(String),
     #[error("protobuf decode error: {0}")]
     Proto(#[from] ProtoError),
 }
@@ -95,7 +97,7 @@ impl GrpcWebError {
     /// Only retry failures with a concrete transport or overload signal.
     pub(crate) fn is_transient(&self) -> bool {
         match self {
-            Self::Timeout(_) => true,
+            Self::Timeout(_) | Self::StreamTruncated(_) => true,
             Self::HttpStatus { status, .. } => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
             Self::Grpc { status, .. } => matches!(
                 status,
@@ -119,32 +121,97 @@ impl GrpcWebError {
 // This crate has no workspace dependencies. Keep the transport allowlist
 // aligned with the shared outbound HTTP policy.
 fn transient_transport(error: &reqwest::Error) -> bool {
-    use std::io::ErrorKind;
-    if error.is_builder() || error.is_decode() || error.is_redirect() {
+    if error.is_builder() || error.is_redirect() {
         return false;
     }
     if error.is_timeout() {
         return true;
     }
-    let mut cause = std::error::Error::source(error);
+    // reqwest 0.13.5 wraps chunked/streaming body disconnects from `Response::chunk()`
+    // as `is_decode() == true`. Inspect the `source()` chain before rejecting decode
+    // errors so transport disconnects classify as transient while TLS, auth, and
+    // malformed-body errors stay permanent.
+    transient_transport_cause(error)
+}
+
+fn is_permanent_tls_or_protocol_marker(lower: &str) -> bool {
+    lower.contains("certificate")
+        || lower.contains("invalid peer")
+        || lower.contains("unknown issuer")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("handshake")
+        || lower.contains("protocol_error")
+        || lower.contains("compression_error")
+        || lower.contains("invalid http")
+        || lower.contains("header too large")
+}
+
+fn is_transient_dns_message(lower: &str) -> bool {
+    lower.contains("temporary failure in name resolution")
+        || lower.contains("eai_again")
+        || lower.contains("lookup timed out")
+        || lower.contains("dns error: try again")
+        || (lower.contains("failed to lookup address information") && lower.contains("try again"))
+}
+
+fn is_transient_io_error(io: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        io.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::BrokenPipe
+            | ErrorKind::TimedOut
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    let lower = io.to_string().to_ascii_lowercase();
+    !is_permanent_tls_or_protocol_marker(&lower) && is_transient_dns_message(&lower)
+}
+
+fn is_transient_transport_leaf_message(lower: &str) -> bool {
+    if is_permanent_tls_or_protocol_marker(lower) {
+        return false;
+    }
+    matches!(
+        lower,
+        "connection closed before message completed"
+            | "connection closed"
+            | "channel closed"
+            | "error shutting down connection"
+    ) || lower.contains("connection closed before message completed")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("unexpected end of file")
+        || lower.contains("goaway")
+        || is_transient_dns_message(lower)
+}
+
+fn transient_transport_cause(root: &(dyn std::error::Error + 'static)) -> bool {
+    let mut saw_transient = false;
+    let mut cause = root.source();
     while let Some(source) = cause {
+        let lower = source.to_string().to_ascii_lowercase();
+        if is_permanent_tls_or_protocol_marker(&lower) {
+            return false;
+        }
         if let Some(io) = source.downcast_ref::<std::io::Error>() {
-            return matches!(
-                io.kind(),
-                ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::ConnectionRefused
-                    | ErrorKind::BrokenPipe
-                    | ErrorKind::TimedOut
-                    | ErrorKind::UnexpectedEof
-                    | ErrorKind::Interrupted
-                    | ErrorKind::WouldBlock
-                    | ErrorKind::NotConnected
-            );
+            if is_transient_io_error(io) {
+                saw_transient = true;
+            }
+        } else if source.source().is_none() && is_transient_transport_leaf_message(&lower) {
+            saw_transient = true;
         }
         cause = source.source();
     }
-    false
+    saw_transient
 }
 
 /// Encode a single protobuf payload into a gRPC-Web 5-byte-prefixed data frame.
@@ -214,7 +281,9 @@ impl FiniteResponse {
 
     fn finish(self) -> Result<(), GrpcWebError> {
         if self.decoder.has_trailing_bytes() {
-            return Err(GrpcWebError::Framing("truncated gRPC-Web frame".into()));
+            return Err(GrpcWebError::StreamTruncated(
+                "truncated gRPC-Web frame".into(),
+            ));
         }
         if !self.saw_ok_status {
             return Err(GrpcWebError::Framing(
@@ -374,7 +443,7 @@ impl<T: ProtoDecode> GrpcWebStream<T> {
                 None => {
                     self.finished = true;
                     if self.decoder.has_trailing_bytes() {
-                        return Err(GrpcWebError::Framing(
+                        return Err(GrpcWebError::StreamTruncated(
                             "gRPC-Web stream ended mid-frame".into(),
                         ));
                     }
@@ -630,6 +699,214 @@ mod tests {
             );
         }
         assert!(!GrpcWebError::Framing("missing trailer".into()).is_transient());
+        assert!(GrpcWebError::StreamTruncated("half frame".into()).is_transient());
+        assert!(
+            !GrpcWebError::Grpc {
+                status: GrpcStatus::Cancelled,
+                message: "cancelled".into(),
+            }
+            .is_transient()
+        );
+    }
+
+    #[test]
+    fn transient_transport_cause_walks_source_chain_and_rejects_tls_and_permanent_errors() {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct Wrapper {
+            msg: String,
+            inner: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+        }
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.msg)
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.inner
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let wrap = |msg: &str, inner: Option<Box<dyn std::error::Error + Send + Sync>>| Wrapper {
+            msg: msg.to_string(),
+            inner,
+        };
+
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            let err = wrap(
+                "error decoding response body",
+                Some(Box::new(wrap(
+                    "error reading a body from connection",
+                    Some(Box::new(std::io::Error::new(kind, "peer disconnect"))),
+                ))),
+            );
+            assert!(
+                transient_transport_cause(&err),
+                "expected {kind:?} in source chain to classify as transient"
+            );
+        }
+
+        // hyper::Error(IncompleteMessage) / Closed leaf without underlying io::Error
+        for leaf in [
+            "connection closed before message completed",
+            "connection closed",
+            "channel closed",
+        ] {
+            let err = wrap(
+                "error decoding response body",
+                Some(Box::new(wrap(
+                    "error reading a body from connection",
+                    Some(Box::new(wrap(leaf, None))),
+                ))),
+            );
+            assert!(
+                transient_transport_cause(&err),
+                "expected hyper leaf `{leaf}` to classify as transient"
+            );
+        }
+
+        // Transient DNS error (`EAI_AGAIN`)
+        let temp_dns = wrap(
+            "dns error",
+            Some(Box::new(std::io::Error::other(
+                "failed to lookup address information: Temporary failure in name resolution",
+            ))),
+        );
+        assert!(transient_transport_cause(&temp_dns));
+
+        // Permanent errors must remain non-transient: TLS/cert, NXDOMAIN, permission, malformed HTTP, JSON decode.
+        for permanent in [
+            wrap(
+                "error sending request",
+                Some(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid peer certificate: UnknownIssuer",
+                ))),
+            ),
+            wrap(
+                "error decoding response body",
+                Some(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "tls handshake failed",
+                ))),
+            ),
+            wrap(
+                "dns error",
+                Some(Box::new(std::io::Error::other(
+                    "failed to lookup address information: Name or service not known",
+                ))),
+            ),
+            wrap(
+                "error decoding response body",
+                Some(Box::new(wrap("expected value at line 1 column 1", None))),
+            ),
+            wrap(
+                "error reading a body from connection",
+                Some(Box::new(wrap("invalid HTTP header parsed", None))),
+            ),
+            wrap(
+                "io error",
+                Some(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "permission denied",
+                ))),
+            ),
+        ] {
+            assert!(
+                !transient_transport_cause(&permanent),
+                "expected permanent error `{permanent}` to be non-transient"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_stream_premature_chunked_eof_and_half_frame_are_transient_while_bad_flags_are_permanent()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Abrupt TCP close mid-chunked body (no terminating 0\r\n\r\n chunk):
+        //    reqwest 0.13.5 returns an `is_decode()` error wrapping hyper IncompleteMessage.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc-web+proto\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                drop(socket);
+            }
+        });
+
+        let channel = GrpcWebChannel::new(format!("http://{addr}")).unwrap();
+        let mut stream = channel
+            .open_stream::<crate::proto::EmptyRequest, crate::proto::CloudDrivePushMessage>(
+                "clouddrive.CloudDriveFileSrv",
+                "PushMessage",
+                &crate::proto::EmptyRequest,
+                None,
+            )
+            .await
+            .unwrap();
+        let err = stream.next_message().await.unwrap_err();
+        assert!(
+            err.is_transient(),
+            "abrupt chunked body disconnect must classify as transient: {err:?}"
+        );
+        server.await.unwrap();
+
+        // 2. Clean chunked EOF mid-gRPC-Web frame -> StreamTruncated (transient).
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener2.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                // 3-byte chunk containing only part of a 5-byte frame header, followed by clean chunked terminator.
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc-web+proto\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n\x00\x00\x00\r\n0\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.flush().await;
+            }
+        });
+        let channel2 = GrpcWebChannel::new(format!("http://{addr2}")).unwrap();
+        let mut stream2 = channel2
+            .open_stream::<crate::proto::EmptyRequest, crate::proto::CloudDrivePushMessage>(
+                "clouddrive.CloudDriveFileSrv",
+                "PushMessage",
+                &crate::proto::EmptyRequest,
+                None,
+            )
+            .await
+            .unwrap();
+        let err2 = stream2.next_message().await.unwrap_err();
+        assert!(
+            matches!(err2, GrpcWebError::StreamTruncated(_)) && err2.is_transient(),
+            "mid-frame stream EOF must return transient StreamTruncated: {err2:?}"
+        );
+        server2.await.unwrap();
+
+        // 3. Malformed frame flags remain permanent Framing error.
+        let mut dec = FrameDecoder::new(1024);
+        dec.push(&[0x42, 0, 0, 0, 0]);
+        let err3 = dec.next_frame().unwrap_err();
+        assert!(matches!(err3, GrpcWebError::Framing(_)) && !err3.is_transient());
     }
 
     fn make_trailer_frame(trailers: &str) -> Vec<u8> {

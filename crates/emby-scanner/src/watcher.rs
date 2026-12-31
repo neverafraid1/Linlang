@@ -12,9 +12,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use emby_core::concurrency::{InflightClaimSet, lock_unpoisoned};
 use emby_core::state::{
     DebouncedFsEvent, FsEvent, FsEventKind, PathProtectionHandle, PathProtectionRegistry,
 };
@@ -63,6 +65,10 @@ pub struct WatcherEvent {
     tracker: Option<usize>,
     is_directory: bool,
     is_rename_half: bool,
+    /// Set by the native `notify` callback via a pure in-memory lookup so the
+    /// callback thread never executes blocking file I/O; verified asynchronously
+    /// in the debounce worker before inserting into `DebounceState`.
+    verify_self_write: bool,
     protection: Option<PathProtectionHandle>,
 }
 
@@ -73,17 +79,234 @@ impl From<FsEvent> for WatcherEvent {
             tracker: None,
             is_directory: false,
             is_rename_half: false,
+            verify_self_write: false,
             protection: None,
         }
     }
+}
+
+/// Classification of a native filesystem watcher registration failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchFailureKind {
+    /// Transient failure such as a mount/directory not ready yet (`NotFound`),
+    /// temporary I/O error, or timeout. Eligible for bounded backoff retry.
+    Transient,
+    /// Resource-exhaustion or permission failure (`ENOSPC` / `MaxFilesWatch`,
+    /// `EMFILE`/`ENFILE`, `PermissionDenied`, invalid config) where tight
+    /// retries would spin uselessly. Log degraded warning and stop retrying
+    /// until library configuration changes.
+    Degraded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedWatchRoot {
+    pub path: PathBuf,
+    pub kind: WatchFailureKind,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchRegistrationReport {
+    pub watched_roots: Vec<PathBuf>,
+    pub failed_roots: Vec<FailedWatchRoot>,
+}
+
+/// Owned native watcher handle for a single registered library root.
+pub struct WatchedRootHandle {
+    library_id: i64,
+    path: PathBuf,
+    watcher: RecommendedWatcher,
+}
+
+impl WatchedRootHandle {
+    pub fn library_id(&self) -> i64 {
+        self.library_id
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Outcome of an asynchronous single-root native watcher registration attempt.
+pub enum RootWatchOutcome {
+    Watched(WatchedRootHandle),
+    Failed(FailedWatchRoot),
+    Cancelled,
+    AlreadyInFlight,
+}
+
+/// Classify a filesystem I/O error encountered while setting up a native watcher.
+pub fn classify_io_watch_error(error: &std::io::Error) -> WatchFailureKind {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::StorageFull
+    ) {
+        return WatchFailureKind::Degraded;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(28 | 24 | 23)) {
+        // ENOSPC (28: inotify watch limit / disk full), EMFILE (24), ENFILE (23)
+        return WatchFailureKind::Degraded;
+    }
+    WatchFailureKind::Transient
+}
+
+/// Classify a `notify::Error` into retryable transient vs non-retryable degraded.
+pub fn classify_notify_error(error: &notify::Error) -> WatchFailureKind {
+    match &error.kind {
+        notify::ErrorKind::MaxFilesWatch | notify::ErrorKind::InvalidConfig(_) => {
+            WatchFailureKind::Degraded
+        }
+        notify::ErrorKind::PathNotFound => WatchFailureKind::Transient,
+        notify::ErrorKind::Io(io_err) => classify_io_watch_error(io_err),
+        notify::ErrorKind::Generic(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("no space left")
+                || lower.contains("too many open files")
+                || lower.contains("max_user_watches")
+                || lower.contains("max_user_instances")
+                || lower.contains("permission denied")
+            {
+                WatchFailureKind::Degraded
+            } else {
+                WatchFailureKind::Transient
+            }
+        }
+        _ => WatchFailureKind::Transient,
+    }
+}
+
+fn log_watch_root_failure(library_id: i64, failure: &FailedWatchRoot) {
+    match failure.kind {
+        WatchFailureKind::Degraded => warn!(
+            library_id,
+            path = %failure.path.display(),
+            reason = %failure.reason,
+            "Realtime watcher degraded for library root (non-retryable until config change). \
+             Check permissions or fs.inotify.max_user_watches / max_user_instances, \
+             or rely on scheduled scans / external push (CloudDrive2 or Webhook)."
+        ),
+        WatchFailureKind::Transient => warn!(
+            library_id,
+            path = %failure.path.display(),
+            reason = %failure.reason,
+            "Library root unavailable for realtime watching; will retry with bounded backoff"
+        ),
+    }
+}
+
+struct WatchRootRegistration {
+    library_id: i64,
+    path: PathBuf,
+    roots: Arc<Mutex<Vec<PathBuf>>>,
+    tx: mpsc::Sender<WatcherEvent>,
+    overflowed_libraries: Arc<Mutex<HashSet<i64>>>,
+    path_protection: Option<PathProtectionRegistry>,
+    runtime: tokio::runtime::Handle,
+    cancelled: Arc<AtomicBool>,
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-watcher-registration)
+fn register_single_root_sync(reg: WatchRootRegistration) -> RootWatchOutcome {
+    let WatchRootRegistration {
+        library_id,
+        path,
+        roots,
+        tx,
+        overflowed_libraries,
+        path_protection,
+        runtime,
+        cancelled,
+    } = reg;
+    if cancelled.load(Ordering::Acquire) {
+        return RootWatchOutcome::Cancelled;
+    }
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return RootWatchOutcome::Failed(FailedWatchRoot {
+                path,
+                kind: WatchFailureKind::Transient,
+                reason: "Library path is not a directory".into(),
+            });
+        }
+        Err(error) => {
+            return RootWatchOutcome::Failed(FailedWatchRoot {
+                path,
+                kind: classify_io_watch_error(&error),
+                reason: error.to_string(),
+            });
+        }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return RootWatchOutcome::Cancelled;
+    }
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<NotifyEvent>| match res {
+            Ok(event) => {
+                let current_roots = lock_unpoisoned(&roots).clone();
+                for event in map_notify_event_with_protection(
+                    library_id,
+                    &current_roots,
+                    event,
+                    path_protection.as_ref(),
+                ) {
+                    enqueue_event_with_overflow_refresh(
+                        &tx,
+                        &overflowed_libraries,
+                        &runtime,
+                        library_id,
+                        event,
+                    );
+                }
+            }
+            Err(e) => {
+                error!("FS watcher error for library {library_id}: {e}");
+            }
+        }) {
+            Ok(w) => w,
+            Err(error) => {
+                return RootWatchOutcome::Failed(FailedWatchRoot {
+                    path,
+                    kind: classify_notify_error(&error),
+                    reason: error.to_string(),
+                });
+            }
+        };
+    if let Err(error) = watcher.watch(&path, RecursiveMode::Recursive) {
+        return RootWatchOutcome::Failed(FailedWatchRoot {
+            path,
+            kind: classify_notify_error(&error),
+            reason: error.to_string(),
+        });
+    }
+    if cancelled.load(Ordering::Acquire) {
+        drop(watcher);
+        return RootWatchOutcome::Cancelled;
+    }
+    RootWatchOutcome::Watched(WatchedRootHandle {
+        library_id,
+        path,
+        watcher,
+    })
 }
 
 /// Manages native filesystem watchers for all registered library paths.
 pub struct FsWatcherManager {
     /// Sender for scan trigger events (consumed by the scanner)
     event_tx: mpsc::Sender<WatcherEvent>,
-    /// Active native watchers: library_id → watcher
-    watchers: HashMap<i64, RecommendedWatcher>,
+    /// Active native watchers: library_id → (root_path → watcher).
+    /// Keeping one watcher per root lets partial failures retry independently
+    /// without tearing down healthy sibling watches.
+    watchers: HashMap<i64, HashMap<PathBuf, RecommendedWatcher>>,
+    /// Live configured root list per library shared with native callbacks so
+    /// cross-root `RenameMode::Both` events stay recognized when roots change.
+    library_roots: HashMap<i64, Arc<Mutex<Vec<PathBuf>>>>,
+    /// Deduplicates concurrent registration attempts for the same `(library_id, root)`
+    /// when an earlier hung mount registration was timed out or cancelled.
+    in_flight_roots: Arc<InflightClaimSet<(i64, PathBuf)>>,
     /// A full refresh marker is queued once per library if the bounded raw
     /// event channel overflows. This preserves correctness without retaining
     /// a task or an event for every changed path.
@@ -98,6 +321,8 @@ impl FsWatcherManager {
         Self {
             event_tx,
             watchers: HashMap::new(),
+            library_roots: HashMap::new(),
+            in_flight_roots: Arc::new(InflightClaimSet::new()),
             overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
             path_protection: None,
         }
@@ -110,103 +335,168 @@ impl FsWatcherManager {
         Self {
             event_tx,
             watchers: HashMap::new(),
+            library_roots: HashMap::new(),
+            in_flight_roots: Arc::new(InflightClaimSet::new()),
             overflowed_libraries: Arc::new(Mutex::new(HashSet::new())),
             path_protection: Some(path_protection),
         }
     }
 
-    /// Register a library's paths for native watching, offloading recursive OS
-    /// watch registration (which walks every subdirectory synchronously under
-    /// Linux inotify) onto Tokio's blocking thread pool. Paths that do not
-    /// exist or cannot be watched natively are skipped with a warning.
-    pub async fn watch_library_async(&mut self, library_id: i64, paths: Vec<PathBuf>) {
-        self.stop_library_watchers(library_id);
-        if paths.is_empty() {
+    fn library_roots_handle(
+        &mut self,
+        library_id: i64,
+        desired_roots: &[PathBuf],
+    ) -> Arc<Mutex<Vec<PathBuf>>> {
+        let entry = self
+            .library_roots
+            .entry(library_id)
+            .or_insert_with(|| Arc::new(Mutex::new(Vec::new())));
+        *lock_unpoisoned(entry) = desired_roots.to_vec();
+        Arc::clone(entry)
+    }
+
+    /// Retain only active watches whose root paths remain in `desired_roots`,
+    /// keeping healthy unchanged watches alive without tearing them down.
+    pub fn retain_library_roots(&mut self, library_id: i64, desired_roots: &[PathBuf]) {
+        if desired_roots.is_empty() {
+            self.stop_library_watchers(library_id);
             return;
         }
+        let _ = self.library_roots_handle(library_id, desired_roots);
+        if let Some(lib_watchers) = self.watchers.get_mut(&library_id) {
+            lib_watchers.retain(|root, _| desired_roots.iter().any(|desired| desired == root));
+            if lib_watchers.is_empty() {
+                self.watchers.remove(&library_id);
+            }
+        }
+    }
+
+    pub fn is_root_watched(&self, library_id: i64, path: &Path) -> bool {
+        self.watchers
+            .get(&library_id)
+            .is_some_and(|roots| roots.contains_key(path))
+    }
+
+    pub fn watched_roots(&self, library_id: i64) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = self
+            .watchers
+            .get(&library_id)
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default();
+        roots.sort();
+        roots
+    }
+
+    pub fn install_watched_root(&mut self, handle: WatchedRootHandle) {
+        info!(
+            "Watching library {} path: {}",
+            handle.library_id,
+            handle.path.display()
+        );
+        self.watchers
+            .entry(handle.library_id)
+            .or_default()
+            .insert(handle.path, handle.watcher);
+    }
+
+    /// Start registering a single root on Tokio's blocking pool and return an
+    /// owned `'static` future so callers can run multiple root registrations
+    /// concurrently with bounded timeouts and cancellation without borrowing
+    /// `self` across `.await`.
+    pub fn start_watch_root(
+        &mut self,
+        library_id: i64,
+        path: PathBuf,
+        all_library_roots: &[PathBuf],
+        cancelled: Arc<AtomicBool>,
+    ) -> impl Future<Output = RootWatchOutcome> + Send + 'static {
+        let roots = self.library_roots_handle(library_id, all_library_roots);
+        let claim = self.in_flight_roots.try_claim((library_id, path.clone()));
         let tx = self.event_tx.clone();
         let overflowed_libraries = Arc::clone(&self.overflowed_libraries);
         let path_protection = self.path_protection.clone();
         let runtime = tokio::runtime::Handle::current();
 
-        let registration = tokio::task::spawn_blocking(move || {
-            let roots = paths.clone();
-            let mut watcher = match notify::recommended_watcher(
-                move |res: notify::Result<NotifyEvent>| match res {
-                    Ok(event) => {
-                        for event in map_notify_event_with_protection(
-                            library_id,
-                            &roots,
-                            event,
-                            path_protection.as_ref(),
-                        ) {
-                            enqueue_event_with_overflow_refresh(
-                                &tx,
-                                &overflowed_libraries,
-                                &runtime,
-                                library_id,
-                                event,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        error!("FS watcher error for library {library_id}: {e}");
-                    }
-                },
-            ) {
-                Ok(w) => w,
-                Err(e) => {
-                    warn!(
-                        "Cannot create native watcher for library {library_id}: {e}. \
-                         Check fs.inotify.max_user_watches (and max_user_instances) on Linux, \
-                         or use scheduled library scans / external push (CloudDrive2 or Webhook)."
-                    );
-                    return None;
-                }
+        async move {
+            let Some(inflight_guard) = claim else {
+                return RootWatchOutcome::AlreadyInFlight;
             };
-
-            let mut registered = false;
-            for path in paths {
-                // runtime-guard: allow-blocking(spawn_blocking-watcher-registration)
-                if !path.exists() {
-                    warn!(
-                        "Library path does not exist: {}; skipping realtime monitoring until \
-                         the path is available and the library is reconfigured or restarted.",
-                        path.display()
-                    );
-                    continue;
-                }
-                match watcher.watch(&path, RecursiveMode::Recursive) {
-                    Ok(_) => {
-                        info!("Watching library {library_id} path: {}", path.display());
-                        registered = true;
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Cannot watch {} for library {library_id}: {e}. \
-                             If this is an inotify limit error, increase fs.inotify.max_user_watches, \
-                             or use scheduled library scans / external push (CloudDrive2 or Webhook).",
-                            path.display()
-                        );
-                    }
-                }
-            }
-            registered.then_some(watcher)
-        })
-        .await;
-
-        match registration {
-            Ok(Some(watcher)) => {
-                self.watchers.insert(library_id, watcher);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(
-                    "Blocking native watcher setup panicked for library {library_id}: {error}; \
-                     skipping realtime monitoring"
-                );
+            let path_for_err = path.clone();
+            match tokio::task::spawn_blocking(move || {
+                let _inflight = inflight_guard;
+                register_single_root_sync(WatchRootRegistration {
+                    library_id,
+                    path,
+                    roots,
+                    tx,
+                    overflowed_libraries,
+                    path_protection,
+                    runtime,
+                    cancelled,
+                })
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => RootWatchOutcome::Failed(FailedWatchRoot {
+                    path: path_for_err,
+                    kind: WatchFailureKind::Transient,
+                    reason: format!("Blocking native watcher setup panicked: {error}"),
+                }),
             }
         }
+    }
+
+    /// Register a library's paths for native watching while keeping unchanged
+    /// healthy watches alive and reporting both watched and failed roots.
+    pub async fn watch_library_async(
+        &mut self,
+        library_id: i64,
+        paths: Vec<PathBuf>,
+    ) -> WatchRegistrationReport {
+        let mut unique_paths = Vec::with_capacity(paths.len());
+        for path in paths {
+            if !unique_paths.contains(&path) {
+                unique_paths.push(path);
+            }
+        }
+        self.retain_library_roots(library_id, &unique_paths);
+        if unique_paths.is_empty() {
+            return WatchRegistrationReport::default();
+        }
+        let mut report = WatchRegistrationReport::default();
+        for path in &unique_paths {
+            if self.is_root_watched(library_id, path) {
+                report.watched_roots.push(path.clone());
+                continue;
+            }
+            let outcome = self
+                .start_watch_root(
+                    library_id,
+                    path.clone(),
+                    &unique_paths,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+            match outcome {
+                RootWatchOutcome::Watched(handle) => {
+                    report.watched_roots.push(handle.path.clone());
+                    self.install_watched_root(handle);
+                }
+                RootWatchOutcome::Failed(failure) => {
+                    log_watch_root_failure(library_id, &failure);
+                    report.failed_roots.push(failure);
+                }
+                RootWatchOutcome::Cancelled | RootWatchOutcome::AlreadyInFlight => {
+                    report.failed_roots.push(FailedWatchRoot {
+                        path: path.clone(),
+                        kind: WatchFailureKind::Transient,
+                        reason: "Watcher registration already in flight or cancelled".into(),
+                    });
+                }
+            }
+        }
+        report
     }
 
     /// Unregister a library's watcher.
@@ -217,6 +507,7 @@ impl FsWatcherManager {
 
     fn stop_library_watchers(&mut self, library_id: i64) {
         self.watchers.remove(&library_id);
+        self.library_roots.remove(&library_id);
         if let Ok(mut overflowed_libraries) = self.overflowed_libraries.lock() {
             overflowed_libraries.remove(&library_id);
         }
@@ -279,10 +570,11 @@ fn enqueue_event_with_overflow_refresh(
     }
 }
 
-fn should_suppress_self_written_sidecar(path: &Path, kind: &FsEventKind) -> bool {
+/// Pure in-memory check (zero syscalls) on the native `notify` callback thread.
+fn is_self_write_candidate(path: &Path, kind: &FsEventKind) -> bool {
     matches!(kind, FsEventKind::Created | FsEventKind::Modified)
         && (crate::formats::is_nfo_file(path) || crate::formats::is_image_file(path))
-        && crate::is_recent_linlang_self_write_sync(path)
+        && crate::has_recent_linlang_self_write_candidate(path)
 }
 
 #[cfg(test)]
@@ -336,9 +628,7 @@ fn map_native_both_rename(
             (false, false) => return None,
         }
     };
-    if should_suppress_self_written_sidecar(path, &kind) {
-        return None;
-    }
+    let verify_self_write = is_self_write_candidate(path, &kind);
     Some(WatcherEvent {
         event: FsEvent {
             library_id: Some(library_id),
@@ -348,6 +638,7 @@ fn map_native_both_rename(
         tracker: None,
         is_directory: false,
         is_rename_half: false,
+        verify_self_write,
         protection,
     })
 }
@@ -396,8 +687,8 @@ fn map_notify_event_with_protection(
         .paths
         .into_iter()
         .filter(|path| !crate::is_linlang_atomic_temp_path(path))
-        .filter(|path| !should_suppress_self_written_sidecar(path, &kind))
         .map(|path| {
+            let verify_self_write = is_self_write_candidate(&path, &kind);
             let protection = if is_rename_half {
                 path_protection.map(|reg| {
                     PathProtectionHandle::from(reg.protect_path(Some(library_id), path.clone()))
@@ -414,6 +705,7 @@ fn map_notify_event_with_protection(
                 tracker,
                 is_directory,
                 is_rename_half,
+                verify_self_write,
                 protection,
             }
         })
@@ -572,6 +864,7 @@ impl DebounceState {
                 tracker: None,
                 is_directory: incoming_is_directory,
                 is_rename_half: false,
+                verify_self_write: false,
                 protection: None,
             },
             None => incoming,
@@ -713,7 +1006,7 @@ impl DebounceState {
         let key = (library_id, from.clone());
         let source = self.pending.remove(&key)?;
         match source.event.kind {
-            FsEventKind::ManualRefresh => {
+            FsEventKind::ManualRefresh | FsEventKind::ManualDirectoryRefresh => {
                 self.pending.insert(key, source);
                 None
             }
@@ -805,6 +1098,13 @@ impl PendingFsEvent {
         match (&self.event.kind, &incoming.event.kind) {
             (
                 FsEventKind::ManualRefresh,
+                FsEventKind::Created
+                | FsEventKind::Modified
+                | FsEventKind::Deleted
+                | FsEventKind::ManualDirectoryRefresh,
+            )
+            | (
+                FsEventKind::ManualDirectoryRefresh,
                 FsEventKind::Created | FsEventKind::Modified | FsEventKind::Deleted,
             )
             | (FsEventKind::Renamed { .. }, FsEventKind::Modified) => return None,
@@ -902,10 +1202,12 @@ fn filter_pending_event(
     } = pending;
     let target_is_dir = is_directory || target_exists_as_dir;
     match event.kind {
-        FsEventKind::ManualRefresh => Some(DebouncedFsEvent {
-            event,
-            protection: None,
-        }),
+        FsEventKind::ManualRefresh | FsEventKind::ManualDirectoryRefresh => {
+            Some(DebouncedFsEvent {
+                event,
+                protection: None,
+            })
+        }
         FsEventKind::Renamed { from } => {
             let from_is_temp =
                 !from_exists_as_dir && !target_is_dir && has_temp_download_extension(&from);
@@ -977,7 +1279,10 @@ async fn filter_drained_events(drained: Vec<PendingFsEvent>) -> Vec<DebouncedFsE
     let mut events = Vec::with_capacity(drained.len());
     for pending in drained {
         let check_target_dir = !pending.is_directory
-            && !matches!(pending.event.kind, FsEventKind::ManualRefresh)
+            && !matches!(
+                pending.event.kind,
+                FsEventKind::ManualRefresh | FsEventKind::ManualDirectoryRefresh
+            )
             && (has_temp_download_extension(&pending.event.path)
                 || matches!(
                     &pending.event.kind,
@@ -1073,6 +1378,18 @@ pub async fn run_debounce_loop_with_protection(
     .await;
 }
 
+async fn should_drop_self_write(event: &WatcherEvent, state: &DebounceState, now: Instant) -> bool {
+    if !event.verify_self_write || state.paired_rename(event, now).is_some() {
+        return false;
+    }
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        crate::was_recently_written_by_linlang(&event.event.path),
+    )
+    .await
+    .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_debounce_loop_core<Flush, FlushFut>(
     mut raw_rx: mpsc::Receiver<FsEvent>,
@@ -1110,7 +1427,12 @@ async fn run_debounce_loop_core<Flush, FlushFut>(
                 None => raw_open = false,
             },
             event = watcher_rx.recv(), if watcher_open => match event {
-                Some(event) => state.push(event, Instant::now()),
+                Some(event) => {
+                    let now = Instant::now();
+                    if !should_drop_self_write(&event, &state, now).await {
+                        state.push(event, Instant::now());
+                    }
+                }
                 None => watcher_open = false,
             },
             _ = async {
@@ -1155,7 +1477,8 @@ fn flush_priority(kind: &FsEventKind) -> u8 {
         FsEventKind::Deleted => 0,
         FsEventKind::Renamed { .. } => 1,
         FsEventKind::Created | FsEventKind::Modified => 2,
-        FsEventKind::ManualRefresh => 3,
+        FsEventKind::ManualDirectoryRefresh => 3,
+        FsEventKind::ManualRefresh => 4,
     }
 }
 
@@ -1786,17 +2109,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let roots = std::slice::from_ref(&root);
-        let temp_path = root.join(".movie.nfo.linlang-0123456789abcdef.tmp");
+        let temp_path = root.join(".linlang-0123456789abcdef0123456789abcdef.tmp");
         let nfo_path = root.join("movie.nfo");
 
-        // 1. Atomic temp file create / modify / rename-from events are completely ignored.
+        // 1. Atomic temp file create / modify / rename-from events are ignored synchronously.
         let create_temp = NotifyEvent::new(EventKind::Create(notify::event::CreateKind::Any))
             .add_path(temp_path.clone());
         assert!(map_notify_event(10, roots, create_temp).is_empty());
         let from_temp = native_move(RenameMode::From, &[temp_path.to_str().unwrap()], 99);
         assert!(map_notify_event(10, roots, from_temp).is_empty());
 
-        // 2. Self-written NFO via atomic_write_bytes is suppressed across Create/Modify/Rename.
+        // 2. Self-written NFO via atomic_write_bytes is flagged non-blockingly on the callback
+        //    thread (verify_self_write = true) and suppressed asynchronously in the debounce loop
+        //    BEFORE inserting into DebounceState (even with capacity = 1!).
         let self_xml = b"<movie><year>2008</year></movie>";
         crate::atomic_write_bytes(&nfo_path, self_xml, "movie.nfo")
             .await
@@ -1805,15 +2130,39 @@ mod tests {
         let both_atomic = NotifyEvent::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
             .add_path(temp_path.clone())
             .add_path(nfo_path.clone());
+        let mapped_both = map_notify_event(10, roots, both_atomic);
+        assert_eq!(mapped_both.len(), 1);
         assert!(
-            map_notify_event(10, roots, both_atomic).is_empty(),
-            "atomic_write_bytes RenameMode::Both echo must be suppressed"
+            mapped_both[0].verify_self_write,
+            "callback must defer file digest verification without blocking"
         );
         let modify_echo =
             NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
+        let mapped_modify = map_notify_event(10, roots, modify_echo);
+        assert_eq!(mapped_modify.len(), 1);
+        assert!(mapped_modify[0].verify_self_write);
+
+        let (_raw_tx, raw_rx) = mpsc::channel(4);
+        let (watcher_tx, watcher_rx) = mpsc::channel(8);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(8);
+        for ev in mapped_both.into_iter().chain(mapped_modify) {
+            watcher_tx.send(ev).await.unwrap();
+        }
+        drop(watcher_tx);
+        drop(_raw_tx);
+        run_debounce_loop_until(
+            raw_rx,
+            watcher_rx,
+            debounced_tx,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            1,
+            std::future::pending(),
+        )
+        .await;
         assert!(
-            map_notify_event(10, roots, modify_echo).is_empty(),
-            "delayed Modify echo for self-written NFO must be suppressed"
+            debounced_rx.recv().await.is_none(),
+            "self-write echoes must be suppressed asynchronously without overflowing DebounceState"
         );
 
         // 3. Immediate external edit via tokio::fs::write with IDENTICAL byte length is NEVER suppressed!
@@ -1825,13 +2174,33 @@ mod tests {
         let external_modify =
             NotifyEvent::new(EventKind::Modify(ModifyKind::Any)).add_path(nfo_path.clone());
         let mapped = map_notify_event(10, roots, external_modify);
-        assert_eq!(
-            mapped.len(),
-            1,
-            "external edit even 1ms later with identical size must NOT be suppressed"
-        );
-        assert_eq!(mapped[0].event.path, nfo_path);
-        assert!(matches!(mapped[0].event.kind, FsEventKind::Modified));
+        assert_eq!(mapped.len(), 1);
+        assert!(mapped[0].verify_self_write);
+
+        let (_raw_tx, raw_rx) = mpsc::channel(4);
+        let (watcher_tx, watcher_rx) = mpsc::channel(4);
+        let (debounced_tx, mut debounced_rx) = mpsc::channel(4);
+        for ev in mapped {
+            watcher_tx.send(ev).await.unwrap();
+        }
+        drop(watcher_tx);
+        drop(_raw_tx);
+        run_debounce_loop_until(
+            raw_rx,
+            watcher_rx,
+            debounced_tx,
+            Duration::from_secs(60),
+            Duration::from_secs(120),
+            4,
+            std::future::pending(),
+        )
+        .await;
+        let delivered = debounced_rx
+            .recv()
+            .await
+            .expect("external edit with identical byte length must NOT be suppressed");
+        assert_eq!(delivered.path, nfo_path);
+        assert!(matches!(delivered.kind, FsEventKind::Modified));
     }
 
     #[test]
@@ -2124,5 +2493,188 @@ mod tests {
             debounced_rx.recv().await.is_none(),
             "regular .tmp file must be filtered"
         );
+    }
+
+    #[tokio::test]
+    async fn watch_library_reports_partial_failures_classifies_errors_and_keeps_healthy_roots_alive()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let healthy = dir.path().join("healthy");
+        let missing = dir.path().join("not-mounted-yet");
+        tokio::fs::create_dir_all(&healthy).await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let mut manager = FsWatcherManager::new(event_tx);
+        let library_id = 42_i64;
+
+        let report = manager
+            .watch_library_async(library_id, vec![healthy.clone(), missing.clone()])
+            .await;
+        assert_eq!(report.watched_roots, vec![healthy.clone()]);
+        assert_eq!(report.failed_roots.len(), 1);
+        assert_eq!(report.failed_roots[0].path, missing);
+        assert_eq!(report.failed_roots[0].kind, WatchFailureKind::Transient);
+        assert!(manager.is_root_watched(library_id, &healthy));
+        assert!(!manager.is_root_watched(library_id, &missing));
+
+        // Reconciling again keeps `healthy` alive without tearing it down, and picks up
+        // `missing` once the mount appears.
+        tokio::fs::create_dir_all(&missing).await.unwrap();
+        let second = manager
+            .watch_library_async(library_id, vec![healthy.clone(), missing.clone()])
+            .await;
+        assert!(second.failed_roots.is_empty());
+        assert_eq!(second.watched_roots, vec![healthy.clone(), missing.clone()]);
+        assert_eq!(manager.watched_roots(library_id), vec![healthy, missing]);
+
+        // Verify error classification for degraded vs transient OS/notify failures.
+        assert_eq!(
+            classify_notify_error(&notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
+            WatchFailureKind::Degraded
+        );
+        assert_eq!(
+            classify_notify_error(&notify::Error::new(notify::ErrorKind::PathNotFound)),
+            WatchFailureKind::Transient
+        );
+        assert_eq!(
+            classify_io_watch_error(&std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+            WatchFailureKind::Degraded
+        );
+        assert_eq!(
+            classify_io_watch_error(&std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "no space"
+            )),
+            WatchFailureKind::Degraded
+        );
+        assert_eq!(
+            classify_io_watch_error(&std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            )),
+            WatchFailureKind::Transient
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                classify_io_watch_error(&std::io::Error::from_raw_os_error(28)),
+                WatchFailureKind::Degraded
+            );
+            assert_eq!(
+                classify_io_watch_error(&std::io::Error::from_raw_os_error(24)),
+                WatchFailureKind::Degraded
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_watch_root_respects_cancellation_and_deduplicates_inflight_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let mut manager = FsWatcherManager::new(event_tx);
+        let roots = std::slice::from_ref(&root);
+
+        // Pre-cancelled registration returns Cancelled without watching.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let outcome = manager
+            .start_watch_root(10, root.clone(), roots, cancelled)
+            .await;
+        assert!(matches!(outcome, RootWatchOutcome::Cancelled));
+        assert!(!manager.is_root_watched(10, &root));
+
+        // Existing in-flight claim prevents duplicate registration tasks.
+        let guard = manager
+            .in_flight_roots
+            .try_claim((10, root.clone()))
+            .expect("claim must succeed");
+        let duplicate = manager
+            .start_watch_root(10, root.clone(), roots, Arc::new(AtomicBool::new(false)))
+            .await;
+        assert!(matches!(duplicate, RootWatchOutcome::AlreadyInFlight));
+        drop(guard);
+
+        // Once released, registration succeeds and can be installed.
+        let outcome = manager
+            .start_watch_root(10, root.clone(), roots, Arc::new(AtomicBool::new(false)))
+            .await;
+        let RootWatchOutcome::Watched(handle) = outcome else {
+            panic!("expected Watched outcome");
+        };
+        assert_eq!(handle.library_id(), 10);
+        assert_eq!(handle.path(), root.as_path());
+        manager.install_watched_root(handle);
+        assert!(manager.is_root_watched(10, &root));
+    }
+
+    #[test]
+    fn debounce_preserves_manual_directory_refresh_and_upgrades_on_full_manual_refresh() {
+        let now = Instant::now();
+        let mut state = DebounceState::new(QUIET, QUIET * 4, 16, None);
+        let dir = PathBuf::from("/media/Movies/Action");
+
+        // ManualDirectoryRefresh is NOT downgraded by follow-up Modified/Created/Deleted.
+        state.push(
+            FsEvent {
+                library_id: Some(10),
+                path: dir.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            }
+            .into(),
+            now,
+        );
+        state.push(
+            FsEvent {
+                library_id: Some(10),
+                path: dir.clone(),
+                kind: FsEventKind::Modified,
+            }
+            .into(),
+            now,
+        );
+        let drained = state.drain_due(Some(now + QUIET));
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].path, dir);
+        assert!(matches!(
+            drained[0].kind,
+            FsEventKind::ManualDirectoryRefresh
+        ));
+
+        // Full ManualRefresh on same path upgrades ManualDirectoryRefresh, and reverse does not downgrade.
+        state.push(
+            FsEvent {
+                library_id: Some(10),
+                path: dir.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            }
+            .into(),
+            now,
+        );
+        state.push(
+            FsEvent {
+                library_id: Some(10),
+                path: dir.clone(),
+                kind: FsEventKind::ManualRefresh,
+            }
+            .into(),
+            now,
+        );
+        state.push(
+            FsEvent {
+                library_id: Some(10),
+                path: dir.clone(),
+                kind: FsEventKind::ManualDirectoryRefresh,
+            }
+            .into(),
+            now,
+        );
+        let upgraded = state.drain_due(Some(now + QUIET));
+        assert_eq!(upgraded.len(), 1);
+        assert!(matches!(upgraded[0].kind, FsEventKind::ManualRefresh));
     }
 }

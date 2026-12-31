@@ -17,7 +17,7 @@ use crate::orm::{fetch_optional_value, orm_db, orm_err};
 use crate::projections::media_item::Catalog;
 use crate::repo::items::provider_bindings::{self, ProviderSource};
 use crate::repo::items::version_locks::{self as locks, lock_source_group, pin_library_key_share};
-pub use batch::insert_independent_scan_files;
+pub use batch::{insert_independent_scan_files, insert_scan_files_partitioned};
 use emby_core::media_name::{is_movie_segment, movie_release_signature};
 
 const MISSING_PARENT_PREFIX: &str = "Missing parent ";

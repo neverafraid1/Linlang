@@ -90,7 +90,7 @@ impl IndexBatchSink for Planner<'_> {
             kind,
             &self.scan.opts,
             &images,
-            self.scan.is_incremental_scan,
+            self.scan.is_incremental_scan && !self.scan.manual_metadata_refresh,
         );
         enqueue_folder(
             self.scan,
@@ -164,7 +164,7 @@ impl IndexBatchSink for Planner<'_> {
         };
         let needs_metadata = episode_identity_reset
             || existing_item_needs_metadata_refresh(
-                scan.is_incremental_scan,
+                scan.is_incremental_scan && !scan.manual_metadata_refresh,
                 not_scraped,
                 missing_images,
                 missing_tvdb_crosswalk,

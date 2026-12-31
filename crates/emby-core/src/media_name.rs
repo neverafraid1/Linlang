@@ -123,7 +123,11 @@ pub fn is_release_year(year: i32) -> bool {
     (1900..=chrono::Utc::now().year() + 2).contains(&year)
 }
 
-fn strip_release_group(title: &str, has_technical_marker: bool) -> &str {
+fn strip_release_group(
+    title: &str,
+    has_technical_marker: bool,
+    ends_with_technical_marker: bool,
+) -> &str {
     let Some((base, group)) = title.rsplit_once('-') else {
         return title;
     };
@@ -134,7 +138,8 @@ fn strip_release_group(title: &str, has_technical_marker: bool) -> &str {
             .bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
     let base_lower = base.to_ascii_lowercase();
-    let after_codec = base_lower.ends_with("h.264")
+    let after_codec = ends_with_technical_marker
+        || base_lower.ends_with("h.264")
         || base_lower.ends_with("h.265")
         || base.rsplit([' ', '.', '_']).next().is_some_and(|part| {
             matches!(
@@ -175,8 +180,12 @@ pub fn clean_release_title(value: &str) -> String {
         regex::Regex::new(
             r"(?ix)\b(?:
             [48]k|(?:480|576|720|1080|1440|2160|4320)p|web[-\s]?dl|webrip|blu-?ray|
-            bdrip|remux|uhd|hdr(?:10)?|dv|dovi|[hx]\s?26[45]|hevc|avc|10bit|atmos|
-            truehd|dts|aac|flac|ddp|proper|repack|中字|国语|双语|繁中|简中|(?:cd|disc|part)\d+
+            bdrip|remux|uhd|hdr(?:10)?|dv|dovi|[hx]\s?26[45]|hevc|avc|10bit|
+            truehd(?:[-\s.]+atmos)?(?:[-\s.]*(?:1\.0|2\.[01]|5\.1(?:\.[24])?|6\.1|7\.1(?:\.[24])?))?(?:[-\s.]+atmos)?|
+            dts(?:[-\s.]+hd(?:[-\s.]+(?:ma|hr|hra))?|[-\s.]+x)?(?:[-\s.]*(?:1\.0|2\.[01]|5\.1(?:\.[24])?|6\.1|7\.1(?:\.[24])?))?(?:[-\s.]+atmos)?|
+            (?:ddp|e-?ac-?3|ac-?3|aac|flac|lpcm)(?:[-\s.]+atmos)?(?:[-\s.]*(?:1\.0|2\.[01]|5\.1(?:\.[24])?|6\.1|7\.1(?:\.[24])?))?(?:[-\s.]+atmos)?|
+            dd(?:\+[-\s.]*|[-\s.]*)(?:atmos[-\s.]*)?(?:1\.0|2\.[01]|5\.1(?:\.[24])?|6\.1|7\.1(?:\.[24])?)(?:[-\s.]+atmos)?|
+            atmos|proper|repack|中字|国语|双语|繁中|简中|(?:cd|disc|part)\d+
         )\b",
         )
         .ok()
@@ -184,12 +193,28 @@ pub fn clean_release_title(value: &str) -> String {
     static EMPTY_BRACKETS: LazyLock<Option<regex::Regex>> =
         LazyLock::new(|| regex::Regex::new(r"\[\s*\]|\(\s*\)|\{\s*\}|【\s*】|（\s*）").ok());
     let raw = value.trim();
-    let has_technical_marker = TECHNICAL.as_ref().is_some_and(|re| {
-        raw.rsplit_once('-')
-            .is_some_and(|(base, _)| re.is_match(&replace_separator_dots(base).replace('_', " ")))
-    });
-    let mut title =
-        replace_separator_dots(strip_release_group(raw, has_technical_marker)).replace('_', " ");
+    let (has_technical_marker, ends_with_technical_marker) =
+        TECHNICAL.as_ref().map_or((false, false), |re| {
+            raw.rsplit_once('-').map_or((false, false), |(base, _)| {
+                let normalized = replace_separator_dots(base).replace('_', " ");
+                let trimmed = normalized.trim_end();
+                let mut has_any = false;
+                let mut ends_at_tail = false;
+                for m in re.find_iter(trimmed) {
+                    has_any = true;
+                    if m.end() == trimmed.len() {
+                        ends_at_tail = true;
+                    }
+                }
+                (has_any, ends_at_tail)
+            })
+        });
+    let mut title = replace_separator_dots(strip_release_group(
+        raw,
+        has_technical_marker,
+        ends_with_technical_marker,
+    ))
+    .replace('_', " ");
     if let Some(re) = TECHNICAL.as_ref() {
         title = re.replace_all(&title, " ").into_owned();
     }
@@ -346,5 +371,66 @@ mod tests {
         }
         assert!(matches_movie_folder("Moon (2009)", "Moon.2009.2160p"));
         assert!(matches_movie_folder("Departure", "Departure 1080p"));
+    }
+
+    #[test]
+    fn clean_release_title_strips_compact_audio_channel_tags_without_stray_tokens() {
+        for (raw, expected) in [
+            ("Dune.2021.2160p.WEB-DL.DDP5.1.Atmos.H.265-NTb", "Dune 2021"),
+            ("Dune.2021.2160p.WEB-DL.DDP.5.1.Atmos-GROUP", "Dune 2021"),
+            ("Dune.2021.1080p.WEB-DL.DD5.1-SPARKS", "Dune 2021"),
+            ("Dune.2021.1080p.WEB-DL.DD+5.1-MTeam", "Dune 2021"),
+            ("Dune.2021.1080p.WEB-DL.AAC2.0-NTb", "Dune 2021"),
+            ("Dune.2021.1080p.WEB-DL.AAC.2.0", "Dune 2021"),
+            (
+                "Dune.2021.2160p.UHD.BluRay.REMUX.HEVC.TrueHD.7.1.Atmos-EPSiLON",
+                "Dune 2021",
+            ),
+            ("Dune.2021.2160p.BluRay.TrueHD7.1-GROUP", "Dune 2021"),
+            ("Dune.2021.2160p.BluRay.TrueHD.Atmos.7.1-GROUP", "Dune 2021"),
+            ("Dune.2021.1080p.BluRay.DTS-HD.MA.7.1-WiKi", "Dune 2021"),
+            ("Dune.2021.1080p.BluRay.DTS-HD.MA7.1-WiKi", "Dune 2021"),
+            ("Dune.2021.1080p.WEB-DL.EAC3.5.1-NTb", "Dune 2021"),
+            ("Dune.2021.1080p.BluRay.FLAC.2.0-GROUP", "Dune 2021"),
+            ("Dune.2021.1080p.BluRay.LPCM.5.1-GROUP", "Dune 2021"),
+            ("Dune.2021.1080p.BluRay.Atmos", "Dune 2021"),
+        ] {
+            assert_eq!(clean_release_title(raw), expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn clean_release_title_preserves_legitimate_decimal_and_ambiguous_movie_titles() {
+        for raw in [
+            "0.5的男人",
+            "99.9",
+            "2.0",
+            "3.10 to Yuma",
+            "8.5",
+            "DD Returns",
+        ] {
+            assert_eq!(clean_release_title(raw), raw, "raw={raw}");
+        }
+        assert_eq!(
+            clean_release_title("0.5的男人.2023.1080p.WEB-DL.DDP5.1-GROUP"),
+            "0.5的男人 2023"
+        );
+        assert_eq!(
+            clean_release_title("99.9.2021.1080p.BluRay.DTS-HD.MA.7.1-WiKi"),
+            "99.9 2021"
+        );
+        assert_eq!(
+            clean_release_title("2.0.2018.2160p.BluRay.TrueHD.7.1.Atmos-GROUP"),
+            "2.0 2018"
+        );
+        assert_eq!(clean_release_title("2.0.AAC.2.0"), "2.0");
+        assert_eq!(
+            clean_release_title("3.10.to.Yuma.2007.1080p.BluRay.LPCM.5.1-GROUP"),
+            "3.10 to Yuma 2007"
+        );
+        assert_eq!(
+            clean_release_title("8.5.1963.1080p.BluRay.FLAC.2.0-GROUP"),
+            "8.5 1963"
+        );
     }
 }

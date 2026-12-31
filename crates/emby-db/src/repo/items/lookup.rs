@@ -132,6 +132,28 @@ pub async fn entity_ids_for_versions(pool: &PgPool, ids: &[i64]) -> DbResult<Has
         .collect())
 }
 
+/// Lightweight batch existence and path lookup on `media_versions` without
+/// joining `catalog_entries`. Callers distinguish missing/deleted rows
+/// (absent key) from existing pathless rows such as synthetic Series/Season
+/// containers (present key mapped to `None`).
+pub async fn version_paths_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> DbResult<HashMap<i64, Option<String>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let query = Query::select()
+        .columns([VerCol::Id, VerCol::Path])
+        .from(MediaVersions)
+        .and_where(col_eq_any(VerCol::Id, ids.to_vec()))
+        .to_owned();
+    Ok(fetch_values::<(i64, Option<String>)>(&orm_db(pool), &query)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 /// Match catalog_entries' nonempty Primary tag or any Backdrop without
 /// aggregating every artwork tag. Only internal column names reach this SQL.
 pub(super) fn has_cover_artwork(entity: &'static str) -> String {

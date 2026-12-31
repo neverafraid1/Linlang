@@ -1,18 +1,19 @@
 //! Publish NFO and artwork sidecars and suppress the matching watcher echoes.
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use emby_core::concurrency::lock_unpoisoned;
-use tokio::io::AsyncWriteExt;
+use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 
 const RECENT_SELF_WRITE_TTL: Duration = Duration::from_secs(45);
 const FULL_DIGEST_MAX_BYTES: usize = 256 * 1024;
 const SAMPLE_SLICE_BYTES: usize = 64 * 1024;
 static NEXT_SELF_WRITE_ID: AtomicU64 = AtomicU64::new(1);
+static SIDECAR_MUTATIONS: LazyLock<KeyedAsyncLocks<PathBuf>> =
+    LazyLock::new(KeyedAsyncLocks::default);
 
 #[derive(Clone, Copy)]
 struct SelfWriteRecord {
@@ -117,34 +118,33 @@ fn lookup_recent_write_record(
     }
 }
 
-/// Synchronous check used on the native `notify` callback thread (and inside
-/// `spawn_blocking`). Performs zero syscalls when `path` was not recently
-/// written by Linlang, and verifies current file length + content digest on hit
-/// so immediate external modifications are never suppressed.
-// runtime-guard: allow-blocking(notify-callback-and-spawn-blocking-self-write-check)
+/// Pure in-memory lookup (zero syscalls) reporting whether `path` has an
+/// unexpired Linlang self-write record. Used on the native `notify` callback
+/// thread so neither cache misses nor cache hits perform blocking I/O.
+pub fn has_recent_linlang_self_write_candidate(path: &Path) -> bool {
+    let now = Instant::now();
+    let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
+    let writes = registry.active(now);
+    if writes.is_empty() {
+        return false;
+    }
+    lookup_recent_write_record(writes, path, now).is_some()
+}
+
+/// Synchronous check used inside `spawn_blocking` and tests. Performs ZERO
+/// syscalls on cache miss (relying on dual raw + canonical keys pre-registered
+/// before publish), and verifies current file length + content digest on hit so
+/// immediate external modifications are never suppressed.
+// runtime-guard: allow-blocking(spawn_blocking-self-write-check)
 pub fn is_recent_linlang_self_write_sync(path: &Path) -> bool {
     let now = Instant::now();
-    let candidate = {
+    let record = {
         let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
         let writes = registry.active(now);
         if writes.is_empty() {
             return false;
         }
         lookup_recent_write_record(writes, path, now)
-    };
-    let record = match candidate {
-        Some(record) => Some(record),
-        None => {
-            let canonical_alt = path
-                .parent()
-                .and_then(|parent| std::fs::canonicalize(parent).ok())
-                .zip(path.file_name())
-                .map(|(dir, name)| dir.join(name));
-            canonical_alt.and_then(|alt| {
-                let mut writes = lock_unpoisoned(&RECENT_LINLANG_WRITES);
-                lookup_recent_write_record(writes.active(now), &alt, now)
-            })
-        }
     };
     let Some(record) = record else {
         return false;
@@ -153,11 +153,9 @@ pub fn is_recent_linlang_self_write_sync(path: &Path) -> bool {
 }
 
 /// Async counterpart of [`is_recent_linlang_self_write_sync`] for Tokio tasks.
+/// Performs zero syscalls and spawns no blocking task on cache miss.
 pub async fn was_recently_written_by_linlang(path: &Path) -> bool {
-    if lock_unpoisoned(&RECENT_LINLANG_WRITES)
-        .active(Instant::now())
-        .is_empty()
-    {
+    if !has_recent_linlang_self_write_candidate(path) {
         return false;
     }
     let path = path.to_path_buf();
@@ -170,14 +168,14 @@ pub async fn was_recently_written_by_linlang(path: &Path) -> bool {
 pub async fn atomic_write_bytes(
     path: &Path,
     bytes: &[u8],
-    fallback_name: &str,
+    _fallback_name: &str,
 ) -> std::io::Result<()> {
-    publish(path, bytes, fallback_name, PublishMode::Replace).await
+    publish(path, bytes, PublishMode::Replace).await
 }
 
 /// Publish only when no artwork exists. A pre-existing file remains untouched.
 pub async fn create_sidecar_if_absent(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    publish(path, bytes, "artwork", PublishMode::Create).await
+    publish(path, bytes, PublishMode::Create).await
 }
 
 /// A directory or special file cannot satisfy an artwork export.
@@ -193,32 +191,209 @@ pub async fn sidecar_file_exists(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-enum PublishMode {
+pub(crate) enum PublishMode {
     Create,
     Replace,
 }
 
-async fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .await?;
-    let result = async {
-        file.write_all(bytes).await?;
-        file.flush().await
+fn lexical_normalize(path: &Path) -> std::io::Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
     }
-    .await;
-    drop(file);
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-    result
+    Ok(out)
 }
 
-async fn publish_new(temp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+// runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
+fn canonical_path_key_sync(target: &Path) -> std::io::Result<PathBuf> {
+    let file_name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Sidecar path has no file name: {}", target.display()),
+        )
+    })?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let resolved_parent = match std::fs::canonicalize(parent) {
+        Ok(canon) => canon,
+        Err(_) => lexical_normalize(parent)?,
+    };
+    Ok(resolved_parent.join(file_name))
+}
+
+async fn canonical_path_key(target: &Path) -> std::io::Result<PathBuf> {
+    let target = target.to_path_buf();
+    tokio::task::spawn_blocking(move || canonical_path_key_sync(&target))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// Fixed 45-byte staging filename (`.linlang-{32hex}.tmp`) so long media titles
+/// (>209 bytes) never trigger `ENAMETOOLONG` on 255-byte filesystems.
+fn make_atomic_temp_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(".linlang-{}.tmp", uuid::Uuid::new_v4().simple()))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    // runtime-guard: allow-blocking(spawn_blocking-sidecar-temp-guard)
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct SelfWriteRegistrationGuard {
+    write_id: u64,
+    record: SelfWriteRecord,
+    entries: Vec<(PathBuf, Option<SelfWriteRecord>)>,
+    committed: bool,
+}
+
+impl SelfWriteRegistrationGuard {
+    fn register_before_publish(raw_path: &Path, canonical_key: &Path, bytes: &[u8]) -> Self {
+        let now = Instant::now();
+        let write_id = NEXT_SELF_WRITE_ID.fetch_add(1, Ordering::Relaxed);
+        let record = SelfWriteRecord {
+            write_id,
+            byte_len: bytes.len() as u64,
+            digest: sample_bytes_digest(bytes),
+            recorded_at: now,
+        };
+        let mut entries = Vec::with_capacity(2);
+        let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
+        let active = registry.active(now);
+        let prev_raw = active.insert(raw_path.to_path_buf(), record);
+        entries.push((raw_path.to_path_buf(), prev_raw));
+        if canonical_key != raw_path {
+            let prev_canon = active.insert(canonical_key.to_path_buf(), record);
+            entries.push((canonical_key.to_path_buf(), prev_canon));
+        }
+        Self {
+            write_id,
+            record,
+            entries,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        let now = Instant::now();
+        self.record.recorded_at = now;
+        let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
+        let active = registry.active(now);
+        for (key, _) in &self.entries {
+            if active
+                .get(key)
+                .is_some_and(|current| current.write_id == self.write_id)
+            {
+                active.insert(key.clone(), self.record);
+            }
+        }
+        self.committed = true;
+    }
+}
+
+impl Drop for SelfWriteRegistrationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
+        for (key, previous) in self.entries.drain(..) {
+            if registry
+                .records
+                .get(&key)
+                .is_some_and(|current| current.write_id == self.write_id)
+            {
+                match previous {
+                    Some(prev) => {
+                        registry.records.insert(key, prev);
+                    }
+                    None => {
+                        registry.records.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serialize sidecar mutations for the same canonical target path (canonical
+/// parent directory + final filename) inside an owned blocking task so
+/// cancelling/dropping the caller's future never releases the path lock or
+/// abandons a staged temporary file mid-syscall.
+pub(crate) async fn run_with_sidecar_lock<T, E, F>(path: &Path, operation: F) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<std::io::Error> + Send + 'static,
+    F: FnOnce(&Path, &Path) -> Result<T, E> + Send + 'static,
+{
+    let key = canonical_path_key(path).await?;
+    let guard = SIDECAR_MUTATIONS.lock_owned(key.clone()).await;
+    let raw_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        operation(&raw_path, &key)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
+fn sidecar_file_exists_sync(path: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Expected a regular file at {}", path.display()),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
+fn write_new_sync(path: &Path, bytes: &[u8]) -> std::io::Result<TempFileGuard> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    // Arm cleanup only after `create_new` succeeds so a pre-existing file
+    // owned by another writer can never be unlinked on failure.
+    let guard = TempFileGuard::new(path.to_path_buf());
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    Ok(guard)
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
+fn publish_new_sync(temp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::ErrorKind;
-    let linked = tokio::fs::hard_link(temp, path).await;
+    let linked = std::fs::hard_link(temp, path);
     if let Err(error) = &linked
         && matches!(
             error.kind(),
@@ -228,85 +403,66 @@ async fn publish_new(temp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<
                 | ErrorKind::CrossesDevices
         )
     {
-        // Network/union mounts may not implement links. create_new still protects user files.
-        return write_new(path, bytes).await;
+        // Network/union mounts may not implement links. `create_new` still
+        // protects pre-existing user files while `TempFileGuard` removes only
+        // an unfinished file created by this call.
+        let mut created_guard = write_new_sync(path, bytes)?;
+        created_guard.disarm();
+        return Ok(());
     }
     linked
 }
 
-async fn publish(
-    path: &Path,
+/// Publish bytes to `raw_path` while the caller ALREADY holds the path lock
+/// for `canonical_key`. Used directly by `nfo_writer::write_nfo` so the
+/// read-patch-publish cycle acquires the path lock exactly once.
+// runtime-guard: allow-blocking(spawn_blocking-sidecar-ownership)
+pub(crate) fn publish_locked_sync(
+    raw_path: &Path,
+    canonical_key: &Path,
     bytes: &[u8],
-    fallback_name: &str,
     mode: PublishMode,
 ) -> std::io::Result<()> {
-    if matches!(mode, PublishMode::Create) && sidecar_file_exists(path).await? {
+    if matches!(mode, PublishMode::Create) && sidecar_file_exists_sync(raw_path)? {
         return Ok(());
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(fallback_name);
-    let temp = path.with_file_name(format!(
-        ".{name}.linlang-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    write_new(&temp, bytes).await?;
+    let temp = make_atomic_temp_path(raw_path);
+    let mut temp_guard = write_new_sync(&temp, bytes)?;
 
-    let mut record = SelfWriteRecord {
-        write_id: NEXT_SELF_WRITE_ID.fetch_add(1, Ordering::Relaxed),
-        byte_len: bytes.len() as u64,
-        digest: sample_bytes_digest(bytes),
-        recorded_at: Instant::now(),
-    };
-    let previous = lock_unpoisoned(&RECENT_LINLANG_WRITES)
-        .active(record.recorded_at)
-        .insert(path.to_path_buf(), record);
+    let registration =
+        SelfWriteRegistrationGuard::register_before_publish(raw_path, canonical_key, bytes);
     let result = match mode {
-        PublishMode::Replace => tokio::fs::rename(&temp, path).await,
-        PublishMode::Create => publish_new(&temp, path, bytes).await,
-    };
-    if result.is_err() || matches!(mode, PublishMode::Create) {
-        let _ = tokio::fs::remove_file(&temp).await;
-    }
-    if let Err(error) = result {
-        {
-            let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
-            if registry
-                .records
-                .get(path)
-                .is_some_and(|current| current.write_id == record.write_id)
-            {
-                match previous {
-                    Some(previous) => {
-                        registry.records.insert(path.to_path_buf(), previous);
-                    }
-                    None => {
-                        registry.records.remove(path);
-                    }
-                }
+        PublishMode::Replace => {
+            let res = std::fs::rename(&temp, raw_path);
+            if res.is_ok() {
+                temp_guard.disarm();
             }
+            res
         }
+        PublishMode::Create => publish_new_sync(&temp, raw_path, bytes),
+    };
+    drop(temp_guard);
+
+    if let Err(error) = result {
+        drop(registration);
         if matches!(mode, PublishMode::Create)
             && error.kind() == std::io::ErrorKind::AlreadyExists
-            && sidecar_file_exists(path).await?
+            && sidecar_file_exists_sync(raw_path)?
         {
             return Ok(());
         }
         return Err(error);
     }
-    let canonical =
-        tokio::time::timeout(Duration::from_millis(100), tokio::fs::canonicalize(path)).await;
-    record.recorded_at = Instant::now();
-    let mut registry = lock_unpoisoned(&RECENT_LINLANG_WRITES);
-    let records = registry.active(record.recorded_at);
-    records.insert(path.to_path_buf(), record);
-    if let Ok(Ok(canonical)) = canonical
-        && canonical != path
-    {
-        records.insert(canonical, record);
-    }
+    registration.commit();
     Ok(())
+}
+
+async fn publish(path: &Path, bytes: &[u8], mode: PublishMode) -> std::io::Result<()> {
+    let bytes = bytes.to_vec();
+    run_with_sidecar_lock(path, move |raw_path, canonical_key| {
+        publish_locked_sync(raw_path, canonical_key, &bytes, mode)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -344,6 +500,171 @@ mod tests {
                 "losing AlreadyExists writer must never erase winning self-write echo record"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_filename_atomic_write_uses_compact_temp_name_without_enametoolong()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let long_name = format!("{}.nfo", "a".repeat(216));
+        assert_eq!(long_name.len(), 220);
+        let target = dir.path().join(&long_name);
+
+        let sample_temp = make_atomic_temp_path(&target);
+        let temp_name = sample_temp
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("temp name should be UTF-8");
+        assert_eq!(
+            temp_name.len(),
+            45,
+            "temp filename must stay fixed 45 bytes"
+        );
+        assert!(is_linlang_atomic_temp_path(&sample_temp));
+
+        let payload = b"<movie><title>Long Filename</title></movie>";
+        atomic_write_bytes(&target, payload, "movie.nfo").await?;
+        assert_eq!(tokio::fs::read(&target).await?, payload);
+        let entries: Vec<_> = std::fs::read_dir(dir.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(entries.len(), 1, "no leftover staging temp files");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_sidecar_writer_keeps_path_lock_across_symlink_alias_and_cleans_temp_file()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_dir = dir.path().join("real");
+        tokio::fs::create_dir_all(&real_dir).await?;
+        let real_target = real_dir.join("movie.nfo");
+        #[cfg(unix)]
+        let alias_target = {
+            let alias_dir = dir.path().join("alias");
+            std::os::unix::fs::symlink(&real_dir, &alias_dir)?;
+            alias_dir.join("movie.nfo")
+        };
+        #[cfg(not(unix))]
+        let alias_target = real_target.clone();
+
+        let expected_key = canonical_path_key(&real_target).await?;
+        assert_eq!(canonical_path_key(&alias_target).await?, expected_key);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let temp_path = real_dir.join(".linlang-0123456789abcdef0123456789abcdef.tmp");
+        let temp_for_first = temp_path.clone();
+        let real_for_first = real_target.clone();
+
+        let first_task = tokio::spawn(async move {
+            run_with_sidecar_lock::<(), std::io::Error, _>(&real_for_first, move |_, _| {
+                let _guard = write_new_sync(&temp_for_first, b"staged")?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Err(std::io::Error::other("simulated write failure"))
+            })
+            .await
+        });
+
+        entered_rx
+            .await
+            .expect("first writer entered locked region");
+        assert!(std::fs::metadata(&temp_path).is_ok());
+
+        // Cancel/drop the caller task mid-flight: the owned blocking task MUST keep
+        // holding the canonical path lock and TempFileGuard until OS work completes.
+        first_task.abort();
+        let _ = first_task.await;
+        assert!(
+            SIDECAR_MUTATIONS
+                .try_lock_owned(expected_key.clone())
+                .is_none(),
+            "dropping caller future must not release the path lock before blocking op finishes"
+        );
+
+        let (second_entered_tx, mut second_entered_rx) = tokio::sync::oneshot::channel();
+        let alias_for_second = alias_target.clone();
+        let temp_for_second = temp_path.clone();
+        let second_task = tokio::spawn(async move {
+            run_with_sidecar_lock::<bool, std::io::Error, _>(&alias_for_second, move |_, _| {
+                let _ = second_entered_tx.send(());
+                Ok(std::fs::metadata(&temp_for_second).is_err())
+            })
+            .await
+        });
+
+        // Wait until second_task has progressed to waiting on the lock without sleep.
+        tokio::task::yield_now().await;
+        assert!(
+            second_entered_rx.try_recv().is_err(),
+            "second writer on symlink alias must wait while cancelled owner still holds lock"
+        );
+
+        // Release first blocking task -> TempFileGuard unlinks temp_path BEFORE dropping path lock.
+        let _ = release_tx.send(());
+        let second_saw_clean_dir = tokio::time::timeout(Duration::from_secs(5), second_task)
+            .await
+            .expect("second writer should acquire lock once owner finishes")
+            .expect("second writer task must not panic")?;
+        assert!(
+            second_saw_clean_dir,
+            "TempFileGuard must unlink staged temp file before releasing path lock"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dual_key_self_write_pre_registers_and_rolls_back_on_publish_failure()
+    -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_dir = dir.path().join("real");
+        tokio::fs::create_dir_all(&real_dir).await?;
+        #[cfg(not(unix))]
+        let alias_path = real_dir.join("poster.jpg");
+        #[cfg(unix)]
+        let alias_path = {
+            let alias_dir = dir.path().join("alias");
+            std::os::unix::fs::symlink(&real_dir, &alias_dir)?;
+            alias_dir.join("poster.jpg")
+        };
+
+        // Cache miss performs zero syscalls and reports false immediately.
+        assert!(!has_recent_linlang_self_write_candidate(&alias_path));
+        assert!(!is_recent_linlang_self_write_sync(&alias_path));
+
+        // Writing through the symlink alias registers BOTH alias and canonical keys.
+        atomic_write_bytes(&alias_path, b"poster-v1", "poster.jpg").await?;
+        let canon_path = canonical_path_key(&alias_path).await?;
+        assert!(has_recent_linlang_self_write_candidate(&alias_path));
+        assert!(has_recent_linlang_self_write_candidate(&canon_path));
+        assert!(is_recent_linlang_self_write_sync(&alias_path));
+        assert!(is_recent_linlang_self_write_sync(&canon_path));
+
+        // Failed publish rolls back ONLY its own registration and restores prior state.
+        let blocking_dir = real_dir.join("cannot-replace-dir.nfo");
+        tokio::fs::create_dir_all(&blocking_dir).await?;
+        #[cfg(unix)]
+        let blocking_alias = dir.path().join("alias").join("cannot-replace-dir.nfo");
+        #[cfg(not(unix))]
+        let blocking_alias = blocking_dir.clone();
+        let blocking_canon = canonical_path_key(&blocking_alias).await?;
+        assert!(
+            atomic_write_bytes(&blocking_alias, b"<movie/>", "movie.nfo")
+                .await
+                .is_err()
+        );
+        assert!(!has_recent_linlang_self_write_candidate(&blocking_alias));
+        assert!(!has_recent_linlang_self_write_candidate(&blocking_canon));
+
+        // Restoring previous registration when an uncommitted guard drops.
+        let prior_guard =
+            SelfWriteRegistrationGuard::register_before_publish(&alias_path, &canon_path, b"other");
+        drop(prior_guard);
+        assert!(
+            is_recent_linlang_self_write_sync(&alias_path),
+            "rolled-back guard must restore previous valid self-write record"
+        );
+        assert!(is_recent_linlang_self_write_sync(&canon_path));
         Ok(())
     }
 }

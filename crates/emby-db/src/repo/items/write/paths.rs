@@ -285,6 +285,36 @@ async fn apply_rename(
     })
 }
 
+fn rename_switches_source_type(rename: Rename<'_>) -> bool {
+    match rename {
+        Rename::File { old, new } => {
+            emby_core::media_info::is_strm_file(Path::new(old))
+                != emby_core::media_info::is_strm_file(Path::new(new))
+        }
+        Rename::Directory { .. } => false,
+    }
+}
+
+fn prepare_renamed_media_payload(
+    rename: Rename<'_>,
+    source_type_switched: bool,
+    sources: &mut JsonValue,
+    streams: &mut JsonValue,
+) {
+    if source_type_switched {
+        *sources = JsonValue::Array(Vec::new());
+        if let Some(items) = streams.as_array_mut() {
+            items.retain(super::streams::is_external_subtitle);
+        } else {
+            *streams = JsonValue::Array(Vec::new());
+        }
+        rename.rewrite_subtitles(streams);
+    } else {
+        rename.rewrite_sources(sources);
+        rename.rewrite_subtitles(streams);
+    }
+}
+
 async fn update_renamed_versions(
     tx: &DatabaseTransaction,
     versions: &[VersionPathQueryRow],
@@ -292,6 +322,7 @@ async fn update_renamed_versions(
 ) -> DbResult<()> {
     // Keep the original paths from the lock pass even if staged. Read wide
     // JSON only for files whose paths change, never for group-only matches.
+    let source_type_switched = rename_switches_source_type(rename);
     let mut changes = Vec::with_capacity(versions.len());
     let mut path_rows = HashMap::new();
     for version in versions {
@@ -311,8 +342,7 @@ async fn update_renamed_versions(
             .await
             .map_err(orm_err)?;
         for (id, mut sources, mut streams) in media {
-            rename.rewrite_sources(&mut sources);
-            rename.rewrite_subtitles(&mut streams);
+            prepare_renamed_media_payload(rename, source_type_switched, &mut sources, &mut streams);
             let change = &mut changes[path_rows[&id]];
             change["media_sources"] = sources;
             change["media_streams"] = streams;
@@ -325,22 +355,55 @@ async fn update_renamed_versions(
             .map(str::to_ascii_lowercase),
         Rename::Directory { .. } => None,
     };
-    // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset applies one chunk of locked version rewrites)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        "UPDATE media_versions AS v
-            SET path = COALESCE(r.path, v.path),
-                media_sources = COALESCE(r.media_sources, v.media_sources),
-                media_streams = COALESCE(r.media_streams, v.media_streams),
-                container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
-                                 ELSE v.container END,
-                date_modified = CURRENT_TIMESTAMP
-           FROM jsonb_to_recordset($1::jsonb) AS r(
-               id bigint, path text, media_sources jsonb, media_streams jsonb
-           )
-          WHERE v.id = r.id",
-        [JsonValue::Array(changes).into(), extension.into()],
-    );
+    let stmt = if source_type_switched {
+        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset resets technical media state atomically on STRM/local source switch)
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"UPDATE media_versions AS v
+                SET path = COALESCE(r.path, v.path),
+                    media_sources = COALESCE(r.media_sources, '[]'::jsonb),
+                    media_streams = COALESCE(r.media_streams, v.media_streams),
+                    strm_target = NULL,
+                    container = $2::text,
+                    chapters = '[]'::jsonb,
+                    intro_start_ticks = NULL,
+                    intro_end_ticks = NULL,
+                    credits_start_ticks = NULL,
+                    video_codec = NULL,
+                    audio_codec = NULL,
+                    width = NULL,
+                    height = NULL,
+                    average_frame_rate = NULL,
+                    size = NULL,
+                    run_time_ticks = NULL,
+                    extra_data = (COALESCE(v.extra_data, '{}'::jsonb) - 'ChaptersProbedEmpty'::text)
+                        || '{"SourceTypeSwitched":true}'::jsonb,
+                    content_revision = v.content_revision + 1,
+                    date_modified = CURRENT_TIMESTAMP
+               FROM jsonb_to_recordset($1::jsonb) AS r(
+                   id bigint, path text, media_sources jsonb, media_streams jsonb
+               )
+              WHERE v.id = r.id"#,
+            [JsonValue::Array(changes).into(), extension.into()],
+        )
+    } else {
+        // arch-guard: allow-raw-sql(PostgreSQL UPDATE FROM jsonb_to_recordset applies one chunk of locked version rewrites)
+        Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE media_versions AS v
+                SET path = COALESCE(r.path, v.path),
+                    media_sources = COALESCE(r.media_sources, v.media_sources),
+                    media_streams = COALESCE(r.media_streams, v.media_streams),
+                    container = CASE WHEN v.strm_target IS NULL THEN COALESCE($2::text, v.container)
+                                     ELSE v.container END,
+                    date_modified = CURRENT_TIMESTAMP
+               FROM jsonb_to_recordset($1::jsonb) AS r(
+                   id bigint, path text, media_sources jsonb, media_streams jsonb
+               )
+              WHERE v.id = r.id",
+            [JsonValue::Array(changes).into(), extension.into()],
+        )
+    };
     tx.execute_raw(stmt).await.map_err(orm_err)?;
     Ok(())
 }
@@ -626,4 +689,69 @@ pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> DbResult
         .await
         .map_err(orm_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cross_type_strm_local_rename_detection_and_payload_reset_preserve_external_subtitles() {
+        assert!(rename_switches_source_type(Rename::File {
+            old: "/lib/Movie.strm",
+            new: "/lib/Movie.mkv",
+        }));
+        assert!(rename_switches_source_type(Rename::File {
+            old: "/lib/Movie.mkv",
+            new: "/lib/Movie.STRM",
+        }));
+        assert!(!rename_switches_source_type(Rename::File {
+            old: "/lib/Movie.mkv",
+            new: "/lib/Movie.mp4",
+        }));
+        assert!(!rename_switches_source_type(Rename::File {
+            old: "/lib/Movie.strm",
+            new: "/lib/Movie2.strm",
+        }));
+        assert!(!rename_switches_source_type(Rename::Directory {
+            old: "/lib/Show",
+            new: "/lib/Show2",
+        }));
+
+        let rename = Rename::File {
+            old: "/lib/Movie.strm",
+            new: "/lib/Movie.mkv",
+        };
+        let mut sources = json!([{"Path": "/lib/Movie.strm", "MediaStreams": [{"Type": "Video"}]}]);
+        let mut streams = json!([
+            {"Index": 0, "Type": "Video", "Codec": "h264"},
+            {"Index": 1, "Type": "Audio", "Codec": "aac"},
+            {"Index": 2, "Type": "Subtitle", "IsExternal": false, "Codec": "subrip"},
+            {"Index": 3, "Type": "Subtitle", "IsExternal": true, "Path": "/lib/Movie.zh.srt"},
+            {"Index": 4, "Type": "Subtitle", "IsExternal": true, "LinlangManaged": true, "Path": "/data/subtitles/1/u.srt"}
+        ]);
+        prepare_renamed_media_payload(rename, true, &mut sources, &mut streams);
+        assert_eq!(sources, json!([]));
+        assert_eq!(
+            streams,
+            json!([
+                {"Index": 3, "Type": "Subtitle", "IsExternal": true, "Path": "/lib/Movie.zh.srt"},
+                {"Index": 4, "Type": "Subtitle", "IsExternal": true, "LinlangManaged": true, "Path": "/data/subtitles/1/u.srt"}
+            ])
+        );
+
+        let same_type = Rename::File {
+            old: "/lib/Movie.mkv",
+            new: "/lib/Movie.mp4",
+        };
+        let mut kept_sources = json!([{"Path": "/lib/Movie.mkv", "MediaStreams": []}]);
+        let mut kept_streams = json!([{"Index": 0, "Type": "Video", "Codec": "hevc"}]);
+        prepare_renamed_media_payload(same_type, false, &mut kept_sources, &mut kept_streams);
+        assert_eq!(kept_sources[0]["Path"], "/lib/Movie.mp4");
+        assert_eq!(
+            kept_streams,
+            json!([{"Index": 0, "Type": "Video", "Codec": "hevc"}])
+        );
+    }
 }

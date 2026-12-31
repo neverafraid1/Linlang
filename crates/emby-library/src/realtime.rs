@@ -417,6 +417,12 @@ pub enum RenameAction {
     RescanDestination,
 }
 
+fn is_cross_type_strm_rename(from: &Path, to: &Path) -> bool {
+    emby_scanner::formats::is_media_file(from)
+        && emby_scanner::formats::is_media_file(to)
+        && emby_scanner::formats::is_strm_file(from) != emby_scanner::formats::is_strm_file(to)
+}
+
 pub async fn migrate(
     db: &PgPool,
     library_id: i64,
@@ -426,6 +432,7 @@ pub async fn migrate(
 ) -> RenameAction {
     let from_str = from.to_string_lossy();
     let to_str = to.to_string_lossy();
+    let cross_type_strm_switch = !directory && is_cross_type_strm_rename(from, to);
 
     let migration_result = if directory {
         emby_db::repo::items::migrate_renamed_directory_paths(db, library_id, &from_str, &to_str)
@@ -451,10 +458,17 @@ pub async fn migrate(
         }
         Ok(outcome) => {
             if outcome.migrated_count > 0 {
-                info!(
-                    library_id, from = %from_str, to = %to_str, migrated = outcome.migrated_count,
-                    "Migrated renamed media path(s) in-place, preserving user watch data"
-                );
+                if cross_type_strm_switch {
+                    info!(
+                        library_id, from = %from_str, to = %to_str, migrated = outcome.migrated_count,
+                        "Migrated cross-type STRM/local rename in-place and reset technical media info"
+                    );
+                } else {
+                    info!(
+                        library_id, from = %from_str, to = %to_str, migrated = outcome.migrated_count,
+                        "Migrated renamed media path(s) in-place, preserving user watch data"
+                    );
+                }
                 return RenameAction::Migrated(outcome.affected_ids);
             }
             RenameAction::RescanDestination
@@ -526,5 +540,29 @@ mod tests {
         assert!(guard.check_chunk_health().await);
         tokio::fs::remove_file(&sentinel).await.unwrap();
         assert!(!guard.check_chunk_health().await);
+    }
+
+    #[test]
+    fn cross_type_strm_rename_classifier_identifies_only_strm_local_switches() {
+        assert!(is_cross_type_strm_rename(
+            Path::new("/lib/Movie.strm"),
+            Path::new("/lib/Movie.mkv")
+        ));
+        assert!(is_cross_type_strm_rename(
+            Path::new("/lib/Movie.mkv"),
+            Path::new("/lib/Movie.STRM")
+        ));
+        assert!(!is_cross_type_strm_rename(
+            Path::new("/lib/Movie.mkv"),
+            Path::new("/lib/Movie.mp4")
+        ));
+        assert!(!is_cross_type_strm_rename(
+            Path::new("/lib/Movie.strm"),
+            Path::new("/lib/Movie2.strm")
+        ));
+        assert!(!is_cross_type_strm_rename(
+            Path::new("/lib/Movie.tmp"),
+            Path::new("/lib/Movie.strm")
+        ));
     }
 }

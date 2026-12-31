@@ -16,14 +16,198 @@ use crate::{
 use emby_core::library_options::library_option_bool;
 use emby_scanner::{
     naming::*,
-    scanner::{ScanTarget, scan_targets_stream_with_options_cancelable},
+    scanner::{
+        ScanEvent, ScanTarget, scan_targets_stream_with_assets_cancelable,
+        scan_targets_stream_with_options_cancelable,
+    },
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::Arc,
+    pin::Pin,
+    sync::{Arc, LazyLock, Mutex, Weak},
+    task::Poll,
 };
 use tokio::sync::{mpsc, watch};
+
+const SCAN_PREFETCH_CONCURRENCY: usize = 8;
+
+fn mount_prefetch_semaphore(root: &Path) -> Arc<tokio::sync::Semaphore> {
+    static MOUNT_SEMAPHORES: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Semaphore>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let mut guard = MOUNT_SEMAPHORES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(root).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(SCAN_PREFETCH_CONCURRENCY));
+    guard.insert(root.to_path_buf(), Arc::downgrade(&semaphore));
+    semaphore
+}
+
+/// Run up to `concurrency` futures concurrently while yielding their outputs
+/// strictly in input order, borrowing cleanly from the caller's stack.
+async fn run_ordered_bounded<T, F>(
+    futures: impl IntoIterator<Item = F>,
+    concurrency: usize,
+) -> Vec<T>
+where
+    F: Future<Output = T>,
+{
+    let limit = concurrency.max(1);
+    let mut pending = futures.into_iter();
+    let mut in_flight: VecDeque<Option<Pin<Box<F>>>> = VecDeque::with_capacity(limit);
+    let mut completed: VecDeque<Option<T>> = VecDeque::with_capacity(limit);
+    let mut results = Vec::new();
+
+    std::future::poll_fn(|cx| {
+        loop {
+            while in_flight.len() < limit {
+                let Some(fut) = pending.next() else {
+                    break;
+                };
+                in_flight.push_back(Some(Box::pin(fut)));
+                completed.push_back(None);
+            }
+
+            for (slot, output) in in_flight.iter_mut().zip(completed.iter_mut()) {
+                if let Some(fut) = slot.as_mut()
+                    && let Poll::Ready(val) = fut.as_mut().poll(cx)
+                {
+                    *output = Some(val);
+                    *slot = None;
+                }
+            }
+
+            let mut drained = false;
+            while completed.front().is_some_and(Option::is_some) {
+                in_flight.pop_front();
+                if let Some(Some(val)) = completed.pop_front() {
+                    results.push(val);
+                    drained = true;
+                }
+            }
+
+            if in_flight.is_empty() {
+                if !drained {
+                    return Poll::Ready(std::mem::take(&mut results));
+                }
+                continue;
+            }
+            if !drained {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefetchPlan {
+    None,
+    ResolveStrm,
+    ProbeNewLocalSize,
+    ProbeExistingLocalSize,
+}
+
+enum PrefetchedIo {
+    None,
+    StrmTarget(Result<Option<String>, ScanReadError>),
+    LocalNewSize(Result<i64, ScanReadError>),
+    LocalExistingSize(Result<Option<i64>, ScanReadError>),
+}
+
+impl PrefetchedIo {
+    fn read_error(&self) -> Option<&ScanReadError> {
+        match self {
+            Self::StrmTarget(Err(err))
+            | Self::LocalNewSize(Err(err))
+            | Self::LocalExistingSize(Err(err)) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+fn prefetch_plan_for_item(
+    scan: &LibraryIndexer<'_>,
+    path: &Path,
+    existing: Option<&ScannerMediaItemRow>,
+    skipped_roots: &HashSet<PathBuf>,
+) -> PrefetchPlan {
+    if skipped_roots.iter().any(|root| path.starts_with(root))
+        || path_backed_off(scan.protection, path)
+        || existing.is_some_and(|row| is_directory_container(&row.r#type))
+    {
+        return PrefetchPlan::None;
+    }
+    if emby_scanner::formats::is_strm_file(path) {
+        return PrefetchPlan::ResolveStrm;
+    }
+    match existing {
+        None => PrefetchPlan::ProbeNewLocalSize,
+        Some(row) if scan.lib.r#type == "tvshows" && row.r#type != "Episode" => {
+            if scan.delete_settings_ready {
+                PrefetchPlan::ProbeNewLocalSize
+            } else {
+                PrefetchPlan::None
+            }
+        }
+        Some(row)
+            if local_needs_metadata_probe(
+                row.strm_target.as_deref(),
+                row.size,
+                &row.media_streams,
+                source_type_switched(&row.extra_data),
+            ) =>
+        {
+            PrefetchPlan::ProbeExistingLocalSize
+        }
+        Some(_) => PrefetchPlan::None,
+    }
+}
+
+async fn prefetch_item_io<S: SourceResolverPort>(
+    sink: &S,
+    library_paths: &[PathBuf],
+    protection: &SharedMountProtection,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    path: &Path,
+    plan: PrefetchPlan,
+) -> PrefetchedIo {
+    if plan == PrefetchPlan::None
+        || cancel_rx.is_some_and(|rx| *rx.borrow())
+        || path_backed_off(protection, path)
+    {
+        return PrefetchedIo::None;
+    }
+    let root = scan_root_for_path(library_paths, path);
+    let semaphore = mount_prefetch_semaphore(root);
+    let Ok(_permit) = semaphore.acquire_owned().await else {
+        return PrefetchedIo::None;
+    };
+    if cancel_rx.is_some_and(|rx| *rx.borrow()) || path_backed_off(protection, path) {
+        return PrefetchedIo::None;
+    }
+    let outcome = match plan {
+        PrefetchPlan::None => PrefetchedIo::None,
+        PrefetchPlan::ResolveStrm => PrefetchedIo::StrmTarget(sink.resolve(path).await),
+        PrefetchPlan::ProbeNewLocalSize => {
+            PrefetchedIo::LocalNewSize(probe_new_local_size(path).await)
+        }
+        PrefetchPlan::ProbeExistingLocalSize => {
+            PrefetchedIo::LocalExistingSize(probe_existing_local_size(path).await)
+        }
+    };
+    if let Some(failure) = outcome.read_error()
+        && failure.error.kind() == std::io::ErrorKind::TimedOut
+    {
+        record_mount_failure(protection, scan_root_for_path(library_paths, &failure.path));
+    }
+    outcome
+}
 pub struct Folder<'a> {
     pub item: &'a HierarchyItem,
     pub kind: &'static str,
@@ -127,6 +311,28 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         }
     }
 
+    async fn ingest_discovered_batch(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        batch: &mut Vec<DiscoveredItem>,
+    ) -> anyhow::Result<()> {
+        // The queued migration owns the destination and will rescan it.
+        // Record it for inventory without creating a competing version.
+        let moves = scan.pending_renames();
+        batch.retain(|item| {
+            if path_covered_by_pending_renames(&moves, &item.media_path) {
+                self.scanned_paths
+                    .push(item.media_path.to_string_lossy().into_owned());
+                return false;
+            }
+            true
+        });
+        if !batch.is_empty() {
+            Box::pin(self.ingest_batch(scan, batch)).await?;
+        }
+        Ok(())
+    }
+
     async fn ingest_batch(
         &mut self,
         scan: &LibraryIndexer<'_>,
@@ -141,11 +347,53 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 .await?
                 .into_iter()
                 .map(|item| (item.path.clone(), item))
-                .collect::<std::collections::HashMap<_, _>>();
-        let mut pending = Vec::new();
-        for (discovered, path_str) in
-            pending_batch_items(discovered_batch, &batch_paths, scan.cancel_rx)
+                .collect::<HashMap<_, _>>();
+        let work: Vec<_> = pending_batch_items(discovered_batch, &batch_paths, scan.cancel_rx)
+            .map(|(discovered, path_str)| {
+                let existing = existing_by_path.remove(path_str);
+                let plan = prefetch_plan_for_item(
+                    scan,
+                    &discovered.media_path,
+                    existing.as_ref(),
+                    &self.skipped_roots,
+                );
+                (discovered, path_str.clone(), existing, plan)
+            })
+            .collect();
+        let prefetched = if work
+            .iter()
+            .any(|(_, _, _, plan)| *plan != PrefetchPlan::None)
         {
+            let sink = &self.sink;
+            let library_paths = scan.library_paths;
+            let protection = scan.protection;
+            let cancel_rx = scan.cancel_rx.as_ref();
+            let prefetch_futures: Vec<_> = work
+                .iter()
+                .map(|(discovered, _, _, plan)| {
+                    prefetch_item_io(
+                        sink,
+                        library_paths,
+                        protection,
+                        cancel_rx,
+                        discovered.media_path.as_path(),
+                        *plan,
+                    )
+                })
+                .collect();
+            run_ordered_bounded(prefetch_futures, SCAN_PREFETCH_CONCURRENCY).await
+        } else {
+            std::iter::repeat_with(|| PrefetchedIo::None)
+                .take(work.len())
+                .collect()
+        };
+
+        let mut pending = Vec::new();
+        for ((discovered, path_str, existing, _), prefetched_io) in work.into_iter().zip(prefetched)
+        {
+            if scan_is_cancelled(scan.cancel_rx) {
+                break;
+            }
             let path = &discovered.media_path;
             if self.skipped_roots.iter().any(|root| path.starts_with(root)) {
                 continue;
@@ -153,12 +401,22 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             if path_backed_off(scan.protection, path) {
                 let root = scan_root_for_path(scan.library_paths, path);
                 self.skipped_roots.insert(root.to_path_buf());
-                self.errors
-                    .push(format!("Mount backoff during scan of {}", path.display()));
+                if let Some(failure) = prefetched_io.read_error()
+                    && failure.error.kind() == std::io::ErrorKind::TimedOut
+                {
+                    self.errors.push(failure.to_string());
+                } else {
+                    self.errors
+                        .push(format!("Mount backoff during scan of {}", path.display()));
+                }
+                continue;
+            }
+            // Re-check pending renames after async prefetch before any DB write.
+            if path_covered_by_pending_renames(&scan.pending_renames(), path) {
+                self.scanned_paths.push(path_str);
                 continue;
             }
             self.scanned_paths.push(path_str.clone());
-            let existing = existing_by_path.remove(path_str);
             if existing
                 .as_ref()
                 .is_some_and(|row| is_directory_container(&row.r#type))
@@ -168,10 +426,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 continue;
             }
             if existing.is_some() {
-                self.flush_new(scan, &mut pending).await?;
+                Box::pin(self.flush_new(scan, &mut pending)).await?;
             }
             if let Err(error) = self
-                .ingest_item(scan, discovered, existing, &mut pending)
+                .ingest_item(scan, discovered, existing, prefetched_io, &mut pending)
                 .await
             {
                 let Some(failure) = error.downcast_ref::<ScanReadError>() else {
@@ -185,7 +443,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 self.errors.push(failure.to_string());
             }
         }
-        self.flush_new(scan, &mut pending).await
+        Box::pin(self.flush_new(scan, &mut pending)).await
     }
 
     async fn refresh_new_file_tv_hierarchy(
@@ -245,26 +503,17 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         self.record_insert(scan, file, result).await
     }
 
-    async fn flush_new(
+    async fn try_insert_pending_batch(
         &mut self,
         scan: &LibraryIndexer<'_>,
         pending: &mut Vec<NewFile>,
-    ) -> anyhow::Result<()> {
-        if pending.is_empty() || scan_is_cancelled(scan.cancel_rx) {
-            pending.clear();
-            return Ok(());
-        }
-        // Re-check pending renames right before DB commit after async I/O.
-        retain_unprotected_pending_files(pending, &scan.pending_renames());
-        if pending.is_empty() {
-            return Ok(());
-        }
+    ) -> anyhow::Result<Vec<Option<(i64, i64)>>> {
         let batch_result = {
             let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
-            items::insert_independent_scan_files(scan.db, &rows).await
+            items::insert_scan_files_partitioned(scan.db, &rows).await
         };
-        let ids = match batch_result {
-            Ok(ids) => ids,
+        match batch_result {
+            Ok(outcomes) => Ok(outcomes),
             Err(error) => {
                 let stale_id = (scan.lib.r#type == "tvshows")
                     .then(|| {
@@ -282,22 +531,40 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 }
                 retain_unprotected_pending_files(pending, &scan.pending_renames());
                 if pending.is_empty() {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 let rows = pending.iter().map(|file| &file.row).collect::<Vec<_>>();
-                items::insert_independent_scan_files(scan.db, &rows).await?
+                Ok(items::insert_scan_files_partitioned(scan.db, &rows).await?)
             }
-        };
-        if let Some(ids) = ids {
-            for (file, (id, entity)) in pending.drain(..).zip(ids) {
-                self.record_insert(scan, file, (id, entity, true)).await?;
-            }
-        } else {
-            for file in pending.drain(..) {
-                if scan_is_cancelled(scan.cancel_rx) {
-                    break;
+        }
+    }
+
+    async fn flush_new(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        pending: &mut Vec<NewFile>,
+    ) -> anyhow::Result<()> {
+        if pending.is_empty() || scan_is_cancelled(scan.cancel_rx) {
+            pending.clear();
+            return Ok(());
+        }
+        // Re-check pending renames right before DB commit after async I/O.
+        retain_unprotected_pending_files(pending, &scan.pending_renames());
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let outcomes = self.try_insert_pending_batch(scan, pending).await?;
+        for (file, outcome) in pending.drain(..).zip(outcomes) {
+            match outcome {
+                Some((id, entity)) => {
+                    self.record_insert(scan, file, (id, entity, true)).await?;
                 }
-                self.insert_single_new_file(scan, file).await?;
+                None => {
+                    if scan_is_cancelled(scan.cancel_rx) {
+                        continue;
+                    }
+                    self.insert_single_new_file(scan, file).await?;
+                }
             }
         }
         Ok(())
@@ -344,6 +611,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         scan: &LibraryIndexer<'_>,
         discovered: DiscoveredItem,
         existing: Option<ScannerMediaItemRow>,
+        prefetched: PrefetchedIo,
         pending: &mut Vec<NewFile>,
     ) -> anyhow::Result<()> {
         let raw_file_stem = discovered
@@ -356,14 +624,24 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         // `.strm` filename. Decode that *display* value before parsing it,
         // but keep the filesystem path and target URL entirely verbatim.
         let file_stem = strm_display_file_stem(raw_file_stem, is_strm);
-        let resolved_strm_target = if is_strm {
-            let Some(source) = self.sink.resolve(&discovered.media_path).await? else {
-                return Ok(());
+        let (resolved_strm_target, prefetched_local_new, prefetched_local_existing) =
+            match prefetched {
+                PrefetchedIo::StrmTarget(res) => {
+                    let Some(source) = res? else {
+                        return Ok(());
+                    };
+                    (Some(source), None, None)
+                }
+                PrefetchedIo::LocalNewSize(res) => (None, Some(res), None),
+                PrefetchedIo::LocalExistingSize(res) => (None, None, Some(res)),
+                PrefetchedIo::None if is_strm => {
+                    let Some(source) = self.sink.resolve(&discovered.media_path).await? else {
+                        return Ok(());
+                    };
+                    (Some(source), None, None)
+                }
+                PrefetchedIo::None => (None, None, None),
             };
-            Some(source)
-        } else {
-            None
-        };
         // Finish filesystem-dependent identity checks before changing streams,
         // invalidating a source or replacing a row with the wrong type.
         let tv = if scan.lib.r#type == "tvshows" {
@@ -400,8 +678,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                         scan,
                         &discovered,
                         existing,
+                        raw_file_stem,
                         &file_stem,
                         resolved_strm_target,
+                        prefetched_local_existing,
                         tv,
                     )
                     .await;
@@ -422,7 +702,16 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             }
             None => None,
         };
-        let row = Self::new_row(scan, &discovered, &file_stem, tv, resolved_strm_target).await?;
+        let row = Self::new_row(
+            scan,
+            &discovered,
+            raw_file_stem,
+            &file_stem,
+            tv,
+            resolved_strm_target,
+            prefetched_local_new,
+        )
+        .await?;
         let file = NewFile {
             discovered,
             row,
@@ -520,25 +809,54 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_existing(
         &mut self,
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
         mut existing: ScannerMediaItemRow,
+        raw_file_stem: &str,
         file_stem: &str,
         target: Option<String>,
+        prefetched_local_size: Option<Result<Option<i64>, ScanReadError>>,
         mut tv: Option<ResolvedTvHierarchy>,
     ) -> anyhow::Result<()> {
         // Finish all disk reads before reconciling this observation in the DB.
-        let (strm_change, replacement_size) = match target.as_deref() {
+        let is_strm_target = target.is_some();
+        let switched = source_type_switched(&existing.extra_data);
+        let (source_change, replacement_size) = match target.as_deref() {
             Some(url) => (
-                SourceChange::for_strm(existing.strm_target.as_deref(), url),
+                SourceChange::for_strm_existing(
+                    existing.strm_target.as_deref(),
+                    url,
+                    existing.size,
+                    &existing.media_streams,
+                    switched,
+                ),
                 None,
             ),
-            None => (
-                SourceChange::Unchanged,
-                local_replacement_size(&discovered.media_path, existing.size).await?,
-            ),
+            None => {
+                let observed_size = match prefetched_local_size {
+                    Some(result) => result?,
+                    None if local_needs_metadata_probe(
+                        existing.strm_target.as_deref(),
+                        existing.size,
+                        &existing.media_streams,
+                        switched,
+                    ) =>
+                    {
+                        probe_existing_local_size(&discovered.media_path).await?
+                    }
+                    None => None,
+                };
+                classify_local_source_change(
+                    existing.strm_target.as_deref(),
+                    existing.size,
+                    &existing.media_streams,
+                    observed_size,
+                    switched,
+                )
+            }
         };
         if path_covered_by_pending_renames(&scan.pending_renames(), &discovered.media_path) {
             return Ok(());
@@ -546,9 +864,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         let display_name = target
             .as_ref()
             .and_then(|_| decode_percent_encoded_display_text(&existing.name));
-        let content_changed = strm_change == SourceChange::Replaced || replacement_size.is_some();
-        let siblings = build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
-        let new_target = target.filter(|_| strm_change != SourceChange::Unchanged);
+        let content_changed = source_change == SourceChange::Replaced;
+        let siblings =
+            build_external_subtitle_streams(&discovered.subtitle_paths, raw_file_stem, file_stem);
+        let new_target = target.filter(|_| source_change != SourceChange::Unchanged);
         let write = match self
             .apply_existing_scan(
                 scan,
@@ -574,6 +893,12 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             ExistingScanOutcome::Applied(write) => write,
         };
         if content_changed {
+            if !is_strm_target {
+                existing.strm_target = None;
+            }
+            if let Some(obj) = existing.extra_data.as_object_mut() {
+                obj.remove("SourceTypeSwitched");
+            }
             self.sink
                 .invalidated(existing.id, &discovered.media_path)
                 .await;
@@ -623,9 +948,11 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
     async fn new_row(
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
+        raw_file_stem: &str,
         file_stem: &str,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
+        prefetched_local_size: Option<Result<i64, ScanReadError>>,
     ) -> anyhow::Result<MediaItemInsert> {
         let lib = scan.lib;
         let parsed_file_name = parse_media_name(file_stem);
@@ -644,10 +971,10 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_lowercase());
-            let size = probe_metadata(&discovered.media_path)
-                .await
-                .map_err(|error| ScanReadError::new(&discovered.media_path, error))?
-                .len() as i64;
+            let size = match prefetched_local_size {
+                Some(result) => result?,
+                None => probe_new_local_size(&discovered.media_path).await?,
+            };
             (None, container, Some(size))
         };
 
@@ -685,7 +1012,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         };
 
         let external_subtitle_streams =
-            build_external_subtitle_streams(&discovered.subtitle_paths, file_stem);
+            build_external_subtitle_streams(&discovered.subtitle_paths, raw_file_stem, file_stem);
         Ok(MediaItemInsert {
             sort_name: Some(name.to_lowercase()),
             name,
@@ -769,17 +1096,23 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
     }
 }
 
-async fn local_replacement_size(
-    path: &Path,
-    stored_size: Option<i64>,
-) -> Result<Option<i64>, ScanReadError> {
-    let Some(stored_size) = stored_size.filter(|size| *size > 0) else {
-        return Ok(None);
-    };
+async fn probe_new_local_size(path: &Path) -> Result<i64, ScanReadError> {
     let meta = probe_metadata(path)
         .await
         .map_err(|error| ScanReadError::new(path, error))?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() == stored_size as u64 {
+    i64::try_from(meta.len()).map_err(|error| {
+        ScanReadError::new(
+            path,
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+        )
+    })
+}
+
+async fn probe_existing_local_size(path: &Path) -> Result<Option<i64>, ScanReadError> {
+    let meta = probe_metadata(path)
+        .await
+        .map_err(|error| ScanReadError::new(path, error))?;
+    if !meta.is_file() || meta.len() == 0 {
         return Ok(None);
     }
     i64::try_from(meta.len()).map(Some).map_err(|error| {
@@ -796,10 +1129,12 @@ pub fn is_directory_container(item_type: &str) -> bool {
 
 fn build_external_subtitle_streams(
     subtitle_paths: &[PathBuf],
-    video_stem: &str,
+    raw_video_stem: &str,
+    decoded_video_stem: &str,
 ) -> Vec<serde_json::Value> {
     let mut streams = Vec::with_capacity(subtitle_paths.len());
-    let video_stem_lower = video_stem.to_lowercase();
+    let raw_stem_lower = raw_video_stem.to_lowercase();
+    let decoded_stem_lower = decoded_video_stem.to_lowercase();
     for (idx, sub_path) in subtitle_paths.iter().enumerate() {
         let Some(ext) = sub_path
             .extension()
@@ -819,10 +1154,14 @@ fn build_external_subtitle_streams(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let suffix = stem
-            .to_lowercase()
-            .strip_prefix(&video_stem_lower)
-            .map(str::to_string)
+        let stem_lower = stem.to_lowercase();
+        let suffix = stem_lower
+            .strip_prefix(&raw_stem_lower)
+            .or_else(|| {
+                (decoded_stem_lower != raw_stem_lower)
+                    .then(|| stem_lower.strip_prefix(&decoded_stem_lower))
+                    .flatten()
+            })
             .unwrap_or_default();
         let tokens: Vec<&str> = suffix
             .split(['.', '_', '-'])
@@ -896,77 +1235,99 @@ impl LibraryIndexer<'_> {
         // Stream discovered entries into a bounded queue. This lets a large
         // library scan overlap directory traversal with database ingestion
         // without retaining every DiscoveredItem in memory.
-        let (scan_tx, mut scan_rx) = mpsc::channel(512);
-
+        let mut ingestion = ScanIngestion::new(sink);
         let cancel_rx_for_walk = self.cancel_rx.clone();
         let roots = self.library_paths.to_vec();
         let protection = Arc::clone(self.protection);
-        let scan_task = tokio::spawn(async move {
-            let mut errors = Vec::new();
-            let mut excluded_prefixes = Vec::new();
-            let mut timed_out_roots = HashSet::new();
-            for target in scan_targets {
-                if scan_tx.is_closed() || scan_is_cancelled(&cancel_rx_for_walk) {
+
+        let (mut errors, mut excluded_prefixes) = if lib.r#type == "tvshows" {
+            let (scan_tx, mut scan_rx) = mpsc::channel(512);
+            let scan_task = tokio::spawn(async move {
+                walk_scan_targets(
+                    scan_targets,
+                    roots,
+                    protection,
+                    cancel_rx_for_walk,
+                    |target, cancel| {
+                        let scan_semaphore = Arc::clone(&scan_semaphore);
+                        let scan_opts = scan_opts.clone();
+                        let scan_tx = scan_tx.clone();
+                        async move {
+                            scan_targets_stream_with_assets_cancelable(
+                                std::slice::from_ref(&target),
+                                scan_semaphore,
+                                &scan_opts,
+                                &scan_tx,
+                                cancel,
+                            )
+                            .await
+                        }
+                    },
+                    || scan_tx.is_closed(),
+                )
+                .await
+            });
+            let mut events = Vec::with_capacity(256);
+            let mut batch = Vec::with_capacity(256);
+            while scan_rx.recv_many(&mut events, 256).await > 0 {
+                if scan_is_cancelled(self.cancel_rx) {
                     break;
                 }
-                let root = scan_root_for_path(&roots, target.path());
-                if timed_out_roots.contains(root) || path_backed_off(&protection, target.path()) {
-                    errors.push(format!(
-                        "Skipping backed-off path {}",
-                        target.path().display()
-                    ));
-                    continue;
+                for event in events.drain(..) {
+                    match event {
+                        ScanEvent::DirAssets(assets) => {
+                            ingestion.tv_cache.record_dir_assets(assets)
+                        }
+                        ScanEvent::Item(item) => batch.push(item),
+                    }
                 }
-                let mut batch = scan_targets_stream_with_options_cancelable(
-                    std::slice::from_ref(&target),
-                    Arc::clone(&scan_semaphore),
-                    &scan_opts,
-                    &scan_tx,
-                    cancel_rx_for_walk.clone(),
+                if !batch.is_empty() {
+                    ingestion.ingest_discovered_batch(self, &mut batch).await?;
+                }
+            }
+            drop(scan_rx);
+            scan_task
+                .await
+                .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??
+        } else {
+            let (scan_tx, mut scan_rx) = mpsc::channel(512);
+            let scan_task = tokio::spawn(async move {
+                walk_scan_targets(
+                    scan_targets,
+                    roots,
+                    protection,
+                    cancel_rx_for_walk,
+                    |target, cancel| {
+                        let scan_semaphore = Arc::clone(&scan_semaphore);
+                        let scan_opts = scan_opts.clone();
+                        let scan_tx = scan_tx.clone();
+                        async move {
+                            scan_targets_stream_with_options_cancelable(
+                                std::slice::from_ref(&target),
+                                scan_semaphore,
+                                &scan_opts,
+                                &scan_tx,
+                                cancel,
+                            )
+                            .await
+                        }
+                    },
+                    || scan_tx.is_closed(),
                 )
-                .await?;
-                if !batch.timed_out_directories.is_empty() {
-                    record_mount_failure(&protection, root);
-                    timed_out_roots.insert(root.to_path_buf());
-                }
-                if batch.incomplete {
-                    errors.push(format!(
-                        "Incomplete directory discovery under {}",
-                        target.path().display()
-                    ));
-                }
-                excluded_prefixes.append(&mut batch.excluded_prefixes);
-                errors.append(&mut batch.errors);
-            }
-            Ok::<_, emby_scanner::ScannerError>((errors, excluded_prefixes))
-        });
-
-        let mut ingestion = ScanIngestion::new(sink);
-        let mut batch = Vec::with_capacity(256);
-        while scan_rx.recv_many(&mut batch, 256).await > 0 {
-            if scan_is_cancelled(self.cancel_rx) {
-                break;
-            }
-            // The queued migration owns the destination and will rescan it.
-            // Record it for inventory without creating a competing version.
-            let moves = self.pending_renames();
-            batch.retain(|item| {
-                if path_covered_by_pending_renames(&moves, &item.media_path) {
-                    ingestion
-                        .scanned_paths
-                        .push(item.media_path.to_string_lossy().into_owned());
-                    return false;
-                }
-                true
+                .await
             });
-            if !batch.is_empty() {
-                ingestion.ingest_batch(self, &mut batch).await?;
+            let mut batch = Vec::with_capacity(256);
+            while scan_rx.recv_many(&mut batch, 256).await > 0 {
+                if scan_is_cancelled(self.cancel_rx) {
+                    break;
+                }
+                ingestion.ingest_discovered_batch(self, &mut batch).await?;
             }
-        }
-        drop(scan_rx);
-        let (mut errors, mut excluded_prefixes) = scan_task
-            .await
-            .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??;
+            drop(scan_rx);
+            scan_task
+                .await
+                .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??
+        };
         excluded_prefixes.sort_unstable();
         excluded_prefixes.dedup();
         ingestion.changes.excluded_prefixes = excluded_prefixes;
@@ -974,6 +1335,51 @@ impl LibraryIndexer<'_> {
         ingestion.errors = errors;
         Ok(ingestion)
     }
+}
+
+async fn walk_scan_targets<F, Fut>(
+    scan_targets: Vec<ScanTarget>,
+    roots: Vec<PathBuf>,
+    protection: SharedMountProtection,
+    cancel_rx: Option<watch::Receiver<bool>>,
+    scan_one: F,
+    is_closed: impl Fn() -> bool,
+) -> Result<(Vec<String>, Vec<PathBuf>), emby_scanner::ScannerError>
+where
+    F: Fn(ScanTarget, Option<watch::Receiver<bool>>) -> Fut,
+    Fut: Future<Output = emby_scanner::ScannerResult<emby_scanner::scanner::ScanResult>>,
+{
+    let mut errors = Vec::new();
+    let mut excluded_prefixes = Vec::new();
+    let mut timed_out_roots = HashSet::new();
+    for target in scan_targets {
+        if is_closed() || scan_is_cancelled(&cancel_rx) {
+            break;
+        }
+        let root = scan_root_for_path(&roots, target.path()).to_path_buf();
+        if timed_out_roots.contains(&root) || path_backed_off(&protection, target.path()) {
+            errors.push(format!(
+                "Skipping backed-off path {}",
+                target.path().display()
+            ));
+            continue;
+        }
+        let target_path = target.path().to_path_buf();
+        let mut batch = scan_one(target, cancel_rx.clone()).await?;
+        if !batch.timed_out_directories.is_empty() {
+            record_mount_failure(&protection, &root);
+            timed_out_roots.insert(root);
+        }
+        if batch.incomplete {
+            errors.push(format!(
+                "Incomplete directory discovery under {}",
+                target_path.display()
+            ));
+        }
+        excluded_prefixes.append(&mut batch.excluded_prefixes);
+        errors.append(&mut batch.errors);
+    }
+    Ok((errors, excluded_prefixes))
 }
 
 #[cfg(test)]
@@ -1063,5 +1469,163 @@ mod tests {
             missing_tv_parent_id(&inconsistent, Some(10), Some(20)),
             None
         );
+    }
+
+    #[test]
+    fn url_encoded_strm_external_subtitles_retain_tags_from_raw_and_decoded_stems() {
+        let raw_stem = "Movie%20Name%20%282024%29";
+        let decoded_stem = strm_display_file_stem(raw_stem, true);
+        assert_eq!(decoded_stem, "Movie Name (2024)");
+
+        let subs = vec![
+            PathBuf::from("/lib/Movie%20Name%20%282024%29.zh.forced.srt"),
+            PathBuf::from("/lib/Movie%20Name%20%282024%29.en.default.sdh.ass"),
+            PathBuf::from("/lib/Movie Name (2024).ja.hi.vtt"),
+        ];
+        let streams = build_external_subtitle_streams(&subs, raw_stem, &decoded_stem);
+        assert_eq!(streams.len(), 3);
+
+        assert_eq!(streams[0]["Language"], "zh");
+        assert_eq!(streams[0]["IsForced"], true);
+        assert_eq!(streams[0]["IsDefault"], false);
+        assert_eq!(streams[0]["IsHearingImpaired"], false);
+        assert_eq!(streams[0]["Codec"], "subrip");
+
+        assert_eq!(streams[1]["Language"], "en");
+        assert_eq!(streams[1]["IsForced"], false);
+        assert_eq!(streams[1]["IsDefault"], true);
+        assert_eq!(streams[1]["IsHearingImpaired"], true);
+        assert_eq!(streams[1]["Codec"], "ass");
+
+        assert_eq!(streams[2]["Language"], "ja");
+        assert_eq!(streams[2]["IsHearingImpaired"], true);
+        assert_eq!(streams[2]["Codec"], "webvtt");
+    }
+
+    #[tokio::test]
+    async fn ordered_bounded_prefetch_preserves_order_and_enforces_concurrency_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Barrier, oneshot};
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(3));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_tx = Arc::new(Mutex::new(Some(release_tx)));
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let outputs = run_ordered_bounded(
+            (0..6usize).map(|idx| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let barrier = Arc::clone(&barrier);
+                let release_tx = Arc::clone(&release_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    let current = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_active.fetch_max(current, Ordering::AcqRel);
+                    if idx < 3 {
+                        barrier.wait().await;
+                    }
+                    // Force item 0 to complete AFTER item 1 & 2 without any sleep.
+                    if idx == 0 {
+                        let rx = release_rx.lock().await.take().unwrap();
+                        let _ = rx.await;
+                    } else if idx == 2
+                        && let Some(tx) = release_tx.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    idx * 10
+                }
+            }),
+            3,
+        )
+        .await;
+
+        assert_eq!(max_active.load(Ordering::Acquire), 3);
+        assert_eq!(outputs, vec![0, 10, 20, 30, 40, 50]);
+    }
+
+    #[tokio::test]
+    async fn prefetch_item_io_records_timeout_backoff_and_skips_backed_off_or_cancelled_paths() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubResolver {
+            calls: AtomicUsize,
+            timeout: bool,
+        }
+
+        impl SourceResolverPort for StubResolver {
+            async fn resolve(&self, path: &Path) -> Result<Option<String>, ScanReadError> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if self.timeout {
+                    return Err(ScanReadError::new(
+                        path,
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "fuse hung"),
+                    ));
+                }
+                Ok(Some("https://cdn.example/v.mkv".into()))
+            }
+        }
+
+        let roots = vec![PathBuf::from("/mnt/fuse")];
+        let path = PathBuf::from("/mnt/fuse/Movie.strm");
+        let protection = Arc::new(Mutex::new(MountProtectionState::new()));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        // TimedOut error triggers mount backoff on the root.
+        let timing_out = StubResolver {
+            calls: AtomicUsize::new(0),
+            timeout: true,
+        };
+        let first = prefetch_item_io(
+            &timing_out,
+            &roots,
+            &protection,
+            Some(&cancel_rx),
+            &path,
+            PrefetchPlan::ResolveStrm,
+        )
+        .await;
+        assert_eq!(timing_out.calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            first.read_error().map(|err| err.error.kind()),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        assert!(path_backed_off(&protection, &path));
+
+        // Subsequent prefetch on the backed-off root skips disk I/O completely.
+        let healthy = StubResolver {
+            calls: AtomicUsize::new(0),
+            timeout: false,
+        };
+        let skipped = prefetch_item_io(
+            &healthy,
+            &roots,
+            &protection,
+            Some(&cancel_rx),
+            &path,
+            PrefetchPlan::ResolveStrm,
+        )
+        .await;
+        assert!(matches!(skipped, PrefetchedIo::None));
+        assert_eq!(healthy.calls.load(Ordering::Acquire), 0);
+
+        // Cancelled scan skips I/O even on a healthy mount.
+        let fresh_protection = Arc::new(Mutex::new(MountProtectionState::new()));
+        cancel_tx.send_replace(true);
+        let cancelled = prefetch_item_io(
+            &healthy,
+            &roots,
+            &fresh_protection,
+            Some(&cancel_rx),
+            &path,
+            PrefetchPlan::ResolveStrm,
+        )
+        .await;
+        assert!(matches!(cancelled, PrefetchedIo::None));
+        assert_eq!(healthy.calls.load(Ordering::Acquire), 0);
     }
 }

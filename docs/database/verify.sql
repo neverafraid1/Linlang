@@ -249,5 +249,26 @@ SELECT pg_temp.require((SELECT count(*)=2 FROM emby_import_jobs WHERE started_at
     'import may fail or be cancelled before the worker starts');
 DELETE FROM emby_import_jobs WHERE state='Completed';
 SELECT pg_temp.require(NOT EXISTS(SELECT FROM emby_import_job_libraries),'deleting import history removes tracked libraries');
+SELECT pg_temp.require(
+    (SELECT count(*) = 3
+       FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE c.relnamespace = 'public'::regnamespace
+        AND i.indisvalid
+        AND i.indisready
+        AND c.relname IN (
+            'media_versions_library_path_pattern_idx',
+            'media_presentations_library_source_group_pattern_idx',
+            'images_path_pattern_idx'
+        )
+        AND pg_get_indexdef(c.oid) LIKE '%text_pattern_ops%'),
+    'text_pattern_ops prefix indexes exist and are valid'
+);
+SELECT pg_temp.require(
+    (SELECT pg_get_indexdef('public.media_versions_library_path_pattern_idx'::regclass) LIKE '%WHERE (path IS NOT NULL)%')
+    AND (SELECT pg_get_indexdef('public.media_presentations_library_source_group_pattern_idx'::regclass) LIKE '%WHERE (source_group IS NOT NULL)%')
+    AND (SELECT pg_get_indexdef('public.images_path_pattern_idx'::regclass) LIKE '%INCLUDE (entity_id)%'),
+    'text_pattern_ops prefix indexes match expected predicates and cover columns'
+);
 ROLLBACK;
 SELECT 'schema checks passed';

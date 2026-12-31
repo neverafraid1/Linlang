@@ -40,18 +40,23 @@ struct MediaPipelineConfig {
 }
 
 trait MediaPhaseOps: Send + Sync + 'static {
-    type Row: Send + 'static;
+    type Phase1Row: Send + 'static;
+    type Phase2Row: Send + 'static;
 
-    fn preload(
+    fn preload_phase1(
         &self,
         batch: &[QueuedMetadataItem],
-        phase: MediaPhase,
-    ) -> impl std::future::Future<Output = anyhow::Result<HashMap<i64, Self::Row>>> + Send;
+    ) -> impl std::future::Future<Output = anyhow::Result<HashMap<i64, Self::Phase1Row>>> + Send;
+
+    fn preload_phase2(
+        &self,
+        batch: &[QueuedMetadataItem],
+    ) -> impl std::future::Future<Output = anyhow::Result<HashMap<i64, Self::Phase2Row>>> + Send;
 
     fn run_phase1_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Self::Row,
+        preloaded_row: Self::Phase1Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static;
 
     fn on_phase1_complete(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
@@ -59,8 +64,43 @@ trait MediaPhaseOps: Send + Sync + 'static {
     fn run_phase2_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Self::Row,
+        preloaded_row: Self::Phase2Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static;
+}
+
+enum PreloadedPhaseBatch<P1, P2> {
+    Metadata(HashMap<i64, P1>),
+    Probe(HashMap<i64, P2>),
+}
+
+fn spawn_preloaded_item<O: MediaPhaseOps>(
+    ops: &Arc<O>,
+    preloaded: &mut PreloadedPhaseBatch<O::Phase1Row, O::Phase2Row>,
+    queued: QueuedMetadataItem,
+    processing_tasks: &mut JoinSet<()>,
+) {
+    match preloaded {
+        PreloadedPhaseBatch::Metadata(rows) => {
+            let Some(row) = rows.remove(&queued.id) else {
+                debug!(
+                    item_id = queued.id,
+                    "Skipping missing or merged version after batch load"
+                );
+                return;
+            };
+            processing_tasks.spawn(Arc::clone(ops).run_phase1_item(queued, row));
+        }
+        PreloadedPhaseBatch::Probe(rows) => {
+            let Some(row) = rows.remove(&queued.id) else {
+                debug!(
+                    item_id = queued.id,
+                    "Skipping missing or merged version after batch load"
+                );
+                return;
+            };
+            processing_tasks.spawn(Arc::clone(ops).run_phase2_item(queued, row));
+        }
+    }
 }
 
 fn media_phase_cancelled(cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
@@ -141,7 +181,14 @@ async fn schedule_media_phase<O: MediaPhaseOps>(
         if pending_batch.is_empty() || media_phase_cancelled(cancel_rx) {
             break;
         }
-        let mut preloaded = ops.preload(&pending_batch, phase).await?;
+        let mut preloaded = match phase {
+            MediaPhase::Metadata => {
+                PreloadedPhaseBatch::Metadata(ops.preload_phase1(&pending_batch).await?)
+            }
+            MediaPhase::Probe => {
+                PreloadedPhaseBatch::Probe(ops.preload_phase2(&pending_batch).await?)
+            }
+        };
         for queued in pending_batch.drain(..) {
             if media_phase_cancelled(cancel_rx) {
                 break;
@@ -154,21 +201,7 @@ async fn schedule_media_phase<O: MediaPhaseOps>(
             if media_phase_cancelled(cancel_rx) {
                 break;
             }
-            let Some(row) = preloaded.remove(&queued.id) else {
-                debug!(
-                    item_id = queued.id,
-                    "Skipping missing or merged version after batch load"
-                );
-                continue;
-            };
-            match phase {
-                MediaPhase::Metadata => {
-                    processing_tasks.spawn(Arc::clone(ops).run_phase1_item(queued, row));
-                }
-                MediaPhase::Probe => {
-                    processing_tasks.spawn(Arc::clone(ops).run_phase2_item(queued, row));
-                }
-            }
+            spawn_preloaded_item(ops, &mut preloaded, queued, processing_tasks);
         }
     }
     Ok(())
@@ -280,9 +313,87 @@ impl PostScanState {
     }
 }
 
+struct BaseScrapeOptions {
+    movie: emby_scraping::scraper::ScrapeOptions,
+    series: emby_scraping::scraper::ScrapeOptions,
+    season: emby_scraping::scraper::ScrapeOptions,
+    episode: emby_scraping::scraper::ScrapeOptions,
+    video: emby_scraping::scraper::ScrapeOptions,
+}
+
+impl BaseScrapeOptions {
+    fn for_scan(
+        lib_opts: &serde_json::Value,
+        library_name: &str,
+        defer_movie_collection_sync: bool,
+    ) -> Self {
+        let build = |item_type: &str| {
+            let mut opts =
+                emby_scraping::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
+            opts.library_name = Some(library_name.to_owned());
+            opts.defer_collection_sync =
+                defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
+            opts
+        };
+        Self {
+            movie: build("Movie"),
+            series: build("Series"),
+            season: build("Season"),
+            episode: build("Episode"),
+            video: build("Video"),
+        }
+    }
+
+    fn options_for(
+        &self,
+        lib_opts: &serde_json::Value,
+        library_name: &str,
+        defer_movie_collection_sync: bool,
+        item_type: &str,
+    ) -> emby_scraping::scraper::ScrapeOptions {
+        if item_type.eq_ignore_ascii_case("Movie") {
+            self.movie.clone()
+        } else if item_type.eq_ignore_ascii_case("Series") {
+            self.series.clone()
+        } else if item_type.eq_ignore_ascii_case("Season") {
+            self.season.clone()
+        } else if item_type.eq_ignore_ascii_case("Episode") {
+            self.episode.clone()
+        } else if item_type.eq_ignore_ascii_case("Video") {
+            self.video.clone()
+        } else {
+            let mut opts =
+                emby_scraping::scraper::ScrapeOptions::from_library_options(lib_opts, item_type);
+            opts.library_name = Some(library_name.to_owned());
+            opts.defer_collection_sync =
+                defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
+            opts
+        }
+    }
+}
+
+fn apply_item_scrape_flags(
+    scrape_opts: &mut emby_scraping::scraper::ScrapeOptions,
+    automatic: bool,
+    force_title_search: bool,
+    edited: bool,
+    edited_nfo_present: bool,
+    edited_images: &[PathBuf],
+) {
+    if automatic {
+        scrape_opts.force_title_search = force_title_search;
+        scrape_opts.reuse_existing_canonical = !edited;
+    } else {
+        scrape_opts.save_local_metadata = false;
+        scrape_opts.read_local_metadata &= edited_nfo_present;
+    }
+    scrape_opts.replace_local_image_paths = edited_images.to_vec();
+}
+
 struct PostScan {
     scan: LibraryScan,
     defer_movie_collection_sync: bool,
+    base_scrape_options: BaseScrapeOptions,
     touched_tmdb_collections: tokio::sync::Mutex<HashMap<String, Option<String>>>,
     metadata_updated: AtomicBool,
     tracking: std::sync::Mutex<PostScanState>,
@@ -305,9 +416,12 @@ impl LibraryScan {
         };
         let defer_movie_collection_sync = self.lib.r#type == "movies"
             && library_option_bool(&self.opts, "ImportCollections", false);
+        let base_scrape_options =
+            BaseScrapeOptions::for_scan(&self.opts, &self.lib.name, defer_movie_collection_sync);
         let post = Arc::new(PostScan {
             scan: self,
             defer_movie_collection_sync,
+            base_scrape_options,
             touched_tmdb_collections: Default::default(),
             metadata_updated: AtomicBool::new(false),
             tracking: PostScanState::shared(changes.new_entity_ids),
@@ -361,18 +475,27 @@ impl LibraryScan {
 }
 
 impl MediaPhaseOps for PostScan {
-    type Row = MediaItemRow;
+    type Phase1Row = Option<String>;
+    type Phase2Row = MediaItemRow;
 
-    async fn preload(
+    async fn preload_phase1(
         &self,
         batch: &[QueuedMetadataItem],
-        phase: MediaPhase,
-    ) -> anyhow::Result<HashMap<i64, Self::Row>> {
-        // Scraping reloads canonical metadata under its own ownership.
-        // The queue needs the current path, plus streams only when probing.
+    ) -> anyhow::Result<HashMap<i64, Self::Phase1Row>> {
+        // Phase 1 only checks version existence and fallback `path` (preserving
+        // missing row vs existing pathless synthetic Series/Season); the scraper
+        // reloads canonical metadata under its own ownership.
+        let ids: Vec<i64> = batch.iter().map(|item| item.id).collect();
+        Ok(items::version_paths_by_ids(&self.scan.state.db, &ids).await?)
+    }
+
+    async fn preload_phase2(
+        &self,
+        batch: &[QueuedMetadataItem],
+    ) -> anyhow::Result<HashMap<i64, Self::Phase2Row>> {
         let fields = items::MediaItemFields {
             images: false,
-            media_streams: matches!(phase, MediaPhase::Probe),
+            media_streams: true,
             ..items::MediaItemFields::BASIC
         };
         let ids: Vec<i64> = batch.iter().map(|item| item.id).collect();
@@ -388,9 +511,9 @@ impl MediaPhaseOps for PostScan {
     fn run_phase1_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Self::Row,
+        stored_path: Self::Phase1Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        PostScan::scrape_and_notify_item(self, queued, preloaded_row)
+        PostScan::scrape_and_notify_item(self, queued, stored_path)
     }
 
     fn on_phase1_complete(&self) -> impl std::future::Future<Output = anyhow::Result<()>> + Send {
@@ -400,7 +523,7 @@ impl MediaPhaseOps for PostScan {
     fn run_phase2_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        preloaded_row: Self::Row,
+        preloaded_row: Self::Phase2Row,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         PostScan::probe_and_maybe_notify_item(self, queued, preloaded_row)
     }
@@ -535,13 +658,13 @@ impl PostScan {
     async fn scrape_and_notify_item(
         self: Arc<Self>,
         queued: QueuedMetadataItem,
-        stored_row: MediaItemRow,
+        stored_path: Option<String>,
     ) {
         let cancel_rx = &self.scan.cancel_rx;
         if scan_is_cancelled(cancel_rx) {
             return;
         }
-        self.scrape_item(&queued, &stored_row).await;
+        self.scrape_item(&queued, stored_path.as_deref()).await;
         if !scan_is_cancelled(cancel_rx) && queued.is_new {
             self.notify_new_item(queued.id, &queued.item_type).await;
         }
@@ -693,17 +816,18 @@ impl PostScan {
         }
     }
 
-    async fn scrape_item(&self, queued: &QueuedMetadataItem, stored_row: &MediaItemRow) {
+    async fn scrape_item(&self, queued: &QueuedMetadataItem, stored_path: Option<&str>) {
         let state = &self.scan.state;
         let item_id = queued.id;
         let name = &queued.name;
         let item_type = &queued.item_type;
         let defer_movie_collection_sync = self.defer_movie_collection_sync;
-        let mut scrape_opts =
-            emby_scraping::scraper::ScrapeOptions::from_library_options(&self.scan.opts, item_type);
-        scrape_opts.library_name = Some(self.scan.lib.name.clone());
-        scrape_opts.defer_collection_sync =
-            defer_movie_collection_sync && item_type.eq_ignore_ascii_case("Movie");
+        let mut scrape_opts = self.base_scrape_options.options_for(
+            &self.scan.opts,
+            &self.scan.lib.name,
+            defer_movie_collection_sync,
+            item_type,
+        );
 
         // Explicit edits must be read even if the canonical work is complete.
         // A due scrape reads them once alongside any missing metadata. During
@@ -719,22 +843,23 @@ impl PostScan {
                 && lock_unpoisoned(&self.tracking)
                     .deferred_edits
                     .contains(&item_id));
+        apply_item_scrape_flags(
+            &mut scrape_opts,
+            automatic,
+            queued.force_title_search,
+            edited,
+            edited_nfo.is_some(),
+            edited_images,
+        );
         let (scrape_mode, nfo_path, image_paths) = if automatic {
-            scrape_opts.force_title_search = queued.force_title_search;
-            scrape_opts.reuse_existing_canonical = !edited;
             (
                 ScrapeMode::Queued,
                 queued.nfo_path.as_deref(),
                 &queued.image_paths,
             )
         } else {
-            scrape_opts.save_local_metadata = false;
-            scrape_opts.read_local_metadata &= edited_nfo.is_some();
             (ScrapeMode::LocalSidecarOnly, edited_nfo, edited_images)
         };
-        scrape_opts
-            .replace_local_image_paths
-            .clone_from(edited_images);
         let sources = if automatic
             && self
                 .scan
@@ -752,7 +877,7 @@ impl PostScan {
         let mpath = queued
             .media_path
             .as_deref()
-            .or_else(|| stored_row.path.as_deref().map(Path::new));
+            .or_else(|| stored_path.map(Path::new));
         let request = ScrapeRequest {
             item_id,
             name,
@@ -902,6 +1027,7 @@ mod tests {
 
     struct MockRow {
         entity_id: i64,
+        path: Option<String>,
         scraped: bool,
     }
 
@@ -912,9 +1038,12 @@ mod tests {
         notified_events: std::sync::Mutex<Vec<(i64, &'static str)>>,
         timeline: std::sync::Mutex<Vec<&'static str>>,
         scraped_ids: std::sync::Mutex<Vec<i64>>,
+        scraped_paths: std::sync::Mutex<Vec<(i64, Option<String>)>>,
         probed_ids: std::sync::Mutex<Vec<i64>>,
         probed_saw_scraped: std::sync::Mutex<Vec<bool>>,
         preload_calls: AtomicUsize,
+        phase1_preload_calls: AtomicUsize,
+        phase2_preload_calls: AtomicUsize,
         active_scrapes: AtomicUsize,
         max_scrape_concurrency: AtomicUsize,
         active_probes: AtomicUsize,
@@ -934,6 +1063,7 @@ mod tests {
                         item_id,
                         MockRow {
                             entity_id,
+                            path: Some(format!("/media/item-{item_id}.mkv")),
                             scraped: false,
                         },
                     )
@@ -946,9 +1076,12 @@ mod tests {
                 notified_events: Default::default(),
                 timeline: Default::default(),
                 scraped_ids: Default::default(),
+                scraped_paths: Default::default(),
                 probed_ids: Default::default(),
                 probed_saw_scraped: Default::default(),
                 preload_calls: AtomicUsize::new(0),
+                phase1_preload_calls: AtomicUsize::new(0),
+                phase2_preload_calls: AtomicUsize::new(0),
                 active_scrapes: AtomicUsize::new(0),
                 max_scrape_concurrency: AtomicUsize::new(0),
                 active_probes: AtomicUsize::new(0),
@@ -982,13 +1115,31 @@ mod tests {
     }
 
     impl MediaPhaseOps for MockPostScan {
-        type Row = MockRow;
+        type Phase1Row = Option<String>;
+        type Phase2Row = MockRow;
 
-        async fn preload(
+        async fn preload_phase1(
             &self,
             batch: &[QueuedMetadataItem],
-            _phase: MediaPhase,
-        ) -> anyhow::Result<HashMap<i64, Self::Row>> {
+        ) -> anyhow::Result<HashMap<i64, Self::Phase1Row>> {
+            self.phase1_preload_calls.fetch_add(1, Ordering::Relaxed);
+            let batch_no = self.preload_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.fail_preload == Some(batch_no) {
+                anyhow::bail!("preload failed");
+            }
+            let rows = self.rows.lock().unwrap();
+            let snapshot = batch
+                .iter()
+                .filter_map(|item| rows.get(&item.id).map(|row| (item.id, row.path.clone())))
+                .collect();
+            Ok(snapshot)
+        }
+
+        async fn preload_phase2(
+            &self,
+            batch: &[QueuedMetadataItem],
+        ) -> anyhow::Result<HashMap<i64, Self::Phase2Row>> {
+            self.phase2_preload_calls.fetch_add(1, Ordering::Relaxed);
             let batch_no = self.preload_calls.fetch_add(1, Ordering::Relaxed) + 1;
             if self.fail_preload == Some(batch_no) {
                 anyhow::bail!("preload failed");
@@ -1002,6 +1153,7 @@ mod tests {
                             item.id,
                             MockRow {
                                 entity_id: row.entity_id,
+                                path: row.path.clone(),
                                 scraped: row.scraped,
                             },
                         )
@@ -1014,7 +1166,7 @@ mod tests {
         async fn run_phase1_item(
             self: Arc<Self>,
             queued: QueuedMetadataItem,
-            _preloaded_row: Self::Row,
+            stored_path: Self::Phase1Row,
         ) {
             let active = self.active_scrapes.fetch_add(1, Ordering::AcqRel) + 1;
             self.max_scrape_concurrency
@@ -1028,6 +1180,10 @@ mod tests {
                 row.scraped = true;
             }
             self.scraped_ids.lock().unwrap().push(queued.id);
+            self.scraped_paths
+                .lock()
+                .unwrap()
+                .push((queued.id, stored_path));
             self.timeline.lock().unwrap().push("scrape");
             self.maybe_notify(&queued, "phase1");
             if let Some(cancel_tx) = self.cancel_on_first_scrape.as_ref() {
@@ -1046,7 +1202,7 @@ mod tests {
         async fn run_phase2_item(
             self: Arc<Self>,
             queued: QueuedMetadataItem,
-            preloaded_row: Self::Row,
+            preloaded_row: Self::Phase2Row,
         ) {
             let _permit = self.probe_gate.acquire().await;
             let active = self.active_probes.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1355,5 +1511,133 @@ mod tests {
             "scraped={scraped:?}"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn phase1_lightweight_preload_keeps_pathless_synthetic_rows_and_skips_deleted_rows()
+    -> anyhow::Result<()> {
+        let mock = MockPostScan::new(true, &[(10, 100), (20, 200)], &[]);
+        // Synthetic Series (id 10) exists with `path IS NULL`; id 30 is deleted/missing.
+        mock.rows.lock().unwrap().get_mut(&10).unwrap().path = None;
+        let ops = Arc::new(mock);
+
+        let items = vec![
+            QueuedMetadataItem {
+                id: 10,
+                name: "Pathless Series".into(),
+                item_type: "Series".into(),
+                probe: ProbePlan::Skip,
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 20,
+                name: "Physical Episode".into(),
+                item_type: "Episode".into(),
+                ..Default::default()
+            },
+            QueuedMetadataItem {
+                id: 30,
+                name: "Deleted Episode".into(),
+                item_type: "Episode".into(),
+                ..Default::default()
+            },
+        ];
+        run_two_phase_media(
+            &ops,
+            &items,
+            None,
+            MediaPipelineConfig {
+                refresh_metadata: true,
+                metadata_scrape_concurrency: 1,
+                media_info_concurrency: 1,
+            },
+            None,
+        )
+        .await?;
+
+        assert_eq!(ops.phase1_preload_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ops.phase2_preload_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *ops.scraped_paths.lock().unwrap(),
+            vec![(10, None), (20, Some("/media/item-20.mkv".to_owned())),]
+        );
+        // Only the still-existing physical episode ran Phase 2 probe.
+        assert_eq!(*ops.probed_ids.lock().unwrap(), vec![20]);
+        Ok(())
+    }
+
+    #[test]
+    fn precomputed_base_scrape_options_match_library_options_and_apply_dynamic_flags() {
+        let lib_opts = serde_json::json!({
+            "ImportCollections": true,
+            "SaveLocalMetadata": true,
+            "TypeOptions": [
+                {
+                    "Type": "Movie",
+                    "MetadataFetcherOrder": ["TheMovieDb"],
+                    "ImageFetcherOrder": ["TheMovieDb", "FanArt"]
+                },
+                {
+                    "Type": "Series",
+                    "MetadataFetcherOrder": ["TheTvDb", "TheMovieDb"],
+                    "ImageFetcherOrder": ["TheTvDb"]
+                }
+            ]
+        });
+        let cache = BaseScrapeOptions::for_scan(&lib_opts, "Movies", true);
+
+        for item_type in [
+            "Movie",
+            "Series",
+            "Season",
+            "Episode",
+            "Video",
+            "MusicVideo",
+        ] {
+            let precomputed = cache.options_for(&lib_opts, "Movies", true, item_type);
+            let mut expected =
+                emby_scraping::scraper::ScrapeOptions::from_library_options(&lib_opts, item_type);
+            expected.library_name = Some("Movies".to_owned());
+            expected.defer_collection_sync = item_type.eq_ignore_ascii_case("Movie");
+
+            assert_eq!(precomputed.library_name, expected.library_name);
+            assert_eq!(
+                precomputed.defer_collection_sync,
+                expected.defer_collection_sync
+            );
+            assert_eq!(
+                precomputed.metadata_fetcher_order,
+                expected.metadata_fetcher_order
+            );
+            assert_eq!(
+                precomputed.image_fetcher_order,
+                expected.image_fetcher_order
+            );
+            assert_eq!(
+                precomputed.read_local_metadata,
+                expected.read_local_metadata
+            );
+            assert_eq!(
+                precomputed.save_local_metadata,
+                expected.save_local_metadata
+            );
+        }
+
+        let mut auto_opts = cache.options_for(&lib_opts, "Movies", true, "Movie");
+        let replaced = vec![PathBuf::from("/movies/A/poster.jpg")];
+        apply_item_scrape_flags(&mut auto_opts, true, true, true, false, &replaced);
+        assert!(auto_opts.defer_collection_sync);
+        assert!(auto_opts.force_title_search);
+        assert!(!auto_opts.reuse_existing_canonical);
+        assert!(auto_opts.save_local_metadata);
+        assert_eq!(auto_opts.replace_local_image_paths, replaced);
+
+        let mut local_only = cache.options_for(&lib_opts, "Movies", true, "Series");
+        apply_item_scrape_flags(&mut local_only, false, true, true, false, &replaced);
+        assert!(!local_only.defer_collection_sync);
+        assert!(!local_only.force_title_search);
+        assert!(!local_only.save_local_metadata);
+        assert!(!local_only.read_local_metadata);
+        assert_eq!(local_only.replace_local_image_paths, replaced);
     }
 }

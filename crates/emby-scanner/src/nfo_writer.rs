@@ -47,17 +47,35 @@ pub use crate::nfo::NfoActor as NfoWriteActor;
 
 /// Write NFO data to a file path.
 ///
+/// Serializes the entire read-patch-publish cycle under the canonical sidecar
+/// path lock inside an owned blocking task so concurrent writers never clobber
+/// each other and cancelling the caller never drops a staged write mid-flight.
+///
 /// Never overwrites an existing `.nfo` file that has non-whitespace content if
-/// XML patching fails (e.g. URL-only IMDb `.nfo` or hybrid XML + trailing URL)
-/// or if reading the existing file fails with any error other than `NotFound`.
+/// XML patching fails (e.g. URL-only IMDb `.nfo`, hybrid XML + trailing URL,
+/// or multi-root `<episodedetails>`) or if reading the existing file fails with
+/// any error other than `NotFound`.
 pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
-    let existing = match crate::nfo::read_xml(path).await {
+    let data = data.clone();
+    crate::sidecar::run_with_sidecar_lock(path, move |raw_path, canonical_key| {
+        write_nfo_locked_sync(raw_path, canonical_key, &data)
+    })
+    .await
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-nfo-read-modify-write)
+fn write_nfo_locked_sync(
+    raw_path: &Path,
+    canonical_key: &Path,
+    data: &NfoWriteData,
+) -> ScannerResult<()> {
+    let existing = match crate::nfo::read_xml_sync(raw_path) {
         Ok(xml) => Some(xml),
         Err(ScannerError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error @ ScannerError::IoError(_)) => return Err(error),
         Err(error) => {
             tracing::warn!(
-                path = %path.display(),
+                path = %raw_path.display(),
                 %error,
                 "Preserving existing NFO file without overwriting because it could not be read as UTF-8 XML"
             );
@@ -66,7 +84,7 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
     };
     let Some(xml) = resolve_nfo_write_xml(data, existing.as_deref()) else {
         tracing::warn!(
-            path = %path.display(),
+            path = %raw_path.display(),
             "Preserving existing non-empty NFO file without overwriting because XML patching is not applicable"
         );
         return Ok(());
@@ -74,13 +92,21 @@ pub async fn write_nfo(path: &Path, data: &NfoWriteData) -> ScannerResult<()> {
     if existing.as_deref() == Some(xml.as_str()) {
         return Ok(());
     }
-    if let Err(error) = crate::atomic_write_bytes(path, xml.as_bytes(), "metadata.nfo").await {
-        return Err(crate::error::ScannerError::IoError(std::io::Error::new(
+    if let Err(error) = crate::sidecar::publish_locked_sync(
+        raw_path,
+        canonical_key,
+        xml.as_bytes(),
+        crate::sidecar::PublishMode::Replace,
+    ) {
+        return Err(ScannerError::IoError(std::io::Error::new(
             error.kind(),
-            format!("Cannot atomically write NFO {}: {error}", path.display()),
+            format!(
+                "Cannot atomically write NFO {}: {error}",
+                raw_path.display()
+            ),
         )));
     }
-    tracing::debug!("Wrote NFO: {}", path.display());
+    tracing::debug!("Wrote NFO: {}", raw_path.display());
     Ok(())
 }
 
@@ -711,6 +737,96 @@ mod tests {
         assert!(generated.contains("<title>The Matrix</title>"));
         assert!(generated.contains("<imdbid>tt0133093</imdbid>"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_nfo_preserves_multi_root_episodedetails_without_truncating() -> ScannerResult<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("S01E01E02.nfo");
+        let multi = "<episodedetails><title>Ep 1</title><episode>1</episode></episodedetails>\n\
+                     <episodedetails><title>Ep 2</title><episode>2</episode></episodedetails>\n";
+        tokio::fs::write(&path, multi).await?;
+
+        let data = NfoWriteData {
+            item_type: "episodedetails".into(),
+            title: Some("Overwritten".into()),
+            episode: Some(1),
+            ..Default::default()
+        };
+        write_nfo(&path, &data).await?;
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await?,
+            multi,
+            "multi-root episodedetails file on disk must never be truncated or overwritten"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn patch_nfo_aligns_alias_priority_preserves_outline_and_dedups_writers() -> ScannerResult<()> {
+        let existing = r#"<?xml version="1.0" encoding="UTF-8"?>
+<movie>
+  <title>Old</title>
+  <outline>User custom short outline</outline>
+  <certification>US:PG</certification>
+  <releasedate>2019-05-01</releasedate>
+  <writer>Old Writer</writer>
+  <custom_keep attr="x">stay</custom_keep>
+</movie>"#;
+        let data = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("New".into()),
+            plot: Some("Updated full plot".into()),
+            mpaa: Some("PG-13".into()),
+            premiered: Some("2020-06-15".into()),
+            writers: vec!["Jonathan Nolan".into()],
+            ..Default::default()
+        };
+        let patched = patch_nfo_xml(&data, Some(existing));
+        assert!(patched.contains("<outline>User custom short outline</outline>"));
+        assert!(patched.contains(r#"<custom_keep attr="x">stay</custom_keep>"#));
+        assert!(patched.contains("<credits>Jonathan Nolan</credits>"));
+        assert!(!patched.contains("<writer>Old Writer</writer>"));
+
+        let reparsed = crate::nfo::parse_str(&patched)?;
+        assert_eq!(reparsed.plot.as_deref(), Some("Updated full plot"));
+        assert_eq!(reparsed.mpaa.as_deref(), Some("PG-13"));
+        assert_eq!(reparsed.premiered.as_deref(), Some("2020-06-15"));
+        assert_eq!(reparsed.writers, vec!["Jonathan Nolan"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_nfo_on_same_path_serializes_without_deadlock_or_corruption()
+    -> ScannerResult<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("concurrent.nfo");
+        tokio::fs::write(&path, "<movie><custom>preserve</custom></movie>").await?;
+
+        let update_title = NfoWriteData {
+            item_type: "movie".into(),
+            title: Some("Serialized Title".into()),
+            ..Default::default()
+        };
+        let update_tagline = NfoWriteData {
+            item_type: "movie".into(),
+            tagline: Some("Serialized Tagline".into()),
+            ..Default::default()
+        };
+        let (r1, r2) = tokio::join!(
+            write_nfo(&path, &update_title),
+            write_nfo(&path, &update_tagline),
+        );
+        r1?;
+        r2?;
+
+        let final_xml = tokio::fs::read_to_string(&path).await?;
+        assert!(final_xml.contains("<custom>preserve</custom>"));
+        let parsed = crate::nfo::parse_str(&final_xml)?;
+        assert_eq!(parsed.title.as_deref(), Some("Serialized Title"));
+        assert_eq!(parsed.tagline.as_deref(), Some("Serialized Tagline"));
         Ok(())
     }
 }

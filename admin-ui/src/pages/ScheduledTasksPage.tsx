@@ -1,3 +1,4 @@
+import { isPathSegment } from '../lib/urls'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { usePendingIds } from '../lib/usePendingIds'
@@ -43,6 +44,7 @@ function statusMeta(status?: string): { label: string; tone: 'neutral' | 'succes
 export default function ScheduledTasksPage() {
   const [params] = useSearchParams()
   const taskId = params.get('task') || ''
+  if (params.has('task') && !isPathSegment(taskId)) return <AlertBanner tone="error">任务编号无效</AlertBanner>
   return <TaskList key={taskId} taskId={taskId} />
 }
 
@@ -134,8 +136,8 @@ function TaskList({ taskId }: { taskId: string }) {
   }, [poller])
 
   useEffect(() => {
-    poller.setPolling(hasRunningTasks)
-  }, [poller, hasRunningTasks])
+    poller.setPolling(hasRunningTasks && !error)
+  }, [poller, hasRunningTasks, error])
 
   const categories = [...new Set(tasks.map(t => t.Category || '其他'))].sort()
 

@@ -1,15 +1,23 @@
 export async function collectAllPages<T>(
   fetchPage: (offset: number, limit: number) => Promise<{ Items: T[]; TotalRecordCount: number }>,
   pageSize: number,
+  maxPages = 500,
 ): Promise<T[]> {
-  const first = await fetchPage(0, pageSize)
-  const items = [...(first.Items || [])]
-  while (items.length > 0 && items.length < first.TotalRecordCount) {
-    const next = await fetchPage(items.length, pageSize)
-    if (!next.Items?.length) break
-    items.push(...next.Items)
+  const items: T[] = []
+  const seen = new Set<string>()
+  for (let page = 0; page < maxPages; page++) {
+    const result = await fetchPage(items.length, pageSize)
+    if (!Number.isSafeInteger(result.TotalRecordCount) || result.TotalRecordCount < 0
+      || !Array.isArray(result.Items) || result.Items.length > pageSize) throw new Error('分页响应无效')
+    const signature = JSON.stringify(result.Items.map(item =>
+      item && typeof item === 'object' && 'Id' in item ? item.Id : item))
+    if (seen.has(signature)) throw new Error('分页内容重复，请重新加载')
+    seen.add(signature)
+    items.push(...result.Items)
+    if (items.length === result.TotalRecordCount) return items
+    if (!result.Items.length || items.length > result.TotalRecordCount) throw new Error('分页数据不完整，请重新加载')
   }
-  return items
+  throw new Error('超过分页上限，列表不完整')
 }
 
 export function pageAfterRemoval(page: number, currentLength: number) {

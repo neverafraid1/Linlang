@@ -20,7 +20,7 @@ export interface CollectionActionPermissions {
 
 type CollectionGovernance = Pick<BaseItem, 'CanDelete' | 'ProviderIds' | 'LinlangIsPrivateCollection'>
 
-function isAdoptionCandidate(collection: CollectionGovernance): boolean {
+export function isAdoptionCandidate(collection: CollectionGovernance): boolean {
   // Older responses without ownership information cannot establish shared scope.
   return collection.LinlangIsPrivateCollection === false && !getTmdbCollectionId(collection)
 }

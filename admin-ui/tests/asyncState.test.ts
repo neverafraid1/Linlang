@@ -68,26 +68,55 @@ test('an event burst during a slow poll queues a single refresh and preserves ma
   assert.equal(calls.length, 3)
 })
 
+// Drive interval ticks explicitly. A read that hasn't settled must not arm a timer.
+function pollClock() {
+  const original = { setTimeout, clearTimeout }
+  const pending = new Map<number, () => void>()
+  let handle = 0
+  globalThis.setTimeout = callback => {
+    if (typeof callback !== 'function') throw new Error('Expected a timer callback')
+    pending.set(++handle, () => callback())
+    return handle
+  }
+  globalThis.clearTimeout = id => { if (id !== undefined) pending.delete(id) }
+  return {
+    tick() {
+      assert.equal(pending.size, 1)
+      const callbacks = [...pending.values()]
+      pending.clear()
+      callbacks[0]()
+    },
+    idle() { assert.equal(pending.size, 0) },
+    restore() { Object.assign(globalThis, original) },
+  }
+}
+
 test('periodic polling waits for a slow read to finish and stops cleanly', async () => {
+  const clock = pollClock()
   let calls = 0
   let release!: () => void
   const poller = createSingleFlightPoller(() => {
     calls++
     return new Promise<void>(resolve => { release = resolve })
   }, 1)
-  const wait = () => new Promise<void>(resolve => setTimeout(resolve, 15))
-  poller.start()
-  poller.setPolling(true)
-  await wait()
-  assert.equal(calls, 1)
-  release()
-  await wait()
-  assert.equal(calls, 2)
-  poller.setPolling(false)
-  release()
-  await wait()
-  assert.equal(calls, 2)
-  poller.stop()
+  try {
+    poller.start()
+    poller.setPolling(true)
+    clock.idle()
+    assert.equal(calls, 1)
+    release()
+    await Promise.resolve()
+    clock.tick()
+    assert.equal(calls, 2)
+    poller.setPolling(false)
+    release()
+    await Promise.resolve()
+    clock.idle()
+    assert.equal(calls, 2)
+  } finally {
+    poller.stop()
+    clock.restore()
+  }
 })
 
 test('visibility-aware polling pauses interval ticks while hidden and triggers an immediate tick when visible', async () => {
@@ -108,7 +137,7 @@ test('visibility-aware polling pauses interval ticks while hidden and triggers a
     writable: true,
   })
 
-  const wait = (ms = 20) => new Promise<void>(resolve => setTimeout(resolve, ms))
+  const clock = pollClock()
 
   try {
     let calls = 0
@@ -118,26 +147,29 @@ test('visibility-aware polling pauses interval ticks while hidden and triggers a
 
     poller.start()
     poller.setPolling(true)
-    await wait(3)
-    assert.ok(calls >= 1)
+    await Promise.resolve()
+    assert.equal(calls, 1)
 
     // Hide the document: pending timer should be cancelled and no further ticks fire.
     mockDoc.visibilityState = 'hidden'
     for (const cb of listeners) cb()
     const callsAtHide = calls
-    await wait(25)
+    await Promise.resolve()
+    clock.idle()
     assert.equal(calls, callsAtHide)
 
     // Return to visible: triggers an immediate single-flight tick and resumes polling.
     mockDoc.visibilityState = 'visible'
     for (const cb of listeners) cb()
     assert.equal(calls, callsAtHide + 1)
-    await wait(20)
-    assert.ok(calls > callsAtHide + 1)
+    await Promise.resolve()
+    clock.tick()
+    assert.equal(calls, callsAtHide + 2)
 
     poller.stop()
     assert.equal(listeners.size, 0)
   } finally {
+    clock.restore()
     if (originalDescriptor) {
       Object.defineProperty(globalThis, 'document', originalDescriptor)
     } else {
@@ -168,7 +200,7 @@ test('setPolling transitions and visibility changes during in-flight reads never
     mockDoc.visibilityState = state
     for (const cb of listeners) cb()
   }
-  const wait = (ms = 20) => new Promise<void>(resolve => setTimeout(resolve, ms))
+  const clock = pollClock()
 
   try {
     let calls = 0
@@ -201,7 +233,8 @@ test('setPolling transitions and visibility changes during in-flight reads never
     emitVisibility('visible')
     emitVisibility('hidden')
     emitVisibility('visible')
-    await wait(20)
+    await Promise.resolve()
+    clock.idle()
     assert.equal(calls, 1)
     assert.equal(maxConcurrent, 1)
 
@@ -217,20 +250,22 @@ test('setPolling transitions and visibility changes during in-flight reads never
     emitVisibility('hidden')
     emitVisibility('visible')
     pending.shift()!()
-    await wait(25)
+    await Promise.resolve()
+    clock.idle()
     assert.equal(calls, 2)
     assert.equal(inFlight, 0)
 
     // Re-enabling polling schedules a single loop; completing read #3 while hidden pauses the loop.
     poller.setPolling(true)
-    await wait(20)
+    clock.tick()
     assert.equal(calls, 3)
     assert.equal(inFlight, 1)
     // A trailing automatic refresh queued before hiding must wait for visibility.
     poller.refresh()
     emitVisibility('hidden')
     pending.shift()!()
-    await wait(25)
+    await Promise.resolve()
+    clock.idle()
     assert.equal(calls, 3)
     assert.equal(inFlight, 0)
 
@@ -241,11 +276,13 @@ test('setPolling transitions and visibility changes during in-flight reads never
     poller.setPolling(false)
     poller.stop()
     pending.shift()!()
-    await wait(20)
+    await Promise.resolve()
+    clock.idle()
     assert.equal(calls, 4)
     assert.equal(maxConcurrent, 1)
     assert.equal(listeners.size, 0)
   } finally {
+    clock.restore()
     if (originalDescriptor) {
       Object.defineProperty(globalThis, 'document', originalDescriptor)
     } else {

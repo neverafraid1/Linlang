@@ -258,3 +258,19 @@
   - 统一 `crates/emby-app/src/cover_generator/{render,settings,targets,config}.rs` 围绕 `default_target_subtitle(default_name, kind)` 解析默认副标题，显式保留空字符串清空语义并拦截空白标题覆写，确保“自定义标题 + 清空副标题”在预览、即时生成与后续批量生成之间完全一致。
 - **预提交对抗自审拦截 4 项阻断 + 3 项优化修复**：① 外部榜单虚拟库先解受众再逐人求 `charts::cover_versions` 后取交集；② `/Items/{id}/Images` 将 `ImageRead` 解耦于 `Primary` 探针，仅对不可用/过时 Primary index-0 裁剪行而不误伤 200 列表与其他图类；③ 虚拟库规则查询传递 `has_explicit_client_sort = false` 并下推多用户标签交集到 SQL；④ `RenderedCover::decoded_poster_indices` 消除双次全像素解码，移动 `stage_primary_image` 至复检之后并守卫空白标题覆写。
 - **验证（M5 Wave 3）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 1,076/1,076 全过（`emby-cover-render` 27、`emby-db` 165、`emby-catalog` 85、`emby-app` 748、`emby-api::artwork` 51）；独立临时 PG 19.0 库 6 套集成（`cover_generator_test`、`images_test`、`access_policy_test`、`external_lists_test`、`virtual_libraries_test`、`module4_metadata_images_test`）39/39 全过。
+
+---
+
+## 八、M8：Admin UI 前端安全、状态机与媒体库并发保护
+
+- **请求路径、认证代际与会话安全**（`M8-P1-1` / `Deferred-5` / `M8-NEW-4`）：
+  - 新增 `admin-ui/src/lib/{urls,httpError,socket,storage,libraryOptions}.ts`，全量移除 `allowSlash` 豁免并在发包前严格校验完整解码路径段（拒收 `/`、`\`、`.`、`..`、控制字符）；
+  - `api.ts` 在 `fetch()` 返回后、解析错误体 `responseError(res)` 前后均执行 `assertCurrent(generation)`；`MetadataManagerPage.tsx` 与 `concurrency.ts` 绑定启动批次的认证代际，登录身份切换即刻中止出队，严禁跨账号续发写请求；
+  - `ApiKeysPage.tsx` 分离吊销变更所有权与列表读取序号，标签页切换回前台不再掩盖已吊销密钥的清理与刷新。
+- **媒体库配置 Fail-Closed 与无版本号行锁并发冲突校验**（`M8-NEW-1` / `M8-NEW-2`）：
+  - 前端将持久化快照校验与显式草稿清空语义分离，拒收已持久化的 `null` 删除保护字段与空白哨兵文件名；新建媒体库省略 `TypeOptions` 直至显式配置，编辑单项图像上限按 `Type` 合并并保留未知属性及服务端默认 provider（含剧集 `Image Capture`）；
+  - `LibrariesPage.tsx` / `api.ts` 提交 `POST /Library/VirtualFolders/LibraryOptions` 时携带去 `PathInfos` 的 `ExpectedLibraryOptions` 快照，遇 HTTP `409` 拒绝静默覆盖并刷新最新配置待管理员复核；后端 `crates/emby-app/src/library_admin/folders.rs` 在 `FOR UPDATE` 行锁内原子比对当前有效视图快照与 `ExpectedLibraryOptions`（无通用版本号字段，保持 Emby 客户端向后兼容，非法形态 Fail-Closed 报错）。
+- **备份/恢复、Scrobble、日志滚动、批量编辑、WebSocket 与轮询状态机**（`M8-P1-4` / `M8-P1-6` / `M8-P2-3` / `M8-P2-4` / `M8-NEW-6` / `M8-NEW-7` / `M8-OPT-2`）：
+  - 新增 `admin-ui/src/pages/useBackupMonitor.ts`：备份按 `Operation + StartedAt` 匹配（兼容启动时 `BackupName: null` 到成功填充文件名的完整周期），恢复保留文件名匹配；提交恢复 POST 前即登记恢复意图并锁写其他设置页、对模糊响应走状态 GET 对账不重发 POST，先分类终态再决定是否清空草稿（确认恢复前校验失败保留未保存草稿）；
+  - `ScrobbleProviderPage.tsx` 记录重授权前已有绑定状态，拒绝把旧账号误判为新授权成功；`LogsPage.tsx` / `logsLogic.ts` 区分跟随活跃日志与主动浏览历史文件，跨 UTC 午夜自动切向新日志文件并做有界目录复查；`MetadataManagerPage.tsx` 跨筛选与重试保留按 ID 维度的未决结果；`MediaPage.tsx` WS 重连对账期间保留待完成刷新 ID 直至事件或超时；`PosterizarrPage.tsx` 保存成功后显式 `refresh(true)` 恢复暂停的轮询并仅在权威读取成功后清除轮询报错；`coverGeneratorLogic.ts` 与后端 M5 Wave 3 统一默认副标题解析保持一致。
+- **验证（M8）**：Codex 6.3 Astra Ultra Fast 预合入审查 17 项（4 P1 · 13 P2）全部闭环；`admin-ui` `tsc --noEmit` 0 错误、`npm test` 153/153 全过、工作树 Chromium `npm run test:browser` 32/32 全过、`vite build` 1.24s 通过（不污染 `web/`）；Rust `fmt` / `check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy -p emby-app --all-targets --locked -j 3 -- -D warnings` 0 警告、`library_admin` 单元测试 25/25 全过、独立临时 PG 19.0 `library_test` 29/29 全过。

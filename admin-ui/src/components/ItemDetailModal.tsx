@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent } from 'react'
 import {
   Check,
   Download,
@@ -9,7 +9,9 @@ import {
   Tv,
   Upload,
 } from 'lucide-react'
-import { api, subscribeAdminEvents, type BaseItem, type RemoteSearchResult, type RemoteSubtitle } from '../api'
+import { invalidateViewCache } from '../lib/viewCache'
+import { encodePathSegment } from '../lib/urls'
+import { api, remoteImageUrl, subscribeAdminEvents, type BaseItem, type RemoteSearchResult, type RemoteSubtitle } from '../api'
 import { useCurrentUser } from '../lib/useCurrentUser'
 import { formatBytes, formatRuntime, itemImageUrl } from '../lib/format'
 import { identificationReview, metadataRefreshResult } from '../lib/identification'
@@ -19,7 +21,7 @@ import { useFeedback } from './Feedback'
 import { Button, DeleteIconButton } from './ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog'
 import { Field, Input } from './ui/input'
-import { AlertBanner, Badge, LoadingState } from './ui/primitives'
+import { AlertBanner, Badge, LoadingState, Pagination } from './ui/primitives'
 import { Select } from './ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
 import { cn } from '../lib/utils'
@@ -128,8 +130,8 @@ function bangumiExternalUrl(itemType: string, rawId?: string): string | undefine
   const id = rawId?.trim()
   if (!id || !/^\d+$/.test(id)) return undefined
   return itemType === 'Episode'
-    ? `https://bgm.tv/ep/${encodeURIComponent(id)}`
-    : `https://bgm.tv/subject/${encodeURIComponent(id)}`
+    ? `https://bgm.tv/ep/${encodePathSegment(id)}`
+    : `https://bgm.tv/subject/${encodePathSegment(id)}`
 }
 
 function toBaseItem(itemId: string, candidate?: Partial<BaseItem> | null): BaseItem | null {
@@ -176,7 +178,12 @@ export default function ItemDetailModal({
   const [scrapeMsg, setScrapeMsg] = useState('')
   const [scrapeError, setScrapeError] = useState('')
   const [searchResults, setSearchResults] = useState<RemoteSearchResult[]>([])
+  const [searchPage, setSearchPage] = useState(0)
   const searchSeqRef = useRef(0)
+  const searchRead = useRef<AbortController | null>(null)
+  const detailRead = useRef<AbortController | null>(null)
+  const subtitleRead = useRef<AbortController | null>(null)
+  const subtitleSeqRef = useRef(0)
   const seriesLookup = useRef<string | null>(null)
   const searchEdited = useRef(false)
   const [searching, setSearching] = useState(false)
@@ -197,13 +204,19 @@ export default function ItemDetailModal({
   initialItemRef.current = initialItem
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
+      subtitleSeqRef.current++
+      detailRequestSeq.current++
+      searchSeqRef.current++
+      searchRead.current?.abort()
+      detailRead.current?.abort()
+      subtitleRead.current?.abort()
       finishRefresh.current?.(null)
     }
-  }, [])
+  }, [itemId])
 
   useEffect(() => {
     setActiveTab(clampTab(initialTab))
@@ -215,10 +228,13 @@ export default function ItemDetailModal({
 
   const loadDetail = useCallback(async (showSpinner = false) => {
     const seq = ++detailRequestSeq.current
+    detailRead.current?.abort()
+    const controller = new AbortController()
+    detailRead.current = controller
     if (showSpinner) setDetailLoading(true)
     setDetailError('')
     try {
-      const full = await api.getItem(itemId, ITEM_FIELDS)
+      const full = await api.getItem(itemId, ITEM_FIELDS, controller.signal)
       if (!mounted.current || seq !== detailRequestSeq.current) return
       setItem(full)
     } catch (error) {
@@ -231,6 +247,7 @@ export default function ItemDetailModal({
 
   const resetSearch = useCallback(() => {
     searchSeqRef.current++
+    searchRead.current?.abort()
     setSearching(false)
     setSearchResults([])
   }, [])
@@ -369,6 +386,9 @@ export default function ItemDetailModal({
     if (!item || searching || !searchName.trim()) return
     searchEdited.current = true
     const seq = ++searchSeqRef.current
+    const controller = new AbortController()
+    searchRead.current = controller
+    setSearchPage(0)
     setSearchResults([])
     setSearching(true)
     setScrapeError('')
@@ -381,6 +401,7 @@ export default function ItemDetailModal({
         year,
         item.Id,
         searchProvider || undefined,
+        controller.signal,
       )
       if (!mounted.current || seq !== searchSeqRef.current) return
       setSearchResults(results)
@@ -457,37 +478,48 @@ export default function ItemDetailModal({
   const audioStreams = item?.MediaStreams?.filter(s => s.Type === 'Audio') || []
   const subtitleStreams = item?.MediaStreams?.filter(s => s.Type === 'Subtitle') || []
 
-  async function refreshSubtitles(message: string) {
-    setSubtitleMessage(message)
-    setSubtitleResults([])
-    notifyRefresh()
+  function subtitleCurrent(seq: number) {
+    return mounted.current && seq === subtitleSeqRef.current
   }
 
   async function handleSubtitleSearch() {
-    if (!item) return
-    setSubtitleBusy(true); setSubtitleError(''); setSubtitleMessage('')
+    if (!item || !mounted.current || subtitleBusy) return
+    const seq = ++subtitleSeqRef.current
+    const controller = new AbortController()
+    subtitleRead.current = controller
+    setSubtitleBusy(true)
+    setSubtitleError('')
+    setSubtitleMessage('')
+    setSubtitleResults([])
     try {
-      const results = await api.searchRemoteSubtitles(item.Id, subtitleLanguage)
+      const results = await api.searchRemoteSubtitles(item.Id, subtitleLanguage, controller.signal)
+      if (!subtitleCurrent(seq)) return
       setSubtitleResults(results)
       if (results.length === 0) setSubtitleMessage('没有找到匹配的字幕')
     } catch (error) {
-      setSubtitleError(error instanceof Error ? error.message : '字幕搜索失败')
+      if (subtitleCurrent(seq)) setSubtitleError(error instanceof Error ? error.message : '字幕搜索失败')
     } finally {
-      setSubtitleBusy(false)
+      if (subtitleCurrent(seq)) setSubtitleBusy(false)
     }
   }
 
   async function runSubtitleMutation(mutate: () => Promise<void>, message: string, fallback: string) {
+    if (!mounted.current || subtitleBusy) return
+    const seq = ++subtitleSeqRef.current
     setSubtitleBusy(true)
     setSubtitleError('')
     setSubtitleMessage('')
     try {
       await mutate()
-      await refreshSubtitles(message)
+      invalidateViewCache(['page:home', 'page:media:', 'page:metadata:', 'page:collections'])
+      if (!subtitleCurrent(seq)) return
+      setSubtitleMessage(message)
+      setSubtitleResults([])
+      notifyRefresh()
     } catch (error) {
-      setSubtitleError(error instanceof Error ? error.message : fallback)
+      if (subtitleCurrent(seq)) setSubtitleError(error instanceof Error ? error.message : fallback)
     } finally {
-      setSubtitleBusy(false)
+      if (subtitleCurrent(seq)) setSubtitleBusy(false)
     }
   }
 
@@ -513,9 +545,10 @@ export default function ItemDetailModal({
   }
 
   async function handleSubtitleDelete(index?: number) {
-    if (!item || index === undefined) return
+    if (!item || index === undefined || subtitleBusy) return
+    const seq = ++subtitleSeqRef.current
     const ok = await confirm({ title: '删除外部字幕', confirmLabel: '删除', danger: true })
-    if (!ok) return
+    if (!ok || !subtitleCurrent(seq)) return
     await runSubtitleMutation(() => api.deleteSubtitle(item.Id, index), '字幕已删除', '字幕删除失败')
   }
 
@@ -755,7 +788,15 @@ export default function ItemDetailModal({
                     <div className="w-32">
                       <Select
                         value={subtitleLanguage}
-                        onValueChange={setSubtitleLanguage}
+                        disabled={subtitleBusy}
+                        onValueChange={language => {
+                          if (subtitleBusy) return
+                          subtitleSeqRef.current++
+                          setSubtitleLanguage(language)
+                          setSubtitleResults([])
+                          setSubtitleMessage('')
+                          setSubtitleError('')
+                        }}
                         aria-label="字幕语言"
                         options={[
                           { value: 'chi', label: '简体中文' },
@@ -900,6 +941,7 @@ export default function ItemDetailModal({
                         <Select
                           value={searchProvider}
                           onValueChange={value => {
+                            setSearchPage(0)
                             setSearchProvider(value)
                             setScrapeError('')
                           }}
@@ -928,12 +970,13 @@ export default function ItemDetailModal({
 
                     {visibleSearchResults.length > 0 && (
                       <div className="max-h-72 space-y-2 overflow-y-auto pt-1">
-                        {visibleSearchResults.map((r, i) => {
+                        {visibleSearchResults.slice(searchPage * 4, searchPage * 4 + 4).map((r, i) => {
                           const providerLabel = resultProviderLabel(r)
                           return (
                             <div key={i} className="flex items-center gap-3 rounded-lg border border-line bg-surface p-2.5">
                               <SafeImage
-                                src={r.ImageUrl}
+                                loading="lazy"
+                                src={remoteImageUrl(r.ImageUrl)}
                                 alt={r.Name}
                                 className="h-14 w-9 shrink-0 rounded object-cover"
                                 fallback={<div className="h-14 w-9 shrink-0 rounded bg-subtle" />}
@@ -970,6 +1013,7 @@ export default function ItemDetailModal({
                             </div>
                           )
                         })}
+                        <Pagination page={searchPage} totalPages={Math.ceil(visibleSearchResults.length / 4)} onChange={setSearchPage} />
                       </div>
                     )}
 

@@ -1,3 +1,4 @@
+import { libraryOptionsSnapshot, libraryOptionsUpdate } from '../lib/libraryOptions'
 import { useLibraries } from '../lib/useLibraries'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router'
@@ -21,13 +22,12 @@ import {
   X,
 } from 'lucide-react'
 import { createSingleFlightPoller } from '../lib/singleFlightPoller'
-import { api, subscribeAdminEvents } from '../api'
+import { api, ApiError, subscribeAdminEvents } from '../api'
 import type { EmbyImportJob, Library, MediaPathInfo } from '../api'
 import { itemImageUrl } from '../lib/format'
 import {
   COLLECTION_TYPES,
   DEFAULT_LIBRARY_OPTIONS,
-  DEFAULT_TYPE_OPTIONS,
   type LibraryOptions,
 } from '../types/library'
 import { useManualCovers } from '../components/useManualCovers'
@@ -549,10 +549,9 @@ function CreateLibraryModal({
       const options: LibraryOptions = {
         ...DEFAULT_LIBRARY_OPTIONS,
         ContentType: collectionType,
-        TypeOptions: DEFAULT_TYPE_OPTIONS[collectionType] || [],
         PathInfos: validPaths.map(p => ({ Path: p })),
       }
-      await api.createLibrary(name.trim(), collectionType, validPaths, options as unknown as Record<string, unknown>)
+      await api.createLibrary(name.trim(), collectionType, validPaths, options)
       toast.success('媒体库已创建')
       onCreated()
       onClose()
@@ -683,26 +682,6 @@ type LibraryEditor =
   | { kind: 'folders'; id: string }
   | { kind: 'options'; id: string; original?: LibraryOptions; draft: LibraryOptions }
 
-function libraryOptionsDraft(library: Library): LibraryOptions {
-  return {
-    ...DEFAULT_LIBRARY_OPTIONS,
-    ContentType: library.CollectionType,
-    ...(library.LibraryOptions || {}),
-    TypeOptions:
-      library.LibraryOptions?.TypeOptions?.length
-        ? library.LibraryOptions.TypeOptions
-        : DEFAULT_TYPE_OPTIONS[library.CollectionType] || [],
-    PathInfos: library.LibraryOptions?.PathInfos || library.Locations?.map(p => ({ Path: p })) || [],
-    IgnoreFileExtensions: library.LibraryOptions?.IgnoreFileExtensions || [],
-    MetadataSavers: library.LibraryOptions?.MetadataSavers || [],
-    DisabledLocalMetadataReaders: library.LibraryOptions?.DisabledLocalMetadataReaders || [],
-    LocalMetadataReaderOrder: library.LibraryOptions?.LocalMetadataReaderOrder || [],
-    DisabledSubtitleFetchers: library.LibraryOptions?.DisabledSubtitleFetchers || [],
-    SubtitleFetcherOrder: library.LibraryOptions?.SubtitleFetcherOrder || [],
-    SubtitleDownloadLanguages: library.LibraryOptions?.SubtitleDownloadLanguages || [],
-  }
-}
-
 export default function LibrariesPage() {
   const { toast, confirm, confirmDelete, prompt } = useFeedback()
   const {
@@ -741,7 +720,7 @@ export default function LibrariesPage() {
 
   const importJobsSeqRef = useRef(0)
   const readImportJobs = useCallback(
-    async (surfaceError = false) => {
+    async () => {
       const seq = ++importJobsSeqRef.current
       try {
         const jobs = await api.getEmbyImportJobs()
@@ -759,7 +738,8 @@ export default function LibrariesPage() {
         }
       } catch (err) {
         if (seq !== importJobsSeqRef.current) return
-        if (surfaceError) setImportError(err instanceof Error ? err.message : '导入任务状态加载失败')
+        setImportError(err instanceof Error ? err.message : '导入任务状态加载失败')
+        throw err
       }
     },
     [loadLibraries],
@@ -886,20 +866,43 @@ export default function LibrariesPage() {
     }
   }
 
+  function openOptions(lib: Library) {
+    try {
+      const original = libraryOptionsSnapshot(lib.LibraryOptions)
+      setEditor({
+        kind: 'options',
+        id: lib.Id,
+        original,
+        draft: original ?? { ...DEFAULT_LIBRARY_OPTIONS, ContentType: lib.CollectionType },
+      })
+    } catch (err) {
+      toast.exception(err, '媒体库设置无效')
+    }
+  }
+
   async function handleSaveOptions(opts: LibraryOptions) {
     if (editor?.kind !== 'options' || !selectedLibrary || savingOptions || loading) return
-    if (JSON.stringify(editor.original) !== JSON.stringify(selectedLibrary.LibraryOptions)) {
-      toast.error('媒体库设置已更新，请重新打开设置后再保存')
-      return
-    }
     setSavingOptions(true)
     try {
-      await api.updateLibraryOptions(editor.id, opts)
+      const current = (await api.getLibraries()).Items.find(lib => lib.Id === editor.id)
+      if (!current || current.IsVirtual || current.CollectionType !== selectedLibrary.CollectionType) {
+        throw new Error('媒体库已变化，请重新打开设置后再保存')
+      }
+      const payload = libraryOptionsUpdate(editor.original, current.LibraryOptions, opts)
+      if (payload) await api.updateLibraryOptions(editor.id, payload, editor.original ?? {})
       commitLibraryChange(editor.id, lib => ({ ...lib, LibraryOptions: opts }))
       setEditor(null)
       toast.success('媒体库设置已保存')
     } catch (err) {
-      toast.exception(err, '保存失败')
+      if (err instanceof ApiError && err.status === 409) {
+        setEditor(null)
+        invalidateLibraryRelatedCaches()
+        toast.error('媒体库设置冲突，其他管理员已修改配置。请重新打开设置，核对最新配置后再提交。')
+        await loadLibraries()
+      } else {
+        void loadLibraries()
+        toast.exception(err, '保存失败')
+      }
     } finally {
       setSavingOptions(false)
     }
@@ -963,7 +966,7 @@ export default function LibrariesPage() {
       {error && (
         <AlertBanner
           tone="error"
-          action={<Button size="sm" onClick={() => libraryError ? void loadLibraries() : loadImportJobs()}>重试</Button>}
+          action={<Button size="sm" onClick={() => libraryError ? void loadLibraries() : loadImportJobs(true)}>重试</Button>}
         >
           {error}
         </AlertBanner>
@@ -1051,13 +1054,8 @@ export default function LibrariesPage() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={!refreshed || loading || savingOptions}
-                    onClick={() => setEditor({
-                      kind: 'options',
-                      id: lib.Id,
-                      original: lib.LibraryOptions,
-                      draft: libraryOptionsDraft(lib),
-                    })}
+                    disabled={!refreshed || loading || savingOptions || !!libraryError}
+                    onClick={() => openOptions(lib)}
                   >
                     <Settings2 className="h-3.5 w-3.5" />
                     设置
@@ -1130,7 +1128,7 @@ export default function LibrariesPage() {
       )}
 
       {manualCovers.fileInput}
-      <CoverDialogs dialog={coverDialog} onChange={setCoverDialog} onGenerated={refreshCovers} />
+      <CoverDialogs dialog={coverDialog} onChange={setCoverDialog} onSaved={refreshCovers} onGenerated={refreshCovers} />
     </div>
   )
 }

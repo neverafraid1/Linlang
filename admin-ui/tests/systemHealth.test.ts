@@ -4,13 +4,13 @@ import { api, type SystemHealthItem } from '../src/api.js'
 import { healthAction, healthReport } from '../src/pages/systemHealth.js'
 
 const task: SystemHealthItem = {
-  Kind: 'Task', Status: 'Error', Name: '扫库', Message: '同步智能合集失败', Id: 'scan/1',
+  Kind: 'Task', Status: 'Error', Name: '扫库', Message: '同步智能合集失败', Id: 'scan-1',
 }
 const broken: SystemHealthItem = {
   Kind: 'SmartCollection', Status: 'Error', Name: '精选', Message: '规则损坏', Id: '1200',
 }
 const valid: SystemHealthItem = { ...broken, Id: '1201', Status: 'Ok', Message: '规则有效' }
-const skipped: SystemHealthItem = { Kind: 'Cache', Status: 'Skipped', Name: 'Redis', Message: '未启用' }
+const skipped: SystemHealthItem = { Kind: 'Database', Status: 'Skipped', Name: 'Redis', Message: '未启用' }
 
 test('failed checks retain reasons and come first without hiding skipped or healthy checks', () => {
   const items = [valid, task, skipped, broken]
@@ -23,7 +23,8 @@ test('failed checks retain reasons and come first without hiding skipped or heal
 })
 
 test('health actions target a single task or the affected BoxSet independently of the rules list', () => {
-  assert.equal(healthAction(task)?.to, '/tasks?task=scan%2F1')
+  assert.equal(healthAction({ ...task, Id: 'scan/1' })?.to, '/logs')
+  assert.equal(healthAction(task)?.to, '/tasks?task=scan-1')
   assert.equal(healthAction(broken)?.to, '/media?item=1200')
   assert.deepEqual(healthAction({ ...task, Id: undefined }), { label: '查看日志', to: '/logs' })
   assert.equal(healthAction({ ...broken, Id: undefined })?.to, '/logs')
@@ -47,7 +48,7 @@ test('a failed task opens by ID even if another task blocks the full schedule li
       assert.equal(init?.method, 'GET')
       paths.push(String(path))
       if (path === '/Linlang/System/Health') return Response.json({ Items: [task] })
-      if (path === '/ScheduledTasks/scan%2F1') return Response.json({ Id: task.Id, Name: task.Name })
+      if (path === '/ScheduledTasks/scan-1') return Response.json({ Id: task.Id, Name: task.Name })
       return new Response('任务触发器损坏', { status: 500 })
     }
     const { Items } = await api.getSystemHealth()
@@ -56,7 +57,7 @@ test('a failed task opens by ID even if another task blocks the full schedule li
     const id = new URL(action.to, 'https://linlang.invalid').searchParams.get('task')
     assert.ok(id)
     assert.equal((await api.getScheduledTask(id)).Id, task.Id)
-    assert.deepEqual(paths, ['/Linlang/System/Health', '/ScheduledTasks/scan%2F1'])
+    assert.deepEqual(paths, ['/Linlang/System/Health', '/ScheduledTasks/scan-1'])
   } finally {
     globalThis.fetch = fetch
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage)

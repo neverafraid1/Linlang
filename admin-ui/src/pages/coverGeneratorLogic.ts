@@ -1,3 +1,6 @@
+import type { CoverGeneratorApiAdapter, UpdateCoverGeneratorConfigRequest } from '../api'
+import { ApiError } from '../lib/httpError.js'
+import { invalidateCoverTargetCaches } from '../lib/viewCache.js'
 import type {
   CoverAspectRatioDto,
   CoverBatchGenerateResponse,
@@ -323,6 +326,12 @@ export function createCoverDraft(
   }
 }
 
+// Empty requests use the server's original-name default, independent of Title.
+// Persist the same intent as null so future batch renders inherit that default.
+function coverSubtitle(draft: CoverDraft) {
+  return draft.subtitle.trim()
+}
+
 export function buildPreviewPayload(
   draft: CoverDraft,
   seed?: number,
@@ -332,7 +341,7 @@ export function buildPreviewPayload(
     Template: draft.template,
     AspectRatio: draft.aspectRatio,
     Title: draft.title.trim(),
-    Subtitle: draft.subtitle.trim(),
+    Subtitle: coverSubtitle(draft),
     FontScale: draft.fontScale,
     SelectionMode: draft.selectionMode,
     ColorMode: draft.colorMode,
@@ -400,7 +409,7 @@ export function buildTargetConfigPatch(
         ? null
         : draft.aspectRatio,
     Title: draft.title.trim() || null,
-    Subtitle: draft.subtitle.trim() || null,
+    Subtitle: coverSubtitle(draft) || null,
     Font:
       !trimmedFont || (cfg.Font === null && trimmedFont === globalConfig.DefaultFont)
         ? null
@@ -597,4 +606,31 @@ export function resolveCoverPreviewDebounceMs(
     return DISCRETE_PREVIEW_DEBOUNCE_MS
   }
   return TYPING_PREVIEW_DEBOUNCE_MS
+}
+
+// Saving precedes enumeration of targets/fonts on the server. A lost reply
+// may therefore hide a committed patch. Verify it without repeating the POST.
+export async function saveCoverConfig(
+  adapter: Pick<CoverGeneratorApiAdapter, 'saveConfig' | 'getConfig'>,
+  patch: UpdateCoverGeneratorConfigRequest,
+): Promise<CoverGeneratorConfigResponse> {
+  try {
+    return await adapter.saveConfig(patch)
+  } catch (error) {
+    if ((error instanceof ApiError && error.status < 500) || (error instanceof Error && error.name === 'AbortError')) throw error
+    const { Targets, ...defaults } = patch
+    const matches = (actual: object, expected: object) =>
+      Object.entries(expected).every(([key, value]) =>
+        JSON.stringify(Reflect.get(actual, key)) === JSON.stringify(value))
+    const fresh = await adapter.getConfig().catch(reason => {
+      throw new Error('保存结果未确认，重新读取配置失败：' + (reason instanceof Error ? reason.message : '请手动刷新'))
+    })
+    if (!matches(fresh, defaults) || !Object.entries(Targets ?? {}).every(([key, targetPatch]) => {
+      const target = fresh.Targets.find(row => row.TargetKey === key)
+      return target && matches(target.Config, targetPatch)
+    })) throw new Error('服务器配置与提交值不一致，请重新加载后核对')
+    return fresh
+  } finally {
+    invalidateCoverTargetCaches()
+  }
 }

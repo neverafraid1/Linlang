@@ -1,3 +1,4 @@
+import { safeStorage } from '../lib/storage'
 import { Outlet, NavLink, useLocation, useNavigate } from 'react-router'
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type FormEvent } from 'react'
 import {
@@ -33,7 +34,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { api, formatVersionBadge, userSummary } from '../api'
+import { api, formatVersionBadge, retryAdminEvents, userSummary } from '../api'
 import linlangMark from '../assets/linlang-mark.svg'
 import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
@@ -136,13 +137,14 @@ export default function Layout() {
   const searchInputRef = useRef<HTMLInputElement>(null)
   const mainRef = useRef<HTMLElement>(null)
   const [theme, setTheme] = useState<'dark' | 'light'>(
-    () => (localStorage.getItem('theme') as 'dark' | 'light') || 'dark',
+    () => (safeStorage.getItem('theme') as 'dark' | 'light') || 'dark',
   )
   const [mobileOpen, setMobileOpen] = useState(false)
   const [serverVersion, setServerVersion] = useState(() => getCachedView<string>('layout:version') || '')
   const [currentUser, setCurrentUser] = useState(api.getCachedUserSummary)
   const [userLoading, setUserLoading] = useState(!currentUser)
   const userRequest = useRef(0)
+  const [socketError, setSocketError] = useState('')
   const [userError, setUserError] = useState('')
   const [quickSearch, setQuickSearch] = useState('')
 
@@ -151,7 +153,7 @@ export default function Layout() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
     document.documentElement.style.backgroundColor = theme === 'light' ? '#f6f7f9' : '#0b0e14'
-    localStorage.setItem('theme', theme)
+    safeStorage.setItem('theme', theme)
   }, [theme])
 
   useEffect(() => {
@@ -178,7 +180,9 @@ export default function Layout() {
         if (seq === userRequest.current) setCurrentUser(userSummary(user))
       })
       .catch(error => {
-        if (seq === userRequest.current) setUserError(error instanceof Error ? error.message : '无法加载当前用户')
+        if (seq !== userRequest.current) return
+        setCurrentUser(null)
+        setUserError(error instanceof Error ? error.message : '无法加载当前用户')
       })
       .finally(() => {
         if (seq === userRequest.current) setUserLoading(false)
@@ -186,10 +190,26 @@ export default function Layout() {
   }, [])
 
   useEffect(() => {
+    const forbidden = (event: Event) => {
+      const { profile, message } = (event as CustomEvent<{ profile: boolean; message: string }>).detail
+      if (profile || message === 'Remote access is disabled.') {
+        userRequest.current++
+        setCurrentUser(null)
+        setUserLoading(false)
+        setUserError(message)
+      } else {
+        loadCurrentUser()
+      }
+    }
+    const socketStatus = (event: Event) => setSocketError((event as CustomEvent<string>).detail)
+    window.addEventListener('linlang:forbidden', forbidden)
+    window.addEventListener('linlang:socket', socketStatus)
     loadCurrentUser()
     window.addEventListener('linlang:user-updated', loadCurrentUser)
     return () => {
       userRequest.current++
+      window.removeEventListener('linlang:forbidden', forbidden)
+      window.removeEventListener('linlang:socket', socketStatus)
       window.removeEventListener('linlang:user-updated', loadCurrentUser)
     }
   }, [loadCurrentUser])
@@ -233,7 +253,7 @@ export default function Layout() {
   function handleQuickSearch(event: FormEvent) {
     event.preventDefault()
     const term = quickSearch.trim()
-    navigate(term ? `/search?q=${encodeURIComponent(term)}` : '/search')
+    navigate(term ? `/search?${new URLSearchParams({ q: term })}` : '/search')
   }
 
   async function handleLogout() {
@@ -416,6 +436,11 @@ export default function Layout() {
 
         <main ref={mainRef} className="admin-main flex-1 overflow-y-auto [scrollbar-gutter:stable] px-4 py-5 lg:px-7 lg:py-6">
           <div className="mx-auto w-full max-w-[1380px]">
+            {socketError && (
+              <AlertBanner tone="error" action={<Button onClick={retryAdminEvents}>重新连接</Button>}>
+                实时通知已暂停：{socketError}
+              </AlertBanner>
+            )}
             {userError && (
               <AlertBanner
                 tone="error"

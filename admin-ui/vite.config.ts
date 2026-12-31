@@ -4,7 +4,7 @@ import tailwindcss from '@tailwindcss/vite'
 
 const target = 'http://localhost:8096'
 const httpRoutes = [
-  '/Users', '/Sessions', '/Library', '/Items', '/Videos',
+  '/Users', '/Sessions', '/Library', '/Libraries', '/Images', '/Items', '/Videos',
   '/Audio', '/Branding', '/Auth', '/CloudDrive', '/Collections',
   '/Devices', '/Encoding', '/Environment', '/Genres', '/Linlang',
   '/Localization', '/Notifications', '/Persons', '/Playlists', '/ScheduledTasks',
@@ -12,7 +12,15 @@ const httpRoutes = [
 ]
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [
+    react(), tailwindcss(),
+    {
+      name: 'admin-referrer-policy',
+      transformIndexHtml: () => [
+        { tag: 'meta', attrs: { name: 'referrer', content: 'no-referrer' }, injectTo: 'head-prepend' },
+      ],
+    },
+  ],
   // 设置 base 为 /web/，让资源路径正确
   base: '/web/',
   // 构建输出到 ../web，服务器直接托管

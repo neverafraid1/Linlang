@@ -14,6 +14,7 @@ import {
   api,
   type EnhancementGlobalConfig,
   type EnhancementsPayload,
+  type EnhancementsPatch,
   type LibraryEnhancementEntry,
   type MediaInfoPersistMode,
 } from '../api'
@@ -105,7 +106,9 @@ export default function EnhancementsPage() {
   const [libraries, setLibraries] = useState<LibraryEnhancementEntry[]>(() => cached?.Libraries || [])
   const [loading, setLoading] = useState(!cached)
   const [saving, setSaving] = useState(false)
-  const [dirtyGlobal, setDirtyGlobal] = useState(false)
+  const savedGlobal = useRef(globalCfg)
+  const [globalPatch, setGlobalPatch] = useState<Partial<EnhancementGlobalConfig>>({})
+  const dirtyGlobal = Object.keys(globalPatch).length > 0
   const [dirtyLibraryPatches, setDirtyLibraryPatches] = useState<
     Record<string, Partial<LibraryEnhancementEntry>>
   >({})
@@ -131,9 +134,10 @@ export default function EnhancementsPage() {
       if (seq !== loadSeqRef.current) return
       if (editVersionRef.current !== editVersionAtStart) return
       if (!force && isDirtyRef.current) return
+      savedGlobal.current = payload.Global
       setGlobalCfg(payload.Global)
       setLibraries(payload.Libraries)
-      setDirtyGlobal(false)
+      setGlobalPatch({})
       setDirtyLibraryPatches({})
       setCachedView(ENHANCEMENTS_CACHE_KEY, payload)
     } catch (reason) {
@@ -147,11 +151,22 @@ export default function EnhancementsPage() {
     }
   }, [])
 
-  useEffect(() => { void load(false) }, [load])
+  useEffect(() => {
+    void load(false)
+    return () => {
+      loadSeqRef.current++
+      saveSeqRef.current++
+    }
+  }, [load])
 
   function updateGlobal<K extends keyof EnhancementGlobalConfig>(key: K, value: EnhancementGlobalConfig[K]) {
     editVersionRef.current += 1
-    setDirtyGlobal(true)
+    const reverted = savedGlobal.current?.[key] === value
+    setGlobalPatch(current => {
+      const next = { ...current, [key]: value }
+      if (reverted) delete next[key]
+      return next
+    })
     setGlobalCfg(current => (current ? { ...current, [key]: value } : current))
   }
 
@@ -178,37 +193,36 @@ export default function EnhancementsPage() {
 
   async function handleSave(event: FormEvent) {
     event.preventDefault()
-    if (!globalCfg || !isDirty) return
+    if (!globalCfg || !isDirty || saving) return
     setSaving(true)
     setError('')
     const saveSeq = ++saveSeqRef.current
     const editVersionAtSave = ++editVersionRef.current
     try {
-      const payload: {
-        Global?: EnhancementGlobalConfig
-        Libraries?: Array<Partial<LibraryEnhancementEntry> & { Id: string }>
-      } = {}
+      const payload: EnhancementsPatch = {}
       if (dirtyGlobal) {
-        payload.Global = globalCfg
+        payload.Global = globalPatch
       }
       const patchEntries = Object.entries(dirtyLibraryPatches)
       if (patchEntries.length > 0) {
         payload.Libraries = patchEntries.map(([Id, patch]) => ({ Id, ...patch }))
       }
       const saved = await api.updateEnhancements(payload)
-      if (saveSeq === saveSeqRef.current && editVersionRef.current === editVersionAtSave) {
+      invalidateViewCache([ENHANCEMENTS_CACHE_KEY, 'page:libraries', 'page:media:', 'page:home'])
+      if (saveSeq !== saveSeqRef.current) return
+      if (editVersionRef.current === editVersionAtSave) {
+        savedGlobal.current = saved.Global
         setGlobalCfg(saved.Global)
         setLibraries(saved.Libraries)
-        setDirtyGlobal(false)
+        setGlobalPatch({})
         setDirtyLibraryPatches({})
         setCachedView(ENHANCEMENTS_CACHE_KEY, saved)
       }
-      invalidateViewCache(['page:libraries', 'page:media:', 'page:home'])
       toast.success('媒体增强配置已保存')
     } catch (reason) {
-      toast.exception(reason, '保存失败')
+      if (saveSeq === saveSeqRef.current) toast.exception(reason, '保存失败')
     } finally {
-      setSaving(false)
+      if (saveSeq === saveSeqRef.current) setSaving(false)
     }
   }
 

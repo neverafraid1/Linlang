@@ -1,3 +1,4 @@
+import { encodePathSegment } from './urls.js'
 import { imageUrl } from '../api.js'
 
 export function formatRuntime(ticks?: number, style: 'short' | 'zh' = 'short'): string {
@@ -112,7 +113,7 @@ export function itemImageUrl(
     quality?: number
   },
 ): string {
-  const indexSuffix = opts?.index !== undefined ? `/${opts.index}` : ''
+  const indexSuffix = opts?.index !== undefined ? `/${encodePathSegment(opts.index)}` : ''
   const qs = new URLSearchParams()
   if (opts?.tag) qs.set('tag', opts.tag)
   if (opts?.maxWidth) qs.set('maxWidth', String(opts.maxWidth))
@@ -120,6 +121,6 @@ export function itemImageUrl(
   if (opts?.quality) qs.set('quality', String(opts.quality))
   const query = qs.toString()
   return imageUrl(
-    `/Items/${encodeURIComponent(id)}/Images/${encodeURIComponent(type)}${indexSuffix}${query ? `?${query}` : ''}`,
+    `/Items/${encodePathSegment(id)}/Images/${encodePathSegment(type)}${indexSuffix}${query ? `?${query}` : ''}`,
   )
 }

@@ -1,8 +1,13 @@
+import { retryDelay, transient } from './httpError.js'
+
 // Keep at most one trailing refresh, including when several events arrive during a slow GET.
 export function createSingleFlightPoller(read: (surfaceError: boolean) => Promise<void>, delay = 5000) {
   let timer: ReturnType<typeof setTimeout> | undefined
   let running = false
   let queued: boolean | undefined
+  let paused = false
+  let failures = 0
+  let retryAt = 0
   let polling = false
   let active = false
   let listening = false
@@ -14,8 +19,8 @@ export function createSingleFlightPoller(read: (surfaceError: boolean) => Promis
   function schedule() {
     clearTimeout(timer)
     timer = undefined
-    if (active && polling && !running && !isDocumentHidden()) {
-      timer = setTimeout(() => refresh(false), delay)
+    if (active && polling && !paused && !running && !isDocumentHidden()) {
+      timer = setTimeout(() => refresh(false), Math.min(2_147_483_647, Math.max(delay, retryAt - Date.now())))
     }
   }
 
@@ -55,6 +60,15 @@ export function createSingleFlightPoller(read: (surfaceError: boolean) => Promis
 
   function refresh(surfaceError = false) {
     if (!active) return
+    if (surfaceError) {
+      paused = false
+      failures = retryAt = 0
+    }
+    if (paused) return
+    if (!surfaceError && retryAt > Date.now()) {
+      schedule()
+      return
+    }
     if (running) {
       queued = surfaceError || queued === true
       return
@@ -62,15 +76,24 @@ export function createSingleFlightPoller(read: (surfaceError: boolean) => Promis
     clearTimeout(timer)
     timer = undefined
     running = true
-    void read(surfaceError).finally(() => {
-      running = false
-      const next = queued
-      queued = undefined
-      // Visibility will trigger the next automatic poll. Always honor explicit refreshes.
-      const waitForVisibility = next === false && polling && isDocumentHidden()
-      if (next !== undefined && !waitForVisibility) refresh(next)
-      else schedule()
-    })
+    void executeRead()
+
+    async function executeRead() {
+      try {
+        await read(surfaceError)
+        failures = retryAt = 0
+      } catch (error) {
+        paused = !transient(error) || ++failures >= 4
+        if (!paused) retryAt = Date.now() + retryDelay(failures, error)
+      } finally {
+        running = false
+        const next = queued
+        queued = undefined
+        const waitForVisibility = next === false && polling && isDocumentHidden()
+        if (next !== undefined && !waitForVisibility) refresh(next)
+        else schedule()
+      }
+    }
   }
 
   return {

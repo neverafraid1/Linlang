@@ -29,6 +29,12 @@ export interface LibraryOptions {
   // When deleting a .strm item, also delete its resolved local target file.
   // URLs are never fetched or deleted.
   LinlangDeepDelete: boolean
+  AllowMassDeletionOnScan?: boolean | null
+  MassDeletionMinItems?: number | null
+  MassDeletionThresholdPercent?: number | null
+  MountSentinelFile?: string | null
+  LinlangAllowMassDelete?: boolean | null
+  LinlangMountSentinelFile?: string | null
   EnableChapterImageExtraction: boolean
   ExtractChapterImagesDuringLibraryScan: boolean
   DownloadImagesInAdvance: boolean
@@ -37,7 +43,7 @@ export interface LibraryOptions {
   EnablePlexIgnore: boolean
 
   // 路径
-  PathInfos: { Path: string; NetworkPath?: string; Username?: string; Password?: string }[]
+  PathInfos?: { Path: string; NetworkPath?: string; Username?: string; Password?: string }[]
 
   // 文件处理
   IgnoreHiddenFiles: boolean
@@ -114,7 +120,7 @@ export interface LibraryOptions {
   ThumbnailImagesIntervalSeconds: number
 
   // 按类型的元数据/图像配置
-  TypeOptions: TypeOption[]
+  TypeOptions?: TypeOption[]
 }
 
 export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
@@ -184,7 +190,6 @@ export const DEFAULT_LIBRARY_OPTIONS: LibraryOptions = {
   MaxResumePct: 90,
   MinResumeDurationSeconds: 120,
   ThumbnailImagesIntervalSeconds: 10,
-  TypeOptions: [],
 }
 
 export const DEFAULT_IMAGE_OPTIONS_BY_TYPE: Record<string, ImageOption[]> = {
@@ -265,26 +270,10 @@ export const AVAILABLE_IMAGE_FETCHERS: Record<string, Record<string, string[]>> 
     collection,
     Object.fromEntries(Object.entries(types).map(([type, providers]) => [
       type,
-      type === 'Episode' ? [...providers, 'Posterizarr'] : [...providers, 'Bangumi', 'Posterizarr'],
+      type === 'Episode' ? [...providers, 'Image Capture', 'Posterizarr'] : [...providers, 'Bangumi', 'Posterizarr'],
     ])),
   ]),
 )
-
-function defaultTypeOptions(collection: string): TypeOption[] {
-  return Object.entries(METADATA_FETCHERS[collection]).map(([type, fetchers]) => ({
-    Type: type,
-    MetadataFetchers: [...fetchers],
-    MetadataFetcherOrder: [],
-    ImageFetchers: [...DEFAULT_IMAGE_FETCHERS[collection][type]],
-    ImageFetcherOrder: [],
-    ImageOptions: [],
-  }))
-}
-
-export const DEFAULT_TYPE_OPTIONS: Record<string, TypeOption[]> = {
-  movies: defaultTypeOptions('movies'),
-  tvshows: defaultTypeOptions('tvshows'),
-}
 
 export const LOCAL_METADATA_READERS = ['Nfo']
 

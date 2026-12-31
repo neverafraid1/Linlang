@@ -1,3 +1,4 @@
+import { invalidateCoverTargetCaches } from '../../lib/viewCache'
 import type { CoverGeneratorApiAdapter } from '../../api'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -15,6 +16,7 @@ import { formatDateTime } from '../../lib/format'
 import { cn } from '../../lib/utils'
 import {
   buildPreviewPayload,
+  saveCoverConfig,
   buildTargetConfigPatch,
   COVER_ASPECT_RATIOS,
   COVER_IMAGE_FORMATS,
@@ -251,7 +253,7 @@ export default function CoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter, mountedRef, setConfig,
+    apiAdapter, mountedRef, setConfig, disabled: saving || generating,
     onUploaded: uploaded => updateDraft(uploaded.IsLatinOnly ? { englishFont: uploaded.Id } : { font: uploaded.Id }),
     onDeleted: (id, fresh) => setDraft(current => current && ({
       ...current,
@@ -271,7 +273,7 @@ export default function CoverGeneratorModal({
       }
     }
     const targetPatch = buildTargetConfigPatch(currentDraft, target, config)
-    const updated = await apiAdapter.saveConfig({
+    const updated = await saveCoverConfig(apiAdapter, {
       Targets: {
         [currentDraft.targetKey]: targetPatch,
       },
@@ -283,7 +285,7 @@ export default function CoverGeneratorModal({
   }
 
   async function handleSaveOnly() {
-    if (!draft || !config) return
+    if (!draft || !config || busy) return
     setSaving(true)
     setActionError('')
     try {
@@ -302,21 +304,26 @@ export default function CoverGeneratorModal({
   }
 
   async function handleGenerateAndApply() {
-    if (!draft || !config) return
+    if (!draft || !config || busy) return
+    let saved = false
     setGenerating(true)
     setActionError('')
     try {
       const updatedConfig = await persistConfig(draft)
+      saved = true
+      if (!mountedRef.current) return
+      onSaved?.(updatedConfig)
       const payload = buildPreviewPayload(draft, randomSeed)
       const result = await apiAdapter.generateCover({ ...payload, SaveConfig: false })
+      invalidateCoverTargetCaches()
       if (!mountedRef.current) return
       toast.success(`已生成并应用封面（${result.Width} × ${result.Height}）`)
-      onSaved?.(updatedConfig)
       onApplied?.(result)
       onClose()
     } catch (err) {
       if (!mountedRef.current) return
-      setActionError(err instanceof Error ? err.message : '生成并应用封面失败')
+      const reason = err instanceof Error ? err.message : '操作失败'
+      setActionError(saved ? '配置已保存，封面生成失败：' + reason : reason)
     } finally {
       if (mountedRef.current) {
         setGenerating(false)
@@ -324,14 +331,14 @@ export default function CoverGeneratorModal({
     }
   }
 
-  const busy = saving || generating
+  const busy = saving || generating || fontActions.uploading || fontActions.deletingFontId !== null
   const badge = target ? formatTargetBadge(target) : null
   const activeAspectMeta = COVER_ASPECT_RATIOS.find(item => item.value === draft?.aspectRatio)
   const displayName = target?.Name ?? targetName ?? targetKey
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
-      <DialogContent className="w-[min(1040px,calc(100vw-32px))] h-[min(780px,90vh)] p-0 flex flex-col overflow-hidden">
+      <DialogContent closeDisabled={busy} className="w-[min(1040px,calc(100vw-32px))] h-[min(780px,90vh)] p-0 flex flex-col overflow-hidden">
         <div className="px-6 pt-5 pb-4 border-b border-line shrink-0">
           <DialogHeader className="mb-0">
             <DialogTitle className="flex flex-wrap items-center gap-2">
@@ -524,13 +531,13 @@ export default function CoverGeneratorModal({
                       hint={
                         target.DefaultSubtitle
                           ? `留空默认使用「${target.DefaultSubtitle}」`
-                          : '可选，用于装饰英文副标题'
+                          : '留空时服务器根据原始名称生成副标题'
                       }
                     >
                       <Input
                         value={draft.subtitle}
                         onChange={event => updateDraft({ subtitle: event.target.value })}
-                        placeholder={target.DefaultSubtitle || 'MOVIES / COLLECTION'}
+                        placeholder={target.DefaultSubtitle || '使用原始名称的默认副标题'}
                         disabled={busy}
                       />
                     </Field>

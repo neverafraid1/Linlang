@@ -1,3 +1,4 @@
+import { mediaId, mediaParents } from '../lib/urls'
 import { useEffect, useLayoutEffect, useMemo, useState, useCallback, useRef, type MouseEvent as ReactMouseEvent } from 'react'
 import {
   ArrowDown,
@@ -162,6 +163,15 @@ function ItemCard({ item, onClick, onContextMenu }: {
 }
 
 export default function MediaPage() {
+  const [params] = useSearchParams()
+  if (['library', 'item'].some(key => params.has(key) && !mediaId(params.get(key)))
+    || !mediaParents(params.getAll('parent'))) {
+    return <AlertBanner tone="error">媒体编号无效或导航层级过深</AlertBanner>
+  }
+  return <MediaBrowser />
+}
+
+function MediaBrowser() {
   const { toast } = useFeedback()
   const { isAdmin } = useCurrentUser()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -174,6 +184,10 @@ export default function MediaPage() {
   const requestedLibraryId = searchParams.get('library')
   const requestedItemId = searchParams.get('item')
   const initialParentIds = searchParams.getAll('parent')
+  const route = useRef({ searchParams, setSearchParams })
+  useLayoutEffect(() => {
+    route.current = { searchParams, setSearchParams }
+  }, [searchParams, setSearchParams])
   const initialPreview = routeState?.parentPreview
     && initialParentIds.length > 0
     && routeState.parentPreview.Id === initialParentIds[initialParentIds.length - 1]
@@ -213,12 +227,13 @@ export default function MediaPage() {
   const deepLinkParent = useRef<BaseItem | null>(null)
   const [navigationAttempt, setNavigationAttempt] = useState(0)
   const listRequest = useRef(0)
-  const sectionRequests = useRef<Record<string, number>>({})
-  const pendingContextRefreshes = useRef<Set<string>>(new Set())
+  const sectionRequests = useRef(new Map<string, AbortController>())
+  const pendingContextRefreshes = useRef(new Map<string, number>())
+  const listController = useRef<AbortController | null>(null)
   const appliedViewKey = useRef<string | null>(null)
   const PAGE_SIZE = 50
   const currentParent = navigation[navigation.length - 1]
-  const requestedParentKey = searchParams.getAll('parent').join('\u001f')
+  const requestedParentKey = initialParentIds.join('\u001f')
   const navigationKey = navigation.map(parent => parent.Id).join('\u001f')
   const requestedDetailMode = searchParams.get('detail') === '1'
   const requestedTabParam = searchParams.get('tab')
@@ -312,10 +327,10 @@ export default function MediaPage() {
     const resolved = deepLinkParent.current
     deepLinkParent.current = null
     if (parentIds.length === 1 && resolved?.Id === parentIds[0]) return
-    let cancelled = false
-    Promise.all(parentIds.map(id => api.getItem(id, ITEM_FIELDS)))
+    const controller = new AbortController()
+    Promise.all(parentIds.map(id => api.getItem(id, ITEM_FIELDS, controller.signal)))
       .then(parents => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         // Keep the route identifiers even when the API returns canonical IDs.
         setNavigation(parents.map((parent, index) => ({
           Id: parentIds[index],
@@ -327,29 +342,32 @@ export default function MediaPage() {
         setPage(0)
       })
       .catch(error => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setNavigation([])
           setParentDetail(null)
           setNavigationError(error instanceof Error && error.message ? error.message : '恢复媒体导航失败')
         }
       })
 
-    return () => { cancelled = true }
+    return () => { controller.abort() }
   }, [requestedLibraryId, requestedParentKey, navigationAttempt])
 
   // Support direct deep links like /media?item=<id>
   useEffect(() => {
     if (!requestedItemId) return
-    let cancelled = false
+    const controller = new AbortController()
     if (requestedDetailMode) {
       setDetailModal(current => current?.id === requestedItemId
         ? { ...current, tab: requestedDetailTab }
         : { id: requestedItemId, tab: requestedDetailTab })
       return
     }
-    api.getItem(requestedItemId, ITEM_FIELDS)
+    api.getItem(requestedItemId, ITEM_FIELDS, controller.signal)
       .then(mediaItem => {
-        if (cancelled) return
+        const latest = route.current.searchParams
+        if (controller.signal.aborted || latest.get('item') !== requestedItemId
+          || latest.get('library') !== requestedLibraryId || latest.get('detail') === '1'
+          || latest.getAll('parent').join('\u001f') !== requestedParentKey) return
         if (mediaItem.Type === 'Series' || mediaItem.Type === 'Season' || mediaItem.Type === 'BoxSet') {
           setSearch('')
           setSearchInput('')
@@ -357,22 +375,22 @@ export default function MediaPage() {
           deepLinkParent.current = mediaItem
           setParentDetail(mediaItem)
           setPage(0)
-          const nextParams = withoutNavigationParams(searchParams)
+          const nextParams = withoutNavigationParams(latest)
           nextParams.append('parent', mediaItem.Id)
-          setSearchParams(nextParams, { replace: true })
+          route.current.setSearchParams(nextParams, { replace: true })
         } else {
           setDetailModal({ id: mediaItem.Id, item: mediaItem, full: true, tab: requestedDetailTab })
         }
       })
       .catch(error => {
-        if (!cancelled) toast.exception(error, '加载媒体详情失败')
+        if (!controller.signal.aborted) toast.exception(error, '加载媒体详情失败')
       })
-    return () => { cancelled = true }
-  }, [requestedItemId, requestedDetailMode, requestedDetailTab, requestedLibraryId, searchParams, setSearchParams, toast])
+    return () => { controller.abort() }
+  }, [requestedItemId, requestedDetailMode, requestedDetailTab, requestedLibraryId, requestedParentKey, toast])
 
   useEffect(() => () => {
     listRequest.current += 1
-    pendingContextRefreshes.current.clear()
+    cancelReads()
   }, [])
 
   function includeTypesForLibrary(library?: Library | null): string {
@@ -434,7 +452,7 @@ export default function MediaPage() {
     return true
   }
 
-  const fetchLibrarySection = useCallback((library: Library, startIndex: number) => {
+  const fetchLibrarySection = useCallback((library: Library, startIndex: number, signal: AbortSignal) => {
     const userId = api.getCurrentUserId()
     return api.getItems({
       ...(userId ? { UserId: userId } : {}),
@@ -447,12 +465,20 @@ export default function MediaPage() {
       Fields: BROWSE_FIELDS,
       IncludeItemTypes: includeTypesForLibrary(library),
       ExcludeItemTypes: 'Folder,CollectionFolder',
-    })
+    }, signal)
   }, [sortBy, sortOrder])
+
+  function cancelReads() {
+    listController.current?.abort()
+    sectionRequests.current.forEach(controller => controller.abort())
+    sectionRequests.current.clear()
+  }
 
   const loadLibrarySections = useCallback((silent = false) => {
     const request = ++listRequest.current
-    sectionRequests.current = {}
+    cancelReads()
+    const controller = new AbortController()
+    listController.current = controller
     if (!libraries.length) {
       setLibrarySections([])
       setTotal(0)
@@ -463,7 +489,8 @@ export default function MediaPage() {
     setErrorMsg('')
     setPage(0)
     mapSettledWithConcurrency(libraries, 4, async library => {
-      const data = await fetchLibrarySection(library, 0)
+      controller.signal.throwIfAborted()
+      const data = await fetchLibrarySection(library, 0, controller.signal)
       return {
         library,
         items: data.Items || [],
@@ -497,18 +524,19 @@ export default function MediaPage() {
   }, [libraries, counts, sortBy, sortOrder, fetchLibrarySection])
 
   async function loadLibrarySectionPage(library: Library, pageNum: number) {
-    const request = (sectionRequests.current[library.Id] || 0) + 1
-    sectionRequests.current[library.Id] = request
+    sectionRequests.current.get(library.Id)?.abort()
+    const controller = new AbortController()
+    sectionRequests.current.set(library.Id, controller)
     try {
-      const data = await fetchLibrarySection(library, pageNum * PAGE_SIZE)
-      if (sectionRequests.current[library.Id] !== request) return
+      const data = await fetchLibrarySection(library, pageNum * PAGE_SIZE, controller.signal)
+      if (controller.signal.aborted) return
       setLibrarySections(sections => sections.map(section => section.library.Id === library.Id
         ? { ...section, items: data.Items || [], total: data.TotalRecordCount || 0, page: pageNum }
         : section))
     } catch (error) {
-      if (sectionRequests.current[library.Id] === request) {
-        toast.exception(error, '加载媒体库失败')
-      }
+      if (!controller.signal.aborted) toast.exception(error, '加载媒体库失败')
+    } finally {
+      if (!controller.signal.aborted) sectionRequests.current.delete(library.Id)
     }
   }
 
@@ -551,14 +579,19 @@ export default function MediaPage() {
       params.SearchTerm = search
     }
 
-    api.getItems(params)
+    cancelReads()
+    const controller = new AbortController()
+    listController.current = controller
+    api.getItems(params, controller.signal)
       .then(d => {
         if (request !== listRequest.current) return
         setItems(d.Items || [])
         setTotal(d.TotalRecordCount || 0)
       })
       .catch(error => {
-        if (request === listRequest.current) setErrorMsg(error instanceof Error ? error.message : '加载媒体失败')
+        if (!controller.signal.aborted && request === listRequest.current) {
+          setErrorMsg(error instanceof Error ? error.message : '加载媒体失败')
+        }
       })
       .finally(() => {
         if (request === listRequest.current) setLoading(false)
@@ -566,6 +599,7 @@ export default function MediaPage() {
   }, [sortBy, boxSetSortBy, sortOrder, search, currentParent, activeLibrary, requestedLibraryId])
 
   useEffect(() => {
+    cancelReads()
     if (navigationError) {
       listRequest.current += 1
       setLoading(false)
@@ -652,31 +686,55 @@ export default function MediaPage() {
     })
   }
 
+  const refreshView = useRef<() => void>(() => {})
+  useLayoutEffect(() => {
+    refreshView.current = () => {
+      invalidateUserMediaStateCaches()
+      if (showLibrarySections) loadLibrarySections()
+      else loadItems(page)
+    }
+  }, [loadItems, loadLibrarySections, page, showLibrarySections])
+
   useEffect(() => {
-    return subscribeAdminEvents(event => {
+    if (!isAdmin) return
+    const pending = pendingContextRefreshes.current
+    const unsubscribe = subscribeAdminEvents(event => {
+      if (event.MessageType === 'AdminEventsReconnected' && pending.size) {
+        // A read on reconnect can precede completion. Keep listening until the event or expiry.
+        refreshView.current()
+        return
+      }
       const result = metadataRefreshResult(event)
-      if (!result || !pendingContextRefreshes.current.delete(result.id)) return
+      if (!result || !pending.has(result.id)) return
+      window.clearTimeout(pending.get(result.id))
+      pending.delete(result.id)
       if (result.status === 'Failed') toast.error(result.error || '元数据刷新失败')
       else toast.success('元数据刷新完成')
-      invalidateUserMediaStateCaches()
-      if (showLibrarySections) {
-        loadLibrarySections()
-      } else {
-        loadItems(page)
-      }
+      refreshView.current()
     })
-  }, [loadItems, loadLibrarySections, page, showLibrarySections, toast])
+    return () => {
+      unsubscribe()
+      pending.forEach(timer => window.clearTimeout(timer))
+      pending.clear()
+    }
+  }, [isAdmin, toast])
 
   async function handleContextRefresh(item: BaseItem, replaceAll = false) {
     setContextMenu(null)
-    pendingContextRefreshes.current.add(item.Id)
+    const pending = pendingContextRefreshes.current
+    if (!isAdmin || pending.has(item.Id)) return
+    // A no-op refresh may not broadcast completion. Reconcile the view at expiry.
+    pending.set(item.Id, window.setTimeout(() => {
+      if (pending.delete(item.Id)) refreshView.current()
+    }, 90_000))
     try {
       const recursive = item.Type === 'Series' || item.Type === 'Season'
       await api.refreshItemMetadata(item.Id, replaceAll, recursive)
       invalidateUserMediaStateCaches()
       toast.info(replaceAll ? '重新刮削请求已提交' : '刷新元数据请求已提交')
     } catch (e) {
-      pendingContextRefreshes.current.delete(item.Id)
+      window.clearTimeout(pending.get(item.Id))
+      pending.delete(item.Id)
       toast.exception(e, '刷新失败')
     }
   }

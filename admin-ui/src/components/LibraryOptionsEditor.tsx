@@ -1,3 +1,4 @@
+import { validateLibraryOptions } from '../lib/libraryOptions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { GripVertical } from 'lucide-react'
 import { api, type LocalizationCountry, type LocalizationOption } from '../api'
@@ -144,8 +145,11 @@ function ImageOptionsTable({
 }) {
   const rows = resolvedImageOptions(type, imageOptions)
 
-  function updateRow(imageType: string, patch: Partial<ImageOption>) {
-    onChange(rows.map(row => (row.Type === imageType ? { ...row, ...patch } : row)))
+  function updateRow(row: ImageOption, patch: Partial<Pick<ImageOption, 'Limit' | 'MinWidth'>>) {
+    const index = imageOptions.findIndex(image => image.Type.toLowerCase() === row.Type.toLowerCase())
+    onChange(index < 0
+      ? [...imageOptions, { ...row, ...patch }]
+      : imageOptions.map((image, i) => i === index ? { ...image, ...patch } : image))
   }
 
   return (
@@ -164,7 +168,7 @@ function ImageOptionsTable({
                 <input
                   type="checkbox"
                   checked={enabled}
-                  onChange={e => updateRow(row.Type, { Limit: e.target.checked ? Math.max(1, row.Limit || 1) : 0 })}
+                  onChange={e => updateRow(row, { Limit: e.target.checked ? Math.max(1, row.Limit || 1) : 0 })}
                   className="h-4 w-4 accent-sky-500 cursor-pointer"
                 />
                 <span className={cn(!enabled && 'text-ink-faint')}>
@@ -177,7 +181,7 @@ function ImageOptionsTable({
                 fallback={0}
                 disabled={!enabled}
                 value={row.Limit}
-                onValueChange={value => updateRow(row.Type, { Limit: value })}
+                onValueChange={value => updateRow(row, { Limit: value })}
                 className="h-8 px-2 text-xs tabular-nums"
               />
               <NumericInput
@@ -187,7 +191,7 @@ function ImageOptionsTable({
                 fallback={0}
                 disabled={!enabled}
                 value={row.MinWidth}
-                onValueChange={value => updateRow(row.Type, { MinWidth: value })}
+                onValueChange={value => updateRow(row, { MinWidth: value })}
                 placeholder="0"
                 className="h-8 px-2 text-xs tabular-nums"
               />
@@ -239,9 +243,41 @@ export default function LibraryOptionsEditor({
     [options, onChange],
   )
 
+  const inherited = !options.TypeOptions?.length
+  const [defaults, setDefaults] = useState<TypeOption[]>([])
+  const [providerError, setProviderError] = useState('')
+  useEffect(() => {
+    if (!inherited) return
+    const controller = new AbortController()
+    void api.getLibraryDefaults(collectionType, controller.signal).then(({ DefaultLibraryOptions }) => {
+      if (controller.signal.aborted) return
+      validateLibraryOptions(DefaultLibraryOptions)
+      if (!DefaultLibraryOptions.TypeOptions?.length) throw new Error('服务器未返回默认下载器')
+      setDefaults(DefaultLibraryOptions.TypeOptions)
+    }).catch(error => {
+      if (!controller.signal.aborted) setProviderError(error instanceof Error ? error.message : '默认下载器读取失败')
+    })
+    return () => controller.abort()
+  }, [collectionType, inherited])
+  const providers = inherited ? defaults : options.TypeOptions ?? []
+  // Keep the original server choices even after a toggle replaces both fetchers and order.
+  const [originalProviders] = useState(() => options.TypeOptions ?? [])
+  function choices(type: string, kind: 'Image' | 'Metadata', available: string[]) {
+    const source = (originalProviders.length ? originalProviders : defaults).find(option => option.Type === type)
+    if (!source) return available
+    const fetchers = kind === 'Image' ? source.ImageFetchers : source.MetadataFetchers
+    const order = kind === 'Image' ? source.ImageFetcherOrder : source.MetadataFetcherOrder
+    return [...new Set([...available, ...(fetchers ?? []), ...(order ?? [])])]
+  }
+  const providerNotice = inherited && (
+    <p role="status" className="text-xs text-ink-muted">
+      {providerError || (defaults.length ? '当前继承服务器默认下载器，修改后将保存为自定义配置。' : '正在读取默认下载器…')}
+    </p>
+  )
+
   function getTypeOption(type: string): TypeOption {
     return (
-      (options.TypeOptions || []).find(option => option.Type === type) || {
+      providers.find(option => option.Type === type) || {
         Type: type,
         MetadataFetchers: [],
         MetadataFetcherOrder: [],
@@ -253,10 +289,10 @@ export default function LibraryOptionsEditor({
   }
 
   function setTypeOption(type: string, patch: Partial<TypeOption>) {
-    const existing = (options.TypeOptions || []).some(option => option.Type === type)
+    const existing = providers.some(option => option.Type === type)
     const next = existing
-      ? (options.TypeOptions || []).map(option => (option.Type === type ? { ...option, ...patch } : option))
-      : [...(options.TypeOptions || []), { ...getTypeOption(type), ...patch }]
+      ? providers.map(option => (option.Type === type ? { ...option, ...patch } : option))
+      : [...providers, { ...getTypeOption(type), ...patch }]
     set('TypeOptions', next)
   }
 
@@ -436,7 +472,8 @@ export default function LibraryOptionsEditor({
                 />
               </div>
 
-              {mediaTypes.map(type => {
+              {providerNotice}
+              {providers.length > 0 && mediaTypes.map(type => {
                 const option = getTypeOption(type)
                 const metadataProviders = AVAILABLE_METADATA_FETCHERS[collectionType]?.[type] || []
                 const label = type === 'Movie' ? '电影' : type === 'Series' ? '剧集' : type === 'Season' ? '季' : '单集'
@@ -446,7 +483,7 @@ export default function LibraryOptionsEditor({
                     <div className="text-[13px] font-semibold text-ink">{label} · 元数据下载器</div>
                     <ProviderList
                       providers={enabledMetadata}
-                      allProviders={metadataProviders}
+                      allProviders={choices(type, 'Metadata', metadataProviders)}
                       providerHints={METADATA_PROVIDER_HINTS}
                       onChange={providers =>
                         setTypeOption(type, { MetadataFetchers: providers, MetadataFetcherOrder: providers })
@@ -466,7 +503,8 @@ export default function LibraryOptionsEditor({
                 />
               </Field>
 
-              {mediaTypes.map(type => {
+              {providerNotice}
+              {providers.length > 0 && mediaTypes.map(type => {
                 const option = getTypeOption(type)
                 const imageProviders = AVAILABLE_IMAGE_FETCHERS[collectionType]?.[type] || []
                 const label = type === 'Movie' ? '电影' : type === 'Series' ? '剧集' : type === 'Season' ? '季' : '单集'
@@ -478,7 +516,7 @@ export default function LibraryOptionsEditor({
                       <div className="text-xs text-ink-muted">图像获取器</div>
                       <ProviderList
                         providers={enabledImages}
-                        allProviders={imageProviders}
+                        allProviders={choices(type, 'Image', imageProviders)}
                         providerHints={IMAGE_PROVIDER_HINTS}
                         onChange={providers =>
                           setTypeOption(type, { ImageFetchers: providers, ImageFetcherOrder: providers })
@@ -505,7 +543,9 @@ export default function LibraryOptionsEditor({
             <Button variant="ghost" onClick={onClose} disabled={saving}>取消</Button>
             <Button
               variant="primary"
-              onClick={() => onSave({ ...options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) })}
+              onClick={() => onSave(ignoredExtensionsText === (options.IgnoreFileExtensions || []).join(', ')
+                ? options
+                : { ...options, IgnoreFileExtensions: parseIgnoredExtensions(ignoredExtensionsText) })}
               disabled={saving}
             >
               {saving ? '保存中...' : '保存'}

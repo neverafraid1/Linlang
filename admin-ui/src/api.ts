@@ -32,6 +32,7 @@ import type {
   EmbyMigrationPreview,
   EmbyMigrationPreviewRequest,
   EmbyMigrationRequest,
+  EnhancementGlobalConfig,
   EnhancementsPayload,
   ExternalListDto,
   ExternalListListResponse,
@@ -90,12 +91,20 @@ import type {
   WebhookDeliveryRecord,
   WebhookTestResult,
 } from './api/generated'
-import { closeSocket } from './lib/closeSocket.js'
+import { watchSocket } from './lib/socket.js'
+import { encodePathSegment } from './lib/urls.js'
+import { identityKeys, readIdentity, safeStorage, storeIdentity, type Identity } from './lib/storage.js'
+import { ApiError, invalidSession, NetworkError, responseError } from './lib/httpError.js'
 import { buildSubtitleUploadPayload } from './lib/subtitleUpload.js'
 import { clearViewCache } from './lib/viewCache.js'
 import type { LibraryOptions } from './types/library'
 
 export type * from './api/generated'
+
+// The endpoint accepts a sparse Global patch, unlike the generated response shape.
+export type EnhancementsPatch = Omit<UpdateEnhancementsRequest, 'Global'> & {
+  Global?: Partial<EnhancementGlobalConfig>
+}
 
 const BASE = ''  // 相对路径，生产环境和开发代理都能用
 
@@ -105,43 +114,21 @@ export interface CachedUserSummary {
   isAdmin: boolean
 }
 
-const USER_SUMMARY_KEY = 'linlang-user-summary'
-
-function readCachedUserSummary(): CachedUserSummary | null {
-  try {
-    const raw = localStorage.getItem(USER_SUMMARY_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<CachedUserSummary>
-    if (typeof parsed.id !== 'string' || typeof parsed.name !== 'string') return null
-    return {
-      id: parsed.id,
-      name: parsed.name,
-      isAdmin: parsed.isAdmin === true,
-    }
-  } catch {
-    return null
-  }
-}
-
 export function userSummary(user: Pick<User, 'Id' | 'Name' | 'Policy'>): CachedUserSummary {
   return { id: user.Id, name: user.Name, isAdmin: user.Policy?.IsAdministrator === true }
 }
 
-function writeCachedUserSummary(user: Pick<User, 'Id' | 'Name' | 'Policy'>) {
-  try {
-    const summary = userSummary(user)
-    localStorage.setItem(USER_SUMMARY_KEY, JSON.stringify(summary))
-  } catch {
-    // Ignore storage quota errors.
-  }
+export function imageUrl(path: string): string {
+  if (!/^\/(Items|Users|Images)\//.test(path)) throw new Error('图片必须使用站内地址')
+  if (!checkIdentity() || !identity) return path
+  const [base, query] = path.split('?')
+  const params = new URLSearchParams(query)
+  params.set('api_key', identity.token)
+  return `${base}?${params}`
 }
 
-/// 给图片 URL 附加 api_key 参数（<img src> 不能带自定义 header）
-export function imageUrl(path: string): string {
-  const token = localStorage.getItem('token')
-  if (!token) return path
-  const sep = path.includes('?') ? '&' : '?'
-  return `${path}${sep}api_key=${encodeURIComponent(token)}`
+export function remoteImageUrl(url?: string | null) {
+  return url?.trim() ? imageUrl(`/Images/Remote${queryString({ ImageUrl: url })}`) : null
 }
 
 export interface PlaybackTrackPreferences {
@@ -711,12 +698,12 @@ export interface ItemCounts {
 
 function getOrCreateDeviceId(): string {
   const storageKey = 'linlang-admin-device-id'
-  let deviceId = localStorage.getItem(storageKey)
+  let deviceId = safeStorage.getItem(storageKey)
   if (!deviceId) {
     deviceId = typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID()
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
-    localStorage.setItem(storageKey, deviceId)
+    safeStorage.setItem(storageKey, deviceId)
   }
   return deviceId
 }
@@ -730,87 +717,50 @@ export interface AdminWsEvent {
 type AdminEventListener = (event: AdminWsEvent) => void
 
 const adminEventListeners = new Set<AdminEventListener>()
-let adminWs: WebSocket | null = null
-let adminWsReconnectTimer: number | undefined
+let adminWs: ReturnType<typeof watchSocket> | undefined
 let adminWsIdleCloseTimer: number | undefined
-let adminWsAttempts = 0
 
-function closeAdminEventsSocket() {
-  if (adminWsReconnectTimer !== undefined) {
-    window.clearTimeout(adminWsReconnectTimer)
-    adminWsReconnectTimer = undefined
-  }
-  if (adminWsIdleCloseTimer !== undefined) {
-    window.clearTimeout(adminWsIdleCloseTimer)
-    adminWsIdleCloseTimer = undefined
-  }
-  if (adminWs) {
-    const ws = adminWs
-    adminWs = null
-    closeSocket(ws)
-  }
-  adminWsAttempts = 0
+function socketNotice(reason = '') {
+  window.dispatchEvent(new CustomEvent('linlang:socket', { detail: reason }))
 }
 
-function connectAdminEvents() {
-  if (adminWsIdleCloseTimer !== undefined) {
-    window.clearTimeout(adminWsIdleCloseTimer)
-    adminWsIdleCloseTimer = undefined
-  }
-  if (adminWs || adminEventListeners.size === 0) return
-  const token = localStorage.getItem('token')
-  if (!token) return
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  const deviceId = getOrCreateDeviceId()
-  const path = `/socket?api_key=${encodeURIComponent(token)}&deviceId=${encodeURIComponent(deviceId)}`
-  const ws = new WebSocket(`${protocol}//${window.location.host}${path}`)
-  adminWs = ws
-  ws.onopen = () => {
-    const wasReconnect = adminWsAttempts > 0
-    adminWsAttempts = 0
-    if (adminWs !== ws || adminEventListeners.size === 0) {
-      ws.close()
-      return
-    }
-    if (wasReconnect) {
-      const reconnectEvent: AdminWsEvent = { MessageType: 'AdminEventsReconnected' }
-      adminEventListeners.forEach(listener => listener(reconnectEvent))
-    }
-  }
-  ws.onmessage = event => {
-    try {
-      const parsed = JSON.parse(String(event.data)) as AdminWsEvent
-      if (!parsed || typeof parsed.MessageType !== 'string') return
-      adminEventListeners.forEach(listener => listener(parsed))
-    } catch {
-      // Ignore malformed messages without tearing down the shared socket.
-    }
-  }
-  ws.onerror = () => {
-    if (ws.readyState === WebSocket.OPEN) ws.close()
-  }
-  ws.onclose = () => {
-    if (adminWs === ws) adminWs = null
-    if (adminEventListeners.size === 0 || !localStorage.getItem('token')) return
-    adminWsAttempts += 1
-    const delay = Math.min(1000 * 2 ** adminWsAttempts, 10000)
-    adminWsReconnectTimer = window.setTimeout(() => {
-      adminWsReconnectTimer = undefined
-      connectAdminEvents()
-    }, delay)
-  }
+function closeAdminEventsSocket() {
+  if (adminWsIdleCloseTimer !== undefined) window.clearTimeout(adminWsIdleCloseTimer)
+  adminWsIdleCloseTimer = undefined
+  adminWs?.stop()
+  adminWs = undefined
+}
+
+export function retryAdminEvents() {
+  adminWs?.retry()
 }
 
 export function subscribeAdminEvents(listener: AdminEventListener): () => void {
   adminEventListeners.add(listener)
-  connectAdminEvents()
+  window.clearTimeout(adminWsIdleCloseTimer)
+  adminWsIdleCloseTimer = undefined
+  if (!adminWs && checkIdentity() && identity?.token) {
+    adminWs = watchSocket({
+      url: () => socketUrl('/socket', { deviceId: getOrCreateDeviceId() }),
+      probe: () => api.getUser(currentUserId()),
+      state: (status, reason) => socketNotice(status === 'paused' ? reason : ''),
+      opened: reconnect => {
+        if (reconnect) adminEventListeners.forEach(fn => fn({ MessageType: 'AdminEventsReconnected' }))
+      },
+      message: data => {
+        let event: AdminWsEvent
+        try { event = JSON.parse(data) } catch { return }
+        if (typeof event?.MessageType === 'string') adminEventListeners.forEach(fn => fn(event))
+      },
+    })
+  }
   return () => {
     adminEventListeners.delete(listener)
-    if (adminEventListeners.size === 0 && adminWsIdleCloseTimer === undefined) {
+    if (!adminEventListeners.size) {
       adminWsIdleCloseTimer = window.setTimeout(() => {
-        adminWsIdleCloseTimer = undefined
-        if (adminEventListeners.size === 0) {
+        if (!adminEventListeners.size) {
           closeAdminEventsSocket()
+          socketNotice()
         }
       }, 300)
     }
@@ -818,83 +768,142 @@ export function subscribeAdminEvents(listener: AdminEventListener): () => void {
 }
 
 let authGeneration = 0
-let authToken: string | null = null
+let identity: Identity | null | undefined
+let persisted: string
+let detached = false
+let summary: CachedUserSummary | null = null
 
-function currentAuthGeneration() {
-  const token = localStorage.getItem('token')
-  if (token !== authToken) {
-    authGeneration++
-    authToken = token
-  }
-  return authGeneration
+function resetSession() {
+  authGeneration++
+  closeAdminEventsSocket()
+  adminEventListeners.clear()
+  clearViewCache()
+  summary = null
+  identity = null
 }
 
-function getAuthHeader(token: string | null): string {
+function checkIdentity() {
+  if (detached) return false
+  const stored = readIdentity()
+  if (identity === undefined) {
+    identity = stored
+    persisted = JSON.stringify(stored)
+  } else if (persisted !== JSON.stringify(stored)) {
+    // Never adopt new credentials while an old component or continuation
+    // could still issue a write. Only a fresh document can use the new login.
+    detached = true
+    resetSession()
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('linlang:session-ended'))
+      window.location.replace('/web/')
+    }
+    return false
+  }
+  return true
+}
+
+export function watchIdentity() {
+  checkIdentity()
+  window.addEventListener('storage', event => {
+    if (event.key === null || identityKeys.includes(event.key)) checkIdentity()
+  })
+  window.addEventListener('pageshow', checkIdentity)
+  document.addEventListener('visibilitychange', checkIdentity)
+}
+
+function assertCurrent(generation = authGeneration) {
+  if (!checkIdentity() || generation !== authGeneration) throw new DOMException('登录身份已变更', 'AbortError')
+}
+
+// Bind multi-request actions to the initiating login, including same-user logins.
+export function captureSession() {
+  assertCurrent()
+  const generation = authGeneration
+  return () => checkIdentity() && generation === authGeneration
+}
+
+function changeIdentity(next: Identity | null) {
+  resetSession()
+  storeIdentity(next)
+  identity = next
+  const stored = readIdentity()
+  // A blocked write leaves the new session in memory only. Never pin some
+  // other tab's concurrent login as this document's storage snapshot.
+  persisted = JSON.stringify(stored ? next : null)
+  assertCurrent()
+}
+
+function socketUrl(path: string, params: Record<string, string> = {}) {
+  assertCurrent()
+  if (!identity) throw new Error('请重新登录')
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}${path}${queryString({ api_key: identity.token, ...params })}`
+}
+
+export function logSocketUrl(name: string) {
+  return socketUrl(`/System/Logs/${encodePathSegment(name)}/Stream`)
+}
+
+function getAuthHeader(token?: string): string {
   const deviceId = getOrCreateDeviceId()
   const base = `MediaBrowser Client="Linlang Admin", Device="Browser", DeviceId="${deviceId}", Version="1.0"`
   return token ? `${base}, Token="${token}"` : base
 }
 
-function clearStoredAuth() {
-  closeAdminEventsSocket()
-  clearViewCache()
-  authGeneration++
-  authToken = null
-  localStorage.removeItem('token')
-  localStorage.removeItem('userId')
-  localStorage.removeItem('serverId')
-  localStorage.removeItem(USER_SUMMARY_KEY)
-}
+export { ApiError }
 
-export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message)
-    this.name = 'ApiError'
-  }
-}
-
-async function responseError(res: Response): Promise<ApiError> {
-  const text = await res.text().catch(() => '')
-  if (text) {
-    try {
-      const body = JSON.parse(text) as Record<string, unknown>
-      const message = body.message ?? body.Message ?? body.error ?? body.Error
-      if (typeof message === 'string' && message.trim()) return new ApiError(res.status, message)
-    } catch {
-      return new ApiError(res.status, text)
-    }
-  }
-  return new ApiError(res.status, res.statusText || `HTTP ${res.status}`)
-}
-
-function handleUnauthorized(res: Response, path: string) {
-  if (res.status !== 401 || path === '/Users/AuthenticateByName' || !localStorage.getItem('token')) return
-  clearStoredAuth()
-  if (window.location.pathname !== '/web/login') window.location.assign('/web/login')
-}
-
-async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const generation = currentAuthGeneration()
+async function authenticatedFetch(path: string, init: RequestInit = {}) {
+  assertCurrent()
+  const generation = authGeneration
   const headers = new Headers(init.headers)
-  headers.set('X-Emby-Authorization', getAuthHeader(authToken))
-  const res = await fetch(`${BASE}${path}`, { ...init, headers })
-  if (!res.ok) {
-    if (generation === currentAuthGeneration()) handleUnauthorized(res, path)
-    throw await responseError(res)
+  headers.set('X-Emby-Authorization', getAuthHeader(identity?.token))
+  let res: Response
+  try {
+    res = await fetch(`${BASE}${path}`, { ...init, headers })
+  } catch (error) {
+    assertCurrent(generation)
+    if (error instanceof TypeError && !init.signal?.aborted) throw new NetworkError(error.message)
+    throw error
   }
-  return res
+  assertCurrent(generation)
+  if (!res.ok) {
+    const error = await responseError(res)
+    assertCurrent(generation)
+    if (identity && path !== '/Users/AuthenticateByName') {
+      if (invalidSession(path, error)) {
+        changeIdentity(null)
+        if (window.location.pathname !== '/web/login') window.location.assign('/web/login')
+      } else if (res.status === 403) {
+        clearViewCache()
+        summary = null
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('linlang:forbidden', {
+          detail: { message: error.message, profile: path === `/Users/${encodePathSegment(identity.userId)}` },
+        }))
+      }
+    }
+    throw error
+  }
+  return { res, generation }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function readBody<T>(body: Promise<T>, generation = authGeneration): Promise<T> {
+  const result = await body
+  assertCurrent(generation)
+  return result
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
-  const res = await authenticatedFetch(path, {
+  const { res, generation } = await authenticatedFetch(path, {
     method,
+    signal,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  assertCurrent(generation)
   if (res.status === 204) return undefined as T
-  const text = await res.text()
+  const text = await readBody(res.text(), generation)
   if (!text) return undefined as T
   try {
     return JSON.parse(text) as T
@@ -922,7 +931,7 @@ function queryString(params: Record<string, string | number | boolean | undefine
 }
 
 function currentUserId(): string {
-  return localStorage.getItem('userId') || ''
+  return checkIdentity() ? identity?.userId ?? '' : ''
 }
 
 async function requestBytes(method: string, path: string, body: BodyInit, contentType: string): Promise<void> {
@@ -932,41 +941,41 @@ async function requestBytes(method: string, path: string, body: BodyInit, conten
 export const api = {
   // 认证
   async login(username: string, password: string) {
+    const generation = authGeneration
     const result = await request<{ AccessToken: string; User: User; ServerId: string }>(
       'POST', '/Users/AuthenticateByName', { Username: username, Pw: password }
     )
-    clearViewCache()
-    authGeneration++
-    authToken = result.AccessToken
-    localStorage.setItem('token', result.AccessToken)
-    localStorage.setItem('userId', result.User.Id)
-    localStorage.setItem('serverId', result.ServerId)
-    writeCachedUserSummary(result.User)
+    assertCurrent(generation)
+    if (typeof result.AccessToken !== 'string' || !result.AccessToken || !result.User?.Id
+      || typeof result.ServerId !== 'string') throw new Error('登录响应缺少身份信息')
+    encodePathSegment(result.User.Id)
+    changeIdentity({
+      token: result.AccessToken, userId: result.User.Id, serverId: result.ServerId,
+      epoch: `${Date.now()}-${Math.random()}`,
+    })
+    summary = userSummary(result.User)
     return result
   },
 
   async logout() {
-    const generation = currentAuthGeneration()
+    const generation = authGeneration
     try {
       await request('POST', '/Sessions/Logout')
+    } catch (error) {
+      if (generation === authGeneration) throw error
     } finally {
-      if (generation === currentAuthGeneration()) clearStoredAuth()
+      if (checkIdentity() && generation === authGeneration) changeIdentity(null)
     }
   },
 
   isLoggedIn() {
-    return !!localStorage.getItem('token')
+    return checkIdentity() && !!identity
   },
 
-  getCurrentUserId() {
-    return currentUserId()
-  },
+  getCurrentUserId: currentUserId,
 
   getCachedUserSummary(): CachedUserSummary | null {
-    const userId = currentUserId()
-    const summary = readCachedUserSummary()
-    if (!summary || !userId || summary.id !== userId) return null
-    return summary
+    return summary?.id === currentUserId() ? summary : null
   },
 
   getInitialSetupStatus: noBody<InitialSetupStatus>('GET', '/Setup/Status'),
@@ -985,10 +994,12 @@ export const api = {
   },
 
   async getUser(id: string): Promise<User> {
-    const generation = currentAuthGeneration()
-    const user = await request<User>('GET', `/Users/${id}`)
-    if (id === currentUserId() && generation === currentAuthGeneration()) {
-      writeCachedUserSummary(user)
+    const generation = authGeneration
+    const user = await request<User>('GET', `/Users/${encodePathSegment(id)}`)
+    assertCurrent(generation)
+    if (id === currentUserId()) {
+      if (user.Id !== id) throw new Error('账户信息与当前身份不匹配')
+      summary = userSummary(user)
     }
     return user
   },
@@ -1001,27 +1012,27 @@ export const api = {
   },
 
   async deleteUser(id: string) {
-    return request('DELETE', `/Users/${id}`)
+    return request('DELETE', `/Users/${encodePathSegment(id)}`)
   },
 
   async updateUserPolicy(id: string, policy: Partial<UserPolicy>) {
-    return request('POST', `/Users/${id}/Policy`, policy)
+    return request('POST', `/Users/${encodePathSegment(id)}/Policy`, policy)
   },
 
   async updateUserConfiguration(id: string, configuration: Partial<UserConfiguration>) {
-    return request('POST', `/Users/${id}/Configuration/Partial`, configuration)
+    return request('POST', `/Users/${encodePathSegment(id)}/Configuration/Partial`, configuration)
   },
 
   async clearUserTrackSelections(userId: string, trackType: 'audio' | 'subtitle' | 'all' = 'all'): Promise<void> {
-    return request('DELETE', `/Users/${encodeURIComponent(userId)}/TrackSelections/${encodeURIComponent(trackType)}`)
+    return request('DELETE', `/Users/${encodePathSegment(userId)}/TrackSelections/${encodePathSegment(trackType)}`)
   },
 
   async getUserLibraryDisplayPreferences(id = currentUserId()): Promise<LibraryDisplayPreferences> {
-    return request('GET', `/Users/${id}/Views/DisplayPreferences`)
+    return request('GET', `/Users/${encodePathSegment(id)}/Views/DisplayPreferences`)
   },
 
   async updateUserLibraryDisplayPreferences(id: string, orderedViews: string[], displayOrder: string[]) {
-    return request('POST', `/Users/${id}/Views/DisplayPreferences`, {
+    return request('POST', `/Users/${encodePathSegment(id)}/Views/DisplayPreferences`, {
       OrderedViews: orderedViews,
       DisplayOrder: displayOrder,
     })
@@ -1030,17 +1041,22 @@ export const api = {
   getParentalRatings: noBody<ParentalRatingOption[]>('GET', '/Localization/ParentalRatings'),
 
   async updateUser(id: string, data: Partial<User>) {
-    return request('POST', `/Users/${id}`, data)
+    return request('POST', `/Users/${encodePathSegment(id)}`, data)
   },
 
   async changePassword(id: string, currentPw: string, newPw: string) {
-    return request('POST', `/Users/${id}/Password`, { CurrentPw: currentPw, NewPw: newPw })
+    return request('POST', `/Users/${encodePathSegment(id)}/Password`, { CurrentPw: currentPw, NewPw: newPw })
   },
 
   // 媒体库
   getLibraries: noBody<{ Items: Library[] }>('GET', '/Library/VirtualFolders/Query'),
 
-  async createLibrary(name: string, collectionType: string, paths: string[], libraryOptions?: Record<string, unknown>) {
+  getLibraryDefaults(collection: string, signal?: AbortSignal) {
+    return request<{ DefaultLibraryOptions: LibraryOptions }>('GET',
+      `/Libraries/AvailableOptions${queryString({ LibraryContentType: collection })}`, undefined, signal)
+  },
+
+  async createLibrary(name: string, collectionType: string, paths: string[], libraryOptions?: LibraryOptions) {
     return request('POST', '/Library/VirtualFolders', {
       Name: name, CollectionType: collectionType, Paths: paths,
       RefreshLibrary: true,
@@ -1049,15 +1065,18 @@ export const api = {
   },
 
   async deleteLibrary(id: string) {
-    return request('DELETE', `/Library/VirtualFolders?Id=${id}`)
+    return request('DELETE', `/Library/VirtualFolders${queryString({ Id: id })}`)
   },
 
   async renameLibrary(id: string, newName: string) {
     return request('POST', '/Library/VirtualFolders/Name', { Id: id, NewName: newName })
   },
 
-  async updateLibraryOptions(id: string, options: Record<string, unknown> | import('./types/library').LibraryOptions) {
-    return request('POST', '/Library/VirtualFolders/LibraryOptions', { Id: id, LibraryOptions: options })
+  async updateLibraryOptions(id: string, options: Record<string, unknown>, expected: Partial<LibraryOptions>) {
+    const { PathInfos, ...snapshot } = expected
+    return request('POST', '/Library/VirtualFolders/LibraryOptions', {
+      Id: id, LibraryOptions: options, ExpectedLibraryOptions: snapshot,
+    })
   },
 
   async addLibraryPath(id: string, pathInfo: MediaPathInfo, refreshLibrary = true): Promise<void> {
@@ -1097,15 +1116,15 @@ export const api = {
   createVirtualLibrary: postBody<UpsertVirtualLibraryRequest, VirtualLibrary>('/Linlang/VirtualLibraries'),
 
   async updateVirtualLibrary(id: string, payload: UpsertVirtualLibraryRequest): Promise<VirtualLibrary> {
-    return request('PUT', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}`, payload)
+    return request('PUT', `/Linlang/VirtualLibraries/${encodePathSegment(id)}`, payload)
   },
 
   async deleteVirtualLibrary(id: string): Promise<void> {
-    return request('DELETE', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}`)
+    return request('DELETE', `/Linlang/VirtualLibraries/${encodePathSegment(id)}`)
   },
 
   async syncSmartCollection(id: string): Promise<SmartCollectionSyncResponse> {
-    return request('POST', `/Linlang/VirtualLibraries/${encodeURIComponent(id)}/Sync`)
+    return request('POST', `/Linlang/VirtualLibraries/${encodePathSegment(id)}/Sync`)
   },
 
   previewVirtualLibrary: postBody<VirtualLibraryPreviewRequest, VirtualLibraryPreviewResponse>('/Linlang/VirtualLibraries/Preview'),
@@ -1118,18 +1137,18 @@ export const api = {
   createExternalList: postBody<CreateExternalListRequest, ExternalList>('/Linlang/ExternalLists'),
 
   async updateExternalList(id: string, payload: UpdateExternalListRequest): Promise<ExternalList> {
-    return request('PUT', `/Linlang/ExternalLists/${encodeURIComponent(id)}`, payload)
+    return request('PUT', `/Linlang/ExternalLists/${encodePathSegment(id)}`, payload)
   },
 
   async deleteExternalList(id: string, deleteTarget?: boolean): Promise<void> {
     return request(
       'DELETE',
-      `/Linlang/ExternalLists/${encodeURIComponent(id)}${queryString({ DeleteTarget: deleteTarget })}`,
+      `/Linlang/ExternalLists/${encodePathSegment(id)}${queryString({ DeleteTarget: deleteTarget })}`,
     )
   },
 
   async syncExternalList(id: string): Promise<ExternalListSyncResponse> {
-    return request('POST', `/Linlang/ExternalLists/${encodeURIComponent(id)}/Sync`)
+    return request('POST', `/Linlang/ExternalLists/${encodePathSegment(id)}/Sync`)
   },
 
   // 媒体库与合集封面生成器
@@ -1139,13 +1158,13 @@ export const api = {
     saveConfig: postBody<UpdateCoverGeneratorConfigRequest, CoverGeneratorConfigResponse>('/Linlang/CoverGenerator/Config'),
 
     async previewCover(payload: CoverPreviewRequest, signal?: AbortSignal): Promise<Blob> {
-      const res = await authenticatedFetch('/Linlang/CoverGenerator/Preview', {
+      const { res, generation } = await authenticatedFetch('/Linlang/CoverGenerator/Preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal,
       })
-      return res.blob()
+      return readBody(res.blob(), generation)
     },
 
     generateCover: postBody<CoverGenerateRequest, CoverGenerateResponse>('/Linlang/CoverGenerator/Generate'),
@@ -1155,50 +1174,50 @@ export const api = {
     async uploadFont(file: File): Promise<CoverFontInfoDto> {
       const form = new FormData()
       form.append('file', file, file.name)
-      const res = await authenticatedFetch('/Linlang/CoverGenerator/Fonts', {
+      const { res, generation } = await authenticatedFetch('/Linlang/CoverGenerator/Fonts', {
         method: 'POST',
         body: form,
       })
-      const data = (await res.json()) as CoverFontUploadResponse
+      const data = (await readBody(res.json(), generation)) as CoverFontUploadResponse
       return data.Font
     },
 
     async deleteFont(fontId: string): Promise<void> {
-      await request<void>('DELETE', `/Linlang/CoverGenerator/Fonts/${encodeURIComponent(fontId)}`)
+      await request<void>('DELETE', `/Linlang/CoverGenerator/Fonts/${encodePathSegment(fontId)}`)
     },
   },
 
-  async getItemImages(id: string): Promise<ImageEntry[]> {
-    return request('GET', `/Items/${id}/Images`)
+  async getItemImages(id: string, signal?: AbortSignal): Promise<ImageEntry[]> {
+    return request('GET', `/Items/${encodePathSegment(id)}/Images`, undefined, signal)
   },
 
   async uploadItemImage(id: string, imageType: string, file: File | Blob) {
-    return requestBytes('POST', `/Items/${id}/Images/${imageType}`, file, file.type || 'application/octet-stream')
+    return requestBytes('POST', `/Items/${encodePathSegment(id)}/Images/${encodePathSegment(imageType)}`, file, file.type || 'application/octet-stream')
   },
 
   async deleteItemImage(id: string, imageType: string, index?: number): Promise<void> {
-    const suffix = index === undefined ? '' : `/${index}`
-    return request('DELETE', `/Items/${id}/Images/${imageType}${suffix}`)
+    const suffix = index === undefined ? '' : `/${encodePathSegment(index)}`
+    return request('DELETE', `/Items/${encodePathSegment(id)}/Images/${encodePathSegment(imageType)}${suffix}`)
   },
 
-  getMetadataIssues(params: MetadataIssueQuery) {
-    return request<MetadataIssuePage>('GET', `/Linlang/Metadata/Issues${queryString(params)}`)
+  getMetadataIssues(params: MetadataIssueQuery, signal?: AbortSignal) {
+    return request<MetadataIssuePage>('GET', `/Linlang/Metadata/Issues${queryString(params)}`, undefined, signal)
   },
 
   retryFailedMetadata: postBody<MetadataRetryRequest, MetadataRetryResult>('/Linlang/Metadata/RetryFailed'),
 
   async updateItemMetadata(id: string, item: ItemMetadataUpdate): Promise<void> {
-    return request('POST', `/Items/${id}`, item)
+    return request('POST', `/Items/${encodePathSegment(id)}`, item)
   },
 
   async probeItemMediaInfo(id: string): Promise<void> {
-    return request('POST', `/Items/${id}/Refresh?ProbeOnly=true`)
+    return request('POST', `/Items/${encodePathSegment(id)}/Refresh${queryString({ ProbeOnly: true })}`)
   },
 
   // 刮削
   async refreshItemMetadata(id: string, replaceAll = false, recursive = false): Promise<void> {
     const mode = replaceAll ? 'FullRefresh' : 'Default'
-    return request('POST', `/Items/${id}/Refresh${queryString({
+    return request('POST', `/Items/${encodePathSegment(id)}/Refresh${queryString({
       Recursive: recursive,
       MetadataRefreshMode: mode,
       ImageRefreshMode: mode,
@@ -1213,17 +1232,18 @@ export const api = {
     year?: number,
     itemId?: string,
     searchProviderName?: string,
+    signal?: AbortSignal,
   ) {
     const endpoint = itemType === 'Series' ? '/Items/RemoteSearch/Series' : '/Items/RemoteSearch/Movie'
     return request<RemoteSearchResult[]>('POST', endpoint, {
       SearchInfo: { Name: name, Year: year, ItemId: itemId },
       SearchProviderName: searchProviderName || undefined,
       IncludeDisabledProviders: Boolean(searchProviderName),
-    })
+    }, signal)
   },
 
   async getIdentificationPreview(id: string) {
-    return request<IdentificationPreview>('GET', `/Items/${encodeURIComponent(id)}/MetadataEditor?Fields=Identification`)
+    return request<IdentificationPreview>('GET', `/Items/${encodePathSegment(id)}/MetadataEditor${queryString({ Fields: 'Identification' })}`)
   },
 
   async applySearchResult(
@@ -1231,19 +1251,19 @@ export const api = {
     providerIds: Record<string, string>,
     searchResultType?: 'Series',
   ): Promise<void> {
-    return request('POST', `/Items/RemoteSearch/Apply/${id}`, {
+    return request('POST', `/Items/RemoteSearch/Apply/${encodePathSegment(id)}`, {
       ProviderIds: providerIds,
       SearchResultType: searchResultType,
     })
   },
 
-  async getRemoteImages(id: string, imageType?: string) {
-    const params = imageType ? `?Type=${imageType}` : ''
-    return request<{ Images: RemoteImage[]; TotalRecordCount: number }>('GET', `/Items/${id}/RemoteImages${params}`)
+  async getRemoteImages(id: string, imageType?: string, signal?: AbortSignal) {
+    const params = queryString({ Type: imageType })
+    return request<{ Images: RemoteImage[]; TotalRecordCount: number }>('GET', `/Items/${encodePathSegment(id)}/RemoteImages${params}`, undefined, signal)
   },
 
   async downloadRemoteImage(id: string, url: string, imageType: string, providerName?: string): Promise<void> {
-    return request('POST', `/Items/${id}/RemoteImages/Download${queryString({
+    return request('POST', `/Items/${encodePathSegment(id)}/RemoteImages/Download${queryString({
       Wait: true,
       Type: imageType,
       ProviderName: providerName,
@@ -1251,34 +1271,34 @@ export const api = {
     })}`)
   },
 
-  async searchRemoteSubtitles(id: string, language: string): Promise<RemoteSubtitle[]> {
-    return request('GET', `/Items/${id}/RemoteSearch/Subtitles/${encodeURIComponent(language)}`)
+  async searchRemoteSubtitles(id: string, language: string, signal?: AbortSignal): Promise<RemoteSubtitle[]> {
+    return request('GET', `/Items/${encodePathSegment(id)}/RemoteSearch/Subtitles/${encodePathSegment(language)}`, undefined, signal)
   },
 
   async downloadRemoteSubtitle(id: string, subtitleId: string): Promise<void> {
-    return request('POST', `/Items/${id}/RemoteSearch/Subtitles/${encodeURIComponent(subtitleId)}`)
+    return request('POST', `/Items/${encodePathSegment(id)}/RemoteSearch/Subtitles/${encodePathSegment(subtitleId)}`)
   },
 
   async uploadSubtitle(id: string, file: File, language = 'und'): Promise<void> {
-    const bytes = new Uint8Array(await file.arrayBuffer())
+    const bytes = new Uint8Array(await readBody(file.arrayBuffer()))
     const payload = buildSubtitleUploadPayload(file.name, bytes, language)
-    return request('POST', `/Items/${id}/Subtitles`, payload)
+    return request('POST', `/Items/${encodePathSegment(id)}/Subtitles`, payload)
   },
 
   async deleteSubtitle(id: string, index: number): Promise<void> {
-    return request('DELETE', `/Items/${id}/Subtitles/${index}`)
+    return request('DELETE', `/Items/${encodePathSegment(id)}/Subtitles/${encodePathSegment(index)}`)
   },
 
   async setFavorite(id: string, favorite: boolean, userId = currentUserId()) {
-    return request(favorite ? 'POST' : 'DELETE', `/Users/${userId}/FavoriteItems/${id}`)
+    return request(favorite ? 'POST' : 'DELETE', `/Users/${encodePathSegment(userId)}/FavoriteItems/${encodePathSegment(id)}`)
   },
 
   async setPlayed(id: string, played: boolean, userId = currentUserId()) {
-    return request(played ? 'POST' : 'DELETE', `/Users/${userId}/PlayedItems/${id}`)
+    return request(played ? 'POST' : 'DELETE', `/Users/${encodePathSegment(userId)}/PlayedItems/${encodePathSegment(id)}`)
   },
 
   async addPlaylistItems(playlistId: string, itemIds: string[], userId = currentUserId()) {
-    return request('POST', `/Playlists/${playlistId}/Items${queryString({ Ids: itemIds.join(','), UserId: userId })}`)
+    return request('POST', `/Playlists/${encodePathSegment(playlistId)}/Items${queryString({ Ids: itemIds.join(','), UserId: userId })}`)
   },
 
   async getPlaylists(startIndex = 0, limit = 50): Promise<QueryResult<Playlist>> {
@@ -1289,7 +1309,7 @@ export const api = {
   },
 
   async getPlaylistItems(id: string, startIndex = 0, limit = 50): Promise<QueryResult<BaseItem>> {
-    return request('GET', `/Playlists/${id}/Items${queryString({ StartIndex: startIndex, Limit: limit })}`)
+    return request('GET', `/Playlists/${encodePathSegment(id)}/Items${queryString({ StartIndex: startIndex, Limit: limit })}`)
   },
 
   async createPlaylist(name: string, mediaType = 'Video') {
@@ -1301,11 +1321,11 @@ export const api = {
   },
 
   async deletePlaylist(id: string) {
-    return request('POST', `/Items/${id}/Delete`)
+    return request('POST', `/Items/${encodePathSegment(id)}/Delete`)
   },
 
   async removePlaylistItems(id: string, entryIds: string[]) {
-    return request('DELETE', `/Playlists/${id}/Items${queryString({ EntryIds: entryIds.join(',') })}`)
+    return request('DELETE', `/Playlists/${encodePathSegment(id)}/Items${queryString({ EntryIds: entryIds.join(',') })}`)
   },
 
   async createCollection(name: string, itemIds: string[], isLocked = false) {
@@ -1332,30 +1352,30 @@ export const api = {
   },
 
   async addCollectionItems(id: string, itemIds: string[]) {
-    return request('POST', `/Collections/${id}/Items${queryString({ Ids: itemIds.join(',') })}`)
+    return request('POST', `/Collections/${encodePathSegment(id)}/Items${queryString({ Ids: itemIds.join(',') })}`)
   },
 
   async removeCollectionItems(id: string, itemIds: string[]) {
-    return request('DELETE', `/Collections/${id}/Items${queryString({ Ids: itemIds.join(',') })}`)
+    return request('DELETE', `/Collections/${encodePathSegment(id)}/Items${queryString({ Ids: itemIds.join(',') })}`)
   },
 
   async deleteCollection(id: string) {
-    return request('DELETE', `/Items/${id}`)
+    return request('DELETE', `/Items/${encodePathSegment(id)}`)
   },
 
   // 会话
   getSessions: noBody<Session[]>('GET', '/Sessions'),
 
   async sendSessionCommand(id: string, name: string, commandArguments: Record<string, unknown> = {}) {
-    return request('POST', `/Sessions/${id}/Command`, { Name: name, Arguments: commandArguments })
+    return request('POST', `/Sessions/${encodePathSegment(id)}/Command`, { Name: name, Arguments: commandArguments })
   },
 
   async sendSessionPlayState(id: string, command: 'Pause' | 'Unpause' | 'Stop' | 'Seek', body: Record<string, unknown> = {}) {
-    return request('POST', `/Sessions/${id}/Playing/${command}`, body)
+    return request('POST', `/Sessions/${encodePathSegment(id)}/Playing/${encodePathSegment(command)}`, body)
   },
 
   async sendSessionMessage(id: string, header: string, text: string, timeoutMs = 5000) {
-    return request('POST', `/Sessions/${id}/Message${queryString({
+    return request('POST', `/Sessions/${encodePathSegment(id)}/Message${queryString({
       Header: header,
       Text: text,
       TimeoutMs: timeoutMs,
@@ -1365,41 +1385,47 @@ export const api = {
   // 计划任务
   getScheduledTasks: noBody<ScheduledTask[]>('GET', '/ScheduledTasks'),
 
-  getScheduledTask(id: string) {
-    return request<ScheduledTask>('GET', `/ScheduledTasks/${encodeURIComponent(id)}`)
+  async getScheduledTask(id: string) {
+    return request<ScheduledTask>('GET', `/ScheduledTasks/${encodePathSegment(id)}`)
   },
 
   async runTask(id: string) {
-    return request('POST', `/ScheduledTasks/Running/${id}`)
+    return request('POST', `/ScheduledTasks/Running/${encodePathSegment(id)}`)
   },
 
   async stopTask(id: string) {
-    return request('DELETE', `/ScheduledTasks/Running/${id}`)
+    return request('DELETE', `/ScheduledTasks/Running/${encodePathSegment(id)}`)
   },
 
   async updateTaskTriggers(id: string, triggers: NonNullable<ScheduledTask['Triggers']>) {
-    return request('POST', `/ScheduledTasks/${encodeURIComponent(id)}/Triggers`, triggers)
+    return request('POST', `/ScheduledTasks/${encodePathSegment(id)}/Triggers`, triggers)
   },
 
   // 日志
-  getLogs: noBody<QueryResult<LogFile>>('GET', '/System/Logs/Query'),
+  async getLogs(signal?: AbortSignal): Promise<QueryResult<LogFile> & { serverTime?: number }> {
+    const { res, generation } = await authenticatedFetch('/System/Logs/Query', { method: 'GET', signal })
+    const serverTime = Date.parse(res.headers.get('Date') ?? '')
+    const files = await readBody(res.json() as Promise<QueryResult<LogFile>>, generation)
+    return { ...files, serverTime: Number.isFinite(serverTime) ? serverTime : undefined }
+  },
 
-  async getLogLines(name: string, startIndex: number, limit: number): Promise<QueryResult<string>> {
-    return request('GET', `/System/Logs/${encodeURIComponent(name)}/Lines${queryString({
-      StartIndex: startIndex,
-      Limit: limit,
-    })}`)
+  async getLogLines(name: string, start: number, limit: number, signal?: AbortSignal): Promise<QueryResult<string>> {
+    return request('GET', `/System/Logs/${encodePathSegment(name)}/Lines${queryString({
+      StartIndex: start, Limit: limit,
+    })}`, undefined, signal)
   },
 
   // API Keys
-  getApiKeys: noBody<{ Items: ApiKey[] }>('GET', '/Auth/Keys'),
+  async getApiKeys(startIndex: number, limit: number): Promise<QueryResult<ApiKey>> {
+    return request('GET', `/Auth/Keys${queryString({ StartIndex: startIndex, Limit: limit })}`)
+  },
 
   async createApiKey(appName: string): Promise<void> {
-    return request('POST', `/Auth/Keys?app=${encodeURIComponent(appName)}`)
+    return request('POST', `/Auth/Keys${queryString({ app: appName })}`)
   },
 
   async deleteApiKey(key: string) {
-    return request('DELETE', `/Auth/Keys/${key}`)
+    return request('DELETE', `/Auth/Keys/${encodePathSegment(key)}`)
   },
 
   // 设备
@@ -1412,7 +1438,7 @@ export const api = {
   },
 
   async deleteDevice(id: string) {
-    return request('DELETE', `/Devices?Id=${encodeURIComponent(id)}`)
+    return request('DELETE', `/Devices${queryString({ Id: id })}`)
   },
 
   async getDeviceOptions(id: string): Promise<{ CustomName?: string }> {
@@ -1429,24 +1455,24 @@ export const api = {
 
   getItemCounts: noBody<ItemCounts>('GET', '/Items/Counts'),
 
-  async getItems(params: Record<string, string | number | boolean | undefined | null>): Promise<QueryResult<BaseItem>> {
-    return request('GET', `/Items${queryString(params)}`)
+  async getItems(params: Record<string, string | number | boolean | undefined | null>, signal?: AbortSignal): Promise<QueryResult<BaseItem>> {
+    return request('GET', `/Items${queryString(params)}`, undefined, signal)
   },
 
-  async getItem(id: string, fields?: string): Promise<BaseItem> {
-    return request('GET', `/Users/${currentUserId()}/Items/${id}${queryString({ Fields: fields })}`)
+  async getItem(id: string, fields?: string, signal?: AbortSignal): Promise<BaseItem> {
+    return request('GET', `/Users/${encodePathSegment(currentUserId())}/Items/${encodePathSegment(id)}${queryString({ Fields: fields })}`, undefined, signal)
   },
 
   async getUserViews(userId = currentUserId()): Promise<QueryResult<BaseItem>> {
-    return request('GET', `/Users/${userId}/Views`)
+    return request('GET', `/Users/${encodePathSegment(userId)}/Views`)
   },
 
   async getLatestItems(userId = currentUserId(), params: Record<string, string | number | boolean | undefined | null> = {}): Promise<BaseItem[]> {
-    return request('GET', `/Users/${userId}/Items/Latest${queryString(params)}`)
+    return request('GET', `/Users/${encodePathSegment(userId)}/Items/Latest${queryString(params)}`)
   },
 
   async getResumeItems(userId = currentUserId(), limit = 12, fields?: string): Promise<QueryResult<BaseItem>> {
-    return request('GET', `/Users/${userId}/Items/Resume${queryString({ Limit: limit, Fields: fields })}`)
+    return request('GET', `/Users/${encodePathSegment(userId)}/Items/Resume${queryString({ Limit: limit, Fields: fields })}`)
   },
 
   async getNextUp(userId = currentUserId(), limit = 12, fields?: string): Promise<QueryResult<BaseItem>> {
@@ -1460,16 +1486,16 @@ export const api = {
     const query = queryString({
       ParentId: seriesId, UserId: currentUserId(), StartIndex: startIndex, Limit: limit, EnableImages: false,
     })
-    return request('GET', `/Shows/${kind}${query}`)
+    return request('GET', `/Shows/${encodePathSegment(kind)}${query}`)
   },
 
   // 文件浏览器
   async getDirectoryContents(path: string): Promise<{ Name: string; Path: string; Type: 'Directory' | 'File' }[]> {
-    return request('GET', `/Environment/DirectoryContents?Path=${encodeURIComponent(path)}&IncludeFiles=false`)
+    return request('GET', `/Environment/DirectoryContents?${new URLSearchParams({ Path: path, IncludeFiles: 'false' })}`)
   },
 
   async getActivityLog(limit = 100): Promise<{ Items: ActivityEntry[]; TotalRecordCount: number }> {
-    return request('GET', `/System/ActivityLog/Entries?Limit=${limit}`)
+    return request('GET', `/System/ActivityLog/Entries${queryString({ Limit: limit })}`)
   },
 
   getLocalizationOptions: noBody<LocalizationOption[]>('GET', '/Localization/Options'),
@@ -1483,7 +1509,7 @@ export const api = {
 
   getEnhancements: noBody<EnhancementsPayload>('GET', '/Linlang/Enhancements'),
 
-  updateEnhancements: postBody<UpdateEnhancementsRequest, EnhancementsPayload>('/Linlang/Enhancements'),
+  updateEnhancements: postBody<EnhancementsPatch, EnhancementsPayload>('/Linlang/Enhancements'),
 
   rebuildSearchIndex: noBody<BackgroundTriggerResponse>('POST', '/Linlang/Enhancements/RebuildSearchIndex'),
 
@@ -1529,13 +1555,13 @@ export const api = {
   saveConfiguredNotification: postBody<UserNotificationInfo, UserNotificationInfo>('/Notifications/Services/Configured'),
 
   async deleteConfiguredNotification(id: string): Promise<void> {
-    return request('DELETE', `/Notifications/Services/Configured?Id=${encodeURIComponent(id)}`)
+    return request('DELETE', `/Notifications/Services/Configured${queryString({ Id: id })}`)
   },
 
   testWebhook: postBody<UserNotificationInfo, WebhookTestResult>('/Linlang/Webhooks/Test'),
 
   async getWebhookSample(enableMultipart: boolean): Promise<NotificationSampleInfo> {
-    return request('GET', `/Webhooks/Sample?EnableMultipartFormData=${enableMultipart ? 'true' : 'false'}`)
+    return request('GET', `/Webhooks/Sample${queryString({ EnableMultipartFormData: enableMultipart })}`)
   },
 
   getWebhookDeliveries: noBody<WebhookDeliveryRecord[]>('GET', '/Linlang/Webhooks/Deliveries'),
@@ -1543,26 +1569,26 @@ export const api = {
   clearWebhookDeliveries: noBody<void>('DELETE', '/Linlang/Webhooks/Deliveries'),
 
   async getScrobbleStatus(provider: ScrobbleProviderId): Promise<ScrobbleStatus> {
-    return request('GET', `/Linlang/Scrobble/${provider}/Status`)
+    return request('GET', `/Linlang/Scrobble/${encodePathSegment(provider)}/Status`)
   },
 
   async startScrobbleDeviceCode(provider: ScrobbleProviderId): Promise<ScrobbleDeviceCodeStart> {
-    return request('POST', `/Linlang/Scrobble/${provider}/DeviceCode`, {})
+    return request('POST', `/Linlang/Scrobble/${encodePathSegment(provider)}/DeviceCode`, {})
   },
 
   async pollScrobbleDeviceCode(provider: ScrobbleProviderId): Promise<ScrobbleDevicePollResult> {
-    return request('POST', `/Linlang/Scrobble/${provider}/DevicePoll`, {})
+    return request('POST', `/Linlang/Scrobble/${encodePathSegment(provider)}/DevicePoll`, {})
   },
 
   async disconnectScrobble(provider: ScrobbleProviderId): Promise<void> {
-    return request('POST', `/Linlang/Scrobble/${provider}/Disconnect`, {})
+    return request('POST', `/Linlang/Scrobble/${encodePathSegment(provider)}/Disconnect`, {})
   },
 
   async updateScrobbleOptions(
     provider: ScrobbleProviderId,
     payload: ScrobbleOptionsPayload,
   ): Promise<void> {
-    return request('POST', `/Linlang/Scrobble/${provider}/Options`, payload)
+    return request('POST', `/Linlang/Scrobble/${encodePathSegment(provider)}/Options`, payload)
   },
 
   async importScrobble(
@@ -1571,7 +1597,7 @@ export const api = {
   ): Promise<ScrobbleImportReport> {
     return request(
       'POST',
-      `/Linlang/Scrobble/${provider}/Sync/Import${queryString({
+      `/Linlang/Scrobble/${encodePathSegment(provider)}/Sync/Import${queryString({
         ForceFull: forceFull || undefined,
       } satisfies ScrobbleImportQuery)}`,
       {},
@@ -1579,15 +1605,15 @@ export const api = {
   },
 
   async exportScrobble(provider: ScrobbleProviderId): Promise<ScrobbleExportReport> {
-    return request('POST', `/Linlang/Scrobble/${provider}/Sync/Export`, {})
+    return request('POST', `/Linlang/Scrobble/${encodePathSegment(provider)}/Sync/Export`, {})
   },
 
   async getScrobbleLogs(provider: ScrobbleProviderId): Promise<ScrobbleLogEntry[]> {
-    return request('GET', `/Linlang/Scrobble/${provider}/Logs`)
+    return request('GET', `/Linlang/Scrobble/${encodePathSegment(provider)}/Logs`)
   },
 
   async clearScrobbleLogs(provider: ScrobbleProviderId): Promise<void> {
-    return request('DELETE', `/Linlang/Scrobble/${provider}/Logs`)
+    return request('DELETE', `/Linlang/Scrobble/${encodePathSegment(provider)}/Logs`)
   },
 
   // 播放统计
@@ -1600,7 +1626,7 @@ export const api = {
   },
 
   async deletePlaybackStatsHistoryItem(id: PlaybackHistoryEntry['Id']): Promise<void> {
-    return request('DELETE', `/Linlang/PlaybackStats/History/${id}`)
+    return request('DELETE', `/Linlang/PlaybackStats/History/${encodePathSegment(id)}`)
   },
 
   getPlaybackStatsSettings: noBody<PlaybackStatsSettings>('GET', '/Linlang/PlaybackStats/Settings'),
@@ -1629,11 +1655,11 @@ export const api = {
   getEmbyImportJobs: noBody<EmbyImportJob[]>('GET', '/Linlang/Import/Emby'),
 
   async cancelEmbyImportJob(id: EmbyImportJob['Id']): Promise<EmbyImportAccepted> {
-    return request('POST', `/Linlang/Import/Emby/${encodeURIComponent(id)}/Cancel`)
+    return request('POST', `/Linlang/Import/Emby/${encodePathSegment(id)}/Cancel`)
   },
 
   async deleteEmbyImportJob(id: EmbyImportJob['Id']): Promise<void> {
-    return request('DELETE', `/Linlang/Import/Emby/${encodeURIComponent(id)}`)
+    return request('DELETE', `/Linlang/Import/Emby/${encodePathSegment(id)}`)
   },
 
   getBackups: noBody<BackupListResponse>('GET', '/Linlang/Backups'),
@@ -1641,22 +1667,22 @@ export const api = {
   startBackup: noBody<BackupStatus>('POST', '/Linlang/Backups'),
 
   async uploadBackup(file: File): Promise<UploadedBackup> {
-    const res = await authenticatedFetch('/Linlang/Backups/Upload', {
+    const { res, generation } = await authenticatedFetch('/Linlang/Backups/Upload', {
       method: 'POST',
       headers: { 'Content-Type': 'application/gzip' },
       body: file,
     })
-    return res.json() as Promise<UploadedBackup>
+    return readBody(res.json(), generation) as Promise<UploadedBackup>
   },
 
   async restoreBackup(name: BackupFile['Name']): Promise<BackupStatus> {
-    return request('POST', `/Linlang/Backups/${encodeURIComponent(name)}/Restore`)
+    return request('POST', `/Linlang/Backups/${encodePathSegment(name)}/Restore`)
   },
 
   async downloadBackup(name: BackupFile['Name']): Promise<void> {
-    const path = `/Linlang/Backups/${encodeURIComponent(name)}`
-    const res = await authenticatedFetch(path)
-    const url = URL.createObjectURL(await res.blob())
+    const path = `/Linlang/Backups/${encodePathSegment(name)}`
+    const { res, generation } = await authenticatedFetch(path)
+    const url = URL.createObjectURL(await readBody(res.blob(), generation))
     const link = document.createElement('a')
     link.href = url
     link.download = name

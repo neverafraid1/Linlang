@@ -10,11 +10,13 @@ export function DialogContent({
   children,
   anchor = 'center',
   elevated = false,
+  closeDisabled = false,
 }: {
   className?: string
   children: ReactNode
   anchor?: 'center' | 'top'
   elevated?: boolean
+  closeDisabled?: boolean
 }) {
   return (
     <DialogPrimitive.Portal>
@@ -37,6 +39,7 @@ export function DialogContent({
       >
         {children}
         <DialogPrimitive.Close
+          disabled={closeDisabled}
           aria-label="关闭"
           className="absolute right-4 top-4 z-10 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-surface/80 text-ink-muted backdrop-blur-xs transition-colors hover:bg-subtle hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
         >

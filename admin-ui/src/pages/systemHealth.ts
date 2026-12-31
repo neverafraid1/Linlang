@@ -1,3 +1,4 @@
+import { isPathSegment } from '../lib/urls.js'
 import type { SystemHealthItem } from '../api'
 
 export function healthReport(items: SystemHealthItem[]) {
@@ -18,12 +19,12 @@ export function healthAction({ Kind, Id, Status }: SystemHealthItem) {
   if (Status !== 'Error') return null
   switch (Kind) {
     case 'Task':
-      if (Id) return { label: '查看任务', to: `/tasks?task=${encodeURIComponent(Id)}` }
+      if (Id && isPathSegment(Id)) return { label: '查看任务', to: `/tasks?${new URLSearchParams({ task: Id })}` }
       break
     case 'SmartCollection':
       // A malformed rule can prevent the rules list from loading. Its BoxSet
       // is still addressable by ID, independent of rule deserialization.
-      if (Id) return { label: '查看合集', to: `/media?item=${encodeURIComponent(Id)}` }
+      if (Id) return { label: '查看合集', to: `/media?${new URLSearchParams({ item: Id })}` }
       break
     case 'Mount':
       return { label: '管理媒体库', to: '/libraries' }

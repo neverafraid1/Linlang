@@ -153,7 +153,7 @@ export default function CollectionsPage() {
   )
   const rawCachedSplit = getCachedView<CachedCollectionsSplit>(COLLECTIONS_CACHE_KEY)
   const cachedSplit =
-    rawCachedSplit && user && rawCachedSplit.isAdmin === isAdmin
+    isAdmin && rawCachedSplit && user && rawCachedSplit.isAdmin
       ? rawCachedSplit
       : null
 
@@ -164,6 +164,9 @@ export default function CollectionsPage() {
     () => (isAdmin ? (cachedSplit?.unadoptedCollections ?? []) : []),
   )
   const [collectionPage, setCollectionPage] = useState(0)
+  const [browseTotal, setBrowseTotal] = useState(0)
+  const browsePage = isAdmin ? 0 : collectionPage
+  const collectionTotal = isAdmin ? autoCollections.length : browseTotal
   const [loading, setLoading] = useState(() => !cachedSplit)
   const [refreshing, setRefreshing] = useState(false)
   const [hasLoaded, setHasLoaded] = useState(() => Boolean(cachedSplit))
@@ -205,12 +208,16 @@ export default function CollectionsPage() {
     const seq = ++loadSeqRef.current
     if (manual) {
       setRefreshing(true)
-    } else if (!hasLoadedRef.current) {
+    } else if (!isAdmin || !hasLoadedRef.current) {
       setLoading(true)
     }
     setError('')
     try {
-      const allBoxSets = await collectAllPages(api.getCollections, FETCH_BATCH_SIZE)
+      const result = isAdmin ? null : await api.getCollections(browsePage * PAGE_SIZE, PAGE_SIZE)
+      if (!isAdmin && (!result || !Number.isSafeInteger(result.TotalRecordCount) || result.TotalRecordCount < 0)) {
+        throw new Error('合集分页响应无效')
+      }
+      const allBoxSets = result ? result.Items : await collectAllPages(api.getCollections, FETCH_BATCH_SIZE)
       if (seq !== loadSeqRef.current) return
 
       let nextAuto: BaseItem[] = []
@@ -225,13 +232,7 @@ export default function CollectionsPage() {
         nextUnadopted = []
         setCurationLookupLoaded(false)
         setCurationLookupFailed(false)
-        setCachedView<CachedCollectionsSplit>(COLLECTIONS_CACHE_KEY, {
-          isAdmin: false,
-          autoCollections: nextAuto,
-          unadoptedCollections: [],
-          managedCollectionIds: [],
-          curationLookupLoaded: false,
-        })
+        if (result) setBrowseTotal(result.TotalRecordCount)
       } else {
         const [virtualLibsSettled, externalListsSettled] = await Promise.allSettled([
           api.getVirtualLibraries(),
@@ -295,7 +296,7 @@ export default function CollectionsPage() {
       setHasLoaded(true)
 
       setCollectionPage(currentPage => {
-        const maxPage = Math.max(0, Math.ceil(nextAuto.length / PAGE_SIZE) - 1)
+        const maxPage = Math.max(0, Math.ceil((result?.TotalRecordCount ?? nextAuto.length) / PAGE_SIZE) - 1)
         return Math.min(currentPage, maxPage)
       })
 
@@ -314,7 +315,7 @@ export default function CollectionsPage() {
         setRefreshing(false)
       }
     }
-  }, [isAdmin, userLoading])
+  }, [isAdmin, userLoading, browsePage])
 
   useEffect(() => {
     void loadCollections(false)
@@ -324,8 +325,8 @@ export default function CollectionsPage() {
   }, [loadCollections])
 
   const pagedAutoCollections = useMemo(
-    () => autoCollections.slice(collectionPage * PAGE_SIZE, (collectionPage + 1) * PAGE_SIZE),
-    [autoCollections, collectionPage],
+    () => !isAdmin ? autoCollections : autoCollections.slice(collectionPage * PAGE_SIZE, (collectionPage + 1) * PAGE_SIZE),
+    [autoCollections, collectionPage, isAdmin],
   )
 
   async function remove(item: BaseItem) {
@@ -370,7 +371,7 @@ export default function CollectionsPage() {
     invalidateViewCache(['page:collections', 'page:media:', 'page:home', 'page:libraries'])
     toast.success('合集已创建')
     setCollectionPage(0)
-    void loadCollections(false)
+    if (!browsePage) void loadCollections(false)
     if (isAdmin) void reloadLibraries({ silent: true })
   }
 
@@ -390,7 +391,7 @@ export default function CollectionsPage() {
     <div>
       <PageHeader
         title="合集"
-        count={autoCollections.length}
+        count={collectionTotal}
         actions={
           <>
             <RefreshButton
@@ -547,7 +548,7 @@ export default function CollectionsPage() {
                             variant="secondary"
                             size="sm"
                             onClick={() =>
-                              navigate(`/smart-curation?adopt=${encodeURIComponent(col.Id)}&mode=rule`)
+                              navigate(`/smart-curation?${new URLSearchParams({ adopt: col.Id, mode: 'rule' })}`)
                             }
                           >
                             <Sparkles className="h-3.5 w-3.5" />
@@ -557,7 +558,7 @@ export default function CollectionsPage() {
                             variant="secondary"
                             size="sm"
                             onClick={() =>
-                              navigate(`/smart-curation?adopt=${encodeURIComponent(col.Id)}&mode=external_list`)
+                              navigate(`/smart-curation?${new URLSearchParams({ adopt: col.Id, mode: 'external_list' })}`)
                             }
                           >
                             <Globe className="h-3.5 w-3.5" />
@@ -648,9 +649,15 @@ export default function CollectionsPage() {
           </Card>
           <Pagination
             page={collectionPage}
-            totalPages={Math.ceil(autoCollections.length / PAGE_SIZE)}
+            totalPages={Math.ceil(collectionTotal / PAGE_SIZE)}
             disabled={isBusy}
-            onChange={setCollectionPage}
+            onChange={next => {
+              if (!isAdmin) {
+                if (selected) clearSelection(selected.Id)
+                setAutoCollections([])
+              }
+              setCollectionPage(next)
+            }}
           />
         </div>
 

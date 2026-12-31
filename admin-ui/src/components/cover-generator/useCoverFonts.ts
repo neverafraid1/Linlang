@@ -1,9 +1,11 @@
+import { invalidateCoverTargetCaches } from '../../lib/viewCache'
 import type { CoverGeneratorApiAdapter } from '../../api'
-import { useState, type RefObject, type Dispatch, type SetStateAction } from 'react'
+import { useRef, useState, type RefObject, type Dispatch, type SetStateAction } from 'react'
 import { validateFontFile, type CoverFontInfo, type CoverGeneratorConfigResponse } from '../../pages/coverGeneratorLogic'
 import { useFeedback } from '../Feedback'
 
 interface FontActions {
+  disabled: boolean
   apiAdapter: CoverGeneratorApiAdapter
   mountedRef: RefObject<boolean>
   setConfig: Dispatch<SetStateAction<CoverGeneratorConfigResponse | null>>
@@ -11,13 +13,16 @@ interface FontActions {
   onDeleted: (id: string, config: CoverGeneratorConfigResponse) => void
 }
 
-export function useCoverFonts({ apiAdapter, mountedRef, setConfig, onUploaded, onDeleted }: FontActions) {
+export function useCoverFonts({ disabled, apiAdapter, mountedRef, setConfig, onUploaded, onDeleted }: FontActions) {
   const { toast, confirm } = useFeedback()
   const [uploadingFont, setUploadingFont] = useState(false)
   const [deletingFontId, setDeletingFontId] = useState<string | null>(null)
+  const disabledRef = useRef(disabled)
+  disabledRef.current = disabled
   const [fontError, setFontError] = useState('')
 
   async function handleUploadFont(file: File) {
+    if (disabled || uploadingFont || deletingFontId !== null) return
     const validation = validateFontFile(file)
     if (!validation.ok) {
       setFontError(validation.error)
@@ -27,6 +32,7 @@ export function useCoverFonts({ apiAdapter, mountedRef, setConfig, onUploaded, o
     setUploadingFont(true)
     try {
       const uploaded = await apiAdapter.uploadFont(file)
+      invalidateCoverTargetCaches()
       if (!mountedRef.current) return
       setConfig(current =>
         current
@@ -49,18 +55,22 @@ export function useCoverFonts({ apiAdapter, mountedRef, setConfig, onUploaded, o
   }
 
   async function handleDeleteFont(font: CoverFontInfo) {
-    const ok = await confirm({
-      title: `删除自定义字体「${font.Name}」`,
-      description: '删除后，正在使用该字体的配置将自动回退到默认字体。',
-      confirmLabel: '删除字体',
-      danger: true,
-    })
-    if (!ok || !mountedRef.current) return
-
-    setFontError('')
+    if (disabled || uploadingFont || deletingFontId !== null) return
     setDeletingFontId(font.Id)
+    let deleted = false
     try {
+      const ok = await confirm({
+        title: `删除自定义字体「${font.Name}」`,
+        description: '删除后，正在使用该字体的配置将自动回退到默认字体。',
+        confirmLabel: '删除字体',
+        danger: true,
+      })
+      if (!ok || !mountedRef.current || disabledRef.current) return
+      setFontError('')
       await apiAdapter.deleteFont(font.Id)
+      deleted = true
+      invalidateCoverTargetCaches()
+      if (!mountedRef.current) return
       const refreshed = await apiAdapter.getConfig()
       if (!mountedRef.current) return
       setConfig(refreshed)
@@ -68,7 +78,10 @@ export function useCoverFonts({ apiAdapter, mountedRef, setConfig, onUploaded, o
       toast.success(`已删除自定义字体「${font.Name}」`)
     } catch (err) {
       if (!mountedRef.current) return
-      setFontError(err instanceof Error ? err.message : '删除字体失败')
+      if (deleted) {
+        setConfig(null)
+        toast.error('字体已删除，但配置刷新失败，请重新加载')
+      } else setFontError(err instanceof Error ? err.message : '删除字体失败')
     } finally {
       if (mountedRef.current) {
         setDeletingFontId(null)

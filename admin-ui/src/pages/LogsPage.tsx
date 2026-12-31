@@ -1,29 +1,15 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { ArrowDownToLine, RefreshCw } from 'lucide-react'
-import { api, type LogFile } from '../api'
+import { api, logSocketUrl, type LogFile } from '../api'
 import { Button } from '../components/ui/button'
 import { Badge, PageHeader } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { Switch } from '../components/ui/switch'
-import { closeSocket } from '../lib/closeSocket'
+import { watchSocket, type SocketStatus } from '../lib/socket'
+import { retryDelay, transient } from '../lib/httpError'
 import { formatBytes } from '../lib/format'
-import { getCachedView, setCachedView } from '../lib/viewCache'
 import { cn } from '../lib/utils'
-import { appendLiveLogLines, mergeBufferedLogLines, parseLogStreamMessage } from './logsLogic'
-
-const LOG_FILES_CACHE_KEY = 'page:logs:files'
-
-async function fetchLogList(): Promise<LogFile[]> {
-  const data = await api.getLogs()
-  return data.Items || []
-}
-
-async function fetchLogTail(name: string, limit: number): Promise<{ lines: string[]; total: number }> {
-  const summary = await api.getLogLines(name, 0, 0)
-  const startIndex = Math.max(0, summary.TotalRecordCount - limit)
-  const page = await api.getLogLines(name, startIndex, limit)
-  return { lines: page.Items || [], total: page.TotalRecordCount }
-}
+import { fetchLogTail, isActiveLogFile, logSelection, parseLogStreamMessage, utcDay } from './logsLogic'
 
 type LogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE'
 
@@ -54,140 +40,169 @@ function lineToneClass(line: string): string {
 }
 
 export default function LogsPage() {
-  const cachedFiles = getCachedView<LogFile[]>(LOG_FILES_CACHE_KEY)
-  const [logFiles, setLogFiles] = useState<LogFile[]>(() => cachedFiles || [])
-  const [selectedLog, setSelectedLog] = useState(() => cachedFiles?.[0]?.Name || '')
+  const [logFiles, setLogFiles] = useState<LogFile[]>([])
+  const [selectedLog, setSelectedLog] = useState('')
+  const [day, setDay] = useState(() => utcDay())
+  const serverOffset = useRef(0)
+  const [listError, setListError] = useState('')
+  const [streamError, setStreamError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const listRequest = useRef<AbortController | null>(null)
   const [lines, setLines] = useState<string[]>([])
   const [totalLines, setTotalLines] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [liveStream, setLiveStream] = useState(true)
   const [followBottom, setFollowBottom] = useState(true)
-  const [streamState, setStreamState] = useState<'paused' | 'connecting' | 'live' | 'reconnecting'>('paused')
+  const [streamState, setStreamState] = useState<SocketStatus>('paused')
   const [levelFilter, setLevelFilter] = useState<'' | LogLevel>('')
   const [lineCount, setLineCount] = useState(500)
   const containerRef = useRef<HTMLDivElement>(null)
-  const contentRequest = useRef(0)
-  const loadedLogRef = useRef('')
-  const tailLoadingRef = useRef(false)
-  const pendingWsLinesRef = useRef<string[]>([])
   const followBottomRef = useRef(followBottom)
   followBottomRef.current = followBottom
-  const lineCountRef = useRef(lineCount)
-  lineCountRef.current = lineCount
+  const active = !!selectedLog && isActiveLogFile(selectedLog, day)
 
-  useEffect(() => {
-    fetchLogList()
-      .then(files => {
-        setLogFiles(files)
-        setCachedView(LOG_FILES_CACHE_KEY, files)
-        setSelectedLog(current => (current && files.some(f => f.Name === current) ? current : files[0]?.Name || ''))
-        if (files.length === 0) setLoading(false)
-      })
-      .catch(e => {
-        setError(e instanceof Error ? e.message : '加载日志列表失败')
-        setLoading(false)
-      })
+  const pinnedLog = useRef<string | null>(null)
+  const directoryTimer = useRef<number | undefined>(undefined)
+  const refreshList = useCallback(async function readDirectory(attempt = 0) {
+    window.clearTimeout(directoryTimer.current)
+    listRequest.current?.abort()
+    if (document.hidden) return
+    const controller = new AbortController()
+    listRequest.current = controller
+    let recheck: number | undefined
+    try {
+      const { Items: files, serverTime } = await api.getLogs(controller.signal)
+      if (controller.signal.aborted) return
+      if (serverTime !== undefined) serverOffset.current = serverTime - Date.now()
+      const today = utcDay(Date.now() + serverOffset.current)
+      const selection = logSelection(files, today, pinnedLog.current)
+      if (selection.name !== pinnedLog.current) pinnedLog.current = null
+      setDay(today)
+      setListError('')
+      setLogFiles(files)
+      setSelectedLog(selection.name)
+      if (!files.length) setLoading(false)
+      // The first write to today's file may lag UTC midnight.
+      if (selection.waiting && attempt < 6) recheck = 2000 * 2 ** attempt
+    } catch (reason) {
+      if (controller.signal.aborted) return
+      setDay(utcDay(Date.now() + serverOffset.current))
+      setListError(reason instanceof Error ? reason.message : '日志列表加载失败')
+      setLoading(false)
+      if (transient(reason) && attempt < 4) recheck = retryDelay(attempt, reason)
+    }
+    const now = Date.now() + serverOffset.current
+    const midnight = 86_400_000 - now % 86_400_000
+    const retrySoon = recheck !== undefined && recheck < midnight
+    directoryTimer.current = window.setTimeout(
+      () => void readDirectory(retrySoon ? attempt + 1 : 0), retrySoon ? recheck : midnight,
+    )
   }, [])
 
-  const loadContent = useCallback(async () => {
-    if (!selectedLog) return
-    const request = ++contentRequest.current
-    const switchingLog = loadedLogRef.current !== selectedLog
-    tailLoadingRef.current = true
-    pendingWsLinesRef.current = []
-    if (switchingLog) {
-      setLoading(true)
-      setLines([])
-      setTotalLines(0)
-    }
-    try {
-      const result = await fetchLogTail(selectedLog, lineCount)
-      if (request === contentRequest.current) {
-        const merged = mergeBufferedLogLines(
-          result.lines,
-          result.total,
-          pendingWsLinesRef.current,
-          lineCountRef.current,
-        )
-        pendingWsLinesRef.current = []
-        tailLoadingRef.current = false
-        loadedLogRef.current = selectedLog
-        setLines(merged.lines)
-        setTotalLines(merged.total)
-        setError('')
-      }
-    } catch (e) {
-      if (request === contentRequest.current) {
-        pendingWsLinesRef.current = []
-        tailLoadingRef.current = false
-        setError(e instanceof Error ? e.message : '加载日志内容失败')
-      }
-    } finally {
-      if (request === contentRequest.current) setLoading(false)
-    }
-  }, [lineCount, selectedLog])
-
   useEffect(() => {
-    if (!selectedLog) return
-    void loadContent()
-  }, [lineCount, selectedLog, loadContent])
-
-  useEffect(() => {
-    if (!liveStream || !selectedLog) {
-      setStreamState('paused')
-      return
-    }
-    let socket: WebSocket | undefined
-    let reconnectTimer: number | undefined
-    let closed = false
-    let attempts = 0
-
-    const connect = () => {
-      const token = localStorage.getItem('token')
-      if (!token || closed) return
-      setStreamState(attempts === 0 ? 'connecting' : 'reconnecting')
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const path = `/System/Logs/${encodeURIComponent(selectedLog)}/Stream?api_key=${encodeURIComponent(token)}`
-      socket = new WebSocket(`${protocol}//${window.location.host}${path}`)
-      socket.onopen = () => {
-        if (closed) {
-          socket?.close()
-          return
-        }
-        attempts = 0
-        setStreamState('live')
-      }
-      socket.onmessage = event => {
-        if (typeof event.data !== 'string') return
-        const nextLines = parseLogStreamMessage(event.data)
-        if (nextLines.length === 0) return
-        if (tailLoadingRef.current) {
-          pendingWsLinesRef.current.push(...nextLines)
-          return
-        }
-        setLines(current => appendLiveLogLines(current, 0, nextLines, lineCountRef.current).lines)
-        setTotalLines(current => current + nextLines.length)
-        setError('')
-      }
-      socket.onerror = () => {
-        if (socket?.readyState === WebSocket.OPEN) socket.close()
-      }
-      socket.onclose = () => {
-        if (closed) return
-        attempts += 1
-        setStreamState('reconnecting')
-        reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** attempts, 10000))
-      }
-    }
-
-    connect()
+    const update = () => void refreshList()
+    update()
+    document.addEventListener('visibilitychange', update)
     return () => {
-      closed = true
-      if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
-      if (socket) closeSocket(socket)
+      window.clearTimeout(directoryTimer.current)
+      listRequest.current?.abort()
+      document.removeEventListener('visibilitychange', update)
     }
-  }, [liveStream, selectedLog])
+  }, [refreshList])
+
+  useEffect(() => {
+    setLines([])
+    setTotalLines(0)
+    setError('')
+    setLoading(!!selectedLog)
+  }, [selectedLog])
+
+  useEffect(() => {
+    setStreamError('')
+    if (!selectedLog) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let running = false
+    let pending = false
+    let stopped = false
+    let failures = 0
+    let previousTotal = 0
+    let timer: number | undefined
+    let periodic: number | undefined
+
+    // One trailing read regardless of burst size or lag notices. Never
+    // concatenate broadcast text with disk lines or count notices as data.
+    function schedule(delay: number) {
+      if (stopped || signal.aborted) return
+      pending = true
+      if (running || timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        void sync()
+      }, delay)
+    }
+
+    async function sync() {
+      if (stopped || signal.aborted || running) return
+      pending = false
+      running = true
+      let wait = 1000
+      try {
+        const snapshot = await fetchLogTail(
+          (start, limit) => api.getLogLines(selectedLog, start, limit, signal), lineCount, previousTotal,
+        )
+        if (signal.aborted) return
+        previousTotal = snapshot.total
+        setLines(snapshot.lines)
+        setTotalLines(snapshot.total)
+        setError('')
+        failures = 0
+      } catch (reason) {
+        if (signal.aborted) return
+        stopped = !transient(reason) || ++failures >= 4
+        pending = !stopped
+        if (stopped) {
+          stream?.stop()
+          window.clearInterval(periodic)
+          setStreamState('paused')
+        }
+        wait = retryDelay(failures, reason)
+        setError(`日志同步失败，内容可能有缺口：${reason instanceof Error ? reason.message : '读取失败'}${stopped ? '，请手动刷新' : ''}`)
+      } finally {
+        running = false
+        if (!signal.aborted) setLoading(false)
+        if (pending) schedule(wait)
+      }
+    }
+
+    const stream = active && liveStream ? watchSocket({
+      url: () => logSocketUrl(selectedLog),
+      probe: async () => {
+        const { Items } = await api.getLogs(signal)
+        if (!Items.some(file => file.Name === selectedLog)) throw new Error('日志文件已不存在')
+      },
+      state: (status, reason) => {
+        setStreamState(status)
+        setStreamError(reason ?? '')
+        window.clearInterval(periodic)
+        // Reconcile delayed flushes and quiet truncations even without a new broadcast.
+        if (status === 'live') periodic = window.setInterval(() => schedule(0), 30_000)
+      },
+      opened: () => schedule(0),
+      message: raw => {
+        if (isActiveLogFile(selectedLog, utcDay(Date.now() + serverOffset.current))
+          && parseLogStreamMessage(raw).length) schedule(1000)
+      },
+    }) : undefined
+    void sync()
+    return () => {
+      controller.abort()
+      stream?.stop()
+      window.clearTimeout(timer)
+      window.clearInterval(periodic)
+    }
+  }, [selectedLog, lineCount, liveStream, active, day, retry])
 
   useEffect(() => {
     if (followBottomRef.current && containerRef.current) {
@@ -208,7 +223,11 @@ export default function LogsPage() {
               <div className="w-56">
                 <Select
                   value={selectedLog}
-                  onValueChange={v => { setSelectedLog(v); setLevelFilter('') }}
+                  onValueChange={name => {
+                    pinnedLog.current = liveStream && isActiveLogFile(name, day) ? null : name
+                    setSelectedLog(name)
+                    setLevelFilter('')
+                  }}
                   options={logFiles.map(f => ({ value: f.Name, label: `${f.Name} (${formatBytes(f.Size)})` }))}
                 />
               </div>
@@ -235,8 +254,10 @@ export default function LogsPage() {
             </div>
             <label className="inline-flex h-9 items-center gap-2 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink-muted cursor-pointer">
               <Switch
-                checked={liveStream}
+                disabled={!active}
+                checked={active && liveStream}
                 onCheckedChange={checked => {
+                  pinnedLog.current = checked ? null : selectedLog
                   setLiveStream(checked)
                   if (checked) setFollowBottom(true)
                 }}
@@ -244,7 +265,7 @@ export default function LogsPage() {
               />
               <span>实时</span>
             </label>
-            <Button variant="secondary" size="icon" title="刷新" onClick={() => void loadContent()}>
+            <Button variant="secondary" size="icon" title="刷新" onClick={() => { void refreshList(); setRetry(n => n + 1) }}>
               <RefreshCw className="h-4 w-4" />
             </Button>
             {!followBottom && (
@@ -270,12 +291,19 @@ export default function LogsPage() {
         <span>
           {levelFilter ? `${displayed.length} / ${lines.length} 行` : `${displayed.length} 行`}（总计 {totalLines}）
         </span>
-        {liveStream && (
-          <Badge tone={streamState === 'live' ? 'success' : 'warning'}>
-            {streamState === 'live' ? '实时连接' : '连接中'}
+        {!active && selectedLog ? <Badge>历史日志</Badge> : liveStream && active && (
+          <Badge tone={streamState === 'live' && !error ? 'success' : 'warning'}>
+            {streamState === 'live' ? (error ? '同步异常' : '实时连接')
+              : streamState === 'paused' ? '连接已暂停' : streamState === 'waiting' ? '等待重连' : '连接中'}
           </Badge>
         )}
       </div>
+      {(listError || streamError || error) && (
+        <div className="mb-2 text-sm text-danger" role="alert">
+          {[listError, streamError, error].filter(Boolean).join('。')}
+          <Button size="sm" onClick={() => { void refreshList(); setRetry(n => n + 1) }}>重试</Button>
+        </div>
+      )}
 
       <div
         ref={containerRef}
@@ -290,8 +318,6 @@ export default function LogsPage() {
       >
         {loading ? (
           <div className="text-ink-faint">加载中...</div>
-        ) : error ? (
-          <div className="text-danger">{error}</div>
         ) : displayed.length === 0 ? (
           <div className="text-ink-faint">{levelFilter ? '无匹配日志' : '日志为空'}</div>
         ) : (

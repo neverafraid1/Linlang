@@ -45,8 +45,15 @@ export default function SearchPage() {
   const [total, setTotal] = useState(0)
   const [detailItem, setDetailItem] = useState<BaseItem | null>(null)
   const requestSequence = useRef(0)
+  const request = useRef<AbortController | null>(null)
+
+  useEffect(() => () => {
+    requestSequence.current++
+    request.current?.abort()
+  }, [])
 
   const resetSearch = useCallback(() => {
+    request.current?.abort()
     requestSequence.current++
     setLoading(false)
     setError('')
@@ -63,6 +70,9 @@ export default function SearchPage() {
   const search = useCallback(async (q: string, pageNumber = 0, nextType = 'all') => {
     const trimmed = q.trim()
     if (!trimmed) return
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
     const sequence = ++requestSequence.current
     setCommittedQuery(trimmed)
     setTypeFilter(nextType)
@@ -78,7 +88,7 @@ export default function SearchPage() {
         Limit: PAGE_SIZE,
         Fields: 'Overview,RunTimeTicks,OfficialRating,CommunityRating',
         IncludeItemTypes: nextType === 'all' ? DEFAULT_INCLUDE_TYPES : nextType,
-      })
+      }, controller.signal)
       if (sequence === requestSequence.current) {
         setResults(data.Items || [])
         setTotal(data.TotalRecordCount || 0)
@@ -118,7 +128,7 @@ export default function SearchPage() {
 
   function openResult(item: BaseItem) {
     if (item.Type === 'Series' || item.Type === 'Season') {
-      navigate(`/media?parent=${encodeURIComponent(item.Id)}`, {
+      navigate(`/media?${new URLSearchParams({ parent: item.Id })}`, {
         state: { parentPreview: item },
       })
       return
@@ -266,6 +276,7 @@ export default function SearchPage() {
 
       {detailItem && (
         <ItemDetailModal
+          key={detailItem.Id}
           itemId={detailItem.Id}
           initialItem={detailItem}
           onClose={() => setDetailItem(null)}

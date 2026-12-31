@@ -85,11 +85,13 @@ test('formatRuntime and formatDuration reject negative, zero, and non-finite tic
 })
 
 test('itemImageUrl URL-encodes item ID and image type segments safely', () => {
-  withMockLocalStorage({ token: 'tok+1/2' }, () => {
-    const url = itemImageUrl('item/id?a=1', 'Primary/Custom', { tag: 'v1', maxWidth: 320 })
+  withMockLocalStorage({ token: 'tok+1/2', userId: 'viewer' }, () => {
+    assert.throws(() => itemImageUrl('item/id', 'Primary'), /路径段/)
+    assert.throws(() => itemImageUrl('id', 'Primary/Custom'), /路径段/)
+    const url = itemImageUrl('item?id=1', 'Primary#Custom', { tag: 'v1', maxWidth: 320 })
     assert.equal(
       url,
-      '/Items/item%2Fid%3Fa%3D1/Images/Primary%2FCustom?tag=v1&maxWidth=320&api_key=tok%2B1%2F2',
+      '/Items/item%3Fid%3D1/Images/Primary%23Custom?tag=v1&maxWidth=320&api_key=tok%2B1%2F2',
     )
   })
 })

@@ -1,3 +1,4 @@
+import { invalidateCoverTargetCaches } from '../../lib/viewCache'
 import type { CoverGeneratorApiAdapter } from '../../api'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
@@ -16,6 +17,7 @@ import {
 import { formatDateTime, itemImageUrl } from '../../lib/format'
 import { cn } from '../../lib/utils'
 import {
+  saveCoverConfig,
   coverDefaults,
   coverDefaultsChanged,
   type CoverTemplateConfig,
@@ -143,7 +145,7 @@ export default function BatchCoverGeneratorModal({
   }
 
   const fontActions = useCoverFonts({
-    apiAdapter, mountedRef, setConfig,
+    apiAdapter, mountedRef, setConfig, disabled: savingDefaults || runningBatch,
     onUploaded: uploaded => updateDefaults(uploaded.IsLatinOnly ? { DefaultEnglishFont: uploaded.Id } : { DefaultFont: uploaded.Id }),
     onDeleted: (id, fresh) => setDefaults(current => current && ({
       ...current,
@@ -184,7 +186,7 @@ export default function BatchCoverGeneratorModal({
       normalizedColor = checked.value
     }
 
-    const updated = await apiAdapter.saveConfig({ ...defaults, DefaultBgColor: normalizedColor })
+    const updated = await saveCoverConfig(apiAdapter, { ...defaults, DefaultBgColor: normalizedColor })
     if (mountedRef.current) {
       applyLoadedConfig(updated, false)
     }
@@ -192,6 +194,7 @@ export default function BatchCoverGeneratorModal({
   }
 
   async function handleSaveDefaults() {
+    if (busy) return
     setSavingDefaults(true)
     setError('')
     try {
@@ -210,6 +213,8 @@ export default function BatchCoverGeneratorModal({
   }
 
   async function handleRunBatch() {
+    if (busy) return
+    let saved = false
     if (selectedKeys.length === 0) {
       setError('请至少选择一个媒体库或合集')
       return
@@ -220,12 +225,15 @@ export default function BatchCoverGeneratorModal({
     try {
       if (defaultsDirty) {
         const updated = await saveGlobalDefaults()
+        saved = true
+        if (!mountedRef.current) return
         onSaved?.(updated)
       }
       const result = await apiAdapter.generateBatch({
         TargetKeys: selectedKeys,
         Force: forceOverwriteManual,
       })
+      invalidateCoverTargetCaches()
       if (!mountedRef.current) return
       setBatchResult(result)
       const summary = formatBatchResultSummary(result)
@@ -236,13 +244,17 @@ export default function BatchCoverGeneratorModal({
       }
       onCompleted?.(result)
       // Reload config so thumbnails and status pills reflect the newly generated covers.
-      const fresh = await apiAdapter.getConfig().catch(() => null)
+      const fresh = await apiAdapter.getConfig().catch(() => {
+        if (mountedRef.current) setError('批量生成已完成，配置刷新失败，请重新加载')
+        return null
+      })
       if (fresh && mountedRef.current) {
         applyLoadedConfig(fresh, false)
       }
     } catch (err) {
       if (!mountedRef.current) return
-      setError(err instanceof Error ? err.message : '批量生成封面失败')
+      const reason = err instanceof Error ? err.message : '批量生成封面失败'
+      setError(saved ? '默认配置已保存，批量生成失败：' + reason : reason)
     } finally {
       if (mountedRef.current) {
         setRunningBatch(false)
@@ -250,7 +262,7 @@ export default function BatchCoverGeneratorModal({
     }
   }
 
-  const busy = savingDefaults || runningBatch
+  const busy = savingDefaults || runningBatch || fontActions.uploading || fontActions.deletingFontId !== null
 
   const targetGroups: Array<{
     id: string
@@ -265,7 +277,7 @@ export default function BatchCoverGeneratorModal({
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
-      <DialogContent className="w-[min(980px,calc(100vw-32px))] h-[min(780px,90vh)] p-0 flex flex-col overflow-hidden">
+      <DialogContent closeDisabled={busy} className="w-[min(980px,calc(100vw-32px))] h-[min(780px,90vh)] p-0 flex flex-col overflow-hidden">
         <div className="px-6 pt-5 pb-4 border-b border-line shrink-0 flex items-center justify-between gap-3 pr-14">
           <DialogHeader className="mb-0 pr-0">
             <DialogTitle className="flex items-center gap-2">

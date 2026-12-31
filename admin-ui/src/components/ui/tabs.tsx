@@ -15,16 +15,19 @@ export function TabsList({ className, children }: { className?: string; children
 }
 
 export function TabsTrigger({
+  disabled,
   value,
   className,
   children,
 }: {
+  disabled?: boolean
   value: string
   className?: string
   children: ReactNode
 }) {
   return (
     <TabsPrimitive.Trigger
+      disabled={disabled}
       value={value}
       className={cn(
         'relative inline-flex h-9 items-center gap-1.5 whitespace-nowrap px-3 text-[13px] font-medium text-ink-muted transition-colors',

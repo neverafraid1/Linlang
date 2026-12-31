@@ -1,12 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { api } from '../src/api.js'
+import { readIdentity } from '../src/lib/storage.js'
+import { mapSettledWithConcurrency } from '../src/concurrency.js'
+import { api, captureSession } from '../src/api.js'
 
 test('delayed 401s, profile reads and logout completion cannot overwrite a new login', async () => {
   const originalFetch = globalThis.fetch
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
   const browser = Object.getOwnPropertyDescriptor(globalThis, 'window')
-  const values = new Map<string, string>([['token', 'same-token']])
+  const values = new Map<string, string>([['token', 'same-token'], ['userId', 'old']])
   const redirects: string[] = []
   const pending: Array<(response: Response) => void> = []
   try {
@@ -20,7 +22,13 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     })
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
-      value: { location: { pathname: '/web/', assign: (url: string) => redirects.push(url) } },
+      value: Object.assign(new EventTarget(), {
+        location: {
+          pathname: '/web/',
+          assign: (url: string) => redirects.push(url),
+          replace: (url: string) => redirects.push(url),
+        },
+      }),
     })
     globalThis.fetch = async path => {
       if (path === '/Users/AuthenticateByName') {
@@ -37,14 +45,32 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
       api.uploadItemImage('1', 'Primary', file),
       api.uploadBackup(file),
       api.downloadBackup('backup.gz'),
-    ].map(request => assert.rejects(request, /expired/))
+    ].map(request => assert.rejects(request, /登录身份已变更/))
+    const session = captureSession()
+    const writes: string[] = []
+    const batch = mapSettledWithConcurrency(['1', '2', '3', '4'], 2, id => {
+      writes.push(id)
+      return api.updateItemMetadata(id, { LockData: true })
+    }, session)
+    assert.deepEqual(writes, ['1', '2'])
     const logout = api.logout()
     await api.login('Alice', '')
-    for (const respond of pending.splice(0, 4)) respond(unauthorized())
+    let bodyReads = 0
+    for (const respond of pending.splice(0, 6)) {
+      const response = unauthorized()
+      response.text = async () => { bodyReads++; return 'stale error' }
+      respond(response)
+    }
+    const results = await batch
+    assert.deepEqual(writes, ['1', '2'])
+    assert.deepEqual(results.map(result => result.status), ['rejected', 'rejected'])
+    assert.equal(bodyReads, 0)
+    assert.equal(session(), false)
     pending.shift()!(new Response(null, { status: 204 }))
     await Promise.all([...stale, logout])
-    assert.equal(values.get('userId'), 'new')
-    assert.equal(values.get('token'), 'same-token')
+    assert.equal(readIdentity()?.userId, 'new')
+    assert.equal(readIdentity()?.token, 'same-token')
+    assert.equal(values.has('token'), false)
     assert.deepEqual(redirects, [])
 
     const oldProfile = api.getUser('new')
@@ -52,20 +78,32 @@ test('delayed 401s, profile reads and logout completion cannot overwrite a new l
     pending.shift()!(new Response(JSON.stringify({
       Id: 'new', Name: 'Old name', Policy: { IsAdministrator: true },
     })))
-    await oldProfile
+    await assert.rejects(oldProfile, /登录身份已变更/)
     assert.deepEqual(api.getCachedUserSummary(), { id: 'new', name: 'Alice', isAdmin: false })
-
-    const replaced = assert.rejects(api.getLibraries(), /expired/)
-    values.set('token', 'changed-in-another-tab')
-    pending.shift()!(unauthorized())
-    await replaced
-    assert.equal(values.get('token'), 'changed-in-another-tab')
 
     const current = assert.rejects(api.getLibraries(), /expired/)
     pending.shift()!(unauthorized())
     await current
-    assert.equal(values.has('token'), false)
+    assert.equal(readIdentity(), null)
     assert.deepEqual(redirects, ['/web/login'])
+    await api.login('Alice', '')
+
+    let finish!: (text: string) => void
+    let entered!: () => void
+    const parsing = new Promise<void>(resolve => { entered = resolve })
+    const delayed = new Response(null, { status: 403 })
+    delayed.text = () => new Promise<string>(resolve => { finish = resolve; entered() })
+    const replaced = assert.rejects(api.getLibraries(), /登录身份已变更/)
+    pending.shift()!(delayed)
+    await parsing
+    const next = { ...readIdentity(), userId: 'bob', token: 'new-token' }
+    values.set('linlang-auth', JSON.stringify(next))
+    finish(JSON.stringify({ message: 'User account is disabled.' }))
+    await replaced
+    assert.equal(readIdentity()?.userId, 'bob')
+    assert.deepEqual(redirects, ['/web/login', '/web/'])
+    await assert.rejects(api.deleteCollection('9'), /登录身份已变更/)
+    assert.equal(pending.length, 0)
   } finally {
     globalThis.fetch = originalFetch
     if (storage) Object.defineProperty(globalThis, 'localStorage', storage)

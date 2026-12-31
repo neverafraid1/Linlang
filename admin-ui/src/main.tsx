@@ -1,3 +1,5 @@
+import { watchIdentity } from './api'
+import { safeStorage } from './lib/storage'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { BrowserRouter } from 'react-router'
@@ -5,10 +7,13 @@ import App from './App'
 import { FeedbackProvider } from './components/Feedback'
 import './index.css'
 
-const savedTheme = localStorage.getItem('theme') || 'dark'
+const savedTheme = safeStorage.getItem('theme') || 'dark'
 document.documentElement.setAttribute('data-theme', savedTheme)
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
+const root = ReactDOM.createRoot(document.getElementById('root')!)
+window.addEventListener('linlang:session-ended', () => root.unmount(), { once: true })
+watchIdentity()
+root.render(
   <React.StrictMode>
     <BrowserRouter basename="/web">
       <FeedbackProvider>

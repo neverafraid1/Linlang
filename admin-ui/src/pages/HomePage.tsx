@@ -183,13 +183,13 @@ export default function HomePage() {
   const [detailItem, setDetailItem] = useState<BaseItem | null>(null)
 
   function openLibrary(view: BaseItem) {
-    navigate(`/media?library=${encodeURIComponent(view.Id)}&origin=home`)
+    navigate(`/media?${new URLSearchParams({ library: view.Id, origin: 'home' })}`)
   }
 
   const openItemDetail = useCallback(
     (item: BaseItem) => {
       if (item.Type === 'Series' || item.Type === 'Season' || item.Type === 'BoxSet') {
-        navigate(`/media?parent=${encodeURIComponent(item.Id)}&origin=home`, {
+        navigate(`/media?${new URLSearchParams({ parent: item.Id, origin: 'home' })}`, {
           state: { parentPreview: item },
         })
         return
@@ -312,6 +312,7 @@ export default function HomePage() {
 
       {detailItem && (
         <ItemDetailModal
+          key={detailItem.Id}
           itemId={detailItem.Id}
           initialItem={detailItem}
           onClose={() => setDetailItem(null)}

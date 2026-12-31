@@ -69,6 +69,7 @@ export default function PosterizarrPage() {
       if (seq !== saveSeqRef.current || busyRef.current === 'save') return
       const message = error instanceof Error && error.message ? error.message : '请求失败，请检查配置。'
       setPollError(message)
+      throw error
     }
   }, [])
 
@@ -89,7 +90,7 @@ export default function PosterizarrPage() {
 
   if (!live) {
     return pollError ? (
-      <AlertBanner tone="error">{`配置加载失败（${pollError}），正在重试…`}</AlertBanner>
+      <AlertBanner tone="error" action={<Button onClick={() => poller.refresh(true)}>重试</Button>}>{`配置加载失败（${pollError}）`}</AlertBanner>
     ) : (
       <LoadingState />
     )
@@ -135,10 +136,9 @@ export default function PosterizarrPage() {
         busyRef.current = undefined
         setLive(next)
         setForm(undefined)
-        setPollError('')
         setFeedback('配置已保存')
         toast.success('配置已保存')
-        poller.refresh()
+        poller.refresh(true)
       }
     } catch (error) {
       const message =
@@ -160,7 +160,7 @@ export default function PosterizarrPage() {
     <div>
       <PageHeader title="Posterizarr" />
       <div className="space-y-4">
-        {pollError && <AlertBanner tone="error">{`状态刷新失败：${pollError}`}</AlertBanner>}
+        {pollError && <AlertBanner tone="error" action={<Button onClick={() => poller.refresh(true)}>重试</Button>}>{`状态刷新失败：${pollError}`}</AlertBanner>}
         {actionError && <AlertBanner tone="error">{actionError}</AlertBanner>}
         {stale && <AlertBanner tone="error">配置已被其他管理员修改，请放弃草稿后重新填写。</AlertBanner>}
         <form onSubmit={event => { event.preventDefault(); void submit('save') }}>

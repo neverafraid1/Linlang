@@ -229,20 +229,34 @@ export default function WebhooksPage() {
   const [sampleData, setSampleData] = useState<NotificationSampleInfo | null>(null)
   const [sampleLoading, setSampleLoading] = useState(false)
 
-  const loadAll = useCallback(async () => {
+  const metaSeq = useRef(0)
+  const [metaError, setMetaError] = useState('')
+  const [metaReady, setMetaReady] = useState(false)
+  const loadMetadata = useCallback(async () => {
+    const seq = ++metaSeq.current
+    setMetaError('')
+    setMetaReady(false)
+    try {
+      const [types, userList] = await Promise.all([api.getNotificationTypes(), collectAllPages(api.getUsers, 200)])
+      if (seq !== metaSeq.current) return
+      setCategories(types)
+      setUsers(userList)
+      setMetaReady(true)
+    } catch (err) {
+      if (seq === metaSeq.current) setMetaError(err instanceof Error ? err.message : '无法加载通知类型和用户')
+    }
+  }, [])
+
+  const loadList = useCallback(async () => {
     const seq = ++loadSeqRef.current
     setError('')
     try {
-      const [configured, types, userList, deliveryList] = await Promise.all([
+      const [configured, deliveryList] = await Promise.all([
         api.getConfiguredNotifications(),
-        api.getNotificationTypes(),
-        collectAllPages(api.getUsers, 200),
         api.getWebhookDeliveries(),
       ])
       if (seq !== loadSeqRef.current) return
       setEntries(configured)
-      setCategories(types)
-      setUsers(userList)
       setDeliveries(deliveryList)
     } catch (err) {
       if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
@@ -252,9 +266,10 @@ export default function WebhooksPage() {
   }, [])
 
   useEffect(() => {
-    void loadAll()
-    return () => { loadSeqRef.current++ }
-  }, [loadAll])
+    void loadMetadata()
+    void loadList()
+    return () => { loadSeqRef.current++; metaSeq.current++ }
+  }, [loadList, loadMetadata])
 
   const allEventIds = useMemo(
     () => categories.flatMap(cat => cat.Events.map(ev => ev.Id)),
@@ -325,7 +340,7 @@ export default function WebhooksPage() {
       await api.saveConfiguredNotification(built.payload)
       if (generation === editorGeneration.current) closeEditor()
       toast.success(form.id ? 'Webhook 已更新' : 'Webhook 已添加')
-      await loadAll()
+      await loadList()
     } catch (err) {
       if (generation === editorGeneration.current) setFormError(err instanceof Error ? err.message : '保存失败')
     } finally {
@@ -347,7 +362,7 @@ export default function WebhooksPage() {
       await api.deleteConfiguredNotification(entry.Id)
       setEntries(current => current.filter(row => row.Id !== entry.Id))
       toast.success('已删除 Webhook')
-      await loadAll()
+      await loadList()
     } catch (err) {
       toast.exception(err, '删除失败')
     } finally {
@@ -363,7 +378,7 @@ export default function WebhooksPage() {
         Enabled: !entry.Enabled,
       })
       toast.success(entry.Enabled ? '已停用 Webhook' : '已启用 Webhook')
-      await loadAll()
+      await loadList()
     } catch (err) {
       toast.exception(err, '切换状态失败')
     } finally {
@@ -456,7 +471,8 @@ export default function WebhooksPage() {
       </AlertBanner>
     )
   }
-  if (loading || !librariesReady) return <LoadingState />
+  if (metaError) return <AlertBanner tone="error" action={<Button onClick={() => void loadMetadata()}>重试</Button>}>{metaError}</AlertBanner>
+  if (loading || !metaReady || !librariesReady) return <LoadingState />
 
   return (
     <div className="space-y-5">
@@ -465,6 +481,7 @@ export default function WebhooksPage() {
         count={entries.length}
         actions={
           <>
+            <Button variant="secondary" size="sm" onClick={() => { void loadMetadata(); void reloadLibraries() }}>刷新通知类型和用户</Button>
             <Button variant="secondary" size="sm" onClick={() => void openSamplePreview(true)}>
               <Code2 className="h-3.5 w-3.5" />
               示例 Payload
@@ -481,7 +498,7 @@ export default function WebhooksPage() {
         <AlertBanner
           tone="error"
           action={
-            <Button variant="secondary" size="sm" onClick={() => void loadAll()}>
+            <Button variant="secondary" size="sm" onClick={() => void loadList()}>
               重试
             </Button>
           }

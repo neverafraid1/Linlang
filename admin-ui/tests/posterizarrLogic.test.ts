@@ -41,7 +41,7 @@ test('Posterizarr and Bangumi are available but unchecked by default', () => {
       assert.equal(defaults.includes('Posterizarr'), false)
       assert.equal(defaults.includes('Bangumi'), false)
       const expected = kind === 'Episode'
-        ? [...defaults, 'Posterizarr']
+        ? [...defaults, 'Image Capture', 'Posterizarr']
         : [...defaults, 'Bangumi', 'Posterizarr']
       assert.deepEqual(AVAILABLE_IMAGE_FETCHERS[lib][kind], expected)
     }

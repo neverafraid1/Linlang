@@ -1,3 +1,4 @@
+import { encodePathSegment } from '../lib/urls'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ChevronDown, ChevronRight, Download, Pencil, Plus, RotateCcw, UserRound } from 'lucide-react'
@@ -25,7 +26,7 @@ import {
 import { useFeedback } from '../components/Feedback'
 import { Button, DeleteIconButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
-import { Field, Input } from '../components/ui/input'
+import { Field, Input, NumericInput } from '../components/ui/input'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, Pagination } from '../components/ui/primitives'
 import { Select } from '../components/ui/select'
 import { SwitchRow } from '../components/ui/switch'
@@ -65,7 +66,7 @@ function UserAvatar({
   )
   return (
     <SafeImage
-      src={user.Id && user.PrimaryImageTag ? imageUrl(`/Users/${user.Id}/Images/Primary?tag=${encodeURIComponent(user.PrimaryImageTag)}`) : null}
+      src={user.Id && user.PrimaryImageTag ? imageUrl(`/Users/${encodePathSegment(user.Id)}/Images/Primary?${new URLSearchParams({ tag: user.PrimaryImageTag })}`) : null}
       alt={name}
       fallback={fallback}
       style={{ width: size, height: size }}
@@ -110,14 +111,14 @@ function EditUserModal({
   useEffect(() => {
     let disposed = false
     void Promise.allSettled([
-      api.getDevices({ limit: 300 }),
+      collectAllPages((startIndex, limit) => api.getDevices({ startIndex, limit }), 200),
       api.getParentalRatings(),
       api.getServerConfiguration(),
     ]).then(
       ([devicesResult, ratingsResult, serverConfigResult]) => {
         if (disposed) return
         const failures: string[] = []
-        if (devicesResult.status === 'fulfilled') setDevices(devicesResult.value.Items)
+        if (devicesResult.status === 'fulfilled') setDevices(devicesResult.value)
         else failures.push('设备')
         if (ratingsResult.status === 'fulfilled') setParentalRatings(ratingsResult.value)
         else failures.push('分级')
@@ -638,12 +639,15 @@ function EditUserModal({
                     )}
                   </div>
                   <Field label="恢复播放回退（秒）">
-                    <Input
-                      type="number"
+                    <NumericInput
+                      fallback={0}
                       min={0}
                       max={300}
+                      onKeyDown={event => {
+                        if (event.key === 'Enter') event.currentTarget.blur()
+                      }}
                       value={configuration.ResumeRewindSeconds ?? 0}
-                      onChange={e => updateConfiguration('ResumeRewindSeconds', Number(e.target.value))}
+                      onValueChange={value => updateConfiguration('ResumeRewindSeconds', value)}
                     />
                   </Field>
                 </div>

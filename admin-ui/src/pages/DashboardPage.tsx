@@ -1,3 +1,4 @@
+import { retryDelay, transient } from '../lib/httpError'
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { Activity, Clock3, Film, ListVideo, Pause, Play, RefreshCw, Server, Tv } from 'lucide-react'
@@ -31,9 +32,7 @@ export default function DashboardPage() {
   const [refreshing, setRefreshing] = useState(!cached)
   const [scanning, setScanning] = useState(false)
   const pollerRef = useRef<ReturnType<typeof createSingleFlightPoller> | null>(null)
-  const [loadError, setLoadError] = useState('')
-  const [liveError, setLiveError] = useState('')
-  const error = [loadError, liveError].filter(Boolean).join('。')
+  const [error, setLoadError] = useState('')
 
   useEffect(() => {
     if (snapshot.info) setCachedView(DASHBOARD_CACHE_KEY, snapshot)
@@ -41,38 +40,39 @@ export default function DashboardPage() {
 
   useEffect(() => {
     let disposed = false
-    let nextFull = true
+    const errors = new Map<string, { failures: number; next: number }>()
+    const loaded = new Set<string>()
     const poller = createSingleFlightPoller(async manual => {
-      const full = manual || nextFull
-      const [sessionResult, taskResult, systemResult, countResult, logResult] = await Promise.allSettled([
-        api.getSessions(),
-        api.getScheduledTasks(),
-        full ? api.getSystemInfo() : null,
-        full ? api.getItemCounts() : null,
-        full ? api.getActivityLog(12) : null,
+      if (manual) {
+        errors.clear()
+        loaded.clear()
+      }
+      const patch: Partial<DashboardSnapshot> = {}
+      async function read<T>(name: string, fetchResource: () => Promise<T>, apply: (value: T) => void, live = false) {
+        const failure = errors.get(name)
+        if (failure && failure.next > Date.now()) return
+        if (!live && loaded.has(name)) return
+        try {
+          apply(await fetchResource())
+          errors.delete(name)
+          loaded.add(name)
+        } catch (reason) {
+          const failures = (failure?.failures ?? 0) + 1
+          const next = transient(reason) && failures < 4 ? Date.now() + retryDelay(failures, reason) : Infinity
+          errors.set(name, { failures, next })
+        }
+      }
+      await Promise.all([
+        read('会话', api.getSessions, value => { patch.sessions = value }, true),
+        read('计划任务', api.getScheduledTasks, value => { patch.tasks = value }, true),
+        read('服务器信息', api.getSystemInfo, value => { patch.info = value }),
+        read('媒体统计', api.getItemCounts, value => { patch.counts = value }),
+        read('活动记录', () => api.getActivityLog(12), value => { patch.activity = value.Items }),
       ])
       if (disposed) return
-
-      const patch: Partial<DashboardSnapshot> = {}
-      const failed: string[] = []
-      if (sessionResult.status === 'fulfilled') patch.sessions = sessionResult.value
-      else failed.push('会话')
-      if (taskResult.status === 'fulfilled') patch.tasks = taskResult.value
-      else failed.push('计划任务')
-      setLiveError(failed.length ? `${failed.join('、')}刷新失败，数据可能已过期` : '')
-
-      if (full) {
-        const unavailable: string[] = []
-        if (systemResult.status === 'fulfilled' && systemResult.value) patch.info = systemResult.value
-        else unavailable.push('服务器信息')
-        if (countResult.status === 'fulfilled' && countResult.value) patch.counts = countResult.value
-        else unavailable.push('媒体统计')
-        if (logResult.status === 'fulfilled' && logResult.value) patch.activity = logResult.value.Items
-        else unavailable.push('活动记录')
-        nextFull = unavailable.length > 0
-        setLoadError(unavailable.length ? `${unavailable.join('、')}加载失败` : '')
-        setRefreshing(false)
-      }
+      const failed = [...errors].map(([name, failure]) => failure.next === Infinity ? `${name}（已暂停）` : name)
+      setLoadError(failed.length ? `${failed.join('、')}加载失败，数据可能已过期` : '')
+      setRefreshing(false)
       setSnapshot(current => ({ ...current, ...patch }))
     }, 30_000)
     pollerRef.current = poller

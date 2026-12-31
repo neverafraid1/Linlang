@@ -1,3 +1,5 @@
+import { activationUrl } from '../lib/urls'
+import { retryDelay, transient } from '../lib/httpError'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
@@ -118,6 +120,10 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   const authSeqRef = useRef(0)
   const pollTimerRef = useRef<number | null>(null)
   const pollActiveRef = useRef(false)
+  const [pollState, setPollState] = useState<'polling' | 'paused' | 'expired' | 'ended'>('ended')
+  const [pollDelay, setPollDelay] = useState(0)
+  const resumePolling = useRef<() => void>(() => {})
+  const activate = deviceFlow && activationUrl(provider, deviceFlow.ActivateUrl, deviceFlow.UserCode)
 
   const stopPolling = useCallback(() => {
     pollActiveRef.current = false
@@ -180,18 +186,20 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   }, [provider, loadData, stopPolling])
 
   useEffect(() => {
-    if (!deviceFlow || deviceExpiresAt <= 0) return
+    if (!deviceFlow || deviceExpiresAt <= 0 || pollState === 'expired' || pollState === 'ended') return
     const tick = () => {
       const secs = Math.max(0, Math.ceil((deviceExpiresAt - Date.now()) / 1000))
       setRemainingSecs(secs)
       if (secs <= 0) {
+        window.clearInterval(id)
         stopPolling()
+        setPollState('expired')
       }
     }
-    tick()
     const id = window.setInterval(tick, 1000)
+    tick()
     return () => window.clearInterval(id)
-  }, [deviceFlow, deviceExpiresAt, stopPolling])
+  }, [deviceFlow, deviceExpiresAt, pollState, stopPolling])
 
   const isDirty = useMemo(() => {
     if (!status || !form) return false
@@ -203,7 +211,10 @@ export default function ScrobbleProviderPage({ provider }: Props) {
   const syncDisabled = optionsBusy || isDirty || !status?.Configured
 
   async function handleStartConnect() {
+    if (!status?.Configured) return
+    const initialBinding = status
     stopPolling()
+    setDeviceFlow(null)
     setStartingAuth(true)
     setError('')
     const scopeSeq = scopeSeqRef.current
@@ -212,45 +223,85 @@ export default function ScrobbleProviderPage({ provider }: Props) {
     try {
       const started = await api.startScrobbleDeviceCode(boundProvider)
       if (scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
+      if (!Number.isFinite(started.ExpiresIn) || started.ExpiresIn <= 0) throw new Error('设备码有效期无效')
       setDeviceFlow(started)
-      setDeviceExpiresAt(Date.now() + started.ExpiresIn * 1000)
+      const expires = Date.now() + started.ExpiresIn * 1000
+      setDeviceExpiresAt(expires)
       setRemainingSecs(started.ExpiresIn)
       setCopiedCode(false)
 
-      pollActiveRef.current = true
-      const schedulePoll = (delaySecs: number) => {
-        if (!pollActiveRef.current || scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
+      let failures = 0
+      let interval = Math.max(started.Interval || 5, 2)
+      const current = () => scopeSeq === scopeSeqRef.current && authSeq === authSeqRef.current
+      const schedule = (delay: number, reconcile = false) => {
+        if (!current()) return
+        if (Date.now() >= expires) {
+          stopPolling()
+          setRemainingSecs(0)
+          setPollState('expired')
+          return
+        }
+        pollActiveRef.current = true
+        setPollState('polling')
+        setPollDelay(delay)
         pollTimerRef.current = window.setTimeout(async () => {
-          if (!pollActiveRef.current || scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
+          if (!current() || !pollActiveRef.current || Date.now() >= expires) return
+          setPollDelay(0)
           try {
+            // A lost response may have already consumed the one-time device code.
+            if (reconcile) {
+              const latest = await api.getScrobbleStatus(boundProvider)
+              if (!current() || !pollActiveRef.current) return
+              // LastSyncAt also changes during normal sync. A reauthorization
+              // of the same account needs the device poll's explicit success.
+              const changedAccount = initialBinding.RemoteUsername && latest.RemoteUsername
+                && initialBinding.RemoteUsername !== latest.RemoteUsername
+              if (latest.Connected && (!initialBinding.Connected || changedAccount)) {
+                stopPolling()
+                setDeviceFlow(null)
+                await loadData(scopeSeq)
+                return
+              }
+              if (!latest.Configured) throw new Error('服务端未配置授权凭据')
+              if (Date.now() >= expires) return
+            }
             const res = await api.pollScrobbleDeviceCode(boundProvider)
-            if (!pollActiveRef.current || scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
+            if (!current()) return
             if (res.Status === 'authorized') {
               stopPolling()
               setDeviceFlow(null)
-              feedback.toast.success(
-                res.RemoteUsername
-                  ? `已成功连接 ${meta.title}（${res.RemoteUsername}）`
-                  : `已成功连接 ${meta.title}`,
-              )
+              feedback.toast.success(`已成功连接 ${meta.title}${res.RemoteUsername ? '（' + res.RemoteUsername + '）' : ''}`)
               await loadData(scopeSeq)
               return
             }
+            if (!pollActiveRef.current) return
             if (res.Status === 'pending') {
-              schedulePoll(Math.max(res.Interval || started.Interval || 5, 2))
+              failures = 0
+              interval = Math.max(res.Interval || interval, 2)
+              schedule(interval)
               return
             }
             stopPolling()
+            setPollState('ended')
             setDeviceFlow(null)
             feedback.toast.error(res.Error || '设备码授权未完成，请重试')
           } catch (err) {
-            if (!pollActiveRef.current || scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
+            if (!current() || !pollActiveRef.current) return
+            if (transient(err) && ++failures < 4) {
+              schedule(Math.max(interval, Math.ceil(retryDelay(failures, err) / 1000)), true)
+              return
+            }
             stopPolling()
+            setPollState('paused')
             feedback.toast.exception(err, '轮询授权状态失败')
           }
-        }, delaySecs * 1000)
+        }, Math.min(delay * 1000, expires - Date.now(), 2_147_483_647))
       }
-      schedulePoll(Math.max(started.Interval || 5, 2))
+      resumePolling.current = () => {
+        failures = 0
+        schedule(0, true)
+      }
+      schedule(interval)
     } catch (err) {
       if (scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
       feedback.toast.exception(err, '发起设备码授权失败')
@@ -584,8 +635,8 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 </h3>
                 <p className="mt-1 text-xs text-ink-muted">
                   {provider === 'ducklog'
-                    ? '点击下方「打开授权页」将自动预填配对码，登录并点击同意后本页面会自动完成连接。'
-                    : '点击下方「打开授权页」，输入以下配对码并同意授权，本页面会自动检测并完成连接。'}
+                    ? '点击下方「打开授权页」将自动预填配对码，请登录并点击同意。'
+                    : '点击下方「打开授权页」，输入以下配对码并同意授权。'}
                 </p>
               </div>
               <Badge tone="accent">
@@ -607,15 +658,15 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 </Button>
               </div>
 
-              <a
-                href={deviceFlow.ActivateUrl}
+              {!activate ? <span role="alert" className="text-danger">授权地址不可信，已禁止打开</span> : remainingSecs > 0 && <a
+                href={activate}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-accent px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-accent/90"
               >
                 打开授权页
                 <ExternalLink className="h-4 w-4" />
-              </a>
+              </a>}
 
               <Button variant="secondary" size="sm" onClick={handleCancelConnect}>
                 取消
@@ -623,7 +674,9 @@ export default function ScrobbleProviderPage({ provider }: Props) {
             </div>
 
             <p className="mt-3 text-[11px] text-ink-faint">
-              正在自动等待授权确认（每 {deviceFlow.Interval} 秒检测一次）…
+              {pollState === 'polling' && (pollDelay ? `自动检测中，本轮等待 ${pollDelay} 秒` : '正在核对授权状态…')}
+              {pollState === 'paused' && <>自动检测已暂停 <Button size="sm" onClick={() => resumePolling.current()}>重试</Button></>}
+              {pollState === 'expired' && <>配对码已过期 <Button size="sm" onClick={() => void handleStartConnect()}>重新获取</Button></>}
             </p>
           </div>
         )}

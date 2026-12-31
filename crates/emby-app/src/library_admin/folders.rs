@@ -669,9 +669,80 @@ pub async fn update_virtual_folder_path(state: &LibraryAdmin, body: Value) -> Ap
     .await
 }
 
+fn expected_library_options(body: &Value) -> AppResult<Option<Value>> {
+    let Some(raw) = body.get("ExpectedLibraryOptions") else {
+        return Ok(None);
+    };
+    let Some(map) = raw.as_object() else {
+        return Err(AppError::ValidationError(
+            "ExpectedLibraryOptions must be an object".into(),
+        ));
+    };
+    let mut snapshot = map.clone();
+    snapshot.remove("PathInfos");
+    Ok(Some(Value::Object(snapshot)))
+}
+
+fn exact_json_int(n: &serde_json::Number) -> Option<i128> {
+    n.as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from))
+}
+
+fn json_numbers_equal(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    if left == right {
+        return true;
+    }
+    match (exact_json_int(left), exact_json_int(right)) {
+        (Some(a), Some(b)) => a == b,
+        (Some(i), None) | (None, Some(i)) => {
+            const MAX_EXACT_F64_INT: i128 = 1_i128 << 53;
+            (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&i)
+                && left
+                    .as_f64()
+                    .zip(right.as_f64())
+                    .is_some_and(|(x, y)| x.is_finite() && y.is_finite() && x == y)
+        }
+        (None, None) => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(x, y)| x.is_finite() && y.is_finite() && x == y),
+    }
+}
+
+fn json_values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => json_numbers_equal(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| json_values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| json_values_equal(v, other)))
+        }
+        _ => false,
+    }
+}
+
+fn library_options_snapshot_matches(
+    locked: &emby_db::models::LibraryRow,
+    expected: &Value,
+) -> bool {
+    let mut current = virtual_folder_library_options(&locked.options, &locked.r#type, &[]);
+    if let Some(obj) = current.as_object_mut() {
+        obj.remove("PathInfos");
+    }
+    json_values_equal(&current, expected)
+}
+
 pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppResult<()> {
     let id_str = body_id_string(&body).ok_or(AppError::InvalidMediaId)?;
     let library_id = virtual_folder_id(&id_str)?;
+    let expected = expected_library_options(&body)?;
     let Some(options) = library_options(&body)? else {
         return if emby_db::repo::libraries::exists(&state.db, library_id).await? {
             Ok(())
@@ -680,6 +751,13 @@ pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppRes
         };
     };
     commit_locations(state, library_id, None, false, move |locked| {
+        if let Some(ref expected_snapshot) = expected
+            && !library_options_snapshot_matches(locked, expected_snapshot)
+        {
+            return Err(AppError::Conflict(
+                "媒体库设置已被其他操作修改，请刷新后重试".into(),
+            ));
+        }
         let persisted_options = updated_library_options(&options, &locked.r#type);
         let (_, infos) = library_locations(locked)?;
         Ok(Some((
@@ -694,8 +772,9 @@ pub async fn update_library_options(state: &LibraryAdmin, body: Value) -> AppRes
 mod tests {
     use super::{
         PathAction, RefreshLibraryQuery, create_library_options, emby_date,
-        libraries_for_media_path, media_update_kind, options_with_path_infos, refresh_requested,
-        update_path_info, updated_library_options, virtual_folder_library_options,
+        expected_library_options, libraries_for_media_path, library_options_snapshot_matches,
+        media_update_kind, options_with_path_infos, refresh_requested, update_path_info,
+        updated_library_options, virtual_folder_library_options,
     };
     use crate::library_helpers::stored_path_infos;
     use chrono::{TimeZone, Timelike, Utc};
@@ -740,6 +819,54 @@ mod tests {
         assert_eq!(response["DisabledSubtitleFetchers"], json!([]));
         assert!(response.get("PreferredMetadataLanguage").is_none());
         assert!(response.get("ContentType").is_none());
+    }
+
+    #[test]
+    fn expected_library_options_detects_concurrent_safeguard_changes() -> crate::AppResult<()> {
+        assert!(expected_library_options(&json!({ "Id": "1" }))?.is_none());
+        assert!(expected_library_options(&json!({ "ExpectedLibraryOptions": null })).is_err());
+        assert!(expected_library_options(&json!({ "ExpectedLibraryOptions": [] })).is_err());
+
+        let mut row = library(1, json!(["/media/movies"]));
+        row.options = create_library_options(
+            Some(&json!({
+                "EnableRealtimeMonitor": true,
+                "LinlangAllowMassDelete": true,
+            })),
+            "movies",
+        );
+        let initial_view = virtual_folder_library_options(
+            &row.options,
+            &row.r#type,
+            &[json!({ "Path": "/media/movies" })],
+        );
+        let expected = expected_library_options(&json!({
+            "ExpectedLibraryOptions": initial_view,
+        }))?
+        .ok_or(crate::AppError::MissingObject)?;
+
+        // Unrelated path info updates do not conflict with option snapshots.
+        assert!(library_options_snapshot_matches(&row, &expected));
+
+        // Concurrent administrator installing a sentinel or disabling mass deletion conflicts.
+        let mut with_sentinel = row.clone();
+        with_sentinel.options = updated_library_options(
+            &json!({
+                "EnableRealtimeMonitor": true,
+                "LinlangAllowMassDelete": false,
+                "LinlangMountSentinelFile": ".mounted",
+            }),
+            "movies",
+        );
+        assert!(!library_options_snapshot_matches(&with_sentinel, &expected));
+
+        // Concurrent corrupt null protection field conflicts fail-closed.
+        let mut with_null = row.clone();
+        if let Some(obj) = with_null.options.as_object_mut() {
+            obj.insert("LinlangAllowMassDelete".into(), serde_json::Value::Null);
+        }
+        assert!(!library_options_snapshot_matches(&with_null, &expected));
+        Ok(())
     }
 
     #[test]

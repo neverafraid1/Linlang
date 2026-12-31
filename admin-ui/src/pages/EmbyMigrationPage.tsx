@@ -266,7 +266,7 @@ export default function EmbyMigrationPage() {
     }
   }, [])
 
-  const readJobs = useCallback(async (surfaceError = false) => {
+  const readJobs = useCallback(async () => {
     const seq = ++syncRequestSeqRef.current
     try {
       const result = await api.getEmbyImportJobs()
@@ -304,9 +304,8 @@ export default function EmbyMigrationPage() {
       })
     } catch (reason) {
       if (seq !== syncRequestSeqRef.current) return
-      if (surfaceError) {
-        setError(reason instanceof Error ? reason.message : '无法读取迁移任务列表')
-      }
+      setError(reason instanceof Error ? reason.message : '无法读取迁移任务列表')
+      throw reason
     } finally {
       if (seq === syncRequestSeqRef.current) {
         setLoadingJobs(false)

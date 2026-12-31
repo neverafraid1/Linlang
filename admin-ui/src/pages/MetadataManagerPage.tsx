@@ -2,7 +2,7 @@ import { useLibraries } from '../lib/useLibraries'
 import { type ChangeEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FolderPlus, ImagePlus, Lock, LockOpen, PenLine, Search, Trash2, Upload } from 'lucide-react'
 import {
-  api, type BaseItem, type ItemMetadataUpdate,
+  api, captureSession, remoteImageUrl, type BaseItem, type ItemMetadataUpdate,
   type MetadataIssueFilter, type MetadataIssueItem, type MetadataIssuePage,
   type ImageEntry, type RemoteImage,
 } from '../api'
@@ -11,7 +11,8 @@ import ItemDetailModal from '../components/ItemDetailModal'
 import { selectedRows } from './metadataSelection'
 import ItemThumbnail from '../components/ItemThumbnail'
 import SafeImage from '../components/SafeImage'
-import { forEachWithConcurrency } from '../concurrency'
+import { mapSettledWithConcurrency } from '../concurrency'
+import { ApiError, transient } from '../lib/httpError'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../components/ui/dialog'
@@ -105,7 +106,15 @@ function ItemEditor({
   const [tab, setTab] = useState('metadata')
   const tabBodyRef = useRef<HTMLDivElement>(null)
 
-  const load = useCallback(async () => {
+  const busy = saving || imageBusy
+  const mounted = useRef(false)
+  const loadSeq = useRef(0)
+  const imageSeq = useRef(0)
+  const imageRead = useRef<AbortController | null>(null)
+  const [imagePage, setImagePage] = useState(0)
+
+  const load = useCallback(async (signal: AbortSignal) => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setError('')
     try {
@@ -113,9 +122,11 @@ function ItemEditor({
         api.getItem(
           itemId,
           'OriginalTitle,SortName,Overview,ProviderIds,Genres,Tags,LockedFields,LockData,CommunityRating,OfficialRating,ProductionYear,Taglines',
+          signal,
         ),
-        api.getItemImages(itemId),
+        api.getItemImages(itemId, signal),
       ])
+      if (!mounted.current || seq !== loadSeq.current) return
       const form = metadataForm(detail)
       setOriginal(form)
       setItem(form)
@@ -123,16 +134,27 @@ function ItemEditor({
       setRemoteImages([])
       setImgNonce(Date.now())
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取失败')
+      if (mounted.current && seq === loadSeq.current) setError(err instanceof Error ? err.message : '读取失败')
     } finally {
-      setLoading(false)
+      if (mounted.current && seq === loadSeq.current) setLoading(false)
     }
   }, [itemId])
 
-  useEffect(() => { void load() }, [load])
+  useLayoutEffect(() => {
+    mounted.current = true
+    const controller = new AbortController()
+    void load(controller.signal)
+    return () => {
+      mounted.current = false
+      loadSeq.current++
+      imageSeq.current++
+      controller.abort()
+      imageRead.current?.abort()
+    }
+  }, [load])
 
   async function save() {
-    if (!item || !original || saving) return
+    if (!mounted.current || !item || !original || busy) return
     const payload: ItemMetadataUpdate = {}
     if (item.Name !== original.Name) payload.Name = item.Name
     if (item.OriginalTitle !== original.OriginalTitle) payload.OriginalTitle = item.OriginalTitle
@@ -170,46 +192,63 @@ function ItemEditor({
     setError('')
     try {
       await api.updateItemMetadata(itemId, payload)
-      setOriginal(item)
       invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
+      if (!mounted.current) return
+      setOriginal(item)
       toast.success('元数据已保存')
       onSaved()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败')
+      if (mounted.current) setError(err instanceof Error ? err.message : '保存失败')
     } finally {
-      setSaving(false)
+      if (mounted.current) setSaving(false)
     }
   }
 
   async function refreshImages() {
+    if (!mounted.current || busy) return
+    const seq = ++imageSeq.current
+    const controller = new AbortController()
+    imageRead.current = controller
     setImageBusy(true)
     try {
-      const result = await api.getRemoteImages(itemId, imageType)
+      const result = await api.getRemoteImages(itemId, imageType, controller.signal)
+      if (!mounted.current || seq !== imageSeq.current) return
+      setImagePage(0)
       setRemoteImages(result.Images || [])
       if (!result.Images?.length) toast.info('未找到远程图片')
     } catch (err) {
-      toast.exception(err, '读取远程图片失败')
+      if (mounted.current && seq === imageSeq.current) toast.exception(err, '读取远程图片失败')
     } finally {
-      setImageBusy(false)
+      if (mounted.current && seq === imageSeq.current) setImageBusy(false)
     }
   }
 
   async function changeImage(action: () => Promise<void>, success: string) {
+    if (!mounted.current || busy) return
+    const seq = ++imageSeq.current
+    let committed = false
     setImageBusy(true)
     try {
       await action()
-      try {
-        setImages(await api.getItemImages(itemId))
-      } finally {
-        setImgNonce(Date.now())
-        invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
-        onSaved()
-      }
+      committed = true
+      invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
+      if (!mounted.current || seq !== imageSeq.current) return
+      setImgNonce(Date.now())
+      onSaved()
+      const controller = new AbortController()
+      imageRead.current = controller
+      const refreshed = await api.getItemImages(itemId, controller.signal)
+      if (!mounted.current || seq !== imageSeq.current) return
+      setImages(refreshed)
       toast.success(success)
     } catch (err) {
-      toast.exception(err, '更新图片失败')
+      if (!mounted.current || seq !== imageSeq.current) return
+      if (committed) {
+        setImages([])
+        toast.error(success + '，但图片列表刷新失败，请重新打开编辑器')
+      } else toast.exception(err, '更新图片失败')
     } finally {
-      setImageBusy(false)
+      if (mounted.current && seq === imageSeq.current) setImageBusy(false)
     }
   }
 
@@ -235,8 +274,8 @@ function ItemEditor({
   }
 
   return (
-    <Dialog open onOpenChange={open => { if (!open && !saving) onClose() }}>
-      <DialogContent className="w-[min(860px,calc(100vw-32px))] h-[min(740px,88vh)] p-0 flex flex-col overflow-hidden">
+    <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
+      <DialogContent closeDisabled={busy} className="w-[min(860px,calc(100vw-32px))] h-[min(740px,88vh)] p-0 flex flex-col overflow-hidden">
         <div className="px-6 pt-5 pb-3 border-b border-line shrink-0">
           <DialogHeader className="mb-0">
             <DialogTitle>{item?.Name || '编辑元数据'}</DialogTitle>
@@ -249,13 +288,14 @@ function ItemEditor({
           <div className="p-6">
             <AlertBanner tone="error">{error || '媒体不存在'}</AlertBanner>
             <DialogFooter>
-              <Button variant="ghost" onClick={onClose}>关闭</Button>
+              <Button variant="ghost" disabled={busy} onClick={onClose}>关闭</Button>
             </DialogFooter>
           </div>
         ) : (
           <Tabs
             value={tab}
             onValueChange={next => {
+              if (busy) return
               setTab(next)
               if (tabBodyRef.current) tabBodyRef.current.scrollTop = 0
             }}
@@ -263,8 +303,8 @@ function ItemEditor({
           >
             <div className="px-6 border-b border-line shrink-0 bg-surface">
               <TabsList className="border-b-0">
-                <TabsTrigger value="metadata">元数据</TabsTrigger>
-                <TabsTrigger value="images">图片</TabsTrigger>
+                <TabsTrigger disabled={busy} value="metadata">元数据</TabsTrigger>
+                <TabsTrigger disabled={busy} value="images">图片</TabsTrigger>
               </TabsList>
             </div>
 
@@ -346,10 +386,12 @@ function ItemEditor({
                     <Select
                       value={imageType}
                       onValueChange={nextType => {
+                        if (busy) return
+                        imageSeq.current++
                         setImageType(nextType)
                         setRemoteImages([])
                       }}
-                      disabled={imageBusy}
+                      disabled={busy}
                       options={['Primary', 'Backdrop', 'Thumb', 'Logo', 'Banner'].map(type => ({
                         value: type,
                         label: imageTypeLabel(type),
@@ -359,14 +401,14 @@ function ItemEditor({
                   <label
                     className={cn(
                       'inline-flex h-9 items-center gap-1.5 rounded-lg border border-line-strong bg-subtle px-3 text-xs font-medium text-ink cursor-pointer hover:bg-muted-bg',
-                      imageBusy && 'opacity-50 pointer-events-none',
+                      busy && 'opacity-50 pointer-events-none',
                     )}
                   >
                     <Upload className="h-3.5 w-3.5" />
                     上传图片
-                    <input type="file" accept="image/*" hidden disabled={imageBusy} onChange={uploadImage} />
+                    <input type="file" accept="image/*" hidden disabled={busy} onChange={uploadImage} />
                   </label>
-                  <Button variant="secondary" size="sm" disabled={imageBusy} onClick={() => void refreshImages()}>
+                  <Button variant="secondary" size="sm" disabled={busy} onClick={() => void refreshImages()}>
                     <Search className="h-3.5 w-3.5" />
                     远程图片
                   </Button>
@@ -386,34 +428,36 @@ function ItemEditor({
                           className="h-40 w-full rounded-lg object-cover"
                           fallback={<div className="h-40 w-full rounded-lg bg-subtle" />}
                         />
-                        <Button variant="danger-subtle" size="sm" className="w-full" disabled={imageBusy} onClick={() => void deleteImage(entry)}>
+                        <Button variant="danger-subtle" size="sm" className="w-full" disabled={busy} onClick={() => void deleteImage(entry)}>
                           <Trash2 className="h-3.5 w-3.5" />
                           删除
                         </Button>
                       </div>
                     ))}
-                  {remoteImages.map(image => (
+                  {remoteImages.slice(imagePage * 4, imagePage * 4 + 4).map(image => (
                     <div key={image.Url} className="rounded-xl border border-line bg-canvas/40 p-2 space-y-2">
                       <SafeImage
-                        src={image.ThumbnailUrl || image.Url}
+                        loading="lazy"
+                        src={remoteImageUrl(image.ThumbnailUrl || image.Url)}
                         alt={imageTypeLabel(image.Type)}
                         className="h-40 w-full rounded-lg object-cover"
                         fallback={<div className="h-40 w-full rounded-lg bg-subtle" />}
                       />
-                      <Button variant="secondary" size="sm" className="w-full" disabled={imageBusy} onClick={() => void applyRemote(image)}>
+                      <Button variant="secondary" size="sm" className="w-full" disabled={busy} onClick={() => void applyRemote(image)}>
                         <ImagePlus className="h-3.5 w-3.5" />
                         使用
                       </Button>
                     </div>
                   ))}
                 </div>
+                <Pagination page={imagePage} totalPages={Math.ceil(remoteImages.length / 4)} onChange={setImagePage} disabled={busy} />
               </TabsContent>
             </div>
 
             <div className="flex items-center justify-end gap-2 border-t border-line bg-surface px-6 py-3.5 shrink-0">
-              <Button variant="ghost" onClick={onClose}>关闭</Button>
+              <Button variant="ghost" disabled={busy} onClick={onClose}>关闭</Button>
               {tab === 'metadata' && (
-                <Button variant="primary" disabled={saving || item === original} onClick={() => void save()}>
+                <Button variant="primary" disabled={busy || item === original} onClick={() => void save()}>
                   {saving ? '保存中...' : '保存'}
                 </Button>
               )}
@@ -442,6 +486,8 @@ function ScrapeStatus({ item }: { item: MetadataIssueItem }) {
   )
 }
 
+type BatchFailure = { row: MetadataIssueItem; outcome: 'permanent' | 'retryable' | 'unknown' }
+
 export default function MetadataManagerPage() {
   const { toast, prompt, confirm } = useFeedback()
   const cachedList = getCachedView<MetadataIssuePage>(METADATA_CACHE_KEY)
@@ -466,6 +512,8 @@ export default function MetadataManagerPage() {
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const loadRequest = useRef(0)
+  const listRead = useRef<AbortController | null>(null)
+  const [bulkResult, setBulkResult] = useState<{ message: string; retry?: () => void } | null>(null)
   const filterKey = JSON.stringify([libraryId, itemType, issueFilter, search, genre, studio, page])
   const activeFilterKeyRef = useRef<string | null>(null)
   const [loadedFilterKey, setLoadedFilterKey] = useState(cachedList ? filterKey : null)
@@ -477,12 +525,16 @@ export default function MetadataManagerPage() {
     return () => {
       activeFilterKeyRef.current = null
       loadRequest.current++
+      listRead.current?.abort()
     }
   }, [filterKey])
 
   const load = useCallback(async () => {
     if (activeFilterKeyRef.current !== filterKey) return
     const requestId = ++loadRequest.current
+    listRead.current?.abort()
+    const controller = new AbortController()
+    listRead.current = controller
     setLoading(true)
     setError('')
     try {
@@ -495,7 +547,7 @@ export default function MetadataManagerPage() {
         Studios: studio || undefined,
         StartIndex: page * PAGE_SIZE,
         Limit: PAGE_SIZE,
-      })
+      }, controller.signal)
       if (requestId === loadRequest.current) {
         if (page > 0 && !result.Items.length) {
           setPage(Math.max(0, Math.ceil(result.TotalRecordCount / PAGE_SIZE) - 1))
@@ -515,6 +567,10 @@ export default function MetadataManagerPage() {
       if (requestId === loadRequest.current) setLoading(false)
     }
   }, [libraryId, itemType, issueFilter, search, genre, studio, page, filterKey])
+
+  // Batch ownership is independent of the currently displayed query.
+  const latestLoad = useRef(load)
+  useLayoutEffect(() => { latestLoad.current = load }, [load])
 
   function updateFilter<T>(setter: (value: T) => void) {
     return (value: T) => {
@@ -537,7 +593,7 @@ export default function MetadataManagerPage() {
   }, [load, search, genre, studio])
 
   useEffect(() => {
-    if (!rowsCurrent || loading || !list.PendingQueueCount || identifying || editingId) return
+    if (!rowsCurrent || loading || error || !list.PendingQueueCount || identifying || editingId) return
     const tick = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
       void load()
@@ -557,7 +613,7 @@ export default function MetadataManagerPage() {
         document.removeEventListener('visibilitychange', onVisibilityChange)
       }
     }
-  }, [list, rowsCurrent, loading, identifying, editingId, load])
+  }, [list, rowsCurrent, loading, error, identifying, editingId, load])
 
   async function retryIssues(filter: 'failed' | 'no_match') {
     const scope = libraries.find(l => l.Id === libraryId)?.Name || '全部媒体库'
@@ -574,7 +630,7 @@ export default function MetadataManagerPage() {
       const result = await api.retryFailedMetadata({ LibraryId: libraryId || undefined, IssueFilter: filter })
       toast.success(`已提交 ${result.EnqueuedCount} 项重试`)
       invalidateViewCache(['page:metadata:'])
-      void load()
+      void latestLoad.current()
     } catch (err) {
       toast.exception(err, '提交重试失败')
     } finally {
@@ -598,36 +654,76 @@ export default function MetadataManagerPage() {
     })
   }
 
-  async function bulkRefresh(replaceAll: boolean) {
-    if (!refreshable.length) return
-    setBusy('refresh')
+  async function runBatch(
+    rows: MetadataIssueItem[],
+    kind: 'refresh' | 'lock',
+    action: (item: MetadataIssueItem) => Promise<unknown>,
+    previous?: Map<string, BatchFailure>,
+    sameSession = captureSession(),
+  ) {
+    if (!rows.length || !activeFilterKeyRef.current) return
+    setBusy(kind)
+    if (!previous) setBulkResult(null)
     try {
-      await forEachWithConcurrency(refreshable, 4, item =>
-        api.refreshItemMetadata(item.Id, replaceAll, item.Type === 'Series' || item.Type === 'Season'),
-      )
-      toast.info(`已提交 ${refreshable.length} 项刷新`)
-    } catch (err) {
-      toast.exception(err, '批量刷新失败')
+      const results = await mapSettledWithConcurrency(rows, kind === 'refresh' ? 4 : 8, action, sameSession)
+      if (!sameSession()) {
+        setSelected(new Set())
+        setBulkResult({ message: '登录身份已变更，已停止批量操作。请核对已提交的项目。' })
+        return
+      }
+      const unresolved = new Map(previous)
+      let count = 0
+      let reconcile = false
+      results.forEach((result, index) => {
+        const row = rows[index]
+        if (result.status === 'fulfilled') {
+          count++
+          unresolved.delete(row.Id)
+          return
+        }
+        const { reason } = result
+        // A lost response cannot tell us whether the server committed the write.
+        if (reason instanceof ApiError && reason.status < 500 && reason.status !== 408) {
+          unresolved.set(row.Id, { row, outcome: transient(reason) ? 'retryable' : 'permanent' })
+        } else {
+          reconcile = true
+          unresolved.set(row.Id, { row, outcome: 'unknown' })
+        }
+      })
+      if (count || reconcile) {
+        invalidateViewCache(['page:media:', 'page:home', 'page:collections', 'page:metadata:'])
+        if (activeFilterKeyRef.current) void latestLoad.current()
+      }
+      if (!activeFilterKeyRef.current) return
+      if (!previous && activeFilterKeyRef.current === filterKey) setSelected(new Set())
+      const summary = kind === 'refresh' ? `已提交 ${count} 项刷新请求` : `已更新 ${count} 项锁定状态`
+      if (!unresolved.size) {
+        setBulkResult(null)
+        toast.info(summary)
+        return
+      }
+      const failures = [...unresolved.values()]
+      const failed = failures.filter(item => item.outcome !== 'unknown').map(item => item.row.Id)
+      const unknown = failures.filter(item => item.outcome === 'unknown').map(item => item.row.Id)
+      const retry = failures.filter(item => item.outcome === 'retryable').map(item => item.row)
+      setBulkResult({
+        message: [summary, failed.length && '失败编号：' + failed.join('、'),
+          unknown.length && '结果未确认，请核对：' + unknown.join('、')].filter(Boolean).join('。'),
+        retry: retry.length ? () => void runBatch(retry, kind, action, unresolved, sameSession) : undefined,
+      })
     } finally {
-      setBusy('')
+      if (activeFilterKeyRef.current !== null) setBusy('')
     }
   }
 
-  async function bulkLock(locked: boolean) {
-    if (!selectedItems.length) return
-    setBusy('lock')
-    try {
-      await forEachWithConcurrency(selectedItems, 8, item =>
-        api.updateItemMetadata(item.Id, { LockData: locked, ...(locked ? {} : { LockedFields: [] }) }),
-      )
-      invalidateViewCache(['page:media:', 'page:home', 'page:metadata:'])
-      toast.success(locked ? '已锁定所选项目' : '已解除锁定')
-      void load()
-    } catch (err) {
-      toast.exception(err, '更新锁定状态失败')
-    } finally {
-      setBusy('')
-    }
+  function bulkRefresh(replaceAll: boolean) {
+    return runBatch(refreshable, 'refresh', item =>
+      api.refreshItemMetadata(item.Id, replaceAll, item.Type === 'Series' || item.Type === 'Season'))
+  }
+
+  function bulkLock(locked: boolean) {
+    return runBatch(selectedItems, 'lock', item =>
+      api.updateItemMetadata(item.Id, { LockData: locked, ...(locked ? {} : { LockedFields: [] }) }))
   }
 
   async function makeCollection() {
@@ -674,6 +770,11 @@ export default function MetadataManagerPage() {
         }
       />
 
+      {bulkResult && (
+        <AlertBanner tone="error" action={bulkResult.retry && (
+          <Button disabled={!!busy || loading} onClick={bulkResult.retry}>重试暂时失败项</Button>
+        )}>{bulkResult.message}</AlertBanner>
+      )}
       {libraryError && <AlertBanner tone="error">{libraryError}</AlertBanner>}
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
@@ -830,6 +931,7 @@ export default function MetadataManagerPage() {
 
       {identifying && (
         <ItemDetailModal
+          key={identifying.Id}
           itemId={identifying.Id}
           initialItem={identifying}
           initialTab="scrape"
@@ -842,7 +944,7 @@ export default function MetadataManagerPage() {
         />
       )}
       {editingId && (
-        <ItemEditor itemId={editingId} onClose={() => setEditingId(null)} onSaved={() => void load()} />
+        <ItemEditor key={editingId} itemId={editingId} onClose={() => setEditingId(null)} onSaved={() => void load()} />
       )}
     </div>
   )

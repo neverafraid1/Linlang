@@ -1,3 +1,5 @@
+import { isAdoptionCandidate } from './collectionsLogic'
+import { mediaId } from '../lib/urls'
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { Globe, Layers, RefreshCw, Sparkles, WandSparkles } from 'lucide-react'
@@ -70,10 +72,10 @@ export default function SmartCurationPage() {
   useEffect(() => {
     const tabParam = searchParams.get('tab')
     const createParam = searchParams.get('create')
-    const adoptParam = searchParams.get('adopt')?.trim() || ''
+    const adoptParam = mediaId(searchParams.get('adopt'))
     const modeParam = searchParams.get('mode')
 
-    if (adoptParam) {
+    if (searchParams.has('adopt')) {
       const adoptMode = modeParam === 'external_list' ? 'external_list' : 'rule'
       const nextTab: SmartCurationTab = adoptMode === 'external_list' ? 'external_lists' : 'rules'
       setActiveTab(nextTab)
@@ -90,11 +92,16 @@ export default function SmartCurationPage() {
       setSearchParams(next, { replace: true })
 
       const seq = ++adoptSeqRef.current
-      void api.getItem(adoptParam, 'Overview,ProviderIds')
+      if (!adoptParam) {
+        toast.error('待接管合集编号无效')
+        return
+      }
+      void api.getItem(adoptParam, 'Overview,ProviderIds,LinlangIsPrivateCollection')
         .then(item => {
           if (unmountedRef.current || seq !== adoptSeqRef.current) return
+          if (item.Type !== 'BoxSet' || item.Id !== adoptParam || !isAdoptionCandidate(item)) throw new Error('目标不是可接管的合集')
           const target: ExternalListAdoptTarget = {
-            id: item.Id || adoptParam,
+            id: item.Id,
             name: item.Name || '',
             overview: item.Overview ?? '',
           }

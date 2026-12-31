@@ -1,3 +1,4 @@
+import { useBackupMonitor } from './useBackupMonitor'
 import { type ChangeEvent, type FormEvent, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import {
@@ -21,7 +22,6 @@ import {
 } from 'lucide-react'
 import {
   api,
-  type BackupListResponse,
   type LocalizationCountry,
   type LocalizationOption,
   type PlaybackTrackPreferences,
@@ -209,12 +209,9 @@ export default function ServerSettingsPage() {
   const [metadataLanguages, setMetadataLanguages] = useState<LocalizationOption[]>(() => cached?.metadataLanguages || [])
   const [metadataCountries, setMetadataCountries] = useState<LocalizationCountry[]>(() => cached?.metadataCountries || [])
   const [serverControlBusy, setServerControlBusy] = useState(false)
-  const [backups, setBackups] = useState<BackupListResponse | null>(null)
-  const [backupBusy, setBackupBusy] = useState(false)
   const [downloadingBackup, setDownloadingBackup] = useState<string | null>(null)
   const loadSeqRef = useRef(0)
   const editVersionRef = useRef(0)
-  const restoringBackupRef = useRef(false)
 
   async function load(options?: { force?: boolean }) {
     const seq = ++loadSeqRef.current
@@ -229,7 +226,7 @@ export default function ServerSettingsPage() {
         api.getLocalizationOptions().catch(() => []),
         api.getLocalizationCountries().catch(() => []),
       ])
-      if (seq !== loadSeqRef.current) return
+      if (seq !== loadSeqRef.current) return false
       const snapshot: ServerConfiguration = { ...configuration, ...providers }
       setSysInfo(info)
       setMetadataLanguages(languages)
@@ -246,10 +243,12 @@ export default function ServerSettingsPage() {
         }
         return current
       })
+      return true
     } catch (reason) {
       if (seq === loadSeqRef.current) {
         setError(reason instanceof Error ? reason.message : '加载失败')
       }
+      return false
     } finally {
       if (seq === loadSeqRef.current) setLoading(false)
     }
@@ -260,77 +259,19 @@ export default function ServerSettingsPage() {
     return () => { loadSeqRef.current += 1 }
   }, [])
 
-  const isBackupRunning = Boolean(backups?.Status.Running)
-  const isRestoreOperation = backups?.Status.Operation === 'restore'
-  if (isBackupRunning && isRestoreOperation) {
-    restoringBackupRef.current = true
-  }
-
-  useEffect(() => {
-    if (section !== 'backup') return
-    let disposed = false
-    api.getBackups()
-      .then(response => {
-        if (!disposed) setBackups(response)
-      })
-      .catch(reason => {
-        if (!disposed) setError(reason instanceof Error ? reason.message : '无法读取备份状态')
-      })
-    return () => { disposed = true }
-  }, [section])
-
-  useEffect(() => {
-    if (section !== 'backup' || !isBackupRunning) return
-    let disposed = false
-    let timer: number | undefined
-    let consecutiveFailures = 0
-    let sawRestartDisconnect = false
-    const MAX_RESTART_POLL_RETRIES = 30
-    const poll = async () => {
-      try {
-        const response = await api.getBackups()
-        if (disposed) return
-        consecutiveFailures = 0
-        setError('')
-        setBackups(response)
-        if (response.Status.Running) {
-          if (response.Status.Operation === 'restore') {
-            restoringBackupRef.current = true
-          }
-          timer = window.setTimeout(() => void poll(), 1500)
-        } else if (
-          restoringBackupRef.current ||
-          sawRestartDisconnect ||
-          response.Status.Operation === 'restore'
-        ) {
-          restoringBackupRef.current = false
-          clearViewCache()
-          editVersionRef.current += 1
-          setDraft({})
-          setCredentials({})
-          await load({ force: true })
-        }
-      } catch (reason) {
-        if (disposed) return
-        consecutiveFailures += 1
-        sawRestartDisconnect = true
-        if (consecutiveFailures <= MAX_RESTART_POLL_RETRIES) {
-          // Restore closes the pool and restarts the server; keep polling until
-          // the restarted process comes back online.
-          timer = window.setTimeout(() => void poll(), 2000)
-        } else {
-          restoringBackupRef.current = false
-          setError(reason instanceof Error ? reason.message : '无法读取备份状态')
-          setBackups(current => (current ? { ...current, Status: { ...current.Status, Running: false } } : current))
-        }
-      }
+  const monitor = useBackupMonitor(section === 'backup', async discardDrafts => {
+    clearViewCache()
+    if (!await load({ force: true })) return false
+    if (discardDrafts) {
+      editVersionRef.current++
+      setDraft({})
+      setCredentials({})
     }
-    timer = window.setTimeout(() => void poll(), 1500)
-    return () => {
-      disposed = true
-      if (timer) window.clearTimeout(timer)
-    }
-  }, [section, isBackupRunning])
+    return true
+  })
+  const restoring = useRef(monitor.restoring)
+  restoring.current = monitor.restoring
+  const { backups, busy: backupBusy } = monitor
 
   function update<K extends keyof SettingsDraft>(key: K, value: SettingsDraft[K]) {
     editVersionRef.current += 1
@@ -372,7 +313,7 @@ export default function ServerSettingsPage() {
 
   async function handleSave(event: FormEvent) {
     event.preventDefault()
-    if (!serverCfg || saving || !hasChanges) return
+    if (!serverCfg || saving || monitor.restoring || !hasChanges) return
     const submitted = { ...draft }
     const submittedCredentials = { ...credentials }
     if (Object.values(submittedCredentials).some(value => !value.trim() || value === '********')) {
@@ -414,7 +355,7 @@ export default function ServerSettingsPage() {
       confirmLabel: '清除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || restoring.current) return
     const submitted = { [provider]: credentials[provider] }
     const editVersionAtSubmit = editVersionRef.current
     loadSeqRef.current += 1
@@ -458,15 +399,10 @@ export default function ServerSettingsPage() {
   }
 
   async function createBackup() {
-    setBackupBusy(true)
     try {
-      const status = await api.startBackup()
-      setBackups(current => (current ? { ...current, Status: status } : { Backups: [], Status: status }))
-      toast.info('已开始创建备份')
+      if (await monitor.submit(api.startBackup)) toast.info('已开始创建备份')
     } catch (reason) {
       toast.exception(reason, '无法创建备份')
-    } finally {
-      setBackupBusy(false)
     }
   }
 
@@ -486,15 +422,10 @@ export default function ServerSettingsPage() {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
-    setBackupBusy(true)
     try {
-      await api.uploadBackup(file)
-      setBackups(await api.getBackups())
-      toast.success('备份已上传')
+      if (await monitor.submit(async () => { await api.uploadBackup(file) })) toast.success('备份已上传')
     } catch (reason) {
       toast.exception(reason, '上传失败')
-    } finally {
-      setBackupBusy(false)
     }
   }
 
@@ -506,22 +437,29 @@ export default function ServerSettingsPage() {
       danger: true,
     })
     if (!ok) return
-    setBackupBusy(true)
     try {
-      restoringBackupRef.current = true
-      const status = await api.restoreBackup(name)
-      setBackups(current => (current ? { ...current, Status: status } : { Backups: [], Status: status }))
-      toast.info('已开始恢复，完成后将自动重启')
+      if (await monitor.submit(() => api.restoreBackup(name), name)) {
+        toast.info('已开始恢复，完成后将自动重启')
+      }
     } catch (reason) {
-      restoringBackupRef.current = false
       toast.exception(reason, '恢复失败')
-    } finally {
-      setBackupBusy(false)
     }
   }
 
-  if (loading && (!serverCfg || !sysInfo)) return <LoadingState />
-  if (!serverCfg || !sysInfo) return <AlertBanner tone="error">{error || '服务器设置不可用'}</AlertBanner>
+  const backupFeedback = monitor.problem ? (
+    <AlertBanner tone="error" action={<Button onClick={monitor.recheck}>重新检查</Button>}>{monitor.problem}</AlertBanner>
+  ) : monitor.notice ? <AlertBanner tone="info">{monitor.notice}</AlertBanner> : null
+
+  if (!serverCfg || !sysInfo) return (
+    <>
+      {backupFeedback}
+      {loading ? <LoadingState /> : (
+        <AlertBanner tone="error" action={<Button onClick={() => void load({ force: true })}>重试</Button>}>
+          {error || '服务器设置不可用'}
+        </AlertBanner>
+      )}
+    </>
+  )
 
   const merged = { ...serverCfg, ...draft }
   const hwValue = merged.HardwareAcceleration || (merged.EnableHardwareEncoding ? 'auto' : 'none')
@@ -558,13 +496,14 @@ export default function ServerSettingsPage() {
   return (
     <div>
       <PageHeader title="系统设置" />
+      {backupFeedback}
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
 
       <div className="grid grid-cols-1 lg:grid-cols-[200px_minmax(0,760px)] gap-6 items-start">
         <SectionNav items={SECTIONS} value={section} onChange={setSection} />
 
         <form onSubmit={handleSave} className="min-w-0">
-          <fieldset disabled={saving} className="space-y-4 min-w-0">
+          <fieldset disabled={saving || (section !== 'backup' && monitor.restoring)} className="space-y-4 min-w-0">
           {section === 'general' && (
             <>
               <SectionCard title="服务器" icon={<Server className="h-4 w-4" />}>
@@ -1059,7 +998,7 @@ export default function ServerSettingsPage() {
 
           {section !== 'backup' && (
             <div className="sticky bottom-0 flex justify-end border-t border-line bg-canvas/90 py-3 backdrop-blur-sm">
-              <Button type="submit" variant="primary" disabled={saving || !hasChanges}>
+              <Button type="submit" variant="primary" disabled={saving || monitor.restoring || !hasChanges}>
                 {saving ? '保存中...' : '保存更改'}
               </Button>
             </div>

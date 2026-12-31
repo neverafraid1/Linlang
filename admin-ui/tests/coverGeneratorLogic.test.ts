@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildPreviewPayload,
+  saveCoverConfig,
   buildTargetConfigPatch,
   countEligibleBatchTargets,
   coverDefaults,
@@ -710,4 +711,38 @@ test('batch defaults omit target-specific data and compare normalized colors', (
   assert.equal(coverDefaultsChanged({ ...defaults, DefaultBgColor: '#fff' }, config), true)
   assert.equal(coverDefaultsChanged({ ...defaults, RespectManualCovers: false }, config), true)
   assert.equal(coverDefaultsChanged({ ...defaults, DefaultFont: 'custom' }, config), true)
+})
+
+test('a lost cover save reply is reconciled against the actual patch before continuing', async () => {
+  const config = makeGlobalConfig({ Targets: [makeTarget()] })
+  let attempts = 0
+  const adapter = {
+    saveConfig: async () => {
+      attempts++
+      throw new Error('reply interrupted')
+    },
+    getConfig: async () => config,
+  }
+  const key = config.Targets[0].TargetKey
+  assert.equal(await saveCoverConfig(adapter, { Targets: { [key]: { Subtitle: null } } }), config)
+  assert.equal(attempts, 1)
+  await assert.rejects(saveCoverConfig(adapter, { Targets: { [key]: { Subtitle: 'different' } } }), /不一致/)
+  assert.equal(attempts, 2)
+})
+
+test('clearing a subtitle with a custom title delegates the original-name default to the server', () => {
+  const config = makeGlobalConfig()
+  const target = makeTarget({
+    Name: '华语电影', DefaultSubtitle: 'CHINESE MOVIES',
+    Config: makeTargetConfig({ Title: 'ABC', Subtitle: 'previous' }),
+  })
+  const draft = { ...createCoverDraft(target, config), subtitle: '   ' }
+  const preview = buildPreviewPayload(draft)
+  const patch = buildTargetConfigPatch(draft, target, config)
+  assert.equal(preview.Title, 'ABC')
+  assert.equal(preview.Subtitle, '')
+  assert.equal(patch.Title, 'ABC')
+  assert.equal(patch.Subtitle, null)
+  const reopened = createCoverDraft({ ...target, Config: makeTargetConfig({ Title: 'ABC', Subtitle: null }) }, config)
+  assert.equal(buildPreviewPayload(reopened).Subtitle, '')
 })

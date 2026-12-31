@@ -10,6 +10,7 @@ mod templates;
 
 use std::io::Cursor;
 
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::DynamicImage;
 use tiny_skia::Pixmap;
 use tracing::warn;
@@ -94,6 +95,7 @@ fn decode_poster_inputs(
     template: CoverTemplate,
 ) -> Vec<templates::DecodedPoster> {
     let mut decoded = Vec::with_capacity(inputs.len().min(MAX_DECODED_POSTERS));
+    let mut resizer = Resizer::new();
     for (idx, item) in inputs.iter().take(MAX_DECODED_POSTERS).enumerate() {
         if item.bytes.is_empty() || item.bytes.len() > MAX_POSTER_INPUT_BYTES {
             warn!(
@@ -110,13 +112,9 @@ fn decode_poster_inputs(
         };
         match decode_image_bounded(&item.bytes) {
             Ok(image) => {
-                // Immediately shrink oversized posters before decoding the next
-                // source so peak RAM never holds multiple full-res 4K/8K buffers.
-                let bounded = if image.width() > max_edge || image.height() > max_edge {
-                    image.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
-                } else {
-                    image
-                };
+                // Immediately shrink oversized posters with SIMD before decoding
+                // the next source so peak RAM never holds multiple full-res 4K/8K buffers.
+                let bounded = prescale_poster_simd(image, max_edge, &mut resizer);
                 decoded.push(templates::DecodedPoster {
                     image: bounded,
                     is_backdrop: item.is_backdrop,
@@ -128,6 +126,49 @@ fn decode_poster_inputs(
         }
     }
     decoded
+}
+
+fn fit_within_max_edge(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let w_ratio = f64::from(max_edge) / f64::from(width.max(1));
+    let h_ratio = f64::from(max_edge) / f64::from(height.max(1));
+    let ratio = w_ratio.min(h_ratio);
+    let dst_w = ((f64::from(width) * ratio).round() as u32).clamp(1, max_edge);
+    let dst_h = ((f64::from(height) * ratio).round() as u32).clamp(1, max_edge);
+    (dst_w, dst_h)
+}
+
+fn prescale_poster_simd(image: DynamicImage, max_edge: u32, resizer: &mut Resizer) -> DynamicImage {
+    if image.width() <= max_edge && image.height() <= max_edge {
+        return image;
+    }
+    let (dst_w, dst_h) = fit_within_max_edge(image.width(), image.height(), max_edge);
+    let src = match image {
+        DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageLumaA8(_)
+        | DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageRgba8(_)
+        | DynamicImage::ImageLuma16(_)
+        | DynamicImage::ImageLumaA16(_)
+        | DynamicImage::ImageRgb16(_)
+        | DynamicImage::ImageRgba16(_)
+        | DynamicImage::ImageRgb32F(_)
+        | DynamicImage::ImageRgba32F(_) => image,
+        other => DynamicImage::ImageRgba8(other.into_rgba8()),
+    };
+    let mut dst = DynamicImage::new(dst_w, dst_h, src.color());
+    let options = ResizeOptions::new()
+        .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+        .use_alpha(true);
+    match resizer.resize(&src, &mut dst, &options) {
+        Ok(()) => {
+            drop(src);
+            dst
+        }
+        Err(err) => {
+            warn!(error = %err, "SIMD poster prescale failed; falling back to scalar resize");
+            src.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+        }
+    }
 }
 
 fn decode_image_bounded(source: &[u8]) -> Result<DynamicImage, image::ImageError> {
@@ -523,5 +564,38 @@ mod tests {
         assert_eq!(rendered.palette_hex, DEFAULT_COVER_BG_COLOR);
         let decoded = image::load_from_memory(&rendered.bytes).unwrap();
         assert_eq!(decoded.dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn simd_prescale_preserves_aspect_ratio_pixel_type_and_transparent_edges() {
+        let mut resizer = super::Resizer::new();
+
+        // Oversized RGB poster keeps native Rgb8 format and exact aspect ratio.
+        let rgb_src = DynamicImage::ImageRgb8(RgbImage::from_pixel(2048, 3072, Rgb([210, 80, 40])));
+        let rgb_scaled = super::prescale_poster_simd(rgb_src, 1024, &mut resizer);
+        assert_eq!(rgb_scaled.color(), image::ColorType::Rgb8);
+        assert_eq!(rgb_scaled.dimensions(), (683, 1024));
+        let [r, g, b] = rgb_scaled.as_rgb8().unwrap().get_pixel(340, 512).0;
+        assert_eq!([r, g, b], [210, 80, 40]);
+
+        // Oversized transparent RGBA PNG keeps Rgba8 and avoids dark edge halos.
+        let rgba_src = DynamicImage::ImageRgba8(RgbaImage::from_fn(2048, 128, |x, _| {
+            if x < 1024 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        }));
+        let rgba_scaled = super::prescale_poster_simd(rgba_src, 1024, &mut resizer);
+        assert_eq!(rgba_scaled.color(), image::ColorType::Rgba8);
+        assert_eq!(rgba_scaled.dimensions(), (1024, 64));
+        let edge = rgba_scaled.as_rgba8().unwrap();
+        for x in 508..516 {
+            let [r, g, b, a] = edge.get_pixel(x, 32).0;
+            if a > 0 {
+                assert!(r >= 240 && g >= 240 && b >= 240, "dark halo at x={x}");
+            }
+        }
+        assert_eq!(edge.get_pixel(800, 32).0[3], 0);
     }
 }

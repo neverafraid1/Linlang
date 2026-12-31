@@ -922,3 +922,168 @@ async fn tmdb_incomplete_alias_search_does_not_return_an_unmatched_candidate() {
         assert!(server.finish().await[1].raw.contains(expected));
     }
 }
+
+#[tokio::test]
+async fn tvdb_rejects_empty_and_whitespace_login_tokens_without_caching() -> anyhow::Result<()> {
+    for body in [
+        r#"{"data":{"token":""}}"#,
+        r#"{"data":{"token":"   \t\n "}}"#,
+    ] {
+        let server = MockServer::start([(200, None, body)]).await;
+        let cache = TvdbTokenCache::default();
+        let mut provider = TvdbProvider::new(
+            "key".into(),
+            server.client(),
+            server.limiter.clone(),
+            cache.clone(),
+        );
+        server.connect(&mut provider.http);
+
+        let err = provider
+            .search(&MetadataSearchQuery::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::BadGateway(_)), "{err:?}");
+        assert!(
+            cache
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|(_, slot)| slot.get().is_none()),
+            "empty or whitespace token must never be cached in OnceCell"
+        );
+        assert_eq!(server.finish().await.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tvdb_login_failure_backoff_prevents_hammering_and_isolates_api_key_change()
+-> anyhow::Result<()> {
+    let server = MockServer::start([
+        (401, None, ""),
+        (200, None, r#"{"data":{"token":"fresh-jwt"}}"#),
+        (200, None, r#"{"data":[{"tvdb_id":"7","name":"Ok"}]}"#),
+    ])
+    .await;
+    let token_cache = TvdbTokenCache::default();
+    let backoff = Arc::new(crate::tvdb::TvdbLoginBackoff::default());
+    let query = MetadataSearchQuery {
+        name: "Ok".into(),
+        ..Default::default()
+    };
+
+    let make_provider = |api_key: &str| {
+        let mut p = TvdbProvider::with_login_backoff(
+            api_key.into(),
+            server.client(),
+            server.limiter.clone(),
+            token_cache.clone(),
+            backoff.clone(),
+        );
+        server.connect(&mut p.http);
+        p
+    };
+
+    // First broken-key attempt hits /login once; subsequent items fail fast without hitting /login.
+    for _ in 0..3 {
+        let err = make_provider("broken-key")
+            .search(&query)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::ValidationError(_)), "{err:?}");
+    }
+    assert!(
+        server.limiter.cooldown_remaining().is_none(),
+        "permanent 401 login failure must not trigger shared transient rate-limiter cooldown"
+    );
+
+    // Switching API keys immediately isolates and clears the previous key's failure backoff.
+    let hits = make_provider("working-key").search(&query).await?;
+    assert_eq!(hits[0].external_id, "7");
+
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].raw.starts_with("POST /login "));
+    assert!(requests[0].raw.ends_with(r#"{"apikey":"broken-key"}"#));
+    assert!(requests[1].raw.starts_with("POST /login "));
+    assert!(requests[1].raw.ends_with(r#"{"apikey":"working-key"}"#));
+    assert!(
+        requests[2]
+            .raw
+            .to_ascii_lowercase()
+            .contains("authorization: bearer fresh-jwt")
+    );
+    Ok(())
+}
+
+async fn serve_oversized_tvdb_login(listener: TcpListener) {
+    for chunked in [false, true] {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let _ = read_request(&mut socket).await;
+        if !chunked {
+            let declared = MAX_TVDB_LOGIN_JSON_BYTES + 128;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            continue;
+        }
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let block = vec![b'x'; 16 * 1024];
+        let head = format!("{:x}\r\n", block.len());
+        // 5 * 16 KiB = 80 KiB > MAX_TVDB_LOGIN_JSON_BYTES (64 KiB).
+        for _ in 0..5 {
+            let ok = socket.write_all(head.as_bytes()).await.is_ok()
+                && socket.write_all(&block).await.is_ok()
+                && socket.write_all(b"\r\n").await.is_ok();
+            if !ok {
+                break;
+            }
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+    }
+}
+
+#[tokio::test]
+async fn tvdb_login_rejects_oversized_64kib_response_body() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(serve_oversized_tvdb_login(listener));
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+
+    for key in ["key-declared", "key-chunked"] {
+        let cache = TvdbTokenCache::default();
+        let mut provider = TvdbProvider::new(
+            key.into(),
+            client.clone(),
+            Arc::new(ProviderRateLimiter::new(1, Duration::ZERO)),
+            cache.clone(),
+        );
+        provider.http.base_url.clone_from(&base_url);
+        provider.http.cache = Arc::default();
+
+        let err = provider
+            .search(&MetadataSearchQuery::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::BadGateway(_)), "{err:?}");
+        assert!(
+            cache
+                .read()
+                .await
+                .as_ref()
+                .is_none_or(|(_, slot)| slot.get().is_none())
+        );
+    }
+    server.await?;
+    Ok(())
+}

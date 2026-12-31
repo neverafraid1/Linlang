@@ -4,21 +4,130 @@
 //! Requires API key + JWT authentication.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::error::{MetadataError, ProviderResult};
 use crate::provider::ProviderRateLimiter;
 use async_trait::async_trait;
+use emby_core::concurrency::lock_unpoisoned;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::provider::{
-    EpisodeCatalogEntry, MediaType, MetadataProvider, MetadataResult, MetadataSearchQuery,
-    MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse, RemoteImageResult,
-    TvdbTokenCache, provider_year, validate_numeric_external_id,
+    EpisodeCatalogEntry, MAX_TVDB_LOGIN_JSON_BYTES, MediaType, MetadataProvider, MetadataResult,
+    MetadataSearchQuery, MetadataSearchResult, PersonInfo, ProviderHttp, ProviderResponse,
+    RemoteImageResult, TvdbTokenCache, provider_year, validate_numeric_external_id,
 };
 
 const TVDB_BASE: &str = "https://api4.thetvdb.com/v4";
+const TVDB_LOGIN_BACKOFF_INITIAL: Duration = Duration::from_secs(15);
+const TVDB_LOGIN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+enum LoginBackoffError {
+    Validation(Arc<str>),
+    BadGateway(Arc<str>),
+    GatewayTimeout(Arc<str>),
+    TransientGateway(Arc<str>),
+    RateLimited(Arc<str>),
+}
+
+impl LoginBackoffError {
+    fn from_error(error: &MetadataError) -> Option<Self> {
+        match error {
+            MetadataError::ValidationError(msg) => Some(Self::Validation(msg.as_str().into())),
+            MetadataError::BadGateway(msg) => Some(Self::BadGateway(msg.as_str().into())),
+            MetadataError::GatewayTimeout(msg) => Some(Self::GatewayTimeout(msg.as_str().into())),
+            MetadataError::TransientGateway(msg) => {
+                Some(Self::TransientGateway(msg.as_str().into()))
+            }
+            MetadataError::RateLimited(msg) => Some(Self::RateLimited(msg.as_str().into())),
+            _ => None,
+        }
+    }
+
+    fn into_error(self) -> MetadataError {
+        match self {
+            Self::Validation(msg) => MetadataError::ValidationError(msg.to_string()),
+            Self::BadGateway(msg) => MetadataError::BadGateway(msg.to_string()),
+            Self::GatewayTimeout(msg) => MetadataError::GatewayTimeout(msg.to_string()),
+            Self::TransientGateway(msg) => MetadataError::TransientGateway(msg.to_string()),
+            Self::RateLimited(msg) => MetadataError::RateLimited(msg.to_string()),
+        }
+    }
+}
+
+struct LoginFailureRecord {
+    until: tokio::time::Instant,
+    consecutive_failures: u32,
+    last_error: LoginBackoffError,
+}
+
+fn tvdb_credential_hash(api_key: &str) -> [u8; 32] {
+    Sha256::digest(api_key.as_bytes()).into()
+}
+
+/// Per-credential circuit-guard/backoff for TVDB `/login` failures.
+/// Keyed by SHA-256 of the API key so broken credentials do not hammer `/login`
+/// on every item while rotating to a new API key is immediately isolated.
+#[derive(Default)]
+pub(crate) struct TvdbLoginBackoff(Mutex<HashMap<[u8; 32], LoginFailureRecord>>);
+
+impl TvdbLoginBackoff {
+    fn check(&self, cred_hash: &[u8; 32]) -> ProviderResult<()> {
+        self.check_at(cred_hash, tokio::time::Instant::now())
+    }
+
+    fn check_at(&self, cred_hash: &[u8; 32], now: tokio::time::Instant) -> ProviderResult<()> {
+        let guard = lock_unpoisoned(&self.0);
+        let Some(record) = guard.get(cred_hash) else {
+            return Ok(());
+        };
+        if record.until > now {
+            return Err(record.last_error.clone().into_error());
+        }
+        Ok(())
+    }
+
+    fn clear(&self, cred_hash: &[u8; 32]) {
+        lock_unpoisoned(&self.0).remove(cred_hash);
+    }
+
+    fn record_failure(&self, cred_hash: [u8; 32], error: &MetadataError) {
+        self.record_failure_at(cred_hash, error, tokio::time::Instant::now());
+    }
+
+    fn record_failure_at(
+        &self,
+        cred_hash: [u8; 32],
+        error: &MetadataError,
+        now: tokio::time::Instant,
+    ) {
+        let Some(last_error) = LoginBackoffError::from_error(error) else {
+            return;
+        };
+        let mut map = lock_unpoisoned(&self.0);
+        map.retain(|_, record| record.until + TVDB_LOGIN_BACKOFF_MAX > now);
+        let failures = map
+            .get(&cred_hash)
+            .map_or(1, |record| record.consecutive_failures.saturating_add(1));
+        let shift = (failures - 1).min(2);
+        let delay = (TVDB_LOGIN_BACKOFF_INITIAL * (1u32 << shift)).min(TVDB_LOGIN_BACKOFF_MAX);
+        if map.len() >= 16 && !map.contains_key(&cred_hash) {
+            map.clear();
+        }
+        map.insert(
+            cred_hash,
+            LoginFailureRecord {
+                until: now + delay,
+                consecutive_failures: failures,
+                last_error,
+            },
+        );
+    }
+}
 
 #[derive(Clone)]
 pub struct TvdbProvider {
@@ -26,6 +135,7 @@ pub struct TvdbProvider {
     api_key: String,
     /// Cached JWT token
     token: TvdbTokenCache,
+    login_backoff: Arc<TvdbLoginBackoff>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -149,16 +259,34 @@ impl From<TvdbCatalogEpisode> for EpisodeCatalogEntry {
 }
 
 impl TvdbProvider {
+    #[cfg(test)]
     pub(crate) fn new(
         api_key: String,
         client: reqwest::Client,
         rate_limiter: Arc<ProviderRateLimiter>,
         token: TvdbTokenCache,
     ) -> Self {
+        Self::with_login_backoff(
+            api_key,
+            client,
+            rate_limiter,
+            token,
+            Arc::new(TvdbLoginBackoff::default()),
+        )
+    }
+
+    pub(crate) fn with_login_backoff(
+        api_key: String,
+        client: reqwest::Client,
+        rate_limiter: Arc<ProviderRateLimiter>,
+        token: TvdbTokenCache,
+        login_backoff: Arc<TvdbLoginBackoff>,
+    ) -> Self {
         Self {
             http: ProviderHttp::new("TVDB", TVDB_BASE, client, rate_limiter),
             api_key,
             token,
+            login_backoff,
         }
     }
 
@@ -199,30 +327,54 @@ impl TvdbProvider {
                 request.json(&serde_json::json!({"apikey": self.api_key}))
             })
             .await?
-            .decode_json()
+            .decode_json(MAX_TVDB_LOGIN_JSON_BYTES)
             .await?;
-        Ok(auth.data.token)
+        let token = auth.data.token.trim();
+        if token.is_empty() {
+            return Err(MetadataError::BadGateway(
+                "TVDB 登录返回了空的访问令牌".into(),
+            ));
+        }
+        Ok(token.to_owned())
     }
 
     /// Only selection of the current login slot needs the cache lock. A cancelled
     /// initializer releases the cell so another job can authenticate independently.
     async fn get_token(&self) -> ProviderResult<Arc<str>> {
+        let cred_hash = tvdb_credential_hash(&self.api_key);
         let slot = {
             let mut current = self.http.cancellable(self.token.write()).await?;
             match current.as_ref() {
                 Some((key, slot)) if key == &self.api_key => slot.clone(),
                 _ => {
+                    if let Some((old_key, _)) = current.as_ref() {
+                        self.login_backoff.clear(&tvdb_credential_hash(old_key));
+                    }
                     let slot = Arc::new(tokio::sync::OnceCell::new());
                     *current = Some((self.api_key.clone(), slot.clone()));
                     slot
                 }
             }
         };
+        if let Some(token) = slot.get() {
+            return Ok(token.clone());
+        }
+        self.login_backoff.check(&cred_hash)?;
         let token = self
             .http
-            .cancellable(
-                slot.get_or_try_init(|| async { self.authenticate().await.map(Arc::<str>::from) }),
-            )
+            .cancellable(slot.get_or_try_init(|| async {
+                self.login_backoff.check(&cred_hash)?;
+                match self.authenticate().await {
+                    Ok(token) => {
+                        self.login_backoff.clear(&cred_hash);
+                        Ok(Arc::<str>::from(token))
+                    }
+                    Err(error) => {
+                        self.login_backoff.record_failure(cred_hash, &error);
+                        Err(error)
+                    }
+                }
+            }))
             .await??;
         Ok(token.clone())
     }
@@ -1215,5 +1367,58 @@ mod shared_limiter_tests {
         assert_eq!(directors.len(), 1);
         assert_eq!(directors[0].name, "Vince Gilligan");
         assert!(directors[0].role.is_none());
+    }
+
+    #[test]
+    fn login_backoff_escalates_expires_and_isolates_credentials() {
+        use super::{
+            TVDB_LOGIN_BACKOFF_INITIAL, TVDB_LOGIN_BACKOFF_MAX, TvdbLoginBackoff,
+            tvdb_credential_hash,
+        };
+        use crate::error::MetadataError;
+
+        let backoff = TvdbLoginBackoff::default();
+        let bad_a = tvdb_credential_hash("broken-key-a");
+        let good_b = tvdb_credential_hash("working-key-b");
+        let mut now = tokio::time::Instant::now();
+
+        // Cancellation never installs a login backoff.
+        backoff.record_failure_at(bad_a, &MetadataError::Cancelled("cancelled".into()), now);
+        assert!(backoff.check_at(&bad_a, now).is_ok());
+
+        // First failure triggers initial backoff only for bad_a; good_b stays unaffected.
+        backoff.record_failure_at(
+            bad_a,
+            &MetadataError::ValidationError("HTTP 401".into()),
+            now,
+        );
+        assert!(matches!(
+            backoff.check_at(&bad_a, now),
+            Err(MetadataError::ValidationError(_))
+        ));
+        assert!(backoff.check_at(&good_b, now).is_ok());
+
+        // Expiry permits retry, and a second consecutive failure escalates to 2x.
+        now += TVDB_LOGIN_BACKOFF_INITIAL;
+        assert!(backoff.check_at(&bad_a, now).is_ok());
+        backoff.record_failure_at(bad_a, &MetadataError::BadGateway("empty token".into()), now);
+        now += TVDB_LOGIN_BACKOFF_INITIAL;
+        assert!(matches!(
+            backoff.check_at(&bad_a, now),
+            Err(MetadataError::BadGateway(_))
+        ));
+        now += TVDB_LOGIN_BACKOFF_INITIAL;
+        assert!(backoff.check_at(&bad_a, now).is_ok());
+
+        // Third failure caps at TVDB_LOGIN_BACKOFF_MAX; clear removes it immediately.
+        backoff.record_failure_at(
+            bad_a,
+            &MetadataError::ValidationError("HTTP 401".into()),
+            now,
+        );
+        now += TVDB_LOGIN_BACKOFF_MAX - std::time::Duration::from_secs(1);
+        assert!(backoff.check_at(&bad_a, now).is_err());
+        backoff.clear(&bad_a);
+        assert!(backoff.check_at(&bad_a, now).is_ok());
     }
 }

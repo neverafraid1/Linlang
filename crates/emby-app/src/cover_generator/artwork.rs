@@ -1,35 +1,165 @@
 use super::*;
 
-pub(super) async fn append_local_entity_posters(
+pub(super) const POSTER_PREFETCH_CONCURRENCY: usize = 4;
+
+#[derive(Clone, Copy)]
+pub(super) struct PrefetchOptions {
+    pub(super) prefer_backdrop: bool,
+    pub(super) limit: usize,
+}
+
+struct PrefetchStage<'a> {
+    paths: &'a HashMap<(i64, bool), String>,
+    prefer_backdrop_first: bool,
+    stop_on_backdrop: bool,
+    limit: usize,
+    cancel_rx: Option<&'a watch::Receiver<bool>>,
+}
+
+pub(super) async fn append_local_entity_posters_cancellable(
     state: &ImageStore,
     entity_ids: &[i64],
-    prefer_backdrop: bool,
-    limit: usize,
+    options: PrefetchOptions,
     posters: &mut Vec<CoverPosterInput>,
-) -> AppResult<()> {
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<bool> {
+    if is_cancelled(cancel_rx) {
+        return Ok(false);
+    }
+    if posters.len() >= options.limit || entity_ids.is_empty() {
+        return Ok(true);
+    }
     let paths = emby_db::repo::images::get_entity_artwork_paths(&state.db, entity_ids).await?;
+    if is_cancelled(cancel_rx) {
+        return Ok(false);
+    }
+    Ok(prefetch_entity_posters_ordered(
+        entity_ids,
+        &paths,
+        options,
+        posters,
+        cancel_rx,
+        &read_bounded_local_image_owned,
+    )
+    .await)
+}
+
+pub(super) async fn prefetch_entity_posters_ordered<F, Fut>(
+    entity_ids: &[i64],
+    paths: &HashMap<(i64, bool), String>,
+    options: PrefetchOptions,
+    posters: &mut Vec<CoverPosterInput>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    read_image: &F,
+) -> bool
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Vec<u8>>>,
+{
+    if is_cancelled(cancel_rx) {
+        return false;
+    }
+    if posters.len() >= options.limit || entity_ids.is_empty() {
+        return true;
+    }
+
     let mut has_backdrop = posters.iter().any(|poster| poster.is_backdrop);
-    for &entity_id in entity_ids {
-        if posters.len() >= limit {
-            break;
+    let mut start = 0usize;
+    if options.prefer_backdrop && !has_backdrop {
+        // Once we find one widescreen backdrop for HeroBackdrop, stop backdrop-first
+        // prefetching and prefer 2:3 Primary posters for subsequent entities.
+        let stage = PrefetchStage {
+            paths,
+            prefer_backdrop_first: true,
+            stop_on_backdrop: true,
+            limit: options.limit,
+            cancel_rx,
+        };
+        let (completed, consumed) = prefetch_stage(entity_ids, &stage, posters, read_image).await;
+        if !completed {
+            return false;
         }
-        // Once we have one widescreen backdrop for HeroBackdrop, prefer 2:3 Primary
-        // posters for subsequent entities so floating hero cards get true portrait art.
-        let first = prefer_backdrop && !has_backdrop;
-        for is_backdrop in [first, !first] {
-            if let Some(path) = paths.get(&(entity_id, is_backdrop))
-                && let Some(bytes) = read_bounded_local_image(path).await
-            {
-                has_backdrop |= is_backdrop;
-                posters.push(CoverPosterInput { bytes, is_backdrop });
+        start = consumed;
+        has_backdrop = posters.iter().any(|poster| poster.is_backdrop);
+    }
+
+    if posters.len() >= options.limit || start >= entity_ids.len() {
+        return true;
+    }
+
+    let stage = PrefetchStage {
+        paths,
+        prefer_backdrop_first: options.prefer_backdrop && !has_backdrop,
+        stop_on_backdrop: false,
+        limit: options.limit,
+        cancel_rx,
+    };
+    let (completed, _) = prefetch_stage(&entity_ids[start..], &stage, posters, read_image).await;
+    completed
+}
+
+async fn prefetch_stage<F, Fut>(
+    entity_ids: &[i64],
+    stage: &PrefetchStage<'_>,
+    posters: &mut Vec<CoverPosterInput>,
+    read_image: &F,
+) -> (bool, usize)
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Vec<u8>>>,
+{
+    use futures_util::{StreamExt, stream};
+
+    if is_cancelled(stage.cancel_rx) {
+        return (false, 0);
+    }
+
+    let prefetched = stream::iter(entity_ids.iter().copied().map(|entity_id| {
+        let first_is_backdrop = stage.prefer_backdrop_first;
+        let first_path = stage.paths.get(&(entity_id, first_is_backdrop)).cloned();
+        let second_path = stage.paths.get(&(entity_id, !first_is_backdrop)).cloned();
+        async move {
+            for (is_backdrop, path) in [
+                (first_is_backdrop, first_path),
+                (!first_is_backdrop, second_path),
+            ] {
+                if let Some(path) = path
+                    && let Some(bytes) = read_image(path).await
+                {
+                    return Some(CoverPosterInput { bytes, is_backdrop });
+                }
+            }
+            None
+        }
+    }))
+    .buffered(POSTER_PREFETCH_CONCURRENCY);
+    tokio::pin!(prefetched);
+
+    let mut consumed = 0usize;
+    while posters.len() < stage.limit {
+        let Some(next_item) = until_cancelled(stage.cancel_rx, prefetched.next()).await else {
+            return (false, consumed);
+        };
+        let Some(maybe_poster) = next_item else {
+            break;
+        };
+        consumed += 1;
+        if let Some(poster) = maybe_poster {
+            let found_backdrop = poster.is_backdrop;
+            posters.push(poster);
+            if stage.stop_on_backdrop && found_backdrop {
                 break;
             }
         }
     }
-    Ok(())
+    (true, consumed)
 }
 
-async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
+async fn read_bounded_local_image_owned(path: String) -> Option<Vec<u8>> {
+    read_bounded_local_image(&path).await
+}
+
+pub(super) async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty()
         || trimmed
@@ -42,7 +172,19 @@ async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
         return None;
     }
     let path = Path::new(trimmed);
-    let metadata = match tokio::fs::metadata(path).await {
+    let mut options = tokio::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+
+    let file = match options.open(path).await {
+        Ok(file) => file,
+        Err(error) => {
+            debug!(path = trimmed, %error, "Cannot open cover source image");
+            return None;
+        }
+    };
+    let metadata: std::fs::Metadata = match file.metadata().await {
         Ok(meta) => meta,
         Err(error) => {
             debug!(path = trimmed, %error, "Skipping unavailable cover source image");
@@ -53,14 +195,10 @@ async fn read_bounded_local_image(raw_path: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    let file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) => {
-            debug!(path = trimmed, %error, "Cannot open cover source image");
-            return None;
-        }
-    };
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len())
+        .unwrap_or(MAX_POSTER_FILE_BYTES)
+        .min(MAX_POSTER_FILE_BYTES);
+    let mut bytes = Vec::with_capacity(capacity);
     let mut limited = file.take(MAX_POSTER_FILE_BYTES as u64 + 1);
     if let Err(error) = limited.read_to_end(&mut bytes).await {
         debug!(path = trimmed, %error, "Cannot read cover source image");

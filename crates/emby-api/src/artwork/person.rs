@@ -70,7 +70,7 @@ pub(crate) async fn serve_person_image(
                 .unwrap_or("image/jpeg");
             let outcome = serve_local_image_file(
                 state,
-                user_id,
+                principal,
                 file,
                 tag,
                 mime,
@@ -110,7 +110,7 @@ pub(crate) async fn serve_person_image(
             let tag = stable_tag(&format!("person-primary:{seed}"));
             return person_placeholder_image_response(
                 state,
-                user_id,
+                principal,
                 &tag,
                 include_body,
                 q,
@@ -125,7 +125,8 @@ pub(crate) async fn serve_person_image(
             image_url,
             primary_image_tag: record.person.primary_image_tag,
         };
-        match serve_remote_portrait(state, user_id, &remote, include_body, q, request_headers).await
+        match serve_remote_portrait(state, principal, &remote, include_body, q, request_headers)
+            .await
         {
             Ok(Some(response)) => return response,
             Ok(None) if attempt == 0 => {
@@ -158,7 +159,7 @@ pub(crate) async fn serve_person_image(
 /// None asks the caller to resolve a newer source after dropping the download lock.
 async fn serve_remote_portrait(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     remote: &RemotePortrait,
     include_body: bool,
     q: &ImageQuery,
@@ -273,7 +274,7 @@ async fn serve_remote_portrait(
     };
     let result = render_or_fetch_cached_variant(
         state,
-        user_id,
+        principal,
         key,
         plan.output_mime(mime),
         include_body,
@@ -339,7 +340,7 @@ pub(super) fn remote_person_download_key(remote: &RemotePortrait) -> String {
 
 async fn person_placeholder_image_response(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     tag: &str,
     include_body: bool,
     q: &ImageQuery,
@@ -347,7 +348,7 @@ async fn person_placeholder_image_response(
 ) -> Response {
     render_cached_placeholder_image(
         state,
-        user_id,
+        principal,
         PlaceholderImage::Person(tag.to_owned()),
         tag,
         q,

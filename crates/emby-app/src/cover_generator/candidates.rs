@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) const MAX_CANDIDATE_PAGE_SIZE: usize = 128;
+pub(super) const MAX_SCANNED_CANDIDATES: usize = 512;
+
+#[derive(Clone, Copy)]
+pub(super) struct CandidatePaginationBudget {
+    pub(super) limit: usize,
+    pub(super) batch_size: usize,
+    pub(super) max_page_size: usize,
+    pub(super) max_scanned_candidates: usize,
+    pub(super) mode: CoverSelectionMode,
+    pub(super) shuffle_seed: u64,
+}
+
+struct PaginationState {
+    offset: usize,
+    scanned_candidates: usize,
+    more: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn collect_target_posters(
     state: &ImageStore,
@@ -11,8 +30,38 @@ pub async fn collect_target_posters(
     seed: u64,
     limit: usize,
 ) -> AppResult<Vec<CoverPosterInput>> {
+    Ok(collect_target_posters_cancellable(
+        state,
+        target,
+        mode,
+        pinned,
+        excluded,
+        prefer_backdrop,
+        seed,
+        limit,
+        None,
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_target_posters_cancellable(
+    state: &ImageStore,
+    target: &TargetDescriptor,
+    mode: CoverSelectionMode,
+    pinned: &[i64],
+    excluded: &[i64],
+    prefer_backdrop: bool,
+    seed: u64,
+    limit: usize,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<Option<Vec<CoverPosterInput>>> {
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
+    }
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     use emby_catalog::covers::{
@@ -24,40 +73,180 @@ pub async fn collect_target_posters(
         TargetSource::Collection(collection) => CoverSource::Collection(collection.id),
     };
     let batch_size = candidate_batch_size(limit);
-    let mut seen = HashSet::new();
-    let mut posters = Vec::with_capacity(limit);
-    let mut ids = resolve_pinned_entities(&state.db, pinned).await?;
-    let mut offset = 0;
-    let mut more = true;
-    while more {
-        if ids.len() < limit {
-            // Grow the ID page if files are missing, so a stale directory
-            // doesn't trigger a full re-ranking for every few dozen paths.
-            let (mut candidates, has_next) = candidate_entities(
-                &state.db,
-                source,
-                mode,
-                excluded,
-                offset,
-                batch_size + offset,
+    let pinned_ids = resolve_pinned_entities(&state.db, pinned).await?;
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
+    }
+
+    let shuffle_seed = seed ^ (target.target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let budget = CandidatePaginationBudget {
+        limit,
+        batch_size,
+        max_page_size: MAX_CANDIDATE_PAGE_SIZE,
+        max_scanned_candidates: MAX_SCANNED_CANDIDATES,
+        mode,
+        shuffle_seed,
+    };
+    let prefetch_options = PrefetchOptions {
+        prefer_backdrop,
+        limit,
+    };
+
+    collect_posters_paginated(
+        pinned_ids,
+        budget,
+        cancel_rx,
+        |offset, page_limit| async move {
+            candidate_entities(&state.db, source, mode, excluded, offset, page_limit)
+                .await
+                .map_err(AppError::from)
+        },
+        |batch, mut posters| async move {
+            let completed = append_local_entity_posters_cancellable(
+                state,
+                &batch,
+                prefetch_options,
+                &mut posters,
+                cancel_rx,
             )
             .await?;
-            more = has_next;
-            offset += candidates.len();
-            if mode == CoverSelectionMode::Random {
-                let mix_seed = seed ^ (target.target_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                deterministic_shuffle(&mut candidates, mix_seed);
-            }
-            ids.extend(candidates.into_iter().flatten());
+            Ok(completed.then_some(posters))
+        },
+    )
+    .await
+}
+
+pub(super) fn next_candidate_page_size(
+    batch_size: usize,
+    offset: usize,
+    max_page_size: usize,
+    remaining_budget: usize,
+) -> usize {
+    if remaining_budget == 0 {
+        return 0;
+    }
+    batch_size
+        .saturating_add(offset)
+        .min(max_page_size.max(1))
+        .min(remaining_budget)
+}
+
+pub(super) async fn collect_posters_paginated<Fetch, FetchFut, Load, LoadFut>(
+    mut ids: Vec<i64>,
+    budget: CandidatePaginationBudget,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    mut fetch_page: Fetch,
+    mut load_batch: Load,
+) -> AppResult<Option<Vec<CoverPosterInput>>>
+where
+    Fetch: FnMut(usize, usize) -> FetchFut,
+    FetchFut: Future<Output = AppResult<(Vec<Option<i64>>, bool)>>,
+    Load: FnMut(Vec<i64>, Vec<CoverPosterInput>) -> LoadFut,
+    LoadFut: Future<Output = AppResult<Option<Vec<CoverPosterInput>>>>,
+{
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
+    }
+    if budget.limit == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    let chunk_size = budget.batch_size.max(1);
+    let mut seen = HashSet::new();
+    let mut posters = Vec::with_capacity(budget.limit);
+    let mut pagination = PaginationState {
+        offset: 0,
+        scanned_candidates: 0,
+        more: true,
+    };
+
+    while pagination.more || !ids.is_empty() {
+        if is_cancelled(cancel_rx) {
+            return Ok(None);
+        }
+        if ids.len() < budget.limit
+            && pagination.more
+            && !fetch_and_extend_candidates(
+                &mut ids,
+                &mut pagination,
+                budget,
+                cancel_rx,
+                &mut fetch_page,
+            )
+            .await?
+        {
+            return Ok(None);
         }
         ids.retain(|id| seen.insert(*id));
-        for batch in ids.chunks(batch_size) {
-            append_local_entity_posters(state, batch, prefer_backdrop, limit, &mut posters).await?;
-            if posters.len() == limit {
-                return Ok(posters);
+        if ids.is_empty() {
+            continue;
+        }
+        for batch in ids.chunks(chunk_size) {
+            if is_cancelled(cancel_rx) {
+                return Ok(None);
+            }
+            let Some(updated) = load_batch(batch.to_vec(), posters).await? else {
+                return Ok(None);
+            };
+            posters = updated;
+            if posters.len() >= budget.limit {
+                return Ok(Some(posters));
             }
         }
         ids.clear();
     }
-    Ok(posters)
+    Ok(Some(posters))
+}
+
+async fn fetch_and_extend_candidates<Fetch, FetchFut>(
+    ids: &mut Vec<i64>,
+    pagination: &mut PaginationState,
+    budget: CandidatePaginationBudget,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+    fetch_page: &mut Fetch,
+) -> AppResult<bool>
+where
+    Fetch: FnMut(usize, usize) -> FetchFut,
+    FetchFut: Future<Output = AppResult<(Vec<Option<i64>>, bool)>>,
+{
+    let remaining_budget = budget
+        .max_scanned_candidates
+        .saturating_sub(pagination.scanned_candidates);
+    let page_limit = next_candidate_page_size(
+        budget.batch_size.max(1),
+        pagination.offset,
+        budget.max_page_size,
+        remaining_budget,
+    );
+    if page_limit == 0 {
+        pagination.more = false;
+        return Ok(true);
+    }
+
+    // Grow the ID page within strict per-page and total scan budgets so a stale
+    // directory neither re-ranks every few dozen paths nor scans unbounded rows.
+    let (mut candidates, has_next) = fetch_page(pagination.offset, page_limit).await?;
+    if is_cancelled(cancel_rx) {
+        return Ok(false);
+    }
+    let fetched_len = candidates.len();
+    pagination.offset = pagination.offset.saturating_add(fetched_len);
+    pagination.more = has_next && fetched_len > 0;
+    if budget.mode == CoverSelectionMode::Random {
+        deterministic_shuffle(&mut candidates, budget.shuffle_seed);
+        // Random collection membership returns the full pool in one call.
+        // Shuffle before capping so the deterministic seed sequence stays
+        // identical while filesystem reads remain bounded.
+        ids.extend(candidates.into_iter().flatten().take(remaining_budget));
+        pagination.scanned_candidates = pagination
+            .scanned_candidates
+            .saturating_add(fetched_len.min(remaining_budget));
+    } else {
+        pagination.scanned_candidates = pagination.scanned_candidates.saturating_add(fetched_len);
+        ids.extend(candidates.into_iter().flatten());
+    }
+    if pagination.scanned_candidates >= budget.max_scanned_candidates {
+        pagination.more = false;
+    }
+    Ok(true)
 }

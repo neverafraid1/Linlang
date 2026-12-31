@@ -175,27 +175,48 @@ impl ImageStoreContext for ImageStore {
     }
 }
 
+/// Parse a standard Emby image type name (case-insensitive) into its canonical
+/// PascalCase identifier. Returns `None` for unknown image types.
+pub fn parse_known_image_type(image_type: &str) -> Option<&'static str> {
+    match image_type.trim().to_ascii_lowercase().as_str() {
+        "primary" => Some("Primary"),
+        "art" => Some("Art"),
+        "backdrop" => Some("Backdrop"),
+        "banner" => Some("Banner"),
+        "logo" => Some("Logo"),
+        "thumb" => Some("Thumb"),
+        "disc" => Some("Disc"),
+        "box" => Some("Box"),
+        "boxrear" => Some("BoxRear"),
+        "menu" => Some("Menu"),
+        "chapter" => Some("Chapter"),
+        "screenshot" => Some("Screenshot"),
+        "profile" => Some("Profile"),
+        _ => None,
+    }
+}
+
 /// Normalize standard Emby image type names to canonical PascalCase so
 /// case-insensitive URL/query parameters (e.g. `primary`, `LOGO`) never
 /// create duplicate DB rows or miss exact-case lookups.
 pub fn canonical_image_type(image_type: &str) -> String {
-    let trimmed = image_type.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "primary" => "Primary".into(),
-        "art" => "Art".into(),
-        "backdrop" => "Backdrop".into(),
-        "banner" => "Banner".into(),
-        "logo" => "Logo".into(),
-        "thumb" => "Thumb".into(),
-        "disc" => "Disc".into(),
-        "box" => "Box".into(),
-        "boxrear" => "BoxRear".into(),
-        "menu" => "Menu".into(),
-        "chapter" => "Chapter".into(),
-        "screenshot" => "Screenshot".into(),
-        "profile" => "Profile".into(),
-        _ => trimmed.to_string(),
+    parse_known_image_type(image_type)
+        .map(str::to_owned)
+        .unwrap_or_else(|| image_type.trim().to_string())
+}
+
+const IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Compute the SHA-256 content tag for image bytes, offloading large payloads
+/// onto the Tokio blocking pool so multi-megabyte uploads never stall async
+/// worker threads while tiny images keep a zero-overhead inline fast path.
+pub(crate) async fn image_content_tag_async(body: Bytes) -> AppResult<String> {
+    if body.len() <= IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES {
+        return Ok(emby_metadata::images::image_content_tag(&body));
     }
+    tokio::task::spawn_blocking(move || emby_metadata::images::image_content_tag(&body))
+        .await
+        .map_err(|error| AppError::InternalError(format!("Image hash task failed: {error}")))
 }
 
 /// Dropping the request detaches a blocking task. Its decode slot must stay
@@ -276,14 +297,15 @@ async fn store_changed_image(
     body: &Bytes,
     content_type: Option<&str>,
 ) -> AppResult<StoredImage> {
-    let image = emby_metadata::images::TaggedImage::new(body);
-    if let Some((path, tag)) = existing
-        && tag == image.tag()
+    if let Some((path, existing_tag)) = existing
         && tokio::fs::symlink_metadata(path)
             .await
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() == body.len() as u64)
     {
-        return Ok(StoredImage::Unchanged);
+        let computed_tag = image_content_tag_async(body.clone()).await?;
+        if existing_tag.as_str() == computed_tag {
+            return Ok(StoredImage::Unchanged);
+        }
     }
     // Validate & measure before persisting the blob so corrupt payloads never
     // produce orphaned files or invalid database image rows.
@@ -291,7 +313,9 @@ async fn store_changed_image(
     let format = content_type
         .and_then(format_from_content_type)
         .unwrap_or_else(|| infer_image_format(body));
-    let stored = image.store(cache_dir, content_type, Some(format)).await?;
+    let stored =
+        emby_metadata::images::store_image_blob(cache_dir, body, content_type, Some(format))
+            .await?;
     Ok(StoredImage::Updated(stored, dimensions))
 }
 
@@ -620,5 +644,49 @@ pub fn infer_image_format(body: &[u8]) -> &'static str {
         "bmp"
     } else {
         "jpg"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_known_image_type_accepts_standard_emby_types_and_rejects_unknown() {
+        for (raw, expected) in [
+            ("primary", "Primary"),
+            ("ART", "Art"),
+            ("Backdrop", "Backdrop"),
+            ("banner", "Banner"),
+            ("LOGO", "Logo"),
+            ("Thumb", "Thumb"),
+            ("disc", "Disc"),
+            ("box", "Box"),
+            ("boxrear", "BoxRear"),
+            ("Menu", "Menu"),
+            ("chapter", "Chapter"),
+            ("SCREENSHOT", "Screenshot"),
+            (" profile ", "Profile"),
+        ] {
+            assert_eq!(parse_known_image_type(raw), Some(expected));
+            assert_eq!(canonical_image_type(raw), expected);
+        }
+        for unknown in ["", " ", "Poster", "Fanart", "Primary/0", "../etc"] {
+            assert_eq!(parse_known_image_type(unknown), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_content_tag_async_matches_sync_hash_for_inline_and_offloaded_payloads() {
+        let small = Bytes::from_static(b"small-image-bytes");
+        assert_eq!(
+            image_content_tag_async(small.clone()).await.unwrap(),
+            emby_metadata::images::image_content_tag(&small)
+        );
+        let large = Bytes::from(vec![0x5a_u8; IMAGE_HASH_OFFLOAD_THRESHOLD_BYTES + 1024]);
+        assert_eq!(
+            image_content_tag_async(large.clone()).await.unwrap(),
+            emby_metadata::images::image_content_tag(&large)
+        );
     }
 }

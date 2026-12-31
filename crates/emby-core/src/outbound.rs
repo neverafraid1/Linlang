@@ -1,7 +1,25 @@
 //! Common HTTP destination policy for configured services and redirect targets.
-use std::{net::IpAddr, str::FromStr};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
+};
 
 pub const MAX_HTTP_REDIRECTS: usize = 10;
+
+/// Destination IP/hostname policy for outbound server-side metadata and artwork
+/// HTTP requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum OutboundPolicy {
+    /// Public Internet destinations only (default for all production paths).
+    #[default]
+    PublicOnly,
+    /// Explicit opt-in for local mock HTTP servers in tests: permits loopback
+    /// destinations (`127.0.0.1`, `::1`, `localhost`) in addition to public
+    /// addresses while still rejecting non-loopback private LAN, link-local,
+    /// CGNAT, cloud metadata endpoints, embedded credentials, and non-HTTP(S)
+    /// schemes.
+    AllowLoopbackForTests,
+}
 
 fn is_blocked_metadata_ipv4(v4: std::net::Ipv4Addr) -> bool {
     matches!(
@@ -52,6 +70,142 @@ pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
         IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
     }
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    // 198.18.0.0/15 is intentionally preserved because transparent proxy tools
+    // (Clash / Mihomo / Surge Fake-IP) map public domains into that range.
+    !(a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 88 && c == 99)
+        || (a == 192 && b == 168)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224)
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    if is_blocked_metadata_ipv6(v6) {
+        return false;
+    }
+    let segs = v6.segments();
+    // Reject deprecated IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96` and
+    // `64:ff9b:1::/48`), and any space outside global unicast `2000::/3`.
+    if segs[..6] == [0; 6] || (segs[0] == 0x0064 && segs[1] == 0xff9b) {
+        return false;
+    }
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude special-purpose allocations inside `2000::/3`: Teredo,
+    // benchmarking, ORCHID/ORCHIDv2, documentation (`2001:db8::/32`,
+    // `3fff::/20`), and deprecated 6to4 (`2002::/16`).
+    !(segs[0] == 0x2002
+        || (segs[0] == 0x2001
+            && (segs[1] == 0x0000
+                || segs[1] == 0x0db8
+                || (segs[1] == 0x0002 && segs[2] == 0x0000)
+                || (segs[1] & 0xfff0) == 0x0010
+                || (segs[1] & 0xfff0) == 0x0020))
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000))
+}
+
+/// Returns `true` when `ip` is publicly routable (or inside the Clash / Mihomo /
+/// Surge Fake-IP `198.18.0.0/15` range), blocking loopback, RFC 1918 private,
+/// link-local, CGNAT, cloud IMDS, multicast, reserved, IPv4-mapped private,
+/// deprecated IPv4-compatible (`::/96`), and NAT64 (`64:ff9b::/96`) addresses.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Returns `true` when `ip` satisfies `policy`.
+pub fn is_allowed_outbound_ip(ip: IpAddr, policy: OutboundPolicy) -> bool {
+    match policy {
+        OutboundPolicy::PublicOnly => is_public_ip(ip),
+        OutboundPolicy::AllowLoopbackForTests => is_public_ip(ip) || is_loopback_ip(ip),
+    }
+}
+
+fn is_blocked_local_domain(lower_host: &str, allow_loopback: bool) -> bool {
+    if lower_host.is_empty() {
+        return true;
+    }
+    if lower_host == "localhost" || lower_host.ends_with(".localhost") {
+        return !allow_loopback;
+    }
+    lower_host == "local"
+        || lower_host.ends_with(".local")
+        || lower_host == "internal"
+        || lower_host.ends_with(".internal")
+        || lower_host == "localdomain"
+        || lower_host.ends_with(".localdomain")
+        || !lower_host.contains('.')
+}
+
+/// Validate that `raw` is a safe public `http://` or `https://` URL: blocks
+/// non-HTTP(S) schemes, embedded credentials, cloud IMDS endpoints,
+/// `.localhost`/`.local`/`.internal`/single-label hostnames, and any non-public
+/// literal IPv4/IPv6 address while preserving `198.18.0.0/15` Fake-IPs.
+pub fn validate_public_http_url(raw: &str) -> Result<url::Url, &'static str> {
+    validate_outbound_http_url(raw, OutboundPolicy::PublicOnly)
+}
+
+/// Validate an outbound HTTP(S) URL against `policy`.
+pub fn validate_outbound_http_url(
+    raw: &str,
+    policy: OutboundPolicy,
+) -> Result<url::Url, &'static str> {
+    let parsed = validate_http_url(raw)?;
+    if parsed.port_or_known_default().is_none() {
+        return Err("must include a valid port");
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if !is_allowed_outbound_ip(IpAddr::V4(v4), policy) {
+                return Err("target IP address is not allowed");
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if !is_allowed_outbound_ip(IpAddr::V6(v6), policy) {
+                return Err("target IP address is not allowed");
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower_host = domain.trim_end_matches('.').to_ascii_lowercase();
+            let allow_loopback = policy == OutboundPolicy::AllowLoopbackForTests;
+            if let Ok(ip) = IpAddr::from_str(&lower_host) {
+                if !is_allowed_outbound_ip(ip, policy) {
+                    return Err("target IP address is not allowed");
+                }
+            } else if is_blocked_local_domain(&lower_host, allow_loopback) {
+                return Err("target host is not allowed");
+            }
+        }
+        None => return Err("must include a host"),
+    }
+    Ok(parsed)
 }
 
 fn is_blocked_metadata_host(lower_host: &str) -> bool {
@@ -228,6 +382,165 @@ mod tests {
             assert!(
                 !is_blocked_metadata_ip(ip),
                 "expected normal LAN/public IP to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_public_ip_blocks_private_special_and_transitional_ranges_while_preserving_fake_ip() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "127.0.0.1",
+            "127.1.2.3",
+            "169.254.1.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.1.10",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "::8.8.8.8",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:169.254.169.254",
+            "::ffff:100.64.0.1",
+            "::ffff:0:1.1.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b:1::1",
+            "fc00::1",
+            "fd00::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "fe80::a9fe:a9fe",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2002:7f00:1::1",
+            "3fff::1",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid test IP");
+            assert!(
+                !is_public_ip(ip),
+                "expected non-public IP to be blocked: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "100.63.255.254",
+            "100.128.0.1",
+            "172.15.255.254",
+            "172.32.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:1.1.1.1",
+            "::ffff:198.18.0.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450:4001::64",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid test IP");
+            assert!(
+                is_public_ip(ip),
+                "expected public or Fake-IP address to be allowed: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_public_http_url_blocks_internal_hosts_credentials_and_non_public_ips() {
+        for blocked in [
+            "http://127.0.0.1/poster.jpg",
+            "http://2130706433/poster.jpg",
+            "http://0x7f000001/poster.jpg",
+            "http://[::1]/poster.jpg",
+            "http://[::ffff:127.0.0.1]/poster.jpg",
+            "http://[::169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://10.0.0.1/poster.jpg",
+            "http://172.16.0.1/poster.jpg",
+            "http://192.168.1.1/poster.jpg",
+            "http://100.64.0.1/poster.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost/poster.jpg",
+            "http://api.localhost/poster.jpg",
+            "http://api.localhost./poster.jpg",
+            "http://nas.local/poster.jpg",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://service.internal/poster.jpg",
+            "http://postgres:5432/poster.jpg",
+            "https://user:pass@image.tmdb.org/t/p/original/a.jpg",
+            "file:///etc/passwd",
+            "ftp://image.tmdb.org/a.jpg",
+        ] {
+            assert!(
+                validate_public_http_url(blocked).is_err(),
+                "expected public URL validator to reject: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "https://image.tmdb.org/t/p/original/poster.jpg",
+            "http://assets.fanart.tv/fanart/movies/1/movieposter/p.jpg",
+            "https://1.1.1.1/poster.jpg",
+            "http://198.18.0.1/poster.jpg",
+            "https://[2606:4700:4700::1111]/poster.jpg",
+        ] {
+            assert!(
+                validate_public_http_url(allowed).is_ok(),
+                "expected public URL validator to allow: {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_loopback_policy_permits_only_loopback_and_still_blocks_lan_and_imds() {
+        for allowed in [
+            "http://127.0.0.1:8080/poster.jpg",
+            "http://[::1]:8080/poster.jpg",
+            "http://localhost:8080/poster.jpg",
+            "https://image.tmdb.org/poster.jpg",
+        ] {
+            assert!(
+                validate_outbound_http_url(allowed, OutboundPolicy::AllowLoopbackForTests).is_ok(),
+                "expected AllowLoopbackForTests to allow: {allowed}"
+            );
+        }
+        for blocked in [
+            "http://192.168.1.10/poster.jpg",
+            "http://10.0.0.5/poster.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://nas.local/poster.jpg",
+            "http://user:secret@127.0.0.1:8080/poster.jpg",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_outbound_http_url(blocked, OutboundPolicy::AllowLoopbackForTests).is_err(),
+                "expected AllowLoopbackForTests to still reject: {blocked}"
             );
         }
     }

@@ -12,10 +12,12 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{
-    ProviderHttp, ProviderResponse, classify_upstream_http_status, classify_upstream_request_error,
+    MAX_METADATA_JSON_BYTES, OutboundPolicy, ProviderHttp, ProviderResponse,
+    classify_upstream_http_status, read_bounded_bytes, send_get_with_redirects,
 };
 
 const BUDGET: usize = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const NOT_FOUND_TTL: Duration = Duration::from_secs(10 * 60);
 const TRANSIENT_TTL: Duration = Duration::from_secs(60);
 
@@ -143,38 +145,53 @@ fn artwork_cache_key(mut url: Url) -> Arc<str> {
 }
 
 /// Successful image bodies stream to the blob store. Only negative responses
-/// occupy the shared JSON cache, even for simultaneous requests to a dead URL.
-pub(crate) async fn get_artwork_response(
+/// occupy the shared response cache; identical-URL in-flight coalescing is
+/// performed by `images.rs` on the full (unstripped) URL hash so distinct
+/// authorization query parameters never block or share bytes with each other.
+pub(crate) async fn get_artwork_response_with_policy(
     client: &reqwest::Client,
     url: &str,
+    policy: OutboundPolicy,
 ) -> ProviderResult<reqwest::Response> {
-    let url = Url::parse(url)
+    let validated =
+        emby_core::outbound::validate_outbound_http_url(url, policy).map_err(|reason| {
+            MetadataError::ValidationError(format!("Invalid artwork URL: {reason}"))
+        })?;
+    let parsed = Url::parse(validated.as_str())
         .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
-    let key = artwork_cache_key(url.clone());
-    let missing = || MetadataError::NotFound("Artwork HTTP 404 Not Found".into());
-    let mut flight = match super::RESPONSE_CACHE.acquire(key, false).await {
-        Lookup::Hit(body) => {
-            let _ = body.into_result()?;
-            return Err(missing());
-        }
-        Lookup::Leader(flight) => flight,
-    };
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| classify_upstream_request_error("Artwork", error))
-        .inspect_err(|error| flight.cooldown(error))?;
-    if response.status() == StatusCode::NOT_FOUND {
-        flight.store(Body::Missing, NOT_FOUND_TTL);
-        return Err(missing());
+    let key = artwork_cache_key(parsed);
+    if let Some(body) = super::RESPONSE_CACHE.lookup_negative(&key) {
+        let _ = body.into_result()?;
+        return Err(MetadataError::NotFound("Artwork HTTP 404 Not Found".into()));
     }
-    if !response.status().is_success() {
-        let error = classify_upstream_http_status("Artwork", response.status());
-        if error.is_retryable() {
-            flight.cooldown(&error);
+    let response = match send_get_with_redirects(
+        "Artwork",
+        client,
+        validated.as_str(),
+        reqwest::header::HeaderMap::new(),
+        policy,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(body) = negative_body_from_error(&error) {
+                super::RESPONSE_CACHE.store_negative(key, body, TRANSIENT_TTL);
+            }
             return Err(error);
         }
+    };
+    let status = response.status();
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        super::RESPONSE_CACHE.store_negative(key, Body::Missing, NOT_FOUND_TTL);
+        return Err(MetadataError::NotFound(format!("Artwork HTTP {status}")));
+    }
+    if !status.is_success() {
+        let error = classify_upstream_http_status("Artwork", status);
+        if let Some(body) = negative_body_from_error(&error) {
+            super::RESPONSE_CACHE.store_negative(key, body, TRANSIENT_TTL);
+        }
+        return Err(error);
     }
     Ok(response)
 }
@@ -247,7 +264,7 @@ impl State {
         self.remove(&key);
         self.oldest.retain(|old| old.as_ref() != key.as_ref());
         let cost = key.len() + body.len() + size_of::<Entry>() + 2 * size_of::<Arc<str>>() + 64;
-        if cost > BUDGET {
+        if cost > MAX_CACHE_ENTRY_BYTES || cost > BUDGET {
             return;
         }
         while self.bytes + cost > BUDGET {
@@ -304,6 +321,14 @@ impl Drop for Inflight<'_> {
 }
 
 impl ProviderResponseCache {
+    fn lookup_negative(&self, key: &str) -> Option<Body> {
+        lock_unpoisoned(&self.0).lookup(key)
+    }
+
+    fn store_negative(&self, key: Arc<str>, body: Body, ttl: Duration) {
+        lock_unpoisoned(&self.0).insert(key, body, ttl);
+    }
+
     async fn acquire(&self, key: Arc<str>, bypass: bool) -> Lookup<'_> {
         loop {
             let mut waiting = {
@@ -333,19 +358,24 @@ impl ProviderResponseCache {
     }
 }
 
+fn negative_body_from_error(error: &MetadataError) -> Option<Body> {
+    match error {
+        MetadataError::GatewayTimeout(message) => Some(Body::Timeout(message.as_str().into())),
+        MetadataError::TransientGateway(message) => Some(Body::Gateway(message.as_str().into())),
+        MetadataError::RateLimited(message) => Some(Body::RateLimited(message.as_str().into())),
+        _ => None,
+    }
+}
+
 impl Inflight<'_> {
     fn store(&mut self, body: Body, ttl: Duration) {
         self.outcome = Some((body, ttl));
     }
 
     fn cooldown(&mut self, error: &MetadataError) {
-        let body = match error {
-            MetadataError::GatewayTimeout(message) => Body::Timeout(message.as_str().into()),
-            MetadataError::TransientGateway(message) => Body::Gateway(message.as_str().into()),
-            MetadataError::RateLimited(message) => Body::RateLimited(message.as_str().into()),
-            _ => return,
-        };
-        self.store(body, TRANSIENT_TTL);
+        if let Some(body) = negative_body_from_error(error) {
+            self.store(body, TRANSIENT_TTL);
+        }
     }
 }
 
@@ -382,18 +412,21 @@ impl ProviderHttp {
             flight.cooldown(&error);
             return Err(error);
         }
-        let bytes = self
-            .cancellable(response.response.bytes())
-            .await?
-            .map_err(|error| classify_upstream_request_error(self.name, error))
-            .inspect_err(|error| flight.cooldown(error))?;
+        let name = self.name;
+        let bytes = read_bounded_bytes(
+            name,
+            response.response,
+            MAX_METADATA_JSON_BYTES,
+            self.cancel_rx.as_ref(),
+            |limit| MetadataError::BadGateway(format!("{name} 响应体超过上限（{limit} 字节）")),
+        )
+        .await
+        .inspect_err(|error| flight.cooldown(error))?;
         let parsed = self.parse_bytes(&bytes)?;
-        if bytes.len() <= BUDGET {
-            flight.store(
-                Body::Json(Arc::from(bytes.as_ref())),
-                CacheKind::for_path(path).ttl(),
-            );
-        }
+        flight.store(
+            Body::Json(Arc::from(bytes)),
+            CacheKind::for_path(path).ttl(),
+        );
         Ok(parsed)
     }
 
@@ -464,14 +497,30 @@ mod tests {
     #[test]
     fn evicts_oldest_and_bounds_negative_entries_too() {
         let mut state = State::default();
-        let body: Arc<[u8]> = vec![0; BUDGET / 2].into();
+        let body: Arc<[u8]> = vec![0; MAX_CACHE_ENTRY_BYTES - 512].into();
         state.insert("missing".into(), Body::Missing, NOT_FOUND_TTL);
-        state.insert("one".into(), Body::Json(body.clone()), NOT_FOUND_TTL);
-        state.insert("two".into(), Body::Json(body), NOT_FOUND_TTL);
+        for key in ["one", "two", "three", "four", "five"] {
+            state.insert(key.into(), Body::Json(body.clone()), NOT_FOUND_TTL);
+        }
         assert!(state.lookup("missing").is_none());
         assert!(state.lookup("one").is_none());
-        assert!(state.lookup("two").is_some());
+        assert!(state.lookup("five").is_some());
         assert!(state.bytes <= BUDGET);
+    }
+
+    #[test]
+    fn oversized_single_entry_is_rejected_without_evicting_existing_cache() {
+        let mut state = State::default();
+        let kept: Arc<[u8]> = vec![7; 1024].into();
+        state.insert("keep".into(), Body::Json(kept), NOT_FOUND_TTL);
+        let bytes_before = state.bytes;
+
+        let giant: Arc<[u8]> = vec![9; MAX_CACHE_ENTRY_BYTES + 1].into();
+        state.insert("giant".into(), Body::Json(giant), NOT_FOUND_TTL);
+
+        assert!(state.lookup("giant").is_none());
+        assert!(state.lookup("keep").is_some());
+        assert_eq!(state.bytes, bytes_before);
     }
 
     #[test]
@@ -576,5 +625,84 @@ mod tests {
         }
         assert!(key_a.contains("file=poster_a.jpg"));
         assert!(key_b.contains("file=poster_b.jpg"));
+    }
+
+    async fn write_oversized_json_response(stream: &mut tokio::net::TcpStream, chunked: bool) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let mut reader = BufReader::new(&mut *stream);
+        let mut req = String::new();
+        while !req.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut req).await.unwrap(), 0);
+        }
+        if !chunked {
+            let declared = MAX_METADATA_JSON_BYTES + 1;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            return;
+        }
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let block = vec![b' '; 256 * 1024];
+        let chunk_head = format!("{:x}\r\n", block.len());
+        // 33 * 256 KiB = 8.25 MiB > MAX_METADATA_JSON_BYTES (8 MiB).
+        for _ in 0..33 {
+            let write_ok = stream.write_all(chunk_head.as_bytes()).await.is_ok()
+                && stream.write_all(&block).await.is_ok()
+                && stream.write_all(b"\r\n").await.is_ok();
+            if !write_ok {
+                break;
+            }
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn cached_get_rejects_declared_and_chunked_responses_over_8mib_without_cooldown()
+    -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            for chunked in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                write_oversized_json_response(&mut stream, chunked).await;
+            }
+        });
+
+        let mut http = ProviderHttp::new(
+            "TMDB",
+            &base_url,
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()?,
+            Arc::new(crate::provider::ProviderRateLimiter::new(1, Duration::ZERO)),
+        );
+        http.cache = Arc::default();
+
+        for path in ["/movie/1", "/movie/2"] {
+            let err = http
+                .cached_get::<serde_json::Value>(
+                    path,
+                    &[],
+                    http.send_with_rate_limit_retry(reqwest::Method::GET, path, |r| r),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MetadataError::BadGateway(_)), "{err:?}");
+            assert!(!err.is_retryable());
+        }
+        assert!(
+            lock_unpoisoned(&http.cache.0).entries.is_empty(),
+            "oversized response must not poison transient cooldown cache"
+        );
+        server.await?;
+        Ok(())
     }
 }

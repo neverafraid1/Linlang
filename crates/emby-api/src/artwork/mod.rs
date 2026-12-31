@@ -46,11 +46,13 @@ use emby_catalog::presentation::stable_tag;
 use person::*;
 use plan::*;
 #[cfg(test)]
-use remote::build_proxied_image_response;
+use remote::{build_proxied_image_response, map_upstream_remote_image_error_status};
 use render::*;
 use serve::*;
 
-use emby_app::image_store::{canonical_image_type, infer_image_format};
+#[cfg(test)]
+use emby_app::image_store::canonical_image_type;
+use emby_app::image_store::{infer_image_format, parse_known_image_type};
 use emby_catalog::libraries::library_fallback_primary_image_tag;
 pub(crate) use person::serve_person_image;
 pub(crate) use plan::{

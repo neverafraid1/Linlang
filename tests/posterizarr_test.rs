@@ -526,6 +526,7 @@ async fn scrape(f: &Fixture, state: &ServiceFactory, id: i64) -> Result<ScrapeOu
         .provider_bundle("en", "US")?;
     let mut opts = ScrapeOptions::from_library_options(&options(), "Movie");
     opts.library_name = Some("Movies".into());
+    opts.outbound_policy = emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests;
     let tmdb = MockProvider("TheMovieDb", f);
     let fanart = MockProvider("FanArt", f);
     let mut sources = bundle.scrape_sources();

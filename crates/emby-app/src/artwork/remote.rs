@@ -1,9 +1,9 @@
 //! Remote image fetch, verification and storage share one process-wide budget.
 use super::assets::ImageOwner;
-use super::scheduler::{ImageRenderPermit, ImageRenderScheduler};
+use super::scheduler::{ImageRenderPermit, ImageRenderScheduler, RenderBucket};
 use crate::{
     AppError, AppResult,
-    http_client::ProxyHttpClientCache,
+    http_client::{HttpClientSnapshot, ProxyHttpClientCache},
     image_store::{
         ImageDimensions, ImageInput, ImageStore, ImageStoreContext, canonical_image_type,
         save_image_bytes_inner, save_uploaded_image_bytes,
@@ -16,7 +16,7 @@ use emby_core::{
 };
 use futures_util::StreamExt;
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -67,14 +67,25 @@ impl RemoteImages {
     }
 
     pub async fn acquire_image_render_permit(&self) -> crate::AppResult<ImageRenderPermit> {
-        self.image_render_scheduler.acquire(Uuid::nil()).await
+        self.image_render_scheduler
+            .acquire(RenderBucket::InternalValidation)
+            .await
+    }
+
+    pub async fn acquire_image_render_permit_for_bucket(
+        &self,
+        bucket: RenderBucket,
+    ) -> crate::AppResult<ImageRenderPermit> {
+        self.image_render_scheduler.acquire(bucket).await
     }
 
     pub async fn acquire_image_render_permit_for_user(
         &self,
         user_id: Uuid,
     ) -> crate::AppResult<ImageRenderPermit> {
-        self.image_render_scheduler.acquire(user_id).await
+        self.image_render_scheduler
+            .acquire(RenderBucket::Authenticated(user_id))
+            .await
     }
 
     pub async fn acquire_remote_image_download_permit(
@@ -91,17 +102,31 @@ impl RemoteImages {
             .set_max_concurrent(limit.clamp(1, MAX_IMAGE_RENDER_CONCURRENCY));
     }
 
-    pub async fn image_http_client(&self) -> AppResult<reqwest::Client> {
+    pub async fn image_http_client_snapshot(&self) -> AppResult<HttpClientSnapshot> {
         // Redirects are followed by the image route only after every target
-        // has passed the same SSRF checks as the original URL.
+        // has passed the same SSRF checks as the original URL. Direct mode
+        // disables implicit environment proxies and installs a validating DNS
+        // resolver so connection establishment uses the exact validated IPs.
         self.image_http_client
-            .get_or_build(&self.runtime_config, |builder| {
-                builder
+            .get_or_build_snapshot(&self.runtime_config, |mut builder, has_proxy| {
+                builder = builder
                     .timeout(Duration::from_secs(60))
-                    .redirect(reqwest::redirect::Policy::none())
+                    .redirect(reqwest::redirect::Policy::none());
+                if !has_proxy {
+                    builder = builder
+                        .no_proxy()
+                        .dns_resolver(Arc::new(ValidatingDnsResolver));
+                }
+                builder
             })
             .await
             .map_err(crate::AppError::from)
+    }
+
+    pub async fn image_http_client(&self) -> AppResult<reqwest::Client> {
+        self.image_http_client_snapshot()
+            .await
+            .map(|snapshot| snapshot.client)
     }
 }
 pub enum ImageChange {
@@ -254,7 +279,100 @@ async fn save_remote_image(
     .map(|_| ())
 }
 
+#[derive(Debug)]
+pub(super) struct DisallowedRemoteAddressError(String);
+
+impl std::fmt::Display for DisallowedRemoteAddressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DisallowedRemoteAddressError {}
+
+fn find_disallowed_remote_address_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DisallowedRemoteAddressError> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(found) = err.downcast_ref::<DisallowedRemoteAddressError>() {
+            return Some(found);
+        }
+        current = err.source();
+    }
+    None
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn validate_remote_hostname(bare_host: &str) -> Result<(), DisallowedRemoteAddressError> {
+    let synthetic_url = if bare_host.contains(':') {
+        format!("http://[{bare_host}]/")
+    } else {
+        format!("http://{bare_host}/")
+    };
+    emby_core::outbound::validate_public_http_url(&synthetic_url).map_err(|_| {
+        DisallowedRemoteAddressError("Image URL resolves to a private or reserved address".into())
+    })?;
+    Ok(())
+}
+
+pub(super) fn validate_resolved_addrs(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> Result<Vec<SocketAddr>, DisallowedRemoteAddressError> {
+    let mut validated = Vec::new();
+    for addr in addrs {
+        if !is_public_ip(addr.ip()) {
+            return Err(DisallowedRemoteAddressError(
+                "Image URL resolves to a private or reserved address".into(),
+            ));
+        }
+        validated.push(addr);
+    }
+    if validated.is_empty() {
+        return Err(DisallowedRemoteAddressError(
+            "Image host resolved to no addresses".into(),
+        ));
+    }
+    Ok(validated)
+}
+
+async fn resolve_and_validate_host(
+    host: &str,
+) -> Result<Vec<SocketAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let bare_host = strip_ipv6_brackets(host);
+    validate_remote_hostname(bare_host)
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)?;
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        return validate_resolved_addrs([SocketAddr::new(ip, 0)])
+            .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>);
+    }
+    let resolved = tokio::net::lookup_host((bare_host, 0)).await?;
+    validate_resolved_addrs(resolved)
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+}
+
+struct ValidatingDnsResolver;
+
+impl reqwest::dns::Resolve for ValidatingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let validated = resolve_and_validate_host(&host).await?;
+            let addrs: reqwest::dns::Addrs = Box::new(validated.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 fn remote_image_request_error(error: reqwest::Error) -> AppError {
+    if let Some(disallowed) = find_disallowed_remote_address_error(&error) {
+        return AppError::ValidationError(disallowed.0.clone());
+    }
     let reason = if error.is_timeout() {
         AppError::RemoteImageTimeout
     } else if error.is_connect() {
@@ -262,7 +380,7 @@ fn remote_image_request_error(error: reqwest::Error) -> AppError {
     } else {
         AppError::RemoteImageGateway("远程图片传输失败".into())
     };
-    tracing::warn!(error=%error.without_url(),"Remote image request failed");
+    tracing::warn!(error = %error.without_url(), "Remote image request failed");
     reason
 }
 pub async fn read_remote_image_bytes(resp: reqwest::Response) -> AppResult<Vec<u8>> {
@@ -297,25 +415,18 @@ pub async fn send_remote_image_request(
     method: reqwest::Method,
     url: &str,
 ) -> AppResult<reqwest::Response> {
-    let client = state.image_http_client().await?;
-    let has_proxy = state
-        .runtime_config
-        .read()
-        .await
-        .http_proxy
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
+    let snapshot = state.image_http_client_snapshot().await?;
     let mut current = reqwest::Url::parse(url)
         .map_err(|error| AppError::ValidationError(format!("Invalid image URL: {error}")))?;
     for redirect_count in 0..=MAX_REMOTE_IMAGE_REDIRECTS {
-        validate_remote_image_url(&current, has_proxy).await?;
-        let response = client
+        validate_remote_image_url(&current, snapshot.has_proxy)?;
+        let response = snapshot
+            .client
             .request(method.clone(), current.clone())
             .send()
             .await
             .map_err(remote_image_request_error)?;
-        if !response.status().is_redirection() {
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(response);
         }
         if redirect_count == MAX_REMOTE_IMAGE_REDIRECTS {
@@ -337,118 +448,31 @@ pub async fn send_remote_image_request(
     unreachable!("redirect loop has a bounded return path")
 }
 
-pub(super) async fn validate_remote_image_url(
-    url: &reqwest::Url,
-    has_proxy: bool,
-) -> AppResult<()> {
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(AppError::ValidationError(
-            "Image URL must use HTTP or HTTPS".into(),
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(AppError::ValidationError(
-            "Image URL must not contain credentials".into(),
-        ));
-    }
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| AppError::ValidationError("Image URL has no valid port".into()))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::ValidationError("Image URL must contain a host".into()))?;
-    // `reqwest::Url::host_str()` wraps IPv6 literals in square brackets (`[::1]`),
-    // so strip brackets before `IpAddr` parsing to avoid bypassing IP validation.
-    let bare_host = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    let lower_host = bare_host.trim_end_matches('.').to_ascii_lowercase();
-    if lower_host == "localhost"
-        || lower_host.ends_with(".localhost")
-        || lower_host.ends_with(".local")
-        || lower_host.ends_with(".internal")
-    {
-        return Err(AppError::ValidationError(
-            "Image URL resolves to a private or reserved address".into(),
-        ));
-    }
-    if let Ok(address) = bare_host.parse::<IpAddr>() {
-        validate_remote_ip(address)
-    } else if has_proxy {
-        // When an explicit HTTP proxy is configured, domain DNS resolution
-        // happens on the proxy side (local DNS may be unreachable or return
-        // proxy-side synthetic addresses). Literal private IPs (IPv4 & IPv6)
-        // and local hostnames are still blocked above.
-        Ok(())
-    } else {
-        let addresses: Vec<_> = tokio::net::lookup_host((bare_host, port))
-            .await
-            .map_err(|error| {
-                AppError::ValidationError(format!("Cannot resolve image host: {error}"))
-            })?
-            .collect();
-        if addresses.is_empty() {
-            return Err(AppError::ValidationError(
-                "Image host resolved to no addresses".into(),
-            ));
-        }
-        for address in addresses {
-            validate_remote_ip(address.ip())?;
-        }
-        Ok(())
-    }
+pub(super) fn validate_remote_image_url(url: &reqwest::Url, _has_proxy: bool) -> AppResult<()> {
+    emby_core::outbound::validate_public_http_url(url.as_str())
+        .map_err(|reason| AppError::ValidationError(format!("Image URL {reason}")))?;
+    // In explicit proxy mode, domain DNS happens on the proxy side while all
+    // literal private/metadata IPs, cloud IMDS hostnames, single-label internal
+    // hosts, and local domains are blocked above.
+    // In direct mode, `ValidatingDnsResolver` performs the single DNS lookup
+    // at connect time and returns only validated `SocketAddr`s, eliminating
+    // DNS-rebinding TOCTOU between check and connect.
+    Ok(())
 }
 
+pub(super) fn is_public_ip(address: IpAddr) -> bool {
+    emby_core::outbound::is_public_ip(address)
+}
+
+#[cfg(test)]
 pub(super) fn validate_remote_ip(address: IpAddr) -> AppResult<()> {
-    let public = match address {
-        IpAddr::V4(address) => is_public_ipv4(address),
-        IpAddr::V6(address) => is_public_ipv6(address),
-    };
-    if public {
+    if is_public_ip(address) {
         Ok(())
     } else {
         Err(AppError::ValidationError(
             "Image URL resolves to a private or reserved address".into(),
         ))
     }
-}
-
-pub(super) fn is_public_ipv4(address: Ipv4Addr) -> bool {
-    let [a, b, c, _] = address.octets();
-    // Note: 198.18.0.0/15 is intentionally permitted because transparent proxy
-    // tools (Clash / Mihomo / Surge Fake-IP) map public domains into that range.
-    !(a == 0
-        || a == 10
-        || a == 127
-        || (a == 100 && (64..=127).contains(&b))
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 168)
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224)
-}
-
-pub(super) fn is_public_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
-        return is_public_ipv4(mapped);
-    }
-    let segments = address.segments();
-    // Reject deprecated IPv4-compatible IPv6 (`::/96`) and NAT64 (`64:ff9b::/96`)
-    // ranges whose embedded IPv4 address could target internal networks.
-    if segments[..6] == [0; 6] || (segments[0] == 0x0064 && segments[1] == 0xff9b) {
-        return false;
-    }
-    !(address.is_unspecified()
-        || address.is_loopback()
-        || (segments[0] & 0xfe00) == 0xfc00
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xffc0) == 0xfec0
-        || (segments[0] & 0xff00) == 0xff00
-        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
 }
 
 #[cfg(test)]
@@ -561,21 +585,104 @@ mod remote_tests {
             "http://[::1]/poster.jpg",
             "http://[::ffff:127.0.0.1]/poster.jpg",
             "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:0:127.0.0.1]/poster.jpg",
+            "http://[::127.0.0.1]/poster.jpg",
+            "http://[64:ff9b::10.0.0.1]/poster.jpg",
             "http://[fe80::1]/poster.jpg",
             "http://[fd00::1]/poster.jpg",
             "http://127.0.0.1/poster.jpg",
             "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.goog/computeMetadata/v1/",
+            "http://metadata.aliyuncs.com/latest/",
+            "http://metadata.tencentyun.com/latest/",
+            "http://instance-data/latest/",
+            "http://postgres:5432/poster.jpg",
+            "http://localhost.localdomain/poster.jpg",
         ] {
             let url = reqwest::Url::parse(raw)?;
             assert!(
-                validate_remote_image_url(&url, true).await.is_err(),
+                validate_remote_image_url(&url, true).is_err(),
                 "{raw} must be rejected even when HTTP proxy is configured"
             );
             assert!(
-                validate_remote_image_url(&url, false).await.is_err(),
+                validate_remote_image_url(&url, false).is_err(),
                 "{raw} must be rejected without HTTP proxy"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validating_dns_resolver_accepts_public_and_fake_ip_and_blocks_private_or_mixed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let allowed = validate_resolved_addrs([
+            SocketAddr::new("1.1.1.1".parse()?, 0),
+            SocketAddr::new("198.18.0.1".parse()?, 0),
+            SocketAddr::new("2606:4700:4700::1111".parse()?, 0),
+        ])?;
+        assert_eq!(allowed.len(), 3);
+
+        // Empty resolution is fail-closed.
+        assert!(validate_resolved_addrs(std::iter::empty()).is_err());
+
+        // Every private/mapped/compat/NAT64/metadata IP is rejected, including
+        // when mixed alongside a valid public IP.
+        let public = SocketAddr::new("1.1.1.1".parse()?, 0);
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::127.0.0.1",
+        ] {
+            let bad = SocketAddr::new(blocked.parse()?, 0);
+            assert!(
+                validate_resolved_addrs([bad]).is_err(),
+                "{blocked} must be rejected"
+            );
+            assert!(
+                validate_resolved_addrs([public, bad]).is_err(),
+                "mixed public + {blocked} must be rejected fail-closed"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validating_dns_resolver_rejects_local_hostnames_and_image_snapshot_stays_atomic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "api.localhost",
+            "nas.local",
+            "metadata.internal",
+            "metadata.goog",
+            "metadata.aliyuncs.com",
+            "postgres",
+            "localhost.localdomain",
+            "[::1]",
+            "127.0.0.1",
+        ] {
+            let err = resolve_and_validate_host(host).await.unwrap_err();
+            assert!(
+                find_disallowed_remote_address_error(err.as_ref()).is_some(),
+                "{host} must fail with DisallowedRemoteAddressError"
+            );
+        }
+
+        let app = crate::runtime::tests::test_state();
+        let images = app.remote_images();
+        assert!(!images.image_http_client_snapshot().await?.has_proxy);
+        app.runtime_config.write().await.http_proxy = Some("http://127.0.0.1:8080".into());
+        assert!(images.image_http_client_snapshot().await?.has_proxy);
+        app.runtime_config.write().await.http_proxy = None;
+        assert!(!images.image_http_client_snapshot().await?.has_proxy);
         Ok(())
     }
 }

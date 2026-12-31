@@ -22,6 +22,12 @@ impl From<ProxyClientBuildError> for AppError {
     }
 }
 
+#[derive(Clone)]
+pub struct HttpClientSnapshot {
+    pub client: reqwest::Client,
+    pub has_proxy: bool,
+}
+
 #[derive(Default)]
 pub struct ProxyHttpClientCache {
     cached: RwLock<Option<CachedHttpClient>>,
@@ -37,28 +43,53 @@ impl ProxyHttpClientCache {
         runtime: &RuntimeConfigStore,
         configure: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, ProxyClientBuildError> {
+        self.get_or_build_snapshot(runtime, |builder, _| configure(builder))
+            .await
+            .map(|snapshot| snapshot.client)
+    }
+
+    /// Reads `http_proxy` once and returns both the matching `reqwest::Client`
+    /// and its proxy-mode flag atomically so callers cannot observe a client
+    /// built under one proxy setting paired with validation rules for another.
+    pub async fn get_or_build_snapshot(
+        &self,
+        runtime: &RuntimeConfigStore,
+        configure: impl FnOnce(reqwest::ClientBuilder, bool) -> reqwest::ClientBuilder,
+    ) -> Result<HttpClientSnapshot, ProxyClientBuildError> {
         let proxy = runtime
             .read()
             .await
             .http_proxy
-            .clone()
-            .filter(|p| !p.trim().is_empty());
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        let has_proxy = proxy.is_some();
         {
             let cached = self.cached.read().await;
             if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-                return Ok(entry.client.clone());
+                return Ok(HttpClientSnapshot {
+                    client: entry.client.clone(),
+                    has_proxy,
+                });
             }
         }
         let mut cached = self.cached.write().await;
         if let Some(entry) = cached.as_ref().filter(|entry| entry.proxy == proxy) {
-            return Ok(entry.client.clone());
+            return Ok(HttpClientSnapshot {
+                client: entry.client.clone(),
+                has_proxy,
+            });
         }
-        let client = build_proxy_client(proxy.as_deref(), configure(reqwest::Client::builder()))?;
+        let client = build_proxy_client(
+            proxy.as_deref(),
+            configure(reqwest::Client::builder(), has_proxy),
+        )?;
         *cached = Some(CachedHttpClient {
             proxy,
             client: client.clone(),
         });
-        Ok(client)
+        Ok(HttpClientSnapshot { client, has_proxy })
     }
 }
 
@@ -107,5 +138,79 @@ pub(crate) fn apply_tmdb_auth(
         req.bearer_auth(key)
     } else {
         req.query(&[("api_key", key)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn snapshot_reads_proxy_config_atomically_and_rebuilds_only_on_effective_change() {
+        let runtime = RuntimeConfigStore::default();
+        let cache = ProxyHttpClientCache::new();
+        let builds = AtomicUsize::new(0);
+
+        let direct = cache
+            .get_or_build_snapshot(&runtime, |builder, has_proxy| {
+                assert!(!has_proxy);
+                builds.fetch_add(1, Ordering::SeqCst);
+                builder.no_proxy()
+            })
+            .await
+            .unwrap();
+        assert!(!direct.has_proxy);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Whitespace-only proxy behaves identically to unset direct mode.
+        runtime.write().await.http_proxy = Some("   ".into());
+        let still_direct = cache
+            .get_or_build_snapshot(&runtime, |builder, _| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                builder
+            })
+            .await
+            .unwrap();
+        assert!(!still_direct.has_proxy);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Switching to an explicit proxy rebuilds atomically with has_proxy = true.
+        runtime.write().await.http_proxy = Some(" http://127.0.0.1:8080 ".into());
+        let proxied = cache
+            .get_or_build_snapshot(&runtime, |builder, has_proxy| {
+                assert!(has_proxy);
+                builds.fetch_add(1, Ordering::SeqCst);
+                builder
+            })
+            .await
+            .unwrap();
+        assert!(proxied.has_proxy);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Same trimmed proxy URL reuses the cached client.
+        runtime.write().await.http_proxy = Some("http://127.0.0.1:8080".into());
+        let proxied_again = cache
+            .get_or_build_snapshot(&runtime, |builder, _| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                builder
+            })
+            .await
+            .unwrap();
+        assert!(proxied_again.has_proxy);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+        // Clearing proxy switches atomically back to direct mode.
+        runtime.write().await.http_proxy = None;
+        let back_to_direct = cache
+            .get_or_build_snapshot(&runtime, |builder, has_proxy| {
+                assert!(!has_proxy);
+                builds.fetch_add(1, Ordering::SeqCst);
+                builder.no_proxy()
+            })
+            .await
+            .unwrap();
+        assert!(!back_to_direct.has_proxy);
+        assert_eq!(builds.load(Ordering::SeqCst), 3);
     }
 }

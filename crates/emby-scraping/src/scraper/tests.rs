@@ -1416,6 +1416,7 @@ mod decoupling_unit_tests {
         tokio::fs::write(&blocked, b"keep").await?;
         let options = ScrapeOptions {
             replace_images: true,
+            outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
             ..Default::default()
         };
         let session = artwork_session(&pool, &row, &options, dir.path());
@@ -1475,6 +1476,7 @@ mod decoupling_unit_tests {
         let pool = closed_pool().await?;
         let options = ScrapeOptions {
             replace_images: true,
+            outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
             ..Default::default()
         };
         let session = artwork_session(&pool, &row, &options, &dir);
@@ -1510,7 +1512,13 @@ mod decoupling_unit_tests {
         assert_eq!(order, ["Primary", "Logo", "Thumb", "Banner"]);
         assert_eq!(artwork.staged[0].width, Some(2));
         // The server is now gone. A repeated request must reuse the 404.
-        let missing = download_image(&artwork.client, &images[0].url, &dir).await;
+        let missing = emby_metadata::images::download_image_with_policy(
+            &artwork.client,
+            &images[0].url,
+            &dir,
+            emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
+        )
+        .await;
         assert!(matches!(missing, Err(MetadataError::NotFound(_))));
         tokio::fs::remove_dir_all(dir).await?;
         Ok(())

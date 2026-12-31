@@ -35,7 +35,7 @@ use std::sync::{Arc, OnceLock};
 use crate::error::{AppError, AppResult};
 use crate::image_store::ImageStore;
 use chrono::Utc;
-use emby_core::concurrency::KeyedAsyncLocks;
+use emby_core::concurrency::{KeyedAsyncLocks, until_cancelled};
 use emby_core::virtual_library::VirtualLibraryConfig;
 pub use emby_cover_render::MAX_FONT_FILE_BYTES;
 use emby_cover_render::{
@@ -75,6 +75,18 @@ fn target_cover_lock(canonical_target_key: &str) -> Arc<AsyncMutex<()>> {
     TARGET_COVER_LOCKS
         .get_or_init(KeyedAsyncLocks::default)
         .lock_for(canonical_target_key.to_owned())
+}
+
+pub(super) fn is_cancelled(cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
+    cancel_rx.is_some_and(|rx| *rx.borrow())
+}
+
+pub(super) async fn acquire_target_cover_lock(
+    canonical_target_key: &str,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let lock = target_cover_lock(canonical_target_key);
+    until_cancelled(cancel_rx, lock.lock_owned()).await
 }
 
 fn cover_render_semaphore() -> &'static Arc<Semaphore> {

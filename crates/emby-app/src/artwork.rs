@@ -8,12 +8,20 @@ use emby_catalog::{libraries::library_fallback_primary_image_tag, presentation::
 use emby_metadata::images::decode_image_with_limits;
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
 use image::{
-    DynamicImage, GenericImageView, ImageError, ImageFormat, RgbImage, codecs::jpeg::JpegEncoder,
+    ColorType, DynamicImage, GenericImageView, ImageError, ImageFormat, RgbImage,
+    codecs::jpeg::JpegEncoder,
 };
-pub use scheduler::ImageRenderPermit;
-use std::io::Cursor;
+pub use scheduler::{ImageRenderPermit, RenderBucket};
+use std::io::{self, Cursor};
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 90;
+/// Maximum pixel count for on-demand resized output variants (DCI 4K: 4096×2160).
+/// Kept separate from `MAX_RENDER_DIMENSION` (8192) so extreme single-axis Fill
+/// boxes such as 8192×80 stay allowed while 8192×8192 is rejected before work.
+pub const MAX_RENDER_OUTPUT_PIXELS: u64 = 4096 * 2160;
+/// Maximum working-buffer allocation budget (64 MiB) for on-demand resized
+/// destination pixels plus JPEG RGB compositing scratch buffers.
+pub const MAX_RENDER_WORKING_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderImageFormat {
@@ -64,6 +72,100 @@ impl RenderImageFormat {
 pub enum ResizeGeometry {
     Fit { width: u32, height: u32 },
     Fill { width: u32, height: u32 },
+}
+
+impl ResizeGeometry {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Fit { width, height } | Self::Fill { width, height } => (width, height),
+        }
+    }
+}
+
+fn pixel_bytes_for_color(color: ColorType) -> u64 {
+    match color {
+        ColorType::L8 => 1,
+        ColorType::La8 => 2,
+        ColorType::Rgb8 => 3,
+        ColorType::Rgba8 => 4,
+        ColorType::L16 => 2,
+        ColorType::La16 => 4,
+        ColorType::Rgb16 => 6,
+        ColorType::Rgba16 => 8,
+        ColorType::Rgb32F => 12,
+        ColorType::Rgba32F => 16,
+        _ => 4,
+    }
+}
+
+fn checked_working_memory_bytes(
+    width: u32,
+    height: u32,
+    dst_bytes_per_pixel: u64,
+    extra_bytes_per_pixel: u64,
+) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > assets::MAX_RENDER_DIMENSION
+        || height > assets::MAX_RENDER_DIMENSION
+    {
+        return Err(format!(
+            "Requested render dimensions {width}x{height} exceed the {}px axis limit",
+            assets::MAX_RENDER_DIMENSION
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| "Requested render dimensions overflow pixel budget".to_owned())?;
+    if pixels > MAX_RENDER_OUTPUT_PIXELS {
+        return Err(format!(
+            "Requested render output {width}x{height} ({pixels} pixels) exceeds the {MAX_RENDER_OUTPUT_PIXELS}-pixel budget"
+        ));
+    }
+    let dst_bytes = pixels
+        .checked_mul(dst_bytes_per_pixel)
+        .ok_or_else(|| "Requested render buffer size overflows working memory budget".to_owned())?;
+    let extra_bytes = pixels.checked_mul(extra_bytes_per_pixel).ok_or_else(|| {
+        "Requested render scratch size overflows working memory budget".to_owned()
+    })?;
+    let total_bytes = dst_bytes
+        .checked_add(extra_bytes)
+        .ok_or_else(|| "Requested render allocation overflows working memory budget".to_owned())?;
+    if total_bytes > MAX_RENDER_WORKING_MEMORY_BYTES {
+        return Err(format!(
+            "Requested render working memory ({total_bytes} bytes) exceeds the {MAX_RENDER_WORKING_MEMORY_BYTES}-byte budget"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates output pixel count and working-buffer memory budget for a planned
+/// on-demand resize before allocating cache keys, ETags, or pixel buffers.
+pub fn validate_render_output_budget(
+    width: u32,
+    height: u32,
+    format: RenderImageFormat,
+) -> Result<(), String> {
+    let jpeg_composite_bpp = if format == RenderImageFormat::Jpeg {
+        3
+    } else {
+        0
+    };
+    checked_working_memory_bytes(width, height, 4, jpeg_composite_bpp)
+}
+
+/// Validates a resolved [`RenderPlan`] against the on-demand output budget.
+/// Original passthrough and encode-only plans are unaffected.
+pub fn validate_render_plan_budget(plan: RenderPlan) -> Result<(), String> {
+    match plan {
+        RenderPlan::Original | RenderPlan::EncodeOnly { .. } => Ok(()),
+        RenderPlan::Resize {
+            geometry, format, ..
+        } => {
+            let (width, height) = geometry.dimensions();
+            validate_render_output_budget(width, height, format)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,7 +228,14 @@ pub fn resize_dynamic_image(
         }
         other => ImageRgba8(other.into_rgba8()),
     };
-    let mut dst = DynamicImage::new(width, height, src.color());
+    let dst_color = src.color();
+    // Defense-in-depth: validate output pixel count and checked working-buffer
+    // bytes (destination pixels + worst-case JPEG RGB compositing buffer) before
+    // allocating the destination image.
+    checked_working_memory_bytes(width, height, pixel_bytes_for_color(dst_color), 3).map_err(
+        |reason| ImageError::IoError(io::Error::new(io::ErrorKind::InvalidData, reason)),
+    )?;
+    let mut dst = DynamicImage::new(width, height, dst_color);
     Resizer::new()
         .resize(&src, &mut dst, &options)
         .map_err(std::io::Error::other)?;
@@ -280,7 +389,7 @@ pub fn build_person_placeholder_image(seed: &str) -> DynamicImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{ColorType, Rgb, Rgba, RgbaImage};
+    use image::{Rgb, Rgba, RgbaImage};
 
     #[test]
     fn simd_resize_downscales_rgb8_and_crops_fill_centered() {
@@ -437,6 +546,92 @@ mod tests {
             render_bytes_with_plan(source, "image/gif", RenderPlan::Original).unwrap();
         assert_eq!(bytes, b"GIF89a");
         assert_eq!(mime, "image/gif");
+    }
+
+    #[test]
+    fn render_output_budget_allows_fill_within_budget_and_rejects_oversized_allocations() {
+        // 8192×80 Fill (655,360 pixels) and 3840×2160 / 4096×2160 (4K) fit cleanly.
+        for (geometry, format) in [
+            (
+                ResizeGeometry::Fill {
+                    width: assets::MAX_RENDER_DIMENSION,
+                    height: 80,
+                },
+                RenderImageFormat::Png,
+            ),
+            (
+                ResizeGeometry::Fit {
+                    width: 3840,
+                    height: 2160,
+                },
+                RenderImageFormat::Jpeg,
+            ),
+            (
+                ResizeGeometry::Fill {
+                    width: 4096,
+                    height: 2160,
+                },
+                RenderImageFormat::Jpeg,
+            ),
+        ] {
+            let plan = RenderPlan::Resize {
+                geometry,
+                format,
+                jpeg_quality: (format == RenderImageFormat::Jpeg).then_some(90),
+            };
+            assert!(
+                validate_render_plan_budget(plan).is_ok(),
+                "expected {geometry:?} ({format:?}) within budget"
+            );
+        }
+
+        // Original passthrough is unaffected.
+        assert!(validate_render_plan_budget(RenderPlan::Original).is_ok());
+
+        // 8192×80 actually resizes cleanly in resize_dynamic_image too.
+        let wide = resize_dynamic_image(
+            DynamicImage::new_rgb8(50, 50),
+            ResizeGeometry::Fill {
+                width: assets::MAX_RENDER_DIMENSION,
+                height: 80,
+            },
+        )
+        .unwrap();
+        assert_eq!(wide.dimensions(), (assets::MAX_RENDER_DIMENSION, 80));
+
+        // 8192×8192 exceeds both pixel and working-memory budgets and is rejected
+        // both during planning and inside resize_dynamic_image without allocating.
+        let huge = ResizeGeometry::Fill {
+            width: assets::MAX_RENDER_DIMENSION,
+            height: assets::MAX_RENDER_DIMENSION,
+        };
+        assert!(
+            validate_render_plan_budget(RenderPlan::Resize {
+                geometry: huge,
+                format: RenderImageFormat::Jpeg,
+                jpeg_quality: Some(90),
+            })
+            .is_err()
+        );
+        let err = resize_dynamic_image(DynamicImage::new_rgb8(50, 50), huge).unwrap_err();
+        assert!(matches!(
+            err,
+            ImageError::IoError(io_err) if io_err.kind() == io::ErrorKind::InvalidData
+        ));
+
+        // High-precision pixel formats (Rgba32F: 16 bpp + 3 bpp composite) hit the
+        // checked 64 MiB working-memory cap even below MAX_RENDER_OUTPUT_PIXELS.
+        let high_bpp = resize_dynamic_image(
+            DynamicImage::new(16, 16, ColorType::Rgba32F),
+            ResizeGeometry::Fill {
+                width: 2048,
+                height: 2048,
+            },
+        );
+        assert!(matches!(
+            high_bpp,
+            Err(ImageError::IoError(io_err)) if io_err.kind() == io::ErrorKind::InvalidData
+        ));
     }
 }
 

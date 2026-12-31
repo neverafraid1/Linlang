@@ -1,6 +1,11 @@
 use super::fonts::load_cover_fonts_for_text;
 use super::*;
 
+pub(super) struct EffectiveCoverRender {
+    pub(super) resolved: ResolvedCoverTargetConfig,
+    pub(super) saved_overrides: Option<CoverOverrideParams>,
+}
+
 pub async fn preview_target_cover(
     state: &ImageStore,
     params: CoverOverrideParams,
@@ -8,52 +13,118 @@ pub async fn preview_target_cover(
     let descriptor = resolve_target_descriptor(state, &params.target_key).await?;
     let cfg = load_config(state).await?;
     let overrides = params.validated()?;
-    render_for_descriptor(state, &descriptor, cfg, Some(&overrides)).await
+    let seed = overrides.random_seed.unwrap_or(0);
+    let effective = prepare_effective_render_config(
+        &cfg,
+        descriptor.kind,
+        descriptor.target_id,
+        &descriptor.name,
+        Some(&overrides),
+    );
+    render_resolved_target(state, &descriptor, effective.resolved, seed, None)
+        .await?
+        .ok_or_else(|| AppError::InternalError("Cover preview unexpectedly cancelled".into()))
 }
 
-pub(super) async fn render_for_descriptor(
+/// Compute the effective normalized target configuration (including the
+/// title-only-changed frozen subtitle decision) once so Preview, Generate,
+/// `SaveConfig: true`, and subsequent batch refreshes stay in strict parity.
+pub(super) fn prepare_effective_render_config(
+    cfg: &CoverGeneratorConfig,
+    target_kind: CoverTargetKind,
+    target_id: i64,
+    default_target_name: &str,
+    overrides: Option<&CoverOverrideParams>,
+) -> EffectiveCoverRender {
+    let target_key = format_cover_target_key(target_kind, target_id);
+    let mut effective_cfg = cfg.clone();
+    let saved_overrides = overrides.map(|ov| {
+        let existing = effective_cfg.targets.get(&target_key);
+        let effective_ov =
+            resolve_effective_overrides(existing, ov, target_kind, default_target_name);
+        let entry = effective_cfg.targets.entry(target_key.clone()).or_default();
+        merge_override_params_into_target_config(entry, &effective_ov);
+        *entry = std::mem::take(entry).normalized();
+        if let Some(format) = effective_ov.output_format {
+            effective_cfg.default_output_format = format;
+        }
+        effective_ov
+    });
+    let resolved = effective_cfg.resolve_target(target_kind, target_id, default_target_name);
+    EffectiveCoverRender {
+        resolved,
+        saved_overrides,
+    }
+}
+
+fn resolve_effective_overrides(
+    existing: Option<&CoverTargetConfig>,
+    ov: &CoverOverrideParams,
+    target_kind: CoverTargetKind,
+    default_target_name: &str,
+) -> CoverOverrideParams {
+    let mut effective = ov.clone();
+    let existing_subtitle_none = existing.is_none_or(|e| e.subtitle.is_none());
+    // Changing only the title must not also change the resolved subtitle.
+    if effective.title.is_some() && effective.subtitle.is_none() && existing_subtitle_none {
+        let previous_title = existing
+            .and_then(|e| e.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_target_name.trim());
+        let bounded_previous = truncate_trimmed(previous_title, MAX_TITLE_LEN);
+        effective.subtitle = Some(default_english_subtitle_for_kind(
+            &bounded_previous,
+            target_kind,
+        ));
+    } else if effective
+        .subtitle
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        let bounded_default = truncate_trimmed(default_target_name, MAX_TITLE_LEN);
+        effective.subtitle = Some(default_english_subtitle_for_kind(
+            &bounded_default,
+            target_kind,
+        ));
+    }
+    effective
+}
+
+pub(super) async fn acquire_cover_render_permit(
+    semaphore: &Arc<Semaphore>,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+    match until_cancelled(cancel_rx, Arc::clone(semaphore).acquire_owned()).await {
+        Some(Ok(permit)) => Ok(Some(permit)),
+        Some(Err(_)) => Err(AppError::InternalError(
+            "Cover render semaphore closed".into(),
+        )),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn render_resolved_target(
     state: &ImageStore,
     descriptor: &TargetDescriptor,
-    mut cfg: CoverGeneratorConfig,
-    overrides: Option<&CoverOverrideParams>,
-) -> AppResult<RenderedCover> {
-    // Changing only the title must not also change the resolved subtitle.
-    if let Some(ov) = overrides {
-        let entry = cfg
-            .targets
-            .entry(descriptor.target_key.clone())
-            .or_default();
-        if ov.title.is_some() && ov.subtitle.is_none() && entry.subtitle.is_none() {
-            let title = entry
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(descriptor.name.trim());
-            entry.subtitle = Some(default_english_subtitle_for_kind(title, descriptor.kind));
-        }
-        merge_override_params_into_target_config(entry, ov);
-        if ov.subtitle.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            entry.subtitle = Some(default_english_subtitle_for_kind(
-                &descriptor.name,
-                descriptor.kind,
-            ));
-        }
-        if let Some(format) = ov.output_format {
-            cfg.default_output_format = format;
-        }
+    resolved: ResolvedCoverTargetConfig,
+    seed: u64,
+    cancel_rx: Option<&watch::Receiver<bool>>,
+) -> AppResult<Option<RenderedCover>> {
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
     }
-    let resolved = cfg.resolve_target(descriptor.kind, descriptor.target_id, &descriptor.name);
-    let seed = overrides.and_then(|ov| ov.random_seed).unwrap_or(0);
-
-    let permit = Arc::clone(cover_render_semaphore())
-        .acquire_owned()
-        .await
-        .map_err(|_| AppError::InternalError("Cover render semaphore closed".into()))?;
+    let Some(permit) = acquire_cover_render_permit(cover_render_semaphore(), cancel_rx).await?
+    else {
+        return Ok(None);
+    };
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
+    }
 
     let (poster_limit, prefer_backdrop) =
         artwork_requirements(resolved.template, resolved.aspect_ratio);
-    let posters = collect_target_posters(
+    let Some(posters) = collect_target_posters_cancellable(
         state,
         descriptor,
         resolved.selection_mode,
@@ -62,8 +133,15 @@ pub(super) async fn render_for_descriptor(
         prefer_backdrop,
         seed,
         poster_limit,
+        cancel_rx,
     )
-    .await?;
+    .await?
+    else {
+        return Ok(None);
+    };
+    if is_cancelled(cancel_rx) {
+        return Ok(None);
+    }
 
     let font = resolved.font;
     let english_font = resolved.english_font;
@@ -79,6 +157,7 @@ pub(super) async fn render_for_descriptor(
         output_format: resolved.output_format,
     };
 
+    // Once submitted, the blocking closure holds `permit` until rendering finishes.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let fonts = load_cover_fonts_for_text(
@@ -92,6 +171,7 @@ pub(super) async fn render_for_descriptor(
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Cover render task failed: {error}")))?
+    .map(Some)
     .map_err(|error| AppError::InternalError(format!("Cover render failed: {error}")))
 }
 
@@ -128,9 +208,23 @@ pub async fn generate_and_apply_cover(
     let descriptor = resolve_target_by_id(state, kind, id).await?;
     let cfg = load_config(state).await?;
     let overrides = params.overrides.validated()?;
-    let rendered = render_for_descriptor(state, &descriptor, cfg, Some(&overrides)).await?;
+    let seed = overrides.random_seed.unwrap_or(0);
+    let effective = prepare_effective_render_config(
+        &cfg,
+        descriptor.kind,
+        descriptor.target_id,
+        &descriptor.name,
+        Some(&overrides),
+    );
+    let rendered = render_resolved_target(state, &descriptor, effective.resolved, seed, None)
+        .await?
+        .ok_or_else(|| AppError::InternalError("Cover generation unexpectedly cancelled".into()))?;
 
-    let action = CoverAction::Generate(params.save_config.then(|| Box::new(overrides)));
+    let saved_overrides = params
+        .save_config
+        .then(|| effective.saved_overrides.map(Box::new))
+        .flatten();
+    let action = CoverAction::Generate(saved_overrides);
     match apply_rendered_cover(state, &descriptor, rendered, action).await? {
         CoverPublication::Generated(result) => Ok(result),
         CoverPublication::Skipped(..) => Err(AppError::InternalError(
@@ -149,16 +243,29 @@ pub(crate) enum CoverPublication {
     Skipped(BatchItemStatus, Option<String>),
 }
 
+pub(super) fn finalize_generated_cover_config(
+    mut cfg: CoverGeneratorConfig,
+    target_key: &str,
+    saved_overrides: Option<&CoverOverrideParams>,
+    image_tag: String,
+    generated_at: String,
+) -> CoverGeneratorConfig {
+    let entry = cfg.targets.entry(target_key.to_owned()).or_default();
+    if let Some(overrides) = saved_overrides {
+        merge_override_params_into_target_config(entry, overrides);
+    }
+    entry.last_generated_tag = Some(image_tag);
+    entry.last_generated_at = Some(generated_at);
+    cfg.normalized()
+}
+
 pub(crate) async fn apply_rendered_cover(
     state: &ImageStore,
     descriptor: &TargetDescriptor,
     rendered: RenderedCover,
     action: CoverAction,
 ) -> AppResult<CoverPublication> {
-    let owner_type = match descriptor.kind {
-        CoverTargetKind::Library => "Library",
-        CoverTargetKind::Collection => "Collection",
-    };
+    let owner_type = descriptor.kind.owner_type();
     let id = descriptor.target_id;
     let target_key = descriptor.target_key.clone();
     // Reject malformed settings before creating a blob. Concurrent edits are
@@ -175,7 +282,7 @@ pub(crate) async fn apply_rendered_cover(
             let tx = emby_db::begin_tx(&state.db).await?;
             let raw =
                 emby_db::repo::settings::get_locked_tx(&tx, COVER_GENERATOR_SETTING_KEY).await?;
-            let mut cfg = parse_persisted_config(raw.as_deref())?;
+            let cfg = parse_persisted_config(raw.as_deref())?;
             let previous =
                 emby_db::repo::images::lock_owner_image_tx(&tx, owner_type, id, &image).await?;
             if let CoverAction::Batch { force } = action
@@ -191,13 +298,18 @@ pub(crate) async fn apply_rendered_cover(
                     previous.map(|(_, tag)| tag),
                 ));
             }
-            let entry = cfg.targets.entry(target_key.clone()).or_default();
-            if let CoverAction::Generate(Some(overrides)) = action {
-                merge_override_params_into_target_config(entry, &overrides);
-            }
-            entry.last_generated_tag = Some(image.tag.clone());
-            entry.last_generated_at = Some(Utc::now().to_rfc3339());
-            let serialized = encode_config(&cfg.normalized())?;
+            let saved_overrides = match &action {
+                CoverAction::Generate(overrides) => overrides.as_deref(),
+                CoverAction::Batch { .. } => None,
+            };
+            let updated_cfg = finalize_generated_cover_config(
+                cfg,
+                &target_key,
+                saved_overrides,
+                image.tag.clone(),
+                Utc::now().to_rfc3339(),
+            );
+            let serialized = encode_config(&updated_cfg)?;
             let changed = !image.reused_blob
                 || !previous
                     .as_ref()

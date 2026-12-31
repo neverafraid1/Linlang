@@ -579,6 +579,22 @@ pub async fn get_genre_by_id(pool: &PgPool, id: i64) -> DbResult<Option<GenreRow
     Ok(row.map(Into::into))
 }
 
+/// Pure read-only genre lookup by case-insensitive name. Never inserts into
+/// `taxonomy_items`, making it safe on unauthenticated image-read routes.
+pub async fn find_genre_by_name(pool: &PgPool, name: &str) -> DbResult<Option<GenreRow>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let row = TaxonomyItems::find()
+        .filter(GenreCol::ItemType.eq("Genre"))
+        .filter(Func::lower(Expr::col(GenreCol::Name)).eq(Func::lower(Expr::val(trimmed))))
+        .one(&orm_db(pool))
+        .await
+        .map_err(orm_err)?;
+    Ok(row.map(Into::into))
+}
+
 pub async fn get_genre_names_by_ids(pool: &PgPool, ids: &[i64]) -> DbResult<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());

@@ -9,7 +9,7 @@ use crate::bangumi::BangumiProvider;
 use crate::fanart::FanartProvider;
 use crate::posterizarr::{PosterizarrClientConfig, PosterizarrImageFetcher};
 use crate::tmdb::TmdbProvider;
-use crate::tvdb::TvdbProvider;
+use crate::tvdb::{TvdbLoginBackoff, TvdbProvider};
 
 /// Per-job inputs. Credentials are borrowed and deliberately omitted from Debug.
 pub struct ProviderConfig<'a> {
@@ -34,6 +34,7 @@ pub struct ProviderResources {
     pub fanart: Arc<ProviderRateLimiter>,
     pub bangumi: Arc<ProviderRateLimiter>,
     pub tvdb_token: TvdbTokenCache,
+    pub(crate) tvdb_login_backoff: Arc<TvdbLoginBackoff>,
 }
 
 use std::time::Duration;
@@ -50,6 +51,7 @@ impl Default for ProviderResources {
             fanart: Arc::new(ProviderRateLimiter::new(3, FANART_MIN_INTERVAL)),
             bangumi: Arc::new(ProviderRateLimiter::new(2, BANGUMI_MIN_INTERVAL)),
             tvdb_token: Arc::new(RwLock::new(None)),
+            tvdb_login_backoff: Arc::new(TvdbLoginBackoff::default()),
         }
     }
 }
@@ -103,11 +105,12 @@ impl ProviderBundle {
             )
         });
         let tvdb = credential(config.tvdb_api_key).map(|key| {
-            Arc::new(TvdbProvider::new(
+            Arc::new(TvdbProvider::with_login_backoff(
                 key,
                 client.clone(),
                 resources.tvdb,
                 resources.tvdb_token,
+                resources.tvdb_login_backoff,
             ))
         });
         let fanart = credential(config.fanart_api_key)
@@ -206,6 +209,7 @@ mod tests {
             fanart: gate(),
             bangumi: gate(),
             tvdb_token: Default::default(),
+            tvdb_login_backoff: Default::default(),
         }
     }
 

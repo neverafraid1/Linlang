@@ -539,24 +539,22 @@ impl RemotePortrait {
             .jobs
             .run_owned(async move {
                 let _guard = guard;
-                let image = emby_metadata::images::TaggedImage::new(&bytes);
-                let tag = image.tag().to_owned();
-                Ok((tag, portrait.publish(&owner, image, mime).await))
+                let tag = crate::image_store::image_content_tag_async(bytes.clone()).await?;
+                Ok((tag, portrait.publish(&owner, &bytes, mime).await))
             })
             .await
     }
-    async fn publish(
-        &self,
-        state: &Artwork,
-        image: emby_metadata::images::TaggedImage<'_>,
-        mime: &str,
-    ) -> AppResult<bool> {
+    async fn publish(&self, state: &Artwork, bytes: &[u8], mime: &str) -> AppResult<bool> {
         let Some(identity_key) = self.identity_key.as_deref() else {
             return Ok(true);
         };
-        let stored = image
-            .store(&state.cache_dir, Some(mime), format_from_content_type(mime))
-            .await?;
+        let stored = emby_metadata::images::store_image_blob(
+            &state.cache_dir,
+            bytes,
+            Some(mime),
+            format_from_content_type(mime),
+        )
+        .await?;
         let path = stored.path.to_string_lossy().into_owned();
         let result = people::set_local_image_if_unchanged(
             &state.db,

@@ -17,8 +17,8 @@ pub const CUSTOM_FONT_PREFIX: &str = "custom:";
 pub const MAX_CUSTOM_FONT_FILENAME_LEN: usize = 128;
 
 const MAX_ITEM_OVERRIDE_IDS: usize = 64;
-const MAX_TITLE_LEN: usize = 80;
-const MAX_SUBTITLE_LEN: usize = 80;
+pub(super) const MAX_TITLE_LEN: usize = 80;
+pub(super) const MAX_SUBTITLE_LEN: usize = 80;
 
 pub use emby_catalog::covers::CoverSelectionMode;
 
@@ -41,6 +41,13 @@ impl CoverTargetKind {
         match self {
             Self::Library => CoverAspectRatio::Landscape16x9,
             Self::Collection => CoverAspectRatio::Portrait2x3,
+        }
+    }
+
+    pub(super) const fn owner_type(self) -> &'static str {
+        match self {
+            Self::Library => "Library",
+            Self::Collection => "Collection",
         }
     }
 }
@@ -245,16 +252,18 @@ impl CoverGeneratorConfig {
     ) -> ResolvedCoverTargetConfig {
         let target_key = format_cover_target_key(kind, target_id);
         let override_cfg = self.targets.get(&target_key);
-        let default_title = default_name.trim();
-        let title = override_cfg
+        let raw_title = override_cfg
             .and_then(|cfg| cfg.title.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(default_title)
-            .to_string();
+            .unwrap_or_else(|| default_name.trim());
+        let title = truncate_trimmed(raw_title, MAX_TITLE_LEN);
         let subtitle = match override_cfg.and_then(|cfg| cfg.subtitle.as_deref()) {
-            Some(explicit) => explicit.trim().to_string(),
-            None => default_english_subtitle_for_kind(&title, kind),
+            Some(explicit) => truncate_trimmed(explicit, MAX_SUBTITLE_LEN),
+            None => truncate_trimmed(
+                &default_english_subtitle_for_kind(&title, kind),
+                MAX_SUBTITLE_LEN,
+            ),
         };
         let font = override_cfg
             .and_then(|cfg| cfg.font.as_deref())
@@ -531,7 +540,7 @@ fn normalize_optional_text(
         return None;
     }
     // Truncation may expose whitespace at the end. Keep saved text idempotent.
-    Some(truncate_chars(trimmed, max_len).trim_end().to_owned())
+    Some(truncate_trimmed(trimmed, max_len))
 }
 
 fn valid_non_empty_font_id(raw: &str) -> Option<String> {
@@ -573,6 +582,10 @@ fn normalize_item_ids(ids: Vec<i64>) -> Vec<i64> {
         }
     }
     out
+}
+
+pub(super) fn truncate_trimmed(value: &str, max_len: usize) -> String {
+    truncate_chars(value.trim(), max_len).trim_end().to_owned()
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {

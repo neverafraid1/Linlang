@@ -175,6 +175,14 @@ pub(super) fn shared_render_error_response(path: &str, error: SharedRenderError)
         SharedRenderError::Unavailable { kind, message } => {
             image_unavailable_response(path, "render_read", &io::Error::new(kind, message))
         }
+        SharedRenderError::Overloaded(message) => {
+            tracing::warn!(path, error = %message, "Image render queue saturated");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Image renderer temporarily overloaded",
+            )
+                .into_response()
+        }
         SharedRenderError::InvalidData(message) | SharedRenderError::Failed(message) => {
             tracing::warn!(path, error = %message, "Cannot render image");
             (StatusCode::INTERNAL_SERVER_ERROR, "Failed to render image").into_response()
@@ -200,7 +208,7 @@ type RenderResult<E = image::ImageError> = Result<(Vec<u8>, &'static str), E>;
 
 pub(super) async fn render_or_fetch_cached_variant(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     canonical_key: String,
     expected_mime: &'static str,
     include_body: bool,
@@ -228,16 +236,21 @@ pub(super) async fn render_or_fetch_cached_variant(
         return Ok(CachedVariantHit::Bytes(cached));
     }
 
+    // Only authenticated requests may persist new rendered variants to disk.
+    // Anonymous callers may still hit RAM/disk caches and coalesce in-flight work.
+    let allow_disk_write = !matches!(principal, AccessPrincipal::AnonymousImage);
     // Only the HTTP future holds a waiter. The owner outlives its initiating
     // request once it starts, including when the result is too large for RAM.
-    let (job, _waiter) = match state.join_or_start_inflight_render(canonical_key.clone()) {
+    let (job, _waiter) = match state
+        .join_or_start_inflight_render(canonical_key.clone(), allow_disk_write)?
+    {
         InflightRenderJoin::Leader { job, waiter, entry } => {
             let state = state.clone();
             let owner = job.clone();
             tokio::spawn(async move {
                 run_inflight_render(
                     &state,
-                    user_id,
+                    principal,
                     &owner,
                     canonical_key,
                     &disk_path,
@@ -256,7 +269,7 @@ pub(super) async fn render_or_fetch_cached_variant(
 
 async fn run_inflight_render(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     job: &InflightRenderJob,
     canonical_key: String,
     disk_path: &FsPath,
@@ -281,13 +294,18 @@ async fn run_inflight_render(
         Ok(None) => {}
     }
 
+    let bucket = RenderBucket::from(principal);
     let permit = tokio::select! {
         biased;
-        permit = state.images.remote.acquire_image_render_permit_for_user(user_id) => permit,
+        permit = state.images.remote.acquire_image_render_permit_for_bucket(bucket) => permit,
         _ = job.wait_until_cancelled() => return,
     };
     let permit = match permit {
         Ok(permit) => permit,
+        Err(emby_app::AppError::ServiceUnavailable(message)) => {
+            job.finish(Err(SharedRenderError::Overloaded(message)));
+            return;
+        }
         Err(error) => {
             job.finish(Err(SharedRenderError::Failed(error.to_string())));
             return;
@@ -307,24 +325,48 @@ async fn run_inflight_render(
                 mime,
             };
             state.insert_cached_rendered_image(canonical_key, cached.clone());
-            job.finish(Ok(cached.clone()));
-
-            let Some(_queue_permit) = state.try_acquire_rendered_image_disk_write_queue_permit()
-            else {
-                tracing::warn!(
-                    path = %disk_path.display(),
-                    "Rendered image disk-write queue saturated; skipping disk cache persistence"
-                );
+            let should_persist = job.finish(Ok(cached.clone()));
+            if !should_persist {
                 return;
-            };
-            let _disk_permit = state.acquire_rendered_image_disk_write_permit().await;
-            if let Err(error) =
-                emby_app::workers::persist_rendered_image(disk_path.to_owned(), cached.bytes).await
-            {
-                tracing::warn!(path = %disk_path.display(), %error, "Cannot persist rendered image cache file");
             }
+            persist_variant_to_disk(state, disk_path, cached.bytes).await;
         }
-        Err(error) => job.finish(Err(error)),
+        Err(error) => {
+            job.finish(Err(error));
+        }
+    }
+}
+
+async fn persist_variant_to_disk(state: &ArtworkRoutes, disk_path: &FsPath, bytes: Bytes) {
+    let Some(_queue_permit) = state.try_acquire_rendered_image_disk_write_queue_permit() else {
+        tracing::warn!(
+            path = %disk_path.display(),
+            "Rendered image disk-write queue saturated; skipping disk cache persistence"
+        );
+        return;
+    };
+    let _disk_permit = state.acquire_rendered_image_disk_write_permit().await;
+    match emby_app::workers::persist_rendered_image_with_budget(
+        disk_path.to_owned(),
+        bytes,
+        state.rendered_image_disk_cache_budget(),
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                path = %disk_path.display(),
+                "Rendered image disk cache budget reached; skipping disk cache persistence"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %disk_path.display(),
+                %error,
+                "Cannot persist rendered image cache file"
+            );
+        }
     }
 }
 
@@ -349,6 +391,9 @@ impl PreparedImageVariant {
         headers: &HeaderMap,
     ) -> Result<Self, Box<Response>> {
         let plan = plan_render(dims, mime, q).unwrap_or(RenderPlan::Original);
+        if let Err(reason) = validate_render_plan_budget(plan) {
+            return Err(Box::new(ApiError::ValidationError(reason).into_response()));
+        }
         let key = canonical_v2_cache_key(tag, plan);
         let etag_tag = etag_for_key(tag, key.as_deref());
         let cache_control = image_cache_control_for_query(q, tag);
@@ -368,7 +413,7 @@ impl PreparedImageVariant {
 
 pub(super) async fn render_cached_placeholder_image(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     placeholder: PlaceholderImage,
     tag: &str,
     q: &ImageQuery,
@@ -390,15 +435,22 @@ pub(super) async fn render_cached_placeholder_image(
     };
     let key = placeholder_key(tag, key);
     let mime = plan.output_mime("image/png");
-    let result =
-        render_or_fetch_cached_variant(state, user_id, key, mime, include_body, None, move || {
+    let result = render_or_fetch_cached_variant(
+        state,
+        principal,
+        key,
+        mime,
+        include_body,
+        None,
+        move || {
             let image = match placeholder {
                 PlaceholderImage::Library(id) => build_library_placeholder_image(id),
                 PlaceholderImage::Person(seed) => build_person_placeholder_image(&seed),
             };
             render_dynamic_image_with_plan(image, plan)
-        })
-        .await;
+        },
+    )
+    .await;
     match result {
         Ok(hit) => hit.into_image_response(&etag_tag, cache_control, include_body),
         Err(error) => shared_render_error_response("placeholder", error),
@@ -413,6 +465,43 @@ pub(super) fn has_image_signature(body: &[u8]) -> bool {
         || body.starts_with(b"BM")
 }
 
+const BASE64_DECODE_OFFLOAD_THRESHOLD_BYTES: usize = 64 * 1024;
+const BASE64_DECODE_CHUNK_LEN: usize = 4096;
+
+fn decode_base64_streaming(encoded: &str) -> ApiResult<Vec<u8>> {
+    let invalid = || ApiError::ValidationError("Invalid or unsupported image payload".into());
+    let mut chunk = [0u8; BASE64_DECODE_CHUNK_LEN];
+    let mut chunk_len = 0usize;
+    let mut decoded = Vec::with_capacity((encoded.len() / 4).saturating_mul(3) + 3);
+    for ch in encoded.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return Err(invalid());
+        }
+        if chunk_len == BASE64_DECODE_CHUNK_LEN {
+            // More non-whitespace data follows, so padding in this full chunk
+            // is invalid mid-stream padding.
+            if chunk[BASE64_DECODE_CHUNK_LEN - 1] == b'=' {
+                return Err(invalid());
+            }
+            general_purpose::STANDARD
+                .decode_vec(&chunk[..BASE64_DECODE_CHUNK_LEN], &mut decoded)
+                .map_err(|_| invalid())?;
+            chunk_len = 0;
+        }
+        chunk[chunk_len] = ch as u8;
+        chunk_len += 1;
+    }
+    if chunk_len > 0 {
+        general_purpose::STANDARD
+            .decode_vec(&chunk[..chunk_len], &mut decoded)
+            .map_err(|_| invalid())?;
+    }
+    Ok(decoded)
+}
+
 pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> ApiResult<bytes::Bytes> {
     if body.is_empty() {
         return Err(ApiError::ValidationError("Image payload is empty".into()));
@@ -423,25 +512,43 @@ pub(super) fn decode_uploaded_image_body(body: bytes::Bytes) -> ApiResult<bytes:
     let text = std::str::from_utf8(&body)
         .map_err(|_| ApiError::ValidationError("Invalid or unsupported image payload".into()))?;
     let mut encoded = text.trim();
-    if let Some((_, payload)) = encoded.split_once(',')
-        && encoded
-            .get(..encoded.find(',').unwrap_or(0))
-            .is_some_and(|prefix| prefix.contains(";base64"))
+    if let Some((prefix, payload)) = encoded.split_once(',')
+        && prefix.contains(";base64")
     {
         encoded = payload.trim();
     }
-    let normalized: String = encoded.chars().filter(|c| !c.is_whitespace()).collect();
-    match general_purpose::STANDARD.decode(normalized.as_bytes()) {
-        Ok(decoded) if has_image_signature(&decoded) => Ok(decoded.into()),
-        _ => Err(ApiError::ValidationError(
+    let decoded = decode_base64_streaming(encoded)?;
+    if has_image_signature(&decoded) {
+        Ok(decoded.into())
+    } else {
+        Err(ApiError::ValidationError(
             "Invalid or unsupported image payload".into(),
-        )),
+        ))
     }
+}
+
+pub(super) async fn decode_uploaded_image_body_async(
+    body: bytes::Bytes,
+) -> ApiResult<bytes::Bytes> {
+    if body.is_empty() {
+        return Err(ApiError::ValidationError("Image payload is empty".into()));
+    }
+    if has_image_signature(&body) {
+        return Ok(body);
+    }
+    if body.len() <= BASE64_DECODE_OFFLOAD_THRESHOLD_BYTES {
+        return decode_uploaded_image_body(body);
+    }
+    tokio::task::spawn_blocking(move || decode_uploaded_image_body(body))
+        .await
+        .map_err(|error| {
+            ApiError::InternalError(format!("Image base64 decode task failed: {error}"))
+        })?
 }
 
 pub(super) async fn fallback_library_image_response(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     library_id: i64,
     include_body: bool,
     q: &ImageQuery,
@@ -450,7 +557,7 @@ pub(super) async fn fallback_library_image_response(
     let tag = library_fallback_primary_image_tag(library_id);
     render_cached_placeholder_image(
         state,
-        user_id,
+        principal,
         PlaceholderImage::Library(library_id),
         &tag,
         q,

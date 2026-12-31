@@ -861,13 +861,21 @@ pub async fn list_official_ratings(
     }))
 }
 
+/// Pure read-only lookup for genre image routes: verifies visibility in scope
+/// and resolves an already-existing `taxonomy_items` row without inserting one.
 pub async fn visible_genre_id(
     state: &Browse,
     auth: &AuthenticatedUser,
     name: &str,
     query: &TaxonomyQuery,
-) -> AppResult<i64> {
-    Ok(ensure_visible_genre(state, auth, name, query).await?.id)
+) -> AppResult<Option<i64>> {
+    let user = taxonomy_user_id(auth, query.user_id.as_deref())?;
+    let visible = visible_taxonomy_value(state, user, name, TaxonomyKind::Genres, query).await?;
+    Ok(
+        emby_db::repo::taxonomy::find_genre_by_name(&state.db, &visible.name)
+            .await?
+            .map(|row| row.id),
+    )
 }
 
 pub use emby_db::repo::taxonomy::DictionaryKind;

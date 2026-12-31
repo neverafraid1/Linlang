@@ -440,3 +440,683 @@ async fn cache_accepts_metrics_only_fonts_but_uploads_require_unicode() {
         Err(AppError::ValidationError(_))
     ));
 }
+
+fn empty_cover_override(target_key: &str) -> CoverOverrideParams {
+    CoverOverrideParams {
+        target_key: target_key.to_string(),
+        template: None,
+        aspect_ratio: None,
+        title: None,
+        subtitle: None,
+        font: None,
+        english_font: None,
+        font_scale: None,
+        selection_mode: None,
+        color_mode: None,
+        bg_color: None,
+        output_format: None,
+        pinned_item_ids: None,
+        excluded_item_ids: None,
+        random_seed: None,
+    }
+}
+
+#[test]
+fn title_only_edit_save_config_preserves_subtitle_parity() -> AppResult<()> {
+    let base_cfg = CoverGeneratorConfig::default();
+
+    // Title-only edit on a default library freezes the original subtitle across
+    // Preview, Generate, SaveConfig persistence, and subsequent batch refresh.
+    let mut title_only = empty_cover_override("library:42");
+    title_only.title = Some("我的片单".to_string());
+    let preview = prepare_effective_render_config(
+        &base_cfg,
+        CoverTargetKind::Library,
+        42,
+        "华语电影",
+        Some(&title_only),
+    );
+    let generate = prepare_effective_render_config(
+        &base_cfg,
+        CoverTargetKind::Library,
+        42,
+        "华语电影",
+        Some(&title_only),
+    );
+    assert_eq!(preview.resolved, generate.resolved);
+    assert_eq!(preview.resolved.title, "我的片单");
+    assert_eq!(preview.resolved.subtitle, "CHINESE MOVIES");
+
+    let saved_cfg = finalize_generated_cover_config(
+        base_cfg,
+        "library:42",
+        generate.saved_overrides.as_ref(),
+        "gen-tag-1".to_string(),
+        "2026-12-31T00:00:00Z".to_string(),
+    );
+    let serialized = encode_config(&saved_cfg)?;
+    let reloaded = parse_persisted_config(Some(&serialized))?;
+    assert_eq!(
+        reloaded.targets["library:42"].title.as_deref(),
+        Some("我的片单")
+    );
+    assert_eq!(
+        reloaded.targets["library:42"].subtitle.as_deref(),
+        Some("CHINESE MOVIES")
+    );
+    let batch =
+        prepare_effective_render_config(&reloaded, CoverTargetKind::Library, 42, "华语电影", None);
+    assert_eq!(batch.resolved.title, preview.resolved.title);
+    assert_eq!(batch.resolved.subtitle, preview.resolved.subtitle);
+
+    // Explicitly clearing subtitle while keeping custom title uses the target's
+    // default subtitle identically across Preview, Generate, and SaveConfig.
+    let mut clear_sub = empty_cover_override("library:42");
+    clear_sub.title = Some("独立电影".to_string());
+    clear_sub.subtitle = Some("   ".to_string());
+    let clear_preview = prepare_effective_render_config(
+        &reloaded,
+        CoverTargetKind::Library,
+        42,
+        "华语电影",
+        Some(&clear_sub),
+    );
+    assert_eq!(clear_preview.resolved.title, "独立电影");
+    assert_eq!(clear_preview.resolved.subtitle, "CHINESE MOVIES");
+    let clear_saved = finalize_generated_cover_config(
+        reloaded,
+        "library:42",
+        clear_preview.saved_overrides.as_ref(),
+        "gen-tag-2".to_string(),
+        "2026-12-31T00:01:00Z".to_string(),
+    );
+    let clear_reloaded = parse_persisted_config(Some(&encode_config(&clear_saved)?))?;
+    let clear_batch = prepare_effective_render_config(
+        &clear_reloaded,
+        CoverTargetKind::Library,
+        42,
+        "华语电影",
+        None,
+    );
+    assert_eq!(clear_batch.resolved.title, clear_preview.resolved.title);
+    assert_eq!(
+        clear_batch.resolved.subtitle,
+        clear_preview.resolved.subtitle
+    );
+    Ok(())
+}
+
+#[test]
+fn effective_render_config_truncates_long_text_while_persisted_json_stays_fail_closed() {
+    let base_cfg = CoverGeneratorConfig::default();
+
+    // Long default target names and long preview overrides are truncated to
+    // MAX_TITLE_LEN / MAX_SUBTITLE_LEN before font measurement, and pinned IDs
+    // win over excluded IDs identically in Preview and SaveConfig.
+    let long_default = "华".repeat(200);
+    let default_resolved = base_cfg.resolve_target(CoverTargetKind::Library, 9, &long_default);
+    assert_eq!(default_resolved.title.chars().count(), MAX_TITLE_LEN);
+    assert!(default_resolved.subtitle.chars().count() <= MAX_SUBTITLE_LEN);
+
+    let mut long_ov = empty_cover_override("library:9");
+    long_ov.title = Some("A".repeat(160));
+    long_ov.subtitle = Some("B".repeat(160));
+    long_ov.pinned_item_ids = Some(vec![10, 20, 10]);
+    long_ov.excluded_item_ids = Some(vec![20, 30]);
+    let long_effective = prepare_effective_render_config(
+        &base_cfg,
+        CoverTargetKind::Library,
+        9,
+        &long_default,
+        Some(&long_ov),
+    );
+    assert_eq!(long_effective.resolved.title.chars().count(), MAX_TITLE_LEN);
+    assert_eq!(
+        long_effective.resolved.subtitle.chars().count(),
+        MAX_SUBTITLE_LEN
+    );
+    assert_eq!(long_effective.resolved.pinned_item_ids, vec![10, 20]);
+    assert_eq!(long_effective.resolved.excluded_item_ids, vec![30]);
+
+    // Corrupted or unnormalized persisted JSON still fails closed.
+    let bad_persisted = format!(
+        r#"{{"Targets":{{"library:42":{{"Title":"{}"}}}}}}"#,
+        "x".repeat(MAX_TITLE_LEN + 5)
+    );
+    assert!(matches!(
+        parse_persisted_config(Some(&bad_persisted)),
+        Err(AppError::InternalError(_))
+    ));
+}
+
+#[tokio::test]
+async fn bounded_candidate_pagination_caps_page_growth_and_preserves_pins_and_rank() -> AppResult<()>
+{
+    let requested_pages = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let budget = CandidatePaginationBudget {
+        limit: 4,
+        batch_size: 4,
+        max_page_size: 8,
+        max_scanned_candidates: 20,
+        mode: CoverSelectionMode::TopRated,
+        shuffle_seed: 0,
+    };
+    let pages_log = Arc::clone(&requested_pages);
+    let empty = collect_posters_paginated(
+        Vec::new(),
+        budget,
+        None,
+        |offset, page_limit| {
+            let pages_log = Arc::clone(&pages_log);
+            async move {
+                pages_log.lock().unwrap().push((offset, page_limit));
+                let ids = (0..page_limit)
+                    .map(|i| Some((offset + i + 1) as i64))
+                    .collect();
+                Ok((ids, true))
+            }
+        },
+        |_batch, posters| async move { Ok(Some(posters)) },
+    )
+    .await?
+    .unwrap();
+    assert!(empty.is_empty());
+    let recorded = requested_pages.lock().unwrap().clone();
+    assert_eq!(recorded, vec![(0, 4), (4, 8), (12, 8)]);
+    assert!(
+        recorded
+            .iter()
+            .all(|&(_, size)| size <= budget.max_page_size)
+    );
+    assert_eq!(
+        recorded.iter().map(|&(_, size)| size).sum::<usize>(),
+        budget.max_scanned_candidates
+    );
+
+    let readable: HashSet<i64> = [100, 1, 5, 7].into_iter().collect();
+    let ranked = collect_posters_paginated(
+        vec![100, 101],
+        budget,
+        None,
+        |offset, _page_limit| async move {
+            if offset == 0 {
+                Ok((vec![Some(1), Some(100), Some(2), Some(3)], true))
+            } else {
+                Ok((vec![Some(4), Some(5), Some(6), Some(7)], false))
+            }
+        },
+        |batch, mut posters| {
+            let readable = readable.clone();
+            async move {
+                for id in batch {
+                    if posters.len() >= 4 {
+                        break;
+                    }
+                    if readable.contains(&id) {
+                        posters.push(CoverPosterInput {
+                            bytes: vec![id as u8],
+                            is_backdrop: false,
+                        });
+                    }
+                }
+                Ok(Some(posters))
+            }
+        },
+    )
+    .await?
+    .unwrap();
+    let ranked_ids: Vec<u8> = ranked.iter().map(|p| p.bytes[0]).collect();
+    assert_eq!(ranked_ids, vec![100, 1, 5, 7]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_candidate_pagination_preserves_random_seed_and_stops_on_cancel() -> AppResult<()> {
+    let mut expected_pool: Vec<Option<i64>> = (1..=30).map(Some).collect();
+    expected_pool[5] = None;
+    expected_pool[17] = None;
+    let raw_pool = expected_pool.clone();
+    deterministic_shuffle(&mut expected_pool, 99);
+    let expected_first_four: Vec<u8> = expected_pool
+        .into_iter()
+        .flatten()
+        .take(4)
+        .map(|id| id as u8)
+        .collect();
+    let probed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probed_counter = Arc::clone(&probed_count);
+    let random_budget = CandidatePaginationBudget {
+        limit: 4,
+        batch_size: 4,
+        max_page_size: 8,
+        max_scanned_candidates: 12,
+        mode: CoverSelectionMode::Random,
+        shuffle_seed: 99,
+    };
+    let random_posters = collect_posters_paginated(
+        Vec::new(),
+        random_budget,
+        None,
+        |_offset, _page_limit| {
+            let raw_pool = raw_pool.clone();
+            async move { Ok((raw_pool, false)) }
+        },
+        |batch, mut posters| {
+            let probed_counter = Arc::clone(&probed_counter);
+            async move {
+                probed_counter.fetch_add(batch.len(), Ordering::AcqRel);
+                for id in batch {
+                    if posters.len() >= 4 {
+                        break;
+                    }
+                    posters.push(CoverPosterInput {
+                        bytes: vec![id as u8],
+                        is_backdrop: false,
+                    });
+                }
+                Ok(Some(posters))
+            }
+        },
+    )
+    .await?
+    .unwrap();
+    assert_eq!(
+        random_posters
+            .iter()
+            .map(|p| p.bytes[0])
+            .collect::<Vec<_>>(),
+        expected_first_four
+    );
+    assert!(probed_count.load(Ordering::Acquire) <= random_budget.max_scanned_candidates);
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let cancel_tx = Arc::new(cancel_tx);
+    let fetch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetch_calls_clone = Arc::clone(&fetch_calls);
+    let paged_budget = CandidatePaginationBudget {
+        mode: CoverSelectionMode::TopRated,
+        ..random_budget
+    };
+    let cancelled = collect_posters_paginated(
+        Vec::new(),
+        paged_budget,
+        Some(&cancel_rx),
+        |offset, page_limit| {
+            let fetch_calls_clone = Arc::clone(&fetch_calls_clone);
+            async move {
+                fetch_calls_clone.fetch_add(1, Ordering::AcqRel);
+                let ids = (0..page_limit)
+                    .map(|i| Some((offset + i + 1) as i64))
+                    .collect();
+                Ok((ids, true))
+            }
+        },
+        |_batch, posters| {
+            let cancel_tx = Arc::clone(&cancel_tx);
+            async move {
+                let _ = cancel_tx.send(true);
+                Ok(Some(posters))
+            }
+        },
+    )
+    .await?;
+    assert!(cancelled.is_none());
+    assert_eq!(fetch_calls.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_candidate_prefetch_returns_results_in_original_order() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{Notify, oneshot};
+
+    let entity_ids = [1_i64, 2, 3, 4, 5, 6];
+    let paths: HashMap<(i64, bool), String> = entity_ids
+        .iter()
+        .map(|&id| ((id, false), format!("p{id}")))
+        .collect();
+    let started = Arc::new(AtomicUsize::new(0));
+    let completed_fast = Arc::new(AtomicUsize::new(0));
+    let fast_done = Arc::new(Notify::new());
+    let (first_started_tx, first_started_rx) = oneshot::channel::<()>();
+    let (release_first_tx, release_first_rx) = oneshot::channel::<()>();
+    let first_started_slot = Arc::new(Mutex::new(Some(first_started_tx)));
+    let release_first_slot = Arc::new(Mutex::new(Some(release_first_rx)));
+
+    let read_image = |path: String| {
+        let started = Arc::clone(&started);
+        let completed_fast = Arc::clone(&completed_fast);
+        let fast_done = Arc::clone(&fast_done);
+        let first_started_slot = Arc::clone(&first_started_slot);
+        let release_first_slot = Arc::clone(&release_first_slot);
+        async move {
+            started.fetch_add(1, Ordering::AcqRel);
+            if path == "p1" {
+                if let Some(tx) = first_started_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = release_first_slot.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            } else {
+                completed_fast.fetch_add(1, Ordering::AcqRel);
+                fast_done.notify_one();
+            }
+            Some(path.into_bytes())
+        }
+    };
+
+    let mut posters = Vec::new();
+    let options = PrefetchOptions {
+        prefer_backdrop: false,
+        limit: 4,
+    };
+    let (completed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            prefetch_entity_posters_ordered(
+                &entity_ids,
+                &paths,
+                options,
+                &mut posters,
+                None,
+                &read_image,
+            ),
+            async {
+                first_started_rx.await.unwrap();
+                loop {
+                    let notified = fast_done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if completed_fast.load(Ordering::Acquire) >= 3 {
+                        break;
+                    }
+                    notified.await;
+                }
+                assert_eq!(started.load(Ordering::Acquire), POSTER_PREFETCH_CONCURRENCY);
+                release_first_tx.send(()).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(completed);
+    let ordered: Vec<String> = posters
+        .into_iter()
+        .map(|p| String::from_utf8(p.bytes).unwrap())
+        .collect();
+    assert_eq!(ordered, vec!["p1", "p2", "p3", "p4"]);
+}
+
+#[tokio::test]
+async fn concurrent_candidate_prefetch_preserves_hero_backdrop_order() {
+    use tokio::sync::oneshot;
+
+    let hero_paths: HashMap<(i64, bool), String> = [
+        ((1, true), "B1".to_string()),
+        ((1, false), "P1".to_string()),
+        ((2, true), "B2".to_string()),
+        ((2, false), "P2".to_string()),
+        ((3, false), "P3".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let (b1_started_tx, b1_started_rx) = oneshot::channel::<()>();
+    let (b2_done_tx, b2_done_rx) = oneshot::channel::<()>();
+    let (release_b1_tx, release_b1_rx) = oneshot::channel::<()>();
+    let b1_started_slot = Arc::new(Mutex::new(Some(b1_started_tx)));
+    let b2_done_slot = Arc::new(Mutex::new(Some(b2_done_tx)));
+    let release_b1_slot = Arc::new(Mutex::new(Some(release_b1_rx)));
+    let read_hero = |path: String| {
+        let b1_started_slot = Arc::clone(&b1_started_slot);
+        let b2_done_slot = Arc::clone(&b2_done_slot);
+        let release_b1_slot = Arc::clone(&release_b1_slot);
+        async move {
+            if path == "B1" {
+                if let Some(tx) = b1_started_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = release_b1_slot.lock().unwrap().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+            } else if path == "B2"
+                && let Some(tx) = b2_done_slot.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
+            Some(path.into_bytes())
+        }
+    };
+    let mut hero_posters = Vec::new();
+    let hero_options = PrefetchOptions {
+        prefer_backdrop: true,
+        limit: 3,
+    };
+    let (hero_completed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            prefetch_entity_posters_ordered(
+                &[1, 2, 3],
+                &hero_paths,
+                hero_options,
+                &mut hero_posters,
+                None,
+                &read_hero,
+            ),
+            async {
+                b1_started_rx.await.unwrap();
+                b2_done_rx.await.unwrap();
+                release_b1_tx.send(()).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(hero_completed);
+    let hero_summary: Vec<(String, bool)> = hero_posters
+        .into_iter()
+        .map(|p| (String::from_utf8(p.bytes).unwrap(), p.is_backdrop))
+        .collect();
+    assert_eq!(
+        hero_summary,
+        vec![
+            ("B1".to_string(), true),
+            ("P2".to_string(), false),
+            ("P3".to_string(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_candidate_prefetch_stops_on_cancellation() {
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::oneshot;
+
+    let entity_ids = [1_i64, 2, 3, 4, 5, 6];
+    let paths: HashMap<(i64, bool), String> = entity_ids
+        .iter()
+        .map(|&id| ((id, false), format!("p{id}")))
+        .collect();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (cancel_started_tx, cancel_started_rx) = oneshot::channel::<()>();
+    let cancel_started_slot = Arc::new(Mutex::new(Some(cancel_started_tx)));
+    let cancel_reads = Arc::new(AtomicUsize::new(0));
+    let read_until_cancel = |path: String| {
+        let cancel_started_slot = Arc::clone(&cancel_started_slot);
+        let cancel_reads = Arc::clone(&cancel_reads);
+        async move {
+            cancel_reads.fetch_add(1, Ordering::AcqRel);
+            if path == "p1" {
+                if let Some(tx) = cancel_started_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<Option<Vec<u8>>>().await
+            } else {
+                Some(path.into_bytes())
+            }
+        }
+    };
+    let mut cancelled_posters = Vec::new();
+    let cancel_options = PrefetchOptions {
+        prefer_backdrop: false,
+        limit: 4,
+    };
+    let (cancel_completed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            prefetch_entity_posters_ordered(
+                &entity_ids,
+                &paths,
+                cancel_options,
+                &mut cancelled_posters,
+                Some(&cancel_rx),
+                &read_until_cancel,
+            ),
+            async {
+                cancel_started_rx.await.unwrap();
+                cancel_tx.send(true).unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(!cancel_completed);
+    assert!(cancel_reads.load(Ordering::Acquire) <= POSTER_PREFETCH_CONCURRENCY);
+}
+
+#[tokio::test]
+async fn early_cancellation_during_lock_and_semaphore_wait_preserves_permits() {
+    use tokio::sync::oneshot;
+
+    // 1. Cancelling while waiting on the per-target cover lock leaves the lock intact.
+    let key = "library:999001";
+    let holder = target_cover_lock(key).lock_owned().await;
+    let (lock_cancel_tx, lock_cancel_rx) = watch::channel(false);
+    let mut lock_waiter = Box::pin(acquire_target_cover_lock(key, Some(&lock_cancel_rx)));
+    assert!(futures_util::poll!(lock_waiter.as_mut()).is_pending());
+    lock_cancel_tx.send(true).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), lock_waiter)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(target_cover_lock(key).try_lock().is_err());
+    drop(holder);
+    assert!(target_cover_lock(key).try_lock().is_ok());
+
+    // 2. Cancelling while waiting on the render semaphore leaves permits intact.
+    let sem = Arc::new(Semaphore::new(1));
+    let held_permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+    let (sem_cancel_tx, sem_cancel_rx) = watch::channel(false);
+    let mut sem_waiter = Box::pin(acquire_cover_render_permit(&sem, Some(&sem_cancel_rx)));
+    assert!(futures_util::poll!(sem_waiter.as_mut()).is_pending());
+    sem_cancel_tx.send(true).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), sem_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(sem.available_permits(), 0);
+    drop(held_permit);
+    assert_eq!(sem.available_permits(), 1);
+
+    // 3. Once submitted, spawn_blocking holds its OwnedSemaphorePermit until completion.
+    let permit = acquire_cover_render_permit(&sem, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sem.available_permits(), 0);
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let (finish_tx, finish_rx) = oneshot::channel::<()>();
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _ = started_tx.send(());
+        let _ = finish_rx.blocking_recv();
+    });
+    started_rx.await.unwrap();
+    drop(handle);
+    assert_eq!(sem.available_permits(), 0);
+    finish_tx.send(()).unwrap();
+    let reacquired = tokio::time::timeout(Duration::from_secs(5), Arc::clone(&sem).acquire_owned())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(reacquired);
+    assert_eq!(sem.available_permits(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_bounded_local_image_rejects_non_regular_files_after_fd_open_on_unix() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // Regular file and symlink to regular file succeed.
+    let regular = dir.path().join("poster.jpg");
+    tokio::fs::write(&regular, b"poster-data").await.unwrap();
+    assert_eq!(
+        read_bounded_local_image(regular.to_str().unwrap()).await,
+        Some(b"poster-data".to_vec())
+    );
+    let valid_link = dir.path().join("poster-link.jpg");
+    std::os::unix::fs::symlink(&regular, &valid_link).unwrap();
+    assert_eq!(
+        read_bounded_local_image(valid_link.to_str().unwrap()).await,
+        Some(b"poster-data".to_vec())
+    );
+
+    // Empty regular file and remote URLs are rejected.
+    let empty = dir.path().join("empty.jpg");
+    tokio::fs::write(&empty, b"").await.unwrap();
+    assert!(
+        read_bounded_local_image(empty.to_str().unwrap())
+            .await
+            .is_none()
+    );
+    assert!(
+        read_bounded_local_image("http://example.com/a.jpg")
+            .await
+            .is_none()
+    );
+    assert!(
+        read_bounded_local_image("https://example.com/a.jpg")
+            .await
+            .is_none()
+    );
+    assert!(read_bounded_local_image("   ").await.is_none());
+
+    // Named pipe (FIFO) with no writer must never hang (O_NONBLOCK) and must be rejected via fstat.
+    let fifo = dir.path().join("hang.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    let fifo_link = dir.path().join("link-to-fifo.jpg");
+    std::os::unix::fs::symlink(&fifo, &fifo_link).unwrap();
+
+    // Unix domain socket, directory, and /dev/null must all be rejected cleanly.
+    let socket = dir.path().join("poster.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+
+    for non_regular in [
+        fifo.as_path(),
+        fifo_link.as_path(),
+        dir.path(),
+        socket.as_path(),
+        Path::new("/dev/null"),
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_bounded_local_image(non_regular.to_str().unwrap()),
+        )
+        .await
+        .expect("O_NONBLOCK + fstat must never hang on non-regular files");
+        assert!(
+            result.is_none(),
+            "expected non-regular file {} to be rejected",
+            non_regular.display()
+        );
+    }
+}

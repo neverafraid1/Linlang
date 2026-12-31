@@ -107,32 +107,35 @@ async fn get_genre_image(
     let index = path.index.unwrap_or(0);
     let include_body = method != Method::HEAD;
     let q = q.normalized();
-    if !known_image_type(image_type) {
+    let Some(image_type) = emby_app::image_store::parse_known_image_type(image_type) else {
         return ApiError::PlainText {
             status: StatusCode::BAD_REQUEST,
             message: format!("Requested value '{image_type}' was not found."),
         }
         .into_response();
+    };
+    if index < 0 {
+        return missing_genre_image_response(name, image_type, include_body);
     }
-    let image_type = emby_app::image_store::canonical_image_type(image_type);
 
     let genre_id = match taxonomy::visible_genre_id(&state.browse, &auth, name, &scope).await {
-        Ok(genre) => genre,
+        Ok(Some(genre)) => genre,
+        Ok(None) => return missing_genre_image_response(name, image_type, include_body),
         Err(error) => return ApiError::from(error).into_response(),
     };
     let owner = emby_app::artwork::assets::ImageOwner {
         storage_type: "Genre",
         storage_id: genre_id,
     };
-    let row = match state.assets.owner_image(owner, &image_type, index).await {
+    let row = match state.assets.owner_image(owner, image_type, index).await {
         Ok(row) => row,
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
     let Some(img) = row else {
-        return missing_genre_image_response(name, &image_type, include_body);
+        return missing_genre_image_response(name, image_type, include_body);
     };
     if let StoredImageOutcome::Served(response) =
-        serve_stored_image_row(&state, auth.user_id, &img, &q, &headers, include_body).await
+        serve_stored_image_row(&state, auth.principal(), &img, &q, &headers, include_body).await
     {
         return response;
     }
@@ -143,26 +146,7 @@ async fn get_genre_image(
     if !auth.is_anonymous_image() {
         state.assets.prune_missing(owner, &[img]).await;
     }
-    missing_genre_image_response(name, &image_type, include_body)
-}
-
-fn known_image_type(image_type: &str) -> bool {
-    matches!(
-        image_type.to_ascii_lowercase().as_str(),
-        "primary"
-            | "art"
-            | "backdrop"
-            | "banner"
-            | "box"
-            | "boxrear"
-            | "chapter"
-            | "disc"
-            | "logo"
-            | "menu"
-            | "profile"
-            | "screenshot"
-            | "thumb"
-    )
+    missing_genre_image_response(name, image_type, include_body)
 }
 
 fn missing_genre_image_response(name: &str, image_type: &str, include_body: bool) -> Response {

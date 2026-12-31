@@ -1,22 +1,112 @@
 //! Image download and local cache management.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use crate::error::{MetadataError, ProviderResult};
-use emby_core::concurrency::KeyedAsyncLocks;
+use crate::provider::OutboundPolicy;
+use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned};
 use image::GenericImageView;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, watch};
 use tracing::debug;
 
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 // Each seek past a JPEG segment discards the reader's prefetched bytes.
 const IMAGE_HEADER_BUFFER_BYTES: usize = 512;
 const MAX_JPEG_MARKERS: usize = 1024;
 const MAX_JPEG_FILL_BYTES: usize = 64 * 1024;
+
+static IMAGE_DECODE_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES)));
+
+static ARTWORK_FLIGHTS: LazyLock<ArtworkFlightTable> = LazyLock::new(ArtworkFlightTable::default);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ArtworkFlightKey {
+    url_hash: [u8; 32],
+    policy: OutboundPolicy,
+}
+
+struct DownloadedArtwork {
+    bytes: Vec<u8>,
+    content_type: Option<String>,
+    dimensions: (u32, u32),
+}
+
+type ArtworkFlightSlot = watch::Sender<Option<Arc<DownloadedArtwork>>>;
+
+#[derive(Default)]
+struct ArtworkFlightTable(Mutex<HashMap<ArtworkFlightKey, ArtworkFlightSlot>>);
+
+enum ArtworkFlightLookup<'a> {
+    Shared(Arc<DownloadedArtwork>),
+    Leader(ArtworkFlightGuard<'a>),
+}
+
+struct ArtworkFlightGuard<'a> {
+    table: &'a ArtworkFlightTable,
+    key: ArtworkFlightKey,
+    result: Option<Arc<DownloadedArtwork>>,
+}
+
+impl ArtworkFlightGuard<'_> {
+    fn publish(&mut self, artwork: Arc<DownloadedArtwork>) {
+        self.result = Some(artwork);
+    }
+}
+
+impl Drop for ArtworkFlightGuard<'_> {
+    fn drop(&mut self) {
+        let sender = lock_unpoisoned(&self.table.0).remove(&self.key);
+        if let Some(artwork) = self.result.take()
+            && let Some(sender) = sender
+        {
+            let _ = sender.send(Some(artwork));
+        }
+    }
+}
+
+impl ArtworkFlightTable {
+    async fn acquire(&self, key: ArtworkFlightKey) -> ArtworkFlightLookup<'_> {
+        loop {
+            let mut waiting = {
+                let mut flights = lock_unpoisoned(&self.0);
+                if let Some(sender) = flights.get(&key) {
+                    sender.subscribe()
+                } else {
+                    let (tx, _rx) = watch::channel(None);
+                    flights.insert(key, tx);
+                    return ArtworkFlightLookup::Leader(ArtworkFlightGuard {
+                        table: self,
+                        key,
+                        result: None,
+                    });
+                }
+            };
+            if waiting.changed().await.is_ok()
+                && let Some(artwork) = waiting.borrow_and_update().clone()
+            {
+                return ArtworkFlightLookup::Shared(artwork);
+            }
+        }
+    }
+}
+
+/// Hash the full URL (including all query/auth parameters, excluding only `#fragment`)
+/// so concurrent downloads coalesce ONLY when the full authorization context matches
+/// and never store raw URL tokens in map keys.
+fn artwork_flight_key(url: &reqwest::Url, policy: OutboundPolicy) -> ArtworkFlightKey {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
+    let url_hash: [u8; 32] = Sha256::digest(normalized.as_str().as_bytes()).into();
+    ArtworkFlightKey { url_hash, policy }
+}
 
 pub const MAX_STORED_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RENDER_DIMENSION: u32 = 8192;
@@ -350,79 +440,120 @@ impl<'a> TaggedImage<'a> {
     }
 }
 
-/// Download a remote image and place its content-addressed blob in the cache.
-pub async fn download_image(
+async fn fetch_and_validate_artwork(
     client: &Client,
-    url: &str,
-    cache_dir: &Path,
-) -> ProviderResult<StoredImageBlob> {
-    let mut resp = crate::provider::get_artwork_response(client, url).await?;
+    url: &reqwest::Url,
+    policy: OutboundPolicy,
+) -> ProviderResult<Arc<DownloadedArtwork>> {
+    let flight_key = artwork_flight_key(url, policy);
+    let mut flight = match ARTWORK_FLIGHTS.acquire(flight_key).await {
+        ArtworkFlightLookup::Shared(artwork) => return Ok(artwork),
+        ArtworkFlightLookup::Leader(guard) => guard,
+    };
+    let resp =
+        crate::provider::get_artwork_response_with_policy(client, url.as_str(), policy).await?;
     if !resp.status().is_success() {
-        return Err(MetadataError::InternalError(format!(
-            "Image download returned HTTP {}",
-            resp.status()
-        )));
-    }
-
-    if resp
-        .content_length()
-        .is_some_and(|size| size > MAX_IMAGE_BYTES as u64)
-    {
-        return Err(MetadataError::ValidationError(format!(
-            "Remote image exceeds the {} MiB limit",
-            MAX_IMAGE_BYTES / 1024 / 1024
-        )));
+        return Err(crate::provider::classify_upstream_http_status(
+            "Artwork",
+            resp.status(),
+        ));
     }
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| MetadataError::InternalError(format!("Image read failed: {e}")))?
-    {
-        if bytes
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|size| size > MAX_IMAGE_BYTES)
-        {
-            return Err(MetadataError::ValidationError(format!(
+    let bytes =
+        crate::provider::read_bounded_bytes("Artwork", resp, MAX_IMAGE_BYTES, None, |limit| {
+            MetadataError::ValidationError(format!(
                 "Remote image exceeds the {} MiB limit",
-                MAX_IMAGE_BYTES / 1024 / 1024
-            )));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+                limit / 1024 / 1024
+            ))
+        })
+        .await?;
+    let (bytes, dimensions) = validate_remote_image(bytes).await?;
+    let artwork = Arc::new(DownloadedArtwork {
+        bytes,
+        content_type,
+        dimensions,
+    });
+    flight.publish(Arc::clone(&artwork));
+    Ok(artwork)
+}
 
-    let (bytes, (width, height)) = validate_remote_image(bytes).await?;
-    let format_hint = image_extension(url);
+/// Download a remote image from a validated public HTTP(S) URL and place its
+/// content-addressed blob in the cache.
+pub async fn download_image(
+    client: &Client,
+    url: &str,
+    cache_dir: &Path,
+) -> ProviderResult<StoredImageBlob> {
+    download_image_with_policy(client, url, cache_dir, OutboundPolicy::PublicOnly).await
+}
+
+/// Variant of [`download_image`] accepting an explicit [`OutboundPolicy`].
+/// Production callers must use [`download_image`] (`OutboundPolicy::PublicOnly`);
+/// [`OutboundPolicy::AllowLoopbackForTests`] exists solely for local mock HTTP
+/// servers in tests.
+pub async fn download_image_with_policy(
+    client: &Client,
+    url: &str,
+    cache_dir: &Path,
+    policy: OutboundPolicy,
+) -> ProviderResult<StoredImageBlob> {
+    let validated =
+        emby_core::outbound::validate_outbound_http_url(url, policy).map_err(|reason| {
+            MetadataError::ValidationError(format!("Invalid artwork URL: {reason}"))
+        })?;
+    let parsed = reqwest::Url::parse(validated.as_str())
+        .map_err(|_| MetadataError::ValidationError("Invalid artwork URL".into()))?;
+    let downloaded = fetch_and_validate_artwork(client, &parsed, policy).await?;
+    let format_hint = image_extension(parsed.as_str());
     let mut stored = store_image_blob(
         cache_dir,
-        &bytes,
-        content_type.as_deref(),
+        &downloaded.bytes,
+        downloaded.content_type.as_deref(),
         Some(format_hint),
     )
     .await?;
-    stored.width = Some(width);
-    stored.height = Some(height);
+    stored.width = Some(downloaded.dimensions.0);
+    stored.height = Some(downloaded.dimensions.1);
     debug!(path = %stored.path.display(), reused = stored.already_existed, "Stored image blob");
     Ok(stored)
 }
 
-/// Decode downloaded artwork on the blocking pool before publishing its blob.
-/// A valid signature and dimensions do not guarantee a usable pixel stream.
-pub async fn validate_remote_image(bytes: Vec<u8>) -> ProviderResult<(Vec<u8>, (u32, u32))> {
+async fn run_bounded_image_decode<F>(
+    bytes: Vec<u8>,
+    semaphore: Arc<Semaphore>,
+    decode: F,
+) -> ProviderResult<(Vec<u8>, (u32, u32))>
+where
+    F: FnOnce(&[u8]) -> ProviderResult<(u32, u32)> + Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| MetadataError::InternalError("Image decode limiter closed".into()))?;
     tokio::task::spawn_blocking(move || {
-        let dimensions = decode_image_with_limits(&bytes)
-            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))?
-            .dimensions();
+        let _permit = permit;
+        let dimensions = decode(&bytes)?;
         Ok::<_, MetadataError>((bytes, dimensions))
     })
     .await
     .map_err(|error| MetadataError::InternalError(format!("Image validation failed: {error}")))?
+}
+
+/// Decode downloaded artwork on the blocking pool before publishing its blob.
+/// A valid signature and dimensions do not guarantee a usable pixel stream.
+/// Acquires an owned permit from [`IMAGE_DECODE_SEMAPHORE`] before scheduling
+/// blocking work and holds it inside the blocking closure until decode finishes.
+pub async fn validate_remote_image(bytes: Vec<u8>) -> ProviderResult<(Vec<u8>, (u32, u32))> {
+    run_bounded_image_decode(bytes, Arc::clone(&IMAGE_DECODE_SEMAPHORE), |raw| {
+        decode_image_with_limits(raw)
+            .map(|image| image.dimensions())
+            .map_err(|_| MetadataError::ValidationError("Invalid or corrupt remote image".into()))
+    })
+    .await
 }
 
 fn image_extension(url: &str) -> &'static str {
@@ -813,5 +944,363 @@ mod tests {
             ));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn valid_test_png() -> Vec<u8> {
+        let mut png = Vec::new();
+        image::RgbaImage::new(3, 5)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    async fn read_test_http_head(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut reader = BufReader::new(stream);
+        let mut req = String::new();
+        while !req.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut req).await.unwrap(), 0);
+        }
+        req
+    }
+
+    async fn write_png_response(stream: &mut tokio::net::TcpStream, png: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(png).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_image_classifies_http_statuses_negative_caches_404_410_and_redacts_secrets()
+    -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = std::sync::Arc::clone(&hits);
+
+        let statuses = [
+            "401 Unauthorized",
+            "403 Forbidden",
+            "404 Not Found",
+            "410 Gone",
+            "429 Too Many Requests",
+            "502 Bad Gateway",
+        ];
+
+        let server = tokio::spawn(async move {
+            for status_line in statuses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let _ = read_test_http_head(&mut stream).await;
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = shared_http_client_with_policy(
+            None,
+            std::time::Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let cache = tempfile::tempdir()?;
+        let fetch = |path: &str| {
+            let client = client.clone();
+            let cache_path = cache.path().to_path_buf();
+            let url = format!("http://{addr}/{path}?api_key=SUPER_SECRET_IMG_TOKEN");
+            async move {
+                super::download_image_with_policy(
+                    &client,
+                    &url,
+                    &cache_path,
+                    OutboundPolicy::AllowLoopbackForTests,
+                )
+                .await
+            }
+        };
+
+        type ErrorCase<'a> = (&'a str, fn(&MetadataError) -> bool, bool);
+        let cases: &[ErrorCase<'_>] = &[
+            (
+                "401",
+                |e| matches!(e, MetadataError::ValidationError(_)),
+                false,
+            ),
+            (
+                "403",
+                |e| matches!(e, MetadataError::ValidationError(_)),
+                false,
+            ),
+            ("404", |e| matches!(e, MetadataError::NotFound(_)), false),
+            ("410", |e| matches!(e, MetadataError::NotFound(_)), false),
+            ("429", |e| matches!(e, MetadataError::RateLimited(_)), true),
+            (
+                "502",
+                |e| matches!(e, MetadataError::TransientGateway(_)),
+                true,
+            ),
+        ];
+        for &(path, check_kind, expected_retryable) in cases {
+            let err = fetch(path).await.unwrap_err();
+            assert!(check_kind(&err), "unexpected error for {path}: {err:?}");
+            assert_eq!(err.is_retryable(), expected_retryable, "{path}");
+            assert!(!err.to_string().contains("SUPER_SECRET_IMG_TOKEN"));
+        }
+
+        server.await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+
+        // Server is now closed; both 404 and 410 must hit the negative cache as NotFound.
+        for path in ["404", "410"] {
+            assert!(matches!(fetch(path).await, Err(MetadataError::NotFound(_))));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_classifies_mid_body_reset_as_retryable_and_redacts_url()
+    -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_test_http_head(&mut stream).await;
+            // Promise 4096 bytes, write only 8 bytes, then drop the socket.
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\n",
+                )
+                .await;
+            drop(stream);
+        });
+
+        let client = shared_http_client_with_policy(
+            None,
+            std::time::Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let cache = tempfile::tempdir()?;
+        let err = super::download_image_with_policy(
+            &client,
+            &format!("http://{addr}/truncated.png?token=PRIVATE_BODY_SECRET"),
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+        )
+        .await
+        .unwrap_err();
+        server.await?;
+
+        assert!(
+            matches!(err, MetadataError::TransientGateway(_)),
+            "expected retryable TransientGateway on truncated body, got {err:?}"
+        );
+        assert!(err.is_retryable());
+        assert!(!err.to_string().contains("PRIVATE_BODY_SECRET"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_enforces_public_policy_and_coalesces_identical_urls()
+    -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            std::time::Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+
+        // Default `download_image` (PublicOnly) must reject loopback before touching the network.
+        let blocked =
+            super::download_image(&client, "http://127.0.0.1:9/poster.png", cache.path()).await;
+        assert!(matches!(blocked, Err(MetadataError::ValidationError(_))));
+
+        let png = valid_test_png();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = std::sync::Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            server_hits.fetch_add(1, Ordering::SeqCst);
+            let _ = read_test_http_head(&mut stream).await;
+            let _ = seen_tx.send(());
+            let _ = release_rx.await;
+            write_png_response(&mut stream, &png).await;
+        });
+
+        let shared_url = format!("http://{addr}/shared.png?token=same-token");
+        let leader = tokio::spawn({
+            let client = client.clone();
+            let shared_url = shared_url.clone();
+            let dir = cache.path().to_path_buf();
+            async move {
+                super::download_image_with_policy(
+                    &client,
+                    &shared_url,
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                )
+                .await
+            }
+        });
+        seen_rx.await?;
+        let follower = super::download_image_with_policy(
+            &client,
+            &shared_url,
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+        );
+        tokio::pin!(follower);
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        let _ = release_tx.send(());
+        let first = leader.await??;
+        let second = follower.await?;
+        server.await?;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(first.tag, second.tag);
+        assert_eq!((first.width, first.height), (Some(3), Some(5)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_image_never_coalesces_distinct_auth_query_urls() -> anyhow::Result<()> {
+        use crate::error::MetadataError;
+        use crate::provider::{OutboundPolicy, shared_http_client_with_policy};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let cache = tempfile::tempdir()?;
+        let client = shared_http_client_with_policy(
+            None,
+            std::time::Duration::from_secs(5),
+            OutboundPolicy::AllowLoopbackForTests,
+        )?;
+        let png = valid_test_png();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (valid_seen_tx, valid_seen_rx) = oneshot::channel();
+        let (valid_release_tx, valid_release_rx) = oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1 = read_test_http_head(&mut s1).await;
+            assert!(req1.contains("token=valid"));
+            let _ = valid_seen_tx.send(());
+
+            // Accept the unauthorized caller while the authorized flight is still in progress.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_test_http_head(&mut s2).await;
+            assert!(req2.contains("token=invalid"));
+            s2.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let _ = valid_release_rx.await;
+            write_png_response(&mut s1, &png).await;
+        });
+
+        let authed = tokio::spawn({
+            let client = client.clone();
+            let dir = cache.path().to_path_buf();
+            async move {
+                super::download_image_with_policy(
+                    &client,
+                    &format!("http://{addr}/private.png?token=valid"),
+                    &dir,
+                    OutboundPolicy::AllowLoopbackForTests,
+                )
+                .await
+            }
+        });
+        valid_seen_rx.await?;
+        let unauthed = super::download_image_with_policy(
+            &client,
+            &format!("http://{addr}/private.png?token=invalid"),
+            cache.path(),
+            OutboundPolicy::AllowLoopbackForTests,
+        )
+        .await;
+        assert!(matches!(unauthed, Err(MetadataError::ValidationError(_))));
+        let _ = valid_release_tx.send(());
+        let authed_blob = authed.await??;
+        assert_eq!((authed_blob.width, authed_blob.height), (Some(3), Some(5)));
+        server.await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decode_semaphore_limits_concurrency_and_holds_permit_inside_blocking_decode()
+    -> anyhow::Result<()> {
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, oneshot};
+
+        let sem = Arc::new(Semaphore::new(1));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let png = valid_test_png();
+
+        let first = tokio::spawn(super::run_bounded_image_decode(
+            png.clone(),
+            Arc::clone(&sem),
+            move |raw| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let img = super::decode_image_with_limits(raw)
+                    .map_err(|_| crate::error::MetadataError::ValidationError("invalid".into()))?;
+                Ok(image::GenericImageView::dimensions(&img))
+            },
+        ));
+        entered_rx.await?;
+        assert_eq!(sem.available_permits(), 0);
+
+        let second = super::run_bounded_image_decode(png, Arc::clone(&sem), |raw| {
+            let img = super::decode_image_with_limits(raw)
+                .map_err(|_| crate::error::MetadataError::ValidationError("invalid".into()))?;
+            Ok(image::GenericImageView::dimensions(&img))
+        });
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+
+        // Even if the first caller aborts its join handle, the permit remains
+        // held inside the blocking worker until decode actually finishes.
+        first.abort();
+        assert_eq!(sem.available_permits(), 0);
+        assert!(futures_util::poll!(&mut second).is_pending());
+
+        release_tx.send(())?;
+        let (_, dims) = tokio::time::timeout(std::time::Duration::from_secs(5), second).await??;
+        assert_eq!(dims, (3, 5));
+        assert_eq!(sem.available_permits(), 1);
+        Ok(())
     }
 }

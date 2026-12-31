@@ -9,7 +9,7 @@ async fn save_uploaded_image(
     index: Option<i32>,
     body: axum::body::Bytes,
 ) -> ApiResult<StatusCode> {
-    let body = decode_uploaded_image_body(body)?;
+    let body = decode_uploaded_image_body_async(body).await?;
     state
         .assets
         .change(
@@ -146,6 +146,27 @@ pub(super) fn build_proxied_image_response(bytes: Vec<u8>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Never forward upstream 401/403/407 verbatim as local authentication errors,
+/// which would wrongly log out the Linlang client session.
+pub(super) fn map_upstream_remote_image_error_status(status: StatusCode) -> Response {
+    match status {
+        StatusCode::UNAUTHORIZED
+        | StatusCode::FORBIDDEN
+        | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            tracing::warn!(
+                upstream_status = status.as_u16(),
+                "Upstream remote image host rejected credentials; mapping to 502 Bad Gateway"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                "Upstream image host rejected request",
+            )
+                .into_response()
+        }
+        other => other.into_response(),
+    }
+}
+
 pub(crate) async fn proxy_remote_image_response(state: &RemoteImages, url: &str) -> Response {
     let _download_permit = match state.acquire_remote_image_download_permit().await {
         Ok(permit) => permit,
@@ -156,7 +177,7 @@ pub(crate) async fn proxy_remote_image_response(state: &RemoteImages, url: &str)
             let status =
                 StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             if !status.is_success() {
-                return status.into_response();
+                return map_upstream_remote_image_error_status(status);
             }
             let bytes = match read_remote_image_bytes(resp).await {
                 Ok(bytes) => bytes,

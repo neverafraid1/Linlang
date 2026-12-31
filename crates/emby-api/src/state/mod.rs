@@ -25,7 +25,11 @@ use tokio::sync::watch;
 pub(crate) use emby_app::subtitles::SubtitleState;
 pub(crate) const DEFAULT_IMAGE_DIMENSION_CACHE_LIMIT: usize = 16_384;
 pub(crate) const DEFAULT_IMAGE_TARGET_CACHE_LIMIT: usize = 16_384;
+pub(crate) const DEFAULT_MISSING_IMAGE_TARGET_CACHE_LIMIT: usize = 2_048;
 const IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(60);
+const MISSING_IMAGE_TARGET_CACHE_TTL: Duration = Duration::from_secs(15);
+const IMAGE_HEADER_PROBE_CONCURRENCY: usize = 8;
+const MAX_INFLIGHT_RENDERS: usize = 512;
 const RENDERED_IMAGE_DISK_WRITE_CONCURRENCY: usize = 8;
 // Includes both active writers and renders waiting for a writer.
 const RENDERED_IMAGE_DISK_WRITE_QUEUE_LIMIT: usize = 16;

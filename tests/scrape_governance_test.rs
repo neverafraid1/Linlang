@@ -212,7 +212,10 @@ async fn scrape_backoff_skips_automatic_work_but_allows_manual_refresh() -> Resu
     };
     let jobs = std::slice::from_ref(&job);
     tracking::enqueue_scrape_queue_items(pool, jobs).await?;
-    let options = ScrapeOptions::default();
+    let options = ScrapeOptions {
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
+        ..Default::default()
+    };
     let request = || ScrapeRequest {
         item_id: id,
         name: &job.name,
@@ -411,7 +414,10 @@ async fn verify_failed_scrape_queue(app: &TestApp, lib: i64) -> Result<()> {
     let id = item.item_id;
     let jobs = std::slice::from_ref(&item);
     assert_eq!(tracking::enqueue_scrape_queue_items(pool, jobs).await?, 1);
-    let options = ScrapeOptions::default();
+    let options = ScrapeOptions {
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
+        ..Default::default()
+    };
     for provider in [
         OfflineProvider::Cancelled,
         OfflineProvider::Timeout,
@@ -562,6 +568,7 @@ async fn verify_sidecar_recovery(app: &TestApp, token: &str, save_nfo: bool) -> 
     // catalog, which must not be mistaken for a completed sidecar export.
     let mut options = ScrapeOptions::from_library_options(&opts, "Movie");
     options.reuse_existing_canonical = true;
+    options.outbound_policy = emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests;
     let service = app.state.scraping();
     let run = || {
         service.run(
@@ -1038,7 +1045,10 @@ async fn run_ambiguous_search(
             provider: &OfflineProvider::ForbiddenFallback,
         },
     ];
-    let options = ScrapeOptions::default();
+    let options = ScrapeOptions {
+        outbound_policy: emby_metadata::provider::OutboundPolicy::AllowLoopbackForTests,
+        ..Default::default()
+    };
     let request = || ScrapeRequest {
         item_id: job.item_id,
         name: &job.name,

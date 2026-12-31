@@ -43,7 +43,7 @@ use emby_metadata::posterizarr::{AssetIds, PosterizarrFetchResult, PosterizarrIm
 use emby_metadata::provider::{
     EpisodeCatalogEntry, MIN_AUTO_MATCH_SCORE, MediaType, MetadataProvider, MetadataResult,
     MetadataSearchQuery, MetadataSearchResult, PersonInfo, RemoteImageResult, score_search_result,
-    shared_http_client, title_search_candidates,
+    title_search_candidates,
 };
 use emby_scanner::nfo::{NfoMetadata, parse_file};
 use emby_scanner::nfo_writer::{NfoWriteActor, NfoWriteData, nfo_path_for_media_item, write_nfo};

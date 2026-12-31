@@ -69,6 +69,11 @@ pub struct ScrapeOptions {
     /// Local NFO / sidecar image import only: never resolve or delete pending
     /// remote retry rows in `metadata_scrape_queue` or overwrite `scrape_status`.
     pub local_sidecar_only: bool,
+    /// Outbound destination IP policy for artwork downloads. Always defaults
+    /// to `OutboundPolicy::PublicOnly` in production and is never deserialized
+    /// from persisted or API config; tests targeting local mock HTTP servers
+    /// opt in explicitly via `OutboundPolicy::AllowLoopbackForTests`.
+    pub outbound_policy: emby_metadata::provider::OutboundPolicy,
 }
 
 impl ScrapeOptions {
@@ -182,6 +187,7 @@ impl ScrapeOptions {
             defer_collection_sync: false,
             reuse_existing_canonical: false,
             local_sidecar_only: false,
+            outbound_policy: emby_metadata::provider::OutboundPolicy::PublicOnly,
         }
     }
 

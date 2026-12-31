@@ -191,7 +191,7 @@ pub(super) async fn refresh_artwork(
         backdrops: local.backdrops,
         downloaded: HashSet::new(),
         staged: Vec::new(),
-        client: build_http_client(session.proxy_url)?,
+        client: build_http_client_with_policy(session.proxy_url, session.options.outbound_policy)?,
         observed: existing_row,
     };
     for src in image_providers {
@@ -256,11 +256,16 @@ impl<'a> ArtworkDownload<'a> {
         client: &reqwest::Client,
         cache_dir: &Path,
         existing_backdrops: &[String],
+        policy: emby_metadata::provider::OutboundPolicy,
     ) -> ProviderResult<Vec<(&'static str, StoredImageBlob, &'a RemoteImageResult)>> {
         let mut found = Vec::new();
         let mut tags = HashSet::new();
         for image in self.candidates {
-            let stored = match download_image(client, &image.url, cache_dir).await {
+            let stored = match emby_metadata::images::download_image_with_policy(
+                client, &image.url, cache_dir, policy,
+            )
+            .await
+            {
                 Ok(blob) => blob,
                 // The remote bytes were valid. Trying another URL cannot
                 // repair a failed write to the local blob store.
@@ -471,10 +476,21 @@ impl ArtworkRefresh<'_> {
         images: &[RemoteImageResult],
         language: &str,
     ) -> anyhow::Result<()> {
+        self.fill_with_policy(session, images, language, session.options.outbound_policy)
+            .await
+    }
+
+    pub(super) async fn fill_with_policy(
+        &mut self,
+        session: &ScrapeSession<'_>,
+        images: &[RemoteImageResult],
+        language: &str,
+        policy: emby_metadata::provider::OutboundPolicy,
+    ) -> anyhow::Result<()> {
         let plans = self.plan(images, language, session.options);
         let mut downloads = Vec::with_capacity(plans.len());
         for plan in plans {
-            downloads.push(plan.fetch(&self.client, session.cache_dir, &self.backdrops));
+            downloads.push(plan.fetch(&self.client, session.cache_dir, &self.backdrops, policy));
         }
         // Buffered polls four independent types concurrently and emits them
         // in plan order. Workers only produce validated, content-addressed blobs.
@@ -583,8 +599,25 @@ async fn save_published_copy(
 
 /// 构建带代理的 HTTP client（用于图片下载）
 pub(super) fn build_http_client(proxy_url: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    shared_http_client(proxy_url, std::time::Duration::from_secs(60))
-        .map_err(|error| anyhow::anyhow!("Build HTTP client failed: {error}"))
+    build_http_client_with_policy(
+        proxy_url,
+        emby_metadata::provider::OutboundPolicy::PublicOnly,
+    )
+}
+
+pub(super) fn build_http_client_with_policy(
+    proxy_url: Option<&str>,
+    policy: emby_metadata::provider::OutboundPolicy,
+) -> anyhow::Result<reqwest::Client> {
+    emby_metadata::provider::shared_http_client_with_policy(
+        proxy_url,
+        std::time::Duration::from_secs(60),
+        policy,
+    )
+    .map_err(|_| {
+        // Never surface underlying reqwest errors that may contain proxy credentials.
+        anyhow::anyhow!("Cannot initialize artwork HTTP client. Check the proxy configuration.")
+    })
 }
 
 pub(super) async fn image_external_id(

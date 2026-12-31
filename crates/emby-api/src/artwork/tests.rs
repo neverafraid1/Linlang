@@ -2,6 +2,7 @@ use super::*;
 use crate::state::{CachedRenderedImage, SharedRenderError};
 use emby_app::artwork::assets::StoredImage as ImageRow;
 use image::GenericImageView;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -107,7 +108,7 @@ async fn published_bytes(path: &FsPath) -> Vec<u8> {
 async fn cached_jpeg(state: &ArtworkRoutes, key: &str) -> CachedRenderedImage {
     let hit = render_or_fetch_cached_variant(
         state,
-        Uuid::nil(),
+        AccessPrincipal::UnboundAdminApiKey,
         key.to_owned(),
         "image/jpeg",
         true,
@@ -160,7 +161,7 @@ async fn rendered_cache_lookup_errors_preserve_the_failure_for_head_and_get() {
     for include_body in [false, true] {
         let result = render_or_fetch_cached_variant(
             &state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             key.clone(),
             "image/jpeg",
             include_body,
@@ -194,7 +195,7 @@ async fn cancelled_request_keeps_permit_until_blocking_render_finishes() {
     let request = tokio::spawn(async move {
         render_or_fetch_cached_variant(
             &request_state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             key,
             "image/jpeg",
             true,
@@ -246,7 +247,7 @@ async fn cancelled_render_publishes_to_memory_lru_and_disk_for_returning_scroll(
     let request = tokio::spawn(async move {
         render_or_fetch_cached_variant(
             &request_state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             request_key,
             "image/jpeg",
             true,
@@ -299,7 +300,7 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
         Duration::from_secs(5),
         render_or_fetch_cached_variant(
             &state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             key.clone(),
             "image/jpeg",
             true,
@@ -325,7 +326,7 @@ async fn oversized_variant_stays_shared_during_disk_write_and_skips_memory_lru()
     let fresh = render_test_state(root.path());
     let head = render_or_fetch_cached_variant(
         &fresh,
-        Uuid::nil(),
+        AccessPrincipal::UnboundAdminApiKey,
         key.clone(),
         "image/jpeg",
         false,
@@ -368,7 +369,7 @@ async fn saturated_disk_queue_publishes_the_render_and_releases_the_job() {
         Duration::from_secs(5),
         render_or_fetch_cached_variant(
             &state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             key.clone(),
             "image/jpeg",
             true,
@@ -566,10 +567,25 @@ async fn missing_render_leader_allows_another_owner_to_retry_its_valid_source() 
     };
     let (leader, follower, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(
-            serve_stored_image_row(&state, Uuid::nil(), &missing, &q, &headers, true),
+            serve_stored_image_row(
+                &state,
+                AccessPrincipal::UnboundAdminApiKey,
+                &missing,
+                &q,
+                &headers,
+                true
+            ),
             async {
                 wait_for(1).await;
-                serve_stored_image_row(&state, Uuid::nil(), &valid, &q, &headers, true).await
+                serve_stored_image_row(
+                    &state,
+                    AccessPrincipal::UnboundAdminApiKey,
+                    &valid,
+                    &q,
+                    &headers,
+                    true,
+                )
+                .await
             },
             async {
                 wait_for(2).await;
@@ -609,7 +625,7 @@ async fn non_regular_sources_are_missing_even_with_a_stored_size() {
         };
         let outcome = serve_stored_image_row(
             &state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             &row,
             &ImageQuery::default(),
             &HeaderMap::new(),
@@ -643,10 +659,11 @@ async fn stored_image_uses_disk_then_memory_and_original_304_without_source() {
     let encoded = test_jpeg(100, 150);
     tokio::fs::write(&path, &encoded).await.unwrap();
     let mut headers = HeaderMap::new();
-    let user = Uuid::nil();
+    let principal = AccessPrincipal::UnboundAdminApiKey;
 
     for include_body in [false, true] {
-        let outcome = serve_stored_image_row(&state, user, &row, &q, &headers, include_body).await;
+        let outcome =
+            serve_stored_image_row(&state, principal, &row, &q, &headers, include_body).await;
         let StoredImageOutcome::Served(response) = outcome else {
             panic!("cached variant must be served without probing the original");
         };
@@ -675,7 +692,7 @@ async fn stored_image_uses_disk_then_memory_and_original_304_without_source() {
 
     headers.insert(header::IF_NONE_MATCH, r#"W/"poster""#.parse().unwrap());
     let original = ImageQuery::default();
-    let outcome = serve_stored_image_row(&state, user, &row, &original, &headers, true).await;
+    let outcome = serve_stored_image_row(&state, principal, &row, &original, &headers, true).await;
     let StoredImageOutcome::Served(response) = outcome else {
         panic!("a matching validator should skip opening the original");
     };
@@ -702,8 +719,15 @@ async fn truncated_webp_header_returns_render_failure_and_retains_the_row() {
         max_width: Some(100),
         ..Default::default()
     };
-    let outcome =
-        serve_stored_image_row(&state, Uuid::nil(), &row, &q, &HeaderMap::new(), true).await;
+    let outcome = serve_stored_image_row(
+        &state,
+        AccessPrincipal::UnboundAdminApiKey,
+        &row,
+        &q,
+        &HeaderMap::new(),
+        true,
+    )
+    .await;
     let StoredImageOutcome::Served(response) = outcome else {
         panic!("a truncated header must not trigger cleanup");
     };
@@ -728,7 +752,15 @@ async fn legacy_header_errors_preserve_corrupt_and_unavailable_references() {
     let headers = HeaderMap::new();
     for path in [root.path().to_owned(), root.path().join("absent.jpg")] {
         let row = stored_poster(&path);
-        let outcome = serve_stored_image_row(&state, Uuid::nil(), &row, &q, &headers, true).await;
+        let outcome = serve_stored_image_row(
+            &state,
+            AccessPrincipal::UnboundAdminApiKey,
+            &row,
+            &q,
+            &headers,
+            true,
+        )
+        .await;
         assert!(matches!(outcome, StoredImageOutcome::Missing));
     }
     // An invalid path component produces ENOTDIR, a storage error distinct
@@ -738,7 +770,15 @@ async fn legacy_header_errors_preserve_corrupt_and_unavailable_references() {
         (file, StatusCode::INTERNAL_SERVER_ERROR),
     ] {
         let row = stored_poster(&path);
-        let outcome = serve_stored_image_row(&state, Uuid::nil(), &row, &q, &headers, true).await;
+        let outcome = serve_stored_image_row(
+            &state,
+            AccessPrincipal::UnboundAdminApiKey,
+            &row,
+            &q,
+            &headers,
+            true,
+        )
+        .await;
         let StoredImageOutcome::Served(response) = outcome else {
             panic!("an unreadable image must retain its row");
         };
@@ -764,7 +804,7 @@ async fn failed_renders_are_classified_and_never_cached() {
     ] {
         let error = render_or_fetch_cached_variant(
             &state,
-            Uuid::nil(),
+            AccessPrincipal::UnboundAdminApiKey,
             key.clone(),
             "image/jpeg",
             true,
@@ -1127,4 +1167,546 @@ async fn anonymous_person_image_serves_cached_local_file_and_blocks_remote_fetch
         .await
         .unwrap();
     assert_eq!(served.as_ref(), local_bytes.as_slice());
+}
+
+#[test]
+fn prepared_image_variant_rejects_over_budget_fill_early_and_allows_wide_strip_and_original() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+
+    // 8192×80 Fill is within budget (655,360 pixels) and succeeds.
+    let wide = ImageQuery {
+        width: Some(MAX_RENDER_DIMENSION),
+        height: Some(80),
+        ..Default::default()
+    };
+    let ok_variant = PreparedImageVariant::prepare(
+        Some((50, 50)),
+        "image/png",
+        "wide",
+        &wide,
+        &HeaderMap::new(),
+    )
+    .expect("8192x80 Fill must fit within output render budget");
+    assert!(matches!(
+        ok_variant.plan,
+        RenderPlan::Resize {
+            geometry: ResizeGeometry::Fill {
+                width: MAX_RENDER_DIMENSION,
+                height: 80
+            },
+            ..
+        }
+    ));
+
+    // 8192×8192 Fill exceeds output pixel & working-memory budgets and returns
+    // 400 Bad Request even when If-None-Match: * is supplied.
+    let huge = ImageQuery {
+        width: Some(MAX_RENDER_DIMENSION),
+        height: Some(MAX_RENDER_DIMENSION),
+        ..Default::default()
+    };
+    let Err(response) =
+        PreparedImageVariant::prepare(Some((50, 50)), "image/jpeg", "huge", &huge, &headers)
+    else {
+        panic!("8192x8192 Fill must be rejected before ETag/304/render");
+    };
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Original passthrough is unaffected even for an 8192×8192 source.
+    let original = PreparedImageVariant::prepare(
+        Some((MAX_RENDER_DIMENSION, MAX_RENDER_DIMENSION)),
+        "image/jpeg",
+        "orig",
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+    )
+    .expect("Original passthrough must not be blocked by resize budget");
+    assert_eq!(original.plan, RenderPlan::Original);
+    assert!(original.key.is_none());
+}
+
+#[tokio::test]
+async fn anonymous_renders_never_write_disk_cache_unless_authenticated_caller_participates() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+
+    // 1. Anonymous library placeholder renders 512×288 PNG in memory without
+    // writing to images/rendered on disk.
+    let placeholder_resp = fallback_library_image_response(
+        &state,
+        AccessPrincipal::AnonymousImage,
+        77,
+        true,
+        &ImageQuery::default(),
+        &HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(placeholder_resp.status(), StatusCode::OK);
+    assert_eq!(
+        placeholder_resp.headers()[header::CONTENT_TYPE],
+        "image/png"
+    );
+    let png = axum::body::to_bytes(placeholder_resp.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        image::load_from_memory(&png).unwrap().dimensions(),
+        (512, 288)
+    );
+    let placeholder_disk = rendered_image_cache_path(
+        &state,
+        &placeholder_key(&library_fallback_primary_image_tag(77), None),
+    );
+    assert!(!tokio::fs::try_exists(&placeholder_disk).await.unwrap());
+
+    // 2. Anonymous leader + anonymous follower coalescing still never writes to disk.
+    state.set_image_render_concurrency(1);
+    let permit = state
+        .images
+        .remote
+        .acquire_image_render_permit()
+        .await
+        .unwrap();
+    let plan = jpeg_plan(64, 64, 32);
+    let anon_key = canonical_v2_cache_key("anon-only", plan).unwrap();
+    let anon_disk = rendered_image_cache_path(&state, &anon_key);
+    let wait_for = |key: String, count: usize| {
+        let state = state.clone();
+        async move {
+            while state.inflight_render_queued_waiters(&key) != Some(count) {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let (a1, a2, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            render_or_fetch_cached_variant(
+                &state,
+                AccessPrincipal::AnonymousImage,
+                anon_key.clone(),
+                "image/jpeg",
+                true,
+                None,
+                || Ok((test_jpeg(32, 32), "image/jpeg")),
+            ),
+            async {
+                wait_for(anon_key.clone(), 1).await;
+                render_or_fetch_cached_variant(
+                    &state,
+                    AccessPrincipal::AnonymousImage,
+                    anon_key.clone(),
+                    "image/jpeg",
+                    true,
+                    None,
+                    || panic!("follower must coalesce"),
+                )
+                .await
+            },
+            async {
+                wait_for(anon_key.clone(), 2).await;
+                drop(permit);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(a1.is_ok() && a2.is_ok());
+    assert!(!tokio::fs::try_exists(&anon_disk).await.unwrap());
+
+    // 3. Anonymous leader joined by an authenticated follower upgrades disk persistence.
+    let permit = state
+        .images
+        .remote
+        .acquire_image_render_permit()
+        .await
+        .unwrap();
+    let upgraded_key = canonical_v2_cache_key("anon-plus-auth", plan).unwrap();
+    let upgraded_disk = rendered_image_cache_path(&state, &upgraded_key);
+    let (u1, u2, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            render_or_fetch_cached_variant(
+                &state,
+                AccessPrincipal::AnonymousImage,
+                upgraded_key.clone(),
+                "image/jpeg",
+                true,
+                None,
+                || Ok((test_jpeg(32, 32), "image/jpeg")),
+            ),
+            async {
+                wait_for(upgraded_key.clone(), 1).await;
+                render_or_fetch_cached_variant(
+                    &state,
+                    AccessPrincipal::User(Uuid::new_v4()),
+                    upgraded_key.clone(),
+                    "image/jpeg",
+                    true,
+                    None,
+                    || panic!("authenticated follower must coalesce"),
+                )
+                .await
+            },
+            async {
+                wait_for(upgraded_key.clone(), 2).await;
+                drop(permit);
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(u1.is_ok() && u2.is_ok());
+    assert!(!published_bytes(&upgraded_disk).await.is_empty());
+
+    // 4. A fresh state with an anonymous caller can read existing valid disk cache.
+    let fresh = render_test_state(root.path());
+    let hit = render_or_fetch_cached_variant(
+        &fresh,
+        AccessPrincipal::AnonymousImage,
+        upgraded_key,
+        "image/jpeg",
+        true,
+        None,
+        || panic!("existing valid disk cache must serve anonymous request without rendering"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hit, CachedVariantHit::Bytes(_)));
+}
+
+#[tokio::test]
+async fn disk_cache_budget_skips_oversized_disk_persistence_while_serving_variant() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path()).with_rendered_image_disk_cache_budget(16);
+    let key = canonical_v2_cache_key("tiny-budget", jpeg_plan(32, 32, 16)).unwrap();
+    let disk_path = rendered_image_cache_path(&state, &key);
+    let bytes = test_jpeg(16, 16);
+    assert!(bytes.len() > 16);
+
+    let hit = render_or_fetch_cached_variant(
+        &state,
+        AccessPrincipal::UnboundAdminApiKey,
+        key.clone(),
+        "image/jpeg",
+        true,
+        None,
+        move || Ok((bytes, "image/jpeg")),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hit, CachedVariantHit::Bytes(_)));
+    // Wait until the inflight owner exits after evaluating the disk budget.
+    timeout(Duration::from_secs(5), async {
+        while state.inflight_render_queued_waiters(&key).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!tokio::fs::try_exists(&disk_path).await.unwrap());
+    assert!(state.get_cached_rendered_image(&key).is_some());
+}
+
+#[tokio::test]
+async fn inflight_render_owner_cap_rejects_excess_unique_keys_with_503() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path()).with_max_inflight_renders(1);
+    state.set_image_render_concurrency(1);
+    let permit = state
+        .images
+        .remote
+        .acquire_image_render_permit()
+        .await
+        .unwrap();
+    let key_a = canonical_v2_cache_key("cap-a", jpeg_plan(32, 32, 16)).unwrap();
+    let key_b = canonical_v2_cache_key("cap-b", jpeg_plan(32, 32, 16)).unwrap();
+
+    let state_a = state.clone();
+    let key_a_clone = key_a.clone();
+    let leader = tokio::spawn(async move {
+        render_or_fetch_cached_variant(
+            &state_a,
+            AccessPrincipal::User(Uuid::new_v4()),
+            key_a_clone,
+            "image/jpeg",
+            true,
+            None,
+            || Ok((test_jpeg(16, 16), "image/jpeg")),
+        )
+        .await
+    });
+    while state.inflight_render_queued_waiters(&key_a) != Some(1) {
+        tokio::task::yield_now().await;
+    }
+
+    // Second distinct key exceeds the 1-owner cap and maps to HTTP 503.
+    let err = render_or_fetch_cached_variant(
+        &state,
+        AccessPrincipal::User(Uuid::new_v4()),
+        key_b,
+        "image/jpeg",
+        true,
+        None,
+        || panic!("saturated owner cap must reject before starting a second render"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, SharedRenderError::Overloaded(_)));
+    let resp = shared_render_error_response("cap-b", err);
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    drop(permit);
+    assert!(leader.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn local_original_uses_live_fd_length_and_bounds_concurrent_growth() {
+    use tokio::io::AsyncWriteExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let path = root.path().join("live-size.jpg");
+    let bytes = test_jpeg(48, 32);
+    tokio::fs::write(&path, &bytes).await.unwrap();
+    let actual_len = bytes.len();
+
+    // Deliberately stale DB row.size (both too large and too small) must be ignored.
+    for stale_size in [Some(1_i64), Some(999_999_i64)] {
+        let row = ImageRow {
+            size: stale_size,
+            ..stored_poster(&path)
+        };
+        for include_body in [false, true] {
+            let StoredImageOutcome::Served(resp) = serve_stored_image_row(
+                &state,
+                AccessPrincipal::AnonymousImage,
+                &row,
+                &ImageQuery::default(),
+                &HeaderMap::new(),
+                include_body,
+            )
+            .await
+            else {
+                panic!("expected served original image");
+            };
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()[header::CONTENT_LENGTH].to_str().unwrap(),
+                actual_len.to_string()
+            );
+            let body = axum::body::to_bytes(resp.into_body(), actual_len + 1024)
+                .await
+                .unwrap();
+            if include_body {
+                assert_eq!(body.as_ref(), bytes.as_slice());
+            } else {
+                assert!(body.is_empty());
+            }
+        }
+    }
+
+    // Appending bytes to the file after opening the stream must not exceed
+    // the reported live FD length (bounded by AsyncReadExt::take).
+    let (body, length) = stream_original(&path).await.unwrap();
+    assert_eq!(length, actual_len as u64);
+    let mut file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .unwrap();
+    file.write_all(b"appended-after-open").await.unwrap();
+    file.flush().await.unwrap();
+    let streamed = axum::body::to_bytes(body, actual_len + 1024).await.unwrap();
+    assert_eq!(streamed.len(), actual_len);
+    assert_eq!(streamed.as_ref(), bytes.as_slice());
+}
+
+#[tokio::test]
+async fn serve_image_rejects_unknown_image_type_and_negative_index_before_db() {
+    let root = tempfile::tempdir().unwrap();
+    let app = crate::test_state(root.path());
+    app.db.close().await;
+    let state = ArtworkRoutes::new(app.artwork(app.remote_images()), app.browse());
+
+    for (image_type, index) in [
+        ("UnknownType", 0),
+        ("Poster", 0),
+        ("../etc/passwd", 0),
+        ("Primary", -1),
+        ("Backdrop", -42),
+    ] {
+        let resp = serve_image(
+            &state,
+            AccessPrincipal::AnonymousImage,
+            false,
+            "123",
+            image_type,
+            index,
+            ImageQuery::default(),
+            &HeaderMap::new(),
+            true,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "type={image_type:?}, index={index} must return 404 before DB"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_image_targets_cannot_evict_hot_entries_from_target_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path()).with_image_target_cache_limits(2, 2);
+    let hot_target = |entity_id: i64| {
+        Arc::new(emby_app::artwork::assets::VersionArtwork {
+            entity_id,
+            library_id: 1,
+            item_type: "Movie".into(),
+            official_rating: None,
+            tags: serde_json::json!([]),
+            image: Some(stored_poster(FsPath::new("/cache/poster.jpg"))),
+        })
+    };
+    let missing_target = |entity_id: i64| {
+        Arc::new(emby_app::artwork::assets::VersionArtwork {
+            entity_id,
+            library_id: 1,
+            item_type: "Movie".into(),
+            official_rating: None,
+            tags: serde_json::json!([]),
+            image: None,
+        })
+    };
+
+    state.cache_media_version_image_target(10, "Primary", 0, hot_target(100), 1);
+    state.cache_media_version_image_target(20, "Primary", 0, hot_target(200), 1);
+    assert_eq!(state.hot_image_target_cache_len(), 2);
+
+    // Flood arbitrary missing Backdrop indexes and Chapter lookups.
+    for index in 0..20 {
+        state.cache_media_version_image_target(10, "Backdrop", index, missing_target(100), 1);
+    }
+    state.cache_media_version_image_target(10, "Chapter", 3, missing_target(100), 1);
+
+    assert_eq!(state.hot_image_target_cache_len(), 2);
+    assert_eq!(state.missing_image_target_cache_len(), 2);
+    assert_eq!(
+        state
+            .cached_media_version_image_target(10, "Primary", 0, 1)
+            .unwrap()
+            .entity_id,
+        100
+    );
+    assert_eq!(
+        state
+            .cached_media_version_image_target(20, "Primary", 0, 1)
+            .unwrap()
+            .entity_id,
+        200
+    );
+    assert!(
+        state
+            .cached_media_version_image_target(10, "Chapter", 3, 1)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn image_info_dimensions_uses_bounded_header_reader_and_dimension_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let state = render_test_state(root.path());
+    let path = root.path().join("listed.jpg");
+    tokio::fs::write(&path, test_jpeg(120, 80)).await.unwrap();
+    let row = ImageRow {
+        tag: "listed-tag".into(),
+        width: None,
+        height: None,
+        ..stored_poster(&path)
+    };
+
+    assert_eq!(image_info_dimensions(&state, &row).await, Some((120, 80)));
+    assert_eq!(state.cached_image_dimensions("listed-tag"), Some((120, 80)));
+    // Once cached, dimensions resolve without re-opening the file.
+    tokio::fs::remove_file(&path).await.unwrap();
+    assert_eq!(image_info_dimensions(&state, &row).await, Some((120, 80)));
+
+    // Oversized PNG header (> MAX_RENDER_DIMENSION) returns None without failing or deleting.
+    let oversized_path = root.path().join("oversized.png");
+    let mut png = Vec::new();
+    image::RgbaImage::new(4, 4)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    png[16..20].copy_from_slice(&(MAX_RENDER_DIMENSION + 1).to_be_bytes());
+    tokio::fs::write(&oversized_path, &png).await.unwrap();
+    let bad_row = ImageRow {
+        tag: "oversized-tag".into(),
+        width: None,
+        height: None,
+        ..stored_poster(&oversized_path)
+    };
+    assert_eq!(image_info_dimensions(&state, &bad_row).await, None);
+    assert!(tokio::fs::try_exists(&oversized_path).await.unwrap());
+}
+
+#[test]
+fn remote_image_proxy_maps_upstream_auth_errors_to_502_and_preserves_404() {
+    for upstream in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+    ] {
+        let resp = map_upstream_remote_image_error_status(upstream);
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "upstream {upstream} must map to 502 Bad Gateway"
+        );
+    }
+    assert_eq!(
+        map_upstream_remote_image_error_status(StatusCode::NOT_FOUND).status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        map_upstream_remote_image_error_status(StatusCode::SERVICE_UNAVAILABLE).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn streaming_base64_decode_handles_large_chunked_payloads_and_rejects_midstream_padding() {
+    // Build a deterministic > 64 KiB base64 payload (valid JPEG signature +
+    // payload bytes) to exercise the spawn_blocking offload and multi-chunk
+    // 4 KiB streaming path with interspersed whitespace.
+    let mut raw = test_jpeg(16, 16);
+    raw.resize(52 * 1024, 0x5a);
+    let encoded = general_purpose::STANDARD.encode(&raw);
+    assert!(encoded.len() > 64 * 1024);
+    let mut wrapped = String::from("data:image/jpeg;base64,\r\n");
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        wrapped.push_str(std::str::from_utf8(chunk).unwrap());
+        wrapped.push_str(if idx % 2 == 0 { "\r\n" } else { " \t\n" });
+    }
+    let decoded = decode_uploaded_image_body_async(bytes::Bytes::from(wrapped))
+        .await
+        .unwrap();
+    assert_eq!(decoded.as_ref(), raw.as_slice());
+
+    // Raw binary raster payloads pass through without base64 decoding.
+    let passthrough = decode_uploaded_image_body_async(bytes::Bytes::from(raw.clone()))
+        .await
+        .unwrap();
+    assert_eq!(passthrough.as_ref(), raw.as_slice());
+
+    // Mid-stream padding placed exactly at the 4096-byte chunk boundary followed
+    // by additional data must be rejected.
+    let mut padded_midstream = "AAAA".repeat(1023);
+    padded_midstream.push_str("AA==");
+    padded_midstream.push_str("AAAA");
+    assert!(
+        decode_uploaded_image_body_async(bytes::Bytes::from(padded_midstream))
+            .await
+            .is_err()
+    );
 }

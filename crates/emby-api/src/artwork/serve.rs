@@ -27,10 +27,14 @@ pub(crate) async fn list_item_images(
         require_image_owner_access(&state.assets, auth.principal(), auth.is_admin, request_id)
             .await?;
     let rows = listed_owner_images(&state, owner).await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for image in rows {
-        items.push(image.info().await);
-    }
+    let items: Vec<Value> = futures_util::stream::iter(rows)
+        .map(|image| {
+            let state = &state;
+            async move { image.info(state).await }
+        })
+        .buffered(8)
+        .collect()
+        .await;
     if items.is_empty() && owner.storage_type == "Library" {
         Ok(Json(vec![json!({
             "ImageType": "Primary",
@@ -48,7 +52,7 @@ struct ListedImage {
 }
 
 impl ListedImage {
-    async fn info(&self) -> Value {
+    async fn info(&self, state: &ArtworkRoutes) -> Value {
         let row = &self.row;
         // Emby exposes ImageInfo.Size as its DTO default for readable artwork.
         let mut item = json!({
@@ -65,7 +69,7 @@ impl ListedImage {
         if let Some(filename) = local_image_filename(&row.path) {
             item["Filename"] = Value::String(filename);
         }
-        if let Some((width, height)) = image_info_dimensions(row).await {
+        if let Some((width, height)) = image_info_dimensions(state, row).await {
             item["Height"] = json!(height);
             item["Width"] = json!(width);
         }
@@ -123,21 +127,20 @@ pub(super) fn local_image_filename(path: &str) -> Option<String> {
         .flatten()
 }
 
-pub(super) async fn image_info_dimensions(row: &ImageRow) -> Option<(i32, i32)> {
+pub(super) async fn image_info_dimensions(
+    state: &ArtworkRoutes,
+    row: &ImageRow,
+) -> Option<(i32, i32)> {
     match (row.width, row.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
         _ => {
-            let path = PathBuf::from(&row.path);
-            tokio::task::spawn_blocking(move || {
-                image::image_dimensions(path)
-                    .ok()
-                    .and_then(|(width, height)| {
-                        Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
-                    })
-            })
-            .await
-            .ok()
-            .flatten()
+            if let Some((width, height)) = state.cached_image_dimensions(&row.tag) {
+                return Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?));
+            }
+            let _permit = state.acquire_image_header_probe_permit().await?;
+            let (width, height) = read_dimensions(PathBuf::from(&row.path)).await.ok()?;
+            state.cache_image_dimensions(row.tag.clone(), (width, height));
+            Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
         }
     }
 }
@@ -194,6 +197,12 @@ pub(super) async fn serve_image(
     request_headers: &HeaderMap,
     include_body: bool,
 ) -> Response {
+    let Some(canonical_type) = parse_known_image_type(image_type) else {
+        return missing_image_response(id, image_type.trim(), include_body);
+    };
+    if index < 0 {
+        return missing_image_response(id, canonical_type, include_body);
+    }
     let q = q.normalized();
     let Some(item_id) = parse_media_id(id) else {
         return serve_unresolved_item_image(
@@ -219,13 +228,12 @@ pub(super) async fn serve_image(
             .await;
         }
         Ok(Some(MediaResourceKind::ExternalListItem)) => {
-            let canonical_type = canonical_image_type(image_type);
             if let Some(response) = serve_external_list_item_image(
                 state,
                 principal,
                 is_admin,
                 item_id,
-                &canonical_type,
+                canonical_type,
                 index,
                 &q,
                 request_headers,
@@ -260,7 +268,6 @@ pub(super) async fn serve_image(
         Err(error) => return crate::ApiError::from(error).into_response(),
     };
 
-    let image_type = canonical_image_type(image_type);
     let request = ItemImageRequest {
         state,
         principal,
@@ -271,11 +278,11 @@ pub(super) async fn serve_image(
     };
     let result = if kind == MediaResourceKind::MediaVersion {
         request
-            .serve_media_version(item_id, id, &image_type, index)
+            .serve_media_version(item_id, id, canonical_type, index)
             .await
     } else {
         request
-            .serve_owner(kind, item_id, id, &image_type, index)
+            .serve_owner(kind, item_id, id, canonical_type, index)
             .await
     };
     result.unwrap_or_else(IntoResponse::into_response)
@@ -291,13 +298,6 @@ struct ItemImageRequest<'a> {
 }
 
 impl ItemImageRequest<'_> {
-    fn user_id(&self) -> Uuid {
-        match self.principal {
-            AccessPrincipal::User(user_id) => user_id,
-            AccessPrincipal::UnboundAdminApiKey | AccessPrincipal::AnonymousImage => Uuid::nil(),
-        }
-    }
-
     async fn serve_media_version(
         &self,
         item_id: i64,
@@ -364,7 +364,7 @@ impl ItemImageRequest<'_> {
         if image_type.eq_ignore_ascii_case("Chapter")
             && let Some(response) = serve_chapter_image(
                 self.state,
-                self.user_id(),
+                self.principal,
                 item_id,
                 index,
                 self.q,
@@ -423,7 +423,7 @@ impl ItemImageRequest<'_> {
             }
             return Ok(fallback_library_image_response(
                 self.state,
-                self.user_id(),
+                self.principal,
                 owner.storage_id,
                 self.include_body,
                 self.q,
@@ -443,7 +443,7 @@ impl ItemImageRequest<'_> {
     async fn serve_row(&self, owner_type: &'static str, img: &ImageRow) -> Option<Response> {
         match serve_stored_image_row(
             self.state,
-            self.user_id(),
+            self.principal,
             img,
             self.q,
             self.request_headers,
@@ -574,7 +574,7 @@ pub(super) enum LocalImageOutcome {
 
 pub(crate) async fn serve_stored_image_row(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     img: &ImageRow,
     q: &ImageQuery,
     request_headers: &HeaderMap,
@@ -591,7 +591,7 @@ pub(crate) async fn serve_stored_image_row(
         row: Some(img),
     };
     match source
-        .serve(state, user_id, q, request_headers, include_body)
+        .serve(state, principal, q, request_headers, include_body)
         .await
     {
         LocalImageOutcome::Served(response) => StoredImageOutcome::Served(response),
@@ -605,7 +605,7 @@ pub(crate) async fn serve_stored_image_row(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_local_image_file(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     path: &FsPath,
     tag: &str,
     source_mime: &'static str,
@@ -619,7 +619,7 @@ pub(super) async fn serve_local_image_file(
         mime: source_mime,
         row: None,
     }
-    .serve(state, user_id, q, request_headers, include_body)
+    .serve(state, principal, q, request_headers, include_body)
     .await
 }
 
@@ -641,6 +641,7 @@ impl ImageFile<'_> {
     async fn dimensions(
         &self,
         state: &ArtworkRoutes,
+        principal: AccessPrincipal,
         q: &ImageQuery,
     ) -> Result<Option<(u32, u32)>, image::ImageError> {
         let stored = self
@@ -656,7 +657,9 @@ impl ImageFile<'_> {
         let path = self.path.to_path_buf();
         let dims = read_dimensions(path).await?;
         state.cache_image_dimensions(self.tag.to_owned(), dims);
-        if let Some(row) = self.row {
+        if let Some(row) = self.row
+            && !matches!(principal, AccessPrincipal::AnonymousImage)
+        {
             backfill_dimensions(&state.assets, row, dims);
         }
         Ok(Some(dims))
@@ -687,12 +690,12 @@ impl ImageFile<'_> {
     async fn serve(
         &self,
         state: &ArtworkRoutes,
-        user_id: Uuid,
+        principal: AccessPrincipal,
         q: &ImageQuery,
         request_headers: &HeaderMap,
         include_body: bool,
     ) -> LocalImageOutcome {
-        let dims = match self.dimensions(state, q).await {
+        let dims = match self.dimensions(state, principal, q).await {
             Ok(dims) => dims,
             Err(error) => return self.header_error(error),
         };
@@ -711,7 +714,7 @@ impl ImageFile<'_> {
         let mut retried = false;
         loop {
             match self
-                .render_variant(state, user_id, &key, plan, include_body)
+                .render_variant(state, principal, &key, plan, include_body)
                 .await
             {
                 Ok(hit) => {
@@ -757,7 +760,7 @@ impl ImageFile<'_> {
     async fn render_variant(
         &self,
         state: &ArtworkRoutes,
-        user_id: Uuid,
+        principal: AccessPrincipal,
         key: &str,
         plan: RenderPlan,
         include_body: bool,
@@ -766,7 +769,7 @@ impl ImageFile<'_> {
         let source_mime = self.mime;
         render_or_fetch_cached_variant(
             state,
-            user_id,
+            principal,
             key.to_owned(),
             plan.output_mime(source_mime),
             include_body,
@@ -785,12 +788,10 @@ impl ImageFile<'_> {
         cache_control: &'static str,
         include_body: bool,
     ) -> LocalImageOutcome {
-        let size = self
-            .row
-            .and_then(|row| row.size)
-            .and_then(|n| u64::try_from(n).ok());
+        // Always derive Content-Length from the live file/FD metadata rather
+        // than potentially stale DB `row.size`.
         let (body, length) = if include_body {
-            match stream_original(self.path, size).await {
+            match stream_original(self.path).await {
                 Ok(stream) => stream,
                 Err(error)
                     if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) =>
@@ -801,7 +802,7 @@ impl ImageFile<'_> {
             }
         } else {
             match probe_local_file(self.path).await {
-                LocalFileProbe::File(meta) => (Body::empty(), size.unwrap_or(meta.len())),
+                LocalFileProbe::File(meta) => (Body::empty(), meta.len()),
                 LocalFileProbe::Missing => return LocalImageOutcome::Missing,
                 LocalFileProbe::Unavailable(error) => return LocalImageOutcome::Unavailable(error),
             }
@@ -813,7 +814,9 @@ impl ImageFile<'_> {
     }
 }
 
-async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, u64)> {
+pub(super) async fn stream_original(path: &FsPath) -> io::Result<(Body, u64)> {
+    use tokio::io::AsyncReadExt;
+
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -838,9 +841,10 @@ async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, 
     if !meta.is_file() {
         return Err(ErrorKind::NotFound.into());
     }
-    let length = size.unwrap_or(meta.len());
-    // Surface initial read errors before sending the 200 response.
-    let mut stream = ReaderStream::with_capacity(file, 64 * 1024);
+    let length = meta.len();
+    // Bound reads to the opened descriptor's live length so concurrent file
+    // growth cannot exceed Content-Length and break HTTP framing.
+    let mut stream = ReaderStream::with_capacity(file.take(length), 64 * 1024);
     let first = stream.next().await.transpose()?;
     let body = Body::from_stream(futures_util::stream::iter(first.map(Ok)).chain(stream));
     Ok((body, length))
@@ -848,7 +852,7 @@ async fn stream_original(path: &FsPath, size: Option<u64>) -> io::Result<(Body, 
 
 pub(super) async fn serve_chapter_image(
     state: &ArtworkRoutes,
-    user_id: Uuid,
+    principal: AccessPrincipal,
     item_id: i64,
     index: i32,
     q: &ImageQuery,
@@ -860,7 +864,7 @@ pub(super) async fn serve_chapter_image(
     };
     let outcome = serve_local_image_file(
         state,
-        user_id,
+        principal,
         &asset.path,
         &asset.tag,
         "image/jpeg",

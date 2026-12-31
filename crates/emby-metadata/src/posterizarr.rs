@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::error::{MetadataError, ProviderResult};
-use emby_core::concurrency::until_cancelled;
+use emby_core::concurrency::{lock_unpoisoned, until_cancelled};
+use reqwest::header::HeaderValue;
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
 
@@ -11,6 +14,9 @@ use crate::provider::{
 };
 
 const LIMIT: usize = 25 * 1024 * 1024;
+const MAX_CACHED_CLIENTS: usize = 16;
+
+static SHARED_CLIENTS: OnceLock<Mutex<HashMap<u64, Client>>> = OnceLock::new();
 
 pub struct PosterizarrClientConfig<'a> {
     pub server_url: &'a str,
@@ -22,6 +28,7 @@ pub struct PosterizarrClientConfig<'a> {
 pub struct PosterizarrImageFetcher {
     server_url: String,
     client: Client,
+    api_key: Option<HeaderValue>,
     pub(crate) cancel_rx: Option<watch::Receiver<bool>>,
 }
 
@@ -43,18 +50,62 @@ pub struct AssetIds {
     pub episode: Option<i32>,
 }
 
-pub fn http_client(timeout_ms: u64, key: &str) -> Result<Client, &'static str> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    if !key.is_empty() {
-        let mut value =
-            reqwest::header::HeaderValue::from_str(key).map_err(|_| "Invalid API key")?;
-        value.set_sensitive(true);
-        headers.insert("x-api-key", value);
+fn normalized_timeout_ms(timeout_ms: u64) -> u64 {
+    timeout_ms.clamp(1000, 30000)
+}
+
+fn api_key_header(key: &str) -> Result<Option<HeaderValue>, &'static str> {
+    if key.is_empty() {
+        return Ok(None);
     }
+    let mut value = HeaderValue::from_str(key).map_err(|_| "Invalid API key")?;
+    value.set_sensitive(true);
+    Ok(Some(value))
+}
+
+fn base_client_builder(timeout_ms: u64) -> reqwest::ClientBuilder {
     Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(timeout_ms.clamp(1000, 30000)))
+        .timeout(Duration::from_millis(timeout_ms))
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(20))
+}
+
+/// Reuse keyless HTTP connection pools keyed only by normalized timeout so
+/// per-job `PosterizarrImageFetcher` creation and API key rotation never
+/// rebuild or flush transport pools. Preserves LAN self-hosted access,
+/// `.no_proxy()`, and `.redirect(Policy::none())`.
+pub fn shared_http_client(timeout_ms: u64) -> Result<Client, &'static str> {
+    let clamped = normalized_timeout_ms(timeout_ms);
+    let cache = SHARED_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = lock_unpoisoned(cache).get(&clamped).cloned() {
+        return Ok(existing);
+    }
+    let built = base_client_builder(clamped)
+        .build()
+        .map_err(|_| "Cannot initialize HTTP client")?;
+    let mut guard = lock_unpoisoned(cache);
+    if let Some(existing) = guard.get(&clamped) {
+        return Ok(existing.clone());
+    }
+    if guard.len() >= MAX_CACHED_CLIENTS {
+        guard.clear();
+    }
+    guard.insert(clamped, built.clone());
+    Ok(built)
+}
+
+pub fn http_client(timeout_ms: u64, key: &str) -> Result<Client, &'static str> {
+    if key.is_empty() {
+        return shared_http_client(timeout_ms);
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(value) = api_key_header(key)? {
+        headers.insert("x-api-key", value);
+    }
+    base_client_builder(normalized_timeout_ms(timeout_ms))
         .default_headers(headers)
         .build()
         .map_err(|_| "Cannot initialize HTTP client")
@@ -137,10 +188,12 @@ fn asset(media: MediaType, kind: &str) -> Option<(&'static str, &'static str)> {
 
 impl PosterizarrImageFetcher {
     pub fn new(config: PosterizarrClientConfig<'_>) -> Result<Self, &'static str> {
-        let client = http_client(config.timeout_ms, config.api_key)?;
+        let api_key = api_key_header(config.api_key)?;
+        let client = shared_http_client(config.timeout_ms)?;
         Ok(Self {
             server_url: config.server_url.to_owned(),
             client,
+            api_key,
             cancel_rx: None,
         })
     }
@@ -171,7 +224,8 @@ impl PosterizarrImageFetcher {
             self.server_url
         );
         let request = |scope: Option<&str>| {
-            self.client
+            let mut builder = self
+                .client
                 .get(&url)
                 .query(&[
                     ("asset_type", asset_type),
@@ -183,8 +237,11 @@ impl PosterizarrImageFetcher {
                     ("season_number", ids.season),
                     ("episode_number", ids.episode),
                 ])
-                .query(&[("library", scope)])
-                .send()
+                .query(&[("library", scope)]);
+            if let Some(ref key) = self.api_key {
+                builder = builder.header("x-api-key", key.clone());
+            }
+            builder.send()
         };
         let work = async {
             let mut response = request(None).await.map_err(|_| "Asset request failed")?;
@@ -393,6 +450,122 @@ mod tests {
             served?;
             assert_eq!(outcome?.map(|(_, mime)| mime), expected);
         }
+        Ok(())
+    }
+
+    async fn serve_header_isolation_step(
+        listener: &tokio::net::TcpListener,
+        redirect: bool,
+    ) -> std::io::Result<Option<String>> {
+        let (mut stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut headers).await?, 0);
+        }
+        let api_key = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-api-key")
+                .then(|| value.trim().to_owned())
+        });
+        let reply = if redirect {
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nGIF89a"
+        };
+        stream.write_all(reply.as_bytes()).await?;
+        Ok(api_key)
+    }
+
+    #[tokio::test]
+    async fn shared_client_reuses_transport_across_api_keys_and_isolates_headers_and_no_redirect()
+    -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+
+        // Distinct normalized timeouts & rotated API keys must not flush or
+        // duplicate the keyless transport bucket.
+        let fetcher_a = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &base_url,
+            api_key: "key-alpha",
+            timeout_ms: 400, // clamps to 1000ms
+        })
+        .map_err(anyhow::Error::msg)?;
+        let fetcher_b = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &base_url,
+            api_key: "key-beta",
+            timeout_ms: 1000, // same 1000ms bucket
+        })
+        .map_err(anyhow::Error::msg)?;
+        let fetcher_empty = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &base_url,
+            api_key: "",
+            timeout_ms: 1000,
+        })
+        .map_err(anyhow::Error::msg)?;
+        assert!(
+            SHARED_CLIENTS
+                .get()
+                .is_some_and(|cache| lock_unpoisoned(cache).contains_key(&1000))
+        );
+
+        let err = PosterizarrImageFetcher::new(PosterizarrClientConfig {
+            server_url: &base_url,
+            api_key: "bad-secret\r\n",
+            timeout_ms: 1000,
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err, "Invalid API key");
+        assert!(!err.contains("bad-secret"));
+
+        let server = async {
+            let mut seen_keys = Vec::new();
+            for redirect in [false, false, false, true] {
+                seen_keys.push(serve_header_isolation_step(&listener, redirect).await?);
+            }
+            Ok::<_, std::io::Error>(seen_keys)
+        };
+
+        let ids = AssetIds {
+            tmdb: Some(99),
+            ..Default::default()
+        };
+        let client_work = async {
+            let a = fetcher_a
+                .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
+                .await;
+            let b = fetcher_b
+                .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
+                .await;
+            let empty = fetcher_empty
+                .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
+                .await;
+            let redirected = fetcher_a
+                .fetch_existing_asset(MediaType::Movie, "Primary", &ids, None)
+                .await;
+            (a, b, empty, redirected)
+        };
+
+        let (seen_keys, (a, b, empty, redirected)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, client_work)
+            })
+            .await?;
+        let seen_keys = seen_keys?;
+        assert_eq!(
+            seen_keys,
+            vec![
+                Some("key-alpha".to_owned()),
+                Some("key-beta".to_owned()),
+                None,
+                Some("key-alpha".to_owned()),
+            ]
+        );
+        assert!(matches!(a, PosterizarrFetchResult::Hit { .. }));
+        assert!(matches!(b, PosterizarrFetchResult::Hit { .. }));
+        assert!(matches!(empty, PosterizarrFetchResult::Hit { .. }));
+        assert!(matches!(redirected, PosterizarrFetchResult::Error(_)));
         Ok(())
     }
 }

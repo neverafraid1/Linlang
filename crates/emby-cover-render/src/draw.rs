@@ -15,6 +15,10 @@ use crate::fonts::{
 use crate::palette::CoverPalette;
 
 const CUBIC_CIRCLE_K: f32 = 0.552_284_8;
+/// Independent defensive character bound before multi-pass font layout and
+/// shrink-to-fit ellipsis loops so extreme caller inputs can never trigger
+/// O(N^2) measurement work.
+pub(crate) const MAX_LAYOUT_TEXT_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -466,19 +470,60 @@ pub fn resize_cover_pixmap(
     if target_w == 0 || target_h == 0 || src.width() == 0 || src.height() == 0 {
         return None;
     }
-    let rgba_src = DynamicImage::ImageRgba8(src.to_rgba8());
-    let mut dst = DynamicImage::new_rgba8(target_w, target_h);
     let options = ResizeOptions::new()
         .resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3))
         .use_alpha(true)
         .fit_into_destination(Some(focal));
-    Resizer::new().resize(&rgba_src, &mut dst, &options).ok()?;
 
-    let rgba_buf = dst.into_rgba8();
-    let mut pixmap = Pixmap::new(target_w, target_h)?;
-    for (dst_px, src_px) in pixmap.pixels_mut().iter_mut().zip(rgba_buf.pixels()) {
-        let [r, g, b, a] = src_px.0;
-        *dst_px = ColorU8::from_rgba(r, g, b, a).premultiply();
+    // Avoid full-resolution `Rgb8 -> Rgba8` or `Rgba8 -> Rgba8` source clones
+    // by resizing 8-bit formats natively and converting only the target-sized
+    // output buffer into a premultiplied `tiny_skia::Pixmap`.
+    match src {
+        DynamicImage::ImageRgb8(_)
+        | DynamicImage::ImageRgba8(_)
+        | DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageLumaA8(_) => {
+            let mut dst = DynamicImage::new(target_w, target_h, src.color());
+            Resizer::new().resize(src, &mut dst, &options).ok()?;
+            dynamic_8bit_to_pixmap(&dst)
+        }
+        _ => {
+            let rgba_src = DynamicImage::ImageRgba8(src.to_rgba8());
+            let mut dst = DynamicImage::new_rgba8(target_w, target_h);
+            Resizer::new().resize(&rgba_src, &mut dst, &options).ok()?;
+            dynamic_8bit_to_pixmap(&dst)
+        }
+    }
+}
+
+fn dynamic_8bit_to_pixmap(img: &DynamicImage) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(img.width(), img.height())?;
+    match img {
+        DynamicImage::ImageRgb8(buf) => {
+            for (dst_px, src_px) in pixmap.pixels_mut().iter_mut().zip(buf.pixels()) {
+                let [r, g, b] = src_px.0;
+                *dst_px = ColorU8::from_rgba(r, g, b, 255).premultiply();
+            }
+        }
+        DynamicImage::ImageRgba8(buf) => {
+            for (dst_px, src_px) in pixmap.pixels_mut().iter_mut().zip(buf.pixels()) {
+                let [r, g, b, a] = src_px.0;
+                *dst_px = ColorU8::from_rgba(r, g, b, a).premultiply();
+            }
+        }
+        DynamicImage::ImageLuma8(buf) => {
+            for (dst_px, src_px) in pixmap.pixels_mut().iter_mut().zip(buf.pixels()) {
+                let [l] = src_px.0;
+                *dst_px = ColorU8::from_rgba(l, l, l, 255).premultiply();
+            }
+        }
+        DynamicImage::ImageLumaA8(buf) => {
+            for (dst_px, src_px) in pixmap.pixels_mut().iter_mut().zip(buf.pixels()) {
+                let [l, a] = src_px.0;
+                *dst_px = ColorU8::from_rgba(l, l, l, a).premultiply();
+            }
+        }
+        _ => return None,
     }
     Some(pixmap)
 }
@@ -805,12 +850,44 @@ fn draw_text_block(
     block.metrics
 }
 
+fn normalize_layout_text(text: &str, max_chars: usize) -> (String, bool) {
+    if max_chars == 0 {
+        return (String::new(), text.chars().any(|c| !c.is_whitespace()));
+    }
+    let mut cleaned = String::new();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if char_count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if char_count + 1 >= max_chars {
+                return (cleaned, true);
+            }
+            cleaned.push(' ');
+            char_count += 1;
+            pending_space = false;
+        }
+        if char_count >= max_chars {
+            return (cleaned, true);
+        }
+        cleaned.push(ch);
+        char_count += 1;
+    }
+    (cleaned, false)
+}
+
 fn prepare_text_layout(
     text: &str,
     stack: &FontFaceStack<'_>,
     style: &TextStyle,
 ) -> Option<PreparedTextLayout> {
-    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (cleaned, was_truncated) = normalize_layout_text(text, MAX_LAYOUT_TEXT_CHARS);
     if cleaned.is_empty() || stack.is_empty() || style.max_width <= 1.0 {
         return None;
     }
@@ -833,7 +910,7 @@ fn prepare_text_layout(
         }
     }
 
-    let (mut lines, mut line_widths, mut widest) = layout_and_measure_lines(
+    let (mut lines, mut line_widths, widest) = layout_and_measure_lines(
         &cleaned,
         stack,
         font_size,
@@ -845,7 +922,7 @@ fn prepare_text_layout(
     if widest > style.max_width && font_size > min_size {
         let ratio = (style.max_width / widest).clamp(0.35, 1.0);
         font_size = (font_size * ratio).max(min_size);
-        (lines, line_widths, widest) = layout_and_measure_lines(
+        (lines, line_widths, _) = layout_and_measure_lines(
             &cleaned,
             stack,
             font_size,
@@ -855,23 +932,14 @@ fn prepare_text_layout(
         );
     }
 
-    if widest > style.max_width {
-        for line in &mut lines {
-            if measure_line_width(line, stack, font_size, style.tracking) > style.max_width {
-                *line = truncate_line_with_ellipsis(
-                    line,
-                    stack,
-                    font_size,
-                    style.tracking,
-                    style.max_width,
-                );
-            }
-        }
-        line_widths = lines
-            .iter()
-            .map(|line| measure_line_width(line, stack, font_size, style.tracking))
-            .collect();
-    }
+    apply_overflow_and_defensive_ellipsis(
+        &mut lines,
+        &mut line_widths,
+        was_truncated,
+        stack,
+        font_size,
+        style,
+    );
 
     let (ascent, descent) = stack.primary_line_metrics(font_size);
     let base_line_height = (ascent - descent).max(font_size);
@@ -890,6 +958,61 @@ fn prepare_text_layout(
         line_step,
         total_height,
     })
+}
+
+fn apply_overflow_and_defensive_ellipsis(
+    lines: &mut [String],
+    line_widths: &mut Vec<f32>,
+    was_truncated: bool,
+    stack: &FontFaceStack<'_>,
+    font_size: f32,
+    style: &TextStyle,
+) {
+    let widest = line_widths.iter().copied().fold(0.0_f32, f32::max);
+    let mut updated = false;
+    if widest > style.max_width {
+        for line in lines.iter_mut() {
+            if measure_line_width(line, stack, font_size, style.tracking) > style.max_width {
+                *line = truncate_line_with_ellipsis(
+                    line,
+                    stack,
+                    font_size,
+                    style.tracking,
+                    style.max_width,
+                );
+            }
+        }
+        updated = true;
+    }
+
+    if was_truncated
+        && let Some(last_line) = lines.last_mut()
+        && !last_line.ends_with('…')
+    {
+        let mut with_ellipsis = last_line.trim_end().to_string();
+        with_ellipsis.push('…');
+        *last_line = if measure_line_width(&with_ellipsis, stack, font_size, style.tracking)
+            <= style.max_width
+        {
+            with_ellipsis
+        } else {
+            truncate_line_with_ellipsis(
+                &with_ellipsis,
+                stack,
+                font_size,
+                style.tracking,
+                style.max_width,
+            )
+        };
+        updated = true;
+    }
+
+    if updated {
+        *line_widths = lines
+            .iter()
+            .map(|line| measure_line_width(line, stack, font_size, style.tracking))
+            .collect();
+    }
 }
 
 fn layout_and_measure_lines(
@@ -973,11 +1096,12 @@ fn truncate_line_with_ellipsis(
     tracking: f32,
     max_width: f32,
 ) -> String {
-    let mut chars: Vec<char> = line.chars().collect();
+    let mut chars: Vec<char> = line.chars().take(MAX_LAYOUT_TEXT_CHARS).collect();
     while chars.len() > 1 {
         chars.pop();
         let mut candidate: String = chars.iter().collect();
-        candidate = candidate.trim_end().to_string();
+        let trimmed_len = candidate.trim_end().len();
+        candidate.truncate(trimmed_len);
         candidate.push('…');
         if measure_line_width(&candidate, stack, font_size, tracking) <= max_width {
             return candidate;
@@ -1423,5 +1547,112 @@ mod tests {
         );
         assert_eq!(zwsp_metrics.line_count, 1);
         assert!(blank_canvas.pixels().iter().all(|px| px.alpha() == 0));
+    }
+
+    #[test]
+    fn long_text_is_defensively_bounded_before_layout_and_ellipsis_loops() {
+        let font: CoverFontBytes = Arc::from(
+            build_test_ttf_bytes(&[(' ', 300), ('A', 600), ('B', 600), ('…', 600)], &[])
+                .into_boxed_slice(),
+        );
+        let fonts = vec![font];
+        let stack = FontFaceStack::parse(&fonts);
+
+        // Whitespace normalization stops cleanly at MAX_LAYOUT_TEXT_CHARS without trailing space.
+        let (clean_short, trunc_short) =
+            normalize_layout_text("  AB   AB  ", MAX_LAYOUT_TEXT_CHARS);
+        assert_eq!(clean_short, "AB AB");
+        assert!(!trunc_short);
+        let (clean_boundary, trunc_boundary) = normalize_layout_text("abc def", 4);
+        assert_eq!(clean_boundary, "abc");
+        assert!(trunc_boundary);
+
+        // Extreme multi-word and single-word inputs stay bounded even at wide and narrow widths.
+        let huge_words = "AB ".repeat(20_000);
+        let huge_token = "A".repeat(20_000);
+        let narrow = sample_text_style(240.0, 2);
+        let wide = sample_text_style(100_000.0, 2);
+
+        for input in [&huge_words, &huge_token] {
+            let narrow_layout = prepare_text_layout(input, &stack, &narrow).unwrap();
+            assert!(!narrow_layout.lines.is_empty());
+            assert!(
+                narrow_layout
+                    .line_widths
+                    .iter()
+                    .all(|&w| w <= narrow.max_width + 0.01)
+            );
+            assert!(narrow_layout.lines.iter().all(|l| l.ends_with('…')));
+
+            let wide_layout = prepare_text_layout(input, &stack, &wide).unwrap();
+            let total_chars: usize = wide_layout.lines.iter().map(|l| l.chars().count()).sum();
+            assert!(total_chars <= MAX_LAYOUT_TEXT_CHARS + 1);
+            assert!(wide_layout.lines.last().unwrap().ends_with('…'));
+        }
+    }
+
+    #[test]
+    fn resize_cover_pixmap_preserves_rgb_rgba_luma_and_premultiplied_transparent_edges() {
+        use image::{ImageBuffer, Luma, LumaA, Rgba, RgbaImage};
+
+        // 1. Native Rgb8 fast path must match equivalent opaque Rgba8 bit-for-bit.
+        let rgb = RgbImage::from_fn(120, 80, |x, y| {
+            Rgb([
+                ((x * 255) / 120) as u8,
+                ((y * 255) / 80) as u8,
+                ((x + y) % 255) as u8,
+            ])
+        });
+        let opaque_rgba = RgbaImage::from_fn(120, 80, |x, y| {
+            let [r, g, b] = rgb.get_pixel(x, y).0;
+            Rgba([r, g, b, 255])
+        });
+        let rgb_pm =
+            resize_cover_pixmap(&DynamicImage::ImageRgb8(rgb), 48, 48, (0.5, 0.4)).unwrap();
+        let rgba_pm =
+            resize_cover_pixmap(&DynamicImage::ImageRgba8(opaque_rgba), 48, 48, (0.5, 0.4))
+                .unwrap();
+        assert_eq!(rgb_pm.data(), rgba_pm.data());
+        assert!(rgb_pm.pixels().iter().all(|px| px.alpha() == 255));
+
+        // 2. Transparent-edge PNG keeps bright edges (no dark halo) and valid premultiplied alpha.
+        let transparent_png = DynamicImage::ImageRgba8(RgbaImage::from_fn(64, 32, |x, _| {
+            if x < 32 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        }));
+        let pm = resize_cover_pixmap(&transparent_png, 32, 16, (0.5, 0.5)).unwrap();
+        let mut saw_partial_alpha = false;
+        for px in pm.pixels() {
+            let a = px.alpha();
+            assert!(px.red() <= a && px.green() <= a && px.blue() <= a);
+            if a > 0 && a < 255 {
+                saw_partial_alpha = true;
+                let straight = px.demultiply();
+                assert!(
+                    straight.red() >= 230 && straight.green() >= 230 && straight.blue() >= 230,
+                    "dark edge halo detected: {straight:?}"
+                );
+            }
+        }
+        assert!(saw_partial_alpha);
+        assert_eq!(pm.pixel(30, 8).unwrap().alpha(), 0);
+
+        // 3. Grayscale Luma8 and LumaA8 fast paths also produce accurate premultiplied pixels.
+        let luma = DynamicImage::ImageLuma8(ImageBuffer::from_pixel(32, 32, Luma([180])));
+        let luma_pm = resize_cover_pixmap(&luma, 16, 16, (0.5, 0.5)).unwrap();
+        let lp = luma_pm.pixel(8, 8).unwrap();
+        assert_eq!(
+            (lp.red(), lp.green(), lp.blue(), lp.alpha()),
+            (180, 180, 180, 255)
+        );
+
+        let luma_a = DynamicImage::ImageLumaA8(ImageBuffer::from_pixel(32, 32, LumaA([200, 128])));
+        let luma_a_pm = resize_cover_pixmap(&luma_a, 16, 16, (0.5, 0.5)).unwrap();
+        let lap = luma_a_pm.pixel(8, 8).unwrap();
+        let expected_premul = ColorU8::from_rgba(200, 200, 200, 128).premultiply();
+        assert_eq!(lap, expected_premul);
     }
 }

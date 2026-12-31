@@ -268,13 +268,28 @@ async fn extract_json_font_upload(request: Request) -> ApiResult<(String, Vec<u8
         .map_err(|error| {
             ApiError::ValidationError(format!("Cannot read font upload body: {error}"))
         })?;
+    tokio::task::spawn_blocking(move || decode_json_font_upload_body(body))
+        .await
+        .map_err(|error| {
+            ApiError::InternalError(format!("Font upload decode task failed: {error}"))
+        })?
+}
+
+fn decode_json_font_upload_body(body: Bytes) -> ApiResult<(String, Vec<u8>)> {
     let mut payload: JsonFontUploadPayload = serde_json::from_slice(&body)
         .map_err(|error| ApiError::ValidationError(format!("Invalid font upload JSON: {error}")))?;
     drop(body);
-    payload.data_base64.retain(|c| !c.is_whitespace());
+    if payload
+        .data_base64
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b >= 0x80)
+    {
+        payload.data_base64.retain(|c| !c.is_whitespace());
+    }
     let decoded = general_purpose::STANDARD
         .decode(payload.data_base64.as_bytes())
         .map_err(|_| ApiError::ValidationError("Invalid base64 font payload".into()))?;
+    drop(payload.data_base64);
     if decoded.len() > MAX_FONT_FILE_BYTES {
         return Err(ApiError::ValidationError(format!(
             "Font file exceeds the {} MiB limit",
@@ -325,4 +340,62 @@ async fn read_bounded_stream<E: std::fmt::Display>(
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn json_font_upload_decodes_clean_and_whitespace_wrapped_payloads_off_async_runtime() {
+        let raw_bytes = b"synthetic-font-payload-bytes".to_vec();
+        let encoded = general_purpose::STANDARD.encode(&raw_bytes);
+        let wrapped = format!("  {}\n\t{}  ", &encoded[..8], &encoded[8..]);
+
+        for data in [&encoded, &wrapped] {
+            let body = serde_json::json!({
+                "Filename": "Custom.ttf",
+                "DataBase64": data,
+            })
+            .to_string();
+            let req = Request::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let (filename, decoded) = extract_json_font_upload(req).await.unwrap();
+            assert_eq!(filename, "Custom.ttf");
+            assert_eq!(decoded, raw_bytes);
+        }
+
+        let bad_json = Bytes::from_static(b"{not-json");
+        assert!(matches!(
+            decode_json_font_upload_body(bad_json),
+            Err(ApiError::ValidationError(msg)) if msg.contains("Invalid font upload JSON")
+        ));
+
+        let bad_b64 = Bytes::from(
+            serde_json::json!({
+                "Filename": "Custom.ttf",
+                "DataBase64": "%%%invalid%%%",
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            decode_json_font_upload_body(bad_b64),
+            Err(ApiError::ValidationError(msg)) if msg == "Invalid base64 font payload"
+        ));
+
+        let oversized = vec![b'A'; MAX_FONT_FILE_BYTES + 1];
+        let oversized_json = Bytes::from(
+            serde_json::json!({
+                "Filename": "Huge.ttf",
+                "DataBase64": general_purpose::STANDARD.encode(&oversized),
+            })
+            .to_string(),
+        );
+        assert!(matches!(
+            decode_json_font_upload_body(oversized_json),
+            Err(ApiError::ValidationError(msg)) if msg == "Font file exceeds the 25 MiB limit"
+        ));
+    }
 }

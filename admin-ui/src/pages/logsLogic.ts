@@ -28,26 +28,18 @@ export function logSelection(files: readonly { Name: string }[], day: string, pi
 }
 
 // A broadcast has no offset and may precede the non-blocking file write.
-// Replace the whole window from one file snapshot, including equal lines.
+// Issue a single Tail=true&Limit=N read so the backend scans the file once
+// and returns the bounded trailing window alongside TotalRecordCount.
 export async function fetchLogTail(
-  read: (start: number, limit: number) => Promise<{ Items: string[]; TotalRecordCount: number }>,
+  read: (limit: number) => Promise<{ Items: string[]; TotalRecordCount: number }>,
   limit: number,
-  previousTotal = 0,
 ) {
-  // The API only supports StartIndex/Limit. Leave room for appends during a
-  // read. If the window moved (including truncation), reposition and reread.
-  let start = Math.max(0, previousTotal - limit)
-  const size = limit + 256
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const { Items: lines, TotalRecordCount: total } = await read(start, size)
-    if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(lines)
-      || lines.length !== Math.min(size, Math.max(0, total - start))
-      || !lines.every(line => typeof line === 'string')) {
-      throw new Error('日志尾部响应不完整')
-    }
-    const offset = Math.max(0, total - limit)
-    if (offset >= start && total <= start + size) return { lines: lines.slice(offset - start), total }
-    start = offset
+  const { Items: lines, TotalRecordCount: total } = await read(limit)
+  if (!Number.isSafeInteger(total) || total < 0 || !Array.isArray(lines)
+    || lines.length > limit || lines.length > total
+    || (total > 0 && limit > 0 && lines.length === 0)
+    || !lines.every(line => typeof line === 'string')) {
+    throw new Error('日志尾部响应不完整')
   }
-  throw new Error('日志文件变化过快，未能读取完整尾部')
+  return { lines, total }
 }

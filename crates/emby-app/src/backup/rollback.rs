@@ -1,6 +1,22 @@
 use super::*;
 use std::io::Write;
 
+#[cfg(unix)]
+// runtime-guard: allow-blocking(spawn_blocking-restore-durability)
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    std::fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> std::io::Result<()> {
+    // std does not expose directory synchronization on this platform.
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    sync_directory(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)
+}
+
 fn restore_marker(config: &AppConfig) -> PathBuf {
     config
         .data_dir
@@ -31,27 +47,49 @@ pub(super) struct RestoreWindow {
 
 impl RestoreWindow {
     pub(super) async fn finish(self) -> AppResult<()> {
-        tokio::fs::remove_file(&self.marker).await?;
+        self.finish_with(sync_parent).await
+    }
+
+    pub(super) async fn finish_with(self, sync: fn(&Path) -> std::io::Result<()>) -> AppResult<()> {
+        tokio::task::spawn_blocking(move || {
+            let _window = self._active;
+            // runtime-guard: allow-blocking(spawn_blocking-restore-durability)
+            std::fs::remove_file(&self.marker)?;
+            sync(&self.marker)
+        })
+        .await
+        .map_err(|e| AppError::InternalError(format!("Restore marker removal failed: {e}")))??;
         Ok(())
     }
 }
 
 impl RestorePoint {
     pub(super) async fn begin_restore(&self, state: &BackupContext) -> AppResult<RestoreWindow> {
+        self.begin_with(state, sync_parent).await
+    }
+
+    pub(super) async fn begin_with(
+        &self,
+        state: &BackupContext,
+        sync: fn(&Path) -> std::io::Result<()>,
+    ) -> AppResult<RestoreWindow> {
         // Register first so shutdown either sees our receiver or wins the
         // final check before any mutation of the live database.
-        let active = state.restore_window.subscribe();
+        let active = state.jobs.backup_owners.restore.subscribe();
         state.check_shutdown()?;
         let marker = restore_marker(&state.config);
         // Publish only a complete recovery path. An interrupted write (e.g.
         // ENOSPC after the rollback dump) must leave startup unblocked.
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || -> AppResult<RestoreWindow> {
+            sync_directory(&root)?;
+            sync_parent(&root)?;
             let mut file = tempfile::NamedTempFile::new_in(&root)?;
             file.write_all(root.as_os_str().as_encoded_bytes())?;
             file.as_file().sync_all()?;
             file.persist_noclobber(&marker)
                 .map_err(|error| error.error)?;
+            sync(&marker)?;
             Ok(RestoreWindow {
                 _active: active,
                 marker,
@@ -65,7 +103,7 @@ impl RestorePoint {
 
     pub(super) async fn create(backups: &Path) -> AppResult<Self> {
         let root = backups.join(format!(".pre-restore-{}", Uuid::new_v4()));
-        tokio::fs::create_dir(&root).await?;
+        create_private_dir(&root).await?;
         Ok(Self {
             root,
             directories: Vec::new(),
@@ -84,7 +122,7 @@ impl RestorePoint {
                 Err(error) if is_cross_device_or_busy(&error) => {
                     // A bind mount cannot move. Do not touch its contents until
                     // the copy is complete and the snapshot is registered.
-                    copy_directory(live, &previous, None).await?;
+                    copy_directory(live, &previous).await?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -183,6 +221,6 @@ impl ReplacedDirectory {
         if exists {
             clear_directory_contents(&self.live).await?;
         }
-        copy_directory(previous, &self.live, None).await
+        copy_directory(previous, &self.live).await
     }
 }

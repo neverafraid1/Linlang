@@ -744,11 +744,16 @@ mod tests {
         assert!(!is_in_local_network(None, &[]));
 
         let settings = std::collections::HashMap::from([
-            ("local_network_addresses".into(), " 198.51.100.7, ".into()),
+            ("local_network_addresses".into(), " 198.51.100.7 ".into()),
             ("local_network_subnets".into(), "203.0.113.0/24, ::1".into()),
         ]);
         let networks = ClientNetworkConfig::from_settings(&settings)?.local_networks;
         assert_eq!(networks, ["198.51.100.7", "203.0.113.0/24", "::1"]);
+        let trailing_empty = std::collections::HashMap::from([(
+            "local_network_addresses".into(),
+            " 198.51.100.7, ".into(),
+        )]);
+        assert!(ClientNetworkConfig::from_settings(&trailing_empty).is_err());
         assert!(is_in_local_network(wan, &networks));
         assert!(is_in_local_network(wan, &["::ffff:203.0.113.0/120".into()]));
         assert!(is_in_local_network(wan, &["::ffff:203.0.113.9".into()]));

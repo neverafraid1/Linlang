@@ -187,6 +187,9 @@ async fn spawn_mock_upstream(
                       headers: HeaderMap,
                       Json(body): Json<Value>| async move {
                     st.record("/oauth/device/code", &HashMap::new(), &headers, body);
+                    if st.pause_poll.swap(false, Ordering::SeqCst) {
+                        st.resume_poll.notified().await;
+                    }
                     Json(json!({
                         "device_code": format!("dev-code-{label}"),
                         "user_code": "ABCD2345",
@@ -907,6 +910,37 @@ async fn test_scrobble_device_oauth_authz_and_disconnect() {
             .iter()
             .any(|c| c.path == "/oauth/revoke")
     );
+
+    // Disconnect while a code request is in flight. Its late response cannot
+    // publish a pending session or overwrite a newer start.
+    ducklog_mock.pause_poll.store(true, Ordering::SeqCst);
+    let start = || {
+        app.post_auth("/Linlang/Scrobble/ducklog/DeviceCode", &user_token)
+            .send()
+    };
+    let mut delayed = std::pin::pin!(start());
+    tokio::select! {
+        _ = ducklog_mock.wait_for_calls("/oauth/device/code", 3) => {}
+        _ = &mut delayed => panic!("device code start should still be in flight"),
+    }
+    let Ok(duplicate) = start().await else {
+        panic!("duplicate start failed")
+    };
+    assert_eq!(duplicate.status(), StatusCode::TOO_MANY_REQUESTS);
+    let Ok(disconnected) = app
+        .post_auth("/Linlang/Scrobble/ducklog/Disconnect", &user_token)
+        .send()
+        .await
+    else {
+        panic!("disconnect failed")
+    };
+    assert_eq!(disconnected.status(), StatusCode::NO_CONTENT);
+    ducklog_mock.resume_poll.notify_one();
+    let Ok(late) = delayed.await else {
+        panic!("delayed response failed")
+    };
+    assert_eq!(late.status(), StatusCode::CONFLICT);
+    assert_eq!(poll().await["Status"], "not_found");
 }
 
 #[tokio::test]
@@ -1163,6 +1197,40 @@ async fn test_scrobble_realtime_dual_provider_batch_and_exclusions() {
         .await;
 }
 
+async fn assert_restricted_libraries(pool: &PgPool, status: &Value, visible: i64, hidden: i64) {
+    assert_eq!(status["ExcludedLibraryIds"], json!([]));
+    let Some(available) = status["AvailableLibraries"].as_array() else {
+        panic!("missing available libraries")
+    };
+    let Some(ids) = available
+        .iter()
+        .map(|lib| lib["Id"].as_str()?.parse::<i64>().ok())
+        .collect::<Option<Vec<_>>>()
+    else {
+        panic!("invalid available library ID")
+    };
+    assert!(ids.contains(&visible));
+    assert!(!ids.contains(&hidden));
+    // The system BoxSets folder remains visible under an explicit folder allow list.
+    let Ok(libraries) = emby_db::repo::libraries::get_all(pool).await else {
+        panic!("cannot load libraries")
+    };
+    for lib in libraries {
+        if lib.id != visible && ids.contains(&lib.id) {
+            assert!(emby_db::repo::libraries::is_system_boxsets_library(&lib));
+        }
+    }
+}
+
+async fn assert_saved_exclusions(pool: &PgPool, user: Uuid, hidden: i64) -> i64 {
+    let Ok(Some(saved)) = scrobble::get(pool, user, "trakt").await else {
+        panic!("missing saved account")
+    };
+    assert_eq!(saved.excluded_library_ids, [hidden]);
+    assert!(!saved.sync_favorites);
+    saved.binding_version
+}
+
 async fn assert_options_preserve_hidden_exclusions(
     app: &TestApp,
     pool: &PgPool,
@@ -1196,20 +1264,7 @@ async fn assert_options_preserve_hidden_exclusions(
     };
     change_scope(false).await;
     let restricted = status().await;
-    assert_eq!(restricted["ExcludedLibraryIds"], json!([]));
-    // The system BoxSets folder remains visible under an explicit folder allow list.
-    let available = restricted["AvailableLibraries"].as_array().unwrap();
-    let ids: Vec<i64> = available
-        .iter()
-        .map(|lib| lib["Id"].as_str().unwrap().parse().unwrap())
-        .collect();
-    assert!(ids.contains(&visible));
-    assert!(!ids.contains(&hidden));
-    for lib in emby_db::repo::libraries::get_all(pool).await.unwrap() {
-        if lib.id != visible && ids.contains(&lib.id) {
-            assert!(emby_db::repo::libraries::is_system_boxsets_library(&lib));
-        }
-    }
+    assert_restricted_libraries(pool, &restricted, visible, hidden).await;
     let mut options = json!({
         "Enabled":true, "ScrobbleEnabled":true, "SyncManualPlaystate":true,
         "SyncFavorites":false, "SyncCollection":true, "ImportWatchedEnabled":true,
@@ -1225,18 +1280,9 @@ async fn assert_options_preserve_hidden_exclusions(
             .status()
     };
     assert_eq!(save(&options).await, StatusCode::NO_CONTENT);
-    let saved = scrobble::get(pool, user, "trakt").await.unwrap().unwrap();
-    assert_eq!(saved.excluded_library_ids, [hidden]);
-    assert!(!saved.sync_favorites);
+    let binding = assert_saved_exclusions(pool, user, hidden).await;
     assert_eq!(save(&options).await, StatusCode::NO_CONTENT);
-    assert_eq!(
-        scrobble::get(pool, user, "trakt")
-            .await
-            .unwrap()
-            .unwrap()
-            .binding_version,
-        saved.binding_version
-    );
+    assert_eq!(assert_saved_exclusions(pool, user, hidden).await, binding);
     let hidden_xmin = || {
         sqlx::query_scalar::<_, String>(
             "SELECT xmin::text FROM scrobble_excluded_libraries
@@ -3404,6 +3450,43 @@ async fn test_scrobble_multi_episode_episode_ids_and_trakt_collection_specs() {
         .unwrap()
         .unwrap();
     assert_eq!(ep2_ud.playback_position_ticks, 12_000_000_000);
+
+    // Even a matching external ID must not turn a malformed coordinate
+    // into a valid local episode via integer truncation.
+    for invalid in [-1_i64, i64::from(u32::MAX) + 3] {
+        {
+            let Ok(mut episodes) = trakt_mock.playback_episodes.lock() else {
+                panic!("mock playback fixture poisoned")
+            };
+            *episodes = vec![json!({
+                "progress": 75.0,
+                "paused_at": Utc::now().to_rfc3339(),
+                "show": {"ids": {"tmdb": 209_867}},
+                "episode": {"season": invalid, "number": 2, "ids": {"tvdb": 1012346}}
+            })];
+        }
+        let Ok(response) = app
+            .post("/Linlang/Scrobble/trakt/Sync/Import?ForceFull=true")
+            .header("X-Emby-Authorization", emby_auth_header(&token))
+            .send()
+            .await
+        else {
+            panic!("import request failed")
+        };
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let Ok(Some(unchanged)) = emby_db::repo::playstate::get(&pool, user_id, eps[2]).await
+        else {
+            panic!("missing episode state")
+        };
+        assert_eq!(
+            unchanged.playback_position_ticks,
+            ep2_ud.playback_position_ticks
+        );
+        let Ok(Some(account)) = emby_db::repo::scrobble::get(&pool, user_id, "trakt").await else {
+            panic!("missing account")
+        };
+        assert!(account.last_error.is_some());
+    }
 
     // D. Push Export sends Trakt `/sync/collection` with 4K Dolby Vision + Dolby Atmos 7.1 metadata!
     let export_resp: Value = app

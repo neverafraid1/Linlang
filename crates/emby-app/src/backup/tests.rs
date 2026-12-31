@@ -105,6 +105,24 @@ fn shutdown_drains_the_restore_window_and_blocks_late_restore_admission() {
         tokio::pin!(drain);
         assert!(futures_util::poll!(&mut drain).is_pending());
         assert!(check_interrupted_restore(&state.config).await.is_err());
+        // Preflight must stop before touching a binary, while installation
+        // already admitted by the marker must finish even after shutdown.
+        assert!(matches!(
+            run_child(
+                &mut Command::new("nonexistent-pg-tool"),
+                "pg_dump",
+                Some(&state),
+                false
+            )
+            .await,
+            Err(AppError::ServiceUnavailable(_))
+        ));
+        #[cfg(unix)]
+        assert!(
+            run_protected_restore(&state, &mut Command::new("cat"))
+                .await
+                .is_ok()
+        );
         window.finish().await.unwrap();
         assert!(futures_util::poll!(&mut drain).is_ready());
         assert!(matches!(
@@ -165,26 +183,14 @@ fn archive_padding_and_uncompressed_size_limits_are_inclusive() {
 }
 
 #[test]
-fn snapshot_limits_reject_an_oversized_file_before_copying_it() {
-    let root = tempfile::tempdir().unwrap();
+fn recovery_copy_preserves_the_full_file() -> AppResult<()> {
+    let root = tempfile::tempdir()?;
     let source = root.path().join("source");
     let copy = root.path().join("copy");
-    write_fixture(&source.join("file"), b"too much");
-    let mut limits = ArchiveLimits {
-        uncompressed_bytes: MAX_UNCOMPRESSED_BACKUP_BYTES - 1,
-        ..ArchiveLimits::default()
-    };
-    let runtime = test_runtime();
-    let error = runtime
-        .block_on(copy_directory(&source, &copy, Some(&mut limits)))
-        .unwrap_err();
-    assert!(matches!(error, AppError::ValidationError(_)));
-    assert!(!copy.join("file").exists());
-    // Recovery copies have no archive budget.
-    runtime
-        .block_on(copy_directory(&source, &copy, None))
-        .unwrap();
-    assert_eq!(std::fs::read(copy.join("file")).unwrap(), b"too much");
+    write_fixture(&source.join("file"), b"original");
+    test_runtime().block_on(copy_directory(&source, &copy))?;
+    assert_eq!(std::fs::read(copy.join("file"))?, b"original");
+    Ok(())
 }
 
 #[test]
@@ -311,16 +317,19 @@ fn missing_unsafe_and_replaced_managed_images_abort_the_snapshot() {
     );
     let runtime = test_runtime();
     let reject = |originals, chapters| {
-        let data = tempfile::tempdir().unwrap();
-        let result = runtime.block_on(artwork::stage(
+        let Ok(data) = tempfile::tempdir() else {
+            panic!("temporary backup directory")
+        };
+        write_fixture(&data.path().join("database.dump"), b"dump");
+        let result = runtime.block_on(create_archive(
             &config,
             data.path(),
+            &data.path().join("archive.tar.gz"),
             BackupImagePaths {
                 originals,
                 chapters,
                 managed_subtitles: vec![],
             },
-            ArchiveLimits::default(),
         ));
         assert!(result.is_err());
     };
@@ -797,8 +806,15 @@ async fn create_archive(
     archive: &Path,
     paths: BackupImagePaths,
 ) -> AppResult<()> {
-    stage_files(config, staging, paths).await?;
-    run_tar_create(staging, archive).await?;
+    write_archive(
+        config,
+        staging,
+        paths,
+        tokio::fs::File::create_new(archive).await?,
+        None,
+    )
+    .await?;
+    assert!(!tokio::fs::try_exists(staging.join("data")).await?);
     inspect_archive(archive).await
 }
 
@@ -1135,8 +1151,8 @@ fn multi_member_gzip_archive_cannot_smuggle_invalid_entries_past_inspection() {
     );
 }
 
-#[test]
-fn pg_restore_uses_explicit_database_transaction_and_environment_credentials() {
+#[tokio::test]
+async fn pg_restore_uses_explicit_database_transaction_and_environment_credentials() {
     let params = PgConnectionParams::parse(
         "postgres://lin%20lang:s3cr%40t@db.internal:5433/linlang%20prod?sslmode=require",
     )
@@ -1162,16 +1178,18 @@ fn pg_restore_uses_explicit_database_transaction_and_environment_credentials() {
             ("PGPASSWORD", "s3cr@t"),
             ("PGDATABASE", "linlang prod"),
             ("PGSSLMODE", "require"),
+            ("PGGSSENCMODE", "disable"),
+            ("PGSSLCERTMODE", "disable"),
         ],
     );
 }
 
-#[test]
-fn pg_dump_and_restore_honor_query_overrides_including_socket_and_database() {
+#[tokio::test]
+async fn pg_dump_and_restore_honor_query_overrides_including_socket_and_database() {
     let params = PgConnectionParams::parse(concat!(
         "postgresql://original:old@host:5432/old?",
         "host=%2Fvar%2Frun%2Fpostgresql&port=5434&user=backup&",
-        "password=s%23cret&dbname=first&dbname=second&sslmode=verify-full"
+        "password=s%23cret&dbname=first&dbname=second&sslmode=disable"
     ))
     .unwrap();
     let environment = [
@@ -1180,7 +1198,9 @@ fn pg_dump_and_restore_honor_query_overrides_including_socket_and_database() {
         ("PGUSER", "backup"),
         ("PGPASSWORD", "s#cret"),
         ("PGDATABASE", "second"),
-        ("PGSSLMODE", "verify-full"),
+        ("PGSSLMODE", "disable"),
+        ("PGGSSENCMODE", "disable"),
+        ("PGSSLCERTMODE", "disable"),
     ];
     let dump = Path::new("database.dump");
     assert_pg_command(
@@ -1215,24 +1235,34 @@ fn pg_dump_and_restore_honor_query_overrides_including_socket_and_database() {
     );
 }
 
-#[test]
-fn pg_tools_follow_sqlx_hostaddr_precedence_and_public_schema_scope() {
+#[tokio::test]
+async fn pg_tools_follow_sqlx_hostaddr_precedence_and_public_schema_scope()
+-> Result<(), Box<dyn std::error::Error>> {
     use std::collections::BTreeMap;
 
     let path = Path::new("database.dump");
     for (query, host, address) in [
-        ("host=db&hostaddr=192.0.2.5", "192.0.2.5", Some("192.0.2.5")),
+        ("host=db&hostaddr=192.0.2.5", "db", Some("192.0.2.5")),
         (
             "hostaddr=2001%3Adb8%3A%3A1",
-            "2001:db8::1",
+            "original",
             Some("2001:db8::1"),
         ),
-        ("hostaddr=192.0.2.5&host=db", "db", None),
+        ("hostaddr=192.0.2.5&host=db", "db", Some("192.0.2.5")),
         ("host=/run/pg&hostaddr=192.0.2.5", "/run/pg", None),
+        ("hostaddr=192.0.2.5&host=/run/pg&host=db", "/run/pg", None),
     ] {
         let url = format!("postgres://original/old?dbname=effective&{query}");
-        let params = PgConnectionParams::parse(&url).unwrap();
-        assert_eq!(params.database_url, url.as_str());
+        let params = PgConnectionParams::parse(&url)?;
+        let normalized = emby_db::PgPool::connect_lazy(&url)?;
+        let resolved = normalized.connect_options();
+        assert_eq!(
+            resolved
+                .get_socket()
+                .and_then(|s| s.to_str())
+                .unwrap_or(resolved.get_host()),
+            host
+        );
         for command in [
             build_pg_dump_command(&params, path),
             build_pg_restore_command(&params, path),
@@ -1240,22 +1270,92 @@ fn pg_tools_follow_sqlx_hostaddr_precedence_and_public_schema_scope() {
             let command = command.as_std();
             let env: BTreeMap<_, _> = command
                 .get_envs()
-                .map(|(k, v)| (k.to_str().unwrap(), v.map(|s| s.to_str().unwrap())))
+                .filter_map(|(k, v)| Some((k.to_str()?, v.and_then(|s| s.to_str()))))
                 .collect();
             assert_eq!(env["PGHOST"], Some(host));
             assert_eq!(env["PGHOSTADDR"], address);
             let args: Vec<_> = command
                 .get_args()
                 .take(3)
-                .map(|s| s.to_str().unwrap())
+                .filter_map(|s| s.to_str())
                 .collect();
             assert_eq!(args, ["--dbname", "effective", "--schema=public"]);
         }
     }
+    Ok(())
 }
 
-#[test]
-fn pg_tools_reject_ambiguous_endpoints_before_maintenance() {
+#[tokio::test]
+async fn tool_environment_preserves_ipv6_tls_aliases_and_removes_redirects() -> AppResult<()> {
+    for root in ["ssl-ca", "sslrootcert", "ssl-root-cert"] {
+        let url = format!(
+            "postgres://user:pw@[::1]:5433/db?{root}=%2Fca&ssl-cert=crt&ssl-key=key&ssl-mode=verify-full"
+        );
+        let params = PgConnectionParams::parse(&url)?;
+        for tool in ["pg_dump", "pg_restore", "psql"] {
+            let command = params.command(tool);
+            let env: std::collections::BTreeMap<_, _> = command
+                .as_std()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?, v.and_then(|v| v.to_str()))))
+                .collect();
+            for key in ["PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGOPTIONS"] {
+                assert_eq!(env[key], None);
+            }
+            assert_eq!(env["PGHOST"], Some("::1"));
+            assert_eq!(env["PGSSLROOTCERT"], Some("/ca"));
+            assert_eq!(env["PGSSLCERT"], Some("crt"));
+            assert_eq!(env["PGSSLKEY"], Some("key"));
+            assert_eq!(env["PGSSLMODE"], Some("verify-full"));
+        }
+        let path = Path::new("-data/backup.dump");
+        for command in [
+            build_pg_restore_list_command(path),
+            build_pg_restore_command(&params, path),
+        ] {
+            assert_eq!(
+                command
+                    .as_std()
+                    .get_args()
+                    .collect::<Vec<_>>()
+                    .last()
+                    .copied(),
+                Some(std::ffi::OsStr::new("./-data/backup.dump"))
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_settings_must_match_the_live_sqlx_options() -> Result<(), Box<dyn std::error::Error>> {
+    let url =
+        "postgres://user@db/test?sslmode=verify-full&sslrootcert=/root&sslcert=/cert&sslkey=/key";
+    let pool = emby_db::PgPool::connect_lazy(url)?;
+    let params = PgConnectionParams::from_pool(url, &pool)?;
+    let options = emby_db::pool::backup_transport(&pool)?;
+    let command = params.command("pg_dump");
+    for (name, expected) in options {
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == name && v == Some(std::ffi::OsStr::new(&expected)))
+        );
+    }
+    for change in ["verify-full", "/root", "/cert", "/key"] {
+        let value = if change == "verify-full" {
+            "verify-ca"
+        } else {
+            "/other"
+        };
+        assert!(PgConnectionParams::from_pool(&url.replace(change, value), &pool).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_tools_reject_ambiguous_endpoints_before_maintenance() {
     for url in [
         "postgres://a,b/db",
         "postgres://a%2Cb/db?host=override",
@@ -1263,13 +1363,27 @@ fn pg_tools_reject_ambiguous_endpoints_before_maintenance() {
         "postgres://host/db?hostaddr=192.0.2.1,192.0.2.2",
         "postgres://host/db?hostaddr=not-an-ip",
         "postgres://host/db?port=5432,5433",
+        "postgres://host/db?ssl-client-cert=unexpected",
+        "postgres://host/db?ssl-client-key=unexpected",
+        "postgres://host/db?service=redirect",
+        "postgres://host/db?sslmode=allow",
+        "postgres://host/db?sslmode=disable&ssl-ca=ca",
+        "postgres://host/db?sslmode=require&ssl-ca=ca",
+        "postgres://host/db?sslmode=verify-full&ssl-cert=crt",
+        "postgres://host/db?sslmode=verify-full&ssl-key=key",
+        "postgres://host/db?sslmode=verify-full&ssl-mode=disable",
+        "postgres://host/db?sslmode=verify-ca",
+        "postgres://host/db?sslmode=verify-full&sslrootcert=system",
+        "postgres://host/db?host=/run/pg&sslmode=require",
+        "postgres://host/db?sslnegotiation=direct",
+        "postgres://host/db?sslmode=verify-full&sslrootcert=-----BEGIN%20CERTIFICATE-----",
     ] {
         assert!(PgConnectionParams::parse(url).is_err(), "{url}");
     }
 }
 
-#[test]
-fn pg_restore_list_is_offline_and_database_names_cannot_be_connection_strings() {
+#[tokio::test]
+async fn pg_restore_list_is_offline_and_database_names_cannot_be_connection_strings() {
     assert_pg_command(
         build_pg_restore_list_command(Path::new("backup with spaces.dump")),
         "pg_restore",
@@ -1321,7 +1435,10 @@ fn postgres_dump_restore_and_automatic_rollback() {
     // DATABASE_URL or the integration suite's shared database.
     let url = std::env::var("LINLANG_BACKUP_TEST_DATABASE_URL")
         .expect("Set LINLANG_BACKUP_TEST_DATABASE_URL to a disposable linlang_backup_test DB");
-    let params = PgConnectionParams::parse(&url).unwrap();
+    let runtime = test_runtime();
+    let Ok(params) = runtime.block_on(async { PgConnectionParams::parse(&url) }) else {
+        panic!("invalid disposable database settings")
+    };
     assert_eq!(params.database, "linlang_backup_test");
     assert_eq!(
         reqwest::Url::parse(&url).unwrap().path(),
@@ -1330,7 +1447,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = test_config(dir.path());
     config.database_url = url.clone();
-    test_runtime().block_on(async {
+    runtime.block_on(async {
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         emby_db::pool::run_migrations(&pool).await.unwrap();
         let key = "backup-test-marker";
@@ -1408,6 +1525,8 @@ fn postgres_dump_restore_and_automatic_rollback() {
         let (app, _, _) = ServiceFactory::new(
             pool.clone(), config.clone(), tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
+        let Ok(verified) = VerifiedEndpoint::verify(&state).await else { panic!("backup endpoint preflight") };
+        let params = verified.params;
         create_backup(&state).await.unwrap();
         let name = state.status_snapshot().backup_name.unwrap();
 
@@ -1419,7 +1538,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
         let staging = dir.path().join("replaced-source");
         tokio::fs::create_dir(&staging).await.unwrap();
         let dump_path = staging.join("database.dump");
-        let paths = dump_with_images(&params,&dump_path,snapshot).await.unwrap();
+        let Ok(paths) = dump_with_images(&params,&dump_path,snapshot,None).await else { panic!("snapshot dump failed") };
         assert!(paths.originals.contains(&avatar_path));
         assert!(paths.chapters.contains(&(primary, chapter_path.clone())));
         // A replacement has its own file. Copy the snapshot's exact path,
@@ -1430,8 +1549,12 @@ fn postgres_dump_restore_and_automatic_rollback() {
         items::merge_chapter_images(&pool, primary, 1, &[json!({
             "MarkerType":"Chapter","StartPositionTicks":0,"ImageTag":"new","ImagePath":replacement,
         })]).await.unwrap();
-        stage_files(&config, &staging, paths).await.unwrap();
-        let staged = staging.join(format!("data/cache/chapters/{primary}"));
+        let output = staging.join("snapshot.tar.gz");
+        assert!(create_archive(&config, &staging, &output, paths).await.is_ok());
+        let extracted = staging.join("extracted");
+        let Ok(archive) = open_archive_file(&output).await else { panic!("open snapshot") };
+        assert!(extract_archive(archive, &extracted).await.is_ok());
+        let staged = extracted.join(format!("data/cache/chapters/{primary}"));
         assert_eq!(tokio::fs::read(staged.join("chapter_0000.jpg")).await.unwrap(), b"chapter");
         assert!(!staged.join("chapter_0000.new.jpg").exists());
         assert_eq!(list_backups(&state).await.unwrap().len(), 1);
@@ -1496,8 +1619,8 @@ fn postgres_dump_restore_and_automatic_rollback() {
         let (app, _, _) = ServiceFactory::new(pool, config, tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
         assert_corrupt_dump_fails_before_maintenance(&state, dir.path()).await;
-        assert_partial_dump_rejected(&state, &params, dir.path()).await;
-        assert_truncated_restore_rolls_back(&state, &params, dir.path()).await;
+        assert_partial_dump_rejected(&state, &params, dir.path()).await.unwrap_or_else(|error| panic!("backup check failed: {error}"));
+        assert_truncated_restore_rolls_back(&state, &params, dir.path()).await.unwrap_or_else(|error| panic!("backup check failed: {error}"));
 
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         let (app, _, _) = ServiceFactory::new(
@@ -1505,7 +1628,7 @@ fn postgres_dump_restore_and_automatic_rollback() {
             (*state.config).clone(),
             tokio::sync::mpsc::channel(1).0);
         let state = app.backups(Arc::default(), None);
-        assert_invalid_schedule_rolls_back(&state, &params, dir.path()).await;
+        assert_invalid_schedule_rolls_back(&state, &params, dir.path()).await.unwrap_or_else(|error| panic!("backup check failed: {error}"));
 
         let pool = emby_db::pool::create_pool(&url, 2).await.unwrap();
         let (app, _, _) = ServiceFactory::new(
@@ -1561,30 +1684,22 @@ async fn assert_missing_image_rolls_back(state: &BackupContext, root: &Path, dum
 
 async fn assert_invalid_schedule_rolls_back(
     state: &BackupContext,
-    params: &PgConnectionParams<'_>,
+    params: &PgConnectionParams,
     root: &Path,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     use emby_db::repo::tasks;
     // A complete, schema-compatible dump can still prevent scheduler startup.
     let staging = root.join("invalid-schedule");
-    tokio::fs::create_dir(&staging).await.unwrap();
-    crate::tasks::ensure_builtin_tasks(&state.db).await.unwrap();
+    tokio::fs::create_dir(&staging).await?;
+    crate::tasks::ensure_builtin_tasks(&state.db).await?;
     let id = crate::tasks::REFRESH_RECENT_EPISODES_TASK_ID;
-    let original = tasks::get_by_id(&state.db, id).await.unwrap().unwrap();
+    let original = tasks::get_by_id(&state.db, id)
+        .await?
+        .ok_or("missing builtin task")?;
     let broken = serde_json::json!([{"Type":"IntervalTrigger","IntervalTicks":-10}]);
-    assert!(
-        tasks::set_schedule(&state.db, id, broken, None)
-            .await
-            .unwrap()
-    );
-    create_database_dump(params, &staging.join("database.dump"))
-        .await
-        .unwrap();
-    assert!(
-        tasks::set_schedule(&state.db, id, original.triggers, original.next_run_at)
-            .await
-            .unwrap()
-    );
+    assert!(tasks::set_schedule(&state.db, id, broken, None).await?);
+    create_database_dump(params, &staging.join("database.dump"), None).await?;
+    assert!(tasks::set_schedule(&state.db, id, original.triggers, original.next_run_at).await?);
     let name = "invalid-schedule.tar.gz";
     create_archive(
         &state.config,
@@ -1592,16 +1707,16 @@ async fn assert_invalid_schedule_rolls_back(
         &backups_dir(state).join(name),
         BackupImagePaths::default(),
     )
-    .await
-    .unwrap();
+    .await?;
     let live = state.config.config_dir.join("server-id");
     write_fixture(&live, b"keep");
-    let file = open_backup(state, name).await.unwrap();
+    let file = open_backup(state, name).await?;
     let mut restart = false;
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();
     assert!(error.to_string().contains(id), "{error}");
     assert!(restart, "rollback failed: {error}");
-    assert_eq!(std::fs::read(live).unwrap(), b"keep");
+    assert_eq!(std::fs::read(live)?, b"keep");
+    Ok(())
 }
 
 async fn assert_corrupt_dump_fails_before_maintenance(state: &BackupContext, root: &Path) {
@@ -1641,15 +1756,15 @@ async fn assert_corrupt_dump_fails_before_maintenance(state: &BackupContext, roo
 
 async fn assert_partial_dump_rejected(
     state: &BackupContext,
-    params: &PgConnectionParams<'_>,
+    params: &PgConnectionParams,
     root: &Path,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     // A readable, partial pg_dump must not cause a maintenance window.
     let staging = root.join("data-only");
-    tokio::fs::create_dir(&staging).await.unwrap();
+    tokio::fs::create_dir(&staging).await?;
     let mut command = build_pg_dump_command(params, &staging.join("database.dump"));
     command.args(["--data-only", "--table=public.server_settings"]);
-    run_command(&mut command, "pg_dump").await.unwrap();
+    run_child(&mut command, "pg_dump", None, false).await?;
     let name = "data-only.tar.gz";
     let archive = backups_dir(state).join(name);
     create_archive(
@@ -1658,10 +1773,9 @@ async fn assert_partial_dump_rejected(
         &archive,
         BackupImagePaths::default(),
     )
-    .await
-    .unwrap();
+    .await?;
     let mut restart = false;
-    let file = open_backup(state, name).await.unwrap();
+    let file = open_backup(state, name).await?;
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();
     assert!(matches!(error, AppError::ValidationError(message) if message.contains("incomplete")));
     assert!(!state.db.is_closed());
@@ -1673,34 +1787,34 @@ async fn assert_partial_dump_rejected(
         let file = staging.join(name);
         let mut command = build_pg_dump_command(params, &file);
         command.arg(option);
-        run_command(&mut command, "pg_dump").await.unwrap();
+        run_child(&mut command, "pg_dump", None, false).await?;
         assert!(matches!(
-            verify_database_dump(&file).await,
+            verify_database_dump(&file, None).await,
             Err(AppError::ValidationError(_))
         ));
     }
+    Ok(())
 }
 
 async fn assert_truncated_restore_rolls_back(
     state: &BackupContext,
-    params: &PgConnectionParams<'_>,
+    params: &PgConnectionParams,
     root: &Path,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     // The custom archive directory is intact, but a late data block is
     // truncated. Only a real restore can encounter the damaged block.
     let staging = root.join("truncated");
-    tokio::fs::create_dir(&staging).await.unwrap();
+    tokio::fs::create_dir(&staging).await?;
     let path = staging.join("database.dump");
-    create_database_dump(params, &path).await.unwrap();
+    create_database_dump(params, &path, None).await?;
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .await
-        .unwrap();
-    let size = file.metadata().await.unwrap().len();
-    file.set_len(size - 32).await.unwrap();
+        .await?;
+    let size = file.metadata().await?.len();
+    file.set_len(size - 32).await?;
     drop(file);
-    verify_database_dump(&path).await.unwrap();
+    verify_database_dump(&path, None).await?;
     let name = "truncated.tar.gz";
     let archive = backups_dir(state).join(name);
     create_archive(
@@ -1709,12 +1823,200 @@ async fn assert_truncated_restore_rolls_back(
         &archive,
         BackupImagePaths::default(),
     )
-    .await
-    .unwrap();
+    .await?;
     let mut restart = false;
-    let file = open_backup(state, name).await.unwrap();
+    let file = open_backup(state, name).await?;
     let error = restore_backup(state, file, &mut restart).await.unwrap_err();
     assert!(error.to_string().contains("pg_restore exited"), "{error}");
     assert!(state.db.is_closed());
     assert!(restart, "rollback failed: {error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn maintenance_drains_prior_leases_without_stopping_the_restore()
+-> Result<(), Box<dyn std::error::Error>> {
+    let state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    let barrier = state.jobs.maintenance.clone();
+    let prior_connection = barrier.admit()?;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let waiter = barrier.start_worker(|mut stop| {
+        tokio::spawn(async move {
+            emby_core::concurrency::wait_for_shutdown(&mut stop).await;
+            tokio::task::spawn_blocking(move || {
+                assert!(entered.send(()).is_ok());
+                assert!(blocked.blocking_recv().is_ok());
+            })
+            .await
+            .unwrap_or_else(|error| panic!("blocking owner failed: {error}"));
+        })
+    })?;
+    drop(waiter);
+    let quiesce = barrier.quiesce();
+    tokio::pin!(quiesce);
+    assert!(futures_util::poll!(&mut quiesce).is_pending());
+    started.await?;
+    assert!(barrier.admit().is_err());
+    assert!(!state.shutting_down());
+    drop(prior_connection);
+    assert!(futures_util::poll!(&mut quiesce).is_pending());
+    assert!(release.send(()).is_ok());
+    quiesce.await?;
+    assert!(!barrier.restart_safe());
+    barrier.complete(true);
+    assert!(barrier.restart_safe());
+    assert!(barrier.admit().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_waits_for_scheduled_jobs_without_waiting_for_itself()
+-> Result<(), Box<dyn std::error::Error>> {
+    let jobs = crate::runtime::JobRuntime::default();
+    let scheduled = jobs.track_active_job();
+    let (pending, observed) = tokio::sync::oneshot::channel();
+    let coordinator = jobs.clone();
+    let restore = jobs.spawn_restore_coordinator(async move {
+        let drain = coordinator.maintenance.quiesce();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        assert!(pending.send(()).is_ok());
+        assert!(drain.await.is_ok());
+    })?;
+    observed.await?;
+    assert!(!jobs.wait_for_active_jobs(Duration::ZERO).await);
+    assert!(!*jobs.subscribe_job_shutdown().borrow());
+    drop(scheduled);
+    restore.await?;
+    assert!(jobs.wait_for_active_jobs(Duration::ZERO).await);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_reaps_children_and_restart_waits_for_cleanup()
+-> Result<(), Box<dyn std::error::Error>> {
+    for catalog in [false, true] {
+        let state = crate::runtime::tests::test_state().backups(Default::default(), None);
+        let owner = OperationOwner::new(&state)?.start();
+        // A pipe with the write half retained holds cat at a deterministic read.
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let _writer = child.stdin.take().ok_or("missing child stdin")?;
+        let (stop, signal) = watch::channel(false);
+        {
+            let work = supervise_child(&mut child, "cat", Some(&state), Some(signal), catalog);
+            tokio::pin!(work);
+            assert!(futures_util::poll!(&mut work).is_pending());
+            assert!(stop.send(true).is_ok());
+            assert!(matches!(work.await, Err(AppError::ServiceUnavailable(_))));
+        }
+        assert!(child.id().is_none());
+        let drain = state.drain_operations();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        owner.settle();
+        assert!(drain.await);
+    }
+    let state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    drop(OperationOwner::new(&state)?.start());
+    assert!(!state.drain_operations().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_directory_sync_failure_is_visible_and_keeps_recovery_material()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn fail(_path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other(
+            "injected directory synchronization failure",
+        ))
+    }
+    let root = tempfile::tempdir()?;
+    let mut state = crate::runtime::tests::test_state().backups(Default::default(), None);
+    state.config = Arc::new(test_config(root.path()));
+    let dir = ensure_backup_directory(&state).await?;
+    let point = RestorePoint::create(&dir).await?;
+    assert!(point.begin_with(&state, fail).await.is_err());
+    assert!(check_interrupted_restore(&state.config).await.is_err());
+    tokio::fs::remove_file(dir.join(".restore-in-progress")).await?;
+    let window = point.begin_restore(&state).await?;
+    assert!(window.finish_with(fail).await.is_err());
+    assert!(directory_exists(&point.root).await?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_collection_is_exclusive_and_matches_only_generated_staging()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let config = test_config(root.path());
+    let dir = config.data_dir.join(BACKUP_DIR_NAME);
+    tokio::fs::create_dir_all(&dir).await?;
+    let recovery = RestorePoint::create(&dir).await?;
+    let staging = dir.join(format!(".restore-{}", Uuid::new_v4()));
+    tokio::fs::create_dir(&staging).await?;
+    let partial = dir.join(format!(".{}.part", new_upload_name()));
+    let unrelated = dir.join(".operator.part");
+    let marker = dir.join(".restore-in-progress");
+    for path in [&partial, &unrelated, &marker] {
+        tokio::fs::write(path, b"pending").await?;
+    }
+    assert!(own_backup_directory(&config).await.is_err());
+    assert!(tokio::fs::try_exists(&partial).await?);
+    tokio::fs::remove_file(marker).await?;
+    let _lock = own_backup_directory(&config).await?;
+    assert!(!tokio::fs::try_exists(&partial).await?);
+    assert!(!tokio::fs::try_exists(&staging).await?);
+    assert!(directory_exists(&recovery.root).await?);
+    assert!(tokio::fs::try_exists(&unrelated).await?);
+    tokio::fs::create_dir(&staging).await?;
+    assert!(own_backup_directory(&config).await.is_err());
+    assert!(directory_exists(&staging).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_worker_requests_a_pre_close_restart() -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = watch::channel(ServerControl::None);
+    let state = crate::runtime::tests::test_state().backups(Default::default(), Some(tx));
+    let worker = state
+        .jobs
+        .maintenance
+        .start_worker(|_| tokio::spawn(async { panic!("injected worker failure") }))?;
+    worker.await?;
+    let mut restart = false;
+    assert!(quiesce_for_restore(&state, &mut restart).await.is_err());
+    assert!(state.jobs.maintenance.admit().is_err());
+    assert!(!state.db.is_closed());
+    request_restart(&state, restart);
+    assert_eq!(*rx.borrow(), ServerControl::Restart);
+    assert!(state.drain_operations().await);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn streaming_rejects_links_in_ordinary_trees() -> AppResult<()> {
+    let root = tempfile::tempdir()?;
+    let config = test_config(root.path());
+    tokio::fs::create_dir_all(&config.config_dir).await?;
+    tokio::fs::write(root.path().join("database.dump"), b"dump").await?;
+    tokio::fs::symlink(root.path(), config.config_dir.join("escape")).await?;
+    assert!(
+        create_archive(
+            &config,
+            root.path(),
+            &root.path().join("backup.tar.gz"),
+            BackupImagePaths::default()
+        )
+        .await
+        .is_err()
+    );
+    Ok(())
 }

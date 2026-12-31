@@ -1,6 +1,7 @@
 use crate::error::DbResult;
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -23,6 +24,10 @@ pub async fn create_pool(database_url: &str, max_connections: u32) -> DbResult<P
         .statement_cache_capacity(256)
         .options([("jit", "off")]);
 
+    connect_pool(connect_options, max_connections).await
+}
+
+async fn connect_pool(connect_options: PgConnectOptions, max_connections: u32) -> DbResult<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
         .min_connections(2)
@@ -152,12 +157,166 @@ pub async fn scheduled_task_test_pool(url: &str) -> DbResult<PgPool> {
     Ok(pool)
 }
 
-/// Prepare an empty schema for a verified full backup using a short-lived connection.
-pub async fn reset_public_schema(database_url: &str) -> DbResult<()> {
+/// Transport options without credentials. SQLx exposes its effective paths
+/// and hostaddr only through ConnectOptions serialization. Never reparse the
+/// lossy URL for a connection (in particular it prefixes paths with "file: ").
+pub fn backup_transport(
+    pool: &PgPool,
+) -> DbResult<std::collections::BTreeMap<&'static str, String>> {
+    use sqlx::ConnectOptions;
+    let options = pool.connect_options();
+    let projection = (*options)
+        .clone()
+        .host("localhost")
+        .username("backup")
+        .password("")
+        .database("backup")
+        .to_url_lossy();
+    let mut settings = std::collections::BTreeMap::new();
+    for (key, value) in projection.query_pairs() {
+        let name = match key.as_ref() {
+            "hostaddr" => "PGHOSTADDR",
+            "sslmode" => "PGSSLMODE",
+            "sslrootcert" => "PGSSLROOTCERT",
+            "sslcert" => "PGSSLCERT",
+            "sslkey" => "PGSSLKEY",
+            _ => continue,
+        };
+        let raw = if matches!(name, "PGSSLROOTCERT" | "PGSSLCERT" | "PGSSLKEY") {
+            value.strip_prefix("file: ").ok_or_else(endpoint_mismatch)?
+        } else {
+            &value
+        };
+        settings.insert(name, raw.to_owned());
+    }
+    Ok(settings)
+}
+
+fn endpoint_mismatch() -> crate::DbError {
+    crate::DbError::ValidationError(
+        "PostgreSQL backup endpoint or transport does not match the live connection".into(),
+    )
+}
+
+/// A single live server, retaining the configured hostname for TLS/SNI.
+/// Both destructive and verification connections reuse these exact options.
+pub struct BackupEndpoint {
+    options: PgConnectOptions,
+    pub address: Option<IpAddr>,
+    pub ssl_mode: &'static str,
+}
+
+type ServerIdentity = (Option<String>, Option<i32>, String, String, bool);
+
+async fn server_identity(conn: &mut sqlx::PgConnection) -> DbResult<ServerIdentity> {
+    // arch-guard: allow-raw-sql(PostgreSQL backend socket and TLS identity)
+    Ok(sqlx::query_as(
+        "SELECT pg_catalog.host(pg_catalog.inet_server_addr()), pg_catalog.inet_server_port(),
+                pg_catalog.current_database()::text, session_user::text, ssl
+           FROM pg_catalog.pg_stat_ssl WHERE pid = pg_catalog.pg_backend_pid()",
+    )
+    .fetch_one(conn)
+    .await?)
+}
+
+fn effective_ssl_mode(mode: PgSslMode, tls: bool) -> DbResult<(PgSslMode, &'static str)> {
+    // libpq may retry prefer in plaintext after a handshake failure. Freeze
+    // the live negotiation for the entire backup/rollback operation.
+    match (mode, tls) {
+        (PgSslMode::Disable | PgSslMode::Prefer, false) => Ok((PgSslMode::Disable, "disable")),
+        (PgSslMode::Require | PgSslMode::Prefer, true) => Ok((PgSslMode::Require, "require")),
+        (PgSslMode::VerifyCa, true) => Ok((PgSslMode::VerifyCa, "verify-ca")),
+        (PgSslMode::VerifyFull, true) => Ok((PgSslMode::VerifyFull, "verify-full")),
+        _ => Err(endpoint_mismatch()),
+    }
+}
+
+async fn verified_address(
+    options: &PgConnectOptions,
+    configured: Option<&str>,
+    address: Option<&str>,
+    port: Option<i32>,
+) -> DbResult<Option<IpAddr>> {
+    if options.get_socket().is_some() || options.get_host().starts_with('/') {
+        return if address.is_none() && port.is_none() {
+            Ok(None)
+        } else {
+            Err(endpoint_mismatch())
+        };
+    }
+    let ip: IpAddr = address
+        .ok_or_else(endpoint_mismatch)?
+        .parse()
+        .map_err(|_| endpoint_mismatch())?;
+    if port != Some(i32::from(options.get_port())) {
+        return Err(endpoint_mismatch());
+    }
+    let matches = if let Some(configured) = configured {
+        configured.parse::<IpAddr>().ok() == Some(ip)
+    } else {
+        let host = options
+            .get_host()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        tokio::net::lookup_host((host, options.get_port()))
+            .await?
+            .any(|candidate| candidate.ip() == ip)
+    };
+    matches.then_some(Some(ip)).ok_or_else(endpoint_mismatch)
+}
+
+impl BackupEndpoint {
+    pub async fn verify(pool: &PgPool) -> DbResult<Self> {
+        use sqlx::{ConnectOptions, Connection};
+        let mut options = (*pool.connect_options()).clone();
+        let live = {
+            let mut conn = pool.acquire().await?;
+            server_identity(&mut conn).await?
+        };
+        if live.2
+            != options
+                .get_database()
+                .unwrap_or_else(|| options.get_username())
+            || live.3 != options.get_username()
+        {
+            return Err(endpoint_mismatch());
+        }
+        let transport = backup_transport(pool)?;
+        let address = verified_address(
+            &options,
+            transport.get("PGHOSTADDR").map(String::as_str),
+            live.0.as_deref(),
+            live.1,
+        )
+        .await?;
+        if let Some(ip) = address {
+            options = options.hostaddr(ip);
+        }
+        let (mode, ssl_mode) = effective_ssl_mode(options.get_ssl_mode(), live.4)?;
+        options = options.ssl_mode(mode);
+        let mut probe = options.connect().await?;
+        let verified = server_identity(&mut probe).await?;
+        probe.close().await?;
+        if live != verified {
+            return Err(endpoint_mismatch());
+        }
+        Ok(Self {
+            options,
+            address,
+            ssl_mode,
+        })
+    }
+
+    pub async fn open_pool(&self) -> DbResult<PgPool> {
+        connect_pool(self.options.clone(), 2).await
+    }
+}
+
+/// Prepare an empty schema only through the preflighted endpoint.
+pub async fn reset_public_schema(endpoint: &BackupEndpoint) -> DbResult<()> {
     use sqlx::{Connection, Executor};
 
-    let options = PgConnectOptions::from_str(database_url)?;
-    let mut conn = sqlx::PgConnection::connect_with(&options).await?;
+    let mut conn = sqlx::PgConnection::connect_with(&endpoint.options).await?;
     conn.execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
         .await?;
     conn.close().await?;
@@ -280,5 +439,94 @@ mod tests {
             // Validation must finish on the first poll, before DNS or TCP can block.
             assert!(assert_rejected(url).now_or_never().is_some(), "{url}");
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+    use sqlx::ConnectOptions;
+
+    #[tokio::test]
+    async fn endpoint_requires_matching_socket_address_and_port() -> DbResult<()> {
+        let tcp = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(5433);
+        let ip = Some("127.0.0.1");
+        assert!(
+            verified_address(&tcp, None, ip, Some(5433))
+                .await?
+                .is_some()
+        );
+        assert!(verified_address(&tcp, None, ip, Some(5432)).await.is_err());
+        assert!(
+            verified_address(&tcp, None, Some("127.0.0.2"), Some(5433))
+                .await
+                .is_err()
+        );
+        assert!(verified_address(&tcp, None, None, None).await.is_err());
+        let socket = tcp.socket("/run/pg");
+        assert!(verified_address(&socket, None, None, None).await?.is_none());
+        assert!(
+            verified_address(&socket, None, ip, Some(5433))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tls_negotiation_cannot_downgrade_verified_modes() -> DbResult<()> {
+        assert_eq!(effective_ssl_mode(PgSslMode::Prefer, false)?.1, "disable");
+        assert_eq!(effective_ssl_mode(PgSslMode::Prefer, true)?.1, "require");
+        for mode in [
+            PgSslMode::Require,
+            PgSslMode::VerifyCa,
+            PgSslMode::VerifyFull,
+        ] {
+            assert!(effective_ssl_mode(mode, false).is_err());
+            assert!(effective_ssl_mode(mode, true).is_ok());
+        }
+        assert!(effective_ssl_mode(PgSslMode::Allow, false).is_err());
+        assert!(effective_ssl_mode(PgSslMode::Disable, true).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hostaddr_connects_to_loopback_and_tls_refusal_never_sends_startup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("database.invalid")
+            .hostaddr(address.ip())
+            .port(address.port())
+            .ssl_mode(PgSslMode::VerifyFull);
+        assert_eq!(options.get_host(), "database.invalid");
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0; 8];
+            if stream.read(&mut request[..1]).await? == 0 {
+                // Without a TLS feature SQLx must fail before sending any
+                // bytes. With rustls enabled it must issue SSLRequest.
+                return Ok(false);
+            }
+            stream.read_exact(&mut request[1..]).await?;
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+            stream.write_all(b"N").await?;
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok::<_, std::io::Error>(true)
+        };
+        let (result, probe) = tokio::join!(options.connect(), server);
+        let Err(sqlx::Error::Tls(error)) = result else {
+            panic!("TLS refusal must stop the connection")
+        };
+        if probe? {
+            assert!(error.to_string().contains("server does not support TLS"));
+        } else {
+            assert!(error.to_string().contains("without TLS support"));
+        }
+        Ok(())
     }
 }

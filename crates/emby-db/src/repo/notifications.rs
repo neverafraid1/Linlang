@@ -4,8 +4,8 @@ use crate::error::{DbError, DbResult};
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveValue::{NotSet, Set},
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    sea_query::Expr,
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    sea_query::{Expr, LockBehavior, LockType},
 };
 use serde_json::Value as JsonValue;
 use sqlx::PgPool;
@@ -97,6 +97,21 @@ pub async fn get_by_id(pool: &PgPool, id: Uuid) -> DbResult<Option<UserNotificat
     Ok(row.map(model_to_row))
 }
 
+/// A plain MVCC read can still see the previous URL while a disconnected
+/// writer is committing its edit or deletion. Probe only that destination
+/// before taking a new snapshot. A concurrent commit yields 55P03.
+pub async fn check_destination_settled(pool: &PgPool, id: Uuid) -> DbResult<()> {
+    UserNotifications::find_by_id(id)
+        .select_only()
+        .column(Column::Id)
+        .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+        .into_tuple::<Uuid>()
+        .one(&orm_db(pool))
+        .await
+        .map(|_| ())
+        .map_err(orm_err)
+}
+
 pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserNotificationRow> {
     let model = ActiveModel {
         id: NotSet,
@@ -115,7 +130,9 @@ pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserN
         created_at: NotSet,
         updated_at: NotSet,
     };
-    let db = orm_db(pool);
+    // Only issue COMMIT after the statement has acquired its row lock. A
+    // lost statement response cannot commit later, past reconciliation.
+    let tx = crate::begin_tx(pool).await?;
     let saved = if let Some(expected) = entry.expected_updated_at {
         UserNotifications::update_many()
             .filter(Column::Id.eq(entry.id))
@@ -125,7 +142,7 @@ pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserN
                 Column::UpdatedAt,
                 Expr::cust("GREATEST(clock_timestamp(), updated_at + INTERVAL '1 microsecond')"),
             )
-            .exec_with_returning(&db)
+            .exec_with_returning(tx.conn())
             .await
             .map_err(orm_err)?
             .pop()
@@ -135,18 +152,21 @@ pub async fn save(pool: &PgPool, entry: &SaveUserNotification) -> DbResult<UserN
             id: Set(entry.id),
             ..model
         })
-        .exec_with_returning(&db)
+        .exec_with_returning(tx.conn())
         .await
         .map_err(orm_err)?
     };
+    tx.commit().await?;
     Ok(model_to_row(saved))
 }
 
 pub async fn delete(pool: &PgPool, id: Uuid) -> DbResult<bool> {
+    let tx = crate::begin_tx(pool).await?;
     let res = UserNotifications::delete_many()
         .filter(Column::Id.eq(id))
-        .exec(&orm_db(pool))
+        .exec(tx.conn())
         .await
         .map_err(orm_err)?;
+    tx.commit().await?;
     Ok(res.rows_affected > 0)
 }

@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use emby_api::router::build_service;
+use emby_api::{middleware::path_normalizer::NormalizeEmbyPath, router::build_router};
 use emby_app::assembly::ServiceWiring;
 use emby_app::configuration::RuntimeLimit;
 use emby_app::runtime::ServiceFactory;
@@ -329,6 +329,9 @@ async fn load_runtime_config(
     if !settings_loaded {
         rt.delete_settings_ready = false;
         rt.remote_client_bitrate_limit = None;
+        rt.enable_remote_access = None;
+        rt.client_network = None;
+        rt.ui_culture = None;
     } else if let Err(error) = rt.load_settings(settings) {
         error!(%error, deletion_ready=rt.delete_settings_ready, "Invalid persisted runtime settings");
     }
@@ -360,24 +363,53 @@ async fn load_runtime_config(
         } else {
             "not set"
         },
-        rt.http_proxy.as_deref().unwrap_or("none"),
+        if rt.http_proxy.is_some() {
+            "set"
+        } else {
+            "none"
+        },
         rt.hardware_acceleration,
         rt.discovery_enabled
     );
+}
+
+fn run_local_probe() {
+    #[cfg(feature = "native-probe")]
+    let outcome = emby_media::probe::run_local_probe_worker();
+    #[cfg(not(feature = "native-probe"))]
+    let outcome: Result<(), &str> = Err("Native media probing is disabled");
+    if let Err(error) = outcome {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn bind_http_listener(config: &AppConfig) -> tokio::net::TcpListener {
+    let configured_addr = format!("{}:{}", config.server_host, config.server_port);
+    let addr: SocketAddr = match configured_addr.parse() {
+        Ok(address) => address,
+        Err(error) => {
+            error!("FATAL: Invalid server address {configured_addr:?}: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!("FATAL: Cannot bind to {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    info!("Listening on http://{addr}");
+    listener
 }
 
 #[tokio::main]
 async fn main() {
     disable_transparent_huge_pages();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--probe-local")) {
-        #[cfg(feature = "native-probe")]
-        let outcome = emby_media::probe::run_local_probe_worker();
-        #[cfg(not(feature = "native-probe"))]
-        let outcome: Result<(), &str> = Err("Native media probing is disabled");
-        if let Err(error) = outcome {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
+        run_local_probe();
         return;
     }
     // 1. Load configuration
@@ -407,7 +439,7 @@ async fn main() {
 
     // 2. Initialize tracing (stdout + daily file + in-process admin WS log broadcast)
     let log_dir = config.data_dir.join("logs");
-    let (log_filter, log_broadcast_tx, _log_guards) = init_tracing(&log_dir);
+    let (log_filter, log_broadcast_tx, log_guards) = init_tracing(&log_dir);
 
     info!(
         "Starting Linlang {} ({})",
@@ -424,6 +456,14 @@ async fn main() {
         error!("FATAL: Cannot start storage: {error}");
         std::process::exit(1);
     }
+    #[cfg(unix)]
+    let _backup_directory = match emby_app::backup::own_backup_directory(&config).await {
+        Ok(lock) => lock,
+        Err(error) => {
+            error!("FATAL: Cannot prepare backup storage: {error}");
+            std::process::exit(1);
+        }
+    };
     let (pool, persisted_settings) = initialize_storage(&mut config).await;
     let settings_loaded = persisted_settings.is_some();
     let settings = persisted_settings.unwrap_or_default();
@@ -553,10 +593,6 @@ async fn main() {
         "Configured runtime concurrency and cache limits"
     );
 
-    // Backfill Chinese pinyin search tokens & A–Z sort keys for pre-existing rows
-    // in the background so server startup stays non-blocking.
-    let backfill = start_search_backfill(pool.clone(), app_state.media_cache.clone());
-
     // 10. Hydrate RuntimeConfig from persisted database settings
     {
         load_runtime_config(
@@ -589,13 +625,19 @@ async fn main() {
     let (worker_shutdown_tx, worker_shutdown_rx) = watch::channel(false);
     let protection = emby_library::mount::MountProtectionState::new();
     let mount_protection = Arc::new(std::sync::Mutex::new(protection));
-    let (scan_workers, scan_handle) = start_fs_watcher(
-        fs_event_rx,
-        app_state.indexer(),
-        mount_protection,
-        worker_shutdown_rx.clone(),
-    )
-    .await;
+    let admission = app_state.jobs.maintenance.clone();
+    let (scan_workers, scan_handle) = match admission
+        .start_worker_group(|stop| {
+            start_fs_watcher(fs_event_rx, app_state.indexer(), mount_protection, stop)
+        })
+        .await
+    {
+        Ok(group) => group,
+        Err(error) => {
+            error!(%error, "Cannot start filesystem watchers");
+            return;
+        }
+    };
     let (task_shutdown_tx, task_shutdown_rx) = watch::channel(false);
     let supervisor = TaskSupervisor::spawn(
         task_service.clone(),
@@ -608,21 +650,78 @@ async fn main() {
     let scheduler = TaskScheduler::spawn(task_service.clone(), task_shutdown_rx);
     let logs =
         start_log_retention_worker(pool.clone(), log_dir.clone(), worker_shutdown_rx.clone());
-    let rendered_images = start_rendered_image_cache_retention_worker(
-        config.cache_dir.clone(),
-        rendered_image_budget,
-        worker_shutdown_rx.clone(),
-    );
-    let orphaned_images = start_orphaned_image_cache_retention_worker(
-        pool.clone(),
-        config.cache_dir.clone(),
-        worker_shutdown_rx.clone(),
-    );
-    let maintenance = start_daily_maintenance_worker(
-        pool.clone(),
-        config.cache_dir.clone(),
-        worker_shutdown_rx.clone(),
-    );
+    let maintenance_workers = (|| -> emby_app::AppResult<_> {
+        let backfill = admission.start_worker(|stop| {
+            start_search_backfill(
+                pool.clone(),
+                app_state.media_cache.clone(),
+                app_state.search_index_rebuild_running.clone(),
+                stop,
+            )
+        })?;
+        let scrobble = admission.start_worker(|stop| {
+            emby_app::scrobble::start_scrobble_dispatcher(
+                app_state.scrobble_context(),
+                Arc::clone(&scrobble_state),
+                scrobble_rx,
+                stop,
+            )
+        })?;
+        let tasks = task_service.clone();
+        let claims =
+            admission.start_worker(|stop| tokio::spawn(drain_restore_claims(tasks, stop)))?;
+        let rendered = admission.start_worker(|stop| {
+            start_rendered_image_cache_retention_worker(
+                config.cache_dir.clone(),
+                rendered_image_budget,
+                stop,
+            )
+        })?;
+        let orphaned = admission.start_worker(|stop| {
+            start_orphaned_image_cache_retention_worker(
+                pool.clone(),
+                config.cache_dir.clone(),
+                stop,
+            )
+        })?;
+        let daily = admission.start_worker(|stop| {
+            start_daily_maintenance_worker(pool.clone(), config.cache_dir.clone(), stop)
+        })?;
+        let poster_sync = admission.start_worker(|stop| {
+            tokio::spawn(emby_app::posterizarr::ws_sync::run(
+                app_state.image_store(),
+                wiring.posterizarr.clone(),
+                stop,
+            ))
+        })?;
+        let scrape_resume = admission.start_worker(|stop| {
+            tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
+                app_state.scraping(),
+                stop,
+            ))
+        })?;
+        let actor_enrichment = admission.start_worker(|stop| {
+            tokio::spawn(app_state.actor_enrichment.clone().run_until_shutdown(stop))
+        })?;
+        Ok([
+            ("search_backfill", backfill),
+            ("scrobble_dispatcher", scrobble),
+            ("task_claims", claims),
+            ("rendered_image_retention", rendered),
+            ("orphaned_image_retention", orphaned),
+            ("daily_maintenance", daily),
+            ("posterizarr_sync", poster_sync),
+            ("metadata_scrape_resume_worker", scrape_resume),
+            ("actor_enrichment", actor_enrichment),
+        ])
+    })();
+    let maintenance_workers = match maintenance_workers {
+        Ok(handles) => handles,
+        Err(error) => {
+            error!(%error, "Cannot start maintenance workers");
+            return;
+        }
+    };
     let discovery_handle = discovery::start_lan_discovery(
         app_state.config.clone(),
         app_state.runtime_config.clone(),
@@ -651,12 +750,6 @@ async fn main() {
     );
     let webhook_handle =
         Arc::clone(&wiring.webhooks).spawn_dispatcher(webhook_rx, worker_shutdown_rx.clone());
-    let scrobble_handle = emby_app::scrobble::start_scrobble_dispatcher(
-        app_state.scrobble_context(),
-        Arc::clone(&scrobble_state),
-        scrobble_rx,
-        worker_shutdown_rx.clone(),
-    );
     let playback_reporting_handle = emby_app::playback_reporting::start_playback_reporting_worker(
         pool.clone(),
         Arc::clone(&playback_reporting_state),
@@ -669,37 +762,14 @@ async fn main() {
         poster_rx,
         worker_shutdown_rx.clone(),
     ));
-    let poster_sync = tokio::spawn(emby_app::posterizarr::ws_sync::run(
-        app_state.image_store(),
-        wiring.posterizarr.clone(),
-        worker_shutdown_rx.clone(),
-    ));
-    let scrape_resume = tokio::spawn(emby_scraping::resume::metadata_scrape_resume_worker(
-        app_state.scraping(),
-        worker_shutdown_rx.clone(),
-    ));
-    let actor_enrichment = tokio::spawn(
-        app_state
-            .actor_enrichment
-            .clone()
-            .run_until_shutdown(worker_shutdown_rx.clone()),
-    );
     let mut flush_handles = vec![
         ("clouddrive_bridge", cloud_bridge),
         ("clouddrive_prefetch", prefetch_worker),
-        ("metadata_scrape_resume_worker", scrape_resume),
-        ("actor_enrichment", actor_enrichment),
-        ("search_backfill", backfill),
         ("log_retention", logs),
-        ("rendered_image_retention", rendered_images),
-        ("orphaned_image_retention", orphaned_images),
-        ("daily_maintenance", maintenance),
         ("activity_updater", activity_handle),
         ("playback_progress_updater", progress_handle),
         ("webhook_dispatcher", webhook_handle),
         ("posterizarr_dispatcher", poster_dispatch),
-        ("posterizarr_sync", poster_sync),
-        ("scrobble_dispatcher", scrobble_handle),
         ("playback_reporting_worker", playback_reporting_handle),
     ];
 
@@ -707,6 +777,7 @@ async fn main() {
     //   - 存在活跃播放（或刚结束/启动首轮）时每 60 秒清理残留的 now-playing 状态（2 分钟无心跳）
     //   - 完全空闲时跳过 60 秒查库，每 15 分钟统一执行 now-playing 兜底、24 小时非活跃超时及 30 天清理
     flush_handles.extend(scan_workers);
+    flush_handles.extend(maintenance_workers);
     if let Some(discovery) = discovery_handle {
         flush_handles.push(("discovery", discovery));
     }
@@ -724,27 +795,12 @@ async fn main() {
     // 11. Build HTTP service (with pre-routing Emby path canonicalization)
     let services = wiring.finish();
     let backups = services.backups.clone();
-    let service = build_service(services);
+    let service = NormalizeEmbyPath::new(build_router(services).layer(
+        axum::middleware::from_fn_with_state(admission.clone(), admit_request),
+    ));
 
     // 12. Start HTTP servers
-    let configured_addr = format!("{}:{}", config.server_host, config.server_port);
-    let addr: SocketAddr = match configured_addr.parse() {
-        Ok(address) => address,
-        Err(error) => {
-            error!("FATAL: Invalid server address {configured_addr:?}: {error}");
-            std::process::exit(1);
-        }
-    };
-
-    info!("Listening on http://{addr}");
-
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            error!("FATAL: Cannot bind to {addr}: {e}");
-            std::process::exit(1);
-        }
-    };
+    let listener = bind_http_listener(&config).await;
     app_state
         .library_events()
         .emit_webhook(emby_core::webhook::WebhookEvent::SystemStartup);
@@ -763,6 +819,8 @@ async fn main() {
     });
     let (result, started) = tokio::join!(async { server.await }, async {
         let _ = shutdown_rx.await;
+        app_state.jobs.close_critical_exchanges();
+        admission.stop_workers();
         let cancel_timeout = TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT.min(ACTIVE_JOB_SHUTDOWN_TIMEOUT);
         begin_server_shutdown(
             &task_service,
@@ -791,7 +849,10 @@ async fn main() {
 
     // The job shutdown signal has closed admission to destructive restores.
     // Do not let the regular job budget truncate an install or rollback.
+    app_state.jobs.drain_critical_exchanges().await;
     backups.wait_for_restore().await;
+    let backups_clean = backups.drain_operations().await;
+    admission.drain_leases().await;
     drain_jobs_and_flush_workers(
         &app_state.jobs,
         &task_service,
@@ -809,7 +870,9 @@ async fn main() {
 
     match *server_control_rx.borrow() {
         ServerControl::Restart => {
-            if !transcode_shutdown.is_clean() {
+            if !backups_clean {
+                error!("Refusing System/Restart because backup cleanup or recovery is incomplete");
+            } else if !transcode_shutdown.is_clean() {
                 error!(
                     remaining_processes = transcode_shutdown.remaining_processes,
                     remaining_launches = transcode_shutdown.remaining_launches,
@@ -817,8 +880,9 @@ async fn main() {
                 );
             } else {
                 info!("Restart requested through System/Restart");
+                drop(log_guards);
                 if let Err(error) = restart_current_process() {
-                    error!("Cannot restart server process: {error}");
+                    eprintln!("Cannot restart server process: {error}");
                 }
             }
         }
@@ -831,6 +895,38 @@ const TASK_CANCEL_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const ACTIVE_JOB_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Stop producers without broadcasting job shutdown. Claims accepted before
+/// the stop own their commit/handoff. Only settle unclaimed commands once
+/// those handoffs are complete, then let the ordinary job tracker drain.
+async fn drain_restore_claims(
+    tasks: emby_app::tasks::TaskService,
+    mut stop: watch::Receiver<bool>,
+) {
+    emby_core::concurrency::wait_for_shutdown(&mut stop).await;
+    tasks.stop_accepting();
+    let diagnostic_interval = Duration::from_secs(60);
+    while !tasks.wait_for_claims(diagnostic_interval).await {
+        warn!("Waiting for accepted scheduled task claims");
+    }
+    while !tasks.wait_for_cancels(diagnostic_interval).await {
+        warn!("Waiting for accepted task cancellations");
+    }
+    TaskSupervisor::settle_queued(&tasks);
+}
+
+async fn admit_request(
+    axum::extract::State(admission): axum::extract::State<
+        Arc<emby_app::runtime::MaintenanceAdmission>,
+    >,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    let _lease = admission
+        .admit()
+        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(next.run(request).await)
+}
 
 async fn begin_server_shutdown(
     tasks: &emby_app::tasks::TaskService,
@@ -859,12 +955,17 @@ async fn stop_task_producer(
     mut handle: tokio::task::JoinHandle<()>,
     deadline: tokio::time::Instant,
 ) {
-    match tokio::time::timeout_at(deadline, &mut handle).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => warn!(name, %error, "Scheduled task producer ended with an error"),
-        Err(_) => {
-            handle.abort();
-            warn!(name, "Timed out stopping scheduled task producer");
+    let mut diagnostics = tokio::time::interval_at(deadline, Duration::from_secs(30));
+    diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            result = &mut handle => {
+                if let Err(error) = result {
+                    warn!(name, %error, "Scheduled task producer ended with an error");
+                }
+                return;
+            }
+            _ = diagnostics.tick() => warn!(name, "Waiting for scheduled task producer to settle"),
         }
     }
 }
@@ -1075,6 +1176,11 @@ fn init_tracing(
     let (log_broadcast_tx, _) = broadcast::channel::<String>(512);
     let log_broadcast_tx = Arc::new(log_broadcast_tx);
 
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    // Tee attempts every sink even if an earlier write fails.
+    let sinks = stdout_writer.and(file_writer).and(BroadcastMakeWriter {
+        tx: Arc::clone(&log_broadcast_tx),
+    });
     tracing_subscriber::registry()
         .with(filter_layer)
         .with(
@@ -1082,23 +1188,7 @@ fn init_tracing(
                 .with_target(true)
                 .with_ansi(false)
                 .with_timer(LocalTime::rfc_3339())
-                .with_writer(RedactingMakeWriter::new(stdout_writer)),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_ansi(false)
-                .with_timer(LocalTime::rfc_3339())
-                .with_writer(RedactingMakeWriter::new(file_writer)),
-        )
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_ansi(false)
-                .with_timer(LocalTime::rfc_3339())
-                .with_writer(RedactingMakeWriter::new(BroadcastMakeWriter {
-                    tx: Arc::clone(&log_broadcast_tx),
-                })),
+                .with_writer(RedactingMakeWriter::new(sinks)),
         )
         .init();
 

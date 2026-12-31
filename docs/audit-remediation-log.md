@@ -297,3 +297,18 @@
   - 播放列表与历史回填在事务内先解内容再 `pin_users_ordered` 校验完整用户集后写入；用户导入 `23505` 冲突恢复严格限定于 `users_name_key` / `idx_users_name_lower_unique` / `users_source_identity_unique`；终态对账对模糊提交后的 0 行更新先核验再发广播；
   - 任务历史下推 SQL 有界排序分页与 UUID 直查对账；物理目标发现替换为单次库级批量路径投影消除稀疏 ID N+1；已解析人物通过类型化内部结构直接钉住 `(person_id, identity_key)`，消除冗余 stub 重复查写。
 - **验证（M7）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；单元测试 427/427 全过（`emby-db` 164、`emby-metadata` 160、`emby-app::emby_migration` 91、`emby-api::emby_migration` 12）；独立临时 PG 19.0 库 4 套集成（`emby_migration_test` 52、`storage_cache_hardening_test`、`user_data_decoupling_test`、`seaorm_batch3_people_test`）85/85 全过。
+
+---
+
+## 十、M6：系统任务、备份恢复、Webhook、Scrobble 与运行时停机治理
+
+经多角度对抗审查 + Codex 6.3 Astra Ultra 交叉复审 + Codex 6.3 Astra Ultra Fast 预合入双波审计（全部 19 项：9 P1 · 10 P2 彻底闭环，68 个源码、依赖、前端与测试文件）：
+- **维护准入、优雅停机、数据库端点钉住与真 TLS 等价**（`M6-#1..#5` / `M6-#8` / `M6-#9` / `M6-#17`）：
+  - `JobRuntime` 新增原子 `try_track_job`、`try_acquire_maintenance_lease` 与单次 OAuth 关键交换排空注册表（`try_begin_critical_exchange` / `close_critical_exchanges` / `drain_critical_exchanges`）；分离式渲染落盘、Scrobble 派发器与启动搜索回填全部纳入维护准入与停机排空；`main.rs` 彻底移除调度器超时 `.abort()`，改为保留所有权直至当前 DB 操作与事务结算完成，停机/`exec()` 前强制排空全部单次 OAuth 交换；预关库 worker panic 进入受管恢复/受控重启转换同时维持 HTTP 503 Fail-Closed；
+  - 备份/恢复在进入维护前解析并校验单一 TCP 地址，显式透传 `hostaddr` 至 `pg_dump` / `psql` / 重置与验库重连同时保留原始 `host` 供 TLS 主机名/SNI 校验；在工作区 `Cargo.toml` 为 `sqlx` 启用 `tls-rustls-ring-native-roots`（`Cargo.lock` 仅增 3 行内部边），实现 SQLx 与 libpq 真实 TLS 模式等价；备份归档改为直读校验文件描述符流式压缩（消除整目录 staging 复制）。
+- **认证/WebSocket、配置不确定提交、调度器、Webhook 与 Scrobble 加固**（`M6-#6` / `M6-#7` / `M6-#10..#16` / `M6-#18` / `M6-#19`）：
+  - `/socket` 在首帧心跳与所有会话/全局/管理员广播分发前校验注册有效性（拆分为 `dispatch_socket_event` / `handle_client_frame` 严守认知复杂度限制）；配置与 Webhook 在不确定 DB 提交结果（丢失 ACK）下于受管串行锁内立即失效并从存储对账（网络信任变更与已发布运行态快照对比，CSV 尾部空段 Fail-Closed 拒收）；
+  - 调度器分离显式改期通知与结算通知，抑制确认回滚失败的自我唤醒；启动搜索索引回填共享 `search_index_rebuild_running` RAII 守卫、批次间响应取消并在部分写入后失效缓存；
+  - Scrobble 保留已被认领的 OAuth 流程避免并发过期轮询销毁有效凭证；凭据回执 `action` 走显式白名单并独立限长脱敏；分页与嵌套剧集 50k 上限下推至有界流式 `serde::de::Visitor` 反序列化期；部分回填拆分为独立 watched 与 playback-progress 追踪避免重复写入；
+  - `environment.rs` 目录遍历切入有界 `spawn_blocking`；`activity.rs` 缓存并失效管理 `ui_culture`；`workers.rs` 日常维护清理复用单条非事务连接；`admin-ui`（`LogsPage.tsx` / `logsLogic.ts` / `api.ts`）接入后端单趟 `Tail=true&Limit=N` 日志尾部接口（闭合 `M8-Deferred #3`）；Wave 1+2 全量新增测试零 `.unwrap()`/`.expect()`。
+- **验证（M6）**：`cargo fmt --all` 0 差异、`check-arch-boundaries` / `check-runtime-guards` 0 违规、`cargo clippy --workspace --all-targets --locked -j 2 -- -D warnings` 0 警告；`admin-ui` `tsc --noEmit` 0 错误、`npm test` 153/153 全过；Rust 单元与服务端测试 1,450/1,450 全过（`emby-core` 72、`emby-db` 173、`emby-app` 813、`emby-api` 305、`linlang-server` 87）；独立临时 PG 19.0 库（隔离容器配齐 `postgresql-client-19` 19.0）`emby-app::tasks::pg19` 50/50 + 5 套集成（`backup_test` 3、`scrobble_test`、`webhooks_test`、`system_test`、`auth_test`）55/55 全过。

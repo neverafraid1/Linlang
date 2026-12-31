@@ -24,23 +24,24 @@ test('log activity uses UTC boundaries and keeps undated logs live', () => {
   assert.ok(isActiveLogFile('linlangserver.log', day))
 })
 
-test('a reconnect reads the actual file tail, including duplicates and intervening appends', async () => {
-  const disk = Array.from({ length: 500 }, (_, i) => String(i))
+test('single-pass tail read returns trailing lines, total count, and allows byte-capped tails', async () => {
   const calls: number[] = []
-  const result = await fetchLogTail(async (start, limit) => {
-    calls.push(start)
-    if (calls.length === 2) disk.push('B', 'B')
-    return { Items: disk.slice(start, start + limit), TotalRecordCount: disk.length }
+  const result = await fetchLogTail(async limit => {
+    calls.push(limit)
+    return { Items: ['499', 'B', 'B'], TotalRecordCount: 502 }
   }, 3)
-  assert.deepEqual(calls, [0, 497])
+  assert.deepEqual(calls, [3])
   assert.deepEqual(result, { lines: ['499', 'B', 'B'], total: 502 })
+  const byteCapped = await fetchLogTail(async () => ({ Items: ['huge-line'], TotalRecordCount: 50 }), 10)
+  assert.deepEqual(byteCapped, { lines: ['huge-line'], total: 50 })
 })
 
-test('truncation repositions the read and incomplete responses are rejected', async () => {
-  const disk = ['new', 'new']
-  const result = await fetchLogTail(async start => ({ Items: disk.slice(start), TotalRecordCount: 2 }), 10, 800)
-  assert.deepEqual(result, { lines: disk, total: 2 })
+test('tail read rejects malformed, oversized, or empty non-zero responses', async () => {
+  const empty = await fetchLogTail(async () => ({ Items: [], TotalRecordCount: 0 }), 10)
+  assert.deepEqual(empty, { lines: [], total: 0 })
   await assert.rejects(fetchLogTail(async () => ({ Items: [], TotalRecordCount: 2 }), 10), /不完整/)
+  await assert.rejects(fetchLogTail(async () => ({ Items: ['a', 'b', 'c'], TotalRecordCount: 2 }), 10), /不完整/)
+  await assert.rejects(fetchLogTail(async () => ({ Items: ['a', 'b', 'c'], TotalRecordCount: 5 }), 2), /不完整/)
 })
 
 test('UTC followers wait for the new file while deliberate historical selections remain pinned', () => {

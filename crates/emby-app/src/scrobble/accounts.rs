@@ -151,20 +151,16 @@ impl ScrobbleAccounts {
                 let result = service
                     .scrobble
                     .client
-                    .poll_device_flow(&service.context, user_id, provider)
+                    .poll_device_flow(&service.context, &service.scrobble, user_id, provider)
                     .await?;
                 if result.status == ScrobbleDevicePollStatus::Authorized {
-                    service
-                        .scrobble
-                        .reload_user(&service.context, user_id)
-                        .await?;
-                    let detail = match result.remote_username.as_deref() {
-                        Some(name) => format!("已连接账号 {name}"),
-                        None => "账号授权成功".into(),
-                    };
-                    service
-                        .scrobble
-                        .push_log(user_id, provider, "oauth.connect", true, detail);
+                    service.scrobble.push_log(
+                        user_id,
+                        provider,
+                        "oauth.connect",
+                        true,
+                        "账号授权成功",
+                    );
                 }
                 Ok(result)
             })

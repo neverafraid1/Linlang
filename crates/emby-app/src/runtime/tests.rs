@@ -329,7 +329,16 @@ async fn visible_library_ids_reject_fills_started_before_invalidation() {
     );
 
     let before_global_invalidation = reader.authorization.global_cache_epoch();
+    state.runtime_config.write().await.enable_remote_access = Some(Ok(true));
     state.caches().invalidate_all_caches().await;
+    assert!(
+        reader
+            .runtime_config
+            .read()
+            .await
+            .enable_remote_access
+            .is_none()
+    );
     assert!(reader.authorization.global_cache_epoch() > before_global_invalidation);
     reader
         .authorization
@@ -588,4 +597,92 @@ async fn api_key_multi_device_sessions_and_auth_epochs_reject_stale_fills() {
             .as_deref(),
         Some(&b"{\"fresh\":true}"[..])
     );
+}
+
+#[tokio::test]
+async fn maintenance_closes_all_producers_and_waits_for_each_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    let jobs = super::JobRuntime::default();
+    let render = jobs
+        .try_acquire_maintenance_lease()
+        .ok_or("render admission")?;
+    let job = jobs.try_track_job().ok_or("job admission")?;
+    let exchange = jobs
+        .try_begin_critical_exchange()
+        .ok_or("exchange admission")?;
+    let drain = jobs.maintenance.quiesce();
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert!(jobs.try_begin_critical_exchange().is_none());
+    assert!(jobs.try_track_job().is_none());
+    assert!(jobs.try_acquire_maintenance_lease().is_none());
+    drop(exchange);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert!(!jobs.wait_for_active_jobs(std::time::Duration::ZERO).await);
+    drop(job);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    drop(render);
+    drain.await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_keeps_critical_exchanges_past_diagnostic_deadlines()
+-> Result<(), Box<dyn std::error::Error>> {
+    let jobs = super::JobRuntime::default();
+    let exchange = jobs
+        .try_begin_critical_exchange()
+        .ok_or("exchange admission")?;
+    let worker = jobs.maintenance.start_worker(|mut stop| {
+        tokio::spawn(async move {
+            emby_core::concurrency::wait_for_shutdown(&mut stop).await;
+        })
+    })?;
+    jobs.close_critical_exchanges();
+    assert!(jobs.try_begin_critical_exchange().is_none());
+    jobs.cancel_all_jobs(super::CancelReason::ServerShutdown);
+    worker.await?;
+    assert!(jobs.try_track_job().is_none());
+    let drain = jobs.drain_critical_exchanges();
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    drop(exchange);
+    drain.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn buffered_commands_do_not_authorize_a_replaced_registration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let cache = test_state().session_cache;
+    let user = Uuid::new_v4();
+    let auth = socket_auth(user, "s", "device");
+    let Ok(mut permit) = cache.try_admit_ws_connection(user, super::WsConnectionKind::Session)
+    else {
+        panic!("session admission rejected")
+    };
+    let mut old = permit
+        .register("s".into(), &auth, "device")
+        .ok_or("registration rejected")?;
+    cache
+        .ws_connections
+        .get("s")
+        .ok_or("session missing")?
+        .tx
+        .send("pending".into())?;
+    assert!(permit.is_registered());
+    let (_, mut new) = cache.register_ws_connection("s".into(), &auth, "device");
+    assert_eq!(old.try_recv()?, "pending");
+    assert!(!permit.is_registered());
+    drop(permit);
+    cache
+        .ws_connections
+        .get("s")
+        .ok_or("replacement missing")?
+        .tx
+        .send("new".into())?;
+    assert_eq!(new.try_recv()?, "new");
+    Ok(())
 }

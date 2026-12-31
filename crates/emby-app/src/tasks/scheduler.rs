@@ -1,10 +1,12 @@
 //! Drive due-task dispatch from the database clock and schedule change notifications.
 
 use std::future::{Future, pending};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::AppResult;
 use emby_db::repo::tasks;
+use futures_util::FutureExt;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -41,7 +43,11 @@ impl TaskScheduler {
                 async move { service.dispatch_due_tasks(&mut shutdown).await }
             };
             run_scheduler_loop_with_jobs(
-                service.notifier(),
+                (
+                    service.schedule_changes(),
+                    service.settlements(),
+                    service.scheduler_health(),
+                ),
                 shutdown,
                 service.subscribe_stop(),
                 service.subscribe_job_shutdown(),
@@ -66,12 +72,20 @@ fn is_stopped(
     *shutdown.borrow() || *stopping.borrow() || *jobs.borrow()
 }
 
-fn next_sleep(result: AppResult<Option<f64>>) -> Option<Duration> {
+fn schedule_delay(result: AppResult<Option<f64>>, failed: &AtomicBool) -> Option<Duration> {
     match result {
-        Ok(delay) => delay.map(bounded_schedule_delay),
-        Err(error) => {
-            warn!("Cannot determine next scheduled task due time: {error}");
+        Ok(delay) => {
+            failed.store(false, Ordering::Release);
+            delay.map(bounded_schedule_delay)
+        }
+        Err(error) if error.is_retryable_db_error() => {
+            warn!(%error, "Transient scheduler database failure");
             Some(ERROR_RETRY_DELAY)
+        }
+        Err(error) => {
+            failed.store(true, Ordering::Release);
+            tracing::error!(%error, "Scheduler paused until an explicit schedule notification");
+            None
         }
     }
 }
@@ -91,7 +105,7 @@ pub(crate) async fn run_scheduler_loop<DFut, NFut, SFut>(
 {
     let (_stop_jobs, jobs) = watch::channel(false);
     run_scheduler_loop_with_jobs(
-        notify,
+        (notify, &Notify::new(), &AtomicBool::new(false)),
         shutdown,
         stopping,
         jobs,
@@ -102,8 +116,8 @@ pub(crate) async fn run_scheduler_loop<DFut, NFut, SFut>(
     .await;
 }
 
-async fn run_scheduler_loop_with_jobs<DFut, NFut, SFut>(
-    notify: &Notify,
+pub(super) async fn run_scheduler_loop_with_jobs<DFut, NFut, SFut>(
+    (notify, settled, failed): (&Notify, &Notify, &AtomicBool),
     mut shutdown: watch::Receiver<bool>,
     mut stopping: watch::Receiver<bool>,
     mut jobs: watch::Receiver<bool>,
@@ -116,10 +130,17 @@ async fn run_scheduler_loop_with_jobs<DFut, NFut, SFut>(
     SFut: Future<Output = ()>,
 {
     loop {
+        // This pass already accounts for earlier edits and completions. A
+        // stored permit must not release a new permanent-error pause.
+        let _ = notify.notified().now_or_never();
+        let _ = settled.notified().now_or_never();
         // A trigger change during either query invalidates this pass's delay.
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let completion = settled.notified();
+        tokio::pin!(completion);
+        completion.as_mut().enable();
 
         // Dispatch handles shutdown before commit. Once commit starts, the
         // scheduler must wait for the producer to hand off every claimed key.
@@ -130,24 +151,19 @@ async fn run_scheduler_loop_with_jobs<DFut, NFut, SFut>(
         if is_stopped(&shutdown, &stopping, &jobs) {
             break;
         }
-        let delay = match dispatched {
-            Ok(()) => tokio::select! {
-                biased;
-                _ = wait_for_stop(&mut shutdown, &mut stopping) => break,
-                _ = jobs.wait_for(|&stop| stop) => break,
-                result = next_due_delay() => next_sleep(result),
-            },
-            Err(error) => {
-                warn!("Cannot dispatch due scheduled tasks: {error}");
-                Some(ERROR_RETRY_DELAY)
-            }
+        // Do not abandon a running database query when shutdown is signalled.
+        let result = match dispatched {
+            Ok(()) => next_due_delay().await,
+            Err(error) => Err(error),
         };
+        let delay = schedule_delay(result, failed);
 
         tokio::select! {
             biased;
             _ = wait_for_stop(&mut shutdown, &mut stopping) => break,
             _ = jobs.wait_for(|&stop| stop) => break,
             _ = notified => {}
+            _ = completion, if !failed.load(Ordering::Acquire) => {}
             _ = async {
                 match delay {
                     Some(duration) => sleep(duration).await,

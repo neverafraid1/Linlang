@@ -59,7 +59,9 @@ pub struct TaskService {
 struct TaskServiceInner {
     state: TaskContext,
     tx: mpsc::Sender<TaskCommand>,
-    notify: Notify,
+    schedule_changed: Notify,
+    task_settled: Notify,
+    scheduler_failed: AtomicBool,
     claimed: DashMap<String, ClaimedTask>,
     run_cancellations: DashMap<ClaimedTaskRun, RunCancellationState>,
     pending_settlement: DashMap<ClaimedTaskRun, PendingSettlement>,
@@ -152,8 +154,8 @@ impl Drop for TaskServiceInner {
 
 pub(crate) struct ClaimedTask {
     pub(crate) cancel_rx: watch::Receiver<Option<CancelReason>>,
-    _registration: JobCancelGuard,
-    run_cancel: RunCancellationGuard,
+    pub(super) registration: JobCancelGuard,
+    pub(super) run_cancel: RunCancellationGuard,
     _active: ActiveJobGuard,
 }
 
@@ -200,6 +202,7 @@ impl Drop for DbCancelGuard<'_> {
 pub(super) struct RunCancellationGuard {
     service: Weak<TaskServiceInner>,
     run: ClaimedTaskRun,
+    pub(super) runtime_budget: Option<Duration>,
 }
 
 impl Drop for RunCancellationGuard {
@@ -216,10 +219,14 @@ struct PendingSettlement {
     _pending_guard: ActiveJobGuard,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Undelivered {
+    UnconfirmedClaim,
+    WorkerUnavailable,
+}
+
 pub(super) enum SettlementKind {
-    Undelivered {
-        default_error: Option<&'static str>,
-    },
+    Undelivered(Undelivered),
     Supervised {
         outcome: Result<(), String>,
         reason: Option<CancelReason>,
@@ -313,7 +320,9 @@ impl TaskService {
         let inner = Arc::new(TaskServiceInner {
             state,
             tx,
-            notify: Notify::new(),
+            schedule_changed: Notify::new(),
+            task_settled: Notify::new(),
+            scheduler_failed: AtomicBool::new(false),
             claimed: DashMap::new(),
             run_cancellations: DashMap::new(),
             pending_settlement: DashMap::new(),
@@ -340,8 +349,25 @@ impl TaskService {
         &self.inner.state.db
     }
 
-    pub(crate) fn notifier(&self) -> &Notify {
-        &self.inner.notify
+    pub(super) fn schedule_changes(&self) -> &Notify {
+        &self.inner.schedule_changed
+    }
+
+    pub(super) fn settlements(&self) -> &Notify {
+        &self.inner.task_settled
+    }
+
+    pub(super) fn notify_settled(&self, kind: &SettlementKind, updated: bool) {
+        // An unconfirmed claim with no matching running row never changed
+        // the schedule. A supervised completion may instead have lost its ACK.
+        if updated
+            || !matches!(
+                kind,
+                SettlementKind::Undelivered(Undelivered::UnconfirmedClaim)
+            )
+        {
+            self.inner.task_settled.notify_one();
+        }
     }
 
     pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {
@@ -391,15 +417,23 @@ impl TaskService {
         }
     }
 
+    pub fn scheduler_failed(&self) -> bool {
+        self.inner.scheduler_failed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn scheduler_health(&self) -> &AtomicBool {
+        &self.inner.scheduler_failed
+    }
+
     pub fn notify(&self) {
-        self.inner.notify.notify_one();
+        self.inner.schedule_changed.notify_one();
     }
 
     pub fn stop_accepting(&self) {
         self.inner.stopping_flag.store(true, Ordering::SeqCst);
         self.inner.stopping.send_replace(true);
         fence(Ordering::SeqCst);
-        self.inner.notify.notify_waiters();
+        self.inner.schedule_changed.notify_waiters();
         self.inner.settlement_notify.notify_waiters();
     }
 
@@ -558,6 +592,7 @@ impl TaskService {
         RunCancellationGuard {
             service: Arc::downgrade(&self.inner),
             run,
+            runtime_budget: None,
         }
     }
 
@@ -597,7 +632,7 @@ impl TaskService {
         *slot = RunCancellationState::Registered(registration.handle());
         ClaimedTask {
             cancel_rx,
-            _registration: registration,
+            registration,
             run_cancel,
             _active: active,
         }
@@ -652,8 +687,14 @@ impl TaskService {
         if let Some(error) = self.take_injected_settlement_error() {
             return Err(error);
         }
-        let completion =
-            tasks::finish_run(self.db(), run, write, lock_mode, super::next_run_after).await?;
+        let completion = tasks::finish_run(
+            self.db(),
+            run,
+            write,
+            lock_mode,
+            super::triggers::next_occurrence,
+        )
+        .await?;
         #[cfg(test)]
         if completion.is_some()
             && Self::wait_at_gate(&LOST_ACK_GATES, Arc::as_ptr(&self.inner) as usize).await
@@ -708,7 +749,11 @@ impl TaskService {
         };
         // Use the same cancellation snapshot for the write and its webhook decision.
         let write = match &entry.kind {
-            SettlementKind::Undelivered { default_error } => {
+            SettlementKind::Undelivered(reason) => {
+                let default_error = match reason {
+                    Undelivered::UnconfirmedClaim => CLAIM_COMMIT_ACK_LOST_SETTLEMENT,
+                    Undelivered::WorkerUnavailable => WORKER_UNAVAILABLE_SETTLEMENT,
+                };
                 // A clean broadcast guarantees that accepted stops have been
                 // delivered. Read the reason after observing that guarantee.
                 let snapshot = self.shutdown_snapshot();
@@ -717,7 +762,7 @@ impl TaskService {
                     .or_else(|| snapshot.stopping.then_some(CancelReason::ServerShutdown));
                 match effective_reason {
                     Some(reason) => cancelled_write(reason, snapshot.preserve_user_stop),
-                    None => TaskFinish::CancelPreservingUserStop(*default_error),
+                    None => TaskFinish::CancelPreservingUserStop(Some(default_error)),
                 }
             }
             SettlementKind::Supervised {
@@ -742,8 +787,7 @@ impl TaskService {
         {
             super::supervisor::emit_task_completion_webhook(self.context(), completion);
         }
-        // A previous attempt may have committed the next run time and lost the acknowledgement.
-        self.notify();
+        self.notify_settled(&entry.kind, updated);
         drop(guard.pending.take());
         Ok(updated)
     }
@@ -781,14 +825,12 @@ impl TaskService {
     fn guard_pending_claim(
         &self,
         claim: ClaimedTask,
-        default_error: &'static str,
+        reason: Undelivered,
     ) -> PendingSettlementGuard<'_> {
         let run = claim.run().clone();
         let pending = PendingSettlement {
             claim,
-            kind: SettlementKind::Undelivered {
-                default_error: Some(default_error),
-            },
+            kind: SettlementKind::Undelivered(reason),
             _pending_guard: self.inner.pending_settlement_tracker.track(),
         };
         self.guard_settlement(run, pending)
@@ -812,11 +854,11 @@ impl TaskService {
     async fn settle_unregistered_batch(
         &self,
         runs: Vec<RunCancellationGuard>,
-        default_error: &'static str,
+        reason: Undelivered,
     ) {
         let guards = runs
             .into_iter()
-            .map(|run| self.guard_pending_claim(self.new_settlement_only_task(run), default_error))
+            .map(|run| self.guard_pending_claim(self.new_settlement_only_task(run), reason))
             .collect();
         // Dispatch reports the original error even when settlement needs a retry.
         self.settle_guarded_batch(guards).await;
@@ -837,7 +879,7 @@ impl TaskService {
     ) -> AppResult<()> {
         if self.inner.tx.is_closed() {
             drop(permits);
-            self.settle_unregistered_batch(runs, WORKER_UNAVAILABLE_SETTLEMENT)
+            self.settle_unregistered_batch(runs, Undelivered::WorkerUnavailable)
                 .await;
             return Err(self.closed_channel_error());
         }
@@ -857,7 +899,7 @@ impl TaskService {
                         .claimed
                         .remove_if(&run.key, |_, claim| claim.run() == &run)
                 })
-                .map(|(_, claim)| self.guard_pending_claim(claim, WORKER_UNAVAILABLE_SETTLEMENT))
+                .map(|(_, claim)| self.guard_pending_claim(claim, Undelivered::WorkerUnavailable))
                 .collect();
             if !guards.is_empty() {
                 self.settle_guarded_batch(guards).await;
@@ -1018,20 +1060,41 @@ impl TaskService {
     }
 
     pub async fn update_triggers(&self, id: &str, body: Value) -> AppResult<bool> {
-        let Some(current) = tasks::stored_triggers(self.db(), id).await? else {
-            return Ok(false);
-        };
-        let next_run_at =
-            super::next_run_after(&body, Utc::now()).map_err(AppError::ValidationError)?;
-        // Replaying a saved interval must not postpone an already scheduled run.
-        if current == body {
-            return Ok(true);
-        }
-        let updated = tasks::set_schedule(self.db(), id, body, next_run_at).await?;
-        if updated {
-            self.notify();
-        }
-        Ok(updated)
+        let service = self.clone();
+        let id = id.to_string();
+        self.inner
+            .state
+            .jobs
+            .run_owned(async move {
+                let tx = emby_db::begin_tx(service.db()).await?;
+                let Some(current) = tasks::locked_triggers(&tx, &id).await? else {
+                    tx.rollback().await?;
+                    return Ok(false);
+                };
+                let next = super::triggers::next_occurrence(&body, Utc::now())
+                    .map_err(AppError::ValidationError)?;
+                if current == body {
+                    tx.rollback().await?;
+                    service.notify();
+                    return Ok(true);
+                }
+                let updated = tasks::set_occurrence_tx(&tx, &id, body, next).await?;
+                service
+                    .commit_schedule(async { tx.commit().await.map_err(Into::into) })
+                    .await?;
+                Ok(updated)
+            })
+            .await
+    }
+
+    // The owner must wake an idle scheduler even if COMMIT lost its acknowledgement.
+    pub(super) async fn commit_schedule(
+        &self,
+        commit: impl Future<Output = AppResult<()>>,
+    ) -> AppResult<()> {
+        let result = commit.await;
+        self.notify();
+        result
     }
 
     pub async fn request_cancel(&self, id: &str) -> AppResult<tasks::CancelTaskResult> {
@@ -1161,7 +1224,7 @@ impl TaskService {
                 let run = self.track_run(run);
                 if let Err(error) = self.commit_claim_tx(tx).await {
                     drop(permit);
-                    self.settle_unregistered_batch(vec![run], CLAIM_COMMIT_ACK_LOST_SETTLEMENT)
+                    self.settle_unregistered_batch(vec![run], Undelivered::UnconfirmedClaim)
                         .await;
                     return Err(error);
                 }
@@ -1218,23 +1281,26 @@ impl TaskService {
             return Err(worker_unavailable());
         }
 
-        // Dropping the transaction rolls back any rows locked or updated so far.
-        let (tx, runs) = tokio::select! {
-            biased;
-            _ = wait_for_stop(shutdown, &mut stopping) => return Ok(()),
-            _ = jobs.wait_for(|&stop| stop) => return Ok(()),
-            result = async {
-                let tx = emby_db::begin_tx(self.db()).await?;
-                let runs = tasks::claim_due_task_runs_tx(&tx, permits.len()).await?;
-                Ok::<_, AppError>((tx, runs))
-            } => result?,
-        };
+        // Once admitted, await each database operation. SKIP LOCKED handles
+        // contention. Shutdown rolls back the claim before publication.
+        let tx = emby_db::begin_tx(self.db()).await?;
         if *shutdown.borrow() || self.is_stopping() {
-            let _ = tx.rollback().await;
+            tx.rollback().await?;
+            return Ok(());
+        }
+        let claims = tasks::claim_scheduled_runs_tx(&tx, permits.len()).await?;
+        let mut runs = Vec::with_capacity(claims.len());
+        for claim in claims {
+            let budget = super::triggers::runtime_budget(&claim.triggers, claim.occurrence)
+                .map_err(AppError::InternalError)?;
+            runs.push((claim.run, budget));
+        }
+        if *shutdown.borrow() || self.is_stopping() {
+            tx.rollback().await?;
             return Ok(());
         }
         if self.inner.tx.is_closed() {
-            let _ = tx.rollback().await;
+            tx.rollback().await?;
             return Err(worker_unavailable());
         }
         if runs.is_empty() {
@@ -1247,7 +1313,14 @@ impl TaskService {
         let service = self.clone();
         let (done_tx, done_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let runs = runs.into_iter().map(|run| service.track_run(run)).collect();
+            let runs = runs
+                .into_iter()
+                .map(|(run, budget)| {
+                    let mut guard = service.track_run(run);
+                    guard.runtime_budget = budget;
+                    guard
+                })
+                .collect();
             let result = match service.commit_claim_tx(tx).await {
                 Ok(()) => {
                     #[cfg(test)]
@@ -1257,7 +1330,7 @@ impl TaskService {
                 Err(error) => {
                     drop(permits);
                     service
-                        .settle_unregistered_batch(runs, CLAIM_COMMIT_ACK_LOST_SETTLEMENT)
+                        .settle_unregistered_batch(runs, Undelivered::UnconfirmedClaim)
                         .await;
                     Err(error)
                 }

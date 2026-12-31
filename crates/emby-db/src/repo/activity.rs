@@ -3,9 +3,8 @@
 use crate::error::DbResult;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, Order, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement, prelude::DateTimeWithTimeZone,
-    sea_query::Query,
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
+    QuerySelect, QueryTrait, Statement, prelude::DateTimeWithTimeZone,
 };
 use sqlx::PgPool;
 use tokio::sync::watch;
@@ -15,7 +14,7 @@ pub use crate::pool::LockFreeMaintenanceOp;
 use crate::{
     entities::activity_log::{Column as ActCol, Entity as ActivityLog, Model as ActivityModel},
     models::ActivityLogRow,
-    orm::{fetch_optional, orm_db, orm_err},
+    orm::{MaintenanceConnection, orm_db, orm_err},
     pool::execute_lock_free_maintenance,
     repo::pagination::derived_total_from_page,
 };
@@ -199,6 +198,24 @@ async fn insert_on(
         .map_err(orm_err)
 }
 
+fn activity_page_limit(limit: Option<i64>) -> i64 {
+    const MAX_ROWS: i64 = 2000;
+    limit.unwrap_or(MAX_ROWS).clamp(0, MAX_ROWS)
+}
+
+#[test]
+fn activity_windows_are_bounded_including_implicit_and_count_only_requests() {
+    for (input, expected) in [
+        (None, 2000),
+        (Some(0), 0),
+        (Some(-1), 0),
+        (Some(23), 23),
+        (Some(i64::MAX), 2000),
+    ] {
+        assert_eq!(activity_page_limit(input), expected);
+    }
+}
+
 pub async fn get_entries(
     pool: &PgPool,
     start_index: i64,
@@ -208,7 +225,8 @@ pub async fn get_entries(
 ) -> DbResult<(Vec<ActivityLogRow>, i64)> {
     let db = orm_db(pool);
     let start = start_index.max(0);
-    let limit = limit.map(|n| n.max(0));
+    // Count selection is independent of the page bound (including Limit=0).
+    let limit = activity_page_limit(limit);
     let entries = || {
         ActivityLog::find().apply_if(min_date, |q, date| {
             q.filter(ActCol::Date.gte(DateTimeWithTimeZone::from(date)))
@@ -218,13 +236,13 @@ pub async fn get_entries(
         .order_by_desc(ActCol::Date)
         .order_by_desc(ActCol::Id)
         .offset(start as u64)
-        .limit(limit.map(|n| n as u64))
+        .limit(limit as u64)
         .all(&db)
         .await
         .map_err(orm_err)?;
     let total = if !include_total {
         0
-    } else if let Some(total) = derived_total_from_page(start, limit, rows.len()) {
+    } else if let Some(total) = derived_total_from_page(start, Some(limit), rows.len()) {
         total
     } else {
         i64::try_from(entries().count(&db).await.map_err(orm_err)?).unwrap_or(i64::MAX)
@@ -241,77 +259,109 @@ pub async fn delete_older_than_batched(
     batch_size: i64,
     cancel_rx: Option<&watch::Receiver<bool>>,
 ) -> DbResult<u64> {
-    let clamped = batch_size.clamp(100, 10_000);
-    let batch_limit = u64::try_from(clamped).unwrap_or(100);
-    let cutoff_tz = DateTimeWithTimeZone::from(cutoff);
-    let db = orm_db(pool);
-    let mut total_deleted: u64 = 0;
-
-    loop {
-        if cancel_rx.is_some_and(|rx| *rx.borrow()) {
-            break;
-        }
-        let subquery = Query::select()
-            .column(ActCol::Id)
-            .from(ActivityLog)
-            .and_where(ActCol::Date.lt(cutoff_tz))
-            .order_by(ActCol::Date, Order::Asc)
-            .order_by(ActCol::Id, Order::Asc)
-            .limit(batch_limit)
-            .to_owned();
-
-        let res = ActivityLog::delete_many()
-            .filter(ActCol::Id.in_subquery(subquery))
-            .exec(&db)
-            .await
-            .map_err(orm_err)?;
-        let deleted = res.rows_affected;
-        total_deleted = total_deleted.saturating_add(deleted);
-        if deleted < batch_limit {
-            break;
-        }
+    if cancelled(cancel_rx) {
+        return Ok(0);
     }
-    Ok(total_deleted)
+    MaintenancePass::open(pool)
+        .await?
+        .delete_older_than_batched(cutoff, batch_size, cancel_rx)
+        .await
 }
 
-#[derive(Debug, FromQueryResult)]
-struct MaintenanceNeededRow {
-    should_run: bool,
+fn cancelled(rx: Option<&watch::Receiver<bool>>) -> bool {
+    rx.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
 }
 
-/// Returns `true` when `op` should execute:
-/// - `VACUUM (ANALYZE)` on high-churn ephemeral tables always runs;
-/// - pure `ANALYZE` on catalog tables runs only when statistics have never been
-///   collected or at least `max(1000, 5% of live rows)` rows changed since the
-///   last manual `ANALYZE` or PostgreSQL `autoanalyze`.
+/// A single lease for all statements in the daily maintenance pass. Drop it
+/// before pruning files. Each completed batch commits independently.
+pub struct MaintenancePass {
+    session: MaintenanceConnection,
+}
+
+impl MaintenancePass {
+    pub async fn open(pool: &PgPool) -> DbResult<Self> {
+        Ok(Self {
+            session: MaintenanceConnection::acquire(pool).await?,
+        })
+    }
+
+    pub async fn setting(&mut self, key: &str) -> DbResult<Option<String>> {
+        self.session.setting(key).await
+    }
+
+    pub async fn version_ids(&mut self) -> DbResult<std::collections::HashSet<i64>> {
+        self.session.version_ids().await
+    }
+
+    pub async fn delete_older_than_batched(
+        &mut self,
+        cutoff: DateTime<Utc>,
+        batch_size: i64,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+    ) -> DbResult<u64> {
+        let limit = batch_size.clamp(100, 10_000);
+        let mut total = 0_u64;
+        while !cancelled(cancel_rx) {
+            let deleted = self.session.prune_activity(cutoff, limit).await?;
+            total = total.saturating_add(deleted);
+            if deleted < limit as u64 {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Read freshness once for all candidate ANALYZE statements.
+    pub async fn plan(&mut self, ops: &[LockFreeMaintenanceOp]) -> DbResult<MaintenancePlan> {
+        let tables: Vec<_> = ops
+            .iter()
+            .filter_map(|op| op.analyze_only_table().map(str::to_owned))
+            .collect();
+        let mut plan = MaintenancePlan::default();
+        if !tables.is_empty() {
+            plan.tables.extend(self.session.stale_tables(tables).await?);
+        }
+        Ok(plan)
+    }
+
+    pub async fn execute(
+        &mut self,
+        plan: &MaintenancePlan,
+        op: LockFreeMaintenanceOp,
+    ) -> DbResult<bool> {
+        if !plan.needs(op) {
+            return Ok(false);
+        }
+        self.session.maintain(op).await?;
+        Ok(true)
+    }
+}
+
+/// An empty plan permits only unconditional VACUUM operations.
+#[derive(Default)]
+pub struct MaintenancePlan {
+    tables: std::collections::HashSet<String>,
+}
+
+impl MaintenancePlan {
+    fn needs(&self, op: LockFreeMaintenanceOp) -> bool {
+        op.analyze_only_table()
+            .is_none_or(|table| self.tables.contains(table))
+    }
+}
+
 pub async fn should_run_lock_free_maintenance_op(
     pool: &PgPool,
     op: LockFreeMaintenanceOp,
 ) -> DbResult<bool> {
-    let Some(table_name) = op.analyze_only_table() else {
+    if op.analyze_only_table().is_none() {
         return Ok(true);
-    };
-    let db = orm_db(pool);
-    // arch-guard: allow-raw-sql(PostgreSQL pg_stat_user_tables system catalog freshness check)
-    let stmt = Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"SELECT COALESCE(
-               (
-                   SELECT (last_analyze IS NULL AND last_autoanalyze IS NULL)
-                          OR n_mod_since_analyze >= GREATEST(
-                              1000::BIGINT,
-                              (GREATEST(n_live_tup, 0) / 20)::BIGINT
-                          )
-                     FROM pg_stat_user_tables
-                    WHERE schemaname = 'public'
-                      AND relname = $1
-               ),
-               FALSE
-           ) AS should_run"#,
-        [table_name.into()],
-    );
-    let row = fetch_optional::<MaintenanceNeededRow>(&db, stmt).await?;
-    Ok(row.is_some_and(|r| r.should_run))
+    }
+    Ok(MaintenancePass::open(pool)
+        .await?
+        .plan(&[op])
+        .await?
+        .needs(op))
 }
 
 /// Executes a single lock-free PostgreSQL maintenance statement outside any
@@ -327,6 +377,43 @@ pub async fn run_lock_free_maintenance_op(
     if !should_run_lock_free_maintenance_op(pool, op).await? {
         return Ok(false);
     }
+    if pool.is_closed() {
+        return Err(crate::DbError::InternalError(
+            "Maintenance pool closed".into(),
+        ));
+    }
     execute_lock_free_maintenance(pool, op).await?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maintenance_plan_only_analyzes_stale_tables_and_always_allows_vacuum() {
+        use LockFreeMaintenanceOp::*;
+
+        let mut plan = MaintenancePlan::default();
+        assert!(!plan.needs(AnalyzeMediaEntities));
+        assert!(plan.needs(VacuumAnalyzeActivityLog));
+        assert!(plan.needs(VacuumAnalyzeSessions));
+        assert!(plan.needs(VacuumAnalyzePlaybackActivity));
+        plan.tables.insert("media_entities".into());
+        assert!(plan.needs(AnalyzeMediaEntities));
+        assert!(!plan.needs(AnalyzeMediaVersions));
+    }
+
+    #[tokio::test]
+    async fn cancelled_prune_skips_connection_acquisition() -> DbResult<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused_test")?;
+        pool.close().await;
+        let (stop, rx) = watch::channel(true);
+        let prune = || delete_older_than_batched(&pool, Utc::now(), 100, Some(&rx));
+        assert_eq!(prune().await?, 0);
+        stop.send_replace(false);
+        drop(stop);
+        assert_eq!(prune().await?, 0);
+        Ok(())
+    }
 }

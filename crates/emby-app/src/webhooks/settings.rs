@@ -21,21 +21,20 @@ impl WebhookService {
         actor: Uuid,
         body: &UserNotificationInfo,
     ) -> AppResult<UserNotificationInfo> {
-        let (entry, current) = build_save_entry(self, actor, body).await?;
-        // The queue uses updated_at to retire deliveries after a real edit.
-        // Re-saving the same form must not retire messages already queued.
-        if let Some(row) = current.filter(|row| unchanged(&entry, row)) {
-            self.ensure_published(&row).await?;
-            return row_to_notification_info(&row);
-        }
         let service = Arc::clone(self);
+        let body = body.clone();
         self.jobs
             .run_owned(async move {
-                let before = service.snapshot_generation().await;
-                let saved = notifications::save(&service.db, &entry).await?;
-                service
-                    .publish_change(before, entry.id, Some(&saved))
+                let _owner = service.begin_publication().await?;
+                let (entry, current) = build_save_entry(&service, actor, &body).await?;
+                if let Some(row) = current.filter(|row| unchanged(&entry, row)) {
+                    service.ensure_published(&row).await?;
+                    return row_to_notification_info(&row);
+                }
+                let saved = service
+                    .persist_destination(entry.id, notifications::save(&service.db, &entry))
                     .await?;
+                service.publish_change(entry.id, Some(&saved)).await?;
                 row_to_notification_info(&saved)
             })
             .await
@@ -44,9 +43,11 @@ impl WebhookService {
         let service = Arc::clone(self);
         self.jobs
             .run_owned(async move {
-                let before = service.snapshot_generation().await;
-                notifications::delete(&service.db, id).await?;
-                service.publish_change(before, id, None).await
+                let _owner = service.begin_publication().await?;
+                service
+                    .persist_destination(id, notifications::delete(&service.db, id))
+                    .await?;
+                service.publish_change(id, None).await
             })
             .await
     }
@@ -55,6 +56,11 @@ impl WebhookService {
         actor: Uuid,
         body: &UserNotificationInfo,
     ) -> AppResult<WebhookTestResult> {
+        let Ok(_slot) = self.test_slots.try_acquire() else {
+            return Ok(dispatcher::webhook_test_failure(
+                "Webhook test capacity exhausted".into(),
+            ));
+        };
         let config = build_test_config(self, actor, body).await?;
         Ok(self.send_test(&config).await)
     }

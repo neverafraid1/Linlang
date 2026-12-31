@@ -35,7 +35,7 @@ impl Default for RateLimitSlot {
 pub struct KeyedRateLimiter {
     slots: DashMap<String, Arc<AsyncMutex<RateLimitSlot>>>,
     write_spacing: Duration,
-    device_code_gate: AsyncMutex<Instant>,
+    device_code_gate: DashMap<ScrobbleProvider, Instant>,
     device_code_spacing: Duration,
 }
 
@@ -44,7 +44,7 @@ impl KeyedRateLimiter {
         Self {
             slots: DashMap::new(),
             write_spacing,
-            device_code_gate: AsyncMutex::new(Instant::now()),
+            device_code_gate: DashMap::new(),
             device_code_spacing,
         }
     }
@@ -161,33 +161,98 @@ impl KeyedRateLimiter {
         }
     }
 
-    /// Shared IP-level pacing for `/oauth/device/code` (DuckLog allows 20 burst,
-    /// 1 refill per 5 seconds per IP).
-    pub async fn acquire_device_code_slot(&self) {
-        let target = {
-            let mut next = self.device_code_gate.lock().await;
-            let now = Instant::now();
-            let target = (*next).max(now);
-            *next = target + self.device_code_spacing;
-            target
-        };
+    // Only advance the provider clock at dispatch, with an HTTP permit in hand.
+    // A waiting or dropped caller cannot reserve a future slot.
+    pub(super) fn try_device_code(
+        &self,
+        provider: ScrobbleProvider,
+        deadline: Instant,
+    ) -> Result<Option<Duration>, ScrobbleClientError> {
+        let mut next = self
+            .device_code_gate
+            .entry(provider)
+            .or_insert_with(Instant::now);
         let now = Instant::now();
-        if target > now {
-            tokio::time::sleep(target.saturating_duration_since(now)).await;
+        if *next > now {
+            let retry_after = *next - now;
+            if *next > deadline {
+                return Err(ScrobbleClientError::RateLimited { retry_after });
+            }
+            return Ok(Some(retry_after));
         }
+        *next = now + self.device_code_spacing;
+        Ok(None)
     }
 
-    pub async fn record_device_code_retry_after(&self, retry_after: Duration) {
-        let retry_after = retry_after.max(Duration::from_secs(1));
-        let mut next = self.device_code_gate.lock().await;
-        let until = Instant::now() + retry_after;
-        if until > *next {
-            *next = until;
-        }
+    pub(super) fn record_device_code_retry_after(
+        &self,
+        provider: ScrobbleProvider,
+        retry_after: Duration,
+    ) {
+        let until = Instant::now() + retry_after.max(Duration::from_secs(1));
+        self.device_code_gate
+            .entry(provider)
+            .and_modify(|next| *next = (*next).max(until))
+            .or_insert(until);
     }
 
-    pub fn remove_user_slots(&self, user_id: Uuid) {
-        let needle = user_id.to_string();
-        self.slots.retain(|k, _| !k.contains(&needle));
+    // DashMap excludes new references during retain. Outstanding waiters and
+    // shared remote username cooldowns must outlive a local user's disconnect.
+    pub(super) fn reclaim_idle(&self) {
+        let now = Instant::now();
+        self.slots.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .map_or(true, |s| s.next_write_at > now || s.cooldown_until > now)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn device_waiters_cannot_push_the_provider_clock_forward()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let interval = Duration::from_secs(5);
+        let limiter = KeyedRateLimiter::new(interval, interval);
+        let now = Instant::now();
+        let trakt = ScrobbleProvider::Trakt;
+        assert_eq!(limiter.try_device_code(trakt, now)?, None);
+        for _ in 0..100 {
+            assert_eq!(
+                limiter.try_device_code(trakt, now + interval)?,
+                Some(interval)
+            );
+        }
+        assert_eq!(
+            limiter.try_device_code(ScrobbleProvider::DuckLog, now)?,
+            None
+        );
+        tokio::time::advance(interval).await;
+        assert_eq!(limiter.try_device_code(trakt, now + interval)?, None);
+        limiter.record_device_code_retry_after(trakt, interval * 10);
+        assert!(matches!(
+            limiter.try_device_code(trakt, now + interval * 2),
+            Err(ScrobbleClientError::RateLimited { .. })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reclaim_respects_owners_and_remote_cooldown() {
+        let limiter = KeyedRateLimiter::new(Duration::ZERO, Duration::ZERO);
+        let owner = limiter.slot("active");
+        limiter
+            .record_retry_after("trakt:user:shared", Duration::from_secs(10))
+            .await;
+        limiter.reclaim_idle();
+        assert_eq!(limiter.slots.len(), 2);
+        drop(owner);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        limiter.reclaim_idle();
+        assert!(limiter.slots.is_empty());
     }
 }

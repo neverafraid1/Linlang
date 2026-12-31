@@ -62,6 +62,66 @@ impl ScheduledTaskRow {
     }
 }
 
+/// A selected trigger is part of the occurrence, never part of the run identity.
+/// Keep it alongside the task in the existing transactional settings store so
+/// neither the public trigger array nor the task's execution history changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduledOccurrence {
+    pub due_at: DateTime<Utc>,
+    pub trigger_index: Option<usize>,
+}
+
+impl From<DateTime<Utc>> for ScheduledOccurrence {
+    fn from(due_at: DateTime<Utc>) -> Self {
+        Self {
+            due_at,
+            trigger_index: None,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredOccurrence {
+    due_micros: i64,
+    trigger_index: usize,
+    triggers: Value,
+}
+
+fn occurrence_key(id: &str) -> String {
+    format!("scheduled_task_occurrence:{id}")
+}
+
+async fn save_occurrence(
+    tx: &DbTransaction,
+    id: &str,
+    triggers: &Value,
+    next: Option<ScheduledOccurrence>,
+) -> DbResult<()> {
+    let key = occurrence_key(id);
+    let Some(ScheduledOccurrence {
+        due_at,
+        trigger_index: Some(trigger_index),
+    }) = next
+    else {
+        return super::settings::delete_on(tx.conn(), &key).await;
+    };
+    let stored = StoredOccurrence {
+        due_micros: due_at.timestamp_micros(),
+        trigger_index,
+        triggers: triggers.clone(),
+    };
+    let raw = serde_json::to_string(&stored)
+        .map_err(|error| DbError::InternalError(error.to_string()))?;
+    super::settings::set_tx(tx, &key, &raw).await
+}
+
+pub struct ScheduledClaim {
+    pub run: ClaimedTaskRun,
+    pub occurrence: ScheduledOccurrence,
+    pub triggers: Value,
+}
+
 /// Compute the next run from the stored triggers and execution end time.
 pub type NextRun = fn(&Value, DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String>;
 
@@ -484,14 +544,42 @@ pub async fn set_schedule(
     triggers: Value,
     next_run_at: Option<DateTime<Utc>>,
 ) -> DbResult<bool> {
-    let next_run_at = next_run_at.map(|dt| dt.fixed_offset());
+    let tx = crate::begin_tx(pool).await?;
+    let updated = set_occurrence_tx(&tx, id, triggers, next_run_at.map(Into::into)).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub async fn locked_triggers(tx: &DbTransaction, id: &str) -> DbResult<Option<Value>> {
+    ScheduledTasks::find_by_id(id)
+        .select_only()
+        .column(Column::Triggers)
+        .lock_exclusive()
+        .into_tuple::<Value>()
+        .one(tx.conn())
+        .await
+        .map_err(orm_err)
+}
+
+pub async fn set_occurrence_tx(
+    tx: &DbTransaction,
+    id: &str,
+    triggers: Value,
+    next: Option<ScheduledOccurrence>,
+) -> DbResult<bool> {
     let updated = ScheduledTasks::update_many()
-        .col_expr(Column::Triggers, Expr::val(triggers))
-        .col_expr(Column::NextRunAt, Expr::val(next_run_at))
+        .col_expr(Column::Triggers, Expr::val(triggers.clone()))
+        .col_expr(
+            Column::NextRunAt,
+            Expr::val(next.map(|n| n.due_at.fixed_offset())),
+        )
         .filter(Column::Id.eq(id))
-        .exec(&orm_db(pool))
+        .exec(tx.conn())
         .await
         .map_err(orm_err)?;
+    if updated.rows_affected == 1 {
+        save_occurrence(tx, id, &triggers, next).await?;
+    }
     Ok(updated.rows_affected == 1)
 }
 
@@ -535,11 +623,16 @@ pub async fn replace_matching_schedule_tx(
         .exec(tx.conn())
         .await
         .map_err(orm_err)?;
+    if updated.rows_affected == 1 {
+        save_occurrence(tx, id, replacement, None).await?;
+    }
     Ok(updated.rows_affected == 1)
 }
 
-pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> DbResult<()> {
-    let db = orm_db(pool);
+pub async fn initialize_next_runs_with<T: Into<ScheduledOccurrence>>(
+    pool: &PgPool,
+    initial: fn(&ScheduledTaskRow, DateTime<Utc>) -> Result<Option<T>, String>,
+) -> DbResult<()> {
     for task in list(pool, None).await? {
         if task.state != "Idle" {
             continue;
@@ -549,22 +642,31 @@ pub async fn initialize_next_runs_with(pool: &PgPool, initial: InitialRun) -> Db
         else {
             continue;
         };
-        ScheduledTasks::update_many()
+        let next: ScheduledOccurrence = next_run_at.into();
+        let tx = crate::begin_tx(pool).await?;
+        let updated = ScheduledTasks::update_many()
             .col_expr(
                 Column::NextRunAt,
-                Expr::val(Some(next_run_at.fixed_offset())),
+                Expr::val(Some(next.due_at.fixed_offset())),
             )
-            .filter(Column::Id.eq(task.id))
-            .filter(Column::Triggers.eq(task.triggers))
+            .filter(Column::Id.eq(&task.id))
+            .filter(Column::Triggers.eq(task.triggers.clone()))
             .filter(idle_task())
-            .exec(&db)
+            .exec(tx.conn())
             .await
             .map_err(orm_err)?;
+        if updated.rows_affected == 1 {
+            save_occurrence(&tx, &task.id, &task.triggers, Some(next)).await?;
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
 
-pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbResult<()> {
+pub async fn recover_interrupted_tasks_with<T: Into<ScheduledOccurrence>>(
+    pool: &PgPool,
+    next: fn(&Value, DateTime<Utc>) -> Result<Option<T>, String>,
+) -> DbResult<()> {
     let db = orm_db(pool);
     let interrupted = ScheduledTasks::find()
         .filter(Column::State.is_in(["Running", "Cancelling"]))
@@ -585,10 +687,12 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbR
             "Id": task.id,
             "ErrorMessage": "SERVER_SHUTDOWN: The server restarted before this task completed.",
         });
-        let next_run_at = next(&task.triggers, end_time)
+        let occurrence = next(&task.triggers, end_time)
             .map_err(|message| task.invalid_schedule(message))?
-            .map(|dt| dt.fixed_offset());
-        ScheduledTasks::update_many()
+            .map(Into::into);
+        let next_run_at = occurrence.map(|n: ScheduledOccurrence| n.due_at.fixed_offset());
+        let tx = crate::begin_tx(pool).await?;
+        let updated = ScheduledTasks::update_many()
             .col_expr(Column::State, Expr::val("Idle"))
             .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
             .col_expr(
@@ -597,12 +701,17 @@ pub async fn recover_interrupted_tasks_with(pool: &PgPool, next: NextRun) -> DbR
             )
             .col_expr(Column::LastExecutionResult, Expr::val(Some(result)))
             .col_expr(Column::NextRunAt, Expr::val(next_run_at))
-            .filter(Column::Id.eq(task.id))
+            .filter(Column::Id.eq(&task.id))
+            .filter(Column::Triggers.eq(task.triggers.clone()))
             .filter(Column::StartedAt.eq(started_at.fixed_offset()))
             .filter(Column::State.is_in(["Running", "Cancelling"]))
-            .exec(&db)
+            .exec(tx.conn())
             .await
             .map_err(orm_err)?;
+        if updated.rows_affected == 1 {
+            save_occurrence(&tx, &task.id, &task.triggers, occurrence).await?;
+        }
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -621,6 +730,17 @@ pub async fn claim_due_task_runs_tx(
     tx: &DbTransaction,
     limit: usize,
 ) -> DbResult<Vec<ClaimedTaskRun>> {
+    Ok(claim_scheduled_runs_tx(tx, limit)
+        .await?
+        .into_iter()
+        .map(|claim| claim.run)
+        .collect())
+}
+
+pub async fn claim_scheduled_runs_tx(
+    tx: &DbTransaction,
+    limit: usize,
+) -> DbResult<Vec<ScheduledClaim>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
@@ -657,14 +777,47 @@ pub async fn claim_due_task_runs_tx(
     let update = start_locked_tasks_statement(ids, floors, limit);
     let mut runs = Vec::new();
     for row in conn.query_all_raw(update).await.map_err(orm_err)? {
-        let (id, key, started_at): (String, String, DateTimeWithTimeZone) =
-            row.try_get_many_by_index().map_err(orm_err)?;
+        let (id, key, started_at, due_at, triggers, stored): (
+            String,
+            String,
+            DateTimeWithTimeZone,
+            DateTimeWithTimeZone,
+            Value,
+            Option<String>,
+        ) = row.try_get_many_by_index().map_err(orm_err)?;
         let started_at = started_at.with_timezone(&Utc);
-        advance_claim_floor(id, started_at);
-        runs.push(ClaimedTaskRun { key, started_at });
+        advance_claim_floor(id.clone(), started_at);
+        let due_at = due_at.with_timezone(&Utc);
+        let trigger_index = decode_occurrence(&id, due_at, &triggers, stored.as_deref())?;
+        runs.push(ScheduledClaim {
+            run: ClaimedTaskRun { key, started_at },
+            occurrence: ScheduledOccurrence {
+                due_at,
+                trigger_index,
+            },
+            triggers,
+        });
     }
     drop(guards);
     Ok(runs)
+}
+
+fn decode_occurrence(
+    id: &str,
+    due_at: DateTime<Utc>,
+    triggers: &Value,
+    stored: Option<&str>,
+) -> DbResult<Option<usize>> {
+    let Some(raw) = stored else { return Ok(None) };
+    let invalid = || DbError::InternalError(format!("Invalid scheduled occurrence for {id}"));
+    let saved: StoredOccurrence = serde_json::from_str(raw).map_err(|_| invalid())?;
+    if saved.due_micros != due_at.timestamp_micros()
+        || saved.triggers != *triggers
+        || triggers.get(saved.trigger_index).is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(saved.trigger_index))
 }
 
 fn start_locked_tasks_statement(
@@ -690,9 +843,11 @@ fn start_locked_tasks_statement(
                 SET state = 'Running', current_progress = 0,
                     started_at = {started_at}, next_run_at = NULL
                 FROM due WHERE t.id = due.id
-                RETURNING t.id, t.key, t.started_at, due.due_at
+                RETURNING t.id, t.key, t.started_at, due.due_at, t.triggers
              )
-             SELECT id, key, started_at FROM claimed ORDER BY due_at, id"
+             SELECT c.id, c.key, c.started_at, c.due_at, c.triggers, s.value
+             FROM claimed c LEFT JOIN server_settings s ON s.key = 'scheduled_task_occurrence:' || c.id
+             ORDER BY c.due_at, c.id"
         ),
         [ids.into(), floors.into(), limit.into()],
     )
@@ -773,12 +928,12 @@ pub enum TaskFinish<'a> {
 
 /// A retry after a lost commit acknowledgement may encounter a newer run.
 /// Always verify the claimed identity under the same lock as the terminal write.
-pub async fn finish_run(
+pub async fn finish_run<T: Into<ScheduledOccurrence>>(
     pool: &PgPool,
     run: &ClaimedTaskRun,
     action: TaskFinish<'_>,
     lock_mode: RowLockMode,
-    next: NextRun,
+    next: fn(&Value, DateTime<Utc>) -> Result<Option<T>, String>,
 ) -> DbResult<Option<TaskCompletion>> {
     finish(
         pool,
@@ -792,23 +947,23 @@ pub async fn finish_run(
 }
 
 /// Finish whichever run is current. A worker with a claim must use finish_run.
-pub async fn finish_task(
+pub async fn finish_task<T: Into<ScheduledOccurrence>>(
     pool: &PgPool,
     key: &str,
     action: TaskFinish<'_>,
-    next: NextRun,
+    next: fn(&Value, DateTime<Utc>) -> Result<Option<T>, String>,
 ) -> DbResult<Option<TaskCompletion>> {
     finish(pool, key, None, action, RowLockMode::Wait, next).await
 }
 
 /// Compute the next run while holding the task row lock. The callback must be pure.
-async fn finish(
+async fn finish<T: Into<ScheduledOccurrence>>(
     pool: &PgPool,
     key: &str,
     expected_started_at: Option<DateTime<Utc>>,
     action: TaskFinish<'_>,
     lock_mode: RowLockMode,
-    next: NextRun,
+    next: fn(&Value, DateTime<Utc>) -> Result<Option<T>, String>,
 ) -> DbResult<Option<TaskCompletion>> {
     let tx = crate::begin_tx(pool).await?;
     let select = ScheduledTasks::find().filter(Column::Key.eq(key));
@@ -865,9 +1020,11 @@ async fn finish(
     if let Some(error_message) = effective_error.as_deref() {
         result["ErrorMessage"] = json!(error_message);
     }
-    let next_run_at = next(&task.triggers, end_time)
+    let occurrence = next(&task.triggers, end_time)
         .map_err(|message| task.invalid_schedule(message))?
-        .map(|dt| dt.fixed_offset());
+        .map(Into::into);
+    let next_run_at = occurrence.map(|n: ScheduledOccurrence| n.due_at.fixed_offset());
+    save_occurrence(&tx, &task.id, &task.triggers, occurrence).await?;
     ScheduledTasks::update_many()
         .col_expr(Column::State, Expr::val("Idle"))
         .col_expr(Column::CurrentProgress, Expr::val(Option::<f32>::None))
@@ -921,6 +1078,27 @@ mod tests {
         assert_eq!(min_started_at(id)?, future + Duration::microseconds(1));
         assert!(min_started_at(other)? < future);
         assert!(!lock_unpoisoned(&CLAIM_FLOORS).contains_key(other));
+        Ok(())
+    }
+
+    #[test]
+    fn selected_occurrence_is_tied_to_the_stored_schedule_and_timestamp() -> TestResult {
+        let due = Utc::now();
+        let schedule = json!([{}, {}]);
+        let raw = serde_json::to_string(&StoredOccurrence {
+            due_micros: due.timestamp_micros(),
+            trigger_index: 1,
+            triggers: schedule.clone(),
+        })?;
+        assert_eq!(
+            decode_occurrence("id", truncate_to_micros(due), &schedule, Some(&raw))?,
+            Some(1)
+        );
+        assert!(decode_occurrence("id", due, &json!([{}]), Some(&raw)).is_err());
+        assert!(
+            decode_occurrence("id", due + Duration::seconds(1), &schedule, Some(&raw)).is_err()
+        );
+        assert!(decode_occurrence("id", due, &schedule, Some("bad")).is_err());
         Ok(())
     }
 

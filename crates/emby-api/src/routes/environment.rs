@@ -188,7 +188,26 @@ async fn list_directory_entries(
     include_files: bool,
     include_dirs: bool,
 ) -> ApiResult<Response> {
-    let mut dir = match tokio::fs::read_dir(path).await {
+    static LISTINGS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = LISTINGS
+        .try_acquire()
+        .map_err(|_| ApiError::ServiceUnavailable("Directory listing capacity reached".into()))?;
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        read_directory_entries(&path, include_files, include_dirs)
+    })
+    .await
+    .map_err(|error| ApiError::InternalError(format!("Directory listing failed: {error}")))?
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-directory-listing)
+fn read_directory_entries(
+    path: &str,
+    include_files: bool,
+    include_dirs: bool,
+) -> ApiResult<Response> {
+    let dir = match std::fs::read_dir(path) {
         Ok(directory) => directory,
         Err(error) if is_missing(&error) => return Ok(directory_not_found_response(path)),
         Err(error) => return Err(path_error(path, error)),
@@ -197,21 +216,16 @@ async fn list_directory_entries(
         return Ok(json_text_response("[]"));
     }
     let mut entries = Vec::new();
-    while let Some(entry) = dir
-        .next_entry()
-        .await
-        .map_err(|error| path_error(path, error))?
-    {
+    for entry in dir {
+        let entry = entry.map_err(|error| path_error(path, error))?;
         let Ok(name) = entry.file_name().into_string() else {
             // A lossy path can point at another, unrelated filename.
             continue;
         };
         // Ordinary directory entries already carry their type. Only links
         // require a target lookup, including links to media mounts.
-        let kind = match entry.file_type().await {
-            Ok(kind) if kind.is_symlink() => tokio::fs::metadata(entry.path())
-                .await
-                .map(|m| m.file_type()),
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => std::fs::metadata(entry.path()).map(|m| m.file_type()),
             other => other,
         };
         let kind: std::fs::FileType = match kind {

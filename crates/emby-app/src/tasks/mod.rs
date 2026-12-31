@@ -65,8 +65,8 @@ pub(crate) async fn list_scheduled_tasks(
 
 pub async fn initialize_scheduled_tasks(pool: &emby_db::PgPool) -> crate::error::AppResult<()> {
     catalog::ensure_builtin_tasks(pool).await?;
-    emby_db::repo::tasks::recover_interrupted_tasks_with(pool, triggers::next_run_after).await?;
-    emby_db::repo::tasks::initialize_next_runs_with(pool, triggers::initial_run)
+    emby_db::repo::tasks::recover_interrupted_tasks_with(pool, triggers::next_occurrence).await?;
+    emby_db::repo::tasks::initialize_next_runs_with(pool, triggers::initial_occurrence)
         .await
         .map_err(Into::into)
 }
@@ -80,7 +80,7 @@ pub async fn finish_by_key(
         pool,
         key,
         emby_db::repo::tasks::TaskFinish::WorkerExit(error),
-        triggers::next_run_after,
+        triggers::next_occurrence,
     )
     .await
     .map_err(Into::into)

@@ -400,6 +400,38 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
     assert_eq!(after.updated_at, before.updated_at);
     assert_eq!(after.custom_headers, before.custom_headers);
 
+    // Each new service starts with no published configuration. A mutation
+    // on an unrelated endpoint must restore the saved deletion subscriber.
+    let cold_service = || {
+        let (fs, _fs_rx) = tokio::sync::mpsc::channel(1);
+        let (webhook, _webhook_rx) = tokio::sync::mpsc::channel(1);
+        let (factory, _, _) =
+            emby_app::runtime::ServiceFactory::new(pool.clone(), (*app.state.config).clone(), fs);
+        let factory = factory.with_webhook_sender(webhook);
+        let events = factory.library_events();
+        assert!(!events.has_deleted_webhook_subscribers());
+        (Arc::new(factory.webhooks()), events)
+    };
+    let mut other = form.clone();
+    other.id = None;
+    other.event_ids = vec!["playback.start".into()];
+    for (name, enabled) in [("create", true), ("edit", true), ("disable", false)] {
+        other.friendly_name = name.into();
+        other.enabled = enabled;
+        let (service, events) = cold_service();
+        let Ok(saved) = service.save(admin_id, &other).await else {
+            panic!("cold save failed")
+        };
+        assert!(events.has_deleted_webhook_subscribers());
+        other = saved;
+    }
+    let (service, events) = cold_service();
+    let Some(id) = other.id.as_deref().and_then(|id| Uuid::parse_str(id).ok()) else {
+        panic!("missing test endpoint ID")
+    };
+    assert!(service.delete(id).await.is_ok());
+    assert!(events.has_deleted_webhook_subscribers());
+
     // 6. /Linlang/Webhooks/Test against saved Id reuses persisted secret header and sends raw JSON.
     let admin_test_resp = app
         .post("/Linlang/Webhooks/Test")
@@ -440,6 +472,14 @@ async fn test_webhooks_emby_rest_contract_and_permissions() {
     assert_eq!(del_resp.status(), 200);
     let deliveries: Vec<Value> = del_resp.json().await.unwrap();
     assert!(deliveries.len() >= 2);
+    let log = Value::Array(deliveries.clone()).to_string();
+    for secret in ["supersecret", "persisted-secret", "top-secret-header"] {
+        assert!(
+            !log.contains(secret),
+            "delivery records must omit credentials"
+        );
+    }
+    assert_eq!(deliveries[0]["StatusCode"], 200);
     let host_str = deliveries[0]["TargetHost"].as_str().unwrap();
     assert!(
         !host_str.contains("supersecret"),

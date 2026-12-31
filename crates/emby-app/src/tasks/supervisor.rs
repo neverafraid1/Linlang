@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use super::TaskContext;
 use crate::error::AppError;
-use emby_core::jobs::CancelReason;
+use emby_core::jobs::{CancelReason, JobCancelHandle};
 use emby_core::webhook::{TaskWebhookKind, WebhookEvent};
 use emby_db::repo::tasks::RowLockMode;
 use tokio::sync::{mpsc, watch};
@@ -59,7 +59,13 @@ impl TaskSupervisor {
                     .clone()
                     .run(service.context().clone(), key.clone());
                 tokio::spawn(async move {
-                    let outcome = run_scheduled_worker(&key, worker, &claim.cancel_rx).await;
+                    let worker = run_scheduled_worker(&key, worker, &claim.cancel_rx);
+                    let outcome = enforce_runtime(
+                        worker,
+                        claim.run_cancel.runtime_budget,
+                        claim.registration.handle(),
+                    )
+                    .await;
                     finish_scheduled_task(&service, claim, outcome, None, RowLockMode::Wait).await;
                 });
             }
@@ -99,6 +105,29 @@ pub(super) fn emit_task_completion_webhook(state: &TaskContext, completion: Task
         task_key: completion.key,
         error_message: completion.error_message,
     });
+}
+
+// Pin the owner across the deadline. Only signal the exact registration,
+// then await the worker and its cleanup before starting terminal settlement.
+pub(super) async fn enforce_runtime<T>(
+    worker: impl std::future::Future<Output = T>,
+    budget: Option<Duration>,
+    handle: JobCancelHandle,
+) -> T {
+    let Some(budget) = budget else {
+        return worker.await;
+    };
+    tokio::pin!(worker);
+    tokio::select! {
+        biased;
+        result = &mut worker => return result,
+        _ = deadline_after(budget) => {
+            if handle.cancel(CancelReason::UserRequested) {
+                warn!(?budget,"Scheduled task reached MaxRuntimeTicks");
+            }
+        }
+    }
+    worker.await
 }
 
 pub(super) async fn run_scheduled_worker<F>(
@@ -200,7 +229,7 @@ async fn finish_scheduled_task(
                 emit_task_completion_webhook(service.context(), completion);
             }
             // A retry can observe an idle row after an earlier commit lost its acknowledgement.
-            service.notify();
+            service.settlements().notify_one();
             drop(claim);
         }
         Err(error) if error.is_retryable_db_error() => {

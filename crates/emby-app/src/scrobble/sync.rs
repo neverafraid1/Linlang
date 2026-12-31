@@ -13,8 +13,10 @@
 //!   on Push Diff reads.
 
 use super::ScrobbleContext;
+use super::client::{RemoteWatchedEpisode, RemoteWatchedMovie};
 use chrono::{DateTime, Utc};
 use emby_core::concurrency::InflightGuard;
+use emby_core::concurrency::lock_unpoisoned;
 use emby_db::DbResult;
 use emby_db::models::UserScrobbleAccountRow;
 use emby_db::repo::scrobble::{
@@ -26,8 +28,10 @@ pub use emby_dto::admin::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -37,8 +41,8 @@ use super::provider::{ExternalMediaIds, ScrobbleProvider};
 use super::state::ScrobbleState;
 use crate::access::UserAccessContext;
 use crate::scrobble::client::{
-    ConditionalFetch, LastActivitiesSnapshot, RemotePlaybackItem, ScrobbleClientError,
-    ScrobbleRequestContext, WatchedSnapshot, is_cancelled, load_enabled_account,
+    ConditionalFetch, LastActivitiesSnapshot, ScrobbleClientError, ScrobbleRequestContext,
+    WatchedSnapshot, is_cancelled, load_enabled_account,
 };
 
 const SYNC_RATE_WAIT_BUDGET: Duration = Duration::from_secs(60);
@@ -71,6 +75,7 @@ fn sync_request<'a>(
         provider,
         expected_binding_version: account.binding_version,
         rate_wait_budget: SYNC_RATE_WAIT_BUDGET,
+        delivery_stop: None,
     }
 }
 
@@ -101,6 +106,112 @@ async fn sync_access(
     Ok(access)
 }
 
+fn should_diagnose(error: &ScrobbleClientError) -> bool {
+    !matches!(
+        error,
+        ScrobbleClientError::ReauthRequired(_)
+            | ScrobbleClientError::StaleBinding
+            | ScrobbleClientError::AccountDisconnected
+            | ScrobbleClientError::Cancelled
+    )
+}
+
+struct ImportCursors {
+    activities: Value,
+    etags: Value,
+}
+
+async fn finalize_sync<T>(
+    ctx: ScrobbleRequestContext<'_>,
+    action: &str,
+    partial: Option<ImportCursors>,
+    outcome: Result<T, ScrobbleClientError>,
+) -> Result<T, ScrobbleClientError> {
+    if let Err(error) = &outcome
+        && should_diagnose(error)
+    {
+        let message = emby_core::redaction::redact_log_text(&error.to_string()).into_owned();
+        // A partial import commits only completed categories in the same
+        // guarded write as its diagnostic. Exports never change cursors on error.
+        let saved = if let Some(cursors) = partial {
+            emby_db::repo::scrobble::update_sync_state(
+                &ctx.state.db,
+                ctx.user_id,
+                ctx.provider.as_str(),
+                ctx.expected_binding_version,
+                &cursors.activities,
+                &cursors.etags,
+                Utc::now(),
+                Some(&message),
+            )
+            .await
+        } else {
+            emby_db::repo::scrobble::record_error(
+                &ctx.state.db,
+                ctx.user_id,
+                ctx.provider.as_str(),
+                ctx.expected_binding_version,
+                Some(&message),
+            )
+            .await
+        };
+        match saved {
+            Ok(()) => ctx
+                .scrobble
+                .push_log(ctx.user_id, ctx.provider, action, false, message),
+            Err(BindingWriteError::StaleBinding) => {
+                debug!("Scrobble binding changed before diagnostic publication")
+            }
+            Err(BindingWriteError::Database(cause)) => {
+                warn!(%cause, action, "Cannot persist scrobble failure")
+            }
+        }
+    }
+    outcome
+}
+
+#[derive(Default)]
+struct LocalCatalog {
+    movies: Option<Vec<SyncableMovieRow>>,
+    episodes: Option<Vec<SyncableEpisodeRow>>,
+}
+
+impl LocalCatalog {
+    async fn load(
+        &mut self,
+        ctx: ScrobbleRequestContext<'_>,
+        access: &UserAccessContext,
+        movies: bool,
+        episodes: bool,
+    ) -> Result<(), ScrobbleClientError> {
+        if movies && self.movies.is_none() {
+            self.movies = Some(
+                emby_db::repo::scrobble::list_syncable_movies(
+                    &ctx.state.db,
+                    ctx.user_id,
+                    &access.visible_library_ids,
+                    access.visibility_policy(),
+                    SyncScope::All,
+                )
+                .await?,
+            );
+        }
+        if episodes && self.episodes.is_none() {
+            self.episodes = Some(
+                emby_db::repo::scrobble::list_syncable_episodes(
+                    &ctx.state.db,
+                    ctx.user_id,
+                    &access.visible_library_ids,
+                    access.visibility_policy(),
+                    SyncScope::All,
+                )
+                .await?,
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Imports watched states and resume progress for one `(user_id, provider)`.
 pub async fn import_user(
     app_state: &ScrobbleContext,
@@ -108,11 +219,30 @@ pub async fn import_user(
     user_id: Uuid,
     provider: ScrobbleProvider,
     force_full: bool,
-    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<ImportSyncReport, ScrobbleClientError> {
     let _inflight = claim_sync(scrobble_state, user_id, provider)?;
     let account = load_enabled_account(app_state, user_id, provider).await?;
     let ctx = sync_request(app_state, scrobble_state, provider, &account);
+    let mut partial = None;
+    let result = import_bound(ctx, &account, force_full, cancel_rx, &mut partial).await;
+    finalize_sync(ctx, "sync.import", partial, result).await
+}
+
+async fn import_bound(
+    ctx: ScrobbleRequestContext<'_>,
+    account: &UserScrobbleAccountRow,
+    force_full: bool,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    partial: &mut Option<ImportCursors>,
+) -> Result<ImportSyncReport, ScrobbleClientError> {
+    let ScrobbleRequestContext {
+        state: app_state,
+        scrobble: scrobble_state,
+        user_id,
+        provider,
+        ..
+    } = ctx;
     let binding_version = account.binding_version;
 
     if !account.import_watched_enabled && !account.import_playback_progress {
@@ -126,7 +256,7 @@ pub async fn import_user(
         return Err(ScrobbleClientError::Cancelled);
     }
 
-    let access = sync_access(ctx, &account).await?;
+    let access = sync_access(ctx, account).await?;
     if access.visible_library_ids.is_empty() {
         return Ok(ImportSyncReport {
             skipped_unchanged: true,
@@ -209,32 +339,19 @@ pub async fn import_user(
         });
     }
 
-    let local_movies = if movies_watched_changed || movies_paused_changed {
-        emby_db::repo::scrobble::list_syncable_movies(
-            &app_state.db,
-            user_id,
-            &access.visible_library_ids,
-            access.visibility_policy(),
-            SyncScope::All,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-
-    let local_episodes = if episodes_watched_changed || episodes_paused_changed {
-        emby_db::repo::scrobble::list_syncable_episodes(
-            &app_state.db,
-            user_id,
-            &access.visible_library_ids,
-            access.visibility_policy(),
-            SyncScope::All,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
-
+    // Reverse unmarks compare this pre-fetch observation against the locked
+    // row. A rewatch during either remote fetch must remain visible.
+    let mut catalog = LocalCatalog::default();
+    if !account.skip_unwatched_import {
+        catalog
+            .load(
+                ctx,
+                &access,
+                movies_watched_changed,
+                episodes_watched_changed,
+            )
+            .await?;
+    }
     let mut run = ImportRun {
         ctx,
         skip_unwatched_import: account.skip_unwatched_import,
@@ -249,8 +366,8 @@ pub async fn import_user(
     };
     let outcome = async {
         run.import_watched(
-            &local_movies,
-            &local_episodes,
+            &mut catalog,
+            &access,
             movies_watched_changed,
             episodes_watched_changed,
             remote_activities.as_ref(),
@@ -264,7 +381,8 @@ pub async fn import_user(
                     .as_ref()
                     .and_then(|a| a.movies_paused_at.as_deref()),
                 cancel_rx.as_deref_mut(),
-                |items, watched| match_resume_movies(&local_movies, items, watched),
+                &mut catalog,
+                &access,
             )
             .await?;
         }
@@ -275,7 +393,8 @@ pub async fn import_user(
                     .as_ref()
                     .and_then(|a| a.episodes_paused_at.as_deref()),
                 cancel_rx,
-                |items, watched| match_resume_episodes(&local_episodes, items, watched),
+                &mut catalog,
+                &access,
             )
             .await?;
         }
@@ -300,14 +419,15 @@ pub async fn import_user(
             .await;
     }
 
-    let error = match outcome {
-        Err(err @ ScrobbleClientError::ReauthRequired(_))
-        | Err(err @ ScrobbleClientError::StaleBinding)
-        | Err(err @ ScrobbleClientError::AccountDisconnected) => return Err(err),
-        Err(err) => Some(err),
-        Ok(()) => None,
-    };
-    let message = error.as_ref().map(ToString::to_string);
+    if let Err(error) = outcome {
+        if should_diagnose(&error) {
+            *partial = Some(ImportCursors {
+                activities: json!(next_activities),
+                etags: Value::Object(next_etags),
+            });
+        }
+        return Err(error);
+    }
     emby_db::repo::scrobble::update_sync_state(
         &app_state.db,
         user_id,
@@ -316,14 +436,9 @@ pub async fn import_user(
         &json!(next_activities),
         &Value::Object(next_etags),
         Utc::now(),
-        message.as_deref(),
+        None,
     )
     .await?;
-    if let Some((err, message)) = error.zip(message) {
-        scrobble_state.push_log(user_id, provider, "sync.import", false, message);
-        return Err(err);
-    }
-
     let summary = if report.skipped_unchanged {
         "远端内容无变化（304 Not Modified）".into()
     } else {
@@ -365,8 +480,8 @@ struct PendingWatched<'a> {
 impl ImportRun<'_> {
     async fn import_watched(
         &mut self,
-        local_movies: &[SyncableMovieRow],
-        local_episodes: &[SyncableEpisodeRow],
+        catalog: &mut LocalCatalog,
+        access: &UserAccessContext,
         movies_watched_changed: bool,
         episodes_watched_changed: bool,
         remote_activities: Option<&LastActivitiesSnapshot>,
@@ -380,6 +495,10 @@ impl ImportRun<'_> {
                 .client
                 .get_watched_movies(ctx, self.saved_etags, cancel_rx.as_deref_mut())
                 .await?;
+            if matches!(&fetched, ConditionalFetch::Data {items,..} if !items.records.is_empty()) {
+                catalog.load(ctx, access, true, false).await?;
+            }
+            let local_movies = catalog.movies.as_deref().unwrap_or_default();
             let cursor = WatchedCursor {
                 section: "movies",
                 prefix: "/sync/watched/movies?",
@@ -401,6 +520,10 @@ impl ImportRun<'_> {
                 .client
                 .get_watched_shows(ctx, self.saved_etags, cancel_rx.as_deref_mut())
                 .await?;
+            if matches!(&fetched, ConditionalFetch::Data {items,..} if !items.records.is_empty()) {
+                catalog.load(ctx, access, false, true).await?;
+            }
+            let local_episodes = catalog.episodes.as_deref().unwrap_or_default();
             let cursor = WatchedCursor {
                 section: "episodes",
                 prefix: "/sync/watched/shows?",
@@ -492,10 +615,8 @@ impl ImportRun<'_> {
         category: &str,
         remote_ts: Option<&str>,
         mut cancel_rx: Option<&mut watch::Receiver<bool>>,
-        match_items: impl FnOnce(
-            &[RemotePlaybackItem],
-            &HashMap<i64, DateTime<Utc>>,
-        ) -> Vec<RemoteResumeUpdate>,
+        catalog: &mut LocalCatalog,
+        access: &UserAccessContext,
     ) -> Result<(), ScrobbleClientError> {
         let ctx = self.ctx;
         let fetched = ctx
@@ -508,7 +629,26 @@ impl ImportRun<'_> {
         }
         if let ConditionalFetch::Data { items, etags } = fetched {
             self.report.skipped_unchanged = false;
-            let updates = match_items(&items, &self.watched_at_by_content_id);
+            let movies = category == "movies";
+            if !items.is_empty() {
+                catalog.load(ctx, access, movies, !movies).await?;
+            }
+            if is_cancelled(cancel_rx.as_deref()) {
+                return Err(ScrobbleClientError::Cancelled);
+            }
+            let updates = if movies {
+                match_resume_movies(
+                    catalog.movies.as_deref().unwrap_or_default(),
+                    &items,
+                    &self.watched_at_by_content_id,
+                )
+            } else {
+                match_resume_episodes(
+                    catalog.episodes.as_deref().unwrap_or_default(),
+                    &items,
+                    &self.watched_at_by_content_id,
+                )
+            };
             self.report.progress_updated += apply_batch(ctx, RemoteBatch::Resume(&updates)).await?;
             let prefix = format!("/sync/playback/{category}?");
             replace_etags_for_prefix(&mut self.next_etags, &prefix, etags);
@@ -525,14 +665,33 @@ pub async fn export_user(
     scrobble_state: &ScrobbleState,
     user_id: Uuid,
     provider: ScrobbleProvider,
-    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+    cancel_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<ExportSyncReport, ScrobbleClientError> {
     let _inflight = claim_sync(scrobble_state, user_id, provider)?;
     let account = load_enabled_account(app_state, user_id, provider).await?;
     let ctx = sync_request(app_state, scrobble_state, provider, &account);
+    let result = export_bound(ctx, &account, cancel_rx).await;
+    finalize_sync(ctx, "sync.export", None, result).await
+}
+
+async fn export_bound(
+    ctx: ScrobbleRequestContext<'_>,
+    account: &UserScrobbleAccountRow,
+    mut cancel_rx: Option<&mut watch::Receiver<bool>>,
+) -> Result<ExportSyncReport, ScrobbleClientError> {
+    let ScrobbleRequestContext {
+        state: app_state,
+        scrobble: scrobble_state,
+        user_id,
+        provider,
+        ..
+    } = ctx;
     let binding_version = account.binding_version;
 
-    let access = sync_access(ctx, &account).await?;
+    if is_cancelled(cancel_rx.as_deref()) {
+        return Err(ScrobbleClientError::Cancelled);
+    }
+    let access = sync_access(ctx, account).await?;
     if access.visible_library_ids.is_empty() {
         return Ok(ExportSyncReport::default());
     }
@@ -561,19 +720,27 @@ pub async fn export_user(
 
     // Fetch complete remote watched snapshots WITHOUT ETag so Diff is always
     // computed against full authoritative remote state.
-    let remote_movies = unwrap_full_snapshot(
-        scrobble_state
-            .client
-            .get_watched_movies(ctx, None, cancel_rx.as_deref_mut())
-            .await?,
-    )?;
+    let remote_movies = if local_movies.iter().any(|movie| movie.played) {
+        unwrap_full_snapshot(
+            scrobble_state
+                .client
+                .get_watched_movies(ctx, None, cancel_rx.as_deref_mut())
+                .await?,
+        )?
+    } else {
+        Vec::new()
+    };
 
-    let remote_episodes = unwrap_full_snapshot(
-        scrobble_state
-            .client
-            .get_watched_shows(ctx, None, cancel_rx.as_deref_mut())
-            .await?,
-    )?;
+    let remote_episodes = if !local_episodes.is_empty() {
+        unwrap_full_snapshot(
+            scrobble_state
+                .client
+                .get_watched_shows(ctx, None, cancel_rx.as_deref_mut())
+                .await?,
+        )?
+    } else {
+        Vec::new()
+    };
 
     let missing_movies = missing_movie_history(&local_movies, remote_movies);
     let missing_episodes = missing_episode_history(&local_episodes, remote_episodes);
@@ -604,14 +771,22 @@ pub async fn export_user(
             access.visibility_policy(),
         )
         .await?;
-        let remote_col_movies = scrobble_state
-            .client
-            .get_collection_movies(ctx, cancel_rx.as_deref_mut())
-            .await?;
-        let remote_col_shows = scrobble_state
-            .client
-            .get_collection_shows(ctx, cancel_rx.as_deref_mut())
-            .await?;
+        let remote_col_movies = if !local_movies.is_empty() {
+            scrobble_state
+                .client
+                .get_collection_movies(ctx, cancel_rx.as_deref_mut())
+                .await?
+        } else {
+            Vec::new()
+        };
+        let remote_col_shows = if !local_series.is_empty() {
+            scrobble_state
+                .client
+                .get_collection_shows(ctx, cancel_rx.as_deref_mut())
+                .await?
+        } else {
+            Vec::new()
+        };
 
         let missing_candidates = select_missing_collection_movies(&local_movies, remote_col_movies);
         let missing_version_ids: Vec<i64> = missing_candidates
@@ -655,6 +830,9 @@ pub async fn export_user(
         }
     }
 
+    if is_cancelled(cancel_rx.as_deref()) {
+        return Err(ScrobbleClientError::Cancelled);
+    }
     emby_db::repo::scrobble::update_sync_state(
         &app_state.db,
         user_id,
@@ -700,25 +878,172 @@ impl LibraryAccount {
     }
 }
 
+// The dispatcher serializes scan batches. Coalesce events received during
+// an outstanding fetch only. A later event always makes a fresh unconditional
+// request. Cache raw remote facts only, never local access or match results.
+struct ScanSnapshot<T> {
+    finished: Instant,
+    records: Arc<[T]>,
+}
+
+pub(super) struct ScanSnapshots<T>(Mutex<HashMap<LibraryAccount, ScanSnapshot<T>>>);
+
+impl<T> Default for ScanSnapshots<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> ScanSnapshots<T> {
+    const TTL: Duration = Duration::from_secs(30);
+    fn lookup(&self, binding: LibraryAccount, received: Option<Instant>) -> Option<Arc<[T]>> {
+        let received = received?;
+        let cache = lock_unpoisoned(&self.0);
+        let saved = cache.get(&binding)?;
+        (saved.finished >= received && saved.finished.elapsed() < Self::TTL)
+            .then(|| saved.records.clone())
+    }
+
+    fn publish(&self, binding: LibraryAccount, snapshot: WatchedSnapshot<T>, eligible: bool) {
+        let mut cache = lock_unpoisoned(&self.0);
+        cache.remove(&binding);
+        if !eligible
+            || !snapshot.complete
+            || snapshot.records.is_empty()
+            || snapshot.records.len() > 4096
+        {
+            return;
+        }
+        cache.retain(|_, v| v.finished.elapsed() < Self::TTL);
+        if cache.len() >= 4
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.finished)
+                .map(|(key, _)| *key)
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(
+            binding,
+            ScanSnapshot {
+                finished: Instant::now(),
+                records: snapshot.records.into(),
+            },
+        );
+    }
+
+    async fn match_fresh(
+        &self,
+        binding: LibraryAccount,
+        received: Option<Instant>,
+        needed: usize,
+        fetch: impl Future<Output = Result<ConditionalFetch<WatchedSnapshot<T>>, ScrobbleClientError>>,
+        match_rows: impl Fn(&[T]) -> WatchedChanges,
+        bounded: impl Fn(&T) -> bool,
+    ) -> Result<WatchedChanges, ScrobbleClientError> {
+        if let Some(records) = self.lookup(binding, received) {
+            let matched = match_rows(&records);
+            if matched.watched.len() == needed {
+                return Ok(matched);
+            }
+        }
+        let ConditionalFetch::Data { items, .. } = fetch.await? else {
+            return Err(ScrobbleClientError::IncompleteSnapshot(
+                "Unconditional backfill returned 304".into(),
+            ));
+        };
+        let matched = match_rows(&items.records);
+        let eligible = received.is_some() && items.records.iter().all(bounded);
+        self.publish(binding, items, eligible);
+        Ok(matched)
+    }
+}
+
+fn bounded_remote_id(ids: &ExternalMediaIds) -> bool {
+    ids.imdb.as_ref().is_none_or(|v| v.capacity() <= 128)
+}
+
+#[derive(Default)]
+pub(super) struct LibrarySnapshots {
+    movies: ScanSnapshots<RemoteWatchedMovie>,
+    episodes: ScanSnapshots<RemoteWatchedEpisode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Category {
+    Movie,
+    Episode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingItem {
+    // Unresolved events can refer to a sibling of the primary version.
+    target: Option<(Category, i64)>,
+    watched: bool,
+    resume: bool,
+    watched_at: Option<DateTime<Utc>>,
+}
+
+impl PendingItem {
+    const FRESH: Self = Self {
+        target: None,
+        watched: true,
+        resume: true,
+        watched_at: None,
+    };
+
+    fn merge(&mut self, other: Self) {
+        if self.target != other.target {
+            *self = Self::FRESH;
+            return;
+        }
+        self.watched |= other.watched;
+        self.resume |= other.resume;
+        self.watched_at = self.watched_at.max(other.watched_at);
+    }
+}
+
+type PendingItems = HashMap<i64, PendingItem>;
+
 /// Fresh events apply to all eligible accounts. Retries never widen their
 /// scope, even if another account is enabled before the next debounce.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LibrarySyncBatch {
+    latest_event: Option<Instant>,
     all: HashSet<i64>,
-    scoped: HashMap<LibraryAccount, HashSet<i64>>,
+    libraries: HashMap<i64, i64>,
+    scoped: HashMap<LibraryAccount, PendingItems>,
     len: usize,
 }
 
 impl From<Vec<i64>> for LibrarySyncBatch {
     fn from(ids: Vec<i64>) -> Self {
         let mut batch = Self::default();
-        batch.add(None, ids);
+        batch.add_fresh(ids);
         batch
     }
 }
 
 impl LibrarySyncBatch {
-    // Count every queued (scope, version) against one shared memory budget.
+    pub(super) fn in_library(library: i64, ids: Vec<i64>) -> Self {
+        let mut batch = Self::from(ids);
+        batch.latest_event = Some(Instant::now());
+        batch.libraries = batch.all.iter().map(|&id| (id, library)).collect();
+        batch
+    }
+
+    fn retry(&mut self, account: LibraryAccount, pending: PendingItems, source: &Self) {
+        for (id, work) in pending {
+            if !self.add_scoped(account, id, work) {
+                break;
+            }
+            if let Some(&library) = source.libraries.get(&id) {
+                self.libraries.insert(id, library);
+            }
+        }
+    }
+
+    // One slot per binding/version, including its two independent operations.
     const LIMIT: usize = 50_000;
 
     pub fn is_empty(&self) -> bool {
@@ -729,20 +1054,33 @@ impl LibrarySyncBatch {
         self.len == Self::LIMIT
     }
 
-    fn add(&mut self, account: Option<LibraryAccount>, ids: impl IntoIterator<Item = i64>) {
+    fn add_fresh(&mut self, ids: impl IntoIterator<Item = i64>) {
         for id in ids {
             if self.is_full() {
                 warn!("Scrobble library sync queue full, dropping excess items");
                 break;
             }
-            let target = match account {
-                None => &mut self.all,
-                Some(key) => self.scoped.entry(key).or_default(),
-            };
-            if target.insert(id) {
+            if self.all.insert(id) {
                 self.len += 1;
             }
         }
+    }
+
+    fn add_scoped(&mut self, account: LibraryAccount, id: i64, work: PendingItem) -> bool {
+        if let Some(existing) = self
+            .scoped
+            .get_mut(&account)
+            .and_then(|items| items.get_mut(&id))
+        {
+            existing.merge(work);
+        } else if self.is_full() {
+            warn!("Scrobble library sync queue full, dropping excess items");
+            return false;
+        } else {
+            self.scoped.entry(account).or_default().insert(id, work);
+            self.len += 1;
+        }
+        true
     }
 
     pub(super) fn merge(&mut self, batch: Self) {
@@ -750,17 +1088,40 @@ impl LibrarySyncBatch {
             *self = batch;
             return;
         }
-        self.add(None, batch.all);
-        for (account, ids) in batch.scoped {
-            self.add(Some(account), ids);
+        self.latest_event = self.latest_event.max(batch.latest_event);
+        for (id, lib) in batch.libraries {
+            if self.is_full() {
+                break;
+            }
+            self.libraries.insert(id, lib);
+        }
+        self.add_fresh(batch.all);
+        for (account, items) in batch.scoped {
+            for (id, work) in items {
+                if !self.add_scoped(account, id, work) {
+                    break;
+                }
+            }
+        }
+        if self.is_full() {
+            let retained: HashSet<_> = self
+                .all
+                .iter()
+                .chain(self.scoped.values().flat_map(HashMap::keys))
+                .copied()
+                .collect();
+            self.libraries.retain(|id, _| retained.contains(id));
         }
     }
 
-    fn for_account(&self, account: LibraryAccount) -> Vec<i64> {
-        match self.scoped.get(&account) {
-            Some(ids) => self.all.union(ids).copied().collect(),
-            None => self.all.iter().copied().collect(),
+    fn for_account(&self, account: LibraryAccount) -> PendingItems {
+        let mut pending = self.scoped.get(&account).cloned().unwrap_or_default();
+        // A duplicate scan event can arrive while the previous batch is in
+        // flight. Keep its completed phases for this binding only.
+        for &id in &self.all {
+            pending.entry(id).or_insert(PendingItem::FRESH);
         }
+        pending
     }
 }
 
@@ -779,12 +1140,14 @@ pub async fn import_newly_identified_items(
     let accounts = emby_db::repo::scrobble::library_import_bindings(&app_state.db)
         .await
         .map(|rows| rows.into_iter().filter_map(LibraryAccount::from_binding));
+    let received = batch.latest_event;
     import_for_accounts(
         scrobble_state,
         batch,
         accounts,
         shutdown_rx,
         &mut PostScrapeImporter {
+            received,
             app: app_state,
             scrobble: scrobble_state,
         },
@@ -798,12 +1161,14 @@ trait LibraryImporter: Send {
     fn import(
         &mut self,
         account: LibraryAccount,
-        pending: &mut Vec<i64>,
+        pending: &mut PendingItems,
+        libraries: &HashMap<i64, i64>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> impl Future<Output = Result<(), ScrobbleClientError>> + Send;
 }
 
 struct PostScrapeImporter<'a> {
+    received: Option<Instant>,
     app: &'a ScrobbleContext,
     scrobble: &'a ScrobbleState,
 }
@@ -812,11 +1177,20 @@ impl LibraryImporter for PostScrapeImporter<'_> {
     async fn import(
         &mut self,
         account: LibraryAccount,
-        pending: &mut Vec<i64>,
+        pending: &mut PendingItems,
+        libraries: &HashMap<i64, i64>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), ScrobbleClientError> {
-        import_newly_identified_for_account(self.app, self.scrobble, account, pending, shutdown)
-            .await
+        import_newly_identified_for_account(
+            self.app,
+            self.scrobble,
+            account,
+            pending,
+            libraries,
+            shutdown,
+            self.received,
+        )
+        .await
     }
 }
 
@@ -868,10 +1242,13 @@ async fn import_for_single_account(
     } = account;
     let Some(_inflight) = state.sync_inflight.try_claim((user_id, provider)) else {
         debug!(%user_id, %provider, "Deferring busy scrobble account until the next debounce");
-        retry.add(Some(account), pending);
+        retry.retry(account, pending, batch);
         return Ok(());
     };
-    match importer.import(account, &mut pending, shutdown_rx).await {
+    match importer
+        .import(account, &mut pending, &batch.libraries, shutdown_rx)
+        .await
+    {
         Ok(()) => {}
         Err(ScrobbleClientError::Cancelled) => return Err(ScrobbleClientError::Cancelled),
         Err(ScrobbleClientError::Database(error)) if error.is_retryable_db_error() => {
@@ -881,7 +1258,7 @@ async fn import_for_single_account(
                 count = pending.len(),
                 "Retrying unfinished post-scrape items after transient database failure"
             );
-            retry.add(Some(account), pending);
+            retry.retry(account, pending, batch);
         }
         Err(ScrobbleClientError::Database(error)) => {
             warn!(
@@ -908,8 +1285,10 @@ async fn import_newly_identified_for_account(
     app_state: &ScrobbleContext,
     scrobble_state: &ScrobbleState,
     binding: LibraryAccount,
-    version_ids: &mut Vec<i64>,
+    pending: &mut PendingItems,
+    libraries: &HashMap<i64, i64>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    received: Option<Instant>,
 ) -> Result<(), ScrobbleClientError> {
     let LibraryAccount {
         user_id,
@@ -929,13 +1308,31 @@ async fn import_newly_identified_for_account(
         return Ok(());
     }
 
+    pending.retain(|id, _| {
+        libraries
+            .get(id)
+            .is_none_or(|library| access.visible_library_ids.contains(library))
+    });
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let ids_for = |category| {
+        pending
+            .iter()
+            .filter_map(|(&id, item)| {
+                item.target
+                    .is_none_or(|(kind, _)| kind == category)
+                    .then_some(id)
+            })
+            .collect::<Vec<_>>()
+    };
     let db = &app_state.db;
     let mut local_movies = emby_db::repo::scrobble::list_syncable_movies(
         db,
         user_id,
         &access.visible_library_ids,
         access.visibility_policy(),
-        SyncScope::Versions(version_ids),
+        SyncScope::Versions(&ids_for(Category::Movie)),
     )
     .await?;
     local_movies.retain(|m| !ExternalMediaIds::from_provider_ids_json(&m.provider_ids).is_empty());
@@ -945,82 +1342,112 @@ async fn import_newly_identified_for_account(
         user_id,
         &access.visible_library_ids,
         access.visibility_policy(),
-        SyncScope::Versions(version_ids),
+        SyncScope::Versions(&ids_for(Category::Episode)),
     )
     .await?;
     local_episodes.retain(|ep| ResolvedEpisode::local(ep).is_some());
 
     // The queries resolve sibling versions to the primary ID and filter out
     // inaccessible items. From here on, retry only outstanding primary IDs.
-    let mut movies: Vec<_> = local_movies.iter().map(|row| row.version_id).collect();
-    let mut episodes: Vec<_> = local_episodes.iter().map(|row| row.version_id).collect();
+    let targets = local_movies
+        .iter()
+        .map(|row| (row.version_id, Category::Movie, row.content_id))
+        .chain(
+            local_episodes
+                .iter()
+                .map(|row| (row.version_id, Category::Episode, row.content_id)),
+        );
+    resolve_pending(
+        pending,
+        targets,
+        account.import_watched_enabled,
+        account.import_playback_progress,
+    );
+    let mut movies = CategoryWork::new(pending, Category::Movie);
+    let mut episodes = CategoryWork::new(pending, Category::Episode);
     let mut movies_marked = 0;
     let mut episodes_marked = 0;
     let mut progress_updated = 0;
-    let mut watched_at = HashMap::new();
-
     let outcome: Result<(), ScrobbleClientError> = async {
-        if !movies.is_empty()
-            && account.import_watched_enabled
-            && let ConditionalFetch::Data { items, .. } = scrobble_state
-                .client
-                .get_watched_movies(ctx, None, Some(shutdown_rx))
-                .await?
-        {
-            let changes = match_watched_movies(&local_movies, &items.records, false);
-            movies_marked = apply_library_watched(
-                ctx,
-                changes,
-                &mut movies,
-                account.import_playback_progress,
-                &mut watched_at,
-            )
-            .await?;
-        } else if !account.import_playback_progress {
-            movies.clear();
+        if !movies.watched.is_empty() {
+            let changes = scrobble_state
+                .snapshots
+                .movies
+                .match_fresh(
+                    binding,
+                    received,
+                    movies.watched.len(),
+                    scrobble_state
+                        .client
+                        .get_watched_movies(ctx, None, Some(shutdown_rx)),
+                    |records| {
+                        movies.outstanding_matches(match_watched_movies(
+                            &local_movies,
+                            records,
+                            false,
+                        ))
+                    },
+                    |r| bounded_remote_id(&r.ids),
+                )
+                .await?;
+            if is_cancelled(Some(shutdown_rx)) {
+                return Err(ScrobbleClientError::Cancelled);
+            }
+            movies_marked = apply_library_watched(ctx, changes, &mut movies).await?;
         }
 
-        if !episodes.is_empty()
-            && account.import_watched_enabled
-            && let ConditionalFetch::Data { items, .. } = scrobble_state
-                .client
-                .get_watched_shows(ctx, None, Some(shutdown_rx))
-                .await?
-        {
-            let changes = match_watched_episodes(&local_episodes, &items.records, false);
-            episodes_marked = apply_library_watched(
-                ctx,
-                changes,
-                &mut episodes,
-                account.import_playback_progress,
-                &mut watched_at,
-            )
-            .await?;
+        if !episodes.watched.is_empty() {
+            let changes = scrobble_state
+                .snapshots
+                .episodes
+                .match_fresh(
+                    binding,
+                    received,
+                    episodes.watched.len(),
+                    scrobble_state
+                        .client
+                        .get_watched_shows(ctx, None, Some(shutdown_rx)),
+                    |records| {
+                        episodes.outstanding_matches(match_watched_episodes(
+                            &local_episodes,
+                            records,
+                            false,
+                        ))
+                    },
+                    |r| bounded_remote_id(&r.show_ids) && bounded_remote_id(&r.episode_ids),
+                )
+                .await?;
+            if is_cancelled(Some(shutdown_rx)) {
+                return Err(ScrobbleClientError::Cancelled);
+            }
+            episodes_marked = apply_library_watched(ctx, changes, &mut episodes).await?;
         }
         if !account.import_playback_progress {
             return Ok(());
         }
 
-        if !movies.is_empty()
+        if !movies.resume.is_empty()
             && let ConditionalFetch::Data { items, .. } = scrobble_state
                 .client
                 .get_playback_items(ctx, "movies", None, Some(shutdown_rx))
                 .await?
         {
-            let updates = match_resume_movies(&local_movies, &items, &watched_at);
-            progress_updated += apply_library_resume(ctx, &updates, &mut movies).await?;
+            let mut updates = match_resume_movies(&local_movies, &items, &movies.watched_at);
+            updates.retain(|update| movies.resume.contains(&update.version_id));
+            progress_updated += apply_library_resume(ctx, &updates, &mut movies.resume).await?;
         } else {
-            movies.clear();
+            movies.resume.clear();
         }
 
-        if !episodes.is_empty()
+        if !episodes.resume.is_empty()
             && let ConditionalFetch::Data { items, .. } = scrobble_state
                 .client
                 .get_playback_items(ctx, "episodes", None, Some(shutdown_rx))
                 .await?
         {
-            let updates = match_resume_episodes(&local_episodes, &items, &watched_at);
-            progress_updated += apply_library_resume(ctx, &updates, &mut episodes).await?;
+            let mut updates = match_resume_episodes(&local_episodes, &items, &episodes.watched_at);
+            updates.retain(|update| episodes.resume.contains(&update.version_id));
+            progress_updated += apply_library_resume(ctx, &updates, &mut episodes.resume).await?;
         }
         Ok(())
     }
@@ -1044,16 +1471,91 @@ async fn import_newly_identified_for_account(
         );
     }
     if outcome.is_err() {
-        *version_ids = movies;
-        version_ids.extend(episodes);
+        movies.save(pending, Category::Movie);
+        episodes.save(pending, Category::Episode);
     }
     outcome
+}
+
+fn resolve_pending(
+    pending: &mut PendingItems,
+    targets: impl Iterator<Item = (i64, Category, i64)>,
+    watched: bool,
+    resume: bool,
+) {
+    // Preserve progress across a change of primary version for the same content.
+    let resolved: HashMap<_, _> = pending
+        .values()
+        .filter_map(|item| item.target.map(|key| (key, *item)))
+        .collect();
+    let mut next = PendingItems::new();
+    for (id, kind, content) in targets {
+        let key = (kind, content);
+        // A fresh sibling can resolve to the same primary as a resume-only
+        // retry, including when the primary has changed since the write.
+        let mut work = resolved.get(&key).copied().unwrap_or(PendingItem::FRESH);
+        work.target = Some(key);
+        work.watched &= watched;
+        work.resume &= resume;
+        if work.watched || work.resume {
+            next.insert(id, work);
+        }
+    }
+    *pending = next;
+}
+
+#[derive(Default)]
+struct CategoryWork {
+    watched: HashSet<i64>,
+    resume: HashSet<i64>,
+    watched_at: HashMap<i64, DateTime<Utc>>,
+}
+
+impl CategoryWork {
+    fn new(pending: &PendingItems, category: Category) -> Self {
+        let mut work = Self::default();
+        for (&id, item) in pending {
+            let Some((_, content)) = item.target.filter(|(kind, _)| *kind == category) else {
+                continue;
+            };
+            if item.watched {
+                work.watched.insert(id);
+            }
+            if item.resume {
+                work.resume.insert(id);
+                if let Some(ts) = item.watched_at {
+                    work.watched_at.insert(content, ts);
+                }
+            }
+        }
+        work
+    }
+
+    fn outstanding_matches(&self, mut changes: WatchedChanges) -> WatchedChanges {
+        changes
+            .watched
+            .retain(|row| self.watched.contains(&row.version_id));
+        changes
+    }
+
+    fn save(self, pending: &mut PendingItems, category: Category) {
+        pending.retain(|id, item| {
+            if let Some((kind, content)) = item.target
+                && kind == category
+            {
+                item.watched = self.watched.contains(id);
+                item.resume = self.resume.contains(id);
+                item.watched_at = self.watched_at.get(&content).copied();
+            }
+            item.watched || item.resume
+        });
+    }
 }
 
 // Each batch write is transactional. Once the final remote snapshot for a
 // category has matched, only the IDs in the write can still need a retry.
 async fn finish_library_items(
-    pending: &mut Vec<i64>,
+    pending: &mut HashSet<i64>,
     matched: impl Iterator<Item = i64>,
     write: impl Future<Output = Result<usize, BindingWriteError>>,
 ) -> Result<usize, ScrobbleClientError> {
@@ -1072,19 +1574,14 @@ async fn finish_library_items(
 async fn apply_library_watched(
     ctx: ScrobbleRequestContext<'_>,
     changes: WatchedChanges,
-    pending: &mut Vec<i64>,
-    needs_progress: bool,
-    watched_at: &mut HashMap<i64, DateTime<Utc>>,
+    work: &mut CategoryWork,
 ) -> Result<usize, ScrobbleClientError> {
     let write = apply_batch(ctx, RemoteBatch::Watched(&changes.watched));
-    if !needs_progress {
-        let matched = changes.watched.iter().map(|update| update.version_id);
-        return finish_library_items(pending, matched, write).await;
-    }
-    let count = write.await?;
+    let matched = changes.watched.iter().map(|update| update.version_id);
+    let count = finish_library_items(&mut work.watched, matched, write).await?;
     for update in changes.watched {
         if let Some(ts) = update.watched_at {
-            watched_at.insert(update.expected_content_id, ts);
+            work.watched_at.insert(update.expected_content_id, ts);
         }
     }
     Ok(count)
@@ -1093,7 +1590,7 @@ async fn apply_library_watched(
 async fn apply_library_resume(
     ctx: ScrobbleRequestContext<'_>,
     updates: &[RemoteResumeUpdate],
-    pending: &mut Vec<i64>,
+    pending: &mut HashSet<i64>,
 ) -> Result<usize, ScrobbleClientError> {
     let write = apply_batch(ctx, RemoteBatch::Resume(updates));
     finish_library_items(
@@ -1302,9 +1799,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn damaged_cursors_never_get_replaced_by_a_fresh_sync() {
+    fn damaged_cursors_never_get_replaced_by_a_fresh_sync() -> Result<(), ScrobbleClientError> {
         let raw = json!({"movies": {"watched_at": "2026-12-21T03:00:00Z"}});
-        assert_eq!(json!(saved_activities(&raw).unwrap()), raw);
+        assert_eq!(json!(saved_activities(&raw)?), raw);
         for invalid in [
             json!([]),
             json!({"movies":null}),
@@ -1322,6 +1819,7 @@ mod tests {
         ] {
             assert!(saved_etags(&invalid).is_err());
         }
+        Ok(())
     }
 
     #[test]
@@ -1356,6 +1854,47 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_complete_overlapping_scan_snapshots_can_supply_positive_matches() {
+        let cache = ScanSnapshots::default();
+        let before = Some(Instant::now());
+        let key = account(1);
+        let snapshot = |complete| WatchedSnapshot {
+            records: vec![1_i64],
+            complete,
+        };
+        cache.publish(key, snapshot(false), true);
+        assert!(cache.lookup(key, before).is_none());
+        cache.publish(key, snapshot(true), true);
+        assert!(cache.lookup(key, before).is_some());
+        assert!(
+            cache
+                .lookup(
+                    LibraryAccount {
+                        binding_version: key.binding_version + 1,
+                        ..key
+                    },
+                    before
+                )
+                .is_none()
+        );
+        let missing = cache
+            .match_fresh(
+                key,
+                before,
+                1,
+                async { Err(ScrobbleClientError::Cancelled) },
+                |_| WatchedChanges::default(),
+                |_| true,
+            )
+            .await;
+        assert!(matches!(missing, Err(ScrobbleClientError::Cancelled)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(cache.lookup(key, Some(Instant::now())).is_none());
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(cache.lookup(key, before).is_none());
+    }
+
     fn database_error(code: &str) -> emby_db::DbError {
         emby_db::DbError::test_sqlstate(code)
     }
@@ -1364,40 +1903,167 @@ mod tests {
     struct RecordingImporter {
         calls: Vec<(LibraryAccount, Vec<i64>)>,
         failures: HashMap<LibraryAccount, ImportFailure>,
+        watched: Vec<i64>,
+        resumed: Vec<i64>,
     }
 
     enum ImportFailure {
         Account(ScrobbleClientError),
         Episodes(BindingWriteError),
+        Resume(Category, BindingWriteError),
     }
 
     impl LibraryImporter for RecordingImporter {
         async fn import(
             &mut self,
             account: LibraryAccount,
-            ids: &mut Vec<i64>,
+            pending: &mut PendingItems,
+            _libraries: &HashMap<i64, i64>,
             _shutdown: &mut watch::Receiver<bool>,
         ) -> Result<(), ScrobbleClientError> {
+            let mut ids: Vec<_> = pending.keys().copied().collect();
             ids.sort_unstable();
             self.calls.push((account, ids.clone()));
-            match self.failures.remove(&account) {
-                None => Ok(()),
-                Some(ImportFailure::Account(error)) => Err(error),
-                Some(ImportFailure::Episodes(error)) => {
-                    // The movie committed. Only one of the two episodes matched.
-                    let mut episodes = ids.split_off(1);
-                    finish_library_items(ids, [10].into_iter(), std::future::ready(Ok(1))).await?;
-                    let result = finish_library_items(
-                        &mut episodes,
-                        [20].into_iter(),
-                        std::future::ready(Err(error)),
-                    )
-                    .await;
-                    ids.extend(episodes);
-                    result.map(|_| ())
-                }
+            let failure = self.failures.remove(&account);
+            if let Some(ImportFailure::Account(error)) = failure {
+                return Err(error);
             }
+            let targets = ids.into_iter().map(|id| {
+                let kind = if id == 10 {
+                    Category::Movie
+                } else {
+                    Category::Episode
+                };
+                (id, kind, id)
+            });
+            resolve_pending(
+                pending,
+                targets,
+                true,
+                !matches!(failure, Some(ImportFailure::Episodes(_))),
+            );
+            let mut movies = CategoryWork::new(pending, Category::Movie);
+            let mut episodes = CategoryWork::new(pending, Category::Episode);
+            let (mut watched_error, mut resume_error) = match failure {
+                Some(ImportFailure::Episodes(error)) => (Some(error), None),
+                Some(ImportFailure::Resume(kind, error)) => (None, Some((kind, error))),
+                _ => (None, None),
+            };
+            let result = async {
+                for work in [&mut movies, &mut episodes] {
+                    self.watched.extend(work.watched.iter().copied());
+                    let write = if work.watched.contains(&20) {
+                        watched_error.take().map_or(Ok(1), Err)
+                    } else {
+                        Ok(1)
+                    };
+                    // Only episode 20 matched the remote snapshot.
+                    finish_library_items(
+                        &mut work.watched,
+                        [20].into_iter(),
+                        std::future::ready(write),
+                    )
+                    .await?;
+                }
+                for (kind, work) in [
+                    (Category::Movie, &mut movies),
+                    (Category::Episode, &mut episodes),
+                ] {
+                    self.resumed.extend(work.resume.iter().copied());
+                    let write = resume_error
+                        .take_if(|(category, _)| *category == kind)
+                        .map_or(Ok(1), |(_, error)| Err(error));
+                    let matched = work.resume.clone();
+                    finish_library_items(
+                        &mut work.resume,
+                        matched.into_iter(),
+                        std::future::ready(write),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            .await;
+            movies.save(pending, Category::Movie);
+            episodes.save(pending, Category::Episode);
+            result
         }
+    }
+
+    #[tokio::test]
+    async fn failed_resume_never_requeues_committed_watched_writes()
+    -> Result<(), ScrobbleClientError> {
+        let state = ScrobbleState::new();
+        let (_tx, mut shutdown) = watch::channel(false);
+        let binding = account(1);
+        for kind in [Category::Movie, Category::Episode] {
+            let mut importer = RecordingImporter::default();
+            importer.failures.insert(
+                binding,
+                ImportFailure::Resume(kind, database_error("40001").into()),
+            );
+            let retry = import_for_accounts(
+                &state,
+                vec![10, 20].into(),
+                Ok([binding]),
+                &mut shutdown,
+                &mut importer,
+            )
+            .await?;
+            let outstanding = retry.for_account(binding);
+            assert!(
+                outstanding
+                    .values()
+                    .all(|item| item.resume && !item.watched)
+            );
+            assert_eq!(outstanding.contains_key(&10), kind == Category::Movie);
+            assert!(outstanding.contains_key(&20));
+            let done =
+                import_for_accounts(&state, retry, Ok([binding]), &mut shutdown, &mut importer)
+                    .await?;
+            assert!(done.is_empty());
+            assert_eq!(importer.watched, [10, 20]);
+            let expected = match kind {
+                Category::Movie => [10, 10, 20],
+                Category::Episode => [10, 20, 20],
+            };
+            assert_eq!(importer.resumed, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_retry_retains_watched_time_when_the_primary_version_changes() {
+        let binding = account(1);
+        let batch = LibrarySyncBatch::from(vec![10]);
+        let mut pending = batch.for_account(binding);
+        resolve_pending(
+            &mut pending,
+            [(10, Category::Movie, 7)].into_iter(),
+            true,
+            true,
+        );
+        let stamp = Utc::now();
+        let mut movies = CategoryWork::new(&pending, Category::Movie);
+        movies.watched.clear();
+        movies.watched_at.insert(7, stamp);
+        movies.save(&mut pending, Category::Movie);
+        let mut retries = LibrarySyncBatch::default();
+        retries.retry(binding, pending, &batch);
+        retries.merge(LibrarySyncBatch::in_library(1, vec![10, 11]));
+        assert_eq!(retries.for_account(account(2))[&10], PendingItem::FRESH);
+        let mut next = retries.for_account(binding);
+        assert!(!next[&10].watched);
+        resolve_pending(
+            &mut next,
+            [(11, Category::Movie, 7)].into_iter(),
+            true,
+            true,
+        );
+        let movies = CategoryWork::new(&next, Category::Movie);
+        assert!(movies.watched.is_empty());
+        assert!(movies.resume.contains(&11));
+        assert_eq!(movies.watched_at.get(&7), Some(&stamp));
     }
 
     #[tokio::test]
@@ -1462,7 +2128,7 @@ mod tests {
         let (_tx, mut shutdown) = watch::channel(false);
         let mut importer = RecordingImporter::default();
         let mut mixed = LibrarySyncBatch::from(vec![10]);
-        mixed.add(Some(account(2)), [20]);
+        mixed.add_scoped(account(2), 20, PendingItem::FRESH);
         for code in ["08006", "40003", "55P03"] {
             mixed = import_for_accounts(
                 &state,
@@ -1472,8 +2138,17 @@ mod tests {
                 &mut importer,
             )
             .await?;
-            assert_eq!(mixed.for_account(account(1)), [10]);
-            let mut second = mixed.for_account(account(2));
+            assert_eq!(
+                mixed
+                    .for_account(account(1))
+                    .into_keys()
+                    .collect::<Vec<_>>(),
+                [10]
+            );
+            let mut second = mixed
+                .for_account(account(2))
+                .into_keys()
+                .collect::<Vec<_>>();
             second.sort_unstable();
             assert_eq!(second, [10, 20]);
         }
@@ -1524,11 +2199,11 @@ mod tests {
                 ..b
             },
         ] {
-            let mut ids = pending.for_account(key);
+            let mut ids = pending.for_account(key).into_keys().collect::<Vec<_>>();
             ids.sort_unstable();
             assert_eq!(ids, [20, 30]);
         }
-        let mut ids = pending.for_account(b);
+        let mut ids = pending.for_account(b).into_keys().collect::<Vec<_>>();
         ids.sort_unstable();
         assert_eq!(ids, [10, 20, 30]);
         Ok(())
@@ -1537,13 +2212,21 @@ mod tests {
     #[test]
     fn post_scrape_pending_limit_is_shared_across_scopes() {
         let mut pending = LibrarySyncBatch::from(vec![0, 0]);
-        pending.add(Some(account(1)), 1..=LibrarySyncBatch::LIMIT as i64);
+        for id in 1..=LibrarySyncBatch::LIMIT as i64 {
+            pending.add_scoped(account(1), id, PendingItem::FRESH);
+        }
         pending.merge(vec![-1].into());
         assert!(pending.is_full());
         assert_eq!(
             pending.for_account(account(1)).len(),
             LibrarySyncBatch::LIMIT
         );
-        assert_eq!(pending.for_account(account(2)), [0]);
+        assert_eq!(
+            pending
+                .for_account(account(2))
+                .into_keys()
+                .collect::<Vec<_>>(),
+            [0]
+        );
     }
 }

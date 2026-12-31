@@ -42,6 +42,43 @@ fn redacting_broadcast_writer_redacts_secrets_before_broadcast() -> anyhow::Resu
 }
 
 #[test]
+fn tracing_fanout_preserves_other_sinks_on_write_failure() -> anyhow::Result<()> {
+    use std::io::Write;
+    use tracing_subscriber::fmt::{MakeWriter, writer::MakeWriterExt};
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (first, mut file) = broadcast::channel(4);
+    let (second, mut live) = broadcast::channel(4);
+    let sinks = (|| Broken)
+        .and(BroadcastMakeWriter {
+            tx: Arc::new(first),
+        })
+        .and(BroadcastMakeWriter {
+            tx: Arc::new(second),
+        });
+    {
+        let make = RedactingMakeWriter::new(sinks);
+        let mut writer = make.make_writer();
+        writer.write_all(b"2026-12-30T12:34:56Z INFO Authoriza")?;
+        assert!(writer.write_all(b"tion: Bearer private\n").is_err());
+    }
+    let expected = "2026-12-30T12:34:56Z INFO Authorization: Bearer [REDACTED]";
+    assert_eq!(file.try_recv()?, expected);
+    assert_eq!(live.try_recv()?, expected);
+    assert!(file.is_empty() && live.is_empty());
+    Ok(())
+}
+
+#[test]
 fn broadcast_line_writer_bounds_oversized_messages() -> anyhow::Result<()> {
     use std::io::Write;
     use tracing_subscriber::fmt::MakeWriter;
@@ -2662,8 +2699,9 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
     let wiring = linlang_server::wiring::build_task_wiring(state.task_context());
     let (task_shutdown_tx, _task_shutdown_rx) = watch::channel(false);
     let (worker_shutdown_tx, mut worker_shutdown_rx) = watch::channel(false);
-    let scheduler = tokio::spawn(std::future::pending());
-    let supervisor = tokio::spawn(std::future::pending());
+    let (settle, pending) = oneshot::channel();
+    let scheduler = tokio::spawn(async move { assert!(pending.await.is_ok()) });
+    let supervisor = tokio::spawn(async {});
     let worker = tokio::spawn(std::future::pending());
     let abort_worker = worker.abort_handle();
     let cancel_timeout = Duration::from_millis(150);
@@ -2721,6 +2759,9 @@ async fn stalled_cancellation_drain_shares_producer_and_total_shutdown_budgets()
         assert!(!worker_shutdown_rx.has_changed()?);
 
         tokio::time::advance(tick).await;
+        tokio::task::yield_now().await;
+        assert!(!worker_shutdown_rx.has_changed()?);
+        assert!(settle.send(()).is_ok());
         worker_shutdown_rx.changed().await?;
         assert!(*worker_shutdown_rx.borrow());
         assert_eq!(tokio::time::Instant::now(), before + producer_timeout);

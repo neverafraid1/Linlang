@@ -1,155 +1,318 @@
 use super::*;
 
-/// Keep the original URL for the pool only. Never pass it to a child process.
-pub(super) struct PgConnectionParams<'a> {
-    pub(super) database_url: &'a str,
-    pub(super) host: Option<String>,
-    pub(super) hostaddr: Option<String>,
-    pub(super) port: Option<String>,
-    pub(super) user: Option<String>,
-    pub(super) password: Option<String>,
+/// Use the running pool's resolved endpoint and identity (including platform
+/// defaults). Only settings without public pool accessors need URL translation.
+/// No credentials or connection strings are ever passed on the command line.
+pub(super) struct PgConnectionParams {
     pub(super) database: String,
-    pub(super) sslmode: Option<String>,
+    env: PgEnvironment,
 }
 
-impl<'a> PgConnectionParams<'a> {
-    pub(super) fn parse(database_url: &'a str) -> AppResult<Self> {
-        let parsed = reqwest::Url::parse(database_url).map_err(|error| {
-            AppError::InternalError(format!("Invalid PostgreSQL database URL: {error}"))
-        })?;
-        if !matches!(parsed.scheme(), "postgres" | "postgresql") {
-            return Err(AppError::InternalError(
-                "Unsupported PostgreSQL database URL scheme".into(),
-            ));
+pub(super) struct VerifiedEndpoint {
+    pub(super) params: PgConnectionParams,
+    pub(super) connection: emby_db::pool::BackupEndpoint,
+}
+
+impl VerifiedEndpoint {
+    pub(super) async fn verify(state: &BackupContext) -> AppResult<Self> {
+        let mut params = PgConnectionParams::from_pool(&state.config.database_url, &state.db)?;
+        let connection = emby_db::pool::BackupEndpoint::verify(&state.db).await?;
+        if let Some(address) = connection.address {
+            params.env.insert("PGHOSTADDR", address.to_string());
         }
-        let decode = |value: &str| {
-            urlencoding::decode(value)
-                .map(|v| v.into_owned())
-                .unwrap_or_else(|_| value.to_owned())
-        };
-        let mut params = Self {
-            database_url,
-            host: None,
-            hostaddr: None,
-            port: parsed.port().map(|port| port.to_string()),
-            user: (!parsed.username().is_empty()).then(|| decode(parsed.username())),
-            password: parsed.password().map(decode),
-            database: decode(parsed.path().trim_start_matches('/')),
-            sslmode: None,
-        };
-        if let Some(host) = parsed.host_str().filter(|s| !s.is_empty()) {
-            params.set_host(decode(host), false)?;
+        params
+            .env
+            .insert("PGSSLMODE", connection.ssl_mode.to_owned());
+        Ok(Self { params, connection })
+    }
+
+    /// Exercise the actual libpq client before closing the pool. pg_dump is
+    /// also shipped in environments without a separate psql executable.
+    pub(super) async fn check_restore_client(&self, state: &BackupContext) -> AppResult<()> {
+        let mut command = self.params.command("pg_dump");
+        command
+            .arg("--schema-only")
+            .arg("--exclude-table=*")
+            .stdout(Stdio::null());
+        run_child(&mut command, "pg_dump", Some(state), false).await
+    }
+}
+
+fn invalid_parameters() -> AppError {
+    AppError::ValidationError("Invalid or ambiguous PostgreSQL backup endpoint".into())
+}
+
+fn tool_host(host: &str) -> AppResult<String> {
+    if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return v6
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.to_string())
+            .map_err(|_| invalid_parameters());
+    }
+    if host.is_empty()
+        || host.contains([',', '[', ']', '\0'])
+        || host.starts_with('@')
+        || (!host.starts_with('/') && host.contains('%'))
+    {
+        return Err(invalid_parameters());
+    }
+    Ok(host.to_owned())
+}
+
+type PgEnvironment = std::collections::BTreeMap<&'static str, String>;
+
+// libpq service files can supply an endpoint or a second set of credentials.
+// Clear overrides even for offline catalog inspection. Reintroduce only
+// explicitly resolved settings for commands that need to connect.
+fn pg_tool(tool: &str) -> Command {
+    let mut command = Command::new(tool);
+    for key in [
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGPASSFILE",
+        "PGOPTIONS",
+        "PGHOST",
+        "PGPORT",
+        "PGDATABASE",
+        "PGUSER",
+        "PGHOSTADDR",
+        "PGPASSWORD",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+        "PGSSLCERT",
+        "PGSSLKEY",
+        "PGREQUIRESSL",
+        "PGTARGETSESSIONATTRS",
+        "PGLOADBALANCEHOSTS",
+        "PGSSLNEGOTIATION",
+        "PGGSSENCMODE",
+        "PGSSLCERTMODE",
+        "PGSSLSNI",
+        "PGSSLCRL",
+        "PGSSLCRLDIR",
+        "PGSSLMINPROTOCOLVERSION",
+        "PGSSLMAXPROTOCOLVERSION",
+        "PGCHANNELBINDING",
+        "PGREQUIREAUTH",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+impl PgConnectionParams {
+    #[cfg(test)]
+    pub(super) fn parse(database_url: &str) -> AppResult<Self> {
+        let pool = emby_db::PgPool::connect_lazy(database_url).map_err(|_| invalid_parameters())?;
+        Self::from_pool(database_url, &pool)
+    }
+
+    pub(super) fn from_pool(database_url: &str, pool: &emby_db::PgPool) -> AppResult<Self> {
+        let url = reqwest::Url::parse(database_url).map_err(|_| invalid_parameters())?;
+        if !matches!(url.scheme(), "postgres" | "postgresql") {
+            return Err(invalid_parameters());
         }
-        // SQLx applies host and hostaddr in query order, with an explicit
-        // Unix socket taking precedence over either TCP setting.
-        for (key, value) in parsed.query_pairs() {
-            match key.as_ref() {
-                "host" | "hostaddr" => params.set_host(value.into_owned(), key == "hostaddr")?,
-                "port" => params.port = Some(Self::parse_port(&value)?),
-                "user" => params.user = Some(value.into_owned()),
-                "password" => params.password = Some(value.into_owned()),
-                "dbname" => params.database = value.into_owned(),
-                "sslmode" | "ssl-mode" => params.sslmode = Some(value.into_owned()),
-                _ => {}
+        if let Some(authority) = url.host_str() {
+            let decoded = urlencoding::decode(authority).map_err(|_| invalid_parameters())?;
+            tool_host(if decoded.starts_with('/') {
+                &decoded
+            } else {
+                authority
+            })?;
+        }
+        let options = pool.connect_options();
+        let host = match options.get_socket() {
+            Some(path) => tool_host(path.to_str().ok_or_else(invalid_parameters)?)?,
+            None => tool_host(options.get_host())?,
+        };
+        let database = options
+            .get_database()
+            .unwrap_or_else(|| options.get_username())
+            .to_owned();
+        // libpq treats --dbname as a connection string when it contains '='.
+        if database.is_empty()
+            || database.contains('=')
+            || database.starts_with("postgres://")
+            || database.starts_with("postgresql://")
+            || options.get_username().is_empty()
+            || options.get_port() == 0
+        {
+            return Err(invalid_parameters());
+        }
+        let mut env = PgEnvironment::from([
+            ("PGHOST", host.clone()),
+            ("PGPORT", options.get_port().to_string()),
+            ("PGUSER", options.get_username().to_owned()),
+            ("PGDATABASE", database.clone()),
+        ]);
+        Self::apply_credentials(&url, &mut env)?;
+        if let Some(value) = options.get_options() {
+            env.insert("PGOPTIONS", value.to_owned());
+        }
+        validate_transport(pool, &mut env)?;
+        if host.starts_with('/') {
+            env.remove("PGHOSTADDR");
+        }
+        if env.contains_key("PGPASSWORD") {
+            env.remove("PGPASSFILE");
+        }
+        if env.values().any(|s| s.contains('\0') || s.is_empty()) {
+            return Err(invalid_parameters());
+        }
+        Ok(Self { database, env })
+    }
+
+    fn apply_credentials(url: &reqwest::Url, env: &mut PgEnvironment) -> AppResult<()> {
+        for key in [
+            "PGHOSTADDR",
+            "PGPASSWORD",
+            "PGSSLMODE",
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                env.insert(key, value.into_string().map_err(|_| invalid_parameters())?);
             }
         }
-        params.resolve_endpoint_defaults()?;
-        if params.database.is_empty() {
-            params.database = std::env::var("PGDATABASE")
-                .ok()
-                .filter(|name| !name.is_empty())
-                .or_else(|| params.user.clone())
-                .or_else(|| std::env::var("PGUSER").ok())
-                .unwrap_or_default();
-        }
-        // --dbname also interprets connection strings. Only a plain database
-        // name may enter argv, even when the URL contains a dbname override.
-        let name = &params.database;
-        if name.is_empty()
-            || name.contains('=')
-            || name.starts_with("postgres://")
-            || name.starts_with("postgresql://")
-            || params.environment().any(|(_, value)| value.contains('\0'))
+        if let Some(password) = url.password() {
+            env.insert(
+                "PGPASSWORD",
+                urlencoding::decode(password)
+                    .map_err(|_| invalid_parameters())?
+                    .into_owned(),
+            );
+        } else if !env.contains_key("PGPASSWORD")
+            && let Ok(path) = std::env::var("PGPASSFILE")
         {
-            return Err(AppError::InternalError(
-                "Invalid PostgreSQL connection parameters or database name".into(),
-            ));
+            env.insert("PGPASSFILE", path);
         }
-        Ok(params)
-    }
-
-    fn set_host(&mut self, value: String, is_address: bool) -> AppResult<()> {
-        if value.is_empty() || value.contains(',') {
-            return Err(AppError::InternalError(
-                "Backup requires a single PostgreSQL host".into(),
-            ));
-        }
-        if is_address && value.parse::<std::net::IpAddr>().is_err() {
-            return Err(AppError::InternalError(
-                "Invalid PostgreSQL hostaddr".into(),
-            ));
-        }
-        if !value.starts_with('/') && self.host.as_deref().is_some_and(|h| h.starts_with('/')) {
-            return Ok(());
-        }
-        self.hostaddr = is_address.then(|| value.clone());
-        self.host = Some(value);
-        Ok(())
-    }
-
-    fn parse_port(value: &str) -> AppResult<String> {
-        value
-            .parse::<u16>()
-            .map(|port| port.to_string())
-            .map_err(|_| AppError::InternalError("Invalid PostgreSQL port".into()))
-    }
-
-    fn resolve_endpoint_defaults(&mut self) -> AppResult<()> {
-        if self.host.is_none() {
-            if let Ok(addr) = std::env::var("PGHOSTADDR") {
-                self.set_host(addr, true)?;
-            } else if let Ok(host) = std::env::var("PGHOST") {
-                self.set_host(host, false)?;
+        let mut explicit = std::collections::BTreeSet::new();
+        for (key, value) in url.query_pairs() {
+            let name = match key.as_ref() {
+                "host" => {
+                    tool_host(&value)?;
+                    continue;
+                }
+                "hostaddr" => "PGHOSTADDR",
+                "password" => "PGPASSWORD",
+                "sslmode" | "ssl-mode" => "PGSSLMODE",
+                "sslrootcert" | "ssl-root-cert" | "ssl-ca" => "PGSSLROOTCERT",
+                "sslcert" | "ssl-cert" => "PGSSLCERT",
+                "sslkey" | "ssl-key" => "PGSSLKEY",
+                "port"
+                | "user"
+                | "dbname"
+                | "options"
+                | "application_name"
+                | "statement-cache-capacity" => continue,
+                key if key.starts_with("options[") && key.ends_with(']') => continue,
+                _ => return Err(invalid_parameters()),
+            };
+            if !explicit.insert(name) {
+                return Err(invalid_parameters());
             }
+            env.insert(name, value.into_owned());
         }
-        if self.port.is_none()
-            && let Ok(port) = std::env::var("PGPORT")
-        {
-            self.port = Some(Self::parse_port(&port)?);
+        if let Some(mode) = env.get_mut("PGSSLMODE") {
+            mode.make_ascii_lowercase();
+        }
+        if let Some(ip) = env.get_mut("PGHOSTADDR") {
+            *ip = ip
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| invalid_parameters())?
+                .to_string();
         }
         Ok(())
-    }
-
-    pub(super) fn environment(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        [
-            ("PGHOST", self.host.as_deref()),
-            ("PGHOSTADDR", self.hostaddr.as_deref()),
-            ("PGPORT", self.port.as_deref()),
-            ("PGUSER", self.user.as_deref()),
-            ("PGPASSWORD", self.password.as_deref()),
-            ("PGDATABASE", Some(self.database.as_str())),
-            ("PGSSLMODE", self.sslmode.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
     }
 
     pub(super) fn command(&self, tool: &str) -> Command {
-        let mut command = Command::new(tool);
-        // Never let an inherited libpq address override SQLx's final host.
-        // Both tools must target exactly the database and schema reset below,
-        // including when restoring older dumps that contain other schemas.
+        let mut command = pg_tool(tool);
         command
-            .env_remove("PGHOSTADDR")
-            .envs(self.environment())
+            .envs(&self.env)
+            .env("PGGSSENCMODE", "disable")
+            .env(
+                "PGSSLCERTMODE",
+                if self.env.contains_key("PGSSLCERT") {
+                    "allow"
+                } else {
+                    "disable"
+                },
+            )
             .arg("--dbname")
-            .arg(&self.database)
-            .arg("--schema=public");
+            .arg(&self.database);
+        if matches!(tool, "pg_dump" | "pg_restore") {
+            command.arg("--schema=public");
+        }
         command
     }
 }
 
-pub(super) fn build_pg_dump_command(params: &PgConnectionParams<'_>, output: &Path) -> Command {
+fn validate_transport(pool: &emby_db::PgPool, env: &mut PgEnvironment) -> AppResult<()> {
+    // SQLx cannot honor libpq-only TLS policies. Removing them from the
+    // child environment alone could silently weaken an operator's policy.
+    if std::env::vars_os().any(|(name, _)| {
+        let name = name.to_string_lossy();
+        name == "PGREQUIRESSL"
+            || (name.starts_with("PGSSL")
+                && !matches!(
+                    name.as_ref(),
+                    "PGSSLMODE" | "PGSSLROOTCERT" | "PGSSLCERT" | "PGSSLKEY"
+                ))
+    }) {
+        return Err(invalid_parameters());
+    }
+    let actual = emby_db::pool::backup_transport(pool)?;
+    env.entry("PGSSLMODE")
+        .or_insert_with(|| "prefer".to_owned());
+    for name in [
+        "PGSSLMODE",
+        "PGHOSTADDR",
+        "PGSSLROOTCERT",
+        "PGSSLCERT",
+        "PGSSLKEY",
+    ] {
+        if env.get(name) != actual.get(name) {
+            return Err(invalid_parameters());
+        }
+    }
+    let mode = env["PGSSLMODE"].as_str();
+    let socket = env["PGHOST"].starts_with('/');
+    let client = env.contains_key("PGSSLCERT");
+    let root = env.get("PGSSLROOTCERT");
+    // SQLx treats allow as plaintext and ignores a CA under require, while
+    // libpq can upgrade allow or verify a CA under require. Reject both.
+    if client != env.contains_key("PGSSLKEY")
+        || client && matches!(mode, "prefer" | "disable")
+        || socket && !matches!(mode, "disable" | "prefer")
+        || env
+            .iter()
+            .any(|(key, value)| key.starts_with("PGSSL") && value.contains("-----BEGIN"))
+        || root.is_some_and(|path| path == "system")
+    {
+        return Err(invalid_parameters());
+    }
+    match (mode, root) {
+        ("prefer" | "disable" | "require", None) | ("verify-ca" | "verify-full", Some(_)) => {}
+        // SQLx uses native roots in this build. libpq requires an explicit
+        // system selection and supports it only with hostname verification.
+        ("verify-full", None) => {
+            env.insert("PGSSLROOTCERT", "system".to_owned());
+        }
+        _ => return Err(invalid_parameters()),
+    }
+    Ok(())
+}
+
+fn input_argument(path: &Path) -> PathBuf {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        Path::new(".").join(path)
+    } else {
+        path.to_owned()
+    }
+}
+
+pub(super) fn build_pg_dump_command(params: &PgConnectionParams, output: &Path) -> Command {
     let mut command = params.command("pg_dump");
     command
         .arg("--format=custom")
@@ -160,20 +323,23 @@ pub(super) fn build_pg_dump_command(params: &PgConnectionParams<'_>, output: &Pa
     command
 }
 
-pub(super) fn build_pg_restore_command(params: &PgConnectionParams<'_>, input: &Path) -> Command {
+pub(super) fn build_pg_restore_command(params: &PgConnectionParams, input: &Path) -> Command {
     let mut command = params.command("pg_restore");
     command
         .arg("--no-owner")
         .arg("--no-privileges")
         .arg("--exit-on-error")
         .arg("--single-transaction")
-        .arg(input);
+        .arg(input_argument(input));
     command
 }
 
 pub(super) fn build_pg_restore_list_command(input: &Path) -> Command {
-    let mut command = Command::new("pg_restore");
-    command.arg("--list").arg(input).stdout(Stdio::piped());
+    let mut command = pg_tool("pg_restore");
+    command
+        .arg("--list")
+        .arg(input_argument(input))
+        .stdout(Stdio::piped());
     command
 }
 
@@ -181,37 +347,144 @@ pub(super) fn build_pg_restore_list_command(input: &Path) -> Command {
 /// the first schema reset. Keep the files in private staging until consumed.
 pub(super) struct VerifiedDump(PathBuf);
 
-pub(super) async fn verify_database_dump(input: &Path) -> AppResult<VerifiedDump> {
-    tokio::time::timeout(DUMP_LIST_TIMEOUT, check_dump_contents(input))
-        .await
-        .map_err(|_| {
-            AppError::ValidationError("PostgreSQL dump verification timed out".into())
-        })??;
+pub(super) async fn verify_database_dump(
+    input: &Path,
+    state: Option<&BackupContext>,
+) -> AppResult<VerifiedDump> {
+    run_child(
+        &mut build_pg_restore_list_command(input),
+        "pg_restore",
+        state,
+        true,
+    )
+    .await?;
     Ok(VerifiedDump(input.to_owned()))
 }
 
-/// A readable pg_restore catalog alone also accepts empty, partial and
-/// schema-only dumps. The PG19 schema owns all application tables.
-/// Require their definitions and data sections *before* closing the live pool.
-async fn check_dump_contents(input: &Path) -> AppResult<()> {
-    use std::collections::BTreeSet;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+/// Keep the child outside every cancellable future. Neither a malformed
+/// catalog nor its read deadline may release ownership before wait completes.
+pub(super) async fn run_child(
+    command: &mut Command,
+    tool: &str,
+    preflight: Option<&BackupContext>,
+    catalog: bool,
+) -> AppResult<()> {
+    let stop = preflight.map(BackupContext::shutdown_signal);
+    if let Some(state) = preflight {
+        state.check_shutdown()?;
+    }
+    spawn_and_supervise(command, tool, preflight, stop, catalog).await
+}
 
-    let mut child = build_pg_restore_list_command(input)
+async fn spawn_and_supervise(
+    command: &mut Command,
+    tool: &str,
+    owner: Option<&BackupContext>,
+    stop: Option<watch::Receiver<bool>>,
+    catalog: bool,
+) -> AppResult<()> {
+    let mut child = command
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| AppError::InternalError(format!("Cannot start pg_restore: {error}")))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::InternalError("Missing pg_restore catalog output".into()))?;
+        .map_err(|error| AppError::InternalError(format!("Cannot start {tool}: {error}")))?;
+    supervise_child(&mut child, tool, owner, stop, catalog).await
+}
+
+pub(super) async fn supervise_child(
+    child: &mut tokio::process::Child,
+    tool: &str,
+    owner: Option<&BackupContext>,
+    mut stop: Option<watch::Receiver<bool>>,
+    catalog: bool,
+) -> AppResult<()> {
+    let result = tokio::select! {
+        biased;
+        _ = async {
+            if let Some(rx) = &mut stop {
+                emby_core::concurrency::wait_for_shutdown(rx).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err(AppError::ServiceUnavailable("Server is shutting down".into())),
+        status = read_and_wait(child, catalog) => status,
+    };
+    let status = match result {
+        Ok(status) => status,
+        Err(error) => {
+            if let Err(kill_error) = child.start_kill() {
+                warn!(%kill_error, tool, "Cannot signal backup subprocess");
+            }
+            if let Err(wait_error) = child.wait().await {
+                if let Some(state) = owner {
+                    state.mark_dirty();
+                }
+                return Err(AppError::InternalError(format!(
+                    "{error}; cannot reap {tool}: {wait_error}"
+                )));
+            }
+            return Err(error);
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else if catalog {
+        Err(AppError::ValidationError(
+            "Backup database dump is invalid".into(),
+        ))
+    } else {
+        Err(AppError::InternalError(format!(
+            "{tool} exited with {status}"
+        )))
+    }
+}
+
+async fn read_and_wait(
+    child: &mut tokio::process::Child,
+    catalog: bool,
+) -> AppResult<std::process::ExitStatus> {
+    if !catalog {
+        return Ok(child.wait().await?);
+    }
+    tokio::time::timeout(DUMP_LIST_TIMEOUT, async {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| AppError::InternalError("Missing pg_restore catalog output".into()))?;
+        check_dump_contents(stdout).await?;
+        Ok(child.wait().await?)
+    })
+    .await
+    .map_err(|_| AppError::ValidationError("PostgreSQL dump verification timed out".into()))?
+}
+
+/// Both table definitions and data sections are required before closing
+/// the live pool. Bound the catalog reader even for untrusted uploads.
+async fn check_dump_contents(stdout: tokio::process::ChildStdout) -> AppResult<()> {
+    use std::collections::BTreeSet;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
     let mut definitions: BTreeSet<String> =
         emby_db::covered_seaorm_table_names().into_iter().collect();
     definitions.insert("_sqlx_migrations".to_owned());
     let mut data = definitions.clone();
-    let mut lines = BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(65537)
+            .read_line(&mut line)
+            .await
+            .map_err(|_| AppError::ValidationError("Invalid PostgreSQL dump catalog".into()))?;
+        if n == 0 {
+            break;
+        }
+        if n > 65536 {
+            return Err(AppError::ValidationError(
+                "Oversized PostgreSQL dump catalog line".into(),
+            ));
+        }
         let Some((id, rest)) = line.split_once(';') else {
             continue;
         };
@@ -234,11 +507,6 @@ async fn check_dump_contents(input: &Path) -> AppResult<()> {
             _ => {}
         }
     }
-    if !child.wait().await?.success() {
-        return Err(AppError::ValidationError(
-            "Backup database dump is invalid".into(),
-        ));
-    }
     if let Some(table) = definitions.first().or_else(|| data.first()) {
         return Err(AppError::ValidationError(format!(
             "Backup database dump is incomplete: missing definition or data for {table}"
@@ -248,52 +516,68 @@ async fn check_dump_contents(input: &Path) -> AppResult<()> {
 }
 
 pub(super) async fn create_database_dump(
-    params: &PgConnectionParams<'_>,
+    params: &PgConnectionParams,
     output: &Path,
+    state: Option<&BackupContext>,
 ) -> AppResult<VerifiedDump> {
-    run_command(&mut build_pg_dump_command(params, output), "pg_dump").await?;
-    verify_database_dump(output).await
+    run_child(
+        &mut build_pg_dump_command(params, output),
+        "pg_dump",
+        state,
+        false,
+    )
+    .await?;
+    verify_database_dump(output, state).await
 }
 
 /// The dump and the image owners must see the same commits. Release the
 /// exporting transaction before inspecting the dump or reading image files.
 pub(super) async fn dump_with_images(
-    params: &PgConnectionParams<'_>,
+    params: &PgConnectionParams,
     output: &Path,
     snapshot: BackupSnapshot,
+    state: Option<&BackupContext>,
 ) -> AppResult<BackupImagePaths> {
     let mut command = build_pg_dump_command(params, output);
     command.arg("--snapshot").arg(snapshot.name());
-    run_command(&mut command, "pg_dump").await?;
+    run_child(&mut command, "pg_dump", state, false).await?;
     let paths = snapshot.finish().await?;
-    verify_database_dump(output).await?;
+    verify_database_dump(output, state).await?;
     Ok(paths)
 }
 
+// Inside the destructive window retain ownership but ignore shutdown until
+// installation or rollback completes. Never overlap two restore processes.
+pub(super) async fn run_protected_restore(
+    state: &BackupContext,
+    command: &mut Command,
+) -> AppResult<()> {
+    spawn_and_supervise(command, "pg_restore", Some(state), None, false).await
+}
+
 pub(super) async fn run_database_restore(
-    params: &PgConnectionParams<'_>,
+    state: &BackupContext,
+    endpoint: &VerifiedEndpoint,
     input: &VerifiedDump,
     incoming_files: Option<(&AppConfig, &Path)>,
 ) -> AppResult<()> {
-    let mut command = build_pg_restore_command(params, &input.0);
+    let mut command = build_pg_restore_command(&endpoint.params, &input.0);
     // The full dump recreates all tables and their foreign keys together.
-    emby_db::pool::reset_public_schema(params.database_url)
+    emby_db::pool::reset_public_schema(&endpoint.connection)
         .await
         .map_err(|error| {
             AppError::InternalError(format!(
                 "Cannot reset database schema before restore: {error}"
             ))
         })?;
-    run_command(&mut command, "pg_restore").await?;
+    run_protected_restore(state, &mut command).await?;
 
     // Verify migration checksums and schema compatibility inside the rollback window.
-    let verify_pool = emby_db::pool::create_pool(params.database_url, 2)
-        .await
-        .map_err(|error| {
-            AppError::InternalError(format!(
-                "Cannot open restored database for schema verification: {error}"
-            ))
-        })?;
+    let verify_pool = endpoint.connection.open_pool().await.map_err(|error| {
+        AppError::InternalError(format!(
+            "Cannot open restored database for schema verification: {error}"
+        ))
+    })?;
     let result = async {
         emby_db::pool::run_migrations(&verify_pool)
             .await

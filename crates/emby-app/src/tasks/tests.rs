@@ -485,3 +485,137 @@ async fn claimed_task_stays_registered_and_active_across_queue_handoff() -> anyh
     assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn rolled_back_claim_cannot_wake_its_own_permanent_pause() -> anyhow::Result<()> {
+    use super::service::{SettlementKind, Undelivered};
+    let claim = SettlementKind::Undelivered(Undelivered::UnconfirmedClaim);
+    let (_, service, _commands) = closed_lazy_task_service(1).await?;
+    let (stop, shutdown) = watch::channel(false);
+    let (_close, stopping) = watch::channel(false);
+    let (_job_stop, jobs) = watch::channel(false);
+    let passes = std::cell::Cell::new(0);
+    service.notify_settled(&claim, false);
+    assert!(service.settlements().notified().now_or_never().is_none());
+    service.notify(); // This change predates the failed dispatch.
+    let scheduler = super::scheduler::run_scheduler_loop_with_jobs(
+        (
+            service.schedule_changes(),
+            service.settlements(),
+            service.scheduler_health(),
+        ),
+        shutdown,
+        stopping,
+        jobs,
+        || {
+            passes.set(passes.get() + 1);
+            service.notify_settled(&claim, false);
+            std::future::ready(Err(settlement_sqlstate("23514")))
+        },
+        || async { panic!("failed claim must not query the schedule") },
+        |_| async { panic!("permanent failure armed retry") },
+    );
+    tokio::pin!(scheduler);
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert!(service.scheduler_failed());
+    // Even a real completion cannot release a permanent-error pause.
+    service.notify_settled(&claim, true);
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(passes.get(), 1);
+    service.commit_schedule(async { Ok(()) }).await?;
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(passes.get(), 2);
+    stop.send_replace(true);
+    scheduler.await;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduler_pauses_on_permanent_errors_until_notified() {
+    for dispatch_failure in [true, false] {
+        let notify = Notify::new();
+        let (stop, shutdown) = watch::channel(false);
+        let (_close, stopping) = watch::channel(false);
+        let passes = std::cell::Cell::new(0);
+        let scheduler = run_scheduler_loop(
+            &notify,
+            shutdown,
+            stopping,
+            || {
+                passes.set(passes.get() + 1);
+                std::future::ready(if dispatch_failure {
+                    Err(settlement_sqlstate("23514"))
+                } else {
+                    Ok(())
+                })
+            },
+            || async { Err(settlement_sqlstate("08P01")) },
+            |_| async { panic!("permanent failure armed retry") },
+        );
+        tokio::pin!(scheduler);
+        assert!(futures_util::poll!(&mut scheduler).is_pending());
+        tokio::time::advance(Duration::from_secs(3600)).await;
+        assert!(futures_util::poll!(&mut scheduler).is_pending());
+        assert_eq!(passes.get(), 1);
+        notify.notify_one();
+        assert!(futures_util::poll!(&mut scheduler).is_pending());
+        assert_eq!(passes.get(), 2);
+        stop.send_replace(true);
+        scheduler.await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_limit_signals_only_the_claim_and_keeps_cleanup_owned() -> anyhow::Result<()> {
+    for budget in [None, Some(Duration::from_secs(2))] {
+        let registry = JobCancellationRegistry::new();
+        let (rx, registration) = registry.register("same");
+        let (done, cleanup) = oneshot::channel::<()>();
+        let worker = super::supervisor::enforce_runtime(cleanup, budget, registration.handle());
+        tokio::pin!(worker);
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        let (newer, _other) = registry.register("same");
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(futures_util::poll!(&mut worker).is_pending());
+        assert_eq!(*rx.borrow(), budget.map(|_| CancelReason::UserRequested));
+        assert_eq!(*newer.borrow(), None);
+        assert!(done.send(()).is_ok());
+        worker.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_schedule_commit_ack_wakes_scheduler_without_a_deadline() -> anyhow::Result<()> {
+    let (_, service, _commands) = closed_lazy_task_service(1).await?;
+    let (stop, shutdown) = watch::channel(false);
+    let (_close, stopping) = watch::channel(false);
+    let passes = std::cell::Cell::new(0);
+    let scheduler = run_scheduler_loop(
+        service.schedule_changes(),
+        shutdown,
+        stopping,
+        || std::future::ready(Ok(())),
+        || {
+            passes.set(passes.get() + 1);
+            std::future::ready(Ok(None))
+        },
+        |_| async { panic!("unexpected timer") },
+    );
+    tokio::pin!(scheduler);
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(passes.get(), 1);
+    let committed = std::cell::Cell::new(false);
+    let result = service
+        .commit_schedule(async {
+            committed.set(true);
+            Err(settlement_sqlstate("08006"))
+        })
+        .await;
+    assert!(result.is_err() && committed.get());
+    assert!(futures_util::poll!(&mut scheduler).is_pending());
+    assert_eq!(passes.get(), 2);
+    stop.send_replace(true);
+    scheduler.await;
+    Ok(())
+}

@@ -21,11 +21,13 @@ pub(super) async fn get_configuration(
 pub(super) async fn get_metadata_provider_settings(
     State(state): State<SystemRoutes>,
     Extension(auth): Extension<AuthenticatedUser>,
-) -> ApiResult<Json<emby_dto::admin::MetadataProviderSettings>> {
+) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state.accounts, &auth, "ManageServer").await?;
-    Ok(Json(
-        state.configuration.get_metadata_provider_settings().await?,
-    ))
+    let settings = state.configuration.get_metadata_provider_settings().await?;
+    let configured = !settings.http_proxy.is_empty();
+    let mut response = json!(settings);
+    response["HttpProxyConfigured"] = json!(configured);
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 pub(super) async fn update_configuration(
     State(state): State<SystemRoutes>,

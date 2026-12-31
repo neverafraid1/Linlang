@@ -127,7 +127,6 @@ export default function LogsPage() {
     let pending = false
     let stopped = false
     let failures = 0
-    let previousTotal = 0
     let timer: number | undefined
     let periodic: number | undefined
 
@@ -150,10 +149,9 @@ export default function LogsPage() {
       let wait = 1000
       try {
         const snapshot = await fetchLogTail(
-          (start, limit) => api.getLogLines(selectedLog, start, limit, signal), lineCount, previousTotal,
+          limit => api.getLogLines(selectedLog, 0, limit, signal, true), lineCount,
         )
         if (signal.aborted) return
-        previousTotal = snapshot.total
         setLines(snapshot.lines)
         setTotalLines(snapshot.total)
         setError('')

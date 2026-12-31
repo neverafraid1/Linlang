@@ -33,6 +33,27 @@ async fn backup_download_upload_restore_roundtrip() {
             .create_and_login_user(&pool, "backup-admin", true)
             .await;
         let source_config = &source.state.config;
+        let Ok(endpoint) = emby_db::pool::BackupEndpoint::verify(&source.state.db).await else {
+            panic!("live endpoint verification failed");
+        };
+        let Ok(probe) = endpoint.open_pool().await else {
+            panic!("pinned database reconnect failed");
+        };
+        let live = source.state.db.connect_options();
+        let pinned = probe.connect_options();
+        assert_eq!(live.get_host(), pinned.get_host());
+        assert_eq!(live.get_port(), pinned.get_port());
+        assert_eq!(live.get_socket(), pinned.get_socket());
+        let Ok(transport) = emby_db::pool::backup_transport(&probe) else {
+            panic!("could not inspect pinned TLS options");
+        };
+        assert_eq!(transport["PGSSLMODE"], endpoint.ssl_mode);
+        if let Some(ip) = endpoint.address {
+            assert_eq!(transport["PGHOSTADDR"], ip.to_string());
+        } else {
+            assert!(live.get_socket().is_some() || live.get_host().starts_with('/'));
+        }
+        probe.close().await;
         std::fs::create_dir_all(&source_config.config_dir).unwrap();
         let marker = source_config.config_dir.join("backup-test.txt");
         std::fs::write(&marker, "snapshot").unwrap();
@@ -108,7 +129,36 @@ async fn backup_download_upload_restore_roundtrip() {
             // Reconnect only after the worker has handed off to supervision.
             target_pool.close().await;
             let path = format!("{BACKUPS}/{name}/Restore");
-            start_operation(&target, &path, &token, "restore").await;
+            let (stopping, stopped) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let admission = &target.state.jobs.maintenance;
+            let Ok(worker) = admission.start_worker(|mut stop| {
+                tokio::spawn(async move {
+                    assert!(stop.wait_for(|stop| *stop).await.is_ok());
+                    assert!(stopping.send(()).is_ok());
+                    assert!(held.await.is_ok());
+                })
+            }) else {
+                panic!("maintenance worker rejected")
+            };
+            let restore = start_operation(&target, &path, &token, "restore");
+            tokio::pin!(restore);
+            tokio::select! {
+                _ = &mut restore => panic!("restore bypassed the maintenance drain"),
+                result = stopped => assert!(result.is_ok()),
+            }
+            assert!(admission.admit().is_err());
+            assert!(!target.state.db.is_closed());
+            assert_eq!(*target.control_rx.borrow(), ServerControl::None);
+            assert!(
+                std::fs::read_to_string(&restored_marker)
+                    .is_ok_and(|v| v == "target before restore")
+            );
+            assert!(release.send(()).is_ok());
+            assert!(worker.await.is_ok());
+            restore.await;
+            assert!(admission.admit().is_err());
+            assert!(!*target.state.jobs.subscribe_job_shutdown().borrow());
             assert_eq!(*target.control_rx.borrow(), ServerControl::Restart);
             assert!(target.state.db.is_closed());
             let restored = emby_db::pool::create_pool(&config.database_url, 2)

@@ -63,8 +63,16 @@ async fn upload_backup(
     request: Request,
 ) -> ApiResult<(StatusCode, Json<UploadedBackup>)> {
     require_admin(&auth)?;
+    let mut shutdown = state.shutdown_signal();
     let uploaded = backup::upload(state, move |mut file| async move {
-        let size = receive_upload(request, &mut file).await;
+        let size = tokio::select! {
+            biased;
+            _ = emby_core::concurrency::wait_for_shutdown(&mut shutdown) =>
+                Err(AppError::ServiceUnavailable("Server is shutting down".into())),
+            result = receive_upload(request, &mut file) => result,
+        };
+        // A write already accepted by Tokio may still be completing.
+        // Flush before the owned upload removes or publishes its path.
         file.flush().await?;
         size
     })

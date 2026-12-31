@@ -489,6 +489,66 @@ fn invalid_or_expired_access_token_response() -> Response {
     .into_response()
 }
 
+/// Capture only the original peer and forwarding chain. Preserve duplicate
+/// headers and non-UTF8 bytes so the checked resolver sees exactly the same
+/// evidence after an HTTP upgrade as it did at initial authentication.
+struct WsNetworkEvidence {
+    headers: HeaderMap,
+    peer: Option<std::net::IpAddr>,
+}
+
+impl WsNetworkEvidence {
+    fn capture(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> Self {
+        let mut forwarded = HeaderMap::new();
+        for name in ["x-forwarded-for", "forwarded", "x-real-ip", "x-client-ip"] {
+            for value in headers.get_all(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        Self {
+            headers: forwarded,
+            peer,
+        }
+    }
+
+    fn is_lan(&self, network: &emby_app::runtime::ClientNetworkConfig) -> bool {
+        crate::access::resolve_client_network_with_networks(
+            &self.headers,
+            self.peer,
+            network.is_behind_proxy,
+            &network.local_networks,
+        )
+        .is_lan
+    }
+}
+
+// Authenticate before Axum extracts a management body. Keep the three
+// notification discovery endpoints available to regular users.
+fn notification_access(path: &str, method: &axum::http::Method, admin: bool) -> Option<Response> {
+    let path = strip_emby_prefix(path);
+    let test = path.eq_ignore_ascii_case("/Webhooks/Test");
+    if !admin
+        && (test
+            || [
+                "/Notifications/Services/Configured",
+                "/Notifications/Services/Test",
+                "/Notifications/Admin",
+                "/Webhooks/Sample",
+                "/Linlang/Webhooks/Test",
+                "/Linlang/Webhooks/Deliveries",
+            ]
+            .iter()
+            .any(|candidate| path.eq_ignore_ascii_case(candidate)))
+    {
+        return Some(ApiError::Forbidden("Administrator access required".into()).into_response());
+    }
+    if test && method == axum::http::Method::POST {
+        debug!("Received webhook test request");
+        return Some(StatusCode::NO_CONTENT.into_response());
+    }
+    None
+}
+
 pub async fn auth_middleware(
     State(state): State<Accounts>,
     mut req: Request<Body>,
@@ -582,6 +642,9 @@ pub async fn auth_middleware(
     {
         return denied;
     }
+    if let Some(response) = notification_access(&path, req.method(), session.is_admin) {
+        return response;
+    }
     req.extensions_mut().insert(AuthenticatedUser {
         user_id: session.user_id,
         user_name: session.user_name,
@@ -592,6 +655,17 @@ pub async fn auth_middleware(
         token,
         session_id: session.session_id,
     });
+    if is_websocket_path(&path)
+        || req.headers().contains_key(axum::http::header::UPGRADE)
+        || req.method() == axum::http::Method::CONNECT
+    {
+        let evidence = WsNetworkEvidence::capture(req.headers(), peer_ip);
+        return emby_app::runtime::with_ws_network(
+            move |network| evidence.is_lan(network),
+            next.run(req),
+        )
+        .await;
+    }
     next.run(req).await
 }
 #[cfg(test)]
@@ -1076,6 +1150,10 @@ mod tests {
             StatusCode::OK
         );
 
+        if let Err(error) = assert_upgrade_reclassification(&state, user_id).await {
+            panic!("upgrade test failed: {error}");
+        }
+
         // Corrupt server-wide EnableRemoteAccess fails closed on WAN (500), allows LAN (200).
         state.runtime_config.write().await.enable_remote_access = Some(Err(
             emby_core::DomainError::InvalidConfiguration("corrupt".into()),
@@ -1085,5 +1163,76 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(send("/Items", Some("tok-1"), lan).await, StatusCode::OK);
+    }
+
+    async fn assert_upgrade_reclassification(
+        state: &ServiceFactory,
+        user_id: uuid::Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use emby_app::runtime::{ClientNetworkConfig, WsConnectionKind, with_ws_network};
+        let mut headers = HeaderMap::new();
+        headers.append("x-forwarded-for", "203.0.113.20".parse()?);
+        headers.append("x-forwarded-for", "10.0.0.1".parse()?);
+        headers.insert("x-real-ip", "127.0.0.1".parse()?);
+        let peer = Some("127.0.0.1".parse()?);
+        for kind in [WsConnectionKind::Session, WsConnectionKind::LogStream] {
+            for (trust_proxy, revoke, expected) in [
+                (false, false, true),
+                (true, false, false),
+                (false, true, false),
+            ] {
+                let evidence = WsNetworkEvidence::capture(&headers, peer);
+                assert_eq!(
+                    evidence.headers.get_all("x-forwarded-for").iter().count(),
+                    2
+                );
+                let mut permit = with_ws_network(move |cfg| evidence.is_lan(cfg), async {
+                    state
+                        .session_cache
+                        .try_admit_ws_connection(user_id, kind)
+                        .unwrap_or_else(|error| panic!("socket admission: {error:?}"))
+                })
+                .await;
+                state.runtime_config.write().await.client_network = Some(ClientNetworkConfig {
+                    is_behind_proxy: trust_proxy,
+                    local_networks: vec![],
+                });
+                let cache = state.session_cache.clone();
+                let accounts = state.accounts();
+                let result = tokio::spawn(async move {
+                    let auth = AuthenticatedUser {
+                        user_id,
+                        user_name: Some("alice".into()),
+                        is_admin: false,
+                        is_api_key: false,
+                        device_id: "dev-1".into(),
+                        client_name: None,
+                        token: "tok-1".into(),
+                        session_id: "sess-1".into(),
+                    };
+                    let Some(_receiver) = permit.register("upgrade".into(), &auth, "dev-1") else {
+                        panic!("socket registration failed");
+                    };
+                    if revoke {
+                        cache.ws_connections.clear();
+                    }
+                    crate::access::is_ws_auth_still_active(&accounts, &auth, "dev-1").await
+                })
+                .await?;
+                assert_eq!(result, expected, "{kind:?}");
+                state.runtime_config.write().await.client_network =
+                    Some(ClientNetworkConfig::default());
+            }
+        }
+        headers.insert(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(b"\xff")?,
+        );
+        let evidence = WsNetworkEvidence::capture(&headers, peer);
+        assert!(!evidence.is_lan(&ClientNetworkConfig {
+            is_behind_proxy: true,
+            local_networks: vec![]
+        }));
+        Ok(())
     }
 }

@@ -16,6 +16,42 @@ use super::client::{ScrobbleClient, ScrobbleRequestContext};
 use super::provider::{ScrobbleProvider, ScrobbleRuntimeOverrides};
 
 const MAX_LOG_ENTRIES_PER_ACCOUNT: usize = 50;
+const LOG_ACTION_BYTES: usize = 64;
+const LOG_DETAIL_BYTES: usize = 1024;
+
+fn diagnostic(text: &str, limit: usize) -> String {
+    // Do not truncate a credential mid-value before redaction, or keep the
+    // original allocation in the per-account ring.
+    if text.len() > limit {
+        return "[oversized]".into();
+    }
+    let clean = emby_core::redaction::redact_log_text(text);
+    let lower = clean.to_ascii_lowercase();
+    if [
+        "bearer",
+        "basic ",
+        "credential",
+        "secret",
+        "authorization",
+        "device_code",
+        "password",
+        "token",
+        "api_key",
+        "api-key",
+        "apikey",
+        "cookie",
+    ]
+    .iter()
+    .any(|marker| lower.contains(*marker))
+    {
+        return "[REDACTED]".into();
+    }
+    clean[..clean.floor_char_boundary(limit.min(clean.len()))]
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 pub const PROGRESS_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 pub(super) type AccountKey = (Uuid, ScrobbleProvider);
@@ -37,6 +73,7 @@ impl CachedAccountPolicy {
         state: &'a ScrobbleContext,
         scrobble: &'a ScrobbleState,
         rate_wait_budget: Duration,
+        stop: &'a tokio::sync::watch::Receiver<bool>,
     ) -> ScrobbleRequestContext<'a> {
         ScrobbleRequestContext {
             state,
@@ -45,6 +82,7 @@ impl CachedAccountPolicy {
             provider: self.provider,
             expected_binding_version: self.binding_version,
             rate_wait_budget,
+            delivery_stop: Some(stop),
         }
     }
 
@@ -65,6 +103,8 @@ impl CachedAccountPolicy {
 #[derive(Default)]
 struct CachedAccountsSnapshot {
     revision: u64,
+    initialized: bool,
+    permanent_failure: bool,
     by_user: HashMap<Uuid, Vec<(u64, CachedAccountPolicy)>>,
 }
 
@@ -95,6 +135,8 @@ impl CachedAccountsSnapshot {
             self.by_user.extend(next);
         } else {
             self.by_user = next;
+            self.initialized = true;
+            self.permanent_failure = false;
         }
         true
     }
@@ -114,6 +156,7 @@ impl CachedAccountsSnapshot {
 /// `ScrobbleDispatcher`, and scheduled tasks (`scheduled_tasks.rs`).
 pub struct ScrobbleState {
     pub client: ScrobbleClient,
+    pub(super) snapshots: super::sync::LibrarySnapshots,
     accounts: RwLock<CachedAccountsSnapshot>,
     logs: DashMap<(Uuid, ScrobbleProvider), StdMutex<VecDeque<ScrobbleLogEntry>>>,
     progress_backoff_until: DashMap<AccountKey, Instant>,
@@ -136,6 +179,7 @@ impl ScrobbleState {
     pub fn new_with_overrides(overrides: ScrobbleRuntimeOverrides) -> Self {
         Self {
             client: ScrobbleClient::new(overrides),
+            snapshots: Default::default(),
             accounts: RwLock::new(CachedAccountsSnapshot::default()),
             logs: DashMap::new(),
             progress_backoff_until: DashMap::new(),
@@ -179,7 +223,59 @@ impl ScrobbleState {
     }
 
     pub async fn reload(&self, state: &ScrobbleContext) -> AppResult<()> {
-        self.reload_scope(state, None).await
+        let result = self.reload_scope(state, None).await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.is_retryable_db_error())
+        {
+            self.accounts.write().await.permanent_failure = true;
+        }
+        result
+    }
+
+    /// False closes the producer immediately when admission is rejected
+    /// before either shutdown signal arrives.
+    pub(super) async fn recover_initial(
+        &self,
+        state: &ScrobbleContext,
+        shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        job_shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> bool {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            if super::client::is_cancelled(Some(shutdown))
+                || super::client::is_cancelled(Some(job_shutdown))
+            {
+                return true;
+            }
+            {
+                let cache = self.accounts.read().await;
+                if cache.initialized || cache.permanent_failure {
+                    return true;
+                }
+            }
+            let Some(owner) = state.jobs.try_track_job() else {
+                return false;
+            };
+            let result = self.reload(state).await;
+            drop(owner);
+            match result {
+                Ok(()) => return true,
+                Err(error) if error.is_retryable_db_error() => {
+                    tracing::warn!(%error, "Retrying initial scrobble load")
+                }
+                Err(error) => {
+                    tracing::error!(%error, "Scrobble initialization failed");
+                    return true;
+                }
+            }
+            tokio::select! {
+                _ = emby_core::concurrency::wait_for_shutdown(shutdown) => return true,
+                _ = emby_core::concurrency::wait_for_shutdown(job_shutdown) => return true,
+                _ = tokio::time::sleep_until(tokio::time::Instant::now() + delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(60));
+        }
     }
 
     pub(crate) async fn reload_user(&self, state: &ScrobbleContext, user: Uuid) -> AppResult<()> {
@@ -248,16 +344,16 @@ impl ScrobbleState {
         &self,
         user_id: Uuid,
         provider: ScrobbleProvider,
-        action: impl Into<String>,
+        action: impl AsRef<str>,
         success: bool,
-        detail: impl Into<String>,
+        detail: impl AsRef<str>,
     ) {
         let entry = ScrobbleLogEntry {
             timestamp: Utc::now(),
             provider: provider.as_str().to_string(),
-            action: action.into(),
+            action: diagnostic(action.as_ref(), LOG_ACTION_BYTES),
             success,
-            detail: detail.into(),
+            detail: diagnostic(detail.as_ref(), LOG_DETAIL_BYTES),
         };
         let queue_lock = self
             .logs
@@ -298,6 +394,38 @@ impl ScrobbleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_bound_and_redact_both_fields() {
+        let state = ScrobbleState::new();
+        let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
+        let huge = "密".repeat(100_000);
+        state.push_log(key.0, key.1, &huge, true, &huge);
+        state.push_log(
+            key.0,
+            key.1,
+            "access_token=privateval",
+            true,
+            "line\nrefresh_token=privateval",
+        );
+        state.push_log(
+            key.0,
+            key.1,
+            "Bearer privateval",
+            false,
+            "client_secret=privateval",
+        );
+        let logs = state.get_logs(key.0, key.1);
+        assert_eq!(logs.len(), 3);
+        for log in logs {
+            assert!(log.action.len() <= LOG_ACTION_BYTES);
+            assert!(log.detail.len() <= LOG_DETAIL_BYTES);
+            for field in [log.action, log.detail] {
+                assert!(!field.contains("privateval"));
+                assert!(!field.contains(char::is_control));
+            }
+        }
+    }
 
     #[test]
     fn a_stale_read_cannot_resurrect_a_removed_binding_or_user() {

@@ -5,13 +5,27 @@ use emby_core::error::{DomainError, DomainResult};
 /// Serialize read/modify/publish operations separately from access to the live snapshot.
 #[derive(Default)]
 pub struct RuntimeConfigStore {
-    system_config_update_lock: tokio::sync::Mutex<()>,
+    system_config_update_lock: Arc<tokio::sync::Mutex<()>>,
     snapshot: RwLock<RuntimeConfig>,
 }
 
 impl RuntimeConfigStore {
-    pub async fn lock_updates(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.system_config_update_lock.lock().await
+    pub async fn lock_updates(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.system_config_update_lock.clone().lock_owned().await
+    }
+
+    pub(crate) async fn ui_culture(&self, db: &emby_db::PgPool) -> crate::AppResult<String> {
+        if let Some(culture) = self.read().await.ui_culture.clone() {
+            return Ok(culture);
+        }
+        let _update = self.lock_updates().await;
+        if let Some(culture) = self.read().await.ui_culture.clone() {
+            return Ok(culture);
+        }
+        let value = emby_db::repo::settings::get(db, "ui_culture").await?;
+        let culture = value.unwrap_or_else(|| "zh-CN".to_owned());
+        self.write().await.ui_culture = Some(culture.clone());
+        Ok(culture)
     }
 
     pub async fn client_network(
@@ -190,8 +204,38 @@ impl ClientNetworkConfig {
         "local_network_subnets",
     ];
 
+    pub(crate) fn valid_network(entry: &str) -> bool {
+        let (ip, prefix) = match entry.split_once('/') {
+            None => (entry, None),
+            Some((ip, bits)) if bits.bytes().all(|b| b.is_ascii_digit()) => {
+                let Ok(bits) = bits.parse::<u8>() else {
+                    return false;
+                };
+                (ip, Some(bits))
+            }
+            _ => return false,
+        };
+        ip.parse::<std::net::IpAddr>().is_ok_and(|addr| {
+            prefix.is_none_or(|bits| bits <= if addr.is_ipv4() { 32 } else { 128 })
+        })
+    }
+
+    pub(crate) fn validate_list(key: &str, raw: &str) -> DomainResult<()> {
+        if !raw.is_empty() && !raw.split(',').all(|item| Self::valid_network(item.trim())) {
+            return Err(DomainError::InvalidConfiguration(format!(
+                "Invalid persisted network in {key}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn from_settings(settings: &HashMap<String, String>) -> DomainResult<Self> {
         let [proxy, addresses, subnets] = Self::KEYS;
+        for key in [addresses, subnets] {
+            if let Some(raw) = settings.get(key) {
+                Self::validate_list(key, raw)?;
+            }
+        }
         Ok(Self {
             is_behind_proxy: persisted_flag(proxy, settings.get(proxy).map(String::as_str), false)?,
             local_networks: [addresses, subnets]
@@ -260,12 +304,14 @@ fn ip_matches_local_network(ip: std::net::IpAddr, configured: &str) -> bool {
 
 impl RuntimeConfig {
     pub fn load_settings(&mut self, settings: &HashMap<String, String>) -> DomainResult<()> {
+        self.ui_culture = Some("zh-CN".to_owned());
         self.delete_settings_ready = false;
         let mut invalid = None;
         for (key, value) in settings {
             if key != "hardware_acceleration"
                 && key != "remote_client_bitrate_limit"
                 && key != "enable_remote_access"
+                && !ClientNetworkConfig::KEYS.contains(&key.as_str())
                 && !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
             {
@@ -305,8 +351,21 @@ impl RuntimeConfig {
                 invalid.get_or_insert(error);
             }
         }
-        self.client_network = Some(ClientNetworkConfig::from_settings(settings)?);
-        ScanDeleteSettings::from_settings(settings)?.publish(self);
+        self.client_network = match ClientNetworkConfig::from_settings(settings) {
+            Ok(network) => Some(network),
+            Err(error) => {
+                tracing::error!(%error, "Cannot load client network settings");
+                invalid.get_or_insert(error);
+                None
+            }
+        };
+        match ScanDeleteSettings::from_settings(settings) {
+            Ok(deletion) => deletion.publish(self),
+            Err(error) => {
+                tracing::error!(%error, "Cannot load scan deletion policy");
+                invalid.get_or_insert(error);
+            }
+        }
         if let Some(error) = invalid {
             return Err(error);
         }
@@ -333,6 +392,7 @@ impl RuntimeConfig {
                     value.filter(|v| !v.trim().is_empty()).map(str::to_owned);
             }
             "server_name" => self.server_name = text(),
+            "ui_culture" => self.ui_culture = Some(value.unwrap_or("zh-CN").to_owned()),
             "preferred_metadata_language" => {
                 self.preferred_metadata_language = value.map(str::to_owned)
             }
@@ -356,7 +416,12 @@ impl RuntimeConfig {
                 self.client_network = None;
                 persisted_flag(key, value, false)?;
             }
-            "local_network_addresses" | "local_network_subnets" => self.client_network = None,
+            "local_network_addresses" | "local_network_subnets" => {
+                self.client_network = None;
+                if let Some(raw) = value {
+                    ClientNetworkConfig::validate_list(key, raw)?;
+                }
+            }
             "remote_client_bitrate_limit" => {
                 let parsed = persisted_remote_bitrate_limit(value);
                 self.remote_client_bitrate_limit = Some(parsed.clone());
@@ -429,6 +494,30 @@ mod tests {
             let settings = HashMap::from([(key.to_owned(), "invalid".to_owned())]);
             assert!(live.load_settings(&settings).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn invalid_network_does_not_skip_independent_deletion_settings() -> DomainResult<()> {
+        for (key, value) in [
+            ("is_behind_proxy", "invalid"),
+            ("local_network_addresses", "192.0.2.1/"),
+            ("local_network_subnets", "192.0.2.0/24,,::1"),
+        ] {
+            let mut rt = RuntimeConfig::default();
+            rt.load_settings(&HashMap::new())?;
+            let mut settings = HashMap::from([
+                (key.to_owned(), value.to_owned()),
+                (MIN_ITEMS.to_owned(), "37".to_owned()),
+            ]);
+            assert!(rt.load_settings(&settings).is_err());
+            assert!(rt.client_network.is_none());
+            assert!(rt.delete_settings_ready);
+            assert_eq!(rt.scan_delete_protect_min_items, 37);
+            settings.insert(MAX_RATIO.into(), "101".into());
+            assert!(rt.load_settings(&settings).is_err());
+            assert!(!rt.delete_settings_ready);
+        }
+        Ok(())
     }
 
     #[test]
@@ -629,6 +718,24 @@ mod tests {
         assert!(config.is_local_ip(Some("203.0.113.42".parse()?)));
         assert!(!config.is_local_ip(Some("198.51.100.7".parse()?)));
         assert!(!config.is_local_ip(None));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loaded_culture_never_needs_an_activity_database_read() -> crate::AppResult<()> {
+        let state = crate::runtime::tests::test_state();
+        let store = state.runtime_config;
+        state.db.close().await;
+        store.write().await.load_settings(&HashMap::new())?;
+        assert_eq!(store.ui_culture(&state.db).await?, "zh-CN");
+        store
+            .write()
+            .await
+            .apply_setting("ui_culture", Some("en-US"))?;
+        assert_eq!(store.ui_culture(&state.db).await?, "en-US");
+        store.write().await.ui_culture = None;
+        assert!(store.ui_culture(&state.db).await.is_err());
+        assert!(store.read().await.ui_culture.is_none());
         Ok(())
     }
 }

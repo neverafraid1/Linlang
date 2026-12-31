@@ -20,20 +20,24 @@ struct Sample {
 impl Sample {
     fn due(&mut self, ticks: Option<i64>, at: DateTime<Utc>, rate: f64) -> bool {
         let expected = if self.paused {
-            self.ticks
+            Some(self.ticks)
         } else {
             let elapsed = (at - self.at).num_milliseconds().max(0);
-            self.ticks
-                .saturating_add((elapsed as f64 * self.rate * 10_000.0).round() as i64)
+            let delta = (elapsed as f64 * self.rate * 10_000.0).round();
+            // A projection outside the tick domain cannot rule out a seek.
+            (delta < i64::MAX as f64)
+                .then_some(delta as i64)
+                .and_then(|d| self.ticks.checked_add(d))
         };
         // A speed change starts a new projection, not a new keepalive interval.
         if self.rate != rate {
             self.at = at;
-            self.ticks = ticks.unwrap_or(expected).max(0);
+            self.ticks = ticks.or(expected).unwrap_or(self.ticks).max(0);
             self.rate = rate;
         }
         ticks.is_some_and(|ticks| {
-            ticks.max(0).abs_diff(expected) > SEEK_THRESHOLD_TICKS || at - self.sent_at >= KEEPALIVE
+            expected.is_none_or(|projected| ticks.max(0).abs_diff(projected) > SEEK_THRESHOLD_TICKS)
+                || at - self.sent_at >= KEEPALIVE
         })
     }
 }
@@ -224,6 +228,18 @@ mod tests {
 
     #[test]
     fn variable_rates_preserve_real_seeks_and_the_keepalive_deadline() {
+        let start_at = DateTime::UNIX_EPOCH;
+        let mut sample = Sample {
+            ticks: 0,
+            at: start_at,
+            sent_at: start_at,
+            rate: 40.0,
+            paused: false,
+        };
+        let next = start_at + chrono::Duration::seconds(1);
+        assert!(!sample.due(Some(400_000_000), next, f64::MAX));
+        assert!(sample.due(Some(i64::MAX), next + chrono::Duration::seconds(1), 1.0));
+
         let mut observer = PlaybackObserver::default();
         let mut start = event(
             0,
@@ -267,13 +283,13 @@ mod tests {
         let mut observer = PlaybackObserver::default();
         let clock = play(Some(&mut observer));
         assert_eq!(clock, play(None));
-        let stop = clock
-            .stop_observation(
-                None,
-                false,
-                DateTime::UNIX_EPOCH + chrono::Duration::hours(1),
-            )
-            .unwrap();
+        let Some(stop) = clock.stop_observation(
+            None,
+            false,
+            DateTime::UNIX_EPOCH + chrono::Duration::hours(1),
+        ) else {
+            panic!("expected a final observation")
+        };
         assert_eq!(stop.ticks, 50_000_000);
         assert_eq!(stop.observed_at.timestamp(), 1022);
         let stopped = event(

@@ -3,7 +3,9 @@ mod health;
 use crate::runtime::non_empty_config_value;
 use crate::{
     AppError, AppResult,
-    runtime::{JobRuntime, RuntimeConfigStore, ScanDeleteSettings},
+    runtime::{
+        ClientNetworkConfig, JobRuntime, RuntimeConfig, RuntimeConfigStore, ScanDeleteSettings,
+    },
 };
 use emby_core::config::HARDWARE_TOGGLE;
 use emby_core::config::{
@@ -110,6 +112,34 @@ fn masked_secret(secret: &Option<String>) -> Option<&'static str> {
     secret.as_ref().map(|_| MASKED_SECRET)
 }
 
+// Keep the proxy write-only whenever its URL can contain credentials or
+// other private data. A full-form save may echo the sentinel unchanged.
+fn display_proxy(raw: &str) -> &str {
+    if raw.is_empty()
+        || reqwest::Url::parse(raw).is_ok_and(|url| {
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(url.path(), "" | "/")
+                && !raw.contains('@')
+        })
+    {
+        raw
+    } else {
+        MASKED_SECRET
+    }
+}
+
+fn plain_limit(key: &str) -> Option<i64> {
+    match key {
+        "public_port" => Some(i64::from(u16::MAX)),
+        "library_monitor_delay_seconds" | "simultaneous_stream_limit" => Some(i64::from(i32::MAX)),
+        _ => None,
+    }
+}
+
 fn read_scalar<T: std::str::FromStr>(
     settings: &std::collections::HashMap<String, String>,
     key: &str,
@@ -139,7 +169,19 @@ impl Configuration {
         )?;
 
         let bool_setting = |key: &str, default: bool| read_scalar(&db_settings, key, default);
-        let num_setting = |key: &str, default: i64| read_scalar(&db_settings, key, default);
+        ClientNetworkConfig::from_settings(&db_settings)?;
+        if let Some(raw) = db_settings.get("remote_ip_filter") {
+            ClientNetworkConfig::validate_list("remote_ip_filter", raw)?;
+        }
+        let num_setting = |key: &str, default: i64| {
+            let value = read_scalar(&db_settings, key, default)?;
+            if plain_limit(key).is_some_and(|max| !(0..=max).contains(&value)) {
+                return Err(AppError::InternalError(format!(
+                    "Invalid stored configuration field {key}"
+                )));
+            }
+            Ok(value)
+        };
         let str_setting = |key: &str, default: &str| {
             db_settings
                 .get(key)
@@ -306,7 +348,10 @@ impl Configuration {
             open_subtitles_username_configured: configured_username,
             open_subtitles_password: masked_secret(&opensubtitles_password).map(str::to_owned),
             open_subtitles_password_configured: opensubtitles_password.is_some(),
-            http_proxy: settings.get("http_proxy").cloned().unwrap_or_default(),
+            http_proxy: settings
+                .get("http_proxy")
+                .map(|raw| display_proxy(raw).to_owned())
+                .unwrap_or_default(),
         })
     }
 }
@@ -451,6 +496,41 @@ fn hardware_preference(
     }))
 }
 
+// Called under lock_updates. Decode the merged trust settings before the
+// write, including keys omitted from partial requests. A full replacement
+// can repair invalid storage but an unrelated edit cannot normalize it away.
+async fn staged_network(
+    state: &Configuration,
+    updates: &[(&str, Option<&str>)],
+) -> AppResult<Option<ClientNetworkConfig>> {
+    let keys = ClientNetworkConfig::KEYS;
+    if !updates.iter().any(|(key, _)| keys.contains(key)) {
+        return Ok(None);
+    }
+    let mut values = emby_db::repo::settings::get_values(&state.db, &keys).await?;
+    for &(key, value) in updates {
+        if keys.contains(&key) {
+            if let Some(raw) = value {
+                values.insert(key.to_owned(), raw.to_owned());
+            } else {
+                values.remove(key);
+            }
+        }
+    }
+    Ok(Some(ClientNetworkConfig::from_settings(&values)?))
+}
+
+fn same_network(old: &ClientNetworkConfig, next: &ClientNetworkConfig) -> bool {
+    let networks = |config: &ClientNetworkConfig| {
+        config
+            .local_networks
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    old.is_behind_proxy == next.is_behind_proxy && networks(old) == networks(next)
+}
+
 /// Both Emby configuration endpoints commit the same encoding preferences.
 /// Keep all live changes behind the successful batch write.
 async fn commit_configuration(
@@ -487,11 +567,48 @@ async fn commit_configuration(
             }),
         ));
     }
+    let network = staged_network(state, &updates).await?;
+    let tracks = match persist_configuration(state, &updates, track_preferences).await {
+        Ok(tracks) => tracks,
+        Err(error) => {
+            // A failed acknowledgement may follow a durable commit. Keep
+            // the update owner until invalidation and readback have settled.
+            if matches!(error, AppError::Db(_) | AppError::IoError(_))
+                && let Err(reload) =
+                    reconcile_configuration(state, &updates, track_preferences).await
+            {
+                tracing::error!(%reload, "Configuration readback failed after uncertain commit");
+            }
+            return Err(error);
+        }
+    };
+    let revoke_sessions = {
+        let mut rt = state.runtime_config.write().await;
+        publish_configuration(&mut rt, &updates, network, tracks)?
+    };
+    if revoke_sessions {
+        state.session_cache.evict_all_cached_sessions_and_sockets();
+    }
+    if let Some(preference) = hardware {
+        state
+            .limits
+            .transcode_manager
+            .refresh_hardware_acceleration(preference)
+            .await;
+    }
+    Ok(())
+}
+
+async fn persist_configuration(
+    state: &Configuration,
+    updates: &[(&str, Option<&str>)],
+    track_preferences: Option<&Value>,
+) -> AppResult<Option<PlaybackTrackPreferences>> {
     let pool = &state.db;
     let tracks = if let Some(request) = track_preferences.filter(|value| !value.is_null()) {
         let saved = emby_db::repo::settings::apply_batch_with_edit(
             pool,
-            &updates,
+            updates,
             PLAYBACK_TRACK_PREFERENCES_SETTING_KEY,
             |stored| {
                 let prefs = PlaybackTrackPreferences::updated(stored, request)?;
@@ -506,24 +623,119 @@ async fn commit_configuration(
         .await?;
         Some(saved)
     } else {
-        emby_db::repo::settings::apply_batch(pool, &updates).await?;
+        emby_db::repo::settings::apply_batch(pool, updates).await?;
         None
     };
-    let remote_access_disabled = {
+    Ok(tracks)
+}
+
+fn publish_configuration(
+    rt: &mut RuntimeConfig,
+    updates: &[(&str, Option<&str>)],
+    network: Option<ClientNetworkConfig>,
+    tracks: Option<PlaybackTrackPreferences>,
+) -> AppResult<bool> {
+    // Compare against the published snapshot, including on a replay where
+    // the database already contains the requested values.
+    let network_changed = network.as_ref().is_some_and(|next| {
+        rt.client_network
+            .as_ref()
+            .is_none_or(|old| !same_network(old, next))
+    });
+    let previous_access = rt
+        .enable_remote_access
+        .as_ref()
+        .and_then(|v| v.as_ref().ok())
+        .copied();
+    if let Some(prefs) = tracks {
+        rt.playback_track_preferences = Ok(prefs);
+    }
+    for &(key, value) in updates {
+        rt.apply_setting(key, value)?;
+    }
+    if let Some(next) = network {
+        rt.client_network = Some(next);
+    }
+    let access_changed = updates
+        .iter()
+        .any(|(key, _)| *key == "enable_remote_access")
+        && previous_access
+            .is_none_or(|old| !matches!(rt.enable_remote_access, Some(Ok(next)) if old == next));
+    Ok(network_changed || access_changed)
+}
+
+fn invalidate_configuration(rt: &mut RuntimeConfig, keys: &[&str]) -> bool {
+    let network = keys
+        .iter()
+        .any(|key| ClientNetworkConfig::KEYS.contains(key));
+    if network {
+        rt.client_network = None;
+    }
+    for &key in keys {
+        match key {
+            "enable_remote_access" => rt.enable_remote_access = None,
+            "remote_client_bitrate_limit" => rt.remote_client_bitrate_limit = None,
+            "ui_culture" => rt.ui_culture = None,
+            PLAYBACK_TRACK_PREFERENCES_SETTING_KEY => {
+                rt.playback_track_preferences =
+                    Err(emby_core::error::DomainError::InvalidConfiguration(
+                        "Playback preferences require reconciliation".into(),
+                    ));
+            }
+            key if ScanDeleteSettings::KEYS.contains(&key) => rt.delete_settings_ready = false,
+            _ => {}
+        }
+    }
+    network || keys.contains(&"enable_remote_access")
+}
+
+async fn reconcile_configuration(
+    state: &Configuration,
+    updates: &[(&str, Option<&str>)],
+    tracks: Option<&Value>,
+) -> AppResult<()> {
+    let mut keys: Vec<_> = updates.iter().map(|(key, _)| *key).collect();
+    if tracks.is_some_and(|request| !request.is_null()) {
+        keys.push(PLAYBACK_TRACK_PREFERENCES_SETTING_KEY);
+    }
+    let revoke = {
         let mut rt = state.runtime_config.write().await;
-        let was_enabled = !matches!(rt.enable_remote_access, Some(Ok(false)));
-        if let Some(prefs) = tracks {
-            rt.playback_track_preferences = Ok(prefs);
-        }
-        for (key, value) in updates {
-            rt.apply_setting(key, value)?;
-        }
-        was_enabled && matches!(rt.enable_remote_access, Some(Ok(false)))
+        invalidate_configuration(&mut rt, &keys)
     };
-    if remote_access_disabled {
+    if revoke {
         state.session_cache.evict_all_cached_sessions_and_sockets();
     }
-    if let Some(preference) = hardware {
+    let network = keys
+        .iter()
+        .any(|key| ClientNetworkConfig::KEYS.contains(key));
+    let deletion = keys
+        .iter()
+        .any(|key| ScanDeleteSettings::KEYS.contains(key));
+    if network {
+        keys.extend(ClientNetworkConfig::KEYS);
+    }
+    if deletion {
+        keys.extend(ScanDeleteSettings::KEYS);
+    }
+    let stored = emby_db::repo::settings::get_values(&state.db, &keys).await?;
+    let values: Vec<_> = keys
+        .iter()
+        .map(|&key| (key, stored.get(key).map(String::as_str)))
+        .collect();
+    let next = network
+        .then(|| ClientNetworkConfig::from_settings(&stored))
+        .transpose()?;
+    let policy = deletion
+        .then(|| ScanDeleteSettings::from_settings(&stored))
+        .transpose()?;
+    {
+        let mut rt = state.runtime_config.write().await;
+        publish_configuration(&mut rt, &values, next, None)?;
+        if let Some(policy) = policy {
+            policy.publish(&mut rt);
+        }
+    }
+    if let Some(preference) = stored.get("hardware_acceleration") {
         state
             .limits
             .transcode_manager
@@ -588,7 +800,17 @@ fn stage_plain_settings(
         ),
         ("SimultaneousStreamLimit", "simultaneous_stream_limit"),
     ] {
-        if let Some(value) = body.get(field).and_then(Value::as_i64) {
+        if let Some(number) = body.get(field).filter(|v| v.is_number()) {
+            let max = plain_limit(key)
+                .ok_or_else(|| AppError::InternalError(format!("Missing range for {key}")))?;
+            let value = number
+                .as_i64()
+                .filter(|n| (0..=max).contains(n))
+                .ok_or_else(|| {
+                    AppError::ValidationError(format!(
+                        "{field} must be an integer between 0 and {max}"
+                    ))
+                })?;
             updates.push((key, Some(value.to_string())));
         }
     }
@@ -609,7 +831,15 @@ fn stage_plain_settings(
                         "{field} entries must be nonempty strings without commas"
                     )));
                 };
-                entries.push(entry);
+                if field == "SortRemoveWords" {
+                    entries.push(entry);
+                } else if ClientNetworkConfig::valid_network(entry.trim()) {
+                    entries.push(entry.trim());
+                } else {
+                    return Err(AppError::ValidationError(format!(
+                        "{field} requires IP addresses or CIDR networks"
+                    )));
+                }
             }
             updates.push((key, Some(entries.join(","))));
         }
@@ -702,14 +932,19 @@ fn stage_network_url_settings(
     body: &Value,
     db_updates: &mut Vec<(&'static str, Option<String>)>,
 ) -> AppResult<()> {
-    if let Some(proxy) = body.get("HttpProxy").and_then(Value::as_str) {
-        let proxy = proxy.trim();
+    if let Some(proxy) = body.get("HttpProxy").and_then(Value::as_str).map(str::trim)
+        && proxy != MASKED_SECRET
+    {
         if !proxy.is_empty() {
-            reqwest::Proxy::all(proxy).map_err(|error| {
-                AppError::ValidationError(format!("Invalid HTTP proxy URL: {error}"))
-            })?;
+            if proxy.contains(MASKED_SECRET) {
+                return Err(AppError::ValidationError(
+                    "Replace the entire masked proxy URL".into(),
+                ));
+            }
+            reqwest::Proxy::all(proxy)
+                .map_err(|_| AppError::ValidationError("Invalid HTTP proxy URL".into()))?;
         }
-        db_updates.push(("http_proxy", Some(proxy.to_owned())));
+        db_updates.push(("http_proxy", (!proxy.is_empty()).then(|| proxy.to_owned())));
     }
     if let Some(value) = body.get("LanDiscoveryAdvertiseUrl") {
         let raw = value.as_str().ok_or_else(|| {
@@ -1044,6 +1279,98 @@ impl Configuration {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn failed_write_and_readback_evict_sockets_and_leave_settings_unloaded() -> AppResult<()>
+    {
+        let app = crate::runtime::tests::test_state();
+        let manager = Arc::new(emby_media::transcode::TranscodeManager::new(
+            &app.config.ffmpeg_path,
+            &app.config.transcode_dir,
+        ));
+        let configuration = crate::assembly::ServiceWiring::new(&app, manager)
+            .finish()
+            .configuration;
+        app.runtime_config
+            .write()
+            .await
+            .load_settings(&HashMap::new())?;
+        let auth = crate::authentication::AuthenticatedUser {
+            user_id: uuid::Uuid::new_v4(),
+            user_name: None,
+            device_id: "device".into(),
+            token: "token".into(),
+            is_admin: false,
+            is_api_key: false,
+            client_name: None,
+            session_id: "s".into(),
+        };
+        let (_, mut socket) = app
+            .session_cache
+            .register_ws_connection("s".into(), &auth, "device");
+        app.db.close().await;
+        let failed = configuration
+            .update_configuration(json!({
+                "EnableRemoteAccess": false,
+                "RemoteClientBitrateLimit": 1000,
+                "UICulture": "en-US",
+            }))
+            .await;
+        assert!(failed.is_err());
+        let rt = app.runtime_config.read().await;
+        assert!(rt.enable_remote_access.is_none());
+        assert!(rt.remote_client_bitrate_limit.is_none());
+        assert!(rt.ui_culture.is_none());
+        assert!(matches!(
+            socket.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_checks_published_trust_and_uncertain_writes_unload_affected_settings() -> AppResult<()>
+    {
+        let mut rt = RuntimeConfig::default();
+        rt.load_settings(&HashMap::new())?;
+        let settings = HashMap::from([("is_behind_proxy".to_string(), "true".to_string())]);
+        let network = || ClientNetworkConfig::from_settings(&settings);
+        let patch = [
+            ("is_behind_proxy", Some("true")),
+            ("ui_culture", Some("en-US")),
+        ];
+        assert!(publish_configuration(
+            &mut rt,
+            &patch,
+            Some(network()?),
+            None
+        )?);
+        assert!(!publish_configuration(
+            &mut rt,
+            &patch,
+            Some(network()?),
+            None
+        )?);
+        assert_eq!(rt.ui_culture.as_deref(), Some("en-US"));
+        assert!(invalidate_configuration(
+            &mut rt,
+            &[
+                "ui_culture",
+                "is_behind_proxy",
+                "enable_remote_access",
+                "remote_client_bitrate_limit"
+            ]
+        ));
+        assert!(rt.ui_culture.is_none() && rt.client_network.is_none());
+        assert!(rt.enable_remote_access.is_none() && rt.remote_client_bitrate_limit.is_none());
+        assert!(publish_configuration(
+            &mut rt,
+            &patch,
+            Some(network()?),
+            None
+        )?);
+        Ok(())
+    }
+
     #[test]
     fn missing_is_distinct_from_invalid_persisted_configuration() -> AppResult<()> {
         let mut settings = HashMap::new();
@@ -1229,6 +1556,35 @@ mod tests {
         assert_eq!(stored["public_port"].as_deref(), Some("0"));
         assert_eq!(stored["sort_remove_words"].as_deref(), Some("the,a"));
         assert_eq!(stored["local_network_addresses"].as_deref(), Some(""));
+    }
+
+    #[test]
+    fn network_ranges_and_optional_limits_are_checked() -> AppResult<()> {
+        for port in [0, 65535] {
+            let mut updates = Vec::new();
+            stage_plain_settings(
+                &json!({"PublicPort": port, "LibraryMonitorDelaySeconds":0, "SimultaneousStreamLimit":0,
+                "LocalNetworkAddresses":["127.0.0.1","::1","2001:db8::/128"],
+                "LocalNetworkSubnets":["0.0.0.0/0","203.0.113.1/32","::/0"],"SortRemoveWords":["any"]}),
+                &mut updates,
+            )?;
+            assert_eq!(updates.len(), 6);
+        }
+        for invalid in [
+            "::/129",
+            "127.0.0.1/+1",
+            "1.2.3.4/-2",
+            "192.0.2.1/33",
+            "::1/",
+            "::/0/0",
+            "lan",
+        ] {
+            assert!(
+                stage_plain_settings(&json!({"LocalNetworkSubnets":[invalid]}), &mut Vec::new())
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

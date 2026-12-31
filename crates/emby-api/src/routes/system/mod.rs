@@ -54,10 +54,7 @@ use std::{
     sync::OnceLock,
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::RwLock,
-};
+use tokio::sync::RwLock;
 use tokio_util::io::ReaderStream;
 
 const WAKE_ON_LAN_INFO_TTL: Duration = Duration::from_secs(30);
@@ -68,9 +65,65 @@ struct WakeOnLanInfoSnapshot {
     targets: Vec<Value>,
 }
 
-fn wake_on_lan_info_snapshot() -> &'static RwLock<WakeOnLanInfoSnapshot> {
-    static SNAPSHOT: OnceLock<RwLock<WakeOnLanInfoSnapshot>> = OnceLock::new();
-    SNAPSHOT.get_or_init(|| RwLock::new(WakeOnLanInfoSnapshot::default()))
+#[derive(Default)]
+struct WakeOnLanCache {
+    snapshot: RwLock<WakeOnLanInfoSnapshot>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl WakeOnLanCache {
+    async fn cached(&self) -> Option<Vec<Value>> {
+        let snapshot = self.snapshot.read().await;
+        snapshot
+            .refreshed_at
+            .is_some_and(|time| time.elapsed() < WAKE_ON_LAN_INFO_TTL)
+            .then(|| snapshot.targets.clone())
+    }
+
+    async fn get(
+        self: &Arc<Self>,
+        probe: impl Future<Output = std::io::Result<Vec<String>>> + Send + 'static,
+    ) -> Vec<Value> {
+        if let Some(cached) = self.cached().await {
+            return cached;
+        }
+        // The owner retains the refresh permit even if the HTTP client leaves
+        // or its read budget expires while a sysfs read is still running.
+        let refresh = async {
+            let permit = self.refresh.clone().lock_owned().await;
+            if let Some(cached) = self.cached().await {
+                return Ok(cached);
+            }
+            let cache = Arc::clone(self);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let targets = probe
+                    .await?
+                    .into_iter()
+                    .map(|mac_address| {
+                        json!({
+                            "BroadcastAddress": "255.255.255.255",
+                            "MacAddress": mac_address,
+                            "Port": 9
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                *cache.snapshot.write().await = WakeOnLanInfoSnapshot {
+                    refreshed_at: Some(Instant::now()),
+                    targets: targets.clone(),
+                };
+                Ok::<_, std::io::Error>(targets)
+            })
+            .await
+            .map_err(std::io::Error::other)?
+        };
+        match tokio::time::timeout(Duration::from_secs(3), refresh).await {
+            Ok(Ok(targets)) => return targets,
+            Ok(Err(error)) => tracing::warn!(%error, "Wake-on-LAN discovery failed"),
+            Err(_) => tracing::warn!("Wake-on-LAN discovery timed out"),
+        }
+        self.snapshot.read().await.targets.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -284,7 +337,8 @@ async fn build_system_info(state: &SystemRoutes) -> Value {
         "SystemUpdateLevel": "Release",
         "OperatingSystemDisplayName": operating_system_display_name().await,
         "HasPendingRestart": false,
-        "IsShuttingDown": false,
+        "IsShuttingDown": state.session_cache.is_ws_shutting_down()
+            || state.server_control_tx.as_ref().is_some_and(|tx| *tx.borrow() != ServerControl::None),
         "HasImageEnhancers": false,
         "OperatingSystem": operating_system_name(),
         "SupportsLibraryMonitor": true,
@@ -292,7 +346,7 @@ async fn build_system_info(state: &SystemRoutes) -> Value {
         "SupportsWakeServer": false,
         "WebSocketPortNumber": state.config.server_port as i32,
         "CompletedInstallations": [],
-        "CanSelfRestart": state.server_control_tx.is_some(),
+        "CanSelfRestart": state.server_control_tx.as_ref().is_some_and(|tx| !tx.is_closed()),
         "CanSelfUpdate": false,
         "CanLaunchWebBrowser": false,
         "HttpServerPortNumber": state.config.server_port as i32,
@@ -454,7 +508,7 @@ async fn get_activity_log(
 ) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state.accounts, &auth, "ManageServer").await?;
     let start = q.start_index.unwrap_or(0).max(0);
-    let limit = q.limit.map(|value| value.max(0));
+    let limit = Some(q.limit.unwrap_or(2_000).clamp(0, 2_000));
     let min_date = q
         .min_date
         .as_deref()
@@ -476,9 +530,11 @@ async fn control_server(
     action: ServerControl,
 ) -> ApiResult<impl IntoResponse> {
     require_server_feature(&state.accounts, &auth, "ManageServer").await?;
-    if let Some(sender) = &state.server_control_tx {
-        sender.send_replace(action);
-    } else {
+    if !state
+        .server_control_tx
+        .as_ref()
+        .is_some_and(|sender| sender.send(action).is_ok())
+    {
         return Err(ApiError::PlainText {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Server process control is unavailable.".into(),
@@ -506,57 +562,25 @@ async fn get_wol_info(Extension(_auth): Extension<AuthenticatedUser>) -> impl In
 }
 
 async fn collect_wake_on_lan_info() -> Vec<Value> {
-    {
-        let snapshot = wake_on_lan_info_snapshot().read().await;
-        if snapshot
-            .refreshed_at
-            .is_some_and(|refreshed_at| refreshed_at.elapsed() < WAKE_ON_LAN_INFO_TTL)
-        {
-            return snapshot.targets.clone();
-        }
-    }
-
-    let mut snapshot = wake_on_lan_info_snapshot().write().await;
-    if snapshot
-        .refreshed_at
-        .is_some_and(|refreshed_at| refreshed_at.elapsed() < WAKE_ON_LAN_INFO_TTL)
-    {
-        return snapshot.targets.clone();
-    }
-
-    match tokio::task::spawn_blocking(discover_wake_on_lan_info).await {
-        Ok(targets) => {
-            snapshot.targets = targets.clone();
-            snapshot.refreshed_at = Some(Instant::now());
-            targets
-        }
-        Err(error) => {
-            tracing::warn!(%error, "Wake-on-LAN interface discovery task failed");
-            snapshot.targets.clone()
-        }
-    }
+    static CACHE: OnceLock<Arc<WakeOnLanCache>> = OnceLock::new();
+    CACHE
+        .get_or_init(Arc::default)
+        .get(discover_interfaces())
+        .await
 }
 
-fn discover_wake_on_lan_info() -> Vec<Value> {
-    interface_mac_addresses()
-        .into_iter()
-        .map(|mac_address| {
-            json!({
-                "BroadcastAddress": "255.255.255.255",
-                "MacAddress": mac_address,
-                "Port": 9
-            })
-        })
-        .collect()
+#[cfg(not(target_os = "macos"))]
+async fn discover_interfaces() -> std::io::Result<Vec<String>> {
+    tokio::task::spawn_blocking(interface_mac_addresses)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 #[cfg(target_os = "linux")]
 // runtime-guard: allow-blocking(spawn_blocking-wol-discovery)
-fn interface_mac_addresses() -> Vec<String> {
+fn interface_mac_addresses() -> std::io::Result<Vec<String>> {
     let mut macs = BTreeSet::new();
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return Vec::new();
-    };
+    let entries = std::fs::read_dir("/sys/class/net")?;
     for entry in entries.flatten() {
         let interface_name = entry.file_name();
         if interface_name == "lo" {
@@ -569,20 +593,50 @@ fn interface_mac_addresses() -> Vec<String> {
             macs.insert(mac);
         }
     }
-    macs.into_iter().collect()
+    Ok(macs.into_iter().collect())
 }
 
 #[cfg(target_os = "macos")]
-// runtime-guard: allow-blocking(spawn_blocking-wol-discovery)
-fn interface_mac_addresses() -> Vec<String> {
-    let Ok(output) = std::process::Command::new("ifconfig").arg("-a").output() else {
-        return Vec::new();
+async fn discover_interfaces() -> std::io::Result<Vec<String>> {
+    use tokio::io::AsyncReadExt;
+    let mut child = tokio::process::Command::new("ifconfig")
+        .arg("-a")
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = Vec::new();
+    let inspect = async {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| std::io::Error::other("Missing ifconfig output"))?;
+        stdout.take(1_048_577).read_to_end(&mut output).await?;
+        if output.len() > 1_048_576 {
+            return Err(std::io::Error::other("Oversized ifconfig output"));
+        }
+        child.wait().await
     };
-    if !output.status.success() {
-        return Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(2), inspect)
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(std::convert::identity);
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return Err(std::io::Error::other(format!(
+                "ifconfig exited with {status}"
+            )));
+        }
+        Err(cause) => {
+            if let Err(error) = child.start_kill() {
+                tracing::warn!(%error, "Could not stop ifconfig");
+            }
+            child.wait().await?;
+            return Err(cause);
+        }
     }
     let mut macs = BTreeSet::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&output).lines() {
         let mut fields = line.split_whitespace();
         if fields.next() != Some("ether") {
             continue;
@@ -591,12 +645,12 @@ fn interface_mac_addresses() -> Vec<String> {
             macs.insert(mac);
         }
     }
-    macs.into_iter().collect()
+    Ok(macs.into_iter().collect())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn interface_mac_addresses() -> Vec<String> {
-    Vec::new()
+fn interface_mac_addresses() -> std::io::Result<Vec<String>> {
+    Ok(Vec::new())
 }
 
 fn normalize_mac_address(value: &str) -> Option<String> {

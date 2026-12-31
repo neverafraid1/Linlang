@@ -97,6 +97,76 @@ pub(crate) fn orm_db(pool: &PgPool) -> DatabaseConnection {
     SqlxPostgresConnector::from_sqlx_postgres_pool(pool.clone())
 }
 
+/// SeaORM's pool adapter acquires per statement and its transaction adapter
+/// cannot run VACUUM. Keep the nontransactional lease private to this bridge.
+pub(crate) struct MaintenanceConnection {
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+}
+
+impl MaintenanceConnection {
+    pub(crate) async fn acquire(pool: &PgPool) -> DbResult<Self> {
+        let conn = pool.acquire().await?;
+        Ok(Self { conn })
+    }
+
+    pub(crate) async fn setting(&mut self, key: &str) -> DbResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT value FROM server_settings WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&mut *self.conn)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn prune_activity(
+        &mut self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> DbResult<u64> {
+        let result = sqlx::query(
+            "DELETE FROM activity_log WHERE id IN (
+                SELECT id FROM activity_log WHERE date < $1 ORDER BY date, id LIMIT $2
+            )",
+        )
+        .bind(cutoff)
+        .bind(limit)
+        .execute(&mut *self.conn)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub(crate) async fn stale_tables(&mut self, tables: Vec<String>) -> DbResult<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT relname::text FROM pg_stat_user_tables
+             WHERE schemaname = 'public' AND relname = ANY($1::text[])
+               AND ((last_analyze IS NULL AND last_autoanalyze IS NULL)
+                    OR n_mod_since_analyze >= GREATEST(1000::BIGINT, (GREATEST(n_live_tup, 0) / 20)::BIGINT))",
+        )
+        .bind(tables)
+        .fetch_all(&mut *self.conn)
+        .await?)
+    }
+
+    pub(crate) async fn maintain(
+        &mut self,
+        op: crate::pool::LockFreeMaintenanceOp,
+    ) -> DbResult<()> {
+        use sqlx::Executor;
+        self.conn.execute(op.label()).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn version_ids(&mut self) -> DbResult<std::collections::HashSet<i64>> {
+        use futures_util::TryStreamExt;
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT id FROM media_versions")
+                .fetch(&mut *self.conn)
+                .try_collect()
+                .await?,
+        )
+    }
+}
+
 pub(crate) async fn fetch_all<R: FromQueryResult>(
     conn: &impl ConnectionTrait,
     stmt: Statement,

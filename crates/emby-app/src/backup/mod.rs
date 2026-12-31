@@ -90,7 +90,6 @@ pub struct BackupContext {
     db: emby_db::PgPool,
     config: Arc<AppConfig>,
     jobs: crate::runtime::JobRuntime,
-    restore_window: watch::Sender<()>,
     caches: crate::runtime::CacheInvalidation,
     pub status: Arc<StdMutex<BackupStatus>>,
     pub server_control_tx: Option<watch::Sender<ServerControl>>,
@@ -106,7 +105,6 @@ impl ServiceFactory {
             db: self.db.clone(),
             config: self.config.clone(),
             jobs: self.jobs.clone(),
-            restore_window: watch::channel(()).0,
             caches: self.caches(),
             status,
             server_control_tx,
@@ -117,7 +115,40 @@ impl BackupContext {
     /// Called after job shutdown is signalled. Only the restore phase which
     /// can leave the database and live directories mismatched must drain.
     pub async fn wait_for_restore(&self) {
-        self.restore_window.closed().await;
+        self.jobs.backup_owners.restore.closed().await;
+    }
+
+    /// Called only after job shutdown has closed admission. A failed or
+    /// interrupted cleanup is sticky and forbids process replacement.
+    pub async fn drain_operations(&self) -> bool {
+        let owners = &self.jobs.backup_owners;
+        owners.operations.closed().await;
+        self.check_cleanup().is_ok() && self.jobs.maintenance.restart_safe()
+    }
+
+    fn check_cleanup(&self) -> AppResult<()> {
+        if self
+            .jobs
+            .backup_owners
+            .dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(AppError::ServiceUnavailable(
+                "Backup subprocess or filesystem cleanup is incomplete".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn mark_dirty(&self) {
+        self.jobs
+            .backup_owners
+            .dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.jobs.subscribe_job_shutdown()
     }
 
     pub fn can_control_server(&self) -> bool {
@@ -302,12 +333,54 @@ impl Drop for BackupOperationGuard {
     }
 }
 
+struct OperationOwner {
+    _active: watch::Receiver<()>,
+    owners: Arc<crate::runtime::BackupOwners>,
+    settled: bool,
+}
+
+impl OperationOwner {
+    fn new(state: &BackupContext) -> AppResult<Self> {
+        let owners = state.jobs.backup_owners.clone();
+        let active = owners.operations.subscribe();
+        state.check_shutdown()?;
+        // Rejection before the task is polled has no side effects to clean.
+        Ok(Self {
+            _active: active,
+            owners,
+            settled: true,
+        })
+    }
+
+    fn start(mut self) -> Self {
+        self.settled = false;
+        self
+    }
+
+    fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for OperationOwner {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.owners
+                .dirty
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 pub fn spawn_backup_job(context: BackupContext) -> AppResult<BackupStatus> {
     let (response, guard) =
         BackupOperationGuard::begin(&context.status, "backup", None, "Preparing full backup")?;
+    let owner = OperationOwner::new(&context)?;
     context.jobs.clone().spawn_owned(async move {
+        let owner = owner.start();
         let result = create_backup(&context).await;
         guard.finish(&result, "Backup completed");
+        owner.settle();
     })?;
     Ok(response)
 }
@@ -320,8 +393,11 @@ pub async fn spawn_restore_job(context: BackupContext, name: String) -> AppResul
         Some(name),
         "Validating backup before restore",
     )?;
-    context.jobs.clone().spawn_owned(async move {
+    let owner = OperationOwner::new(&context)?;
+    context.jobs.clone().spawn_restore_coordinator(async move {
+        let owner = owner.start();
         run_restore(context, archive, guard).await;
+        owner.settle();
     })?;
     Ok(response)
 }
@@ -336,16 +412,23 @@ struct StagingDirectory {
 impl StagingDirectory {
     async fn create(backups: &Path, operation: &str) -> AppResult<Self> {
         let path = backups.join(format!(".{operation}-{}", Uuid::new_v4()));
-        tokio::fs::create_dir(&path).await?;
+        create_private_dir(&path).await?;
         Ok(Self {
             path,
             cleaned: false,
         })
     }
 
-    async fn cleanup(mut self) {
-        remove_staging(&self.path).await;
+    async fn cleanup(mut self, state: &BackupContext) -> AppResult<()> {
+        let result = tokio::fs::remove_dir_all(&self.path).await;
         self.cleaned = true;
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            state.mark_dirty();
+            return Err(error.into());
+        }
+        Ok(())
     }
 }
 
@@ -360,6 +443,21 @@ impl Drop for StagingDirectory {
     }
 }
 
+async fn remove_partial(
+    state: &BackupContext,
+    mut guard: TempFileGuard,
+    path: &Path,
+) -> AppResult<()> {
+    guard.disarm();
+    if let Err(error) = tokio::fs::remove_file(path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        state.mark_dirty();
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 async fn remove_staging(path: &Path) {
     if let Err(error) = tokio::fs::remove_dir_all(path).await
         && error.kind() != std::io::ErrorKind::NotFound
@@ -369,39 +467,68 @@ async fn remove_staging(path: &Path) {
 }
 
 /// Creates an archive while the caller holds the backup operation guard.
-pub async fn create_backup(state: &BackupContext) -> AppResult<()> {
+async fn create_backup(state: &BackupContext) -> AppResult<()> {
     let config = &state.config;
-    let params = PgConnectionParams::parse(&config.database_url)?;
+    let endpoint = VerifiedEndpoint::verify(state).await?;
     let backups = ensure_backup_directory(state).await?;
     check_backup_roots(config, &backups).await?;
     let name = new_backup_name("linlang");
     let archive = backups.join(&name);
     let temporary_archive = backups.join(format!(".{name}.part"));
-    let mut partial = TempFileGuard::new(temporary_archive.clone());
     let staging = StagingDirectory::create(&backups, "backup").await?;
+    let mut partial = None;
     let result: AppResult<()> = async {
+        state.check_shutdown()?;
         state.set_message("Creating PostgreSQL logical dump");
-        let snapshot = BackupSnapshot::export(&state.db).await?;
-        let paths =
-            dump_with_images(&params, &staging.path.join("database.dump"), snapshot).await?;
+        let snapshot_pool = endpoint.connection.open_pool().await?;
+        let paths = async {
+            let snapshot = BackupSnapshot::export(&snapshot_pool).await?;
+            dump_with_images(
+                &endpoint.params,
+                &staging.path.join("database.dump"),
+                snapshot,
+                Some(state),
+            )
+            .await
+        }
+        .await;
+        snapshot_pool.close().await;
+        let paths = paths?;
         state.set_message("Archiving configuration, artwork and managed subtitles");
-        stage_files(config, &staging.path, paths).await?;
-        run_tar_create(&staging.path, &temporary_archive).await?;
-        inspect_archive(&temporary_archive).await?;
+        state.check_shutdown()?;
+        let file = tokio::fs::File::create_new(&temporary_archive).await?;
+        partial = Some(TempFileGuard::new(temporary_archive.clone()));
+        write_archive(
+            config,
+            &staging.path,
+            paths,
+            file,
+            Some(state.shutdown_signal()),
+        )
+        .await?;
+        inspect_archive_until(&temporary_archive, Some(state.shutdown_signal())).await?;
         // Only a fully inspected archive may become visible to downloads.
+        state.check_shutdown()?;
         tokio::fs::rename(&temporary_archive, &archive).await?;
-        partial.disarm();
+        if let Some(mut guard) = partial.take() {
+            guard.disarm();
+        }
         Ok(())
     }
     .await;
-    staging.cleanup().await;
+    let cleanup = match partial {
+        Some(guard) => remove_partial(state, guard, &temporary_archive).await,
+        None => Ok(()),
+    };
+    staging.cleanup(state).await?;
+    cleanup?;
     result?;
     lock_status(&state.status).backup_name = Some(name.clone());
     info!(backup = %name, "Created Linlang backup");
     Ok(())
 }
 
-async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths) -> AppResult<()> {
+fn manifest_bytes(config: &AppConfig, paths: &BackupImagePaths) -> AppResult<Vec<u8>> {
     let legacy = config.data_dir.join("images");
     let subtitles = config.data_dir.join("subtitles");
     let references = |root: &Path| {
@@ -422,29 +549,12 @@ async fn stage_files(config: &AppConfig, staging: &Path, paths: BackupImagePaths
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
         AppError::InternalError(format!("Cannot encode backup manifest: {error}"))
     })?;
-    let dump = tokio::fs::metadata(staging.join("database.dump")).await?;
-    let mut limits = ArchiveLimits::default();
-    limits.record_entry(bytes.len() as u64)?;
-    limits.record_entry(dump.len())?;
-    limits.record_entry(0)?; // data/
-    tokio::fs::write(staging.join("manifest.json"), bytes).await?;
-    let data = staging.join("data");
-    tokio::fs::create_dir(&data).await?;
-    for spec in &BACKUP_DIRECTORIES {
-        if spec.name == "cache" {
-            continue;
-        }
-        let source = (spec.live_path)(config);
-        let target = data.join(spec.name);
-        if directory_exists(&source).await? {
-            copy_directory(&source, &target, Some(&mut limits)).await?;
-        } else if !spec.preserve_if_missing {
-            // A fresh installation may have no artwork yet.
-            limits.record_entry(0)?;
-            tokio::fs::create_dir(&target).await?;
-        }
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(AppError::ValidationError(
+            "Backup manifest exceeds the 64 KiB limit".into(),
+        ));
     }
-    artwork::stage(config, &data, paths, limits).await
+    Ok(bytes)
 }
 
 async fn run_restore(state: BackupContext, archive: tokio::fs::File, guard: BackupOperationGuard) {
@@ -456,6 +566,10 @@ async fn run_restore(state: BackupContext, archive: tokio::fs::File, guard: Back
         "Restore completed. Restart the server before serving requests"
     };
     guard.finish(&result, success);
+    request_restart(&state, restart);
+}
+
+fn request_restart(state: &BackupContext, restart: bool) {
     if restart
         && !state.shutting_down()
         && let Some(tx) = &state.server_control_tx
@@ -472,58 +586,100 @@ async fn restore_backup(
     restart: &mut bool,
 ) -> AppResult<()> {
     *restart = false;
+    state.check_shutdown()?;
     check_interrupted_restore(&state.config).await?;
-    let params = PgConnectionParams::parse(&state.config.database_url)?;
     state.set_message("Validating backup archive");
     let backups = backups_dir(state);
     check_backup_roots(&state.config, &backups).await?;
     let staging = StagingDirectory::create(&backups, "restore").await?;
     let result = async {
-        extract_archive(archive, &staging.path)
+        extract_archive_until(archive, &staging.path, Some(state.shutdown_signal()))
             .await?
             .check_image_roots(&state.config)?;
         ensure_no_symlinks(&staging.path).await?;
         state.set_message("Verifying PostgreSQL backup dump");
-        let incoming = verify_database_dump(&staging.path.join("database.dump")).await?;
-        restore_verified_backup(state, &params, &incoming, &staging.path, restart).await
+        let incoming =
+            verify_database_dump(&staging.path.join("database.dump"), Some(state)).await?;
+        let endpoint = VerifiedEndpoint::verify(state).await?;
+        endpoint.check_restore_client(state).await?;
+        restore_verified_backup(state, &endpoint, &incoming, &staging.path, restart).await
     }
     .await;
-    staging.cleanup().await;
+    staging.cleanup(state).await?;
     result
 }
 
 async fn restore_verified_backup(
     state: &BackupContext,
-    params: &PgConnectionParams<'_>,
+    endpoint: &VerifiedEndpoint,
     incoming: &VerifiedDump,
     staging: &Path,
     restart: &mut bool,
 ) -> AppResult<()> {
     state.check_shutdown()?;
+    state.check_cleanup()?;
     let mut point = RestorePoint::create(&backups_dir(state)).await?;
     state.set_message("Entering restore maintenance window");
+    quiesce_for_restore(state, restart).await?;
+    let result =
+        install_verified_backup(state, endpoint, incoming, staging, restart, &mut point).await;
+    state.jobs.maintenance.complete(*restart);
+    result
+}
+
+async fn quiesce_for_restore(state: &BackupContext, restart: &mut bool) -> AppResult<()> {
+    state.jobs.maintenance.quiesce().await.inspect_err(|_| {
+        *restart = state.jobs.maintenance.restart_required();
+    })
+}
+
+async fn install_verified_backup(
+    state: &BackupContext,
+    endpoint: &VerifiedEndpoint,
+    incoming: &VerifiedDump,
+    staging: &Path,
+    restart: &mut bool,
+    point: &mut RestorePoint,
+) -> AppResult<()> {
     state.db.close().await;
     // Until the first schema reset, a failed rollback dump only requires reopening the pool.
     *restart = true;
     state.set_message("Creating a pre-restore database rollback point");
-    let rollback = create_database_dump(params, &point.database()).await?;
+    let rollback = create_database_dump(&endpoint.params, &point.database(), Some(state)).await?;
+    tokio::fs::File::open(point.database())
+        .await?
+        .sync_all()
+        .await?;
 
     // A large rollback dump can outlast a shutdown request. This is the
     // last safe place to stop before changing the live database.
-    let window = point.begin_restore(state).await?;
     *restart = false;
+    let window = match point.begin_restore(state).await {
+        Ok(window) => window,
+        Err(error) => {
+            // If directory sync failed after publication, retain the marker
+            // and never request automatic restart.
+            *restart = check_interrupted_restore(&state.config).await.is_ok();
+            return Err(error);
+        }
+    };
     let result = async {
         state.set_message("Restoring PostgreSQL database");
         let data = staging.join("data");
-        run_database_restore(params, incoming, Some((&state.config, &data))).await?;
+        run_database_restore(state, endpoint, incoming, Some((&state.config, &data))).await?;
         state.set_message("Replacing configuration, cache, artwork, managed subtitles and fonts");
         point.replace_directories(&state.config, &data).await
     }
     .await;
     if let Err(error) = &result {
+        // A failed wait leaves the first writer's lifetime unknown. Leave the
+        // interlock in place rather than racing it with a second schema reset.
+        if state.check_cleanup().is_err() {
+            return result;
+        }
         state.set_message("Restore failed. Rolling back files and database");
         let files = point.rollback_directories().await;
-        let database = run_database_restore(params, &rollback, None).await;
+        let database = run_database_restore(state, endpoint, &rollback, None).await;
         point.check_rollback(error, files, database)?;
     } else {
         state.set_message("Invalidating shared caches");
@@ -542,6 +698,77 @@ pub fn backups_dir(app: &BackupContext) -> PathBuf {
 fn new_backup_name(prefix: &str) -> String {
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     format!("{prefix}-{stamp}-{}.tar.gz", Uuid::new_v4())
+}
+
+/// Retain the directory lock for the whole server lifetime. A second
+/// supervisor must not collect another instance's active private staging.
+#[cfg(unix)]
+pub async fn own_backup_directory(config: &AppConfig) -> AppResult<tokio::fs::File> {
+    let dir = config.data_dir.join(BACKUP_DIR_NAME);
+    tokio::fs::create_dir_all(&dir).await?;
+    if !directory_exists(&dir).await? {
+        return Err(AppError::ServiceUnavailable(
+            "Backup directory unavailable".into(),
+        ));
+    }
+    let lock = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&dir)
+        .await?
+        .into_std()
+        .await;
+    let lock = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        lock.try_lock().map_err(|e| {
+            AppError::ServiceUnavailable(format!("Cannot own backup directory: {e}"))
+        })?;
+        Ok(lock)
+    })
+    .await
+    .map_err(|e| AppError::InternalError(format!("Backup lock task failed: {e}")))??;
+    check_interrupted_restore(config).await?;
+    check_backup_roots(config, &dir).await?;
+    let mut entries = tokio::fs::read_dir(&dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let kind = entry.file_type().await?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if kind.is_dir()
+            && [".backup-", ".restore-"]
+                .iter()
+                .any(|prefix| name.strip_prefix(*prefix).is_some_and(generated_id))
+        {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        } else if kind.is_file() && generated_partial(name) {
+            tokio::fs::remove_file(entry.path()).await?;
+        }
+    }
+    Ok(tokio::fs::File::from_std(lock))
+}
+
+#[cfg(unix)]
+fn generated_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| {
+        uuid.get_version_num() == 4
+            && uuid.get_variant() == uuid::Variant::RFC4122
+            && uuid.to_string() == id
+    })
+}
+
+#[cfg(unix)]
+fn generated_partial(name: &str) -> bool {
+    let Some((stamp, id)) = name
+        .strip_prefix(".linlang-")
+        .or_else(|| name.strip_prefix(".uploaded-"))
+        .and_then(|s| s.strip_suffix(".tar.gz.part"))
+        .and_then(|s| s.split_once('-'))
+    else {
+        return false;
+    };
+    generated_id(id)
+        && stamp.len() == 16
+        && chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ")
+            .is_ok_and(|date| date.format("%Y%m%dT%H%M%SZ").to_string() == stamp)
 }
 
 pub fn new_upload_name() -> String {
@@ -563,6 +790,11 @@ async fn ensure_backup_directory(state: &BackupContext) -> AppResult<PathBuf> {
     let dir = backups_dir(state);
     if !directory_exists(&dir).await? {
         tokio::fs::create_dir_all(&dir).await?;
+        if !directory_exists(&dir).await? {
+            return Err(AppError::ServiceUnavailable(
+                "Backup directory unavailable".into(),
+            ));
+        }
     }
     Ok(dir)
 }
@@ -583,10 +815,12 @@ where
         Some(name.clone()),
         "Receiving backup archive",
     )?;
+    let owner = OperationOwner::new(&state)?;
     state
         .jobs
         .clone()
         .run_owned(async move {
+            let owner = owner.start();
             let result = async {
                 let dir = ensure_backup_directory(&state).await?;
                 let temp = dir.join(format!(".{name}.part"));
@@ -598,7 +832,9 @@ where
                 let mut partial = TempFileGuard::new(temp.clone());
                 let saved = async {
                     let size = receive(file).await?;
-                    inspect_archive(&temp).await?;
+                    state.check_shutdown()?;
+                    inspect_archive_until(&temp, Some(state.shutdown_signal())).await?;
+                    state.check_shutdown()?;
                     tokio::fs::rename(&temp, dir.join(&name)).await?;
                     Ok(size)
                 }
@@ -609,13 +845,14 @@ where
                         Ok(UploadedBackup { name, size })
                     }
                     Err(error) => {
-                        partial.remove_now().await;
+                        remove_partial(&state, partial, &temp).await?;
                         Err(error)
                     }
                 }
             }
             .await;
             guard.finish(&result, "Backup uploaded");
+            owner.settle();
             result
         })
         .await
@@ -635,21 +872,6 @@ pub fn is_backup_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
-}
-
-async fn run_command(command: &mut Command, tool: &str) -> AppResult<()> {
-    command.stdin(Stdio::null()).kill_on_drop(true);
-    let status = command
-        .status()
-        .await
-        .map_err(|error| AppError::InternalError(format!("Cannot start {tool}: {error}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(AppError::InternalError(format!(
-            "{tool} exited with {status}"
-        )))
-    }
 }
 
 #[cfg(test)]

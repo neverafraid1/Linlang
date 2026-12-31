@@ -170,12 +170,298 @@ impl ResourceBudget {
             .set_limit(sanitized.marker_detection_concurrency);
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AdmissionPhase {
+    #[default]
+    Open,
+    ShuttingDown,
+    Quiescing,
+    ExclusiveRestore,
+    RestartRequired,
+    RecoveryRequired,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    phase: AdmissionPhase,
+    critical_closed: bool,
+}
+
+/// The phase lock only covers admission. Receiver lifetime covers the actual
+/// work, including off-thread I/O and dedicated (non-pool) PG connections.
+pub struct MaintenanceAdmission {
+    state: std::sync::Mutex<AdmissionState>,
+    leases: watch::Sender<()>,
+    ordinary_jobs: ActiveJobTracker,
+    stop: watch::Sender<bool>,
+    critical: ActiveJobTracker,
+    failed: AtomicBool,
+}
+
+impl Default for MaintenanceAdmission {
+    fn default() -> Self {
+        Self {
+            state: Default::default(),
+            leases: watch::channel(()).0,
+            ordinary_jobs: ActiveJobTracker::default(),
+            stop: watch::channel(false).0,
+            critical: ActiveJobTracker::default(),
+            failed: AtomicBool::new(false),
+        }
+    }
+}
+
+pub type WorkerGroup<const N: usize> = [(&'static str, tokio::task::JoinHandle<()>); N];
+
+pub struct MaintenanceLease {
+    _active: watch::Receiver<()>,
+}
+
+#[must_use = "retain until the job settles"]
+pub struct TrackedJobGuard {
+    _job: ActiveJobGuard,
+    _lease: MaintenanceLease,
+}
+
+#[must_use = "retain through credential persistence and publication"]
+pub struct CriticalExchangeGuard {
+    _exchange: ActiveJobGuard,
+}
+
+impl MaintenanceAdmission {
+    fn state(&self) -> std::sync::MutexGuard<'_, AdmissionState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn admit(&self) -> crate::AppResult<MaintenanceLease> {
+        let state = self.state();
+        if state.phase != AdmissionPhase::Open {
+            return Err(AppError::ServiceUnavailable(
+                "Restore maintenance in progress".into(),
+            ));
+        }
+        Ok(MaintenanceLease {
+            _active: self.leases.subscribe(),
+        })
+    }
+
+    /// Start only during assembly. The supervisor retains the lease through
+    /// the worker's join, even if the public shutdown waiter is dropped.
+    pub fn start_worker(
+        self: &Arc<Self>,
+        start: impl FnOnce(watch::Receiver<bool>) -> tokio::task::JoinHandle<()>,
+    ) -> crate::AppResult<tokio::task::JoinHandle<()>> {
+        let lease = self.admit()?;
+        let worker = start(self.stop.subscribe());
+        Ok(self.supervise_worker(lease, worker))
+    }
+
+    /// The filesystem watcher creates a group of related workers and an
+    /// application handle together. Admit the group before starting any of it.
+    pub async fn start_worker_group<T, F, const N: usize>(
+        self: &Arc<Self>,
+        start: impl FnOnce(watch::Receiver<bool>) -> F,
+    ) -> crate::AppResult<(WorkerGroup<N>, T)>
+    where
+        F: Future<Output = (WorkerGroup<N>, T)>,
+    {
+        let lease = self.admit()?;
+        let (workers, handle) = start(self.stop.subscribe()).await;
+        let supervised = workers.map(|(name, worker)| {
+            let member = MaintenanceLease {
+                _active: lease._active.clone(),
+            };
+            (name, self.supervise_worker(member, worker))
+        });
+        Ok((supervised, handle))
+    }
+
+    fn supervise_worker(
+        self: &Arc<Self>,
+        lease: MaintenanceLease,
+        worker: tokio::task::JoinHandle<()>,
+    ) -> tokio::task::JoinHandle<()> {
+        let admission = self.clone();
+        let (finished, waiter) = tokio::sync::oneshot::channel();
+        // Cancelling a shutdown waiter cannot cancel this owner or release
+        // its lease while a worker is still awaiting a blocking operation.
+        tokio::spawn(async move {
+            if let Err(error) = worker.await {
+                admission.failed.store(true, Ordering::Release);
+                tracing::error!(%error, "Maintenance worker failed");
+            }
+            drop(lease);
+            let _ = finished.send(());
+        });
+        tokio::spawn(async move {
+            let _ = waiter.await;
+        })
+    }
+
+    pub fn stop_workers(&self) {
+        {
+            let mut state = self.state();
+            if state.phase == AdmissionPhase::Open {
+                state.phase = AdmissionPhase::ShuttingDown;
+            }
+        }
+        self.stop.send_replace(true);
+    }
+
+    pub async fn drain_leases(&self) {
+        self.leases.closed().await;
+    }
+
+    async fn drain_critical_exchanges(&self) {
+        while !self.critical.wait_for_drain(Duration::from_secs(30)).await {
+            tracing::warn!(
+                active = self.critical.active_count(),
+                "Waiting for OAuth exchanges to settle"
+            );
+        }
+    }
+
+    /// All fallible preflight work precedes this one-way transition. Workers
+    /// must never restart with stale state after the pool has been closed.
+    pub(crate) async fn quiesce(&self) -> crate::AppResult<()> {
+        {
+            let mut state = self.state();
+            if state.phase != AdmissionPhase::Open {
+                return Err(AppError::ServiceUnavailable(
+                    "Restore already in progress".into(),
+                ));
+            }
+            state.phase = AdmissionPhase::Quiescing;
+        }
+        self.stop_workers();
+        self.drain_critical_exchanges().await;
+        self.drain_leases().await;
+        // Claim producers have now stopped and handed off their final runs.
+        // Waiting on the tracker never abandons a job or its SQL operation.
+        while !self
+            .ordinary_jobs
+            .wait_for_drain(Duration::from_secs(60))
+            .await
+        {
+            tracing::warn!(
+                active = self.ordinary_jobs.active_count(),
+                "Waiting for pre-restore jobs"
+            );
+        }
+        if self.failed.load(Ordering::Acquire) {
+            // The pool and live files are untouched. Workers cannot be resumed,
+            // but a clean process restart can still rebuild all of them.
+            self.state().phase = AdmissionPhase::RestartRequired;
+            return Err(AppError::ServiceUnavailable(
+                "Maintenance worker failed before restore, restarting server".into(),
+            ));
+        }
+        self.state().phase = AdmissionPhase::ExclusiveRestore;
+        Ok(())
+    }
+
+    pub(crate) fn complete(&self, restart: bool) {
+        self.state().phase = if restart {
+            AdmissionPhase::RestartRequired
+        } else {
+            AdmissionPhase::RecoveryRequired
+        };
+    }
+
+    pub(crate) fn restart_required(&self) -> bool {
+        self.state().phase == AdmissionPhase::RestartRequired
+    }
+
+    pub(crate) fn restart_safe(&self) -> bool {
+        matches!(
+            self.state().phase,
+            AdmissionPhase::Open | AdmissionPhase::ShuttingDown | AdmissionPhase::RestartRequired
+        )
+    }
+}
+
+/// Separate from maintenance leases: restore must never drain itself.
+pub(crate) struct BackupOwners {
+    pub(crate) operations: watch::Sender<()>,
+    pub(crate) restore: watch::Sender<()>,
+    pub(crate) dirty: AtomicBool,
+}
+
+impl Default for BackupOwners {
+    fn default() -> Self {
+        Self {
+            operations: watch::channel(()).0,
+            restore: watch::channel(()).0,
+            dirty: AtomicBool::new(false),
+        }
+    }
+}
+
 impl JobRuntime {
+    pub fn try_acquire_maintenance_lease(&self) -> Option<MaintenanceLease> {
+        self.maintenance.admit().ok()
+    }
+
+    pub fn try_track_job(&self) -> Option<TrackedJobGuard> {
+        let admission = &self.maintenance;
+        let state = admission.state();
+        if state.phase != AdmissionPhase::Open {
+            return None;
+        }
+        Some(TrackedJobGuard {
+            _job: admission.ordinary_jobs.track(),
+            _lease: MaintenanceLease {
+                _active: admission.leases.subscribe(),
+            },
+        })
+    }
+
+    pub fn try_begin_critical_exchange(&self) -> Option<CriticalExchangeGuard> {
+        let admission = &self.maintenance;
+        let state = admission.state();
+        if state.phase != AdmissionPhase::Open || state.critical_closed {
+            return None;
+        }
+        Some(CriticalExchangeGuard {
+            _exchange: admission.critical.track(),
+        })
+    }
+
+    pub fn close_critical_exchanges(&self) {
+        self.maintenance.state().critical_closed = true;
+    }
+
+    pub async fn drain_critical_exchanges(&self) {
+        self.maintenance.drain_critical_exchanges().await;
+    }
+
     pub(crate) fn spawn_owned<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
     ) -> crate::AppResult<tokio::task::JoinHandle<T>> {
-        let guard = self.track_active_job();
+        let lease = self.maintenance.admit()?;
+        self.spawn_tracked(self.track_active_job(), async move {
+            let _lease = lease;
+            work.await
+        })
+    }
+
+    pub(crate) fn spawn_restore_coordinator(
+        &self,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> crate::AppResult<tokio::task::JoinHandle<()>> {
+        let admission = self.maintenance.admit()?;
+        self.spawn_tracked(self.restore_coordinators.track(), async move {
+            drop(admission);
+            work.await
+        })
+    }
+
+    fn spawn_tracked<T: Send + 'static>(
+        &self,
+        guard: ActiveJobGuard,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> crate::AppResult<tokio::task::JoinHandle<T>> {
         if *self.subscribe_job_shutdown().borrow() {
             return Err(AppError::ServiceUnavailable(
                 "Server is shutting down".into(),
@@ -216,6 +502,9 @@ impl JobRuntime {
     }
 
     pub fn cancel_all_jobs(&self, reason: CancelReason) -> usize {
+        if reason == CancelReason::ServerShutdown {
+            self.maintenance.stop_workers();
+        }
         self.job_cancellations.cancel_all(reason)
     }
 
@@ -224,11 +513,17 @@ impl JobRuntime {
     }
 
     pub fn track_active_job(&self) -> ActiveJobGuard {
-        self.active_jobs.track()
+        self.maintenance.ordinary_jobs.track()
     }
 
     pub async fn wait_for_active_jobs(&self, timeout: Duration) -> bool {
-        self.active_jobs.wait_for_drain(timeout).await
+        let started = tokio::time::Instant::now();
+        self.restore_coordinators.wait_for_drain(timeout).await
+            && self
+                .maintenance
+                .ordinary_jobs
+                .wait_for_drain(timeout.saturating_sub(started.elapsed()))
+                .await
     }
 
     /// Subscribe to the supervisor's registration without replacing it. A worker

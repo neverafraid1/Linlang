@@ -626,6 +626,10 @@ pub enum ExternalArtwork {
     Remote(String, String),
 }
 impl Artwork {
+    pub fn try_acquire_render_lease(&self) -> Option<crate::runtime::MaintenanceLease> {
+        self.jobs.try_acquire_maintenance_lease()
+    }
+
     pub fn catalog_access(&self) -> emby_catalog::access::AccessService<'_> {
         self.access.service()
     }

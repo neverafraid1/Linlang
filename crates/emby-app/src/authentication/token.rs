@@ -388,6 +388,14 @@ impl Accounts {
         auth: &AuthenticatedUser,
         device_id: &str,
     ) -> AppResult<bool> {
+        if let Some(upgrade) = self.session_cache.take_registered_upgrade() {
+            let settings = self.network_settings().await?;
+            let active = self
+                .socket_active_for_network(auth, device_id, upgrade.is_lan(&settings))
+                .await?;
+            return Ok(active && upgrade.still_registered(&self.session_cache));
+        }
+        // Standalone identity checks have no HTTP upgrade or original peer.
         self.socket_active_inner(auth, device_id, None).await
     }
 

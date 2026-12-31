@@ -83,10 +83,12 @@ async fn ws_handler(
         .on_upgrade(move |socket| handle_socket(socket, state, auth, device_id, permit)))
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "subproject-3: decompose into emby-app"
-)]
+enum SocketEvent {
+    Client(Option<Result<Message, axum::Error>>),
+    Broadcast(&'static str, Result<String, broadcast::error::RecvError>),
+    Tick,
+}
+
 async fn handle_socket(
     mut socket: WebSocket,
     state: Sockets,
@@ -114,7 +116,8 @@ async fn handle_socket(
 
     // Re-verify token and device active status after registration so revocations
     // that raced the HTTP 101 WebSocket upgrade window terminate immediately.
-    if !is_ws_auth_still_active(&state.accounts, &auth, &device_id).await {
+    if !is_ws_auth_still_active(&state.accounts, &auth, &device_id).await || !permit.is_registered()
+    {
         info!("WebSocket token revoked during upgrade window: device={device_id}");
         send_ws_close(&mut socket).await;
         return;
@@ -124,118 +127,96 @@ async fn handle_socket(
     let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
     ping_interval.tick().await; // 跳过第一次立即触发
 
-    loop {
-        tokio::select! {
-            // 客户端消息
-            msg = socket.recv() => {
-                match msg {
-                    Some(Ok(Message::Text(text))) => {
-                        liveness.record_activity();
-                        if !handle_client_message(&mut socket, &state, &auth, &mut sessions_rx, &text).await {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(data))) => {
-                        liveness.record_activity();
-                        if !send_ws_message(&mut socket, Message::Pong(data)).await {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(_) | Message::Pong(_))) => {
-                        liveness.record_activity();
-                    }
-                    Some(Ok(Message::Close(_))) | None => {
-                        info!("WebSocket disconnected: device={device_id}");
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        warn!("WebSocket error for device={device_id}: {e}");
-                        break;
-                    }
-                }
-            }
-
-            // 广播消息（来自服务器端推送）
-            message = broadcast_rx.recv() => {
-                match message {
-                    Ok(msg) => {
-                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        debug!(skipped, "WebSocket global broadcast receiver lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-
-            message = recv_optional(&mut admin_broadcast_rx) => {
-                match message {
-                    Ok(msg) => {
-                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        debug!(skipped, "WebSocket administrator broadcast receiver lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-
-            message = recv_optional(&mut sessions_rx) => {
-                match message {
-                    Ok(msg) => {
-                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
-                            break;
-                        }
-                    }
-                    // Each message replaces the entire list. Read the latest next.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => sessions_rx = None,
-                }
-            }
-
-            message = session_rx.recv() => {
-                match message {
-                    Ok(msg) => {
-                        if !send_ws_message(&mut socket, Message::Text(msg.into())).await {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        debug!(skipped, "WebSocket session receiver lagged");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        send_ws_close(&mut socket).await;
-                        break;
-                    }
-                }
-            }
-
-            // 定期 KeepAlive + WebSocket Ping 探测半开连接
-            _ = ping_interval.tick() => {
-                if liveness.is_expired() {
-                    info!("WebSocket liveness timeout: device={device_id}");
-                    send_ws_close(&mut socket).await;
-                    break;
-                }
-                let msg = json!({
-                    "MessageType": "KeepAlive",
-                    "MessageId": Uuid::new_v4().simple().to_string(),
-                });
-                if let Ok(text) = serde_json::to_string(&msg)
-                    && !send_ws_message(&mut socket, Message::Text(text.into())).await
-                {
-                    break;
-                }
-                if !send_ws_message(&mut socket, Message::Ping(axum::body::Bytes::new())).await {
-                    break;
-                }
-            }
+    while permit.is_registered() {
+        let event = tokio::select! {
+            msg = socket.recv() => SocketEvent::Client(msg),
+            msg = broadcast_rx.recv() => SocketEvent::Broadcast("global", msg),
+            msg = recv_optional(&mut admin_broadcast_rx) => SocketEvent::Broadcast("admin", msg),
+            msg = recv_optional(&mut sessions_rx) => SocketEvent::Broadcast("sessions", msg),
+            msg = session_rx.recv() => SocketEvent::Broadcast("session", msg),
+            _ = ping_interval.tick() => SocketEvent::Tick,
+        };
+        // An evicted channel can still yield buffered commands. Independent
+        // administrator and global channels may also win this select.
+        if !permit.is_registered()
+            || !dispatch_socket_event(
+                &mut socket,
+                &state,
+                &auth,
+                &device_id,
+                &permit,
+                &mut liveness,
+                &mut sessions_rx,
+                event,
+            )
+            .await
+        {
+            break;
         }
     }
+    send_ws_close(&mut socket).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_socket_event(
+    socket: &mut WebSocket,
+    state: &Sockets,
+    auth: &AuthenticatedUser,
+    device_id: &str,
+    permit: &WsAdmissionPermit,
+    liveness: &mut WsLiveness,
+    sessions_rx: &mut Option<broadcast::Receiver<String>>,
+    event: SocketEvent,
+) -> bool {
+    match event {
+        SocketEvent::Client(Some(Ok(message))) => {
+            liveness.record_activity();
+            handle_client_frame(socket, state, auth, sessions_rx, message).await
+        }
+        SocketEvent::Client(Some(Err(error))) => {
+            warn!(%error, %device_id, "WebSocket error");
+            false
+        }
+        SocketEvent::Client(None) => false,
+        SocketEvent::Broadcast(_, Ok(msg)) => {
+            send_ws_message(socket, Message::Text(msg.into())).await
+        }
+        SocketEvent::Broadcast(channel, Err(broadcast::error::RecvError::Lagged(skipped))) => {
+            debug!(channel, skipped, "WebSocket receiver lagged");
+            true
+        }
+        SocketEvent::Broadcast("sessions", Err(broadcast::error::RecvError::Closed)) => {
+            *sessions_rx = None;
+            true
+        }
+        SocketEvent::Broadcast(_, Err(broadcast::error::RecvError::Closed)) => false,
+        SocketEvent::Tick => !liveness.is_expired() && send_keep_alive(socket, permit).await,
+    }
+}
+
+async fn handle_client_frame(
+    socket: &mut WebSocket,
+    state: &Sockets,
+    auth: &AuthenticatedUser,
+    sessions_rx: &mut Option<broadcast::Receiver<String>>,
+    message: Message,
+) -> bool {
+    match message {
+        Message::Text(text) => handle_client_message(socket, state, auth, sessions_rx, &text).await,
+        Message::Ping(data) => send_ws_message(socket, Message::Pong(data)).await,
+        Message::Binary(_) | Message::Pong(_) => true,
+        Message::Close(_) => false,
+    }
+}
+
+async fn send_keep_alive(socket: &mut WebSocket, permit: &WsAdmissionPermit) -> bool {
+    let msg = json!({
+        "MessageType": "KeepAlive",
+        "MessageId": Uuid::new_v4().simple().to_string(),
+    });
+    send_ws_message(socket, Message::Text(msg.to_string().into())).await
+        && permit.is_registered()
+        && send_ws_message(socket, Message::Ping(axum::body::Bytes::new())).await
 }
 
 /// 处理客户端发来的消息；发送超时或断开时返回 `false` 以便主循环及时退出。

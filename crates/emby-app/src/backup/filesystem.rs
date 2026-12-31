@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) async fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path).await
+}
+
 /// Staging and the rollback point live below backups/. Copying an ancestor
 /// would recurse into the snapshot itself. Overlapping live trees also make
 /// replacing one directory destructive to another.
@@ -68,19 +75,12 @@ pub(super) async fn ensure_no_symlinks(root: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Recovery copies preserve the previous tree even if it is larger than the
-/// incoming archive. Online backups select cache files by DB ownership in artwork.
-pub(super) async fn copy_directory(
-    source: &Path,
-    destination: &Path,
-    mut limits: Option<&mut ArchiveLimits>,
-) -> AppResult<()> {
+/// Cross-device restore/rollback only. Preserve the full previous tree,
+/// even if it is larger than the incoming archive.
+pub(super) async fn copy_directory(source: &Path, destination: &Path) -> AppResult<()> {
     let mut pending = vec![(source.to_owned(), destination.to_owned())];
     while let Some((from, to)) = pending.pop() {
         let mut entries = tokio::fs::read_dir(&from).await?;
-        if let Some(budget) = limits.as_deref_mut() {
-            budget.record_entry(0)?;
-        }
         tokio::fs::create_dir_all(&to).await?;
         while let Some(entry) = entries.next_entry().await? {
             let destination = to.join(entry.file_name());
@@ -88,10 +88,37 @@ pub(super) async fn copy_directory(
             if kind.is_dir() {
                 pending.push((entry.path(), destination));
             } else if kind.is_file() {
-                if let Some(budget) = limits.as_deref_mut() {
-                    budget.record_entry(entry.metadata().await?.len())?;
+                let path = entry.path();
+                let relative = path
+                    .strip_prefix(source)
+                    .map_err(|_| AppError::ValidationError("Invalid backup source".into()))?
+                    .to_owned();
+                let root = source.to_owned();
+                let file =
+                    tokio::task::spawn_blocking(move || artwork::open_regular(&root, &relative))
+                        .await
+                        .map_err(|e| {
+                            AppError::InternalError(format!("Cannot open backup source: {e}"))
+                        })??;
+                let file = tokio::fs::File::from_std(file);
+                let meta = file.metadata().await?;
+                if !meta.is_file() {
+                    return Err(AppError::ValidationError(
+                        "Expected a regular backup file".into(),
+                    ));
                 }
-                tokio::fs::copy(entry.path(), destination).await?;
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut output = tokio::fs::File::create_new(destination).await?;
+                let copied =
+                    tokio::io::copy(&mut file.take(meta.len().saturating_add(1)), &mut output)
+                        .await?;
+                output.flush().await?;
+                if copied != meta.len() {
+                    return Err(AppError::ValidationError(
+                        "Backup source changed while copying".into(),
+                    ));
+                }
+                output.set_permissions(meta.permissions()).await?;
             } else {
                 return Err(AppError::ValidationError(format!(
                     "Cannot snapshot unsupported file {}",
@@ -139,14 +166,14 @@ pub(super) async fn directory_exists(path: &Path) -> std::io::Result<bool> {
 pub(super) async fn install_directory(restored: &Path, live: &Path) -> AppResult<()> {
     if directory_exists(live).await? {
         clear_directory_contents(live).await?;
-        return copy_directory(restored, live, None).await;
+        return copy_directory(restored, live).await;
     }
     if let Some(parent) = live.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     match tokio::fs::rename(restored, live).await {
         Ok(()) => Ok(()),
-        Err(error) if is_cross_device_or_busy(&error) => copy_directory(restored, live, None).await,
+        Err(error) if is_cross_device_or_busy(&error) => copy_directory(restored, live).await,
         Err(error) => Err(error.into()),
     }
 }

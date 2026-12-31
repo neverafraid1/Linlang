@@ -281,9 +281,7 @@ impl<'a> ActivityLog<'a> {
             .server_name
             .clone()
             .unwrap_or_else(|| emby_core::config::DEFAULT_SERVER_NAME.to_string());
-        let ui_culture = emby_db::repo::settings::get(self.db, "ui_culture")
-            .await?
-            .unwrap_or_else(|| "zh-CN".to_string());
+        let ui_culture = self.runtime_config.ui_culture(self.db).await?;
         Ok(ActivityContext {
             server_name,
             chinese: ui_culture.to_ascii_lowercase().starts_with("zh"),

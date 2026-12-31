@@ -2,6 +2,7 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::{Value, json};
 
 use super::ScheduledTaskRow;
+use emby_db::repo::tasks::ScheduledOccurrence;
 
 pub(super) const CATCH_UP_DEFAULT_INTERVAL_TICKS: i64 = 432_000_000_000;
 pub(super) const TICKS_PER_HOUR: i64 = 36_000_000_000;
@@ -40,16 +41,82 @@ pub fn next_run_after(
     triggers: &Value,
     from: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, String> {
+    Ok(next_occurrence(triggers, from)?.map(|n| n.due_at))
+}
+
+pub(super) fn next_occurrence(
+    triggers: &Value,
+    from: DateTime<Utc>,
+) -> Result<Option<ScheduledOccurrence>, String> {
+    select_occurrence(triggers, from, false)
+}
+
+fn select_occurrence(
+    triggers: &Value,
+    from: DateTime<Utc>,
+    startup: bool,
+) -> Result<Option<ScheduledOccurrence>, String> {
     let entries = triggers
         .as_array()
         .ok_or("Task triggers must be a JSON array.")?;
-    let mut next: Option<DateTime<Utc>> = None;
-    for trigger in entries {
-        if let Some(candidate) = next_trigger(trigger, from)? {
-            next = Some(next.map_or(candidate, |previous| previous.min(candidate)));
+    let mut winner: Option<(DateTime<Utc>, usize)> = None;
+    let mut timed = false;
+    // Compare at tick precision, retaining input order on ties. Persist the
+    // index before PostgreSQL truncates the timestamp to microseconds.
+    for (index, trigger) in entries.iter().enumerate() {
+        let candidate = next_trigger(trigger, from)?.or_else(|| startup.then_some(from));
+        timed |= trigger["MaxRuntimeTicks"].is_i64();
+        if let Some(at) = candidate
+            && winner.is_none_or(|(previous, _)| at < previous)
+        {
+            winner = Some((at, index));
         }
     }
-    Ok(next)
+    Ok(winner.map(|(due_at, index)| ScheduledOccurrence {
+        due_at,
+        trigger_index: timed.then_some(index),
+    }))
+}
+
+pub(super) fn runtime_budget(
+    triggers: &Value,
+    occurrence: ScheduledOccurrence,
+) -> Result<Option<std::time::Duration>, String> {
+    validate_triggers(triggers)?;
+    let entries = triggers.as_array().ok_or("Missing task triggers")?;
+    let trigger = if let Some(index) = occurrence.trigger_index {
+        Some(entries.get(index).ok_or("Missing occurrence trigger")?)
+    } else {
+        // Legacy timestamps have no stored origin. Prefer an exact UTC
+        // calendar match, then the shortest interval, then startup alone.
+        let before = occurrence
+            .due_at
+            .checked_sub_signed(Duration::microseconds(1))
+            .ok_or("Invalid scheduled occurrence")?;
+        let mut calendar = None;
+        for trigger in entries {
+            if matches!(
+                trigger["Type"].as_str(),
+                Some("DailyTrigger" | "WeeklyTrigger")
+            ) && next_trigger(trigger, before)?
+                .is_some_and(|at| at.timestamp_micros() == occurrence.due_at.timestamp_micros())
+            {
+                calendar = Some(trigger);
+                break;
+            }
+        }
+        calendar
+            .or_else(|| {
+                entries
+                    .iter()
+                    .filter(|t| t["Type"] == "IntervalTrigger")
+                    .min_by_key(|t| t["IntervalTicks"].as_i64())
+            })
+            .or_else(|| entries.first())
+    };
+    Ok(trigger
+        .and_then(|t| t["MaxRuntimeTicks"].as_u64())
+        .map(|ticks| std::time::Duration::from_nanos(ticks * 100)))
 }
 
 fn next_trigger(trigger: &Value, from: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, String> {
@@ -182,26 +249,55 @@ pub(super) fn has_startup_trigger(triggers: &Value) -> bool {
     })
 }
 
+pub(super) fn initial_occurrence(
+    task: &ScheduledTaskRow,
+    now: DateTime<Utc>,
+) -> Result<Option<ScheduledOccurrence>, String> {
+    if task.state != "Idle" {
+        return Ok(None);
+    }
+    let next = select_occurrence(&task.triggers, now, true)?;
+    Ok(
+        if task.next_run_at.is_none() || has_startup_trigger(&task.triggers) {
+            next
+        } else {
+            None
+        },
+    )
+}
+
+#[cfg(test)]
 pub(super) fn initial_run(
     task: &ScheduledTaskRow,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, String> {
-    if task.state != "Idle" {
-        return Ok(None);
-    }
-    let next = next_run_after(&task.triggers, now)?;
-    if has_startup_trigger(&task.triggers) {
-        Ok(Some(now))
-    } else if task.next_run_at.is_none() {
-        Ok(next)
-    } else {
-        Ok(None)
-    }
+    Ok(initial_occurrence(task, now)?.map(|n| n.due_at))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_follows_the_winning_occurrence_even_within_one_microsecond() -> anyhow::Result<()> {
+        let schedule = json!([
+            {"Type":"IntervalTrigger","IntervalTicks":9,"MaxRuntimeTicks":500},
+            {"Type":"IntervalTrigger","IntervalTicks":1,"MaxRuntimeTicks":2},
+            {"Type":"IntervalTrigger","IntervalTicks":1},
+            {"Type":"StartupTrigger","MaxRuntimeTicks":42}
+        ]);
+        for (startup, index, nanos) in [(false, 1, 200), (true, 3, 4200)] {
+            let winner = select_occurrence(&schedule, DateTime::UNIX_EPOCH, startup)
+                .map_err(anyhow::Error::msg)?
+                .ok_or_else(|| anyhow::anyhow!("missing winner"))?;
+            assert_eq!(winner.trigger_index, Some(index));
+            assert_eq!(
+                runtime_budget(&schedule, winner).map_err(anyhow::Error::msg)?,
+                Some(std::time::Duration::from_nanos(nanos))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn accepts_empty_or_interval_triggers() {

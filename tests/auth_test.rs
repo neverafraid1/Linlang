@@ -142,14 +142,40 @@ async fn test_no_auth_header_returns_401_with_error_body() {
 /// Full auth flow: create user → authenticate → use token → logout
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
-async fn test_full_auth_flow() {
+async fn test_full_auth_flow() -> Result<(), Box<dyn std::error::Error>> {
     let app = TestApp::spawn_with_background_workers().await;
     let pool = &app.state.db;
-    let resp = app.post("/Sessions/Logout").send().await.unwrap();
+    let resp = app.post("/Sessions/Logout").send().await?;
     assert_eq!(resp.status(), 401);
 
     let name = format!("auth-flow-{}", uuid::Uuid::new_v4().simple());
     let (user, token, session) = app.create_and_login_user(pool, &name, false).await;
+    for endpoint in [
+        "/Notifications/Services/Configured",
+        "/Notifications/Services/Test",
+        "/Notifications/Admin",
+        "/emby/Webhooks/Test",
+        "/Linlang/Webhooks/Test",
+    ] {
+        let denied = app
+            .post_auth(endpoint, &token)
+            .header("Content-Type", "application/json")
+            .body("{")
+            .send()
+            .await?;
+        assert_eq!(
+            denied.status(),
+            403,
+            "{endpoint} must authorize before parsing"
+        );
+    }
+    assert_eq!(
+        app.get_auth("/Notifications/Types", &token)
+            .send()
+            .await?
+            .status(),
+        200
+    );
     let device = format!("dev-{name}");
     let path = format!("/Users/{user}");
     let versions = || {
@@ -159,47 +185,39 @@ async fn test_full_auth_flow() {
         .bind(&session)
         .fetch_one(pool)
     };
-    app.flush_background_workers().await.unwrap();
-    let before = versions().await.unwrap();
+    app.flush_background_workers().await?;
+    let before = versions().await?;
     let cache = &app.state.session_cache;
     cache.remove_cached_session(&token).await;
     cache.cache_device_disabled(device.clone(), true).await;
-    let denied = app.get_auth(&path, &token).send().await.unwrap();
+    let denied = app.get_auth(&path, &token).send().await?;
     assert_eq!(denied.status(), 403);
-    app.flush_background_workers().await.unwrap();
-    assert_eq!(versions().await.unwrap(), before, "denied cold request");
+    app.flush_background_workers().await?;
+    assert_eq!(versions().await?, before, "denied cold request");
 
     cache.remove_cached_device_disabled(&device).await;
-    let accepted = app.get_auth(&path, &token).send().await.unwrap();
+    let accepted = app.get_auth(&path, &token).send().await?;
     assert_eq!(accepted.status(), 200);
-    app.flush_background_workers().await.unwrap();
-    let active = versions().await.unwrap();
+    app.flush_background_workers().await?;
+    let active = versions().await?;
     assert_ne!(active.0, before.0);
     assert_ne!(active.1, before.1);
 
     // Logout itself passes through auth and queues one last heartbeat.
-    let logout = app
-        .post_auth("/Sessions/Logout", &token)
-        .send()
-        .await
-        .unwrap();
+    let logout = app.post_auth("/Sessions/Logout", &token).send().await?;
     assert_eq!(logout.status(), 204);
-    let revoked = versions().await.unwrap();
-    app.flush_background_workers().await.unwrap();
-    assert_eq!(
-        versions().await.unwrap(),
-        revoked,
-        "late heartbeat after logout"
-    );
-    let rejected = app.get_auth(&path, &token).send().await.unwrap();
+    let revoked = versions().await?;
+    app.flush_background_workers().await?;
+    assert_eq!(versions().await?, revoked, "late heartbeat after logout");
+    let rejected = app.get_auth(&path, &token).send().await?;
     assert_eq!(rejected.status(), 401);
 
-    emby_db::repo::users::delete(pool, user).await.unwrap();
+    emby_db::repo::users::delete(pool, user).await?;
     sqlx::query("DELETE FROM devices WHERE id=$1")
         .bind(device)
         .execute(pool)
-        .await
-        .unwrap();
+        .await?;
+    Ok(())
 }
 
 async fn login_for_session_lock_test(

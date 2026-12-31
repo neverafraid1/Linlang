@@ -5,12 +5,16 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use crate::indexing::IndexingService;
 
 use emby_core::concurrency::{KeyedAsyncLocks, lock_unpoisoned, wait_for_shutdown};
+use emby_db::repo::search_index::{
+    BackfillStatus, SearchIndexBackfillStats, backfill_search_indexes_cancellable,
+};
 use emby_playback::progress::PlaybackProgressUpdate;
 use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -219,32 +223,77 @@ pub fn spawn_session_maintenance_worker(
     })
 }
 
+pub(crate) struct SearchRebuildGuard(Arc<AtomicBool>);
+
+impl SearchRebuildGuard {
+    pub(crate) fn claim(flag: Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+
+    pub(crate) async fn run(
+        self,
+        pool: emby_db::PgPool,
+        cache: emby_catalog::MediaReadCache,
+        force_all: bool,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        let mut stats = SearchIndexBackfillStats::default();
+        let outcome = backfill_search_indexes_cancellable(&pool, force_all, &mut stats, || {
+            *shutdown.borrow() || shutdown.has_changed().is_err()
+        })
+        .await;
+        self.finish(&cache, force_all, stats, outcome).await;
+    }
+
+    async fn finish(
+        self,
+        cache: &emby_catalog::MediaReadCache,
+        force_all: bool,
+        stats: SearchIndexBackfillStats,
+        outcome: emby_db::DbResult<BackfillStatus>,
+    ) {
+        // A failed UPDATE can also mean a lost commit acknowledgement.
+        if stats.entities_updated > 0
+            || stats.people_updated > 0
+            || stats.collections_updated > 0
+            || outcome.is_err()
+        {
+            cache.invalidate_media_read_cache().await;
+        }
+        match outcome {
+            Ok(BackfillStatus::Complete) => {
+                info!(force_all, ?stats, "Search index backfill complete")
+            }
+            Ok(BackfillStatus::Cancelled) => {
+                info!(force_all, ?stats, "Search index backfill cancelled")
+            }
+            Err(error) => warn!(force_all, ?stats, %error, "Search index backfill failed"),
+        }
+    }
+}
+
+impl Drop for SearchRebuildGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub fn start_search_backfill(
     pool_for_search: emby_db::PgPool,
     cache: emby_catalog::MediaReadCache,
+    running_flag: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    let guard = SearchRebuildGuard::claim(running_flag);
     tokio::spawn(async move {
-        match emby_db::repo::search_index::backfill_search_indexes(&pool_for_search, false).await {
-            Ok(stats)
-                if stats.entities_updated > 0
-                    || stats.people_updated > 0
-                    || stats.collections_updated > 0 =>
-            {
-                info!(
-                    entities = stats.entities_updated,
-                    people = stats.people_updated,
-                    collections = stats.collections_updated,
-                    "Backfilled Chinese pinyin search and sort indexes"
-                );
-                cache.invalidate_media_read_cache().await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                warn!("Failed to backfill Chinese search indexes: {error}");
-            }
+        if let Some(owner) = guard {
+            owner.run(pool_for_search, cache, false, shutdown_rx).await;
         }
     })
 }
+
 pub fn start_log_retention_worker(
     pool: emby_db::PgPool,
     log_dir: PathBuf,
@@ -392,15 +441,12 @@ async fn run_daily_maintenance_pass(
     if *shutdown_rx.borrow() {
         return;
     }
-    run_orphaned_version_cache_prune(pool, cache_dir).await;
-    if *shutdown_rx.borrow() {
-        return;
+    if let Some(ids) = run_lock_free_pg_maintenance(pool, shutdown_rx).await
+        && !*shutdown_rx.borrow()
+        && shutdown_rx.has_changed().is_ok()
+    {
+        run_orphaned_version_cache_prune(ids, cache_dir).await;
     }
-    let activity_deleted = run_activity_log_retention_prune(pool, shutdown_rx).await;
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    run_lock_free_pg_maintenance(pool, activity_deleted).await;
 }
 
 async fn run_non_image_ttl_cache_prune(cache_dir: &Path) {
@@ -421,14 +467,7 @@ async fn run_non_image_ttl_cache_prune(cache_dir: &Path) {
     }
 }
 
-async fn run_orphaned_version_cache_prune(pool: &emby_db::PgPool, cache_dir: &Path) {
-    let live_version_ids = match emby_db::repo::images::list_all_version_ids(pool).await {
-        Ok(ids) => ids,
-        Err(error) => {
-            warn!(%error, "Cannot load live media version IDs for orphaned cache maintenance");
-            return;
-        }
-    };
+async fn run_orphaned_version_cache_prune(live_version_ids: HashSet<i64>, cache_dir: &Path) {
     let dir = cache_dir.to_path_buf();
     let result = tokio::task::spawn_blocking(move || {
         prune_orphaned_version_caches(&dir, &live_version_ids, ORPHANED_VERSION_CACHE_GRACE)
@@ -447,25 +486,21 @@ async fn run_orphaned_version_cache_prune(pool: &emby_db::PgPool, cache_dir: &Pa
 }
 
 async fn run_activity_log_retention_prune(
-    pool: &emby_db::PgPool,
+    pass: &mut emby_db::repo::activity::MaintenancePass,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> u64 {
-    let Some(retention_days) = resolve_activity_log_retention_days(
-        emby_db::repo::settings::get(pool, ACTIVITY_LOG_RETENTION_SETTING_KEY).await,
-    ) else {
+    let Some(retention_days) =
+        resolve_activity_log_retention_days(pass.setting(ACTIVITY_LOG_RETENTION_SETTING_KEY).await)
+    else {
         return 0;
     };
     if retention_days == 0 {
         return 0;
     }
     let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days);
-    match emby_db::repo::activity::delete_older_than_batched(
-        pool,
-        cutoff,
-        ACTIVITY_LOG_PRUNE_BATCH_SIZE,
-        Some(shutdown_rx),
-    )
-    .await
+    match pass
+        .delete_older_than_batched(cutoff, ACTIVITY_LOG_PRUNE_BATCH_SIZE, Some(shutdown_rx))
+        .await
     {
         Ok(deleted) => {
             if deleted > 0 {
@@ -483,8 +518,50 @@ async fn run_activity_log_retention_prune(
 /// Runs lock-free daily PostgreSQL `ANALYZE` across core catalog tables and
 /// lock-free `VACUUM (ANALYZE)` across high-churn tables. Never executes
 /// table-locking `VACUUM FULL` or blocking `REINDEX`.
-pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activity_deleted: u64) {
-    use emby_db::repo::activity::{LockFreeMaintenanceOp, run_lock_free_maintenance_op};
+async fn run_lock_free_pg_maintenance(
+    pool: &emby_db::PgPool,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Option<HashSet<i64>> {
+    use emby_db::repo::activity::MaintenancePass;
+
+    let stopped =
+        || pool.is_closed() || *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err();
+    if stopped() {
+        return None;
+    }
+    let mut pass = match MaintenancePass::open(pool).await {
+        Ok(pass) => pass,
+        Err(error) => {
+            warn!(%error, "Cannot acquire PostgreSQL maintenance connection");
+            return None;
+        }
+    };
+    if stopped() {
+        return None;
+    }
+    let deleted = run_activity_log_retention_prune(&mut pass, shutdown_rx).await;
+    if !stopped() {
+        refresh_planner_statistics(&mut pass, deleted, stopped).await;
+    }
+    if stopped() {
+        return None;
+    }
+    // Take the live set last so no lease is held across filesystem work.
+    match pass.version_ids().await {
+        Ok(ids) => Some(ids),
+        Err(error) => {
+            warn!(%error, "Cannot load live media version IDs for orphaned cache maintenance");
+            None
+        }
+    }
+}
+
+async fn refresh_planner_statistics(
+    pass: &mut emby_db::repo::activity::MaintenancePass,
+    activity_deleted: u64,
+    stopped: impl Fn() -> bool,
+) {
+    use emby_db::repo::activity::LockFreeMaintenanceOp;
 
     let ops = [
         LockFreeMaintenanceOp::AnalyzeMediaEntities,
@@ -500,30 +577,47 @@ pub(crate) async fn run_lock_free_pg_maintenance(pool: &emby_db::PgPool, activit
         LockFreeMaintenanceOp::VacuumAnalyzeSessions,
         LockFreeMaintenanceOp::VacuumAnalyzePlaybackActivity,
     ];
+    let plan = match pass.plan(&ops).await {
+        Ok(plan) => plan,
+        Err(error) => {
+            warn!(%error, "Cannot check PostgreSQL statistics freshness, skipping ANALYZE");
+            Default::default()
+        }
+    };
     for op in ops {
-        let statement = op.label();
+        if stopped() {
+            break;
+        }
         let started = std::time::Instant::now();
-        match run_lock_free_maintenance_op(pool, op).await {
-            Ok(true) => {
-                tracing::debug!(
-                    statement,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Completed lock-free PostgreSQL maintenance statement"
-                );
-            }
-            Ok(false) => {
-                tracing::debug!(
-                    statement,
-                    "Skipped PostgreSQL ANALYZE because planner statistics are fresh"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    statement,
-                    %error,
-                    "Lock-free PostgreSQL maintenance statement failed"
-                );
-            }
+        log_pg_maintenance(op.label(), started, pass.execute(&plan, op).await);
+    }
+}
+
+fn log_pg_maintenance(
+    statement: &str,
+    started: std::time::Instant,
+    result: emby_db::DbResult<bool>,
+) {
+    match result {
+        Ok(true) => {
+            tracing::debug!(
+                statement,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Completed lock-free PostgreSQL maintenance statement"
+            );
+        }
+        Ok(false) => {
+            tracing::debug!(
+                statement,
+                "Skipped PostgreSQL ANALYZE because planner statistics are fresh"
+            );
+        }
+        Err(error) => {
+            warn!(
+                statement,
+                %error,
+                "Lock-free PostgreSQL maintenance statement failed"
+            );
         }
     }
 }
@@ -1515,11 +1609,15 @@ fn remove_rendered_variant(path: &Path, modified: SystemTime, len: u64) -> io::R
         .parent()
         .zip(path.file_name())
         .map(|(dir, name)| InFlightRenderedRemoval::begin(dir, name, len));
-    std::fs::remove_file(path)?;
-    if let Some(guard) = removal_guard.as_mut() {
+    let removed = match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    if removed && let Some(guard) = removal_guard.as_mut() {
         guard.mark_removed();
     }
-    Ok(true)
+    Ok(removed)
 }
 
 struct RenderedScanOutcome {
@@ -1644,20 +1742,34 @@ pub fn prune_rolled_logs(log_dir: &Path, retention_days: i64) -> std::io::Result
     else {
         return Ok(0);
     };
+    prune_log_entries(std::fs::read_dir(log_dir)?, cutoff)
+}
+
+// runtime-guard: allow-blocking(spawn_blocking-log-pruner)
+fn prune_log_entries(
+    entries: impl IntoIterator<Item = io::Result<std::fs::DirEntry>>,
+    cutoff: SystemTime,
+) -> io::Result<usize> {
     let mut removed = 0;
-    for entry in std::fs::read_dir(log_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if (name != "linlangserver.log" && !name.starts_with("linlangserver.log."))
-            || !entry.file_type()?.is_file()
-        {
-            continue;
-        }
-        let modified = entry.metadata()?.modified()?;
-        if modified < cutoff {
+    for entry in entries {
+        let result = (|| -> io::Result<bool> {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if (name != "linlangserver.log" && !name.starts_with("linlangserver.log."))
+                || !entry.file_type()?.is_file()
+                || entry.metadata()?.modified()? >= cutoff
+            {
+                return Ok(false);
+            }
             std::fs::remove_file(entry.path())?;
-            removed += 1;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(removed)
@@ -1707,26 +1819,36 @@ async fn run_activity_updater<Fut: Future<Output = emby_db::DbResult<()>>>(
             }
         }
         let batch: std::sync::Arc<[String]> = pending.drain().collect();
-        let count = batch.len();
-        let mut result = touch(batch.clone()).await;
-        // One retry at the next interval. Leave new events in the bounded
-        // channel so neither request traffic nor a full batch drives retry I/O.
-        if let Err(error) = &result
-            && error.is_retryable_db_error()
-            && !rx.is_closed()
-        {
-            warn!(%error, count, "Transient session activity failure, retrying next interval");
-            interval.reset();
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown_rx) => rx.close(),
-                _ = interval.tick() => {}
-            }
-            result = touch(batch).await;
+        flush_activity_batch(batch, &mut touch, &mut rx, &mut shutdown_rx, &mut interval).await;
+    }
+}
+
+async fn flush_activity_batch<Fut: Future<Output = emby_db::DbResult<()>>>(
+    batch: Arc<[String]>,
+    touch: &mut impl FnMut(Arc<[String]>) -> Fut,
+    rx: &mut mpsc::Receiver<String>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    interval: &mut tokio::time::Interval,
+) {
+    let count = batch.len();
+    let mut result = touch(batch.clone()).await;
+    // One retry at the next interval. Leave new events in the bounded
+    // channel so neither request traffic nor a full batch drives retry I/O.
+    if let Err(error) = &result
+        && error.is_retryable_db_error()
+        && !rx.is_closed()
+    {
+        warn!(%error, count, "Transient session activity failure, retrying next interval");
+        interval.reset();
+        tokio::select! {
+            _ = wait_for_shutdown(shutdown_rx) => rx.close(),
+            _ = interval.tick() => {}
         }
-        match result {
-            Ok(()) => debug!(count, "Updated session activity"),
-            Err(error) => tracing::error!(%error, count, "Session activity batch failed"),
-        }
+        result = touch(batch).await;
+    }
+    match result {
+        Ok(()) => debug!(count, "Updated session activity"),
+        Err(error) => tracing::error!(%error, count, "Session activity batch failed"),
     }
 }
 
@@ -2032,6 +2154,43 @@ pub(crate) async fn flush_deleted_media_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_backfill_and_rebuild_share_exclusive_ownership() {
+        let running = Arc::new(AtomicBool::new(false));
+        let Some(owner) = SearchRebuildGuard::claim(running.clone()) else {
+            panic!("initial claim rejected");
+        };
+        assert!(SearchRebuildGuard::claim(running.clone()).is_none());
+        drop(owner);
+        assert!(SearchRebuildGuard::claim(running.clone()).is_some());
+        assert!(!running.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn partial_search_writes_invalidate_before_releasing_rebuild_ownership()
+    -> anyhow::Result<()> {
+        let cache = emby_catalog::MediaReadCache::new();
+        let running = Arc::new(AtomicBool::new(false));
+        for (written, outcome, invalidates) in [
+            (0, Ok(BackfillStatus::Cancelled), false),
+            (1, Ok(BackfillStatus::Cancelled), true),
+            (1, Err(emby_db::DbError::test_sqlstate("23514")), true),
+            (0, Err(emby_db::DbError::test_sqlstate("08006")), true),
+        ] {
+            let guard = SearchRebuildGuard::claim(running.clone())
+                .ok_or_else(|| anyhow::anyhow!("rebuild flag still held"))?;
+            let before = cache.media_read_cache_epoch();
+            let stats = SearchIndexBackfillStats {
+                people_updated: written,
+                ..Default::default()
+            };
+            guard.finish(&cache, false, stats, outcome).await;
+            assert_eq!(cache.media_read_cache_epoch() != before, invalidates);
+            assert!(!running.load(Ordering::Acquire));
+        }
+        Ok(())
+    }
 
     #[tokio::test(start_paused = true)]
     async fn session_activity_retries_only_transient_batches_once_and_drains_on_shutdown() {
@@ -2704,12 +2863,31 @@ mod tests {
     }
 
     #[test]
-    fn invalid_log_file_retention_never_truncates_the_requested_window() {
+    fn rolled_log_race_skips_missing_entries_but_surfaces_permission_errors() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for day in 1..=2 {
+            let log = std::fs::File::create(dir.path().join(format!("linlangserver.log.{day}")))?;
+            log.set_modified(SystemTime::UNIX_EPOCH)?;
+        }
+        let entries = std::fs::read_dir(dir.path())?.collect::<io::Result<Vec<_>>>()?;
+        std::fs::remove_file(entries[0].path())?;
+        let missing = Err(io::Error::from(io::ErrorKind::NotFound));
+        let pass = std::iter::once(missing).chain(entries.into_iter().map(Ok));
+        assert_eq!(prune_log_entries(pass, SystemTime::now())?, 1);
+        let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(
+            matches!(prune_log_entries([denied],SystemTime::now()),Err(error) if error.kind()==io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_log_file_retention_never_truncates_the_requested_window() -> io::Result<()> {
         let dir = cache_test_path("log-retention");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let log = dir.join("linlangserver.log.2000-01-01");
-        let file = std::fs::File::create(&log).unwrap();
-        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let file = std::fs::File::create(&log)?;
+        file.set_modified(SystemTime::UNIX_EPOCH)?;
         drop(file);
         for days in [-1, 0, MAX_LOG_RETENTION_DAYS + 1, i64::MAX] {
             assert_eq!(
@@ -2722,8 +2900,8 @@ mod tests {
             );
             assert!(log.exists());
         }
-        assert_eq!(prune_rolled_logs(&dir, MAX_LOG_RETENTION_DAYS).unwrap(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(prune_rolled_logs(&dir, MAX_LOG_RETENTION_DAYS)?, 1);
+        std::fs::remove_dir_all(dir)
     }
 
     #[test]

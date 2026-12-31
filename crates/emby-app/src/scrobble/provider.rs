@@ -75,17 +75,41 @@ impl ScrobbleProvider {
         }
     }
 
-    /// Builds the browser URL shown to the user for Device Code authorization.
-    /// DuckLog's `/activate` page reads `?code=` and pre-fills the 8-char code.
-    pub fn activate_url(self, verification_url: &str, user_code: &str) -> String {
-        let base = verification_url.trim();
-        match self {
-            Self::DuckLog => {
-                let sep = if base.contains('?') { '&' } else { '?' };
-                format!("{base}{sep}code={}", urlencoding::encode(user_code.trim()))
-            }
-            Self::Trakt => base.to_string(),
+    pub(super) fn verification_urls(
+        self,
+        raw: &str,
+        code: &str,
+        test_override: bool,
+    ) -> Option<(String, String)> {
+        let mut url = emby_core::outbound::validate_http_url(raw).ok()?;
+        if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
+            return None;
         }
+        let host = url.domain()?;
+        let allowed = match self {
+            Self::Trakt => {
+                host == "trakt.tv"
+                    || host.ends_with(".trakt.tv")
+                    || (test_override && host == "trakt.example")
+            }
+            Self::DuckLog => {
+                host == "ducklog.feifeiduck.cn" || (test_override && host == "ducklog.example")
+            }
+        };
+        if !allowed {
+            return None;
+        }
+        let verification = url.to_string();
+        if self == Self::DuckLog {
+            if url
+                .query_pairs()
+                .any(|(key, _)| key.eq_ignore_ascii_case("code"))
+            {
+                return None;
+            }
+            url.query_pairs_mut().append_pair("code", code.trim());
+        }
+        Some((verification, url.to_string()))
     }
 
     /// DuckLog does not implement `/sync/collection*` (returns 404).
@@ -362,12 +386,17 @@ mod tests {
     fn ducklog_activate_url_prefills_code() {
         assert_eq!(
             ScrobbleProvider::DuckLog
-                .activate_url("https://ducklog.feifeiduck.cn/activate", "ABCD2345"),
-            "https://ducklog.feifeiduck.cn/activate?code=ABCD2345"
+                .verification_urls("https://ducklog.feifeiduck.cn/activate", "ABCD2345", false)
+                .map(|(_, url)| url)
+                .as_deref(),
+            Some("https://ducklog.feifeiduck.cn/activate?code=ABCD2345")
         );
         assert_eq!(
-            ScrobbleProvider::Trakt.activate_url("https://auth.trakt.tv/activate", "ABCD2345"),
-            "https://auth.trakt.tv/activate"
+            ScrobbleProvider::Trakt
+                .verification_urls("https://auth.trakt.tv/activate", "ABCD2345", false)
+                .map(|(_, url)| url)
+                .as_deref(),
+            Some("https://auth.trakt.tv/activate")
         );
     }
 
@@ -383,7 +412,9 @@ mod tests {
         assert_eq!(local.imdb.as_deref(), Some("tt0903747"));
         assert_eq!(local.tvdb, None);
 
-        let serialized = local.to_trakt_ids_json().expect("non-empty ids");
+        let Some(serialized) = local.to_trakt_ids_json() else {
+            panic!("non-empty ids")
+        };
         assert_eq!(serialized.get("tmdb"), Some(&json!(1396)));
         assert_eq!(serialized.get("imdb"), Some(&json!("tt0903747")));
         assert!(serialized.get("trakt").is_none());
@@ -525,5 +556,31 @@ mod tests {
         assert_eq!(valid.tmdb, Some(62085));
         assert_eq!(valid.imdb.as_deref(), Some("tt0959621"));
         assert_eq!(valid.tvdb, Some(349232));
+    }
+
+    #[test]
+    fn verification_destinations_and_query_are_provider_scoped() {
+        for invalid in [
+            "javascript:alert(0)",
+            "https://trakt.tv.invalid/",
+            "https://a@trakt.tv/",
+            "http://trakt.tv",
+            "https://trakt.tv:444/",
+            "https://trakt.example",
+        ] {
+            assert!(
+                ScrobbleProvider::Trakt
+                    .verification_urls(invalid, "code", false)
+                    .is_none()
+            );
+        }
+        let Some((_, url)) = ScrobbleProvider::DuckLog.verification_urls(
+            "https://ducklog.example/activate?a=b#step",
+            "a&b",
+            true,
+        ) else {
+            panic!("valid verification url")
+        };
+        assert_eq!(url, "https://ducklog.example/activate?a=b&code=a%26b#step");
     }
 }

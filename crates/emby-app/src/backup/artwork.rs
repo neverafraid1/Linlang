@@ -2,33 +2,12 @@
 //! cache files. Original media-side artwork stays at its external location.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    io::{Read, Write},
-};
-
-pub(super) async fn stage(
-    config: &AppConfig,
-    data: &Path,
-    paths: BackupImagePaths,
-    limits: ArchiveLimits,
-) -> AppResult<()> {
-    process(config, data, paths, Some(limits)).await
-}
+use std::{collections::BTreeSet, io::Read};
 
 pub(super) async fn verify(
     config: &AppConfig,
     data: &Path,
     paths: BackupImagePaths,
-) -> AppResult<()> {
-    process(config, data, paths, None).await
-}
-
-async fn process(
-    config: &AppConfig,
-    data: &Path,
-    paths: BackupImagePaths,
-    limits: Option<ArchiveLimits>,
 ) -> AppResult<()> {
     let cache = config.cache_dir.clone();
     let legacy = config.data_dir.join("images");
@@ -36,61 +15,26 @@ async fn process(
     let data = data.to_owned();
     tokio::task::spawn_blocking(move || {
         let selected = managed_files(&cache, &legacy, &subtitles, paths)?;
-        process_files(&cache, &data, selected, limits)
+        for relative in selected {
+            let file = open_regular(&data, &relative)?;
+            // runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(invalid_image(&relative));
+            }
+            if relative.starts_with("cache/images/blobs") {
+                let mut reader = SourceReader::new(file, meta.len(), &relative)?;
+                std::io::copy(&mut reader, &mut std::io::sink())?;
+                reader.finish()?;
+            }
+        }
+        Ok(())
     })
     .await
     .map_err(|error| AppError::InternalError(format!("Backup image check stopped: {error}")))?
 }
 
-// runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
-fn process_files(
-    cache: &Path,
-    data: &Path,
-    selected: BTreeSet<PathBuf>,
-    mut limits: Option<ArchiveLimits>,
-) -> AppResult<()> {
-    let staged = data.join("cache");
-    if let Some(budget) = limits.as_mut() {
-        budget.record_entry(0)?;
-        std::fs::create_dir(&staged)?;
-    }
-    let mut buffer = vec![0_u8; 128 * 1024];
-    let mut last_parent = PathBuf::new();
-    for relative in selected {
-        // The legacy data/images tree is already staged by copy_directory.
-        if let (Some(budget), Ok(path)) = (limits.as_mut(), relative.strip_prefix("cache")) {
-            let file = open_regular(cache, path)?;
-            budget.record_entry(file.metadata()?.len())?;
-            if let Some(parent) = path.parent()
-                && parent != last_parent
-            {
-                create_parent_dirs(&staged, parent, budget)?;
-                last_parent = parent.to_owned();
-            }
-            let output = std::fs::File::create_new(staged.join(path))?;
-            check_image(file, Some(output), &relative, &mut buffer)?;
-        } else {
-            check_image(open_regular(data, &relative)?, None, &relative, &mut buffer)?;
-        }
-    }
-    Ok(())
-}
-
-// runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
-fn create_parent_dirs(root: &Path, parent: &Path, budget: &mut ArchiveLimits) -> AppResult<()> {
-    let mut target = root.to_owned();
-    for directory in parent {
-        target.push(directory);
-        match std::fs::create_dir(&target) {
-            Ok(()) => budget.record_entry(0)?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-fn managed_files(
+pub(super) fn managed_files(
     cache: &Path,
     legacy: &Path,
     subtitles: &Path,
@@ -220,11 +164,14 @@ fn checked_path(path: &Path) -> AppResult<&Path> {
 // replacement of a parent with a symlink must never redirect a backup read.
 #[cfg(unix)]
 // runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
-fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
+pub(super) fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
     use std::os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     };
+    if !relative.as_os_str().is_empty() {
+        checked_path(relative)?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -256,7 +203,11 @@ fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
 
 #[cfg(not(unix))]
 // runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
-fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
+pub(super) fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
+    checked_path(relative)?;
+    if !std::fs::symlink_metadata(root)?.is_dir() {
+        return Err(AppError::ValidationError("Invalid backup directory".into()));
+    }
     let mut path = root.to_owned();
     for part in relative {
         path.push(part);
@@ -269,50 +220,64 @@ fn open_regular(root: &Path, relative: &Path) -> AppResult<std::fs::File> {
     Ok(std::fs::File::open(path)?)
 }
 
-// runtime-guard: allow-blocking(spawn_blocking-managed-artwork)
-fn check_image(
-    input: std::fs::File,
-    mut output: Option<std::fs::File>,
-    relative: &Path,
-    buffer: &mut [u8],
-) -> AppResult<()> {
-    let meta = input.metadata()?;
-    let invalid =
-        || AppError::ValidationError(format!("Invalid managed image {}", relative.display()));
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(invalid());
-    }
-    let expected = if relative.starts_with("cache/images/blobs") {
-        Some(
-            relative
+fn invalid_image(relative: &Path) -> AppError {
+    AppError::ValidationError(format!("Invalid managed image {}", relative.display()))
+}
+
+/// tar::Builder copies until EOF, irrespective of the declared header size.
+/// Limit the stream and verify both EOF and descriptor length after append.
+pub(super) struct SourceReader<'a> {
+    // runtime-guard: allow-blocking(spawn_blocking-backup-file-stream)
+    file: std::io::Take<std::fs::File>,
+    size: u64,
+    checksum: Option<(&'a str, Sha256)>,
+}
+
+impl<'a> SourceReader<'a> {
+    // runtime-guard: allow-blocking(spawn_blocking-backup-file-stream)
+    pub(super) fn new(file: std::fs::File, size: u64, relative: &'a Path) -> AppResult<Self> {
+        let checksum = if relative.starts_with("cache/images/blobs") {
+            let expected = relative
                 .file_stem()
                 .and_then(|v| v.to_str())
-                .ok_or_else(invalid)?,
-        )
-    } else {
-        None
-    };
-    if output.is_none() && expected.is_none() {
-        return Ok(());
+                .ok_or_else(|| invalid_image(relative))?;
+            Some((expected, Sha256::new()))
+        } else {
+            None
+        };
+        Ok(Self {
+            file: file.take(size),
+            size,
+            checksum,
+        })
     }
-    let mut digest = Sha256::new();
-    let mut input = input.take(meta.len() + 1);
-    let mut total = 0;
-    loop {
-        let n = input.read(buffer)?;
-        if n == 0 {
-            break;
+
+    // runtime-guard: allow-blocking(spawn_blocking-backup-file-stream)
+    pub(super) fn finish(self) -> AppResult<()> {
+        let remaining = self.file.limit();
+        let mut file = self.file.into_inner();
+        if remaining != 0 || file.read(&mut [0])? != 0 || file.metadata()?.len() != self.size {
+            return Err(AppError::ValidationError(
+                "Backup source changed while archiving".into(),
+            ));
         }
-        if expected.is_some() {
-            digest.update(&buffer[..n]);
+        if let Some((expected, digest)) = self.checksum
+            && hex::encode(digest.finalize()) != expected
+        {
+            return Err(AppError::ValidationError(
+                "Invalid managed image checksum".into(),
+            ));
         }
-        if let Some(out) = output.as_mut() {
-            out.write_all(&buffer[..n])?;
-        }
-        total += n as u64;
+        Ok(())
     }
-    if total != meta.len() || expected.is_some_and(|hash| hex::encode(digest.finalize()) != hash) {
-        return Err(invalid());
+}
+
+impl Read for SourceReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(bytes)?;
+        if let Some((_, digest)) = &mut self.checksum {
+            digest.update(&bytes[..n]);
+        }
+        Ok(n)
     }
-    Ok(())
 }

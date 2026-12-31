@@ -1409,9 +1409,17 @@ export const api = {
     return { ...files, serverTime: Number.isFinite(serverTime) ? serverTime : undefined }
   },
 
-  async getLogLines(name: string, start: number, limit: number, signal?: AbortSignal): Promise<QueryResult<string>> {
+  async getLogLines(
+    name: string,
+    start: number,
+    limit: number,
+    signal?: AbortSignal,
+    tail = false,
+  ): Promise<QueryResult<string>> {
     return request('GET', `/System/Logs/${encodePathSegment(name)}/Lines${queryString({
-      StartIndex: start, Limit: limit,
+      StartIndex: tail ? undefined : start,
+      Limit: limit,
+      Tail: tail ? true : undefined,
     })}`, undefined, signal)
   },
 

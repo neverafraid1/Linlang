@@ -6,6 +6,7 @@
 
 use super::ScrobbleContext;
 use chrono::{DateTime, Utc};
+use emby_core::concurrency::wait_for_shutdown;
 use emby_core::scrobble::{ScrobbleEvent, ScrobblePlaybackKind};
 use emby_db::repo::scrobble::ScrobbleMediaTarget;
 use serde_json::{Value, json};
@@ -86,6 +87,68 @@ impl QueuedWork {
     }
 }
 
+#[derive(Default)]
+struct AccountSchedule {
+    ready: VecDeque<AccountKey>,
+    active: HashSet<AccountKey>,
+    owners: HashMap<tokio::task::Id, AccountKey>,
+}
+
+impl AccountSchedule {
+    fn queued(&mut self, key: AccountKey) {
+        // Called only on the transition from empty to nonempty, or after reap.
+        if !self.active.contains(&key) {
+            self.ready.push_back(key);
+        }
+    }
+
+    fn take(
+        &mut self,
+        queues: &HashMap<AccountKey, VecDeque<QueuedWork>>,
+        stopping: bool,
+    ) -> Option<AccountKey> {
+        let pos = if stopping {
+            self.ready
+                .iter()
+                .position(|key| {
+                    queues.get(key).is_some_and(|queue| {
+                        queue.iter().any(|w| !w.is_coalescible_transient_playback())
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.ready.remove(pos)
+    }
+
+    fn reap(
+        &mut self,
+        joined: Result<(tokio::task::Id, AccountKey), tokio::task::JoinError>,
+        queues: &HashMap<AccountKey, VecDeque<QueuedWork>>,
+    ) {
+        let id = match joined {
+            Ok((id, _)) => id,
+            Err(error) => {
+                warn!(%error, "Scrobble delivery worker failed");
+                error.id()
+            }
+        };
+        if let Some(key) = self.owners.remove(&id) {
+            self.active.remove(&key);
+            if queues.contains_key(&key) {
+                self.queued(key);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeliveryWindow<'a> {
+    budget: Duration,
+    stop: &'a watch::Receiver<bool>,
+}
+
 /// Spawns the background real-time scrobble dispatcher.
 pub fn start_scrobble_dispatcher(
     app_state: ScrobbleContext,
@@ -93,116 +156,88 @@ pub fn start_scrobble_dispatcher(
     mut rx: mpsc::Receiver<ScrobbleEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    // Return the actual producer to the maintenance supervisor so it observes
+    // a failed dispatcher as well as a clean drain.
     tokio::spawn(async move {
         let debounce_duration = scrobble_state.client.library_sync_debounce();
         let mut queues: HashMap<AccountKey, VecDeque<QueuedWork>> = HashMap::new();
-        let mut in_flight_accounts: HashSet<AccountKey> = HashSet::new();
-        let mut in_flight_tasks: HashMap<tokio::task::Id, AccountKey> = HashMap::new();
+        let mut schedule = AccountSchedule::default();
+        let (cancel, stop) = watch::channel(false);
+        let mut drain_deadline = None;
+        let mut idle_sweep = tokio::time::interval(Duration::from_secs(60));
+        idle_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active_tasks: JoinSet<AccountKey> = JoinSet::new();
         let mut pending_library_items = LibrarySyncBatch::default();
         let mut library_sync_deadline: Option<tokio::time::Instant> = None;
         let mut library_sync_tasks: JoinSet<LibrarySyncBatch> = JoinSet::new();
         let mut shutting_down = false;
+        let mut job_shutdown = app_state.jobs.subscribe_job_shutdown();
+        if !scrobble_state
+            .recover_initial(&app_state, &mut shutdown_rx, &mut job_shutdown)
+            .await
+        {
+            rx.close();
+            return;
+        }
 
         loop {
-            spawn_ready_account_tasks(
-                &app_state,
-                &scrobble_state,
-                &mut queues,
-                &mut in_flight_accounts,
-                &mut in_flight_tasks,
-                &mut active_tasks,
-                shutting_down,
-            );
-
+            if super::client::is_cancelled(Some(&job_shutdown)) {
+                break;
+            }
+            if drain_deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                cancel.send_replace(true);
+                queues.clear();
+                schedule.ready.clear();
+                drain_deadline = None;
+            }
+            if (shutting_down || !super::client::is_cancelled(Some(&shutdown_rx)))
+                && !spawn_ready_account_tasks(
+                    &app_state,
+                    &scrobble_state,
+                    &mut queues,
+                    &mut schedule,
+                    &mut active_tasks,
+                    shutting_down,
+                    &stop,
+                )
+            {
+                break;
+            }
             if shutting_down
                 && active_tasks.is_empty()
                 && queues.is_empty()
                 && library_sync_tasks.is_empty()
             {
-                info!("Scrobble dispatcher drained cleanly on shutdown");
                 break;
             }
-
-            if shutting_down {
-                pending_library_items = LibrarySyncBatch::default();
-                library_sync_deadline = None;
-                if !active_tasks.is_empty() {
-                    if let Some(joined) = active_tasks.join_next_with_id().await {
-                        reap_delivery_task(
-                            joined,
-                            &mut in_flight_tasks,
-                            &mut in_flight_accounts,
-                            true,
-                        );
-                    }
-                } else if let Some(Err(error)) = library_sync_tasks.join_next().await {
-                    warn!(%error, "Scrobble library-scan sync task failed during shutdown");
-                }
-                continue;
-            }
-
             tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        rx.close();
-                        shutting_down = true;
-                        pending_library_items = LibrarySyncBatch::default();
-                        library_sync_deadline = None;
-                        while let Some(event) = rx.recv().await {
-                            if !matches!(event, ScrobbleEvent::LibraryItemsIdentified { .. }) {
-                                enqueue_event(&scrobble_state, &mut queues, event).await;
-                            }
-                        }
-                        let remaining: usize = queues.values().map(VecDeque::len).sum();
-                        if remaining > 0 {
-                            info!(remaining, "Scrobble dispatcher entering best-effort shutdown drain");
+                biased;
+                _ = wait_for_shutdown(&mut job_shutdown) => break,
+                _ = wait_for_shutdown(&mut shutdown_rx), if !shutting_down => {
+                    rx.close();
+                    shutting_down = true;
+                    drain_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_RATE_WAIT_BUDGET);
+                    pending_library_items = LibrarySyncBatch::default();
+                    library_sync_deadline = None;
+                    while let Ok(event) = rx.try_recv() {
+                        if !matches!(event, ScrobbleEvent::LibraryItemsIdentified { .. }) {
+                            enqueue_event(&scrobble_state, &mut queues, &mut schedule, event).await;
                         }
                     }
                 }
-                maybe_event = rx.recv() => {
-                    match maybe_event {
-                        Some(ScrobbleEvent::LibraryItemsIdentified { item_ids, .. }) => {
-                            record_library_items_for_debounce(
-                                &mut pending_library_items,
-                                &mut library_sync_deadline,
-                                item_ids,
-                                debounce_duration,
-                            );
-                        }
-                        Some(event) => {
-                            enqueue_event(&scrobble_state, &mut queues, event).await;
-                        }
-                        None => {
-                            shutting_down = true;
-                        }
-                    }
+                _ = wait_for_optional_deadline(drain_deadline), if drain_deadline.is_some() => {}
+                Some(joined) = active_tasks.join_next_with_id(), if !active_tasks.is_empty() => {
+                    schedule.reap(joined, &queues);
                 }
+                _ = idle_sweep.tick(), if !shutting_down => scrobble_state.client.rate_limiter.reclaim_idle(),
                 _ = wait_for_optional_deadline(library_sync_deadline), if library_sync_deadline.is_some() && library_sync_tasks.is_empty() => {
                     library_sync_deadline = None;
-                    if !pending_library_items.is_empty() {
-                        let batch = std::mem::take(&mut pending_library_items);
-                        let state_clone = app_state.clone();
-                        let scrobble_clone = Arc::clone(&scrobble_state);
-                        let mut task_shutdown_rx = shutdown_rx.clone();
-                        library_sync_tasks.spawn(async move {
-                            run_post_scrape_library_sync(
-                                state_clone,
-                                scrobble_clone,
-                                batch,
-                                &mut task_shutdown_rx,
-                            )
-                            .await
-                        });
+                    if !spawn_library_sync(
+                        &app_state, &scrobble_state, &mut pending_library_items,
+                        &mut library_sync_tasks, &stop,
+                    ) {
+                        break;
                     }
-                }
-                Some(joined) = active_tasks.join_next_with_id(), if !active_tasks.is_empty() => {
-                    reap_delivery_task(
-                        joined,
-                        &mut in_flight_tasks,
-                        &mut in_flight_accounts,
-                        false,
-                    );
                 }
                 Some(joined) = library_sync_tasks.join_next(), if !library_sync_tasks.is_empty() => {
                     match joined {
@@ -220,8 +255,41 @@ pub fn start_scrobble_dispatcher(
                         }
                     }
                 }
+                maybe_event = rx.recv(), if !shutting_down => {
+                    match maybe_event {
+                        Some(ScrobbleEvent::LibraryItemsIdentified { item_ids, library_id }) => {
+                            record_library_items_for_debounce(
+                                &mut pending_library_items,
+                                &mut library_sync_deadline,
+                                LibrarySyncBatch::in_library(library_id, item_ids),
+                                debounce_duration,
+                            );
+                        }
+                        Some(event) => {
+                            enqueue_event(&scrobble_state, &mut queues, &mut schedule, event).await;
+                        }
+                        None => {
+                            shutting_down = true;
+                            library_sync_deadline = None;
+                            drain_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_RATE_WAIT_BUDGET);
+                        }
+                    }
+                }
             }
         }
+        // Admission can close before the watch signal arrives. Stop producing
+        // immediately and join every owner, including dispatched OAuth writes.
+        rx.close();
+        cancel.send_replace(true);
+        while let Some(joined) = active_tasks.join_next_with_id().await {
+            schedule.reap(joined, &queues);
+        }
+        while let Some(joined) = library_sync_tasks.join_next().await {
+            if let Err(error) = joined {
+                warn!(%error, "Scrobble library-scan sync worker task failed");
+            }
+        }
+        info!("Scrobble dispatcher drained on shutdown");
     })
 }
 
@@ -230,6 +298,30 @@ async fn wait_for_optional_deadline(deadline: Option<tokio::time::Instant>) {
         Some(target) => tokio::time::sleep_until(target).await,
         None => std::future::pending::<()>().await,
     }
+}
+
+fn spawn_library_sync(
+    state: &ScrobbleContext,
+    scrobble: &Arc<ScrobbleState>,
+    pending: &mut LibrarySyncBatch,
+    tasks: &mut JoinSet<LibrarySyncBatch>,
+    stop: &watch::Receiver<bool>,
+) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    let Some(owner) = state.jobs.try_track_job() else {
+        return false;
+    };
+    let batch = std::mem::take(pending);
+    let state = state.clone();
+    let scrobble = Arc::clone(scrobble);
+    let mut stop = stop.clone();
+    tasks.spawn(async move {
+        let _owner = owner;
+        run_post_scrape_library_sync(state, scrobble, batch, &mut stop).await
+    });
+    true
 }
 
 async fn run_post_scrape_library_sync(
@@ -276,15 +368,17 @@ fn spawn_ready_account_tasks(
     app_state: &ScrobbleContext,
     scrobble_state: &Arc<ScrobbleState>,
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
-    in_flight_accounts: &mut HashSet<AccountKey>,
-    in_flight_tasks: &mut HashMap<tokio::task::Id, AccountKey>,
+    schedule: &mut AccountSchedule,
     active_tasks: &mut JoinSet<AccountKey>,
     shutting_down: bool,
-) {
+    stop: &watch::Receiver<bool>,
+) -> bool {
     while active_tasks.len() < MAX_CONCURRENT_ACCOUNTS {
-        let Some(next_key) = pick_next_ready_account(queues, in_flight_accounts, shutting_down)
-        else {
+        let Some(next_key) = schedule.take(queues, shutting_down) else {
             break;
+        };
+        let Some(owner) = app_state.jobs.try_track_job() else {
+            return false;
         };
         let Some(batch) = pop_next_batch(queues, next_key, shutting_down) else {
             queues.remove(&next_key);
@@ -293,7 +387,7 @@ fn spawn_ready_account_tasks(
         if queues.get(&next_key).is_some_and(VecDeque::is_empty) {
             queues.remove(&next_key);
         }
-        in_flight_accounts.insert(next_key);
+        schedule.active.insert(next_key);
         let state_clone = app_state.clone();
         let scrobble_clone = Arc::clone(scrobble_state);
         let rate_budget = if shutting_down {
@@ -301,41 +395,25 @@ fn spawn_ready_account_tasks(
         } else {
             REALTIME_RATE_WAIT_BUDGET
         };
+        let stop = stop.clone();
         let handle = active_tasks.spawn(async move {
-            deliver_batch(&state_clone, &scrobble_clone, next_key, batch, rate_budget).await;
+            let _owner = owner;
+            let window = DeliveryWindow {
+                budget: rate_budget,
+                stop: &stop,
+            };
+            deliver_batch(&state_clone, &scrobble_clone, next_key, batch, window).await;
             next_key
         });
-        in_flight_tasks.insert(handle.id(), next_key);
+        schedule.owners.insert(handle.id(), next_key);
     }
-}
-
-fn reap_delivery_task(
-    joined: Result<(tokio::task::Id, AccountKey), tokio::task::JoinError>,
-    in_flight_tasks: &mut HashMap<tokio::task::Id, AccountKey>,
-    in_flight_accounts: &mut HashSet<AccountKey>,
-    during_shutdown: bool,
-) {
-    match joined {
-        Ok((task_id, done_key)) => {
-            in_flight_tasks.remove(&task_id);
-            in_flight_accounts.remove(&done_key);
-        }
-        Err(error) => {
-            if let Some(done_key) = in_flight_tasks.remove(&error.id()) {
-                in_flight_accounts.remove(&done_key);
-            }
-            if during_shutdown {
-                warn!(%error, "Scrobble delivery worker task failed during shutdown");
-            } else {
-                warn!(%error, "Scrobble delivery worker task failed");
-            }
-        }
-    }
+    true
 }
 
 async fn enqueue_event(
     scrobble_state: &ScrobbleState,
     queues: &mut HashMap<AccountKey, VecDeque<QueuedWork>>,
+    schedule: &mut AccountSchedule,
     event: ScrobbleEvent,
 ) {
     let Some(user_id) = event.user_id() else {
@@ -350,7 +428,10 @@ async fn enqueue_event(
             continue;
         }
         let key = (user_id, policy.provider);
-        let queue = queues.entry(key).or_default();
+        let queue = queues.entry(key).or_insert_with(|| {
+            schedule.queued(key);
+            VecDeque::new()
+        });
         let work = QueuedWork {
             generation,
             policy,
@@ -485,32 +566,6 @@ fn evict_when_full(queue: &mut VecDeque<QueuedWork>, incoming: QueuedWork) -> Op
     dropped
 }
 
-fn pick_next_ready_account(
-    queues: &HashMap<AccountKey, VecDeque<QueuedWork>>,
-    in_flight: &HashSet<AccountKey>,
-    prioritize_critical: bool,
-) -> Option<AccountKey> {
-    let mut best: Option<(bool, AccountKey)> = None;
-    for (&key, queue) in queues {
-        if queue.is_empty() || in_flight.contains(&key) {
-            continue;
-        }
-        let has_critical = queue.iter().any(|w| !w.is_coalescible_transient_playback());
-        if prioritize_critical {
-            match best {
-                None => best = Some((has_critical, key)),
-                Some((best_crit, _)) if has_critical && !best_crit => {
-                    best = Some((has_critical, key));
-                }
-                _ => {}
-            }
-        } else {
-            return Some(key);
-        }
-    }
-    best.map(|(_, k)| k)
-}
-
 struct WorkBatch {
     generation: u64,
     policy: CachedAccountPolicy,
@@ -633,7 +688,7 @@ async fn deliver_batch(
     scrobble_state: &ScrobbleState,
     key: AccountKey,
     batch: WorkBatch,
-    rate_budget: Duration,
+    rate_budget: DeliveryWindow<'_>,
 ) {
     let (user_id, provider) = key;
     let WorkBatch {
@@ -708,7 +763,7 @@ async fn deliver_playback(
     position_ticks: Option<i64>,
     run_time_ticks: Option<i64>,
     played_to_completion: bool,
-    rate_budget: Duration,
+    rate_budget: DeliveryWindow<'_>,
 ) {
     let account_key = (policy.user_id, policy.provider);
     if kind == ScrobblePlaybackKind::Progress && scrobble_state.is_progress_backed_off(account_key)
@@ -776,7 +831,12 @@ async fn deliver_playback(
     payload["progress"] = json!(rounded_progress);
 
     let action_path = playback_action_path(kind);
-    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
+    let ctx = policy.request_context(
+        app_state,
+        scrobble_state,
+        rate_budget.budget,
+        rate_budget.stop,
+    );
     let outcome = scrobble_state
         .client
         .scrobble(ctx, action_path, &payload)
@@ -956,7 +1016,7 @@ async fn deliver_playstate_batch(
     policy: &CachedAccountPolicy,
     played: bool,
     items: Vec<(i64, DateTime<Utc>)>,
-    rate_budget: Duration,
+    rate_budget: DeliveryWindow<'_>,
 ) {
     let mut timestamp_by_id: HashMap<i64, DateTime<Utc>> = HashMap::new();
     let mut unique_ids = Vec::new();
@@ -1019,7 +1079,12 @@ async fn deliver_playstate_batch(
         "history.remove"
     };
 
-    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
+    let ctx = policy.request_context(
+        app_state,
+        scrobble_state,
+        rate_budget.budget,
+        rate_budget.stop,
+    );
     for payload in chunks {
         match scrobble_state
             .client
@@ -1066,7 +1131,7 @@ async fn deliver_favorites_batch(
     policy: &CachedAccountPolicy,
     is_favorite: bool,
     item_ids: Vec<i64>,
-    rate_budget: Duration,
+    rate_budget: DeliveryWindow<'_>,
 ) {
     let targets =
         match emby_db::repo::scrobble::resolve_media_targets(&app_state.db, &item_ids).await {
@@ -1121,7 +1186,12 @@ async fn deliver_favorites_batch(
     } else {
         "favorite.remove"
     };
-    let ctx = policy.request_context(app_state, scrobble_state, rate_budget);
+    let ctx = policy.request_context(
+        app_state,
+        scrobble_state,
+        rate_budget.budget,
+        rate_budget.stop,
+    );
     match scrobble_state
         .client
         .sync_favorites(ctx, !is_favorite, &Value::Object(payload))
@@ -1202,6 +1272,15 @@ async fn record_delivery_failure(
     warn_msg: &str,
     err: crate::scrobble::ScrobbleClientError,
 ) {
+    if matches!(
+        err,
+        ScrobbleClientError::Cancelled
+            | ScrobbleClientError::StaleBinding
+            | ScrobbleClientError::AccountDisconnected
+            | ScrobbleClientError::ReauthRequired(_)
+    ) {
+        return;
+    }
     let msg = err.to_string();
     warn!(
         user_id = %policy.user_id,
@@ -1302,6 +1381,68 @@ mod tests {
     use crate::scrobble::history::group_episodes_for_trakt;
     use crate::scrobble::provider::{ScrobbleProvider, extract_episode_own_ids};
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn closed_job_admission_stops_producers_without_consuming_a_batch() -> anyhow::Result<()>
+    {
+        let context = crate::runtime::tests::test_state().scrobble_context();
+        context
+            .jobs
+            .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+        let state = Arc::new(ScrobbleState::new());
+        let key = (Uuid::new_v4(), ScrobbleProvider::Trakt);
+        let work = playback_work(key.0, 1, "session", ScrobblePlaybackKind::Stop, 1000);
+        let mut queues = HashMap::from([(key, VecDeque::from([work]))]);
+        let mut schedule = AccountSchedule::default();
+        schedule.queued(key);
+        let mut active = JoinSet::new();
+        let (_ordinary, shutdown) = watch::channel(false);
+        assert!(!spawn_ready_account_tasks(
+            &context,
+            &state,
+            &mut queues,
+            &mut schedule,
+            &mut active,
+            false,
+            &shutdown,
+        ));
+        assert!(active.is_empty() && schedule.active.is_empty() && schedule.owners.is_empty());
+        assert_eq!(queues[&key].len(), 1);
+        let mut library = JoinSet::new();
+        let mut pending = LibrarySyncBatch::from(vec![1]);
+        assert!(!spawn_library_sync(
+            &context,
+            &state,
+            &mut pending,
+            &mut library,
+            &shutdown,
+        ));
+        assert!(library.is_empty() && !pending.is_empty());
+        let (tx, rx) = mpsc::channel(1);
+        start_scrobble_dispatcher(context, state, rx, shutdown).await?;
+        assert!(tx.is_closed());
+        Ok(())
+    }
+
+    #[test]
+    fn newly_ready_accounts_run_before_a_busy_account_reenters() {
+        let mut schedule = AccountSchedule::default();
+        let queues = HashMap::new();
+        let keys: Vec<_> = (1..=8)
+            .map(|n| (Uuid::from_u128(n), ScrobbleProvider::Trakt))
+            .collect();
+        for &key in &keys {
+            schedule.queued(key);
+        }
+        for &key in &keys {
+            assert_eq!(schedule.take(&queues, false), Some(key));
+            schedule.active.insert(key);
+            schedule.queued(key);
+            schedule.active.remove(&key);
+            schedule.queued(key);
+        }
+        assert_eq!(schedule.ready.into_iter().collect::<Vec<_>>(), keys);
+    }
 
     fn dummy_policy(user_id: Uuid) -> CachedAccountPolicy {
         CachedAccountPolicy {
@@ -1660,7 +1801,9 @@ mod tests {
             series_provider_ids: Some(json!({ "Tmdb": "1396" })),
             run_time_ticks: Some(30_000_000_000),
         };
-        let (scrobble_payload, _) = build_scrobble_media_payload(&target).unwrap();
+        let Some((scrobble_payload, _)) = build_scrobble_media_payload(&target) else {
+            panic!("missing payload")
+        };
         assert_eq!(scrobble_payload["episode"]["ids"]["tmdb"], 62085);
         assert_eq!(scrobble_payload["episode"]["ids"]["tvdb"], 349232);
         assert_eq!(scrobble_payload["episode"]["ids"]["imdb"], "tt0959621");
@@ -1698,7 +1841,9 @@ mod tests {
             },
         ];
         let grouped = group_episodes_for_trakt(&entries, true);
-        let eps_json = grouped[0]["seasons"][0]["episodes"].as_array().unwrap();
+        let Some(eps_json) = grouped[0]["seasons"][0]["episodes"].as_array() else {
+            panic!("missing episodes")
+        };
         assert_eq!(eps_json.len(), 3);
         assert_eq!(eps_json[0]["ids"]["tmdb"], 62085);
         assert!(eps_json[1].get("ids").is_none());

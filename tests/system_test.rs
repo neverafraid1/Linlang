@@ -39,6 +39,50 @@ async fn test_system_configuration_requires_auth() {
     assert_eq!(resp.status(), 401);
 }
 
+async fn assert_proxy_credentials_round_trip(
+    app: &TestApp,
+    pool: &emby_db::PgPool,
+    token: &str,
+) -> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    let save = async |patch: Value| {
+        let response = app
+            .post_auth("/System/Configuration", token)
+            .json(&patch)
+            .send()
+            .await?;
+        assert_eq!(response.status(), 204);
+        Ok::<_, anyhow::Error>(())
+    };
+    let read = async || {
+        app.get_auth("/Linlang/MetadataProviders", token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await
+    };
+    for password in ["first-private", "second-private"] {
+        let proxy = format!("http://proxy-owner:{password}@127.0.0.1:8383");
+        save(json!({"HttpProxy":proxy})).await?;
+        let settings = read().await?;
+        assert_eq!(settings["HttpProxyConfigured"], true);
+        assert_eq!(settings["HttpProxy"], "********");
+        assert!(!settings.to_string().contains(password));
+        assert!(!settings.to_string().contains("proxy-owner"));
+        save(json!({"HttpProxy":settings["HttpProxy"]})).await?;
+        assert_eq!(
+            emby_db::repo::settings::get(pool, "http_proxy").await?,
+            Some(proxy)
+        );
+    }
+    save(json!({"HttpProxy":""})).await?;
+    let cleared = read().await?;
+    assert_eq!(cleared["HttpProxy"], "");
+    assert_eq!(cleared["HttpProxyConfigured"], false);
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn admin_health_reports_failures_without_mutating_rules() {
@@ -49,6 +93,9 @@ async fn admin_health_reports_failures_without_mutating_rules() {
     crate::common::with_isolated_app(|app, pool| async move {
         let (admin_id, admin, _) = app.create_and_login_user(&pool, "admin", true).await;
         let (_, viewer, _) = app.create_and_login_user(&pool, "viewer", false).await;
+        if let Err(error) = assert_proxy_credentials_round_trip(&app, &pool, &admin).await {
+            panic!("proxy credential round trip failed: {error}");
+        }
         assert_eq!(app.get(HEALTH).send().await.unwrap().status(), 401);
         assert_eq!(app.get_auth(HEALTH, &viewer).send().await.unwrap().status(), 403);
 
@@ -337,7 +384,8 @@ async fn test_activity_log_requires_auth() -> anyhow::Result<()> {
 /// DELETE /Devices eviction.
 #[tokio::test]
 #[ignore = "requires running PostgreSQL (run with --include-ignored)"]
-async fn test_module11_system_branding_display_environment_middleware_and_ws_contracts() {
+async fn test_module11_system_branding_display_environment_middleware_and_ws_contracts()
+-> anyhow::Result<()> {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
@@ -403,6 +451,23 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         200,
         "Repeated apikey/ApiKey query parameters must not break authentication"
     );
+
+    for invalid in [
+        json!({"PublicPort":65536}),
+        json!({"PublicPort":-1}),
+        json!({"SimultaneousStreamLimit":-1}),
+        json!({"LibraryMonitorDelaySeconds":2147483648_i64}),
+        json!({"LocalNetworkSubnets":["203.0.113.0/33"]}),
+        json!({"LocalNetworkAddresses":["2001:db8::/129"]}),
+        json!({"RemoteIPFilter":["not-an-address"]}),
+    ] {
+        let rejected = app
+            .post_auth("/System/Configuration", &admin_token)
+            .json(&invalid)
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), 400, "{invalid}");
+    }
 
     // Bug #8 & #9: Branding Configuration/CSS + IsBehindProxy + Encoding HW accel preservation
     let cfg_post = app
@@ -706,6 +771,26 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
         lines,
         json!({"Items":["initial line"], "TotalRecordCount":1})
     );
+    std::fs::write(&temp_log_path, b"first\nsecond\r\nthird")?;
+    for (query, expected) in [
+        ("", json!([])),
+        ("?Limit=0", json!([])),
+        ("?Tail=true", json!([])),
+        ("?Tail=true&Limit=2", json!(["second", "third"])),
+        ("?StartIndex=1&Limit=1", json!(["second"])),
+    ] {
+        let result: Value = app
+            .get_auth(
+                &format!("/System/Logs/{temp_log_name}/Lines{query}"),
+                &admin_token,
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(result, json!({"Items":expected,"TotalRecordCount":3}));
+    }
     for unavailable in ["folder.log", "alias.log"] {
         let response = app
             .get_auth(&format!("/System/Logs/{unavailable}/Lines"), &admin_token)
@@ -714,6 +799,29 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
             .unwrap();
         assert_eq!(response.status(), 404);
     }
+    let historical = "linlangserver.log.2001-01-01";
+    std::fs::write(log_dir.join(historical), "history")?;
+    let mut historical_ws = app
+        .open_ws(&format!(
+            "/System/Logs/{historical}/Stream?api_key={admin_token}"
+        ))
+        .await;
+    let mut session_ws = app.open_ws(&format!("/socket?api_key={admin_token}")).await;
+    assert_eq!(app.state.log_broadcast_tx.receiver_count(), 0);
+    session_ws.ping().await;
+    historical_ws.ping().await;
+    let set_proxy_mode = |enabled: bool| {
+        app.post_auth("/System/Configuration", &admin_token)
+            .json(&json!({"IsBehindProxy":enabled}))
+            .send()
+    };
+    assert_eq!(set_proxy_mode(true).await?.status(), 204);
+    session_ws.ping().await;
+    historical_ws.ping().await;
+    assert_eq!(set_proxy_mode(false).await?.status(), 204);
+    session_ws.assert_closed().await;
+    historical_ws.assert_closed().await;
+    std::fs::remove_file(log_dir.join(historical))?;
     let logout_admin_token = app
         .authenticate_token(&admin_name, &format!("dev-m11-logws-{suffix}"))
         .await;
@@ -795,6 +903,7 @@ async fn test_module11_system_branding_display_environment_middleware_and_ws_con
     let _ = emby_db::repo::api_keys::delete_by_key(&pool, &api_key).await;
     let _ = emby_db::repo::users::delete(&pool, admin_id).await;
     let _ = emby_db::repo::users::delete(&pool, user_id).await;
+    Ok(())
 }
 
 /// Verifies that high-concurrency & cache tuning knobs are exposed via

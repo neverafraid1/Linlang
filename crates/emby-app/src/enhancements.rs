@@ -2,10 +2,7 @@
 //! atomic multi-repository persistence (`server_settings` + `scheduled_tasks` + `libraries`),
 //! runtime concurrency-gate updates, and background maintenance triggers.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use crate::workers::SearchRebuildGuard;
 
 use crate::error::{AppError, AppResult};
 #[derive(Clone)]
@@ -318,15 +315,18 @@ pub async fn apply_enhancements_update(
                     .await?;
             }
             libraries::update_physical_options_if_current_tx(&tx, &updates).await?;
-            tx.commit().await?;
+            let commit = tx.commit().await;
 
-            if global_changed {
+            if global_changed && commit.is_ok() {
                 state.budget.sync_enhancement_gates(&global);
                 state.runtime_config.write().await.enhancements = global.clone();
             }
             if schedule_changed {
+                // A missing commit acknowledgement can still leave a new
+                // catch-up trigger in storage while the scheduler is idle.
                 tasks.notify();
             }
+            commit?;
             if !updates.is_empty() {
                 state.indexing.library_watchers_notify.notify_one();
             }
@@ -341,54 +341,22 @@ pub async fn apply_enhancements_update(
         .await
 }
 
-struct AtomicFlagResetGuard(Arc<AtomicBool>);
-
-impl Drop for AtomicFlagResetGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 /// Spawns a non-blocking background full rebuild of Chinese search & pinyin
 /// sort keys protected by `state.search_index_rebuild_running`.
 pub fn trigger_search_index_rebuild(state: &Enhancements) -> AppResult<BackgroundTriggerResponse> {
-    let running_flag = &state.search_index_rebuild_running;
-    if running_flag
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
+    let Some(owner) = SearchRebuildGuard::claim(state.search_index_rebuild_running.clone()) else {
         return Ok(BackgroundTriggerResponse {
             started: false,
             reason: Some("AlreadyRunning".into()),
         });
-    }
-
-    let flag = Arc::clone(running_flag);
-    let db = state.db.clone();
-    let cache = state.media_cache.clone();
-    let guard = AtomicFlagResetGuard(flag);
-    state.jobs.spawn_owned(async move {
-        let _guard = guard;
-        match emby_db::repo::search_index::backfill_search_indexes(&db, true).await {
-            Ok(stats) => {
-                if stats.entities_updated > 0
-                    || stats.people_updated > 0
-                    || stats.collections_updated > 0
-                {
-                    cache.invalidate_media_read_cache().await;
-                }
-                tracing::info!(
-                    entities = stats.entities_updated,
-                    people = stats.people_updated,
-                    collections = stats.collections_updated,
-                    "Completed manual Chinese search and pinyin sort index rebuild"
-                );
-            }
-            Err(error) => {
-                tracing::warn!(%error, "Manual Chinese search index rebuild failed");
-            }
-        }
-    })?;
+    };
+    // The future owns the guard even if admission rejects it before polling.
+    state.jobs.spawn_owned(owner.run(
+        state.db.clone(),
+        state.media_cache.clone(),
+        true,
+        state.jobs.subscribe_job_shutdown(),
+    ))?;
 
     Ok(BackgroundTriggerResponse {
         started: true,
@@ -420,6 +388,28 @@ pub async fn trigger_catch_up_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn startup_and_rejected_manual_rebuild_release_the_same_flag() -> anyhow::Result<()> {
+        let state = crate::runtime::tests::test_state().enhancements();
+        let flag = &state.search_index_rebuild_running;
+        let (_stop, shutdown) = tokio::sync::watch::channel(true);
+        let startup = crate::workers::start_search_backfill(
+            state.db.clone(),
+            state.media_cache.clone(),
+            flag.clone(),
+            shutdown,
+        );
+        assert!(!trigger_search_index_rebuild(&state)?.started);
+        startup.await?;
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+        state
+            .jobs
+            .cancel_all_jobs(emby_core::jobs::CancelReason::ServerShutdown);
+        assert!(trigger_search_index_rebuild(&state).is_err());
+        assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+        Ok(())
+    }
 
     #[test]
     fn enhancement_responses_preserve_domain_values_and_protocol_defaults() -> serde_json::Result<()>

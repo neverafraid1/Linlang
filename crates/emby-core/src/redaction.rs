@@ -12,13 +12,24 @@ macro_rules! pattern {
 }
 
 fn might_contain_secret(input: &str) -> bool {
-    const PATH: &[u8] = b"/auth/keys/";
-    input.contains([':', '='])
-        || (input.contains('/')
-            && input
-                .as_bytes()
-                .windows(PATH.len())
-                .any(|s| s.eq_ignore_ascii_case(PATH)))
+    // Regex case folding is Unicode-aware, including /Auth/Keyſ/.
+    input.contains([':', '=', '/'])
+}
+
+// Never skip a tracing target. A target such as "Authorization" can
+// supply the key and separator for a secret in the message body.
+fn after_timestamp(input: &str) -> &str {
+    if input.as_bytes().get(10) != Some(&b'T') {
+        return input;
+    }
+    let Some((stamp, rest)) = input.split_once(' ') else {
+        return input;
+    };
+    if stamp.is_ascii() && chrono::DateTime::parse_from_rfc3339(stamp).is_ok() {
+        rest
+    } else {
+        input
+    }
 }
 
 // Keep the raw log matcher and decoded API query keys in sync. Accept compact
@@ -56,10 +67,14 @@ pub fn is_embedded_sensitive_key(key: &str) -> bool {
 }
 
 pub fn redact_log_text(input: &str) -> Cow<'_, str> {
-    if !might_contain_secret(input) {
+    if !might_contain_secret(after_timestamp(input)) {
         return Cow::Borrowed(input);
     }
 
+    mask_secrets(input)
+}
+
+fn mask_secrets(input: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(input);
     macro_rules! mask {
         ($source:expr, $replacement:literal $(,)?) => {
@@ -228,8 +243,11 @@ impl<W: Write> RedactingLineWriter<W> {
     fn emit(&mut self, count: usize) -> io::Result<()> {
         if count > 0 {
             let text = String::from_utf8_lossy(&self.buf[..count]);
-            self.inner.write_all(redact_log_text(&text).as_bytes())?;
+            // A tee may have delivered the segment to some sinks even on
+            // error. Never replay it to those sinks from flush or Drop.
+            let result = self.inner.write_all(redact_log_text(&text).as_bytes());
             self.buf.drain(..count);
+            result?;
         }
         Ok(())
     }
@@ -285,6 +303,42 @@ impl<W: Write> Drop for RedactingLineWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_path_matches_full_masking_across_chunk_boundaries() -> io::Result<()> {
+        let stamp = "2026-12-30T12:34:56.123+08:00 ";
+        assert_eq!(after_timestamp(&format!("{stamp}INFO ok")), "INFO ok");
+        for message in [
+            "INFO ok",
+            "INFO Authorization: Bearer hidden",
+            "Cookie: hidden",
+            "password: hidden",
+            "/auth/Keyſ/hidden",
+            "x\u{1b} token=hidden",
+            r#"\"password\":\"hidden\""#,
+            "ok\nCookie: hidden",
+        ] {
+            for prefix in ["", stamp, "2026-12-30T12:34:56Zx "] {
+                let input = format!("{prefix}{message}\n");
+                let expected = mask_secrets(&input);
+                assert!(!expected.contains("hidden"));
+                assert_eq!(redact_log_text(&input), expected);
+                for width in [1, 3, 17, 128] {
+                    let mut bytes = Vec::new();
+                    let mut out = RedactingLineWriter::new(&mut bytes);
+                    for chunk in input.as_bytes().chunks(width) {
+                        out.write_all(chunk)?;
+                    }
+                    drop(out);
+                    assert_eq!(bytes, expected.as_bytes());
+                }
+            }
+        }
+        let mut bytes = Vec::new();
+        RedactingLineWriter::new(&mut bytes).write_all(b"\xff/Auth/Keys/hidden\n")?;
+        assert_eq!(bytes, "�/Auth/Keys/[REDACTED]\n".as_bytes());
+        Ok(())
+    }
 
     #[test]
     fn redacts_url_credentials_and_sensitive_query_params() {

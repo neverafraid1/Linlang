@@ -81,6 +81,8 @@ pub struct RuntimeConfig {
     pub opensubtitles_username: Option<String>,
     pub opensubtitles_password: Option<String>,
     pub server_name: Option<String>,
+    /// None means the persisted culture has not been loaded yet.
+    pub ui_culture: Option<String>,
     pub preferred_metadata_language: Option<String>,
     pub metadata_country_code: Option<String>,
     /// HTTP 代理地址，如 "http://127.0.0.1:7890"
@@ -140,6 +142,7 @@ impl Default for RuntimeConfig {
             opensubtitles_username: None,
             opensubtitles_password: None,
             server_name: None,
+            ui_culture: None,
             preferred_metadata_language: None,
             metadata_country_code: None,
             http_proxy: None,
@@ -261,7 +264,9 @@ pub struct IndexingState {
 #[derive(Clone, Default)]
 pub struct JobRuntime {
     job_cancellations: JobCancellationRegistry,
-    active_jobs: ActiveJobTracker,
+    restore_coordinators: ActiveJobTracker,
+    pub maintenance: Arc<MaintenanceAdmission>,
+    pub(crate) backup_owners: Arc<BackupOwners>,
 }
 /// Startup-only service factory. Handlers and workers own their scoped dependencies.
 /// Only test fixtures can duplicate the factory to simulate restarts.

@@ -1,9 +1,10 @@
 use super::{
-    available_type_options_for_content_type, default_library_options, effective_library_options,
-    endpoint_info, normalize_mac_address, resolve_client_ip_with_networks,
-    scan_log_lines_from_reader,
+    WakeOnLanCache, available_type_options_for_content_type, default_library_options,
+    effective_library_options, endpoint_info, normalize_mac_address,
+    resolve_client_ip_with_networks, scan_log_lines_from_reader,
 };
 use crate::access::resolve_client_ip;
+use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue};
 use serde_json::json;
@@ -132,29 +133,67 @@ fn available_library_options_expose_bangumi_disabled_by_default() {
     }
 }
 
-#[tokio::test]
-async fn scan_log_lines_reuses_byte_buffer_and_converts_only_requested_window() {
+#[test]
+fn scan_log_lines_reuses_byte_buffer_and_converts_only_requested_window()
+-> Result<(), Box<dyn std::error::Error>> {
     let payload = b"line-0\nline-1\r\nline-2\xff\nline-3";
-    let (empty, count_only) = scan_log_lines_from_reader(&payload[..], "test.log", 0, 0)
-        .await
-        .unwrap();
-    assert!(empty.is_empty());
-    assert_eq!(count_only, 4);
-
-    let (window, total) = scan_log_lines_from_reader(&payload[..], "test.log", 1, 2)
-        .await
-        .unwrap();
-    assert_eq!(total, 4);
+    let scan = |start, limit, tail| scan_log_lines_from_reader(&payload[..], start, limit, tail);
+    assert_eq!(scan(0, 0, false)?, (vec![], 4));
+    assert_eq!(scan(0, 0, true)?, (vec![], 4));
     assert_eq!(
-        window,
-        vec!["line-1".to_string(), "line-2\u{fffd}".to_string()]
+        scan(1, 2, false)?,
+        (vec!["line-1".into(), "line-2�".into()], 4)
+    );
+    assert_eq!(scan(3, 10, false)?, (vec!["line-3".into()], 4));
+    assert_eq!(
+        scan(0, 2, true)?,
+        (vec!["line-2�".into(), "line-3".into()], 4)
     );
 
-    let (tail, total_tail) = scan_log_lines_from_reader(&payload[..], "test.log", 3, 10)
-        .await
-        .unwrap();
-    assert_eq!(total_tail, 4);
-    assert_eq!(tail, vec!["line-3".to_string()]);
+    let long = format!("{}\r\n{}汉\n\nend\r", "a".repeat(65535), "b".repeat(65535));
+    let (lines, total) = scan_log_lines_from_reader(long.as_bytes(), 0, usize::MAX, false)?;
+    assert_eq!(total, 4);
+    assert_eq!(
+        lines,
+        [
+            "a".repeat(65535),
+            "b".repeat(65535),
+            String::new(),
+            "end\r".into()
+        ]
+    );
+    let escaped = format!("{}\n", "\0".repeat(65536)).repeat(32);
+    for tail in [false, true] {
+        let (lines, total) = scan_log_lines_from_reader(escaped.as_bytes(), 0, usize::MAX, tail)?;
+        assert_eq!(total, 32);
+        assert!(!lines.is_empty());
+        assert!(serde_json::to_vec(&lines)?.len() < 4 * 1024 * 1024);
+    }
+    let many = "\n".repeat(10_001);
+    let (lines, total) = scan_log_lines_from_reader(many.as_bytes(), 0, usize::MAX, false)?;
+    assert_eq!((lines.len(), total), (10_000, 10_001));
+    Ok(())
+}
+
+#[tokio::test]
+async fn wake_refresh_is_single_flight_and_does_not_hold_the_snapshot() {
+    let cache = Arc::new(WakeOnLanCache::default());
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let first = cache.get(async move {
+        assert!(entered.send(()).is_ok());
+        assert!(released.await.is_ok());
+        Ok(vec!["AA-BB-CC-DD-EE-FF".to_string()])
+    });
+    tokio::pin!(first);
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(started.await.is_ok());
+    assert!(cache.snapshot.try_read().is_ok());
+    let second = cache.get(async { panic!("duplicate discovery") });
+    tokio::pin!(second);
+    assert!(futures_util::poll!(&mut second).is_pending());
+    assert!(release.send(()).is_ok());
+    assert_eq!(first.await, second.await);
 }
 
 #[test]

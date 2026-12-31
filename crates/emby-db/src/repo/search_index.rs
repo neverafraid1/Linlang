@@ -107,13 +107,34 @@ pub async fn backfill_search_indexes(
     force_all: bool,
 ) -> DbResult<SearchIndexBackfillStats> {
     let mut stats = SearchIndexBackfillStats::default();
+    backfill_search_indexes_cancellable(pool, force_all, &mut stats, || false).await?;
+    Ok(stats)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackfillStatus {
+    Complete,
+    Cancelled,
+}
+
+/// Each UPDATE commits independently. The caller retains the counts even on
+/// cancellation, a later statement failure, or a lost marker acknowledgement.
+pub async fn backfill_search_indexes_cancellable(
+    pool: &PgPool,
+    force_all: bool,
+    stats: &mut SearchIndexBackfillStats,
+    cancelled: impl Fn() -> bool,
+) -> DbResult<BackfillStatus> {
+    if cancelled() {
+        return Ok(BackfillStatus::Cancelled);
+    }
     if !force_all
         && crate::repo::settings::get(pool, SEARCH_INDEX_BACKFILL_MARKER_KEY)
             .await?
             .as_deref()
             == Some("done")
     {
-        return Ok(stats);
+        return Ok(BackfillStatus::Complete);
     }
 
     let db = orm_db(pool);
@@ -121,6 +142,9 @@ pub async fn backfill_search_indexes(
     // 1. media_entities
     let mut last_entity_id: Option<i64> = None;
     loop {
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         use media_entities::Column;
         let mut query = media_entities::Entity::find()
             .apply_if(last_entity_id, |q, id| q.filter(Column::Id.gt(id)));
@@ -204,6 +228,9 @@ pub async fn backfill_search_indexes(
                 force_all.into(),
             ],
         );
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.entities_updated += affected;
     }
@@ -211,6 +238,9 @@ pub async fn backfill_search_indexes(
     // 2. people
     let mut last_person_id: Option<i64> = None;
     loop {
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         use people::Column;
         let mut query =
             people::Entity::find().apply_if(last_person_id, |q, id| q.filter(Column::Id.gt(id)));
@@ -259,6 +289,9 @@ pub async fn backfill_search_indexes(
                 force_all.into(),
             ],
         );
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.people_updated += affected;
     }
@@ -266,6 +299,9 @@ pub async fn backfill_search_indexes(
     // 3. collections
     let mut last_collection_id: Option<i64> = None;
     loop {
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         use collections::Column;
         let mut query = collections::Entity::find()
             .apply_if(last_collection_id, |q, id| q.filter(Column::Id.gt(id)));
@@ -321,17 +357,40 @@ pub async fn backfill_search_indexes(
                 force_all.into(),
             ],
         );
+        if cancelled() {
+            return Ok(BackfillStatus::Cancelled);
+        }
         let affected = db.execute_raw(stmt).await.map_err(orm_err)?.rows_affected();
         stats.collections_updated += affected;
     }
 
+    if cancelled() {
+        return Ok(BackfillStatus::Cancelled);
+    }
     crate::repo::settings::set(pool, SEARCH_INDEX_BACKFILL_MARKER_KEY, "done").await?;
-    Ok(stats)
+    Ok(BackfillStatus::Complete)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_backfill_preserves_counts_and_skips_all_database_io() -> DbResult<()> {
+        let pool = PgPool::connect_lazy("postgres://localhost:1/unused_test")?;
+        pool.close().await;
+        let mut stats = SearchIndexBackfillStats {
+            entities_updated: 3,
+            ..Default::default()
+        };
+        for force_all in [false, true] {
+            let outcome =
+                backfill_search_indexes_cancellable(&pool, force_all, &mut stats, || true).await?;
+            assert_eq!(outcome, BackfillStatus::Cancelled);
+            assert_eq!(stats.entities_updated, 3);
+        }
+        Ok(())
+    }
 
     #[test]
     fn people_backfill_keeps_partial_index_predicate_literal() {

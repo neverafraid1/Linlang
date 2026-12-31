@@ -182,7 +182,17 @@ pub fn sanitize_item_for_webhook(dto: &mut BaseItemDto, raw_item_path: Option<&s
             .filter(|path| !path.is_empty() && !is_remote_url_path(path))
             .map(str::to_string);
     }
-    let local_path = raw_item_path.or(dto.path.as_deref());
+    // FileName is derived separately from the original path. A URL basename
+    // may include its entire signature even when Path has been removed.
+    if raw_item_path.is_some_and(is_remote_url_path) || dto.path.is_none() {
+        dto.file_name = None;
+    } else if let Some(path) = dto.path.as_deref() {
+        dto.file_name = std::path::Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+    }
+    let local_path = dto.path.as_deref().or(raw_item_path);
     for source in &mut dto.media_sources {
         sanitize_media_source_for_webhook(source, local_path);
     }
@@ -353,10 +363,13 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn test_payload_omits_optional_nulls_and_uses_pascal_case() {
+    fn test_payload_omits_optional_nulls_and_uses_pascal_case()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let payload = build_test_payload("Linlang", "srv-1");
-        let value = serde_json::to_value(&payload).unwrap();
-        let obj = value.as_object().unwrap();
+        let value = serde_json::to_value(&payload)?;
+        let Some(obj) = value.as_object() else {
+            panic!("object payload required")
+        };
         assert_eq!(obj["Event"], "system.webhooktest");
         assert_eq!(obj["Title"], "Test Notification");
         assert_eq!(obj["Severity"], "Info");
@@ -367,6 +380,7 @@ mod tests {
         assert!(!obj.contains_key("Session"));
         assert!(!obj.contains_key("PlaybackInfo"));
         assert!(!obj.contains_key("Url"));
+        Ok(())
     }
 
     #[test]
@@ -429,6 +443,29 @@ mod tests {
                 .to_string()
                 .contains("secret")
         );
+    }
+
+    #[test]
+    fn direct_remote_filename_never_leaks_to_an_item_payload() -> serde_json::Result<()> {
+        let url = "https://host/movie.mp4?signature=private";
+        for event in ["playback.start", "library.new", "item.rate"] {
+            let mut dto = BaseItemDto {
+                path: Some(url.into()),
+                file_name: Some("movie.mp4?signature=private".into()),
+                ..Default::default()
+            };
+            sanitize_item_for_webhook(&mut dto, Some(url));
+            let mut payload = WebhookPayload::new(event, "Movie", "server", "id");
+            payload.item = Some(item_dto_to_webhook_value(&dto));
+            assert!(!serde_json::to_string(&payload)?.contains("private"));
+        }
+        let mut dto = BaseItemDto {
+            path: Some("/media/a@b?#.strm".into()),
+            ..Default::default()
+        };
+        sanitize_item_for_webhook(&mut dto, None);
+        assert_eq!(dto.file_name.as_deref(), Some("a@b?#.strm"));
+        Ok(())
     }
 
     #[test]

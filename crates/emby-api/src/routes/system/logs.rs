@@ -183,8 +183,9 @@ pub(super) async fn stream_log_lines(
             == chrono::Utc::now()
                 .format("linlangserver.log.%Y-%m-%d")
                 .to_string();
+    let log_rx = active.then_some(log_rx);
     Ok(crate::state::configure_ws_upgrade(ws)
-        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, active, permit))
+        .on_upgrade(move |socket| stream_log_file(socket, state, auth, log_rx, permit))
         .into_response())
 }
 
@@ -249,8 +250,7 @@ async fn stream_log_file(
     mut socket: WebSocket,
     state: SystemRoutes,
     auth: AuthenticatedUser,
-    mut log_rx: tokio::sync::broadcast::Receiver<String>,
-    is_active_log: bool,
+    mut log_rx: Option<tokio::sync::broadcast::Receiver<String>>,
     mut permit: emby_app::runtime::WsAdmissionPermit,
 ) {
     let session_key = format!("log-stream:{}:{}", auth.session_id, uuid::Uuid::new_v4());
@@ -259,7 +259,9 @@ async fn stream_log_file(
         return;
     };
 
-    if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await {
+    if !crate::access::is_ws_auth_still_active(&state.accounts, &auth, &auth.device_id).await
+        || !permit.is_registered()
+    {
         crate::state::send_ws_close(&mut socket).await;
         return;
     }
@@ -270,6 +272,10 @@ async fn stream_log_file(
     ping_interval.tick().await;
 
     loop {
+        if !permit.is_registered() {
+            crate::state::send_ws_close(&mut socket).await;
+            break;
+        }
         tokio::select! {
             message = socket.recv() => {
                 if !handle_log_stream_client_msg(&mut socket, &mut liveness, message).await {
@@ -296,8 +302,18 @@ async fn stream_log_file(
                     break;
                 }
             }
-            received = log_rx.recv(), if is_active_log => {
-                if !forward_log_stream_event(&mut socket, &mut log_rx, received).await {
+            received = async {
+                match log_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(rx) = log_rx.as_mut() else { break };
+                if !permit.is_registered() {
+                    crate::state::send_ws_close(&mut socket).await;
+                    break;
+                }
+                if !forward_log_stream_event(&mut socket, rx, received).await {
                     break;
                 }
             }
@@ -338,38 +354,104 @@ pub(super) struct LogLinesQuery {
     start_index: Option<i64>,
     #[serde(deserialize_with = "crate::query::empty_i64_as_none")]
     limit: Option<i64>,
+    /// Tail=true selects the last Limit lines in chronological order.
+    /// Without a positive Limit the request remains count-only.
+    tail: bool,
     #[allow(dead_code)]
     sanitize: Option<bool>,
 }
 
-pub(super) async fn scan_log_lines_from_reader<R: tokio::io::AsyncRead + Unpin>(
-    reader: R,
-    log_name: &str,
+const MAX_LOG_LINES: usize = 10_000;
+const MAX_LINE_BYTES: usize = 64 * 1024;
+// Reserve space for the JSON object, total count and array delimiters.
+const LOG_PAGE_BYTES: usize = 4 * 1024 * 1024 - 128;
+static LOG_SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+#[derive(Default)]
+struct LogPage {
+    lines: std::collections::VecDeque<(String, usize)>,
+    bytes: usize,
+    full: bool,
+}
+
+impl LogPage {
+    fn record(&mut self, bytes: &[u8], limit: usize, tail: bool) {
+        let mut line = String::from_utf8_lossy(bytes).into_owned();
+        line.truncate(line.floor_char_boundary(MAX_LINE_BYTES));
+        // Account for JSON escapes, quotes and a comma without serializing twice.
+        let cost = 3 + line
+            .bytes()
+            .map(|byte| match byte {
+                b'"' | b'\\' | 8 | 9 | 10 | 12 | 13 => 2,
+                0..=31 => 6,
+                _ => 1,
+            })
+            .sum::<usize>();
+        if !tail && self.bytes + cost > LOG_PAGE_BYTES {
+            self.full = true;
+            return;
+        }
+        while self.lines.len() >= limit || self.bytes + cost > LOG_PAGE_BYTES {
+            let Some((_, removed)) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= removed;
+        }
+        self.lines.push_back((line, cost));
+        self.bytes += cost;
+        self.full = !tail && self.lines.len() == limit;
+    }
+}
+
+pub(super) fn scan_log_lines_from_reader(
+    mut reader: impl std::io::Read,
     start: usize,
     limit: usize,
-) -> ApiResult<(Vec<String>, i64)> {
-    let mut lines = Vec::with_capacity(limit.min(1_024));
+    tail: bool,
+) -> std::io::Result<(Vec<String>, i64)> {
+    let limit = limit.min(MAX_LOG_LINES);
+    let mut page = LogPage::default();
     let mut total = 0_usize;
-    let mut reader = BufReader::new(reader);
-    let mut buf = Vec::with_capacity(512);
+    let mut chunk = vec![0_u8; MAX_LINE_BYTES];
+    let mut line = Vec::new();
+    let mut unterminated = false;
     loop {
-        buf.clear();
-        let bytes_read = reader.read_until(b'\n', &mut buf).await.map_err(|error| {
-            ApiError::InternalError(format!("Cannot read log file '{log_name}': {error}"))
-        })?;
-        if bytes_read == 0 {
+        let n = match reader.read(&mut chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => other?,
+        };
+        if n == 0 {
             break;
         }
-        if total >= start && lines.len() < limit {
-            let mut slice = buf.as_slice();
-            if let Some(without_lf) = slice.strip_suffix(b"\n") {
-                slice = without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+        for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
+            unterminated = !part.ends_with(b"\n");
+            let selected = limit != 0 && total >= start && !page.full;
+            if selected {
+                let raw = part.strip_suffix(b"\n").unwrap_or(part);
+                // Keep one extra byte to distinguish a physical CRLF from
+                // a CR at the truncation boundary of a longer line.
+                let take = raw.len().min(MAX_LINE_BYTES + 1 - line.len());
+                line.extend_from_slice(&raw[..take]);
+                if !unterminated {
+                    page.record(line.strip_suffix(b"\r").unwrap_or(&line), limit, tail);
+                    line.clear();
+                }
             }
-            lines.push(String::from_utf8_lossy(slice).into_owned());
+            if !unterminated {
+                total += 1;
+            }
+        }
+    }
+    if unterminated {
+        if limit != 0 && total >= start && !page.full {
+            page.record(&line, limit, tail);
         }
         total += 1;
     }
-    Ok((lines, total as i64))
+    Ok((
+        page.lines.into_iter().map(|(line, _)| line).collect(),
+        total as i64,
+    ))
 }
 
 pub(super) async fn get_log_lines(
@@ -379,11 +461,21 @@ pub(super) async fn get_log_lines(
     Query(q): Query<LogLinesQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let file = open_log_file(&state, &auth, &name).await?;
-    let start = q.start_index.unwrap_or(0).max(0) as usize;
+    let permit = LOG_SCANS
+        .try_acquire()
+        .map_err(|_| ApiError::ServiceUnavailable("Too many concurrent log scans".into()))?;
+    let file = file.into_std().await;
+    let start = usize::try_from(q.start_index.unwrap_or(0).max(0)).unwrap_or(usize::MAX);
     // Emby reports the total line count by default but returns no line bodies
     // until the caller explicitly asks for a Limit.
-    let limit = q.limit.unwrap_or(0).max(0) as usize;
-    let (lines, total) = scan_log_lines_from_reader(file, &name, start, limit).await?;
+    let limit = q.limit.unwrap_or(0).clamp(0, MAX_LOG_LINES as i64) as usize;
+    let (lines, total) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        scan_log_lines_from_reader(file, start, limit, q.tail)
+    })
+    .await
+    .map_err(|error| ApiError::InternalError(format!("Log scan failed: {error}")))?
+    .map_err(|error| ApiError::InternalError(format!("Cannot read log file '{name}': {error}")))?;
 
     Ok(Json(serde_json::json!({
         "Items": lines,

@@ -446,11 +446,14 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
             .find(|task| task.key == *key)
             .with_context(|| format!("missing built-in task {key}"))?;
         assert!(tasks::set_schedule(service.db(), &task.id, triggers.clone(), *next).await?);
-        let wake = service.notifier().notified();
+        let wake = service.schedule_changes().notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
         assert!(service.update_triggers(&task.id, triggers.clone()).await?);
-        assert!(wake.now_or_never().is_none());
+        assert!(
+            wake.now_or_never().is_some(),
+            "explicit replay must resume a paused scheduler"
+        );
         assert_eq!(
             service
                 .get(&task.id)
@@ -477,12 +480,11 @@ async fn builtin_reinitialization_never_overwrites_custom_schedule() -> anyhow::
     Ok(())
 }
 
-async fn assert_corrupt_schedule_rejected_and_repairable(
+async fn assert_invalid_trigger_edit_is_atomic(
     service: &TaskService,
     id: &str,
+    broken: &Value,
 ) -> anyhow::Result<()> {
-    let broken =
-        json!([{"Type": "StartupTrigger"}, {"Type": "IntervalTrigger", "IntervalTicks": -10}]);
     let previous = service.get(id).await?.context("missing task")?;
     assert!(matches!(
         service.update_triggers(id, broken.clone()).await,
@@ -499,6 +501,17 @@ async fn assert_corrupt_schedule_rejected_and_repairable(
         .context("missing task after invalid update")?;
     assert_eq!(row.triggers, previous.triggers);
     assert_eq!(row.next_run_at, previous.next_run_at);
+
+    Ok(())
+}
+
+async fn assert_corrupt_schedule_rejected_and_repairable(
+    service: &TaskService,
+    id: &str,
+) -> anyhow::Result<()> {
+    let broken =
+        json!([{"Type": "StartupTrigger"}, {"Type": "IntervalTrigger", "IntervalTicks": -10}]);
+    assert_invalid_trigger_edit_is_atomic(service, id, &broken).await?;
 
     let due = Utc::now().trunc_subsecs(6);
     assert!(tasks::set_schedule(service.db(), id, broken.clone(), Some(due)).await?);
@@ -1620,7 +1633,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         assert!(state.jobs.wait_for_active_jobs(Duration::ZERO).await);
 
         // Enable a waiter before release so a second notification would leave a spare permit.
-        let settled = service.notifier().notified();
+        let settled = service.settlements().notified();
         tokio::pin!(settled);
         assert!(!settled.as_mut().enable());
         assert!(resume.send(()).is_ok());
@@ -1644,7 +1657,7 @@ async fn shutdown_during_claim_settles_late_registration_exactly_once() -> anyho
         assert!(settled.now_or_never().is_some());
         TaskSupervisor::settle_queued(&service);
         assert_eq!(terminal_result(&state, &service, id).await?, result);
-        assert!(service.notifier().notified().now_or_never().is_none());
+        assert!(service.settlements().notified().now_or_never().is_none());
         assert!(lock_unpoisoned(&server.calls).is_empty());
         assert!(events.is_empty());
     }
@@ -2363,13 +2376,14 @@ async fn pause_before_locked_retry(
     Ok(resume)
 }
 
-async fn check_closed_receiver_batch(
-    state: ServiceFactory,
+async fn claim_run_pair(
+    service: &TaskService,
     key_a: &str,
     key_b: &str,
-    close_on_send: bool,
-) -> anyhow::Result<()> {
-    let (state, service, commands, events) = supervisor_channels(state, 2);
+) -> anyhow::Result<(
+    Vec<super::service::RunCancellationGuard>,
+    [DateTime<Utc>; 2],
+)> {
     let tx = emby_db::begin_tx(service.db()).await?;
     let run_a = claim_batch_run(&tx, key_a).await?;
     let run_b = claim_batch_run(&tx, key_b).await?;
@@ -2378,6 +2392,33 @@ async fn check_closed_receiver_batch(
     let run_a = service.track_run(run_a);
     let run_b = service.track_run(run_b);
     tx.commit().await?;
+    Ok((vec![run_a, run_b], [started_a, started_b]))
+}
+
+async fn assert_batch_retained_on_drop(
+    state: &ServiceFactory,
+    service: &TaskService,
+    runs: Vec<super::service::RunCancellationGuard>,
+    permits: Vec<mpsc::OwnedPermit<TaskCommand>>,
+) {
+    let mut batch = Box::pin(service.enqueue_or_settle_batch(runs, permits));
+    assert!(futures_util::poll!(&mut batch).is_pending());
+    assert!(service.sender().is_closed());
+    assert_eq!(service.settlement_attempt_count(), 1);
+    assert_eq!(service.pending_undelivered_count(), 2);
+    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
+    drop(batch);
+    assert_eq!(service.pending_undelivered_count(), 2);
+}
+
+async fn check_closed_receiver_batch(
+    state: ServiceFactory,
+    key_a: &str,
+    key_b: &str,
+    close_on_send: bool,
+) -> anyhow::Result<()> {
+    let (state, service, commands, events) = supervisor_channels(state, 2);
+    let (runs, [started_a, started_b]) = claim_run_pair(&service, key_a, key_b).await?;
     let permits = vec![
         service.sender().clone().try_reserve_owned()?,
         service.sender().clone().try_reserve_owned()?,
@@ -2391,14 +2432,7 @@ async fn check_closed_receiver_batch(
     arrange_receiver_drop(commands, close_on_send).await;
     assert_eq!(service.sender().is_closed(), !close_on_send);
 
-    let mut batch = Box::pin(service.enqueue_or_settle_batch(vec![run_a, run_b], permits));
-    assert!(futures_util::poll!(&mut batch).is_pending());
-    assert!(service.sender().is_closed());
-    assert_eq!(service.settlement_attempt_count(), 1);
-    assert_eq!(service.pending_undelivered_count(), 2);
-    assert!(!state.jobs.wait_for_active_jobs(Duration::ZERO).await);
-    drop(batch);
-    assert_eq!(service.pending_undelivered_count(), 2);
+    assert_batch_retained_on_drop(&state, &service, runs, permits).await;
     assert!(service.has_pending_run(key_a, started_a));
     assert!(service.has_pending_run(key_b, started_b));
     spare.rollback().await?;
@@ -2908,7 +2942,7 @@ async fn lost_terminal_commit_ack_still_wakes_scheduler_without_duplicate_webhoo
         } else {
             lose_ack
         };
-        let woke = service.notifier().notified();
+        let woke = service.settlements().notified();
         tokio::pin!(woke);
         assert!(!woke.as_mut().enable());
         assert!(resume.send(()).is_ok());
@@ -3199,6 +3233,46 @@ async fn start_pending_stop_pair(
     Ok(pending)
 }
 
+async fn assert_stop_pair_results(
+    state: &ServiceFactory,
+    service: &TaskService,
+    events: &mut mpsc::Receiver<WebhookEvent>,
+    id: &str,
+    started_at: DateTime<Utc>,
+    sibling_start: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let result = terminal_result(state, service, id).await?;
+    let other = terminal_result(state, service, super::REFRESH_RECENT_EPISODES_TASK_ID).await?;
+    assert_eq!(other["StartTimeUtc"], json!(sibling_start));
+    assert_shutdown_result(&other);
+    assert_user_cancelled(
+        &result,
+        events,
+        id,
+        super::REFRESH_LIBRARY_TASK_KEY,
+        started_at,
+    )
+}
+
+async fn begin_cancel_drain(
+    state: &ServiceFactory,
+    service: &TaskService,
+    drain: CancelDrain,
+) -> bool {
+    match drain {
+        CancelDrain::Pending => service.stop_accepting(),
+        CancelDrain::TimedOut => {
+            service.begin_shutdown(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(service.is_stopping());
+    assert!(!service.wait_for_cancels(Duration::ZERO).await);
+    let broadcast = matches!(drain, CancelDrain::TimedOut);
+    assert_eq!(*state.jobs.subscribe_job_shutdown().borrow(), broadcast);
+
+    broadcast
+}
+
 async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> anyhow::Result<()> {
     let (state, service, commands, mut events) = supervisor_state_with_capacity(2).await?;
     let id = library_refresh_id(&service).await?;
@@ -3211,16 +3285,7 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
     let mut stop = Box::pin(service.request_cancel(&id));
     wait_for_scan_stop_commit(&service, &mut stop, committed).await?;
 
-    match drain {
-        CancelDrain::Pending => service.stop_accepting(),
-        CancelDrain::TimedOut => {
-            service.begin_shutdown(Duration::from_millis(50)).await;
-        }
-    }
-    assert!(service.is_stopping());
-    assert!(!service.wait_for_cancels(Duration::ZERO).await);
-    let broadcast = matches!(drain, CancelDrain::TimedOut);
-    assert_eq!(*state.jobs.subscribe_job_shutdown().borrow(), broadcast);
+    let broadcast = begin_cancel_drain(&state, &service, drain).await;
 
     // Settle both runs while delivery is still paused, through either queue owner.
     drop(commands);
@@ -3232,11 +3297,15 @@ async fn check_pending_stop_settlement(registered: bool, drain: CancelDrain) -> 
         ));
     }
     TaskSupervisor::settle_queued(&service);
-    let result = terminal_result(&state, &service, &id).await?;
-    let other = terminal_result(&state, &service, sibling).await?;
-    assert_eq!(other["StartTimeUtc"], json!(sibling_start));
-    assert_shutdown_result(&other);
-    assert_user_cancelled(&result, &mut events, &id, key, started_at)?;
+    assert_stop_pair_results(
+        &state,
+        &service,
+        &mut events,
+        &id,
+        started_at,
+        sibling_start,
+    )
+    .await?;
     assert_eq!(*state.jobs.subscribe_job_shutdown().borrow(), broadcast);
     assert!(resume_stop.send(()).is_ok());
     assert!(matches!(

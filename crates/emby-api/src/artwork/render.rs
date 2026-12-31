@@ -246,6 +246,11 @@ pub(super) async fn render_or_fetch_cached_variant(
     {
         InflightRenderJoin::Leader { job, waiter, entry } => {
             let state = state.clone();
+            let Some(lease) = state.assets.try_acquire_render_lease() else {
+                let error = SharedRenderError::Overloaded("Render admission closed".into());
+                job.finish(Err(error.clone()));
+                return Err(error);
+            };
             let owner = job.clone();
             tokio::spawn(async move {
                 run_inflight_render(
@@ -259,6 +264,7 @@ pub(super) async fn render_or_fetch_cached_variant(
                 )
                 .await;
                 drop(entry);
+                drop(lease);
             });
             (job, waiter)
         }
@@ -565,4 +571,54 @@ pub(super) async fn fallback_library_image_response(
         include_body,
     )
     .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn render_owner_blocks_drain_after_delivering_bytes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root = tempfile::tempdir()?;
+    let app = crate::test_state(root.path());
+    let state = ArtworkRoutes::new(app.artwork(app.remote_images()), app.browse())
+        .with_rendered_image_disk_cache_budget(1024 * 1024);
+    let mut permits = Vec::new();
+    for _ in 0..8 {
+        permits.push(
+            state
+                .acquire_rendered_image_disk_write_permit()
+                .await
+                .ok_or("write gate closed")?,
+        );
+    }
+    let request = |key: &'static str| {
+        render_or_fetch_cached_variant(
+            &state,
+            AccessPrincipal::UnboundAdminApiKey,
+            key.to_owned(),
+            "image/jpeg",
+            true,
+            None,
+            || Ok((vec![42; 1024], "image/jpeg")),
+        )
+    };
+    let key = "v2-lease.jpg";
+    assert!(matches!(request(key).await, Ok(CachedVariantHit::Bytes(_))));
+    app.jobs.maintenance.stop_workers();
+    let drain = app.jobs.maintenance.drain_leases();
+    tokio::pin!(drain);
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    let Err(error) = request("v2-late.jpg").await else {
+        panic!("late render accepted")
+    };
+    assert_eq!(
+        shared_render_error_response("late", error).status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(permits);
+    drain.await;
+    assert_eq!(
+        tokio::fs::read(rendered_image_cache_path(&state, key)).await?,
+        vec![42; 1024]
+    );
+    Ok(())
 }

@@ -1,5 +1,8 @@
 //! Validate paginated snapshots and normalize Trakt-compatible responses.
 use chrono::{DateTime, Utc};
+use serde::de::{
+    DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -14,6 +17,219 @@ pub(super) fn saved_validator<'a>(
     path: &str,
 ) -> Option<&'a str> {
     etags?.get(path)?.as_str().filter(|s| !s.trim().is_empty())
+}
+
+const SNAPSHOT_ITEMS: usize = (MAX_SYNC_PAGES * SYNC_PAGE_LIMIT) as usize;
+
+// One budget per pagination attempt, shared across pages. No size hint from
+// the remote document is used to reserve storage.
+pub(super) struct PageBudget {
+    rows: usize,
+    seasons: usize,
+    episodes: usize,
+}
+
+impl Default for PageBudget {
+    fn default() -> Self {
+        Self {
+            rows: SNAPSHOT_ITEMS,
+            seasons: SNAPSHOT_ITEMS,
+            episodes: SNAPSHOT_ITEMS,
+        }
+    }
+}
+
+impl PageBudget {
+    pub(super) fn parse(&mut self, text: &str) -> serde_json::Result<Vec<Value>> {
+        let mut input = serde_json::Deserializer::from_str(text);
+        let rows = input.deserialize_seq(PageArray(self, Field::Row))?;
+        input.end()?;
+        Ok(rows)
+    }
+}
+
+/// Non-paginated responses also share the transport byte limit. Project
+/// these objects without materializing arbitrary provider extensions.
+fn projected_object(text: &str, field: Field) -> serde_json::Result<Value> {
+    let mut input = serde_json::Deserializer::from_str(text);
+    let value = input.deserialize_map(PageValue(&mut PageBudget::default(), field))?;
+    input.end()?;
+    Ok(value)
+}
+
+pub(super) fn parse_activities(text: &str) -> serde_json::Result<Value> {
+    projected_object(text, Field::Activities)
+}
+
+#[derive(Clone, Copy)]
+enum Field {
+    Row,
+    Media,
+    Ids,
+    Seasons,
+    Season,
+    Episodes,
+    Episode,
+    Scalar,
+    Activities,
+    Activity,
+    WriteReceipt,
+    Counters,
+    Missing,
+    Count,
+}
+
+// Project only fields used by matching. In particular a provider's arbitrary
+// extension arrays are skipped without ever constructing their Value trees.
+impl Field {
+    fn child(self, key: &str) -> Option<Self> {
+        match (self, key) {
+            (Self::Activities, "movies" | "episodes") => Some(Self::Activity),
+            (Self::Activity, "watched_at" | "paused_at") => Some(Self::Scalar),
+            (Self::WriteReceipt, "added" | "deleted") => Some(Self::Counters),
+            (Self::WriteReceipt, "not_found") => Some(Self::Missing),
+            (Self::WriteReceipt, "error") => Some(Self::Scalar),
+            (Self::Counters, "movies" | "shows" | "episodes") => Some(Self::Scalar),
+            (Self::WriteReceipt, "errors") | (Self::Missing, "movies" | "shows" | "episodes") => {
+                Some(Self::Count)
+            }
+            (Self::Row, "movie" | "episode" | "show") => Some(Self::Media),
+            (Self::Row, "seasons") => Some(Self::Seasons),
+            (Self::Season, "episodes") => Some(Self::Episodes),
+            (Self::Media | Self::Episode, "ids") => Some(Self::Ids),
+            (Self::Ids, _)
+                if matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "tmdb" | "tvdb" | "imdb"
+                ) =>
+            {
+                Some(Self::Scalar)
+            }
+            (Self::Row, "progress" | "paused_at")
+            | (Self::Row | Self::Episode, "plays" | "last_watched_at")
+            | (Self::Media, "season")
+            | (Self::Media | Self::Season | Self::Episode, "number") => Some(Self::Scalar),
+            _ => None,
+        }
+    }
+}
+
+struct PageArray<'a>(&'a mut PageBudget, Field);
+
+impl<'de> Visitor<'de> for PageArray<'_> {
+    type Value = Vec<Value>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a bounded scrobble array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut rows = Vec::new();
+        while let Some(row) = seq.next_element_seed(PageValue(self.0, self.1))? {
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+}
+
+struct PageValue<'a>(&'a mut PageBudget, Field);
+
+impl<'de> DeserializeSeed<'de> for PageValue<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
+        let remaining = match self.1 {
+            Field::Row => &mut self.0.rows,
+            Field::Season => &mut self.0.seasons,
+            Field::Episode => &mut self.0.episodes,
+            Field::Seasons => {
+                return input
+                    .deserialize_seq(PageArray(self.0, Field::Season))
+                    .map(Value::Array);
+            }
+            Field::Episodes => {
+                return input
+                    .deserialize_seq(PageArray(self.0, Field::Episode))
+                    .map(Value::Array);
+            }
+            Field::Count => return input.deserialize_seq(self),
+            _ => return input.deserialize_any(self),
+        };
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| D::Error::custom("snapshot item limit exceeded"))?;
+        input.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PageValue<'_> {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a scrobble record or scalar")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        if !matches!(self.1, Field::Count) {
+            return Err(A::Error::custom("unexpected scrobble array"));
+        }
+        // Missing-item reports require cardinality only, never the payloads.
+        let before = self.0.rows;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            self.0.rows = self
+                .0
+                .rows
+                .checked_sub(1)
+                .ok_or_else(|| A::Error::custom("receipt item limit exceeded"))?;
+        }
+        Ok(Value::from(before - self.0.rows))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut fields = serde_json::Map::new();
+        while let Some(mut key) = map.next_key::<String>()? {
+            let Some(child) = self.1.child(&key) else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            if matches!(self.1, Field::Ids) {
+                key = key.trim().to_ascii_lowercase();
+            }
+            let value = map.next_value_seed(PageValue(self.0, child))?;
+            if fields.insert(key, value).is_some() {
+                return Err(A::Error::custom("duplicate scrobble field"));
+            }
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        // A show ID is copied into every matching episode.
+        if value.len() > 128 {
+            return Err(E::custom("oversized scrobble scalar"));
+        }
+        Ok(Value::from(value))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
 }
 
 #[derive(Default)]
@@ -149,8 +365,12 @@ pub(super) fn parse_watched_movies(rows: Vec<Value>) -> WatchedSnapshot<RemoteWa
     }
 }
 
+pub(super) fn episode_coordinate(value: &Value) -> Option<i32> {
+    i32::try_from(value.as_u64()?).ok()
+}
+
 fn watched_number(entry: &Value) -> Option<i32> {
-    i32::try_from(entry.get("number")?.as_u64()?).ok()
+    episode_coordinate(entry.get("number")?)
 }
 
 pub(super) fn parse_watched_shows(rows: Vec<Value>) -> WatchedSnapshot<RemoteWatchedEpisode> {
@@ -233,11 +453,11 @@ pub(super) fn parse_sync_write_counts(
         status: None,
         message: format!("{path} 写入回执缺失或损坏，无法确认同步结果"),
     };
-    let val: Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    let val = projected_object(text, Field::WriteReceipt).map_err(|_| invalid())?;
     if val.get("error").is_some()
         || val
             .get("errors")
-            .is_some_and(|errors| !errors.as_array().is_some_and(Vec::is_empty))
+            .is_some_and(|errors| errors.as_u64() != Some(0))
     {
         return Err(invalid());
     }
@@ -281,12 +501,9 @@ pub(super) fn parse_sync_write_counts(
     if let Some(missing) = val.get("not_found") {
         let missing = missing.as_object().ok_or_else(invalid)?;
         let length = |key: &str| {
-            missing.get(key).map_or(Ok(0), |items| {
-                items
-                    .as_array()
-                    .map(|items| items.len() as u64)
-                    .ok_or_else(invalid)
-            })
+            missing
+                .get(key)
+                .map_or(Ok(0), |count| count.as_u64().ok_or_else(invalid))
         };
         result.not_found_movies = length("movies")?;
         result.not_found_shows = length("shows")?;
@@ -301,7 +518,61 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_collection_write_needs_an_explicit_counter_even_on_http_success() {
+    fn compact_arrays_stop_before_decoding_the_first_excess_element() {
+        // The invalid tail must never be visited. An unrestricted JSON parse
+        // would instead report a syntax error at that position.
+        for prefix in ["[", r#"[{"seasons":["#, r#"[{"seasons":[{"episodes":["#] {
+            let text = format!("{prefix}{}!", "0,".repeat(SNAPSHOT_ITEMS));
+            let error = PageBudget::default().parse(&text).err();
+            assert!(error.is_some_and(|e| e.to_string().contains("snapshot item limit")));
+        }
+    }
+
+    #[test]
+    fn nested_episodes_share_one_pagination_budget() -> serde_json::Result<()> {
+        let page = r#"[{"seasons":[{"episodes":[{},{}]}],"extension":[[1,2]]}]"#;
+        let mut budget = PageBudget {
+            episodes: 3,
+            ..PageBudget::default()
+        };
+        let rows = budget.parse(page)?;
+        assert!(rows[0].get("extension").is_none());
+        assert_eq!(budget.episodes, 1);
+        assert!(budget.parse(page).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn item_budget_allows_exact_limit_but_never_resets_between_pages() -> serde_json::Result<()> {
+        let mut budget = PageBudget::default();
+        assert_eq!(budget.rows, 50_000);
+        let page = format!("[{}0]", "0,".repeat(24_999));
+        for _ in 0..2 {
+            assert_eq!(budget.parse(&page)?.len(), 25_000);
+        }
+        assert!(budget.parse("[]")?.is_empty());
+        assert!(budget.parse("[{}]").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn activities_and_receipts_skip_extensions_and_only_count_missing_entries()
+    -> serde_json::Result<()> {
+        let activities = parse_activities(
+            r#"{"movies":{"watched_at":"stamp","unknown":[{},{}]},"unknown":[[1,2]]}"#,
+        )?;
+        assert_eq!(activities, json!({"movies":{"watched_at":"stamp"}}));
+        let receipt = projected_object(
+            r#"{"not_found":{"movies":[{"title":"a"},{"title":"b"}]},"errors":[]}"#,
+            Field::WriteReceipt,
+        )?;
+        assert_eq!(receipt, json!({"not_found":{"movies":2},"errors":0}));
+        Ok(())
+    }
+
+    #[test]
+    fn a_collection_write_needs_an_explicit_counter_even_on_http_success()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let payload = json!({"shows": [{"ids":{"tmdb":42}}]});
         let parse = |text| parse_sync_write_counts(text, "/sync/collection", &payload);
         for malformed in [
@@ -326,7 +597,7 @@ mod tests {
             (r#"{"added":{"episodes":37}}"#, 37),
             (r#"{"added":{"shows":1,"episodes":37}}"#, 1),
         ] {
-            assert_eq!(parse(reply).unwrap().added_series_or_episodes(), expected);
+            assert_eq!(parse(reply)?.added_series_or_episodes(), expected);
         }
         assert!(
             parse_sync_write_counts(r#"{"added":{"shows":1}}"#, "/sync/history", &payload).is_err()
@@ -335,48 +606,52 @@ mod tests {
             r#"{"deleted":{"shows":1}}"#,
             "/sync/favorites/remove",
             &payload,
-        )
-        .unwrap();
+        )?;
         assert_eq!(removed.deleted_shows, 1);
+        Ok(())
     }
 
     #[test]
-    fn pagination_retains_advertised_totals_and_rejects_inconsistent_pages() {
+    fn pagination_retains_advertised_totals_and_rejects_inconsistent_pages()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut pagination = Pagination::default();
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-pagination-page-count", "3".parse().unwrap());
-        headers.insert("x-pagination-item-count", "5".parse().unwrap());
-        pagination.observe(1, &headers).unwrap();
+        headers.insert("x-pagination-page-count", "3".parse()?);
+        headers.insert("x-pagination-item-count", "5".parse()?);
+        pagination.observe(1, &headers)?;
         headers.clear();
-        pagination.observe(2, &headers).unwrap();
+        pagination.observe(2, &headers)?;
         assert!(pagination.has_more(2, 1, 3));
         assert!(!pagination.has_more(3, 2, 5));
         assert!(pagination.validate_total(4).is_err());
         assert!(pagination.validate_total(5).is_ok());
-        headers.insert("x-pagination-page-count", "2".parse().unwrap());
+        headers.insert("x-pagination-page-count", "2".parse()?);
         assert!(pagination.observe(2, &headers).is_err());
         headers.clear();
-        headers.insert("x-pagination-item-count", "4".parse().unwrap());
+        headers.insert("x-pagination-item-count", "4".parse()?);
         assert!(pagination.observe(3, &headers).is_err());
+        Ok(())
     }
 
     #[test]
-    fn pagination_uses_the_positive_response_limit_when_totals_are_missing() {
+    fn pagination_uses_the_positive_response_limit_when_totals_are_missing()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let mut pagination = Pagination::default();
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("x-pagination-limit", "50".parse().unwrap());
-        pagination.observe(1, &headers).unwrap();
+        headers.insert("x-pagination-limit", "50".parse()?);
+        pagination.observe(1, &headers)?;
         assert!(pagination.has_more(1, 50, 50));
         assert!(!pagination.has_more(1, 49, 49));
         headers.clear();
-        pagination.observe(2, &headers).unwrap();
+        pagination.observe(2, &headers)?;
         assert!(pagination.has_more(2, 50, 100));
         for invalid in ["0", "invalid", "51", "4294967296"] {
-            headers.insert("x-pagination-limit", invalid.parse().unwrap());
+            headers.insert("x-pagination-limit", invalid.parse()?);
             assert!(pagination.observe(3, &headers).is_err());
         }
-        headers.append("x-pagination-limit", "50".parse().unwrap());
+        headers.append("x-pagination-limit", "50".parse()?);
         assert!(pagination.observe(3, &headers).is_err());
+        Ok(())
     }
 
     #[test]
@@ -422,8 +697,10 @@ mod tests {
         assert_eq!(shows.records[0].last_watched_at, None);
         assert_eq!(shows.records[1].last_watched_at, None);
         assert_eq!(
-            shows.records[2].last_watched_at.unwrap().timestamp(),
-            1_767_225_600
+            shows.records[2]
+                .last_watched_at
+                .map(|date| date.timestamp()),
+            Some(1_767_225_600)
         );
 
         let unknown_show = parse_watched_shows(vec![json!({

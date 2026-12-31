@@ -333,6 +333,8 @@ test('logs probe the directory on disconnect and replace the tail on reconnect a
       }
     }
     if (key === 'GET /System/Logs/' + name + '/Lines') {
+      assert.equal(url.searchParams.get('Tail'), 'true')
+      assert.equal(url.searchParams.get('StartIndex'), null)
       limits.push(Number(url.searchParams.get('Limit')))
       return { json: { Items: disk, TotalRecordCount: disk.length } }
     }

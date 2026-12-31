@@ -10,7 +10,10 @@ import {
   SlidersHorizontal,
   Zap,
 } from 'lucide-react'
-import { withTokenDraft } from './cloudDriveLogic'
+import {
+  buildCloudDriveUpdate, cloudDriveConflict, cloudDriveNeedsSync, cloudDriveOrigin, createCloudDriveForm,
+  editCloudDriveForm, refreshCloudDriveForm, syncCloudDriveForm, withTokenDraft, type CloudDriveForm,
+} from './cloudDriveLogic'
 import {
   api,
   type CloudDriveConfigView,
@@ -86,28 +89,20 @@ function RecentLogPanel({ entries }: { entries: string[] }) {
   )
 }
 
-function parseUrlOrigin(raw: string): string | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  try {
-    return new URL(trimmed).origin.toLowerCase()
-  } catch {
-    return null
-  }
-}
-
 export default function CloudDrivePage() {
   const { toast } = useFeedback()
   const cached = getCachedView<CachedSnapshot>(CACHE_KEY)
 
   const [section, setSection] = useState<SectionId>('config')
-  const [config, setConfig] = useState<CloudDriveConfigView | null>(() => cached?.config || null)
+  const [form, setForm] = useState<CloudDriveForm | null>(() => cached ? createCloudDriveForm(cached.config) : null)
+  const config = form?.saved
+  const draft = form?.draft ?? {}
+  const needsSync = !!form && cloudDriveNeedsSync(form)
   const [monitor, setMonitor] = useState<CloudDriveMonitorStatus | null>(() => cached?.monitor || null)
   const [prefetch, setPrefetch] = useState<CloudDrivePrefetchStatus | null>(() => cached?.prefetch || null)
   const [info, setInfo] = useState<CloudDriveInfo | null>(null)
   const [mappings, setMappings] = useState<CloudDrivePathMappings | null>(null)
 
-  const [draft, setDraft] = useState<UpdateCloudDriveConfigPayload>({})
   const [loading, setLoading] = useState(!cached)
   const [statusLoading, setStatusLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -115,7 +110,6 @@ export default function CloudDrivePage() {
   const [testResult, setTestResult] = useState<CloudDriveTestResult | null>(null)
   const [error, setError] = useState('')
 
-  const editVersionRef = useRef(0)
   const saveSeqRef = useRef(0)
   const loadSeqRef = useRef(0)
   const statusSeqRef = useRef(0)
@@ -130,7 +124,6 @@ export default function CloudDrivePage() {
 
   const loadCore = useCallback(async () => {
     const seq = ++loadSeqRef.current
-    const editVersion = editVersionRef.current
     setLoading(true)
     setError('')
     try {
@@ -139,8 +132,8 @@ export default function CloudDrivePage() {
         api.getCloudDriveStatus(),
         api.getCloudDrivePrefetchStatus(),
       ])
-      if (seq !== loadSeqRef.current || editVersion !== editVersionRef.current) return
-      setConfig(cfg)
+      if (seq !== loadSeqRef.current) return
+      setForm(current => refreshCloudDriveForm(current, cfg))
       setMonitor(mon)
       setPrefetch(pf)
       invalidateTest()
@@ -206,9 +199,8 @@ export default function CloudDrivePage() {
   }, [section, loadLiveStatus])
 
   function editDraft(update: (current: UpdateCloudDriveConfigPayload) => UpdateCloudDriveConfigPayload) {
-    editVersionRef.current++
     invalidateTest()
-    setDraft(update)
+    setForm(current => current && editCloudDriveForm(current, update))
   }
 
   function patchDraft<K extends keyof UpdateCloudDriveConfigPayload>(
@@ -218,43 +210,68 @@ export default function CloudDrivePage() {
     editDraft(current => ({ ...current, [key]: value }))
   }
 
+  async function handleRequestError(reason: unknown, message: string) {
+    const conflict = form && cloudDriveConflict(form, reason)
+    if (!conflict) {
+      toast.exception(reason, message)
+      return
+    }
+    invalidateTest()
+    invalidateViewCache([CACHE_KEY])
+    setForm(conflict)
+    await refreshConflict(conflict)
+  }
+
+  async function refreshConflict(conflict: CloudDriveForm) {
+    const seq = ++loadSeqRef.current
+    setLoading(true)
+    setError('')
+    try {
+      const saved = await api.getCloudDriveConfig()
+      if (seq === loadSeqRef.current) setForm(refreshCloudDriveForm(conflict, saved))
+    } catch (error) {
+      if (seq === loadSeqRef.current) toast.exception(error, '刷新服务地址失败，请重试')
+    } finally {
+      if (seq === loadSeqRef.current) setLoading(false)
+    }
+  }
+
   async function handleSave(event: FormEvent) {
     event.preventDefault()
-    if (!config || !isDirty || saving) return
+    if (!form || !isDirty || saving || loading || needsSync) return
     const seq = ++saveSeqRef.current
-    const editVersion = ++editVersionRef.current
     loadSeqRef.current++
     setLoading(false)
     invalidateTest()
     setSaving(true)
     setError('')
     try {
-      const saved = await api.updateCloudDriveConfig(draft)
+      const saved = await api.updateCloudDriveConfig(buildCloudDriveUpdate(form))
       if (seq !== saveSeqRef.current) return
-      setConfig(saved)
-      if (editVersion === editVersionRef.current) setDraft({})
+      setForm(createCloudDriveForm(saved))
       invalidateTest()
       invalidateViewCache([CACHE_KEY])
       toast.success('CloudDrive2 配置已保存并生效')
       void loadLiveStatus(Boolean(saved.CloudDriveUrl?.trim()))
     } catch (reason) {
-      if (seq === saveSeqRef.current) toast.exception(reason, '保存失败')
+      if (seq === saveSeqRef.current) await handleRequestError(reason, '保存失败')
     } finally {
       if (seq === saveSeqRef.current) setSaving(false)
     }
   }
 
   async function handleTest() {
+    if (!form || needsSync || loading || testing || saving) return
     const seq = ++testSeqRef.current
     setTesting(true)
     setTestResult(null)
     try {
-      const result = await api.testCloudDriveConnection(draft)
+      const result = await api.testCloudDriveConnection(buildCloudDriveUpdate(form))
       if (seq !== testSeqRef.current) return
       setTestResult(result)
     } catch (reason) {
       if (seq === testSeqRef.current) {
-        toast.exception(reason, '测试连接失败')
+        await handleRequestError(reason, '测试连接失败')
       }
     } finally {
       if (seq === testSeqRef.current) {
@@ -264,7 +281,7 @@ export default function CloudDrivePage() {
   }
 
   if (loading && !config) return <LoadingState />
-  if (!config) return <AlertBanner tone="error">{error || 'CloudDrive2 配置不可用'}</AlertBanner>
+  if (!form || !config) return <AlertBanner tone="error">{error || 'CloudDrive2 配置不可用'}</AlertBanner>
 
   const effectiveUrl = draft.CloudDriveUrl ?? config.CloudDriveUrl
   const effectiveUsername = draft.Username ?? config.Username
@@ -277,7 +294,7 @@ export default function CloudDrivePage() {
   const originChanged =
     Boolean(config.CloudDriveUrl) &&
     draft.CloudDriveUrl !== undefined &&
-    parseUrlOrigin(effectiveUrl) !== parseUrlOrigin(config.CloudDriveUrl)
+    cloudDriveOrigin(effectiveUrl) !== cloudDriveOrigin(config.CloudDriveUrl)
 
   const monitorBadge = !monitor?.Enabled
     ? { tone: 'neutral' as const, label: '已关闭' }
@@ -295,7 +312,7 @@ export default function CloudDrivePage() {
           <RefreshButton
             onClick={() => void (section === 'status' ? loadLiveStatus() : loadCore())}
             spinning={loading || statusLoading}
-            disabled={loading || statusLoading || saving}
+            disabled={loading || statusLoading || saving || testing}
           />
         }
       />
@@ -307,7 +324,19 @@ export default function CloudDrivePage() {
 
         {section === 'config' ? (
           <form onSubmit={handleSave} className="space-y-4">
-            <fieldset disabled={saving} className="space-y-4 min-w-0">
+            {needsSync && (
+              <AlertBanner tone="error">
+                CloudDrive2 服务地址已变更，已清除暂存的凭据。请先同步地址，再重新填写凭据。
+                {form.conflict === 'refresh' ? (
+                  <Button type="button" disabled={loading} onClick={() => void refreshConflict(form)}>重新获取地址</Button>
+                ) : (
+                  <Button type="button" disabled={loading} onClick={() => setForm(syncCloudDriveForm(form))}>
+                    同步最新地址（{config.CloudDriveUrl || '未配置'}）
+                  </Button>
+                )}
+              </AlertBanner>
+            )}
+            <fieldset disabled={saving || loading || needsSync} className="space-y-4 min-w-0">
               <SectionCard
                 title="连接配置"
                 icon={<Plug className="h-4 w-4" />}
@@ -349,6 +378,7 @@ export default function CloudDrivePage() {
                       <Input
                         type="password"
                         autoComplete="off"
+                        disabled={!cloudDriveOrigin(effectiveUrl)}
                         value={draft.ApiToken ?? ''}
                         onChange={e => {
                           const value = e.target.value
@@ -394,6 +424,7 @@ export default function CloudDrivePage() {
                         <Input
                           type="password"
                           autoComplete="off"
+                          disabled={!cloudDriveOrigin(effectiveUrl)}
                           value={draft.Password ?? ''}
                           onChange={e => {
                             const value = e.target.value
@@ -487,11 +518,11 @@ export default function CloudDrivePage() {
 
             <div className="sticky bottom-0 -mb-6 flex items-center justify-end gap-3 border-t border-line bg-canvas/95 pt-3 pb-6 backdrop-blur-sm">
               {isDirty && (
-                <Button variant="ghost" disabled={saving} onClick={() => editDraft(() => ({}))}>
+                <Button type="button" variant="ghost" disabled={saving || loading || needsSync} onClick={() => editDraft(() => ({}))}>
                   放弃更改
                 </Button>
               )}
-              <Button type="submit" variant="primary" disabled={saving || !isDirty}>
+              <Button type="submit" variant="primary" disabled={saving || loading || needsSync || !isDirty}>
                 {saving ? '保存中...' : '保存更改'}
               </Button>
             </div>

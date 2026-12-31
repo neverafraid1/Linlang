@@ -1,5 +1,5 @@
-import { useEffect, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
-import { commitNumericDraft, parseLiveIntegerDraft } from '../../lib/numericInput'
+import { useId, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react'
+import { commitNumericDraft, validateNumericDraft } from '../../lib/numericInput'
 import { cn } from '../../lib/utils'
 
 const baseControl =
@@ -11,59 +11,47 @@ export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElem
   return <input className={cn(baseControl, 'h-9', className)} {...props} />
 }
 
-interface NumericInputProps
-  extends Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange' | 'min' | 'max'> {
-  value: number
+type NumericInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'value' | 'onChange' | 'min' | 'max'> & {
   min: number
   max: number
   fallback?: number
-  onValueChange: (value: number) => void
-}
+} & (
+  | { value: string; onDraftChange: (raw: string) => void; onValueChange?: never }
+  | { value: number; onValueChange: (value: number) => void; onDraftChange?: never }
+)
 
 export function NumericInput({
-  value,
-  min,
-  max,
-  fallback = value,
-  onValueChange,
-  onBlur,
-  onFocus,
-  className,
-  ...props
+  value, min, max, fallback: _legacyFallback, onValueChange, onDraftChange, ...props
 }: NumericInputProps) {
-  const [draft, setDraft] = useState(() => String(value))
-  const [focused, setFocused] = useState(false)
-
-  useEffect(() => {
-    if (!focused) setDraft(String(value))
-  }, [value, focused])
+  const errorId = useId()
+  const [local, setLocal] = useState<{ raw: string; value: number } | null>(null)
+  const raw = typeof value === 'string' ? value : local?.value === value ? local.raw : String(value)
+  const { error } = validateNumericDraft(raw, min, max)
 
   return (
-    <input
-      {...props}
-      type="number"
-      min={min}
-      max={max}
-      value={draft}
-      className={cn(baseControl, 'h-9', className)}
-      onFocus={event => {
-        setFocused(true)
-        onFocus?.(event)
-      }}
-      onChange={event => {
-        const nextRaw = event.target.value
-        setDraft(nextRaw)
-        const parsed = parseLiveIntegerDraft(nextRaw, min, max)
-        if (parsed !== null) onValueChange(parsed)
-      }}
-      onBlur={event => {
-        setFocused(false)
-        const committed = commitNumericDraft(draft, min, max, fallback)
-        setDraft(String(committed))
-        if (committed !== value) onValueChange(committed)
-        onBlur?.(event)
-      }}
-    />
+    <>
+      <Input
+        {...props}
+        type={onDraftChange ? 'text' : 'number'}
+        inputMode="numeric"
+        min={min}
+        max={max}
+        value={raw}
+        aria-invalid={!!error}
+        aria-describedby={error ? errorId : props['aria-describedby']}
+        onChange={event => {
+          const next = event.target.value
+          if (onDraftChange) {
+            onDraftChange(next)
+            return
+          }
+          const parsed = commitNumericDraft(next, min, max)
+          setLocal({ raw: next, value: parsed ?? value })
+          if (parsed !== null) onValueChange(parsed)
+        }}
+      />
+      {error && <p role="alert" id={errorId} className="mt-1 text-xs text-danger">{error}</p>}
+    </>
   )
 }
 

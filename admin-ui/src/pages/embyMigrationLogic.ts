@@ -413,8 +413,8 @@ export function applyMigrationProgressEvent(
   entry: JobSnapshot,
   data: Record<string, unknown>,
 ): JobSnapshot {
-  const nextState =
-    typeof data.State === 'string' ? (data.State as EmbyImportJob['State']) : undefined
+  const nextState = data.State === 'Running' || data.State === 'Queued' || data.State === 'Completed'
+    || data.State === 'Failed' || data.State === 'Cancelled' ? data.State : undefined
   return {
     ...entry,
     State: nextState ?? entry.State,
@@ -448,4 +448,84 @@ export function applyMigrationProgressEvent(
         ? (data.SummaryJson as EmbyMigrationSummary)
         : entry.SummaryJson,
   }
+}
+
+export const MIGRATION_PAGE_SIZE = 100
+
+export interface MigrationHistory {
+  jobs: EmbyImportJob[]
+  hasMoreHistory: boolean
+  historyLoaded: boolean
+}
+
+function uniqueJobs(jobs: EmbyImportJob[]) {
+  const seen = new Set<string>()
+  return jobs.filter(job => {
+    if (seen.has(job.Id)) return false
+    seen.add(job.Id)
+    return true
+  })
+}
+
+export function migrationHistory(jobs: EmbyImportJob[] = [], pageSize = MIGRATION_PAGE_SIZE): MigrationHistory {
+  return { jobs: uniqueJobs(jobs), hasMoreHistory: jobs.length === pageSize, historyLoaded: false }
+}
+
+export function migrationCursor(history: MigrationHistory) {
+  return history.hasMoreHistory ? history.jobs[history.jobs.length - 1]?.Id : undefined
+}
+
+export function appendMigrationHistory(
+  history: MigrationHistory, page: EmbyImportJob[], pageSize = MIGRATION_PAGE_SIZE,
+): MigrationHistory {
+  // Existing rows may have received a more recent event while the older page was in flight.
+  const jobs = uniqueJobs([...history.jobs, ...page])
+  if (page.length === pageSize && jobs.length === history.jobs.length) {
+    throw new Error('迁移历史分页未向前推进，请刷新任务后重试')
+  }
+  return { jobs, hasMoreHistory: page.length === pageSize, historyLoaded: true }
+}
+
+export function mergeMigrationFirstPage(
+  history: MigrationHistory, page: EmbyImportJob[], pageSize = MIGRATION_PAGE_SIZE,
+  atStart: MigrationHistory = history,
+): MigrationHistory {
+  const previous = new Map(atStart.jobs.map(job => [job.Id, job]))
+  const current = new Map(history.jobs.map(job => [job.Id, job]))
+  const first = page.map(job => {
+    const live = current.get(job.Id)
+    // Never rewind a terminal state or progress received since this GET started.
+    if (live && isMigrationJobActive(job) && (isMigrationJobFinished(live) || live !== previous.get(job.Id))) {
+      return live
+    }
+    return job
+  })
+  if (!history.historyLoaded || page.length < pageSize) return migrationHistory(first, pageSize)
+
+  // The server orders active jobs first. A new job can push the last row of the
+  // previous first page into history. Keep everything beyond the new boundary.
+  const boundary = history.jobs.findIndex(job => job.Id === page[page.length - 1].Id)
+  const older = history.jobs.slice(boundary + 1).filter(isMigrationJobFinished)
+  return { ...history, jobs: uniqueJobs([...first, ...older]) }
+}
+
+export function removeMigrationJob(history: MigrationHistory, id: string): MigrationHistory {
+  // Derive the next cursor from the remaining tail. The server rejects a deleted UUID.
+  return { ...history, jobs: history.jobs.filter(job => job.Id !== id) }
+}
+
+export function updateMigrationJob(history: MigrationHistory, id: string, data: Record<string, unknown>) {
+  return {
+    ...history,
+    jobs: history.jobs.map(job => {
+      if (job.Id !== id) return job
+      const next = applyMigrationProgressEvent(job, data)
+      return isMigrationJobFinished(job) && isMigrationJobActive(next) ? job : next
+    }),
+  }
+}
+
+export function finishedMigrationJobs(previous: EmbyImportJob[], next: EmbyImportJob[]) {
+  const active = new Set(next.filter(isMigrationJobActive).map(job => job.Id))
+  return previous.filter(job => isMigrationJobActive(job) && !active.has(job.Id))
 }

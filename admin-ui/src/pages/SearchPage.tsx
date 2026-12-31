@@ -1,3 +1,4 @@
+import { rememberParentPreview } from '../lib/mediaPreview'
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { Film, Search, Star, Tv, UserRound, X } from 'lucide-react'
@@ -128,9 +129,8 @@ export default function SearchPage() {
 
   function openResult(item: BaseItem) {
     if (item.Type === 'Series' || item.Type === 'Season') {
-      navigate(`/media?${new URLSearchParams({ parent: item.Id })}`, {
-        state: { parentPreview: item },
-      })
+      rememberParentPreview(item)
+      navigate(`/media?${new URLSearchParams({ parent: item.Id })}`)
       return
     }
     if (item.Type === 'Movie' || item.Type === 'Episode') {

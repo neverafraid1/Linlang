@@ -485,7 +485,7 @@ export default function ExternalListModal({
 
               <Field
                 label="置顶条目 ID"
-                hint="逗号分隔的本地媒体 ID；置顶条目优先展示在榜单最前"
+                hint="填写本地媒体正整数 ID，逗号分隔，最多置顶 100 项"
               >
                 <Input
                   value={draft.pinnedItemIdsText}

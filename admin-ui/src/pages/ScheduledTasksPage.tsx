@@ -19,6 +19,8 @@ import {
   TICKS_PER_HOUR,
   TRIGGER_TYPES,
   defaultTrigger,
+  changeTriggerType,
+  runtimeLimitLabel,
   openDraftTriggers,
   serializeScheduleTriggers,
   timeOfDayTicks,
@@ -87,9 +89,9 @@ function TaskList({ taskId }: { taskId: string }) {
     )
   }
 
-  function changeTriggerType(index: number, type: ScheduleTriggerType) {
+  function setTriggerType(index: number, type: ScheduleTriggerType) {
     setScheduleTriggers(current =>
-      current.map((trigger, triggerIndex) => (triggerIndex === index ? defaultTrigger(type) : trigger)),
+      current.map((trigger, triggerIndex) => (triggerIndex === index ? changeTriggerType(trigger, type) : trigger)),
     )
   }
 
@@ -286,10 +288,20 @@ function TaskList({ taskId }: { taskId: string }) {
                   />
                 </div>
 
+                {trigger.MaxRuntimeTicks != null && (
+                  <div className="flex items-center justify-between text-xs text-ink-muted">
+                    <span>运行时限：{runtimeLimitLabel(trigger.MaxRuntimeTicks)}</span>
+                    <Button size="sm" variant="link" disabled={scheduleSaving}
+                      onClick={() => updateScheduleTrigger(index, { MaxRuntimeTicks: null })}>
+                      移除时限
+                    </Button>
+                  </div>
+                )}
+
                 <Field label="类型">
                   <Select
                     value={trigger.Type}
-                    onValueChange={v => changeTriggerType(index, v as ScheduleTriggerType)}
+                    onValueChange={v => setTriggerType(index, v as ScheduleTriggerType)}
                     disabled={scheduleSaving}
                     options={TRIGGER_TYPES}
                   />

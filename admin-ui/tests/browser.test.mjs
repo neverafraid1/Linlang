@@ -233,8 +233,8 @@ test('editing a monitor leaves providers inherited and rejects a stale deletion 
   assert.equal(saves.length, 1)
 })
 
-test('a persisted cover triggers a refresh before generation fails, with explicit subtitle clearing', async t => {
-  const config = {
+function coverConfig() {
+  return {
     DefaultTemplate: 'diagonal_collage', DefaultFont: 'smiley_sans', DefaultEnglishFont: 'montserrat_bold',
     DefaultFontScale: 'standard', DefaultSelectionMode: 'top_rated', DefaultColorMode: 'auto_palette',
     DefaultBgColor: '#182235', DefaultOutputFormat: 'jpeg', RespectManualCovers: true,
@@ -244,6 +244,10 @@ test('a persisted cover triggers a refresh before generation fails, with explici
       Config: { Subtitle: 'old', PinnedItemIds: [], ExcludedItemIds: [], Excluded: false },
     }],
   }
+}
+
+test('a persisted cover triggers a refresh before generation fails, with explicit subtitle clearing', async t => {
+  const config = coverConfig()
   const payloads = []
   const page = await openPage(t, '/web/libraries', (key, url, req) => {
     if (key === 'GET /Linlang/CoverGenerator/Config') return { json: config }
@@ -871,4 +875,146 @@ test('an older restore of the same archive cannot release a new ambiguous intent
   await page.locator('input[value="restored"]').waitFor()
   assert.equal(posts, 1)
   assert.equal(reads, 3)
+})
+
+test('Wave 2 scanner drafts survive blur and section changes and never submit an invalid ratio', async t => {
+  const writes = []
+  const page = await openPage(t, '/web/settings', (key, url, request) => {
+    if (key === 'POST /System/Configuration') {
+      writes.push(request.postDataJSON())
+      return { status: 204 }
+    }
+    return settingsRequest(key)
+  })
+  await page.locator('input[value="initial"]').fill('renamed')
+  const scan = page.getByRole('button', { name: '扫描与网络' })
+  const general = page.getByRole('button', { name: '常规', exact: true })
+  const save = page.getByRole('button', { name: '保存更改' })
+  await scan.click()
+  const ratio = page.getByLabel('单次最大删除比例 (%)')
+  for (const raw of ['200', '', 'bad', '1.2']) {
+    await ratio.fill(raw)
+    await ratio.blur()
+    assert.equal(await ratio.inputValue(), raw)
+    assert.equal(await ratio.getAttribute('aria-invalid'), 'true')
+    await general.click()
+    await page.locator('input[value="renamed"]').waitFor()
+    assert.equal(await save.isDisabled(), true)
+    await save.evaluate(button => button.form.requestSubmit())
+    await scan.click()
+    assert.equal(await ratio.inputValue(), raw)
+  }
+  assert.deepEqual(writes, [])
+  await ratio.fill('100')
+  await page.getByText(/100% 将关闭/).waitFor()
+  await ratio.fill('25')
+  await general.click()
+  await save.click()
+  await page.getByText('设置已保存', { exact: true }).waitFor()
+  assert.deepEqual(writes, [{ ServerName: 'renamed', ScanDeleteProtectMaxRatioPercent: 25 }])
+})
+
+test('Wave 2 invalid retention remains visible and blocks saving other playback edits', async t => {
+  const page = await openPage(t, '/web/playback-stats', key => {
+    if (key === 'GET /Linlang/PlaybackStats/Summary') return { status: 500, json: { message: 'summary unavailable' } }
+    if (key === 'GET /Linlang/PlaybackStats/Settings') return { json: {
+      Enabled: true, RetentionDays: 30, MinDurationSecs: 10, IgnoreShortPlays: true,
+      AvailableUsers: [], IgnoredUserIds: [],
+    } }
+  })
+  await page.getByRole('button', { name: '统计设置' }).click()
+  await page.getByRole('switch', { name: '启用播放统计采集' }).click()
+  const save = page.getByRole('button', { name: '保存设置' })
+  const days = page.getByLabel('历史记录保留天数')
+  for (const raw of ['', '1.2', 'invalid', '3651']) {
+    await days.fill(raw)
+    await days.blur()
+    assert.equal(await days.inputValue(), raw)
+    assert.equal(await days.getAttribute('aria-invalid'), 'true')
+    assert.equal(await save.isDisabled(), true)
+  }
+  await days.fill('0')
+  assert.equal(await save.isEnabled(), true)
+})
+
+test('Wave 2 idle verification reconciles an unknown restore without repeating the POST', async t => {
+  let posts = 0
+  let checks = 0
+  const page = await openPage(t, '/web/settings', key => {
+    if (key === 'POST /Linlang/Backups/test.gz/Restore') {
+      posts++
+      return { status: 503, body: 'gateway offline' }
+    }
+    if (key === 'GET /Linlang/Backups') {
+      const Status = { Running: false, Operation: null, Message: posts ? 'check ' + ++checks : 'ready' }
+      return { json: { Status, Backups: [{ Name: 'test.gz', Size: 10 }] } }
+    }
+    return settingsRequest(key, posts ? 'fresh baseline' : 'initial')
+  }, undefined, true)
+  await page.locator('input[value="initial"]').fill('preserve this')
+  await page.getByRole('button', { name: '备份与恢复' }).click()
+  await page.getByRole('button', { name: '恢复', exact: true }).click()
+  await page.getByRole('button', { name: '开始恢复' }).click()
+  for (let check = 1; check <= 5; check++) {
+    await page.getByText('check ' + check, { exact: true }).waitFor()
+    if (check < 5) await page.clock.fastForward(1500)
+  }
+  await page.getByRole('button', { name: '常规', exact: true }).click()
+  const save = page.getByRole('button', { name: '保存更改' })
+  assert.equal(await save.isDisabled(), true)
+  await page.getByRole('button', { name: '核对并刷新配置' }).click()
+  await page.getByText(/结果仍未确认/).waitFor()
+  assert.equal(await save.isEnabled(), true)
+  assert.equal(await page.locator('input[value="preserve this"]').count(), 1)
+  assert.equal(posts, 1)
+  assert.equal(checks, 6)
+})
+
+test('Wave 2 a failed batch consumes force consent before another run in the same dialog', async t => {
+  const requests = []
+  const page = await openPage(t, '/web/libraries', (key, url, req) => {
+    if (key === 'GET /Linlang/CoverGenerator/Config') return { json: coverConfig() }
+    if (key === 'POST /Linlang/CoverGenerator/GenerateBatch') {
+      requests.push(req.postDataJSON())
+      return { status: 502, json: { message: 'gateway failure ' + requests.length } }
+    }
+    return libraryRequest(key)
+  })
+  await page.getByRole('button', { name: '批量生成封面' }).click()
+  const dialog = page.getByRole('dialog')
+  const force = dialog.getByRole('checkbox', { name: /本次强制覆盖手动封面/ })
+  await force.check()
+  for (const run of [1, 2]) {
+    await dialog.getByRole('button', { name: /一键批量生成封面/ }).click()
+    await dialog.getByText('gateway failure ' + run).waitFor()
+    assert.equal(await force.isChecked(), false)
+  }
+  assert.deepEqual(requests.map(request => request.Force), [true, false])
+})
+
+test('Wave 2 unsaved scrobble options and active authorization are mutually exclusive', async t => {
+  const page = await openPage(t, '/web/trakt', key => {
+    if (key === 'GET /Linlang/Scrobble/trakt/Status') return { json: {
+      Provider: 'trakt', Configured: true, Connected: true, RemoteUsername: 'original', SyncFavorites: false,
+      AvailableLibraries: [{ Id: '1', Name: 'movies' }], ExcludedLibraryIds: [],
+    } }
+    if (key === 'GET /Linlang/Scrobble/trakt/Logs') return { json: [] }
+    if (key === 'POST /Linlang/Scrobble/trakt/DeviceCode') {
+      return { json: { UserCode: 'NEWCODE', ActivateUrl: 'https://trakt.tv/activate', ExpiresIn: 90, Interval: 30 } }
+    }
+  })
+  const authorize = page.getByRole('button', { name: '重新授权' })
+  const disconnect = page.getByRole('button', { name: '断开连接' })
+  const favorite = page.getByRole('switch', { name: '收藏状态同步' })
+  await favorite.click()
+  assert.equal(await authorize.isDisabled(), true)
+  assert.equal(await disconnect.isDisabled(), true)
+  await page.getByRole('button', { name: '放弃更改' }).click()
+  await authorize.click()
+  await page.getByText('NEWCODE', { exact: true }).waitFor()
+  assert.equal(await favorite.isDisabled(), true)
+  assert.equal(await page.getByRole('button', { name: 'movies' }).isDisabled(), true)
+  assert.equal(await disconnect.isDisabled(), true)
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+  assert.equal(await favorite.isEnabled(), true)
 })

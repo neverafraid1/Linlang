@@ -35,6 +35,14 @@ export function defaultTrigger(type: ScheduleTriggerType = 'IntervalTrigger'): D
   }
 }
 
+export function changeTriggerType(trigger: DraftScheduleTrigger, type: ScheduleTriggerType): DraftScheduleTrigger {
+  return trigger.Type === type ? trigger : withPreservedMaxRuntime(trigger, defaultTrigger(type))
+}
+
+export function runtimeLimitLabel(ticks: number): string {
+  return `${ticks / TICKS_PER_SECOND} 秒`
+}
+
 export function timeOfDayValue(ticks?: number): string {
   const seconds = Math.round((ticks ?? 0) / TICKS_PER_SECOND)
   if (!Number.isFinite(seconds) || seconds < 0 || seconds >= 24 * 60 * 60) return '00:00:00'

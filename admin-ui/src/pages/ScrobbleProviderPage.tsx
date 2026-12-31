@@ -1,6 +1,6 @@
-import { activationUrl } from '../lib/urls'
-import { retryDelay, transient } from '../lib/httpError'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { reconcileScrobbleOptions, scrobbleGuards, type ScrobbleEditor } from './scrobbleLogic'
+import { useScrobbleDeviceFlow } from './useScrobbleDeviceFlow'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Check,
   CheckCircle2,
@@ -17,13 +17,11 @@ import {
 } from 'lucide-react'
 import {
   api,
-  type ScrobbleDeviceCodeStart,
   type ScrobbleLogEntry,
   type ScrobbleOptionsPayload,
   type ScrobbleProviderId,
   type ScrobbleStatus,
 } from '../api'
-import { copyText } from '../clipboard'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import {
@@ -79,304 +77,123 @@ type BooleanOption = {
   [K in keyof ScrobbleOptionsPayload]: ScrobbleOptionsPayload[K] extends boolean ? K : never
 }[keyof ScrobbleOptionsPayload]
 
-function optionsFromStatus(status: ScrobbleStatus): ScrobbleOptionsPayload {
-  return {
-    Enabled: status.Enabled,
-    ScrobbleEnabled: status.ScrobbleEnabled,
-    SyncManualPlaystate: status.SyncManualPlaystate,
-    SyncFavorites: status.SyncFavorites,
-    SyncCollection: status.SupportsCollection ? status.SyncCollection : false,
-    ImportWatchedEnabled: status.ImportWatchedEnabled,
-    ImportPlaybackProgress: status.ImportPlaybackProgress,
-    SkipUnwatchedImport: status.SkipUnwatchedImport,
-    ExcludedLibraryIds: [...status.ExcludedLibraryIds],
-  }
-}
-
 export default function ScrobbleProviderPage({ provider }: Props) {
   const meta = PROVIDER_META[provider]
   const feedback = useFeedback()
 
-  const [status, setStatus] = useState<ScrobbleStatus | null>(null)
+  const [editor, setEditor] = useState<ScrobbleEditor | null>(null)
+  const status = editor?.status
+  const form = editor?.form
   const [logs, setLogs] = useState<ScrobbleLogEntry[]>([])
-  const [form, setForm] = useState<ScrobbleOptionsPayload | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-
-  const [deviceFlow, setDeviceFlow] = useState<ScrobbleDeviceCodeStart | null>(null)
-  const [deviceExpiresAt, setDeviceExpiresAt] = useState<number>(0)
-  const [remainingSecs, setRemainingSecs] = useState<number>(0)
-  const [startingAuth, setStartingAuth] = useState(false)
-  const [copiedCode, setCopiedCode] = useState(false)
-
+  const [logError, setLogError] = useState('')
   const [saving, setSaving] = useState(false)
   const [syncingImport, setSyncingImport] = useState(false)
   const [syncingExport, setSyncingExport] = useState(false)
   const [disconnecting, setDisconnecting] = useState(false)
   const [refreshingLogs, setRefreshingLogs] = useState(false)
 
-  const scopeSeqRef = useRef(0)
-  const reqSeqRef = useRef(0)
-  const authSeqRef = useRef(0)
-  const pollTimerRef = useRef<number | null>(null)
-  const pollActiveRef = useRef(false)
-  const [pollState, setPollState] = useState<'polling' | 'paused' | 'expired' | 'ended'>('ended')
-  const [pollDelay, setPollDelay] = useState(0)
-  const resumePolling = useRef<() => void>(() => {})
-  const activate = deviceFlow && activationUrl(provider, deviceFlow.ActivateUrl, deviceFlow.UserCode)
+  const mounted = useRef(false)
+  const statusRequest = useRef<Promise<ScrobbleStatus> | null>(null)
+  const logsRequest = useRef<Promise<ScrobbleLogEntry[]> | null>(null)
 
-  const stopPolling = useCallback(() => {
-    pollActiveRef.current = false
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current)
-      pollTimerRef.current = null
-    }
-  }, [])
-
-  const loadData = useCallback(
-    async (expectedScopeSeq?: number) => {
-      const activeScope = expectedScopeSeq ?? scopeSeqRef.current
-      const seq = ++reqSeqRef.current
-      setLoading(true)
-      setError('')
-      try {
-        const [statusData, logsData] = await Promise.all([
-          api.getScrobbleStatus(provider),
-          api.getScrobbleLogs(provider),
-        ])
-        if (scopeSeqRef.current !== activeScope || seq !== reqSeqRef.current) return
-        setStatus(statusData)
-        setForm(optionsFromStatus(statusData))
-        setLogs(logsData)
-      } catch (err) {
-        if (scopeSeqRef.current !== activeScope || seq !== reqSeqRef.current) return
-        setError(err instanceof Error ? err.message : '加载同步状态失败')
-      } finally {
-        if (scopeSeqRef.current === activeScope && seq === reqSeqRef.current) {
-          setLoading(false)
-        }
-      }
-    },
-    [provider],
-  )
-
-  useEffect(() => {
-    const scopeSeq = ++scopeSeqRef.current
-    authSeqRef.current += 1
-    stopPolling()
-    setDeviceFlow(null)
-    setDeviceExpiresAt(0)
-    setRemainingSecs(0)
-    setCopiedCode(false)
-    setStartingAuth(false)
-    setSaving(false)
-    setSyncingImport(false)
-    setSyncingExport(false)
-    setDisconnecting(false)
-    setRefreshingLogs(false)
-    setStatus(null)
-    setForm(null)
-    setLogs([])
-    void loadData(scopeSeq)
-    return () => {
-      scopeSeqRef.current += 1
-      authSeqRef.current += 1
-      stopPolling()
-    }
-  }, [provider, loadData, stopPolling])
-
-  useEffect(() => {
-    if (!deviceFlow || deviceExpiresAt <= 0 || pollState === 'expired' || pollState === 'ended') return
-    const tick = () => {
-      const secs = Math.max(0, Math.ceil((deviceExpiresAt - Date.now()) / 1000))
-      setRemainingSecs(secs)
-      if (secs <= 0) {
-        window.clearInterval(id)
-        stopPolling()
-        setPollState('expired')
-      }
-    }
-    const id = window.setInterval(tick, 1000)
-    tick()
-    return () => window.clearInterval(id)
-  }, [deviceFlow, deviceExpiresAt, pollState, stopPolling])
-
-  const isDirty = useMemo(() => {
-    if (!status || !form) return false
-    const baseline = optionsFromStatus(status)
-    return JSON.stringify(baseline) !== JSON.stringify(form)
-  }, [status, form])
-
-  const optionsBusy = saving || syncingImport || syncingExport || loading
-  const syncDisabled = optionsBusy || isDirty || !status?.Configured
-
-  async function handleStartConnect() {
-    if (!status?.Configured) return
-    const initialBinding = status
-    stopPolling()
-    setDeviceFlow(null)
-    setStartingAuth(true)
-    setError('')
-    const scopeSeq = scopeSeqRef.current
-    const authSeq = ++authSeqRef.current
-    const boundProvider = provider
+  const refreshLogsOnly = useCallback(async () => {
+    const request = api.getScrobbleLogs(provider)
+    logsRequest.current = request
+    setRefreshingLogs(true)
+    setLogError('')
     try {
-      const started = await api.startScrobbleDeviceCode(boundProvider)
-      if (scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
-      if (!Number.isFinite(started.ExpiresIn) || started.ExpiresIn <= 0) throw new Error('设备码有效期无效')
-      setDeviceFlow(started)
-      const expires = Date.now() + started.ExpiresIn * 1000
-      setDeviceExpiresAt(expires)
-      setRemainingSecs(started.ExpiresIn)
-      setCopiedCode(false)
-
-      let failures = 0
-      let interval = Math.max(started.Interval || 5, 2)
-      const current = () => scopeSeq === scopeSeqRef.current && authSeq === authSeqRef.current
-      const schedule = (delay: number, reconcile = false) => {
-        if (!current()) return
-        if (Date.now() >= expires) {
-          stopPolling()
-          setRemainingSecs(0)
-          setPollState('expired')
-          return
-        }
-        pollActiveRef.current = true
-        setPollState('polling')
-        setPollDelay(delay)
-        pollTimerRef.current = window.setTimeout(async () => {
-          if (!current() || !pollActiveRef.current || Date.now() >= expires) return
-          setPollDelay(0)
-          try {
-            // A lost response may have already consumed the one-time device code.
-            if (reconcile) {
-              const latest = await api.getScrobbleStatus(boundProvider)
-              if (!current() || !pollActiveRef.current) return
-              // LastSyncAt also changes during normal sync. A reauthorization
-              // of the same account needs the device poll's explicit success.
-              const changedAccount = initialBinding.RemoteUsername && latest.RemoteUsername
-                && initialBinding.RemoteUsername !== latest.RemoteUsername
-              if (latest.Connected && (!initialBinding.Connected || changedAccount)) {
-                stopPolling()
-                setDeviceFlow(null)
-                await loadData(scopeSeq)
-                return
-              }
-              if (!latest.Configured) throw new Error('服务端未配置授权凭据')
-              if (Date.now() >= expires) return
-            }
-            const res = await api.pollScrobbleDeviceCode(boundProvider)
-            if (!current()) return
-            if (res.Status === 'authorized') {
-              stopPolling()
-              setDeviceFlow(null)
-              feedback.toast.success(`已成功连接 ${meta.title}${res.RemoteUsername ? '（' + res.RemoteUsername + '）' : ''}`)
-              await loadData(scopeSeq)
-              return
-            }
-            if (!pollActiveRef.current) return
-            if (res.Status === 'pending') {
-              failures = 0
-              interval = Math.max(res.Interval || interval, 2)
-              schedule(interval)
-              return
-            }
-            stopPolling()
-            setPollState('ended')
-            setDeviceFlow(null)
-            feedback.toast.error(res.Error || '设备码授权未完成，请重试')
-          } catch (err) {
-            if (!current() || !pollActiveRef.current) return
-            if (transient(err) && ++failures < 4) {
-              schedule(Math.max(interval, Math.ceil(retryDelay(failures, err) / 1000)), true)
-              return
-            }
-            stopPolling()
-            setPollState('paused')
-            feedback.toast.exception(err, '轮询授权状态失败')
-          }
-        }, Math.min(delay * 1000, expires - Date.now(), 2_147_483_647))
-      }
-      resumePolling.current = () => {
-        failures = 0
-        schedule(0, true)
-      }
-      schedule(interval)
+      const data = await request
+      if (logsRequest.current === request) setLogs(data)
     } catch (err) {
-      if (scopeSeq !== scopeSeqRef.current || authSeq !== authSeqRef.current) return
-      feedback.toast.exception(err, '发起设备码授权失败')
+      if (logsRequest.current === request) setLogError(err instanceof Error ? err.message : '加载同步日志失败')
     } finally {
-      if (scopeSeq === scopeSeqRef.current && authSeq === authSeqRef.current) {
-        setStartingAuth(false)
-      }
+      if (logsRequest.current === request) setRefreshingLogs(false)
     }
-  }
+  }, [provider])
 
-  function handleCancelConnect() {
-    authSeqRef.current += 1
-    stopPolling()
-    setDeviceFlow(null)
-    setDeviceExpiresAt(0)
-    setRemainingSecs(0)
-    setStartingAuth(false)
-  }
-
-  async function handleCopyCode() {
-    if (!deviceFlow) return
+  const loadData = useCallback(async (reset = false) => {
+    const request = api.getScrobbleStatus(provider)
+    statusRequest.current = request
+    setLoading(true)
+    setError('')
+    void refreshLogsOnly()
     try {
-      await copyText(deviceFlow.UserCode)
-      setCopiedCode(true)
-      window.setTimeout(() => setCopiedCode(false), 1800)
-    } catch {
-      feedback.toast.error('复制失败，请手动选中配对码复制')
+      const latest = await request
+      if (statusRequest.current !== request) return
+      if (latest.Provider !== provider) throw new Error('同步服务与请求不匹配')
+      setEditor(current => reconcileScrobbleOptions(current, latest, reset))
+    } catch (err) {
+      if (statusRequest.current === request) setError(err instanceof Error ? err.message : '加载同步状态失败')
+    } finally {
+      if (statusRequest.current === request) setLoading(false)
     }
+  }, [provider, refreshLogsOnly])
+
+  useEffect(() => {
+    mounted.current = true
+    void loadData()
+    return () => {
+      mounted.current = false
+      statusRequest.current = null
+      logsRequest.current = null
+    }
+  }, [loadData])
+
+  const device = useScrobbleDeviceFlow(provider, meta.title, loadData)
+  const { deviceFlow, activate, startingAuth, remainingSecs, pollState, pollDelay, copiedCode, handleCopyCode } = device
+  const busy = saving || syncingImport || syncingExport || loading || disconnecting || device.busy
+  const { isDirty, optionsBusy, conflict, canAuthorize, canDisconnect, syncDisabled } =
+    scrobbleGuards(editor, saving || syncingImport || syncingExport || loading || !!error, disconnecting || device.busy)
+
+  function setForm(next: ScrobbleOptionsPayload) {
+    if (!optionsBusy) setEditor(current => current && { ...current, form: next })
+  }
+
+  function handleStartConnect() {
+    if (canAuthorize && status) void device.start(status)
   }
 
   async function handleDisconnect() {
-    const scopeSeq = scopeSeqRef.current
-    const boundProvider = provider
-    const ok = await feedback.confirm({
-      title: `断开 ${meta.title} 连接`,
-      description: `断开后将撤销授权并停止你的 ${meta.title} 观影同步（不会删除本地已有观看记录）。`,
-      confirmLabel: '确认断开',
-      danger: true,
-    })
-    if (!ok || scopeSeq !== scopeSeqRef.current) return
+    if (!canDisconnect) return
     setDisconnecting(true)
     try {
-      await api.disconnectScrobble(boundProvider)
-      if (scopeSeq !== scopeSeqRef.current) return
-      authSeqRef.current += 1
-      stopPolling()
-      setDeviceFlow(null)
+      const ok = await feedback.confirm({
+        title: `断开 ${meta.title} 连接`,
+        description: `断开后将撤销授权并停止你的 ${meta.title} 观影同步（不会删除本地已有观看记录）。`,
+        confirmLabel: '确认断开',
+        danger: true,
+      })
+      if (!ok || !mounted.current) return
+      device.cancel()
+      await api.disconnectScrobble(provider)
+      if (!mounted.current) return
       feedback.toast.success(`已断开 ${meta.title} 连接`)
-      await loadData(scopeSeq)
+      await loadData()
     } catch (err) {
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
       feedback.toast.exception(err, '断开连接失败')
+      await loadData()
     } finally {
-      if (scopeSeq === scopeSeqRef.current) {
-        setDisconnecting(false)
-      }
+      if (mounted.current) setDisconnecting(false)
     }
   }
 
   async function handleSaveOptions() {
     if (!form || optionsBusy || !isDirty) return
-    const scopeSeq = scopeSeqRef.current
-    const boundProvider = provider
     const payload = { ...form, ExcludedLibraryIds: [...form.ExcludedLibraryIds] }
     setSaving(true)
     try {
-      await api.updateScrobbleOptions(boundProvider, payload)
-      if (scopeSeq !== scopeSeqRef.current) return
+      await api.updateScrobbleOptions(provider, payload)
+      if (!mounted.current) return
       feedback.toast.success('同步选项已保存')
-      await loadData(scopeSeq)
+      await loadData(true)
     } catch (err) {
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
       feedback.toast.exception(err, '保存选项失败')
     } finally {
-      if (scopeSeq === scopeSeqRef.current) {
+      if (mounted.current) {
         setSaving(false)
       }
     }
@@ -389,19 +206,18 @@ export default function ScrobbleProviderPage({ provider }: Props) {
     fallback: string,
   ) {
     if (syncDisabled) return
-    const scopeSeq = scopeSeqRef.current
     setSyncing(true)
     try {
       const report = await sync()
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
       feedback.toast.success(successMessage(report))
-      await loadData(scopeSeq)
+      await loadData()
     } catch (err) {
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
       feedback.toast.exception(err, fallback)
-      await refreshLogsOnly(scopeSeq)
+      await refreshLogsOnly()
     } finally {
-      if (scopeSeq === scopeSeqRef.current) setSyncing(false)
+      if (mounted.current) setSyncing(false)
     }
   }
 
@@ -431,28 +247,16 @@ export default function ScrobbleProviderPage({ provider }: Props) {
     }, '推送到云端失败')
   }
 
-  async function refreshLogsOnly(expectedScopeSeq?: number) {
-    const scopeSeq = expectedScopeSeq ?? scopeSeqRef.current
-    setRefreshingLogs(true)
-    try {
-      const logsData = await api.getScrobbleLogs(provider)
-      if (scopeSeq === scopeSeqRef.current) setLogs(logsData)
-    } catch {
-      // ignore transient log refresh error
-    } finally {
-      if (scopeSeq === scopeSeqRef.current) setRefreshingLogs(false)
-    }
-  }
-
   async function handleClearLogs() {
-    const scopeSeq = scopeSeqRef.current
     try {
       await api.clearScrobbleLogs(provider)
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
+      logsRequest.current = null
+      setRefreshingLogs(false)
       setLogs([])
       feedback.toast.success('操作日志已清空')
     } catch (err) {
-      if (scopeSeq !== scopeSeqRef.current) return
+      if (!mounted.current) return
       feedback.toast.exception(err, '清空日志失败')
     }
   }
@@ -492,7 +296,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
           title={meta.title}
           className="mb-1.5"
           actions={
-            <RefreshButton onClick={() => void loadData()} spinning={loading} disabled={optionsBusy || isDirty} />
+            <RefreshButton onClick={() => void loadData()} spinning={loading} disabled={busy} />
           }
         />
         <p className="text-sm text-ink-muted">{meta.subtitle}</p>
@@ -529,6 +333,21 @@ export default function ScrobbleProviderPage({ provider }: Props) {
           </div>
         )}
 
+        {status && (isDirty || conflict) && (
+          <div role="status" className="mb-3 flex flex-wrap items-center gap-2 text-sm text-ink-muted">
+            {conflict
+              ? '服务器绑定或同步选项已变化。已保留本地草稿，请核对并放弃旧草稿后再继续。'
+              : '请先保存或放弃同步选项更改，再重新授权、断开连接或手动同步。'}
+            <Button size="sm" variant="ghost" disabled={busy}
+              onClick={() => setEditor(reconcileScrobbleOptions(editor, status, true))}>
+              放弃更改
+            </Button>
+          </div>
+        )}
+        {device.busy && status?.Connected && (
+          <p role="status" className="mb-3 text-sm text-ink-muted">正在授权，请完成或取消后再修改同步选项。</p>
+        )}
+
         {status?.Connected ? (
           <div className="space-y-4">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -552,14 +371,6 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               </div>
             </div>
 
-            {isDirty && (
-              <div className="flex items-center gap-2 text-sm text-ink-muted">
-                请先保存或放弃同步选项更改，再手动同步。
-                <Button size="sm" variant="ghost" disabled={optionsBusy} onClick={() => setForm(optionsFromStatus(status))}>
-                  放弃更改
-                </Button>
-              </div>
-            )}
             <div className="flex flex-wrap items-center gap-2.5 pt-1">
               <Button
                 variant="primary"
@@ -592,8 +403,8 @@ export default function ScrobbleProviderPage({ provider }: Props) {
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void handleStartConnect()}
-                disabled={startingAuth || !status.Configured}
+                onClick={handleStartConnect}
+                disabled={!canAuthorize}
               >
                 <Link2 className="h-3.5 w-3.5" />
                 重新授权
@@ -602,7 +413,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 variant="danger"
                 size="sm"
                 onClick={() => void handleDisconnect()}
-                disabled={disconnecting}
+                disabled={!canDisconnect}
               >
                 <Unlink className="h-3.5 w-3.5" />
                 {disconnecting ? '断开中...' : '断开连接'}
@@ -616,8 +427,8 @@ export default function ScrobbleProviderPage({ provider }: Props) {
             </p>
             <Button
               variant="primary"
-              onClick={() => void handleStartConnect()}
-              disabled={startingAuth || !status?.Configured}
+              onClick={handleStartConnect}
+              disabled={!canAuthorize}
             >
               <Link2 className="h-4 w-4" />
               {startingAuth ? '正在获取配对码...' : meta.buttonLabel}
@@ -668,15 +479,15 @@ export default function ScrobbleProviderPage({ provider }: Props) {
                 <ExternalLink className="h-4 w-4" />
               </a>}
 
-              <Button variant="secondary" size="sm" onClick={handleCancelConnect}>
+              <Button variant="secondary" size="sm" disabled={device.checking} onClick={device.cancel}>
                 取消
               </Button>
             </div>
 
             <p className="mt-3 text-[11px] text-ink-faint">
               {pollState === 'polling' && (pollDelay ? `自动检测中，本轮等待 ${pollDelay} 秒` : '正在核对授权状态…')}
-              {pollState === 'paused' && <>自动检测已暂停 <Button size="sm" onClick={() => resumePolling.current()}>重试</Button></>}
-              {pollState === 'expired' && <>配对码已过期 <Button size="sm" onClick={() => void handleStartConnect()}>重新获取</Button></>}
+              {pollState === 'paused' && <>自动检测已暂停 <Button size="sm" onClick={device.resume}>重试</Button></>}
+              {pollState === 'expired' && <>配对码已过期 <Button size="sm" disabled={!canAuthorize} onClick={handleStartConnect}>重新获取</Button></>}
             </p>
           </div>
         )}
@@ -783,6 +594,7 @@ export default function ScrobbleProviderPage({ provider }: Props) {
         <p className="mb-3 text-xs text-ink-muted">
           内存中保留当前用户在该平台最近 50 条操作记录（已脱敏）。
         </p>
+        {logError && <AlertBanner tone="error">{logError}</AlertBanner>}
         {logs.length === 0 ? (
           <EmptyState
             icon={<History className="h-6 w-6" />}

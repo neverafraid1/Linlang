@@ -23,7 +23,6 @@ import {
   createCoverDraft,
   formatTargetBadge,
   getTemplateMeta,
-  resolveCoverPreviewDebounceMs,
   validateHexColor,
   type CoverAspectRatio,
   type CoverDraft,
@@ -42,6 +41,7 @@ import ColorControls from './ColorControls'
 import FontControls from './FontControls'
 import TemplateSelectorGrid from './TemplateSelectorGrid'
 import SelectionModeChoice from './SelectionModeChoice'
+import { useCoverPreview } from './useCoverPreview'
 import { useCoverFonts } from './useCoverFonts'
 
 export interface CoverGeneratorModalProps {
@@ -78,45 +78,17 @@ export default function CoverGeneratorModal({
   const [draft, setDraft] = useState<CoverDraft | null>(null)
 
   const [randomSeed, setRandomSeed] = useState(1)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
-  const [previewing, setPreviewing] = useState(false)
-  const [previewError, setPreviewError] = useState('')
+  const { previewUrl, previewing, previewError, handleRetryPreview } = useCoverPreview(apiAdapter, draft, randomSeed)
 
   const [saving, setSaving] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [actionError, setActionError] = useState('')
 
   const mountedRef = useRef(true)
-  const previewSeqRef = useRef(0)
-  const previewAbortRef = useRef<AbortController | null>(null)
-  const previewUrlRef = useRef<string | null>(null)
-  const lastDispatchedRef = useRef<{ draft: CoverDraft; seed: number } | null>(null)
-  const prevObservedRef = useRef<{ draft: CoverDraft; seed: number } | null>(null)
-  const debounceTimerRef = useRef<number | null>(null)
-
-  const replacePreviewUrl = useCallback((nextUrl: string | null) => {
-    if (previewUrlRef.current) {
-      URL.revokeObjectURL(previewUrlRef.current)
-    }
-    previewUrlRef.current = nextUrl
-    setPreviewUrl(nextUrl)
-  }, [])
 
   useEffect(() => {
     mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current)
-        debounceTimerRef.current = null
-      }
-      previewAbortRef.current?.abort()
-      previewAbortRef.current = null
-      if (previewUrlRef.current) {
-        URL.revokeObjectURL(previewUrlRef.current)
-        previewUrlRef.current = null
-      }
-    }
+    return () => { mountedRef.current = false }
   }, [])
 
   const target = useMemo(
@@ -152,84 +124,6 @@ export default function CoverGeneratorModal({
     void loadConfig()
   }, [loadConfig])
 
-  const runPreview = useCallback(
-    async (nextDraft: CoverDraft, seed: number) => {
-      if (nextDraft.colorMode === 'custom') {
-        const checked = validateHexColor(nextDraft.bgColor)
-        if (!checked.ok) {
-          return
-        }
-      }
-
-      previewAbortRef.current?.abort()
-      const controller = new AbortController()
-      previewAbortRef.current = controller
-      const seq = ++previewSeqRef.current
-      setPreviewing(true)
-      setPreviewError('')
-      try {
-        const payload = buildPreviewPayload(nextDraft, seed)
-        const blob = await apiAdapter.previewCover(payload, controller.signal)
-        if (!mountedRef.current || seq !== previewSeqRef.current) {
-          return
-        }
-        const nextUrl = URL.createObjectURL(blob)
-        replacePreviewUrl(nextUrl)
-      } catch (err) {
-        if (!mountedRef.current || seq !== previewSeqRef.current || controller.signal.aborted) {
-          return
-        }
-        setPreviewError(err instanceof Error ? err.message : '渲染封面预览失败')
-      } finally {
-        if (mountedRef.current && seq === previewSeqRef.current) {
-          setPreviewing(false)
-        }
-      }
-    },
-    [apiAdapter, replacePreviewUrl],
-  )
-
-  useEffect(() => {
-    if (!draft) return
-    const next = { draft, seed: randomSeed }
-    const delayMs = resolveCoverPreviewDebounceMs(
-      lastDispatchedRef.current,
-      prevObservedRef.current,
-      next,
-    )
-    prevObservedRef.current = next
-
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current)
-      debounceTimerRef.current = null
-    }
-
-    if (delayMs === null) {
-      return
-    }
-
-    previewAbortRef.current?.abort()
-
-    if (delayMs === 0) {
-      lastDispatchedRef.current = next
-      void runPreview(draft, randomSeed)
-      return
-    }
-
-    debounceTimerRef.current = window.setTimeout(() => {
-      debounceTimerRef.current = null
-      lastDispatchedRef.current = next
-      void runPreview(draft, randomSeed)
-    }, delayMs)
-
-    return () => {
-      if (debounceTimerRef.current !== null) {
-        window.clearTimeout(debounceTimerRef.current)
-        debounceTimerRef.current = null
-      }
-    }
-  }, [draft, randomSeed, runPreview])
-
   function updateDraft(patch: Partial<CoverDraft>) {
     setActionError('')
     setDraft(current => (current ? { ...current, ...patch } : current))
@@ -240,16 +134,6 @@ export default function CoverGeneratorModal({
     setActionError('')
     setRandomSeed(current => current + 1)
     setDraft(current => (current ? { ...current, selectionMode: 'random' } : current))
-  }
-
-  function handleRetryPreview() {
-    if (!draft) return
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current)
-      debounceTimerRef.current = null
-    }
-    lastDispatchedRef.current = { draft, seed: randomSeed }
-    void runPreview(draft, randomSeed)
   }
 
   const fontActions = useCoverFonts({

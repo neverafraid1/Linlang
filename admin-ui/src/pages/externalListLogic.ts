@@ -8,7 +8,7 @@ import type {
 } from '../api'
 import {
   normalizeVirtualCollectionType,
-  parseIdTokens,
+  validatePinnedIds,
   parseItemLimit,
   type VirtualCollectionType,
 } from './virtualLibraryLogic.js'
@@ -558,6 +558,9 @@ export function validateExternalListDraft(
     return { ok: false, error: '自动刷新周期须为非负整数小时' }
   }
 
+  const pins = validatePinnedIds(draft.pinnedItemIdsText)
+  if (!pins.ids) return { ok: false, error: pins.error }
+
   const seenSourceIds = new Set<string>()
   const sourceLibraryIds: string[] = []
   for (const id of draft.sourceLibraryIds) {
@@ -582,7 +585,7 @@ export function validateExternalListDraft(
     CollectionType: normalizeVirtualCollectionType(draft.collectionType),
     SourceScope: draft.sourceScope,
     SourceLibraryIds: draft.sourceScope === 'all_visible' ? [] : sourceLibraryIds,
-    PinnedItemIds: parseIdTokens(draft.pinnedItemIdsText),
+    PinnedItemIds: pins.ids,
     MaxItems: maxItems,
     AutoRefreshHours: draft.autoRefreshHours,
     Enabled: Boolean(draft.enabled),

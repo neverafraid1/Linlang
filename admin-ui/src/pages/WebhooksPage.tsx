@@ -1,4 +1,9 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { StringListInput } from '../components/StringListInput'
+import {
+  buildNotificationPayload, compactUserId, emptyEditor, fromNotificationInfo, toggleWebhookUser,
+  webhookScope, type EditorFormState,
+} from './webhookLogic'
 import { usePendingIds } from '../lib/usePendingIds'
 import {
   CheckCircle2,
@@ -92,119 +97,6 @@ const PLAYBACK_EVENTS = [
   'playback.stop',
 ]
 
-interface EditorFormState {
-  id?: string
-  friendlyName: string
-  url: string
-  enabled: boolean
-  enableMultipart: boolean
-  groupItems: boolean
-  eventIds: string[]
-  userIds: string[]
-  deviceIds: string[]
-  libraryIds: string[]
-  userId?: string
-  isSelfNotification: boolean
-  headersText: string
-  clearCustomHeaders: boolean
-  existingHeaderNames: string[]
-}
-
-function emptyEditor(): EditorFormState {
-  return {
-    friendlyName: '',
-    url: '',
-    enabled: true,
-    enableMultipart: true,
-    groupItems: true,
-    eventIds: ['library.new', 'playback.start', 'playback.stop'],
-    userIds: [],
-    deviceIds: [],
-    libraryIds: [],
-    isSelfNotification: false,
-    headersText: '',
-    clearCustomHeaders: false,
-    existingHeaderNames: [],
-  }
-}
-
-function fromNotificationInfo(entry: UserNotificationInfo): EditorFormState {
-  const mp = (entry.Options?.EnableMultipartFormData ?? 'true').toLowerCase() !== 'false'
-  return {
-    id: entry.Id,
-    friendlyName: entry.FriendlyName || '',
-    url: entry.Options?.Url || '',
-    enabled: entry.Enabled,
-    enableMultipart: mp,
-    groupItems: entry.GroupItems,
-    eventIds: [...(entry.EventIds || [])],
-    userIds: [...(entry.UserIds || [])],
-    deviceIds: [...(entry.DeviceIds || [])],
-    libraryIds: [...(entry.LibraryIds || [])],
-    userId: entry.UserId,
-    isSelfNotification: entry.IsSelfNotification ?? false,
-    headersText: '',
-    clearCustomHeaders: false,
-    existingHeaderNames: [...(entry.CustomHeaderNames || [])],
-  }
-}
-
-function parseHeadersText(text: string): { headers?: Record<string, string>; error?: string } {
-  const lines = text
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line.length > 0)
-  if (lines.length === 0) return {}
-  const headers: Record<string, string> = {}
-  for (const line of lines) {
-    const idx = line.indexOf(':')
-    if (idx <= 0) {
-      return { error: `请求头格式错误（应为 Header-Name: value）：${line}` }
-    }
-    const key = line.slice(0, idx).trim()
-    const val = line.slice(idx + 1).trim()
-    if (!key) {
-      return { error: `请求头名称不能为空：${line}` }
-    }
-    headers[key] = val
-  }
-  return { headers }
-}
-
-function buildNotificationPayload(form: EditorFormState): { payload?: UserNotificationInfo; error?: string } {
-  const url = form.url.trim()
-  if (!url) return { error: '请填写目标 URL' }
-  if (!/^https?:\/\//i.test(url)) {
-    return { error: '目标 URL 必须以 http:// 或 https:// 开头' }
-  }
-  const parsedHeaders = form.clearCustomHeaders ? {} : parseHeadersText(form.headersText)
-  if (parsedHeaders.error) return { error: parsedHeaders.error }
-
-  const payload: UserNotificationInfo = {
-    NotifierKey: 'webhooks',
-    FriendlyName: form.friendlyName.trim() || 'Webhook',
-    Id: form.id,
-    Enabled: form.enabled,
-    UserIds: form.userIds,
-    DeviceIds: form.deviceIds,
-    LibraryIds: form.libraryIds,
-    EventIds: form.eventIds,
-    UserId: form.userId,
-    IsSelfNotification: form.isSelfNotification,
-    GroupItems: form.groupItems,
-    Options: {
-      Url: url,
-      EnableMultipartFormData: form.enableMultipart ? 'true' : 'false',
-    },
-  }
-  if (form.clearCustomHeaders) {
-    payload.ClearCustomHeaders = true
-  } else if (parsedHeaders.headers && Object.keys(parsedHeaders.headers).length > 0) {
-    payload.CustomHeaders = parsedHeaders.headers
-  }
-  return { payload }
-}
-
 export default function WebhooksPage() {
   const { toast, confirm } = useFeedback()
   const [loading, setLoading] = useState(true)
@@ -220,8 +112,8 @@ export default function WebhooksPage() {
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
   const { pendingIds, begin, finish } = usePendingIds()
-  const loadSeqRef = useRef(0)
-  const editorGeneration = useRef(0)
+  const listRequest = useRef<Promise<unknown> | null>(null)
+  const openedForm = useRef<EditorFormState | null>(null)
   const [testingDraft, setTestingDraft] = useState(false)
 
   const [sampleOpen, setSampleOpen] = useState(false)
@@ -229,46 +121,49 @@ export default function WebhooksPage() {
   const [sampleData, setSampleData] = useState<NotificationSampleInfo | null>(null)
   const [sampleLoading, setSampleLoading] = useState(false)
 
-  const metaSeq = useRef(0)
+  const metadataRequest = useRef<Promise<unknown> | null>(null)
   const [metaError, setMetaError] = useState('')
   const [metaReady, setMetaReady] = useState(false)
   const loadMetadata = useCallback(async () => {
-    const seq = ++metaSeq.current
+    const request = Promise.all([api.getNotificationTypes(), collectAllPages(api.getUsers, 200)])
+    metadataRequest.current = request
     setMetaError('')
     setMetaReady(false)
     try {
-      const [types, userList] = await Promise.all([api.getNotificationTypes(), collectAllPages(api.getUsers, 200)])
-      if (seq !== metaSeq.current) return
+      const [types, userList] = await request
+      if (request !== metadataRequest.current) return
       setCategories(types)
       setUsers(userList)
       setMetaReady(true)
     } catch (err) {
-      if (seq === metaSeq.current) setMetaError(err instanceof Error ? err.message : '无法加载通知类型和用户')
+      if (request === metadataRequest.current) setMetaError(err instanceof Error ? err.message : '无法加载通知类型和用户')
     }
   }, [])
 
   const loadList = useCallback(async () => {
-    const seq = ++loadSeqRef.current
+    const request = Promise.all([api.getConfiguredNotifications(), api.getWebhookDeliveries()])
+    listRequest.current = request
     setError('')
     try {
-      const [configured, deliveryList] = await Promise.all([
-        api.getConfiguredNotifications(),
-        api.getWebhookDeliveries(),
-      ])
-      if (seq !== loadSeqRef.current) return
+      const [configured, deliveryList] = await request
+      if (request !== listRequest.current) return
       setEntries(configured)
       setDeliveries(deliveryList)
     } catch (err) {
-      if (seq === loadSeqRef.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
+      if (request === listRequest.current) setError(err instanceof Error ? err.message : '无法加载 Webhook 配置')
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false)
+      if (request === listRequest.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
     void loadMetadata()
     void loadList()
-    return () => { loadSeqRef.current++; metaSeq.current++ }
+    return () => {
+      listRequest.current = null
+      metadataRequest.current = null
+      openedForm.current = null
+    }
   }, [loadList, loadMetadata])
 
   const allEventIds = useMemo(
@@ -279,8 +174,7 @@ export default function WebhooksPage() {
   const userNameMap = useMemo(() => {
     const map = new Map<string, string>()
     for (const u of users) {
-      map.set(u.Id.replace(/-/g, '').toLowerCase(), u.Name)
-      map.set(u.Id.toLowerCase(), u.Name)
+      map.set(compactUserId(u.Id), u.Name)
     }
     return map
   }, [users])
@@ -293,17 +187,18 @@ export default function WebhooksPage() {
     return map
   }, [libraries])
 
+  const scope = webhookScope(form, userNameMap)
   const missingLibraryIds = form.libraryIds.filter(id => !libraryNameMap.has(id))
 
   function openEditor(entry?: UserNotificationInfo) {
-    editorGeneration.current++
-    setForm(entry ? fromNotificationInfo(entry) : emptyEditor())
+    openedForm.current = entry ? fromNotificationInfo(entry) : emptyEditor()
+    setForm(openedForm.current)
     setFormError('')
     setEditorOpen(true)
   }
 
   function closeEditor() {
-    editorGeneration.current++
+    openedForm.current = null
     setSaving(false)
     setTestingDraft(false)
     setEditorOpen(false)
@@ -327,7 +222,7 @@ export default function WebhooksPage() {
   async function handleSave(event: FormEvent) {
     event.preventDefault()
     if (saving || testingDraft || missingLibraryIds.length) return
-    const generation = editorGeneration.current
+    const editor = openedForm.current
     setFormError('')
     const built = buildNotificationPayload(form)
     if (built.error || !built.payload) {
@@ -338,14 +233,14 @@ export default function WebhooksPage() {
     setSaving(true)
     try {
       await api.saveConfiguredNotification(built.payload)
-      if (generation === editorGeneration.current) closeEditor()
+      if (editor === openedForm.current) closeEditor()
       toast.success(form.id ? 'Webhook 已更新' : 'Webhook 已添加')
       await loadList()
     } catch (err) {
-      if (generation === editorGeneration.current) setFormError(err instanceof Error ? err.message : '保存失败')
+      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : '保存失败')
     } finally {
       if (form.id) finish(form.id)
-      if (generation === editorGeneration.current) setSaving(false)
+      if (editor === openedForm.current) setSaving(false)
     }
   }
 
@@ -412,11 +307,11 @@ export default function WebhooksPage() {
       setFormError(built.error || '配置无效')
       return
     }
-    const generation = editorGeneration.current
+    const editor = openedForm.current
     setTestingDraft(true)
     try {
       const res = await api.testWebhook(built.payload)
-      if (generation !== editorGeneration.current) return
+      if (editor !== openedForm.current) return
       if (res.Ok) {
         toast.success(`测试发送成功（HTTP ${res.StatusCode ?? 200}，${res.LatencyMs}ms）`)
       } else {
@@ -425,9 +320,9 @@ export default function WebhooksPage() {
       const deliveryList = await api.getWebhookDeliveries()
       setDeliveries(deliveryList)
     } catch (err) {
-      if (generation === editorGeneration.current) setFormError(err instanceof Error ? err.message : '测试发送失败')
+      if (editor === openedForm.current) setFormError(err instanceof Error ? err.message : '测试发送失败')
     } finally {
-      if (generation === editorGeneration.current) setTestingDraft(false)
+      if (editor === openedForm.current) setTestingDraft(false)
     }
   }
 
@@ -565,9 +460,11 @@ export default function WebhooksPage() {
                       <span>订阅事件：{entry.EventIds.length} 项</span>
                       {entry.UserIds.length > 0 && (
                         <span>
-                          · 限定用户：{entry.UserIds.map(id => userNameMap.get(id.toLowerCase()) || id.slice(0, 8)).join('、')}
+                          · 限定用户：{entry.UserIds.map(id => userNameMap.get(compactUserId(id)) || id).join('、')}
                         </span>
                       )}
+                      {entry.IsSelfNotification && <span>· 仅通知所有者</span>}
+                      {entry.DeviceIds.length > 0 && <span>· 限定设备：{entry.DeviceIds.join('、')}</span>}
                       {entry.LibraryIds.length > 0 && (
                         <span>
                           · 限定媒体库：{entry.LibraryIds.map(id => libraryNameMap.get(id) || `已删除媒体库 #${id}`).join('、')}
@@ -840,11 +737,26 @@ export default function WebhooksPage() {
 
             {/* Scope Filters */}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Field label="限定用户（留空 = 全部用户）">
+              <Field
+                label={`用户范围（${scope.userSummary}）`}
+                hint={form.isSelfNotification
+                  ? '仅通知所有者已开启。下列用户限制会保留，关闭后重新生效。'
+                  : '移除最后一位用户后，将允许全部用户的事件。'}
+              >
                 <div className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-canvas/30 p-2 min-h-[42px]">
+                  {scope.missingUserIds.map(id => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-label={`移除未知用户 ${id}`}
+                      onClick={() => setForm(prev => ({ ...prev, userIds: toggleWebhookUser(prev.userIds, id) }))}
+                      className="break-all rounded-full border border-danger px-2.5 py-0.5 text-xs text-danger"
+                    >
+                      未知用户 {id} ×
+                    </button>
+                  ))}
                   {users.map(u => {
-                    const compactId = u.Id.replace(/-/g, '').toLowerCase()
-                    const selected = form.userIds.some(id => id.replace(/-/g, '').toLowerCase() === compactId)
+                    const selected = form.userIds.some(id => compactUserId(id) === compactUserId(u.Id))
                     return (
                       <button
                         key={u.Id}
@@ -852,9 +764,7 @@ export default function WebhooksPage() {
                         onClick={() =>
                           setForm(prev => ({
                             ...prev,
-                            userIds: selected
-                              ? prev.userIds.filter(id => id.replace(/-/g, '').toLowerCase() !== compactId)
-                              : [...prev.userIds, compactId],
+                            userIds: toggleWebhookUser(prev.userIds, u.Id),
                           }))
                         }
                         className={cn(
@@ -918,6 +828,22 @@ export default function WebhooksPage() {
                 </div>
               </Field>
             </div>
+
+            <SwitchRow
+              label={`仅通知所有者（${scope.owner}）`}
+              hint="开启后，涉及用户的事件只匹配所有者。关闭后按用户范围筛选，未选择用户时允许全部用户。"
+              checked={form.isSelfNotification}
+              disabled={saving || testingDraft}
+              onCheckedChange={isSelfNotification => setForm(prev => ({ ...prev, isSelfNotification }))}
+            />
+            <Field label={`设备范围（${scope.deviceSummary}）`} hint="每行一个设备 ID，移除最后一项后将允许全部设备。">
+              <StringListInput
+                label="设备 ID"
+                values={form.deviceIds}
+                disabled={saving || testingDraft}
+                onChange={deviceIds => setForm(prev => ({ ...prev, deviceIds }))}
+              />
+            </Field>
 
             {/* Write-only Custom Headers */}
             <Field

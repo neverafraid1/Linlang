@@ -10,7 +10,7 @@ import {
   normalizeVirtualOutputMode,
   parseCsvTokens,
   parseExternalIdTokens,
-  parseIdTokens,
+  parseIdTokens, parseIdTokensStrict, STRING_FILTERS, type StringFilter,
   parseOptionalFloat,
   parseOptionalInt,
   virtualCollectionTypeLabel,
@@ -307,4 +307,49 @@ test('ExternalIds normalize IMDb/TMDB/TVDB tokens, validate errors, summarize, a
   })
   assert.equal(invalidResult.config, undefined)
   assert.ok(invalidResult.error?.includes('bad-token'))
+})
+
+test('smart rules preserve punctuation and array boundaries across unrelated edits to every text filter', () => {
+  const draft = createVirtualLibraryDraft({ Config: { Studios: ['A, B Inc.', 'C'] } })
+  draft.name = 'Another title'
+  assert.deepEqual(buildVirtualLibraryConfig(draft).config?.Studios, ['A, B Inc.', 'C'])
+  for (const key of Object.keys(STRING_FILTERS) as StringFilter[]) {
+    const values = ['A, B Inc.', '甲，乙、丙']
+    const edited = createVirtualLibraryDraft({ Config: { [key]: values } })
+    edited.filters[key].push('third')
+    assert.deepEqual(buildVirtualLibraryConfig(edited).config?.[key], [...values, 'third'])
+    edited.filters[key] = Array.from({ length: 51 }, (_, index) => String(index))
+    assert.ok(buildVirtualLibraryConfig(edited).error?.includes('50'))
+    edited.filters[key] = ['abc', 'ABC']
+    assert.ok(buildVirtualLibraryConfig(edited).error)
+    edited.filters[key] = [' ']
+    assert.ok(buildVirtualLibraryConfig(edited).error)
+  }
+})
+
+test('strict pins report malformed or overflowing tokens and cap distinct IDs without rounding', () => {
+  const draft = createVirtualLibraryDraft()
+  const raw = '1 2 1 0 -3 3.4 002 bad 9223372036854775807 9223372036854775808'
+  assert.deepEqual(parseIdTokensStrict(raw), {
+    ids: ['1', '2', '9223372036854775807'], invalid: ['0', '-3', '3.4', '002', 'bad', '9223372036854775808'],
+  })
+  const ids = Array.from({ length: 100 }, (_, i) => String(i + 1))
+  for (const pinnedItemIdsText of [raw, '1, typo', 'bad', [...ids, '101'].join(',')]) {
+    const built = buildVirtualLibraryConfig({ ...draft, pinnedItemIdsText })
+    assert.ok(built.error?.includes('置顶'))
+    assert.equal(built.config, undefined)
+  }
+  const built = buildVirtualLibraryConfig({ ...draft, pinnedItemIdsText: [...ids, '1'].join(',') })
+  assert.deepEqual(built.config?.PinnedItemIds, ids)
+})
+
+test('smart rule days distinguish omitted bounds from invalid and out of range input', () => {
+  const draft = createVirtualLibraryDraft()
+  for (const addedWithinDays of ['0', '-1', '1.2', 'bad', '3651']) {
+    assert.ok(buildVirtualLibraryConfig({ ...draft, addedWithinDays }).error?.includes('3650'))
+  }
+  for (const addedWithinDays of ['', '1', '3650']) {
+    const built = buildVirtualLibraryConfig({ ...draft, addedWithinDays })
+    assert.equal(built.config?.AddedWithinDays, addedWithinDays ? Number(addedWithinDays) : null)
+  }
 })

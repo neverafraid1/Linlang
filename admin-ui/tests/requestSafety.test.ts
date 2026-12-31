@@ -211,3 +211,10 @@ test('persisted policy corruption cannot be normalized away by a draft edit', ()
     assert.equal(libraryOptionsUpdate(saved, saved, { ...draft, [key]: '' })?.[key], '')
   }
 })
+
+test('responseError recognizes the Rust error_code field', async () => {
+  const error = await responseError(Response.json({ message: 'stale', error_code: 'Conflict' }, { status: 409 }))
+  assert.equal(error.status, 409)
+  assert.equal(error.message, 'stale')
+  assert.equal(error.code, 'Conflict')
+})

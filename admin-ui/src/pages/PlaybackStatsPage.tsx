@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   BarChart3,
   Clock3,
@@ -22,6 +22,7 @@ import {
   type PlaybackStatsSettings,
   type PlaybackStatsSummary,
 } from '../api'
+import { usePaginatedQuery } from '../lib/usePaginatedQuery'
 import { useFeedback } from '../components/Feedback'
 import { Button, RefreshButton } from '../components/ui/button'
 import { NumericInput } from '../components/ui/input'
@@ -47,6 +48,7 @@ import {
   settingsDiffer,
   type CleanupMode,
   type SettingsDraft,
+  type PlaybackNumericDraft,
   type SettingsOperation,
 } from './playbackStatsLogic'
 
@@ -101,15 +103,16 @@ export default function PlaybackStatsPage() {
   const [itemType, setItemType] = useState<string>('')
   const [trendMetric, setTrendMetric] = useState<TrendMetric>('duration')
 
-  // Overview state
-  const [summary, setSummary] = useState<PlaybackStatsSummary | null>(null)
-  const [summaryLoading, setSummaryLoading] = useState(true)
-  const [summaryError, setSummaryError] = useState('')
-  const summarySeqRef = useRef(0)
+  const summaryParams = useMemo(() => ({
+    Days: days, UserId: userId, ItemType: itemType, TzOffsetMinutes: tzOffsetMinutes,
+  }), [days, userId, itemType, tzOffsetMinutes])
+  const {
+    begin: beginSummary, current: summaryPage, committed: lastSummary, loading: summaryLoading, error: summaryError,
+  } = usePaginatedQuery<PlaybackStatsSummary>(JSON.stringify(summaryParams), 0)
+  const summary = summaryPage?.items
+  // Filter choices remain available when a new report fails.
+  const filterOptions = lastSummary?.items
 
-  // History state
-  const [historyItems, setHistoryItems] = useState<PlaybackHistoryEntry[]>([])
-  const [historyTotal, setHistoryTotal] = useState(0)
   const [historyPage, setHistoryPage] = useState(0)
   const [historySearch, setHistorySearch] = useState('')
   const [historyClient, setHistoryClient] = useState('')
@@ -121,10 +124,23 @@ export default function PlaybackStatsPage() {
     device: '',
     ip: '',
   })
-  const [historyLoading, setHistoryLoading] = useState(false)
-  const [historyError, setHistoryError] = useState('')
-  const historySeqRef = useRef(0)
-  const lastSummaryRefreshTickRef = useRef(0)
+  const historyParams = useMemo(() => ({
+    ...summaryParams,
+    Search: debouncedHistoryFilters.search,
+    Client: debouncedHistoryFilters.client,
+    Device: debouncedHistoryFilters.device,
+    RemoteAddress: debouncedHistoryFilters.ip,
+    StartIndex: historyPage * PAGE_SIZE,
+    Limit: PAGE_SIZE,
+  }), [summaryParams, debouncedHistoryFilters, historyPage])
+  const filtering = historySearch.trim() !== historyParams.Search || historyClient.trim() !== historyParams.Client
+    || historyDevice.trim() !== historyParams.Device || historyIp.trim() !== historyParams.RemoteAddress
+  const history = usePaginatedQuery<PlaybackHistoryEntry[]>(
+    tab === 'history' && !filtering ? JSON.stringify(historyParams) : '', historyPage,
+  )
+  const { begin: beginHistory, loading: historyLoading, error: historyError } = history
+  const historyItems = history.current?.items ?? []
+  const historyTotal = history.current?.total ?? 0
 
   useEffect(() => {
     const next = {
@@ -152,117 +168,81 @@ export default function PlaybackStatsPage() {
   const [persistedSettings, setPersistedSettings] = useState<PlaybackStatsSettings | null>(null)
   const [draftSettings, setDraftSettings] = useState<SettingsDraft | null>(null)
   const [settingsOperation, setSettingsOperation] = useState<SettingsOperation>(null)
-  const { hasUnsavedSettings, settingsBusy, settingsLoading, savingSettings, canCleanExpired } =
-    playbackSettingsState(persistedSettings, draftSettings, settingsOperation)
+  const [numericDraft, setNumericDraft] = useState<PlaybackNumericDraft>({})
+  const { hasUnsavedSettings, settingsBusy, settingsLoading, savingSettings, canCleanExpired,
+    canSaveSettings, retention, duration, payload } =
+    playbackSettingsState(persistedSettings, draftSettings, settingsOperation, numericDraft)
   const [settingsError, setSettingsError] = useState('')
-  const settingsLoadSeqRef = useRef(0)
-  const [refreshTick, setRefreshTick] = useState(0)
+  const settingsRequest = useRef<Promise<PlaybackStatsSettings> | null>(null)
 
   const acceptSettings = useCallback((settings: PlaybackStatsSettings) => {
+    setNumericDraft({})
     setPersistedSettings(settings)
     setDraftSettings(playbackSettingsDraft(settings))
     setSettingsError('')
   }, [])
 
   const loadSummary = useCallback(async () => {
-    const seq = ++summarySeqRef.current
-    setSummaryLoading(true)
-    setSummaryError('')
+    const request = beginSummary()
     try {
-      const data = await api.getPlaybackStatsSummary({
-        Days: days,
-        UserId: userId,
-        ItemType: itemType,
-        TzOffsetMinutes: tzOffsetMinutes,
-      })
-      if (seq === summarySeqRef.current) {
-        setSummary(data)
-      }
+      const data = await api.getPlaybackStatsSummary(summaryParams)
+      request.commit({ items: data, total: data.Totals.TotalPlays })
     } catch (err) {
-      if (seq === summarySeqRef.current) {
-        setSummaryError(err instanceof Error ? err.message : '加载播放统计失败')
-      }
-    } finally {
-      if (seq === summarySeqRef.current) {
-        setSummaryLoading(false)
-      }
+      request.fail(err instanceof Error ? err.message : '加载播放统计失败')
     }
-  }, [days, userId, itemType, tzOffsetMinutes])
+  }, [beginSummary, summaryParams])
 
   const loadHistory = useCallback(async () => {
-    const seq = ++historySeqRef.current
-    setHistoryLoading(true)
-    setHistoryError('')
+    if (filtering || tab !== 'history') return
+    const request = beginHistory()
     try {
-      const data = await api.getPlaybackStatsHistory({
-        Days: days,
-        UserId: userId,
-        ItemType: itemType,
-        Search: debouncedHistoryFilters.search,
-        Client: debouncedHistoryFilters.client,
-        Device: debouncedHistoryFilters.device,
-        RemoteAddress: debouncedHistoryFilters.ip,
-        TzOffsetMinutes: tzOffsetMinutes,
-        StartIndex: historyPage * PAGE_SIZE,
-        Limit: PAGE_SIZE,
-      })
-      if (seq === historySeqRef.current) {
-        const maxPage = Math.max(0, Math.ceil(data.TotalRecordCount / PAGE_SIZE) - 1)
-        if (historyPage > maxPage && data.TotalRecordCount > 0) {
-          setHistoryPage(maxPage)
-          return
-        }
-        setHistoryItems(data.Items)
-        setHistoryTotal(data.TotalRecordCount)
+      const data = await api.getPlaybackStatsHistory(historyParams)
+      if (!request.current()) return
+      const maxPage = Math.max(0, Math.ceil(data.TotalRecordCount / PAGE_SIZE) - 1)
+      if (historyPage > maxPage) {
+        setHistoryPage(maxPage)
+        return
       }
+      request.commit({ items: data.Items, total: data.TotalRecordCount })
     } catch (err) {
-      if (seq === historySeqRef.current) {
-        setHistoryError(err instanceof Error ? err.message : '加载播放明细失败')
-      }
-    } finally {
-      if (seq === historySeqRef.current) {
-        setHistoryLoading(false)
-      }
+      request.fail(err instanceof Error ? err.message : '加载播放明细失败')
     }
-  }, [
-    days,
-    userId,
-    itemType,
-    debouncedHistoryFilters,
-    tzOffsetMinutes,
-    historyPage,
-  ])
+  }, [beginHistory, filtering, historyPage, historyParams, tab])
 
   const loadSettings = useCallback(async () => {
-    const seq = ++settingsLoadSeqRef.current
+    const request = api.getPlaybackStatsSettings()
+    settingsRequest.current = request
     setSettingsOperation('loading')
     setSettingsError('')
     try {
-      const data = await api.getPlaybackStatsSettings()
-      if (seq === settingsLoadSeqRef.current) acceptSettings(data)
+      const data = await request
+      if (request === settingsRequest.current) acceptSettings(data)
     } catch (err) {
-      if (seq === settingsLoadSeqRef.current) {
+      if (request === settingsRequest.current) {
         setSettingsError(err instanceof Error ? err.message : '加载统计设置失败')
       }
     } finally {
-      if (seq === settingsLoadSeqRef.current) setSettingsOperation(null)
+      if (request === settingsRequest.current) setSettingsOperation(null)
     }
   }, [acceptSettings])
 
   useEffect(() => {
-    const tickChanged = refreshTick !== lastSummaryRefreshTickRef.current
-    if (tab === 'overview' || !summary || tickChanged) {
-      lastSummaryRefreshTickRef.current = refreshTick
-      void loadSummary()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, loadSummary, refreshTick])
+    void loadSummary()
+  }, [loadSummary])
 
   useEffect(() => {
-    if (tab === 'history') {
+    void loadHistory()
+  }, [loadHistory])
+
+  // A mutation can complete after the active filters or tab have changed.
+  const refreshReports = useRef<(() => void) | null>(null)
+  useLayoutEffect(() => {
+    refreshReports.current = () => {
+      void loadSummary()
       void loadHistory()
     }
-  }, [tab, loadHistory, refreshTick])
+    return () => { refreshReports.current = null }
+  }, [loadSummary, loadHistory])
 
   useEffect(() => {
     if (tab === 'settings' && !persistedSettings) {
@@ -271,26 +251,30 @@ export default function PlaybackStatsPage() {
   }, [tab, persistedSettings, loadSettings])
 
   function handleDeleteHistory(entry: PlaybackHistoryEntry) {
+    if (!history.canAct || !historyItems.includes(entry)) return
     return feedback.confirmDelete({
       title: '删除播放记录',
       description: `确定删除「${entry.UserName}」播放「${entry.ItemName}」的这条记录吗？`,
-      remove: () => api.deletePlaybackStatsHistoryItem(entry.Id),
+      remove: async () => {
+        if (!history.stillActionable()) throw new Error('播放明细已变更，请重新选择记录')
+        await api.deletePlaybackStatsHistoryItem(entry.Id)
+      },
       onSuccess: () => {
         feedback.toast.success('记录已删除')
-        setRefreshTick(t => t + 1)
+        refreshReports.current?.()
       },
     })
   }
 
   async function handleSaveSettings() {
-    if (!persistedSettings || !draftSettings || settingsBusy || !hasUnsavedSettings) return
+    if (!persistedSettings || !payload || !canSaveSettings) return
     setSettingsOperation('saving')
     try {
-      const saved = await api.updatePlaybackStatsSettings(draftSettings)
+      const saved = await api.updatePlaybackStatsSettings(payload)
       // The save response omits AvailableUsers.
       acceptSettings({ ...persistedSettings, ...saved })
       feedback.toast.success('统计设置已保存')
-      setRefreshTick(t => t + 1)
+      refreshReports.current?.()
     } catch (err) {
       feedback.toast.exception(err, '保存设置失败')
     } finally {
@@ -325,7 +309,7 @@ export default function PlaybackStatsPage() {
       }
       const res = await api.cleanupPlaybackStats(mode)
       feedback.toast.success(`已清理 ${res.DeletedCount} 条记录`)
-      setRefreshTick(t => t + 1)
+      refreshReports.current?.()
     } catch (err) {
       feedback.toast.exception(err, '清理失败')
     } finally {
@@ -460,7 +444,7 @@ export default function PlaybackStatsPage() {
             className="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           >
             <option value="">全部用户</option>
-            {(summary?.Users ?? []).map(u => (
+            {(filterOptions?.Users ?? []).map(u => (
               <option key={u.Id} value={u.Id}>
                 {u.Name}
               </option>
@@ -477,7 +461,7 @@ export default function PlaybackStatsPage() {
             className="h-8 rounded-lg border border-line bg-surface px-2.5 text-xs text-ink focus:border-accent focus:outline-none"
           >
             <option value="">全部类型</option>
-            {Array.from(new Set(['Movie', 'Episode', ...(summary?.ItemTypes ?? [])])).map(t => (
+            {Array.from(new Set(['Movie', 'Episode', ...(filterOptions?.ItemTypes ?? [])])).map(t => (
               <option key={t} value={t}>
                 {t === 'Movie' ? '电影 (Movie)' : t === 'Episode' ? '剧集 (Episode)' : t}
               </option>
@@ -749,12 +733,12 @@ export default function PlaybackStatsPage() {
           icon={<History className="h-4 w-4" />}
           action={
             <span className="text-xs text-ink-faint tabular-nums">
-              共 {historyTotal.toLocaleString()} 条记录
+              {history.hasCurrentResults && `共 ${historyTotal.toLocaleString()} 条记录`}
             </span>
           }
         >
           {historyError && <AlertBanner tone="error">{historyError}</AlertBanner>}
-          {historyLoading && historyItems.length === 0 ? (
+          {historyError && !history.hasCurrentResults ? null : historyLoading && historyItems.length === 0 ? (
             <LoadingState label="正在加载播放明细..." />
           ) : historyItems.length === 0 ? (
             <EmptyState
@@ -814,6 +798,7 @@ export default function PlaybackStatsPage() {
                             variant="ghost"
                             size="icon-sm"
                             title="删除该条记录"
+                            disabled={!history.canAct}
                             onClick={() => void handleDeleteHistory(item)}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-ink-faint hover:text-rose-500" />
@@ -869,7 +854,7 @@ export default function PlaybackStatsPage() {
                     variant="primary"
                     size="sm"
                     onClick={() => void handleSaveSettings()}
-                    disabled={settingsBusy || !hasUnsavedSettings}
+                    disabled={!canSaveSettings}
                   >
                     <Save className="h-3.5 w-3.5" />
                     {savingSettings ? '保存中...' : '保存设置'}
@@ -895,12 +880,10 @@ export default function PlaybackStatsPage() {
                       <NumericInput
                         min={0}
                         max={3650}
-                        fallback={0}
                         disabled={settingsBusy}
-                        value={draftSettings.RetentionDays}
-                        onValueChange={value =>
-                          setDraftSettings(prev => (prev ? { ...prev, RetentionDays: value } : prev))
-                        }
+                        aria-label="历史记录保留天数"
+                        value={retention}
+                        onDraftChange={RetentionDays => setNumericDraft(current => ({ ...current, RetentionDays }))}
                         className="mt-1.5"
                       />
                       <p className="mt-1 text-[11px] text-ink-faint">
@@ -915,12 +898,10 @@ export default function PlaybackStatsPage() {
                       <NumericInput
                         min={0}
                         max={3600}
-                        fallback={0}
                         disabled={settingsBusy || !draftSettings.IgnoreShortPlays}
-                        value={draftSettings.MinDurationSecs}
-                        onValueChange={value =>
-                          setDraftSettings(prev => (prev ? { ...prev, MinDurationSecs: value } : prev))
-                        }
+                        aria-label="最短有效观看时长"
+                        value={duration}
+                        onDraftChange={MinDurationSecs => setNumericDraft(current => ({ ...current, MinDurationSecs }))}
                         className="mt-1.5"
                       />
                       <p className="mt-1 text-[11px] text-ink-faint">

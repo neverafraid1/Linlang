@@ -1,6 +1,6 @@
 import { libraryOptionsSnapshot, libraryOptionsUpdate } from '../lib/libraryOptions'
 import { useLibraries } from '../lib/useLibraries'
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router'
 import {
   ArrowUp,
@@ -21,8 +21,8 @@ import {
   WandSparkles,
   X,
 } from 'lucide-react'
-import { createSingleFlightPoller } from '../lib/singleFlightPoller'
-import { api, ApiError, subscribeAdminEvents } from '../api'
+import { useEmbyImportJobs } from './useEmbyImportJobs'
+import { api, ApiError } from '../api'
 import type { EmbyImportJob, Library, MediaPathInfo } from '../api'
 import { itemImageUrl } from '../lib/format'
 import {
@@ -47,22 +47,10 @@ import {
 import { Field, Input } from '../components/ui/input'
 import { SwitchRow } from '../components/ui/switch'
 import { AlertBanner, Badge, Card, EmptyState, LoadingState, PageHeader, SectionCard } from '../components/ui/primitives'
-import {
-  deleteCachedView,
-  getCachedView,
-  invalidateLibraryRelatedCaches,
-  setCachedView,
-} from '../lib/viewCache'
+import { invalidateLibraryRelatedCaches } from '../lib/viewCache'
 import { cn } from '../lib/utils'
 import { applyLibraryPathChange, libraryFolderState, type LibraryPathChange } from './librariesPathLogic'
-
-const IMPORT_JOBS_CACHE_KEY = 'page:libraries:jobs'
-
-import {
-  applyMigrationProgressEvent,
-  getMigrationJobBadge,
-  isLibraryMigrationJob,
-} from './embyMigrationLogic'
+import { getMigrationJobBadge, isLibraryMigrationJob, isMigrationJobActive } from './embyMigrationLogic'
 
 interface DirectoryItem {
   Name: string
@@ -84,7 +72,7 @@ function ImportJobsPanel({
     <SectionCard title="Emby 导入任务" className="mb-5" bodyClassName="p-0">
       <div className="divide-y divide-line">
         {libraryJobs.map(job => {
-          const active = job.State === 'Queued' || job.State === 'Running'
+          const active = isMigrationJobActive(job)
           const percent = job.Total > 0 ? Math.min(100, Math.round((job.Processed / job.Total) * 100)) : 0
           const retryLibraries = (job.Libraries || []).filter(library => library.State !== 'Completed')
           const state = getMigrationJobBadge(job)
@@ -683,12 +671,14 @@ type LibraryEditor =
   | { kind: 'options'; id: string; original?: LibraryOptions; draft: LibraryOptions }
 
 export default function LibrariesPage() {
-  const { toast, confirm, confirmDelete, prompt } = useFeedback()
+  const { toast, confirmDelete, prompt } = useFeedback()
   const {
     items: libraries, load: loadLibraries, updateItems: updateLibraries, loading,
     physicalLibraries, hasLoaded, refreshed, error: libraryError,
   } = useLibraries()
-  const [importJobs, setImportJobs] = useState<EmbyImportJob[]>(() => getCachedView<EmbyImportJob[]>(IMPORT_JOBS_CACHE_KEY) || [])
+  const {
+    jobs: importJobs, jobsError: importError, syncJobs: loadImportJobs, handleDeleteJob,
+  } = useEmbyImportJobs(loadLibraries)
   const [scanning, setScanning] = useState(false)
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null)
   const navigate = useNavigate()
@@ -698,7 +688,6 @@ export default function LibrariesPage() {
   const hasVirtualLibraries = useMemo(() => libraries.some(lib => Boolean(lib.IsVirtual)), [libraries])
   const selectedLibrary = physicalLibraries.find(lib => lib.Id === editor?.id)
   const [savingOptions, setSavingOptions] = useState(false)
-  const [importError, setImportError] = useState('')
   const error = libraryError || importError
   useEffect(() => {
     if (refreshed && !selectedLibrary) setEditor(null)
@@ -711,83 +700,6 @@ export default function LibrariesPage() {
     void loadLibraries()
   }
 
-  const hasActiveLibraryImport = importJobs.some(
-    job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
-  )
-  const hadActiveImportRef = useRef(false)
-  hadActiveImportRef.current = hasActiveLibraryImport
-  const knownImportJobIdsRef = useRef<Set<string>>(new Set(importJobs.map(job => job.Id)))
-
-  const importJobsSeqRef = useRef(0)
-  const readImportJobs = useCallback(
-    async () => {
-      const seq = ++importJobsSeqRef.current
-      try {
-        const jobs = await api.getEmbyImportJobs()
-        if (seq !== importJobsSeqRef.current) return
-        const nextHasActive = jobs.some(
-          job => isLibraryMigrationJob(job) && (job.State === 'Queued' || job.State === 'Running'),
-        )
-        knownImportJobIdsRef.current = new Set(jobs.map(job => job.Id))
-        setImportError('')
-        setImportJobs(jobs)
-        setCachedView(IMPORT_JOBS_CACHE_KEY, jobs)
-        if (hadActiveImportRef.current && !nextHasActive) {
-          invalidateLibraryRelatedCaches()
-          loadLibraries()
-        }
-      } catch (err) {
-        if (seq !== importJobsSeqRef.current) return
-        setImportError(err instanceof Error ? err.message : '导入任务状态加载失败')
-        throw err
-      }
-    },
-    [loadLibraries],
-  )
-
-  const poller = useMemo(() => createSingleFlightPoller(readImportJobs), [readImportJobs])
-  const loadImportJobs = poller.refresh
-  useEffect(() => {
-    poller.start()
-    return () => {
-      poller.stop()
-      importJobsSeqRef.current++
-    }
-  }, [poller])
-
-  useEffect(() => {
-    return subscribeAdminEvents(event => {
-      if (event.MessageType === 'AdminEventsReconnected') {
-        loadImportJobs()
-        return
-      }
-      if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
-      const data = event.Data
-      const jobId = typeof data.JobId === 'string' ? data.JobId : ''
-      const done = data.Done === true
-      const isKnown = Boolean(jobId && knownImportJobIdsRef.current.has(jobId))
-      if (isKnown) {
-        setImportJobs(current => {
-          const next = current.map(entry =>
-            entry.Id === jobId ? applyMigrationProgressEvent(entry, data) : entry,
-          )
-          setCachedView(IMPORT_JOBS_CACHE_KEY, next)
-          return next
-        })
-      }
-      if (done) {
-        importJobsSeqRef.current++
-        invalidateLibraryRelatedCaches()
-        void loadLibraries()
-      }
-      if (done || !isKnown) loadImportJobs()
-    })
-  }, [loadImportJobs, loadLibraries])
-
-  useEffect(() => {
-    poller.setPolling(hasActiveLibraryImport)
-  }, [hasActiveLibraryImport, poller])
-
   async function handleScanAll() {
     setScanning(true)
     try {
@@ -797,24 +709,6 @@ export default function LibrariesPage() {
       toast.exception(err, '扫描失败')
     } finally {
       setScanning(false)
-    }
-  }
-
-  async function handleDismissImportJob(job: EmbyImportJob) {
-    const ok = await confirm({
-      title: '移除导入记录',
-      confirmLabel: '移除',
-    })
-    if (!ok) return
-    try {
-      await api.deleteEmbyImportJob(job.Id)
-      importJobsSeqRef.current++
-      knownImportJobIdsRef.current.delete(job.Id)
-      setImportJobs(current => current.filter(entry => entry.Id !== job.Id))
-      deleteCachedView(IMPORT_JOBS_CACHE_KEY)
-      loadImportJobs()
-    } catch (err) {
-      toast.exception(err, '移除失败')
     }
   }
 
@@ -972,7 +866,7 @@ export default function LibrariesPage() {
         </AlertBanner>
       )}
 
-      <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDismissImportJob(job)} />
+      <ImportJobsPanel jobs={importJobs} onDismiss={job => void handleDeleteJob(job)} />
 
       {loading && !hasLoaded ? (
         <LoadingState />

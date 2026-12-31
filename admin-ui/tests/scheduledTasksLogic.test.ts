@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   TICKS_PER_HOUR,
+  TRIGGER_TYPES, changeTriggerType, defaultTrigger, runtimeLimitLabel,
   openDraftTriggers,
   serializeScheduleTriggers,
   timeOfDayTicks,
@@ -84,4 +85,18 @@ test('timeOfDayTicks rejects malformed or out-of-range clock strings', () => {
   assert.equal(timeOfDayTicks('24:00:00'), null)
   assert.equal(timeOfDayTicks('12:60:00'), null)
   assert.equal(timeOfDayTicks('invalid'), null)
+})
+
+test('every schedule type transition keeps the runtime budget and replaces only schedule fields', () => {
+  for (const from of TRIGGER_TYPES) {
+    for (const to of TRIGGER_TYPES) {
+      for (const MaxRuntimeTicks of [null, 12_345_678, TICKS_PER_HOUR]) {
+        const trigger = { ...defaultTrigger(from.value), MaxRuntimeTicks }
+        const changed = changeTriggerType(trigger, to.value)
+        assert.deepEqual(changed, { ...defaultTrigger(to.value), MaxRuntimeTicks })
+        assert.equal(serializeScheduleTriggers([changed], 480)[0].MaxRuntimeTicks, MaxRuntimeTicks)
+      }
+    }
+  }
+  assert.equal(runtimeLimitLabel(12_345_678), '1.2345678 秒')
 })

@@ -1,7 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { EmbyImportFailureItem, EmbyMigrationSummary } from '../src/api.js'
+import type { EmbyImportJob, EmbyImportFailureItem, EmbyMigrationSummary } from '../src/api.js'
 import {
+  appendMigrationHistory,
+  finishedMigrationJobs,
+  mergeMigrationFirstPage,
+  migrationCursor,
+  migrationHistory,
+  removeMigrationJob,
+  updateMigrationJob,
   applyMigrationProgressEvent,
   buildMigrationRequestPayload,
   buildSubmittedPathMappings,
@@ -428,4 +435,80 @@ test('recognises Cancelled jobs as finished with a distinct stopped badge', () =
   const badge = getMigrationJobBadge({ State: 'Cancelled', Failed: 0 })
   assert.equal(badge.label, '已停止')
   assert.equal(badge.tone, 'warning')
+})
+
+function job(Id: string, State: EmbyImportJob['State'] = 'Completed'): EmbyImportJob {
+  return {
+    Id, State, Scope: 'Full', SourceUrl: 'https://source', Phase: '', CurrentName: null,
+    CurrentType: null, Processed: 0, Total: 0, Imported: 0, Skipped: 0, Failed: 0,
+    Message: '', Error: null, SummaryJson: null, CreatedAt: '2026-01-01T00:00:00Z',
+    StartedAt: null, CompletedAt: null, Libraries: [],
+  }
+}
+
+test('only a full migration page offers the last loaded ID as a cursor', () => {
+  const jobs = Array.from({ length: 100 }, (_, index) => job(String(index)))
+  assert.equal(migrationCursor(migrationHistory(jobs.slice(0, 99))), undefined)
+  const first = migrationHistory(jobs)
+  assert.equal(migrationCursor(first), '99')
+  const end = appendMigrationHistory(first, [job('100')])
+  assert.equal(end.jobs.length, 101)
+  assert.equal(end.hasMoreHistory, false)
+  assert.equal(migrationCursor(end), undefined)
+  assert.equal(appendMigrationHistory(first, []).hasMoreHistory, false)
+  assert.equal(mergeMigrationFirstPage(end, jobs).hasMoreHistory, false)
+})
+
+test('first page polling updates live jobs and retains displaced and previously loaded history once', () => {
+  const first = migrationHistory([job('3', 'Running'), job('2')], 2)
+  const older = appendMigrationHistory(first, [job('2'), job('1')], 2)
+  assert.deepEqual(older.jobs.map(entry => entry.Id), ['3', '2', '1'])
+  assert.equal(migrationCursor(older), '1')
+  const refreshed = mergeMigrationFirstPage(older, [job('4', 'Running'), job('3')], 2)
+  assert.deepEqual(refreshed.jobs.map(entry => entry.Id), ['4', '3', '2', '1'])
+  assert.equal(refreshed.jobs[1].State, 'Completed')
+  assert.equal(migrationCursor(refreshed), '1')
+  assert.deepEqual(finishedMigrationJobs(older.jobs, refreshed.jobs).map(entry => entry.Id), ['3'])
+  const shifted = mergeMigrationFirstPage(refreshed, [job('4'), job('2')], 2)
+  assert.deepEqual(shifted.jobs.map(entry => entry.Id), ['4', '2', '1'])
+  assert.equal(shifted.jobs[0].State, 'Completed')
+  assert.throws(() => appendMigrationHistory(shifted, [job('2'), job('1')], 2), /分页/)
+})
+
+test('deleting a history row, its cursor or a first-page row does not resurrect it on refresh', () => {
+  const first = migrationHistory([job('5'), job('4')], 2)
+  const older = appendMigrationHistory(first, [job('3'), job('2')], 2)
+  const removed = removeMigrationJob(older, '2')
+  assert.equal(migrationCursor(removed), '3')
+  const continued = appendMigrationHistory(removed, [job('1')], 2)
+  assert.equal(continued.hasMoreHistory, false)
+  const deleted = removeMigrationJob(removeMigrationJob(continued, '5'), '3')
+  const refreshed = mergeMigrationFirstPage(deleted, [job('4'), job('1')], 2)
+  assert.deepEqual(refreshed.jobs.map(entry => entry.Id), ['4', '1'])
+  assert.equal(refreshed.hasMoreHistory, false)
+})
+
+test('job events and cancellation survive overlapping history reads and stale first-page polls', () => {
+  const first = migrationHistory([job('3', 'Running'), job('2')], 2)
+  const progress = updateMigrationJob(first, '3', { Processed: 12 })
+  const poll = mergeMigrationFirstPage(progress, [job('3', 'Running'), job('2')], 2, first)
+  assert.equal(poll.jobs[0].Processed, 12)
+  const cancelled = updateMigrationJob(poll, '3', { State: 'Cancelled', Done: true })
+  assert.deepEqual(finishedMigrationJobs(poll.jobs, cancelled.jobs).map(entry => entry.Id), ['3'])
+  const older = appendMigrationHistory(cancelled, [job('3', 'Running'), job('1')], 2)
+  const late = mergeMigrationFirstPage(older, [job('3', 'Running'), job('2')], 2, poll)
+  assert.equal(late.jobs[0].State, 'Cancelled')
+  assert.equal(updateMigrationJob(late, '3', { State: 'Running' }).jobs[0].State, 'Cancelled')
+  const updated = updateMigrationJob(late, '1', { Message: 'new details' })
+  assert.equal(updated.jobs[2].Message, 'new details')
+  assert.equal(mergeMigrationFirstPage(updated, [job('3', 'Cancelled'), job('2')], 2).jobs[2].Message, 'new details')
+})
+
+test('the first page is authoritative for vanished active jobs and a shortened history', () => {
+  const running = migrationHistory([job('2', 'Running'), job('1')], 2)
+  const end = appendMigrationHistory(running, [], 2)
+  const refreshed = mergeMigrationFirstPage(end, [job('1')], 2)
+  assert.deepEqual(refreshed.jobs.map(entry => entry.Id), ['1'])
+  assert.equal(refreshed.hasMoreHistory, false)
+  assert.deepEqual(finishedMigrationJobs(running.jobs, refreshed.jobs).map(entry => entry.Id), ['2'])
 })

@@ -37,7 +37,11 @@ export function useSelectedItems<T extends string | { Id: string }>(
 
   function select(selected: T) {
     const id = typeof selected === 'string' ? selected : selected.Id
-    if (selectedIdRef.current !== id) setItems([])
+    if (selectedIdRef.current !== id) {
+      setItems([])
+      setItemTotal(0)
+      setItemPage(0)
+    }
     selectedIdRef.current = id
     setSelected(selected)
     loadItems(id, 0)
@@ -50,6 +54,7 @@ export function useSelectedItems<T extends string | { Id: string }>(
     setSelected(null)
     setItems([])
     setItemTotal(0)
+    setItemPage(0)
     setItemsLoading(false)
   }
 

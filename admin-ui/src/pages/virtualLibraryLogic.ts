@@ -1,3 +1,4 @@
+import { mediaId } from '../lib/urls.js'
 import type {
   VirtualHdrFilter,
   VirtualLibraryConfig,
@@ -217,17 +218,26 @@ export function parseCsvTokens(raw: string): string[] {
   return result
 }
 
-export function parseIdTokens(raw: string): string[] {
-  const seen = new Set<string>()
-  const result: string[] = []
-  for (const part of raw.split(/[,，、\s]+/)) {
-    const token = part.trim()
-    if (!token || !/^[1-9]\d*$/.test(token)) continue
-    if (seen.has(token)) continue
-    seen.add(token)
-    result.push(token)
+export function parseIdTokensStrict(raw: string) {
+  const ids = new Set<string>()
+  const invalid: string[] = []
+  for (const token of raw.split(/[,，、\s]+/)) {
+    if (!token) continue
+    if (mediaId(token)) ids.add(token)
+    else invalid.push(token)
   }
-  return result
+  return { ids: [...ids], invalid }
+}
+
+export function parseIdTokens(raw: string): string[] {
+  return parseIdTokensStrict(raw).ids
+}
+
+export function validatePinnedIds(raw: string) {
+  const { ids, invalid } = parseIdTokensStrict(raw)
+  if (invalid.length) return { error: `无效的置顶条目 ID「${invalid[0]}」，请填写正整数` }
+  if (ids.length > 100) return { error: '置顶条目最多支持 100 个不同的 ID' }
+  return { ids }
 }
 
 const MAX_EXTERNAL_IDS_LEN = 250
@@ -454,6 +464,18 @@ export function formatVirtualLibrarySummary(
   return tags
 }
 
+export const STRING_FILTERS = {
+  Genres: '类型包含',
+  ExcludeGenres: '排除类型',
+  Tags: '标签包含',
+  ExcludeTags: '排除标签',
+  ProductionLocations: '制片国家 / 地区',
+  Studios: '出品方 / 工作室',
+  People: '演职员 / 导演',
+}
+
+export type StringFilter = keyof typeof STRING_FILTERS
+
 export interface VirtualLibraryFormDraft {
   name: string
   overview: string
@@ -461,13 +483,7 @@ export interface VirtualLibraryFormDraft {
   outputMode: VirtualOutputMode
   mode: VirtualLibraryMode
   sourceLibraryIds: string[]
-  genresText: string
-  excludeGenresText: string
-  tagsText: string
-  excludeTagsText: string
-  productionLocationsText: string
-  studiosText: string
-  peopleText: string
+  filters: Pick<VirtualLibraryConfig, StringFilter>
   externalIdsText: string
   minYear: string
   maxYear: string
@@ -526,13 +542,15 @@ export function createVirtualLibraryDraft(initial?: {
     outputMode,
     mode: config.Mode,
     sourceLibraryIds: [...config.SourceLibraryIds],
-    genresText: config.Genres.join(', '),
-    excludeGenresText: config.ExcludeGenres.join(', '),
-    tagsText: config.Tags.join(', '),
-    excludeTagsText: config.ExcludeTags.join(', '),
-    productionLocationsText: config.ProductionLocations.join(', '),
-    studiosText: config.Studios.join(', '),
-    peopleText: config.People.join(', '),
+    filters: {
+      Genres: config.Genres,
+      ExcludeGenres: config.ExcludeGenres,
+      Tags: config.Tags,
+      ExcludeTags: config.ExcludeTags,
+      ProductionLocations: config.ProductionLocations,
+      Studios: config.Studios,
+      People: config.People,
+    },
     externalIdsText: (config.ExternalIds ?? []).join(', '),
     minYear: optionalNumberToText(config.MinYear),
     maxYear: optionalNumberToText(config.MaxYear),
@@ -595,8 +613,8 @@ export function buildVirtualLibraryConfig(
   if ('error' in runtime) return { error: runtime.error }
 
   const addedWithinDays = draft.addedWithinDays.trim() ? parseOptionalInt(draft.addedWithinDays) : null
-  if (draft.addedWithinDays.trim() && (addedWithinDays === null || addedWithinDays < 1)) {
-    return { error: '入库时间范围须为正整数天数' }
+  if (draft.addedWithinDays.trim() && (addedWithinDays === null || addedWithinDays < 1 || addedWithinDays > 3650)) {
+    return { error: '入库时间范围须为 1 至 3650 天的整数' }
   }
 
   const parsedSeedDays = draft.tasteSeedDays.trim()
@@ -615,6 +633,21 @@ export function buildVirtualLibraryConfig(
     return { error: '数量上限须为 1 至 500 的整数' }
   }
 
+  const pins = validatePinnedIds(draft.pinnedItemIdsText)
+  if (!pins.ids) return { error: pins.error }
+
+  const filters = { ...draft.filters }
+  for (const key of Object.keys(STRING_FILTERS) as StringFilter[]) {
+    const values = filters[key].map(value => value.trim())
+    const label = STRING_FILTERS[key]
+    if (values.some(value => !value)) return { error: `${label}有空白项，请填写或移除` }
+    if (new Set(values.map(value => value.toLowerCase())).size !== values.length) {
+      return { error: `${label}有重复项，请移除重复值` }
+    }
+    if (values.length > 50) return { error: `${label}最多支持 50 项` }
+    filters[key] = values
+  }
+
   const parsedExternalIds = parseExternalIdTokens(draft.externalIdsText)
   if (parsedExternalIds.invalidTokens.length > 0) {
     return {
@@ -627,21 +660,15 @@ export function buildVirtualLibraryConfig(
 
   return {
     config: {
+      ...filters,
       Mode: draft.mode,
       SourceLibraryIds: [...draft.sourceLibraryIds],
-      Genres: parseCsvTokens(draft.genresText),
-      ExcludeGenres: parseCsvTokens(draft.excludeGenresText),
-      Tags: parseCsvTokens(draft.tagsText),
-      ExcludeTags: parseCsvTokens(draft.excludeTagsText),
       MinYear: year.low,
       MaxYear: year.high,
       MinCommunityRating: rating.low,
       MaxCommunityRating: rating.high,
       MinRuntimeMinutes: runtime.low,
       MaxRuntimeMinutes: runtime.high,
-      ProductionLocations: parseCsvTokens(draft.productionLocationsText),
-      Studios: parseCsvTokens(draft.studiosText),
-      People: parseCsvTokens(draft.peopleText),
       ExternalIds: parsedExternalIds.ids,
       Resolution: draft.resolution,
       HdrMode: draft.hdrMode,
@@ -652,7 +679,7 @@ export function buildVirtualLibraryConfig(
       DefaultSortOrder: draft.defaultSortOrder || DEFAULT_VIRTUAL_LIBRARY_CONFIG.DefaultSortOrder,
       RandomPickEvery: draft.randomPickEvery,
       MaxItems: maxItems,
-      PinnedItemIds: parseIdTokens(draft.pinnedItemIdsText),
+      PinnedItemIds: pins.ids,
       ExternalListId: null,
     },
   }

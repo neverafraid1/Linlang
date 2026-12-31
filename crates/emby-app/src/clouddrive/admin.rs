@@ -508,6 +508,29 @@ fn mappings_response(value: PathMappingsDto) -> PathMappingsResponse {
 pub(crate) fn merge_config_update(
     current: &CloudDriveConfig,
     patch: UpdateCloudDriveConfigPayload,
+) -> AppResult<CloudDriveConfig> {
+    if let Some(expected) = patch.expected_origin.as_deref().map(str::trim) {
+        let matches = if expected.is_empty() {
+            !current.is_configured()
+        } else {
+            let baseline = CloudDriveConfig {
+                cloud_drive_url: expected.to_owned(),
+                ..Default::default()
+            };
+            baseline.normalized_url().is_ok() && baseline.url_origin() == current.url_origin()
+        };
+        if !matches {
+            return Err(AppError::Conflict(
+                "CloudDrive origin has changed. Refresh and reconcile the server address.".into(),
+            ));
+        }
+    }
+    merge_fields(current, patch).map_err(AppError::ValidationError)
+}
+
+fn merge_fields(
+    current: &CloudDriveConfig,
+    patch: UpdateCloudDriveConfigPayload,
 ) -> Result<CloudDriveConfig, String> {
     use emby_clouddrive::config::{MAX_PREFETCH_HEAD_MEGABYTES, MIN_PREFETCH_HEAD_MEGABYTES};
 
@@ -604,8 +627,7 @@ async fn update_config(
                 CLOUDDRIVE_SETTING_KEY,
                 |raw| -> AppResult<_> {
                     let current = persisted_config(raw)?;
-                    let next =
-                        merge_config_update(&current, patch).map_err(AppError::ValidationError)?;
+                    let next = merge_config_update(&current, patch)?;
                     let serialized = serde_json::to_string(&next).map_err(|error| {
                         AppError::InternalError(format!(
                             "Failed to serialize CloudDrive config: {error}"
@@ -638,7 +660,7 @@ fn test_config_draft(current: CloudDriveConfig, body: &[u8]) -> AppResult<CloudD
         };
         AppError::ValidationError(format!("Invalid request body: {message}"))
     })?;
-    merge_config_update(&current, patch).map_err(AppError::ValidationError)
+    merge_config_update(&current, patch)
 }
 
 #[cfg(test)]
@@ -654,8 +676,7 @@ mod tests {
             enable_library_refresh: Some(false),
             ..Default::default()
         };
-        let saved = merge_config_update(&persisted_config(Some(raw))?, patch)
-            .map_err(AppError::ValidationError)?;
+        let saved = merge_config_update(&persisted_config(Some(raw))?, patch)?;
         assert_eq!(saved.cloud_drive_url, "https://nas/");
         assert_eq!(saved.api_token, " token ");
         assert_eq!(saved.password, "pw");
@@ -814,7 +835,71 @@ mod tests {
     }
 
     #[test]
-    fn merge_config_update_clears_old_secrets_when_service_origin_changes() -> Result<(), String> {
+    fn expected_origin_matches_canonical_origin_before_merging_fields() -> AppResult<()> {
+        let current = CloudDriveConfig {
+            cloud_drive_url: "https://NAS:443/base".into(),
+            ..Default::default()
+        };
+        let patch = UpdateCloudDriveConfigPayload {
+            expected_origin: Some(" https://nas ".into()),
+            cloud_drive_url: Some("https://new-nas".into()),
+            api_token: Some("new-token".into()),
+            ..Default::default()
+        };
+        let saved = merge_config_update(&current, patch)?;
+        assert_eq!(saved.cloud_drive_url, "https://new-nas");
+        assert_eq!(saved.api_token, "new-token");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_expected_origin_requires_an_unconfigured_server() -> AppResult<()> {
+        let patch = UpdateCloudDriveConfigPayload {
+            expected_origin: Some(" ".into()),
+            cloud_drive_url: Some("https://nas".into()),
+            ..Default::default()
+        };
+        let configured = merge_config_update(&CloudDriveConfig::default(), patch.clone())?;
+        assert!(matches!(
+            merge_config_update(&configured, patch),
+            Err(AppError::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_or_invalid_expected_origin_rejects_both_save_and_connection_test() {
+        let current = CloudDriveConfig {
+            cloud_drive_url: "https://nas".into(),
+            ..Default::default()
+        };
+        for expected in [
+            "https://old",
+            "http://nas",
+            "https://nas:8443",
+            "https://nas?q",
+        ] {
+            let patch = UpdateCloudDriveConfigPayload {
+                expected_origin: Some(expected.into()),
+                password: Some("draft".into()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                merge_config_update(&current, patch),
+                Err(AppError::Conflict(_))
+            ));
+        }
+        assert!(matches!(
+            test_config_draft(
+                current,
+                br#"{"ExpectedOrigin":"https://old","ApiToken":"draft"}"#
+            ),
+            Err(AppError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn merge_config_update_clears_old_secrets_when_service_origin_changes() -> AppResult<()> {
         let current = CloudDriveConfig {
             cloud_drive_url: "http://127.0.0.1:19798".into(),
             api_token: "old-host-token".into(),
@@ -866,7 +951,7 @@ mod tests {
 
     #[test]
     fn merge_config_update_preserves_secrets_when_omitted_and_clears_when_requested()
-    -> Result<(), String> {
+    -> AppResult<()> {
         let current = CloudDriveConfig {
             cloud_drive_url: "http://127.0.0.1:19798".into(),
             api_token: "saved-token".into(),
@@ -910,7 +995,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(bad.is_err());
+        assert!(matches!(bad, Err(AppError::ValidationError(_))));
         Ok(())
     }
 

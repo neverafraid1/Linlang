@@ -43,9 +43,9 @@ test('direct-link timeouts accept 500 and 15000 ms and reject 15001 ms', () => {
     assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), value)
     assert.equal(buildDirectLinkUpdate(saved, { TimeoutMs: value }).TimeoutMs, value)
   }
-  for (const [value, bound] of [[499, 500], [15001, 15000]]) {
+  for (const value of [499, 15001]) {
     assert.equal(parseLiveIntegerDraft(String(value), min, max), null)
-    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), bound)
+    assert.equal(commitNumericDraft(String(value), min, max, saved.TimeoutMs), null)
     assert.throws(() => buildDirectLinkUpdate(saved, { TimeoutMs: value }), /超时/)
   }
 })

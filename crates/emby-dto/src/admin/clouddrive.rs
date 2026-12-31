@@ -17,12 +17,15 @@ pub struct CloudDriveConfigView {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-bindings", derive(ts_rs::TS))]
 #[serde(rename_all = "PascalCase", default)]
 pub struct UpdateCloudDriveConfigPayload {
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub cloud_drive_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
+    pub expected_origin: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub api_token: Option<String>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
@@ -41,6 +44,15 @@ pub struct UpdateCloudDriveConfigPayload {
     pub prefetch_head_megabytes: Option<i32>,
     #[cfg_attr(feature = "ts-bindings", ts(optional = nullable))]
     pub path_prefix_overrides: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateCloudDriveConfigPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateCloudDriveConfigPayload")
+            .field("has_api_token", &self.api_token.is_some())
+            .field("has_password", &self.password.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +93,7 @@ mod tests {
     fn patch_preserves_explicit_clears_and_config_exposes_only_flags() -> serde_json::Result<()> {
         assert_wire::<UpdateCloudDriveConfigPayload>(json!({}))?;
         assert_wire::<UpdateCloudDriveConfigPayload>(json!({
+            "ExpectedOrigin": "https://nas",
             "ApiToken": "example", "ClearApiToken": false, "ClearPassword": true,
             "Username": "ada", "Password": "", "EnablePlaybackPrefetch": false
         }))?;
@@ -89,6 +102,16 @@ mod tests {
             "HasPassword": false, "EnableLibraryRefresh": true, "EnablePlaybackPrefetch": false,
             "PrefetchHeadMegabytes": 16, "PathPrefixOverrides": "/mnt=>/media"
         }))
+    }
+
+    #[test]
+    fn patch_debug_omits_credentials() {
+        let patch = UpdateCloudDriveConfigPayload {
+            api_token: Some("private-token".into()),
+            password: Some("private-password".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{patch:?}").contains("private-"));
     }
 
     #[test]

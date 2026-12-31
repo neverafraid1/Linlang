@@ -5,6 +5,7 @@ import {
   saveCoverConfig,
   buildTargetConfigPatch,
   countEligibleBatchTargets,
+  consumeBatchConsent,
   coverDefaults,
   coverDefaultsChanged,
   COVER_COLOR_PRESETS,
@@ -676,6 +677,8 @@ test('resolveCoverPreviewDebounceMs distinguishes initial load, 120ms discrete c
   // Title, subtitle, and valid custom hex edits use 360ms debounce
   const typedTitle = { draft: { ...baseDraft, title: '年度十佳' }, seed: 1 }
   assert.equal(resolveCoverPreviewDebounceMs(baseState, baseState, typedTitle), TYPING_PREVIEW_DEBOUNCE_MS)
+  assert.equal(resolveCoverPreviewDebounceMs(null, baseState, typedTitle), TYPING_PREVIEW_DEBOUNCE_MS)
+  assert.equal(resolveCoverPreviewDebounceMs(null, typedTitle, baseState), TYPING_PREVIEW_DEBOUNCE_MS)
 
   const customColorState = {
     draft: { ...baseDraft, colorMode: 'custom' as const, bgColor: '#182235' },
@@ -745,4 +748,14 @@ test('clearing a subtitle with a custom title delegates the original-name defaul
   assert.equal(patch.Subtitle, null)
   const reopened = createCoverDraft({ ...target, Config: makeTargetConfig({ Title: 'ABC', Subtitle: null }) }, config)
   assert.equal(buildPreviewPayload(reopened).Subtitle, '')
+})
+
+test('one-run batch consent is consumed before any dispatch result can arrive', () => {
+  const keys = ['library:1']
+  const batch = consumeBatchConsent(keys, true)
+  keys.push('library:2')
+  assert.deepEqual(batch.request, { TargetKeys: ['library:1'], Force: true })
+  assert.equal(batch.forceOverwriteManual, false)
+  const next = consumeBatchConsent(keys, batch.forceOverwriteManual)
+  assert.deepEqual(next.request, { TargetKeys: keys, Force: false })
 })

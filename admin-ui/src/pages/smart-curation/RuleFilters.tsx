@@ -1,23 +1,12 @@
+import { StringListInput } from '../../components/StringListInput'
 import { Field, Input, Textarea } from '../../components/ui/input'
-import { RULE_RANGES, type VirtualLibraryFormDraft } from '../virtualLibraryLogic'
+import { RULE_RANGES, STRING_FILTERS, type StringFilter, type VirtualLibraryFormDraft } from '../virtualLibraryLogic'
 
 interface FilterProps {
   draft: VirtualLibraryFormDraft
   saving: boolean
   updateDraft: (patch: Partial<VirtualLibraryFormDraft>) => void
 }
-
-type TextKey = Extract<keyof VirtualLibraryFormDraft, `${string}Text`>
-
-const textFields: [TextKey, string, string][] = [
-  ['genresText', '类型包含', '逗号分隔，如 科幻, 悬疑'],
-  ['excludeGenresText', '排除类型', '逗号分隔，如 恐怖, 惊悚'],
-  ['tagsText', '标签包含', '逗号分隔，如 IMAX, 高分'],
-  ['excludeTagsText', '排除标签', '逗号分隔，如 归档'],
-  ['productionLocationsText', '制片国家 / 地区', '逗号分隔，如 中国, 日本, 美国'],
-  ['studiosText', '出品方 / 工作室', '逗号分隔，如 A24, HBO'],
-  ['peopleText', '演职员 / 导演', '逗号分隔，如 Christopher Nolan, 宫崎骏（命中任意演职员即匹配）'],
-]
 
 const ranges = [
   { label: '年份范围', bounds: RULE_RANGES.year, from: 'minYear', to: 'maxYear', start: '起始年', end: '结束年' },
@@ -56,12 +45,14 @@ export default function RuleFilters(props: FilterProps) {
   return (
     <>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-        {textFields.map(([key, label, placeholder]) => (
-          <Field key={key} label={label} className={key === 'peopleText' ? 'sm:col-span-2' : undefined}>
-            <Input
-              value={draft[key]}
-              onChange={e => updateDraft({ [key]: e.target.value })}
-              placeholder={placeholder}
+        <p className="text-xs text-ink-muted sm:col-span-2">每行填写一项，可包含逗号。每种条件最多 50 项。</p>
+        {(Object.keys(STRING_FILTERS) as StringFilter[]).map(key => (
+          <Field key={key} label={STRING_FILTERS[key]} className={key === 'People' ? 'sm:col-span-2' : undefined}>
+            <StringListInput
+              label={STRING_FILTERS[key]}
+              values={draft.filters[key]}
+              onChange={values => updateDraft({ filters: { ...draft.filters, [key]: values } })}
+              limit={50}
               disabled={saving}
             />
           </Field>

@@ -3,6 +3,7 @@ import { ApiError } from '../lib/httpError.js'
 import { invalidateCoverTargetCaches } from '../lib/viewCache.js'
 import type {
   CoverAspectRatioDto,
+  CoverBatchGenerateRequest,
   CoverBatchGenerateResponse,
   CoverColorModeDto,
   CoverFontInfoDto,
@@ -540,6 +541,11 @@ export function formatFontOptionLabel(font: CoverFontInfo): string {
   return suffixes.length > 0 ? `${font.Name}（${suffixes.join(' · ')}）` : font.Name
 }
 
+export function consumeBatchConsent(selectedKeys: readonly string[], forceOverwriteManual: boolean) {
+  const request: CoverBatchGenerateRequest = { TargetKeys: [...selectedKeys], Force: forceOverwriteManual }
+  return { request, forceOverwriteManual: false }
+}
+
 export function formatBatchResultSummary(result: CoverBatchGenerateResponse): string {
   const parts = [`已生成 ${result.Generated}`, `跳过手动 ${result.SkippedManual}`]
   if (result.SkippedExcluded > 0) {
@@ -586,22 +592,22 @@ export function hasDiscretePreviewOptionChange(
  * auto-preview should pause (invalid custom hex mid-keystroke or no preview-affecting diff).
  */
 export function resolveCoverPreviewDebounceMs(
-  lastDispatched: { draft: CoverDraft; seed: number } | null,
+  lastRendered: { draft: CoverDraft; seed: number } | null,
   prevObserved: { draft: CoverDraft; seed: number } | null,
   next: { draft: CoverDraft; seed: number },
 ): number | null {
   if (next.draft.colorMode === 'custom' && !validateHexColor(next.draft.bgColor).ok) {
     return null
   }
-  if (!lastDispatched) {
-    return 0
+  const compareBase = prevObserved ?? lastRendered
+  if (!compareBase) return 0
+  // An aborted request has no reusable image. Keep debouncing edits even while
+  // the first preview is in flight, but never suppress a retry of that draft.
+  if (lastRendered) {
+    const lastPayloadKey = JSON.stringify(buildPreviewPayload(lastRendered.draft, lastRendered.seed))
+    const nextPayloadKey = JSON.stringify(buildPreviewPayload(next.draft, next.seed))
+    if (lastPayloadKey === nextPayloadKey) return null
   }
-  const lastPayloadKey = JSON.stringify(buildPreviewPayload(lastDispatched.draft, lastDispatched.seed))
-  const nextPayloadKey = JSON.stringify(buildPreviewPayload(next.draft, next.seed))
-  if (lastPayloadKey === nextPayloadKey) {
-    return null
-  }
-  const compareBase = prevObserved ?? lastDispatched
   if (hasDiscretePreviewOptionChange(compareBase, next)) {
     return DISCRETE_PREVIEW_DEBOUNCE_MS
   }

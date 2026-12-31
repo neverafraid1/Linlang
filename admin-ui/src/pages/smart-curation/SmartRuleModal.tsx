@@ -107,7 +107,7 @@ export default function SmartRuleModal({
   const [previewing, setPreviewing] = useState(false)
   const [previewError, setPreviewError] = useState('')
   const [preview, setPreview] = useState<VirtualLibraryPreviewResponse | null>(null)
-  const previewSeqRef = useRef(0)
+  const previewRequest = useRef<Promise<VirtualLibraryPreviewResponse> | null>(null)
 
   const isSmartCollection = draft.outputMode === 'collection'
 
@@ -128,7 +128,7 @@ export default function SmartRuleModal({
   }, [])
 
   function invalidatePreview() {
-    previewSeqRef.current++
+    previewRequest.current = null
     setPreviewing(false)
     setPreview(null)
     setPreviewError('')
@@ -185,24 +185,25 @@ export default function SmartRuleModal({
       setPreviewError(built.error || '请检查筛选条件格式')
       return
     }
-    const seq = ++previewSeqRef.current
+    const request = api.previewVirtualLibrary({
+      CollectionType: draft.collectionType,
+      Config: built.config,
+      Limit: 12,
+    })
+    previewRequest.current = request
     setPreviewing(true)
     setPreviewError('')
     try {
-      const result = await api.previewVirtualLibrary({
-        CollectionType: draft.collectionType,
-        Config: built.config,
-        Limit: 12,
-      })
-      if (seq === previewSeqRef.current) {
+      const result = await request
+      if (request === previewRequest.current) {
         setPreview(result)
       }
     } catch (err) {
-      if (seq === previewSeqRef.current) {
+      if (request === previewRequest.current) {
         setPreviewError(err instanceof Error ? err.message : '预览失败')
       }
     } finally {
-      if (seq === previewSeqRef.current) {
+      if (request === previewRequest.current) {
         setPreviewing(false)
       }
     }
@@ -588,10 +589,9 @@ export default function SmartRuleModal({
                   />
                 </Field>
 
-                <Field label="入库时间（近 N 天）">
+                <Field label="入库时间（近 1 至 3650 天）">
                   <Input
-                    type="number"
-                    min={1}
+                    inputMode="numeric"
                     value={draft.addedWithinDays}
                     onChange={e => updateDraft({ addedWithinDays: e.target.value })}
                     placeholder="留空不限"
@@ -675,7 +675,7 @@ export default function SmartRuleModal({
 
               <Field
                 label="置顶条目 ID"
-                hint="逗号分隔的媒体 ID；置顶条目优先排在最前"
+                hint="填写本地媒体正整数 ID，逗号分隔，最多置顶 100 项"
               >
                 <Input
                   value={draft.pinnedItemIdsText}

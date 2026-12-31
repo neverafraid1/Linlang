@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router'
 import {
   AlertTriangle,
@@ -19,8 +19,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { createSingleFlightPoller } from '../lib/singleFlightPoller'
-import { invalidateMigrationCaches } from '../lib/viewCache'
+import { useEmbyImportJobs } from './useEmbyImportJobs'
 import {
   api,
   type EmbyImportFailureItem,
@@ -29,10 +28,8 @@ import {
   type EmbyMigrationModuleSummary,
   type EmbyMigrationPreview,
   type EmbyMigrationSummary,
-  subscribeAdminEvents,
 } from '../api'
 import {
-  applyMigrationProgressEvent,
   buildMigrationRequestPayload,
   buildSubmittedPathMappings,
   clampTimezoneOffset,
@@ -250,14 +247,11 @@ export default function EmbyMigrationPage() {
     String(clampTimezoneOffset(-new Date().getTimezoneOffset())),
   )
 
-  // Jobs
-  const [jobs, setJobs] = useState<EmbyImportJob[]>([])
-  const [activeJobId, setActiveJobId] = useState<string | null>(null)
-  const [loadingJobs, setLoadingJobs] = useState(true)
-  const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(new Set())
-  const knownJobIdsRef = useRef<Set<string>>(new Set())
-  const activeJobIdsRef = useRef<Set<string>>(new Set())
-  const syncRequestSeqRef = useRef(0)
+  const {
+    jobs, activeJobId, setActiveJobId, hasRunningJob, cancellingJobIds,
+    loadingJobs, jobsError, syncJobs, trackSubmittedJob, handleCancelJob, handleDeleteJob,
+    loadMoreHistory, hasMoreHistory, loadingMoreHistory, historyError,
+  } = useEmbyImportJobs()
 
   // Clear in-memory API key on unmount.
   useEffect(() => {
@@ -265,102 +259,6 @@ export default function EmbyMigrationPage() {
       setApiKey('')
     }
   }, [])
-
-  const readJobs = useCallback(async () => {
-    const seq = ++syncRequestSeqRef.current
-    try {
-      const result = await api.getEmbyImportJobs()
-      if (seq !== syncRequestSeqRef.current) return
-      const prevActive = activeJobIdsRef.current
-      let completedTransition = false
-      for (const id of prevActive) {
-        const found = result.find(j => j.Id === id)
-        if (!found || isMigrationJobFinished(found)) {
-          completedTransition = true
-          break
-        }
-      }
-      activeJobIdsRef.current = new Set(result.filter(isMigrationJobActive).map(entry => entry.Id))
-      if (completedTransition) {
-        invalidateMigrationCaches()
-      }
-      knownJobIdsRef.current = new Set(result.map(entry => entry.Id))
-      setJobs(result)
-      setCancellingJobIds(prev => {
-        if (prev.size === 0) return prev
-        const next = new Set(prev)
-        for (const id of prev) {
-          const found = result.find(j => j.Id === id)
-          if (!found || isMigrationJobFinished(found)) {
-            next.delete(id)
-          }
-        }
-        return next.size === prev.size ? prev : next
-      })
-      setActiveJobId(prev => {
-        if (prev && result.some(j => j.Id === prev)) return prev
-        const running = result.find(j => isMigrationJobActive(j))
-        return running ? running.Id : prev
-      })
-    } catch (reason) {
-      if (seq !== syncRequestSeqRef.current) return
-      setError(reason instanceof Error ? reason.message : '无法读取迁移任务列表')
-      throw reason
-    } finally {
-      if (seq === syncRequestSeqRef.current) {
-        setLoadingJobs(false)
-      }
-    }
-  }, [])
-
-  const poller = useMemo(() => createSingleFlightPoller(readJobs), [readJobs])
-  const syncJobs = poller.refresh
-  useEffect(() => {
-    poller.start()
-    return () => {
-      poller.stop()
-      syncRequestSeqRef.current++
-    }
-  }, [poller])
-
-  useEffect(() => {
-    return subscribeAdminEvents(event => {
-      if (event.MessageType === 'AdminEventsReconnected') {
-        syncJobs()
-        return
-      }
-      if (event.MessageType !== 'EmbyMigrationProgress' || !event.Data) return
-      const data = event.Data
-      const jobId = typeof data.JobId === 'string' ? data.JobId : ''
-      if (!jobId) return
-      const done = data.Done === true
-      const isKnown = knownJobIdsRef.current.has(jobId)
-      if (isKnown) {
-        setJobs(current =>
-          current.map(entry => (entry.Id === jobId ? applyMigrationProgressEvent(entry, data) : entry)),
-        )
-      }
-      if (done) {
-        activeJobIdsRef.current.delete(jobId)
-        invalidateMigrationCaches()
-        syncRequestSeqRef.current++
-      }
-      if (done || !isKnown) {
-        syncJobs()
-      }
-    })
-  }, [syncJobs])
-
-  const hasRunningJob = useMemo(
-    () => jobs.some(j => isMigrationJobActive(j)),
-    [jobs],
-  )
-
-  // Periodic authoritative calibration while a job is active so a transient
-  // WebSocket drop/missed terminal event can never strand the page in "running".
-  useEffect(() => {
-    poller.setPolling(hasRunningJob)
-  }, [hasRunningJob, poller])
 
   const activeJob = useMemo(
     () => jobs.find(j => j.Id === activeJobId) ?? null,
@@ -554,12 +452,7 @@ export default function EmbyMigrationPage() {
         CompletedAt: null,
         Libraries: [],
       }
-      syncRequestSeqRef.current++
-      knownJobIdsRef.current.add(accepted.Id)
-      activeJobIdsRef.current.add(accepted.Id)
-      syncJobs()
-      setJobs(curr => [optimisticJob, ...curr.filter(j => j.Id !== accepted.Id)])
-      setActiveJobId(accepted.Id)
+      trackSubmittedJob(optimisticJob)
       // Keep API key and preview alive for the lifetime of this page (cleared on
       // unmount or manual clear) so administrators can migrate libraries in batches
       // without re-pasting credentials each time.
@@ -576,51 +469,6 @@ export default function EmbyMigrationPage() {
       setError(reason instanceof Error ? reason.message : '提交迁移任务失败')
     } finally {
       setSubmitting(false)
-    }
-  }
-
-  async function handleCancelJob(job: EmbyImportJob) {
-    const ok = await feedback.confirm({
-      title: '停止迁移任务',
-      description: '确定要停止当前正在运行的迁移任务吗？已导入的数据会保留，未完成的部分可稍后重新发起迁移。',
-      confirmLabel: '停止任务',
-      danger: true,
-    })
-    if (!ok) return
-    setCancellingJobIds(curr => new Set(curr).add(job.Id))
-    try {
-      await api.cancelEmbyImportJob(job.Id)
-      syncRequestSeqRef.current++
-      feedback.toast.success('已请求停止迁移任务')
-      syncJobs()
-    } catch (reason) {
-      setCancellingJobIds(curr => {
-        const next = new Set(curr)
-        next.delete(job.Id)
-        return next
-      })
-      feedback.toast.exception(reason, '停止迁移任务失败')
-    }
-  }
-
-  async function handleDeleteJob(job: EmbyImportJob) {
-    const ok = await feedback.confirm({
-      title: '删除迁移任务记录',
-      description: '确定删除这条已结束的迁移任务记录吗？不会影响已导入的数据。',
-      confirmLabel: '删除',
-      danger: true,
-    })
-    if (!ok) return
-    try {
-      await api.deleteEmbyImportJob(job.Id)
-      syncRequestSeqRef.current++
-      knownJobIdsRef.current.delete(job.Id)
-      setJobs(curr => curr.filter(j => j.Id !== job.Id))
-      setActiveJobId(current => current === job.Id ? null : current)
-      syncJobs()
-      feedback.toast.success('任务记录已删除')
-    } catch (reason) {
-      feedback.toast.exception(reason, '删除任务记录失败')
     }
   }
 
@@ -648,6 +496,7 @@ export default function EmbyMigrationPage() {
       />
 
       {error && <AlertBanner tone="error">{error}</AlertBanner>}
+      {jobsError && <AlertBanner tone="error">{jobsError}</AlertBanner>}
 
       {/* ── Step 0: 源 Emby 连接 ─────────────────────────────── */}
       <SectionCard
@@ -1280,7 +1129,7 @@ export default function EmbyMigrationPage() {
 
       {/* ── 历史迁移任务 ──────────────────────────────────────── */}
       <SectionCard title="迁移任务历史" icon={<History className="h-4 w-4" />}>
-        {jobs.length === 0 ? (
+        {jobs.length === 0 && (loadingJobs || jobsError) ? null : jobs.length === 0 ? (
           <EmptyState
             icon={<ListVideo className="h-6 w-6" />}
             title="暂无迁移任务记录"
@@ -1348,6 +1197,18 @@ export default function EmbyMigrationPage() {
                 </div>
               )
             })}
+          </div>
+        )}
+        {historyError && <AlertBanner tone="error">{historyError}</AlertBanner>}
+        {hasMoreHistory && (
+          <div className="mt-4 flex justify-center">
+            <Button
+              variant="secondary"
+              disabled={loadingMoreHistory}
+              onClick={() => void loadMoreHistory()}
+            >
+              {loadingMoreHistory ? '加载中…' : '加载更多历史记录'}
+            </Button>
           </div>
         )}
       </SectionCard>

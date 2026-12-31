@@ -22,6 +22,7 @@ import {
   coverDefaultsChanged,
   type CoverTemplateConfig,
   countEligibleBatchTargets,
+  consumeBatchConsent,
   COVER_IMAGE_FORMATS,
   DEFAULT_COVER_BG_COLOR,
   formatBatchResultSummary,
@@ -219,6 +220,8 @@ export default function BatchCoverGeneratorModal({
       setError('请至少选择一个媒体库或合集')
       return
     }
+    const batch = consumeBatchConsent(selectedKeys, forceOverwriteManual)
+    setForceOverwriteManual(batch.forceOverwriteManual)
     setRunningBatch(true)
     setError('')
     setBatchResult(null)
@@ -229,10 +232,7 @@ export default function BatchCoverGeneratorModal({
         if (!mountedRef.current) return
         onSaved?.(updated)
       }
-      const result = await apiAdapter.generateBatch({
-        TargetKeys: selectedKeys,
-        Force: forceOverwriteManual,
-      })
+      const result = await apiAdapter.generateBatch(batch.request)
       invalidateCoverTargetCaches()
       if (!mountedRef.current) return
       setBatchResult(result)

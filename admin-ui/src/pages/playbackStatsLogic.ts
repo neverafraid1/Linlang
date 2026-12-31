@@ -1,3 +1,4 @@
+import { validateNumericDraft } from '../lib/numericInput.js'
 import type { PlaybackStatsCleanupRequest, PlaybackStatsSettings } from '../api'
 
 export type SettingsDraft = Omit<PlaybackStatsSettings, 'AvailableUsers'>
@@ -25,16 +26,27 @@ export function settingsDiffer(persisted: PlaybackStatsSettings, draft: Settings
     [...selected].some(id => !ignored.has(id))
 }
 
+export type PlaybackNumericDraft = Partial<Record<'RetentionDays' | 'MinDurationSecs', string>>
+
 export function playbackSettingsState(
   persistedSettings: PlaybackStatsSettings | null,
   draftSettings: SettingsDraft | null,
   operation: SettingsOperation,
+  raw: PlaybackNumericDraft = {},
 ) {
+  const retention = raw.RetentionDays ?? String(draftSettings?.RetentionDays)
+  const duration = raw.MinDurationSecs ?? String(draftSettings?.MinDurationSecs)
+  const days = validateNumericDraft(retention, 0, 3650)
+  const seconds = validateNumericDraft(duration, 0, 3600)
+  const payload = draftSettings && days.value !== null && seconds.value !== null
+    ? { ...draftSettings, RetentionDays: days.value, MinDurationSecs: seconds.value }
+    : null
   const hasUnsavedSettings = !!persistedSettings && !!draftSettings &&
-    settingsDiffer(persistedSettings, draftSettings)
+    (!payload || settingsDiffer(persistedSettings, payload))
   const settingsBusy = operation !== null
   return {
-    hasUnsavedSettings,
+    hasUnsavedSettings, retention, duration, payload,
+    canSaveSettings: !!payload && hasUnsavedSettings && !settingsBusy,
     settingsBusy,
     settingsLoading: operation === 'loading',
     savingSettings: operation === 'saving',

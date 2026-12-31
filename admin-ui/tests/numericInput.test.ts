@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { commitNumericDraft, parseLiveIntegerDraft } from '../src/lib/numericInput.js'
+import { validateNumericDraft, commitNumericDraft, parseLiveIntegerDraft } from '../src/lib/numericInput.js'
 
 test('parseLiveIntegerDraft allows empty or partial edits without snapping back and commits in-range integers', () => {
   // Backspace to empty must return null so input stays empty while typing
@@ -17,11 +17,13 @@ test('parseLiveIntegerDraft allows empty or partial edits without snapping back 
   assert.equal(parseLiveIntegerDraft('-300', -720, 840), -300)
 })
 
-test('commitNumericDraft clamps out-of-range values and restores clamped fallback on empty/invalid blur', () => {
-  assert.equal(commitNumericDraft('', 1, 256, 32), 32)
-  assert.equal(commitNumericDraft('abc', 1, 256, 32), 32)
-  assert.equal(commitNumericDraft('0', 1, 256, 32), 1)
-  assert.equal(commitNumericDraft('999', 1, 256, 32), 256)
-  assert.equal(commitNumericDraft('64', 1, 256, 32), 64)
-  assert.equal(commitNumericDraft('', 10, 100, 0), 10)
+test('blur never turns an invalid draft into a boundary or fallback policy', () => {
+  for (const raw of ['', ' ', 'abc', '1.5', '-', '1e2', '-1', '200', '999999999999999999999']) {
+    assert.equal(commitNumericDraft(raw, 0, 100, 0), null)
+    const result = validateNumericDraft(raw, 0, 100)
+    assert.ok(result.error)
+    assert.equal(result.value, null)
+  }
+  assert.deepEqual(validateNumericDraft('100', 0, 100), { value: 100, error: null })
+  assert.equal(commitNumericDraft('0', 0, 3650, 7), 0)
 })

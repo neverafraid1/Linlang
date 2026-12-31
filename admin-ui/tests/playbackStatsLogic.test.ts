@@ -121,3 +121,21 @@ test('playback queries keep zero values, omit empty filters and use generated fi
     else Reflect.deleteProperty(globalThis, 'localStorage')
   }
 })
+
+test('invalid raw retention blocks save and cleanup even with unrelated edits', () => {
+  const draft = { ...playbackSettingsDraft(persisted), Enabled: false }
+  for (const RetentionDays of ['', '1e2', '1.2', 'bad', '-1', '3651']) {
+    const state = playbackSettingsState(persisted, draft, null, { RetentionDays })
+    assert.equal(state.retention, RetentionDays)
+    assert.equal(state.canSaveSettings, false)
+    assert.equal(state.payload, null)
+    assert.equal(state.canCleanExpired, false)
+    assert.equal(state.hasUnsavedSettings, true)
+  }
+  assert.equal(playbackSettingsState(persisted, draft, null, { MinDurationSecs: '' }).payload, null)
+  for (const RetentionDays of ['0', '3650']) {
+    const state = playbackSettingsState(persisted, draft, null, { RetentionDays })
+    assert.equal(state.canSaveSettings, true)
+    assert.equal(state.payload?.RetentionDays, Number(RetentionDays))
+  }
+})

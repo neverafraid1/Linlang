@@ -220,7 +220,7 @@ test('validateExternalListDraft validates name, source, maxItems, pinned IDs, an
     ...base,
     name: '  IMDb Top 250  ',
     sourceUrl: 'linaspurinis/top-250-movies',
-    pinnedItemIdsText: '101, 202，101 bad 0',
+    pinnedItemIdsText: '101, 202，101',
     maxItems: '250',
   })
   assert.equal(okResult.ok, true)
@@ -433,4 +433,19 @@ test('inferTraktChartCollectionType auto-switches collectionType and rejects mis
     }).ok,
     true,
   )
+})
+
+test('external list create and update reject mixed invalid pins and enforce the distinct pin limit', () => {
+  const draft = createExternalListDraft(makeList())
+  const ids = Array.from({ length: 100 }, (_, index) => String(index + 1))
+  for (const pinnedItemIdsText of ['101, 202，101 bad 0', '1,-2', '0', '1.2', '9223372036854775808', [...ids, '101'].join(',')]) {
+    const result = validateExternalListDraft({ ...draft, pinnedItemIdsText })
+    assert.ok(!result.ok && result.error.includes('置顶'))
+    assert.equal('payload' in result, false)
+    assert.equal('updatePayload' in result, false)
+  }
+  const valid = validateExternalListDraft({ ...draft, pinnedItemIdsText: [...ids, '1'].join(',') })
+  assert.ok(valid.ok)
+  assert.deepEqual(valid.payload.PinnedItemIds, ids)
+  assert.deepEqual(valid.updatePayload.PinnedItemIds, ids)
 })

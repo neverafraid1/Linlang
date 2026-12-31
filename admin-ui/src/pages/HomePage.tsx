@@ -1,3 +1,4 @@
+import { rememberParentPreview } from '../lib/mediaPreview'
 import { useCallback, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { Film, Star } from 'lucide-react'
@@ -189,9 +190,8 @@ export default function HomePage() {
   const openItemDetail = useCallback(
     (item: BaseItem) => {
       if (item.Type === 'Series' || item.Type === 'Season' || item.Type === 'BoxSet') {
-        navigate(`/media?${new URLSearchParams({ parent: item.Id, origin: 'home' })}`, {
-          state: { parentPreview: item },
-        })
+        rememberParentPreview(item)
+        navigate(`/media?${new URLSearchParams({ parent: item.Id, origin: 'home' })}`)
         return
       }
       setDetailItem(item)

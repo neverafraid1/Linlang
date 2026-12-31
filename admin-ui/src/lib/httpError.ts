@@ -37,7 +37,7 @@ export async function responseError(res: Response): Promise<ApiError> {
   try {
     const body = JSON.parse(text) as Record<string, unknown>
     const detail = body?.message ?? body?.Message ?? body?.error ?? body?.Error
-    const kind = body?.code ?? body?.Code ?? body?.errorCode ?? body?.ErrorCode
+    const kind = body?.code ?? body?.Code ?? body?.errorCode ?? body?.ErrorCode ?? body?.error_code
     if (typeof detail === 'string' && detail.trim()) message = detail
     if (typeof kind === 'string') code = kind
   } catch {

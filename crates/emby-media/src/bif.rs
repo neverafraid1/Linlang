@@ -192,6 +192,8 @@ async fn generate_bif_asset(
     if params.cancel_rx.is_some_and(|rx| *rx.borrow()) {
         return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
+    let protocol_whitelist = crate::strm::input_protocol_whitelist(params.media_input)
+        .map_err(MediaError::ValidationError)?;
     tokio::fs::create_dir_all(dir).await.map_err(|e| {
         MediaError::IoError(std::io::Error::new(
             e.kind(),
@@ -207,6 +209,7 @@ async fn generate_bif_asset(
     let (duration_secs, is_hdr) = probe_duration_and_hdr(
         params.ffprobe_path,
         params.media_input,
+        protocol_whitelist,
         params.cancel_rx,
         known,
     )
@@ -227,6 +230,7 @@ async fn generate_bif_asset(
         run_ffmpeg_thumbnail_extract(
             params.ffmpeg_path,
             params.media_input,
+            protocol_whitelist,
             &staging_dir,
             width,
             interval_secs,
@@ -332,6 +336,7 @@ async fn clear_generated_frames(dir: &Path) -> MediaResult<()> {
 async fn probe_duration_and_hdr(
     ffprobe_path: &Path,
     input: &str,
+    protocol_whitelist: &str,
     cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     known: Option<f64>,
 ) -> MediaResult<(f64, bool)> {
@@ -339,6 +344,7 @@ async fn probe_duration_and_hdr(
         return Err(MediaError::InternalError("BIF extraction cancelled".into()));
     }
     let mut command = media_command(ffprobe_path);
+    command.args(["-protocol_whitelist", protocol_whitelist]);
     thumbnail::apply_remote_input_timeout(&mut command, input);
     if known.is_none() {
         command.arg("-show_format");
@@ -394,9 +400,11 @@ async fn probe_duration_and_hdr(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_thumbnail_extract_once(
     ffmpeg_path: &Path,
     input: &str,
+    protocol_whitelist: &str,
     output_pattern: &Path,
     filter: &str,
     use_vulkan: bool,
@@ -412,6 +420,8 @@ async fn run_ffmpeg_thumbnail_extract_once(
         "1",
         "-filter_threads",
         "1",
+        "-protocol_whitelist",
+        protocol_whitelist,
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
     thumbnail::apply_remote_input_timeout(&mut command, input);
@@ -446,9 +456,11 @@ async fn run_ffmpeg_thumbnail_extract_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_thumbnail_extract(
     ffmpeg_path: &Path,
     input: &str,
+    protocol_whitelist: &str,
     dir: &Path,
     width: i32,
     interval_secs: u32,
@@ -473,6 +485,7 @@ async fn run_ffmpeg_thumbnail_extract(
                 let output = run_ffmpeg_thumbnail_extract_once(
                     ffmpeg_path,
                     input,
+                    protocol_whitelist,
                     &output_pattern,
                     &filter,
                     vulkan,
@@ -480,17 +493,17 @@ async fn run_ffmpeg_thumbnail_extract(
                 )
                 .await?;
                 if output.status.success() {
-                    return Ok(true);
+                    return Ok(thumbnail::FilterAttempt::Succeeded);
                 }
-                if last {
-                    return Err(thumbnail::format_redacted_process_error(
-                        "ffmpeg thumbnail extraction",
-                        output.status,
-                        &output.stderr,
-                    ));
+                if !last && thumbnail::is_retryable_hdr_filter_error(&output.stderr) {
+                    clear_generated_frames(dir).await?;
+                    return Ok(thumbnail::FilterAttempt::FallbackToNextFilter);
                 }
-                clear_generated_frames(dir).await?;
-                Ok(false)
+                Err(thumbnail::format_redacted_process_error(
+                    "ffmpeg thumbnail extraction",
+                    output.status,
+                    &output.stderr,
+                ))
             }
         },
     )
@@ -756,7 +769,7 @@ for arg in "$@"; do
 done
 # Simulate Vulkan failure so fallback exercises zscale
 case "$*" in
-  *libplacebo*) exit 1 ;;
+  *libplacebo*) echo "Failed to configure libplacebo vulkan hwdevice" >&2; exit 1 ;;
 esac
 for last in "$@"; do :; done
 out_dir="$(dirname "$last")"
@@ -884,7 +897,7 @@ exit 0
             ffprobe_path: &fail_ffprobe,
             item_id: 9002,
             content_revision: 0,
-            media_input: "https://user:pw@cdn.example.com/hdr.mkv?token=leak",
+            media_input: "https://cdn.example.com/hdr.mkv?token=leak",
             run_time_ticks: Some(600_000_000),
             width_px: Some(3840),
             height_px: Some(2160),
@@ -895,6 +908,33 @@ exit 0
         .unwrap_err()
         .to_string();
         assert!(!err.contains("leak") && !err.contains("pw"), "{err}");
+
+        // Unsafe URI schemes, IMDS URLs, and embedded credentials are rejected before spawning ffprobe.
+        for blocked in [
+            "file:///etc/passwd",
+            "subfile://etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:pw@cdn.example.com/hdr.mkv",
+        ] {
+            let blocked_err = ensure_bif_asset_for_item(BifGenerateParams {
+                cache_dir: &cache_dir,
+                ffmpeg_path: Path::new("/bin/false"),
+                ffprobe_path: Path::new("/bin/false"),
+                item_id: 9004,
+                content_revision: 0,
+                media_input: blocked,
+                run_time_ticks: Some(200_000_000),
+                width_px: Some(1920),
+                height_px: Some(1080),
+                requested_width: Some(320),
+                cancel_rx: None,
+            })
+            .await;
+            assert!(
+                matches!(blocked_err, Err(MediaError::ValidationError(_))),
+                "expected ValidationError for {blocked}, got {blocked_err:?}"
+            );
+        }
 
         // Remote HTTP(S) inputs receive -rw_timeout for both ffprobe and ffmpeg.
         let log = root.join("remote-args.log");
@@ -956,6 +996,59 @@ exit 0
             args.matches("-rw_timeout").count(),
             2,
             "expected -rw_timeout on both ffprobe and ffmpeg: {args}"
+        );
+        assert_eq!(
+            args.matches("-protocol_whitelist http,https,tcp,tls,crypto")
+                .count(),
+            2,
+            "expected remote -protocol_whitelist on both ffprobe and ffmpeg: {args}"
+        );
+
+        // Permanent FFmpeg input error must abort on attempt 1 without HDR fallback retries.
+        let hdr_probe = root.join("hdr-ffprobe.sh");
+        tokio::fs::write(
+            &hdr_probe,
+            "#!/bin/sh\nprintf '{\"format\":{\"duration\":\"20.0\"},\"streams\":[{\"color_transfer\":\"smpte2084\"}]}'\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&hdr_probe, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let perm_log = root.join("perm-ffmpeg.log");
+        let perm_ffmpeg = root.join("perm-ffmpeg.sh");
+        tokio::fs::write(
+            &perm_ffmpeg,
+            format!(
+                "#!/bin/sh\necho call >> \"{}\"\necho \"[https] HTTP error 403 Forbidden\" >&2\nexit 1\n",
+                perm_log.display()
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::set_permissions(&perm_ffmpeg, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        let perm_err = ensure_bif_asset_for_item(BifGenerateParams {
+            cache_dir: &cache_dir,
+            ffmpeg_path: &perm_ffmpeg,
+            ffprobe_path: &hdr_probe,
+            item_id: 9005,
+            content_revision: 0,
+            media_input: "https://cdn.example.com/forbidden.mkv",
+            run_time_ticks: Some(200_000_000),
+            width_px: Some(3840),
+            height_px: Some(2160),
+            requested_width: Some(320),
+            cancel_rx: None,
+        })
+        .await;
+        assert!(perm_err.is_err());
+        let perm_calls = tokio::fs::read_to_string(&perm_log).await.unwrap();
+        assert_eq!(
+            perm_calls.lines().count(),
+            1,
+            "permanent 403 error must not retry HDR fallback filters: {perm_calls}"
         );
 
         let _ = tokio::fs::remove_dir_all(&root).await;

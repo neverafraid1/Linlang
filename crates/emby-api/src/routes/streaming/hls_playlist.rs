@@ -36,18 +36,30 @@ pub(super) async fn hls_master(
         Ok(cap) => cap,
         Err(error) => return error.into_response(),
     };
-    clamp_query_bitrates(&mut q, remote_cap);
+    let playback = match hls_playback(&q, &auth, row.id) {
+        Ok(playback) => playback,
+        Err(error) => return error.into_response(),
+    };
+    if plan_stream_query_bitrates(
+        &mut q,
+        &row,
+        &playback.video_codec,
+        &playback.audio_codec,
+        PlaybackOutput::Hls,
+        remote_cap,
+    )
+    .is_err()
+    {
+        return remote_bitrate_forbidden_response();
+    }
     if method != Method::HEAD && row.play_path().is_none_or(|path| path.trim().is_empty()) {
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
     let video_transcoding_enabled = permissions.allows("EnableVideoPlaybackTranscoding");
     let content = if method == Method::HEAD {
-        if let Err(error) = hls_playback(&q, &auth, row.id) {
-            return error.into_response();
-        }
         Body::empty()
     } else {
-        match build_hls_master_playlist(&row, &auth, video_transcoding_enabled, &q) {
+        match build_hls_master_playlist(&row, &auth, video_transcoding_enabled, &q, remote_cap) {
             Ok(manifest) => Body::from(manifest),
             Err(error) => return error.into_response(),
         }
@@ -71,7 +83,7 @@ pub(super) fn hls_playback(
     auth: &AuthenticatedUser,
     item_id: i64,
 ) -> ApiResult<HlsPlayback> {
-    let device_id = effective_stream_device_id(auth, q.device_id.as_deref()).to_owned();
+    let device_id = effective_stream_device_id(auth).to_owned();
     let video_codec = normalize_requested_video_codec(q.video_codec.as_deref(), "h264")?;
     let audio_codec = normalize_requested_audio_codec(q.audio_codec.as_deref(), "aac")?;
     let session_id = hls_session_id(q, auth, item_id, &device_id, &video_codec, &audio_codec);
@@ -169,6 +181,7 @@ async fn hls_playlist_head_ok_response(
     if let Some(path) = playlist_path
         && let Ok(content) = tokio::fs::read_to_string(path).await
         && content.contains("#EXTM3U")
+        && content.contains("#EXTINF:")
     {
         let token = query_token(auth);
         let rewritten = rewrite_hls_playlist_urls(&content, &token, media_source_id);
@@ -221,7 +234,7 @@ pub(super) async fn hls_media_playlist(
         match try_prepare_reusable_hls(
             &state,
             &auth,
-            &mut q,
+            &q,
             parsed_id,
             &media_source_id,
             &user_id_str,
@@ -300,30 +313,18 @@ async fn start_or_preview_hls_playlist(
         Ok(item) => item,
         Err(response) => return response,
     };
-    let path = match row.play_path().map(str::to_owned) {
-        Some(p) => p,
-        None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
-    };
-    if let Err(error) = validate_transcode_source_path(&row, &path) {
-        return ApiError::from(error).into_response();
-    }
-    let path = if row.remote() {
-        path
-    } else {
-        match state.delivery.authorize_local_media_path(&row, &path).await {
-            Ok(verified) => verified.to_string_lossy().into_owned(),
-            Err(error) => return ApiError::from(error).into_response(),
-        }
+    let (logical_path, execution_path) = match resolve_transcode_paths(state, &row).await {
+        Ok(paths) => paths,
+        Err(response) => return response,
     };
     let remote_cap =
         match resolve_streaming_remote_bitrate_cap(state, &permissions, headers, peer).await {
             Ok(cap) => cap,
             Err(error) => return error.into_response(),
         };
-    clamp_query_bitrates(&mut q, remote_cap);
 
     let HlsPlayback {
-        session_id,
+        mut session_id,
         device_id,
         video_codec,
         audio_codec,
@@ -331,13 +332,14 @@ async fn start_or_preview_hls_playlist(
         Ok(playback) => playback,
         Err(error) => return error.into_response(),
     };
-    let params = match build_transcode_params(
+    let mut params = match build_transcode_params(
         state,
         &row,
-        path,
+        logical_path,
+        execution_path,
         &q,
-        video_codec,
-        audio_codec,
+        video_codec.clone(),
+        audio_codec.clone(),
         "hls".into(),
         Some(3),
         Some(session_id.clone()),
@@ -353,9 +355,22 @@ async fn start_or_preview_hls_playlist(
     {
         return response;
     }
-    if exceeds_remote_copy_bitrate(&row, &plan, remote_cap) {
-        return remote_bitrate_forbidden_response();
-    }
+    let budget =
+        match apply_remote_bitrate_budget(&mut params, &row, &q, PlaybackOutput::Hls, remote_cap) {
+            Ok(budget) => budget,
+            Err(_) => return remote_bitrate_forbidden_response(),
+        };
+    apply_hls_budget_to_session(
+        &budget,
+        &mut q,
+        &mut params,
+        &mut session_id,
+        auth,
+        item_id,
+        &device_id,
+        &video_codec,
+        &audio_codec,
+    );
 
     let target = StreamTarget {
         session_id,
@@ -408,4 +423,29 @@ async fn start_or_preview_hls_playlist(
             q.media_source_id.as_deref(),
         ),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_hls_budget_to_session(
+    budget: &BitrateBudget,
+    q: &mut StreamQuery,
+    params: &mut TranscodeParams,
+    session_id: &mut String,
+    auth: &AuthenticatedUser,
+    item_id: i64,
+    device_id: &str,
+    video_codec: &str,
+    audio_codec: &str,
+) {
+    if !budget.cap_enforced {
+        return;
+    }
+    if let Some(video_kbps) = budget.encoded_video_kbps() {
+        q.video_bit_rate = Some(video_kbps.saturating_mul(1_000));
+    }
+    if let Some(audio_kbps) = budget.encoded_audio_kbps() {
+        q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
+    }
+    *session_id = hls_session_id(q, auth, item_id, device_id, video_codec, audio_codec);
+    params.play_session_id = Some(session_id.clone());
 }

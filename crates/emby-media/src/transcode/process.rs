@@ -20,6 +20,7 @@ impl TranscodeManager {
     ) -> (watch::Sender<bool>, watch::Receiver<ProcessOutcome>) {
         let session_id = task.session_id.clone();
         let generation = task.generation;
+        let uses_hardware = task.plan.hardware.is_some();
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let (proc_outcome_tx, proc_outcome_rx) = watch::channel(ProcessOutcome::Running);
         let stderr_handle = stderr.map(spawn_stderr_collector);
@@ -66,8 +67,14 @@ impl TranscodeManager {
 
             let stderr_capture = collect_stderr_tail(stderr_handle).await;
             let completed_successfully = status.as_ref().is_ok_and(|status| status.success());
-            let outcome =
-                classify_process_exit(&session_id, mode, status, was_cancelled, &stderr_capture);
+            let outcome = classify_process_exit(
+                &session_id,
+                mode,
+                uses_hardware,
+                status,
+                was_cancelled,
+                &stderr_capture,
+            );
 
             tasks.remove_if(&session_id, |_, task| task.generation == generation);
             controls.remove_if(&session_id, |_, control| control.generation == generation);
@@ -99,9 +106,113 @@ impl TranscodeManager {
     }
 }
 
+const PERMANENT_INPUT_OR_NETWORK_PATTERNS: &[&str] = &[
+    "error opening input",
+    "invalid data found when processing input",
+    "moov atom not found",
+    "server returned 4",
+    "server returned 5",
+    "connection refused",
+    "connection timed out",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "protocol not on whitelist",
+    "could not find codec parameters",
+];
+
+const OS_PATH_ERROR_PATTERNS: &[&str] = &[
+    "no such file or directory",
+    "permission denied",
+    "operation not permitted",
+    "is a directory",
+];
+
+const HARDWARE_DEVICE_INIT_MARKERS: &[&str] = &[
+    "avhwdevicecontext",
+    "device creation failed",
+    "failed to initialise vaapi",
+    "failed to initialize vaapi",
+    "cannot load libcuda",
+    "cannot load libnvcuvid",
+    "/dev/dri/",
+];
+
+const HARDWARE_FALLBACK_ALLOWLIST_PATTERNS: &[&str] = &[
+    "cannot load libcuda",
+    "cannot load libnvcuvid",
+    "no nvenc capable devices",
+    "no capable devices found",
+    "device creation failed",
+    "failed to initialise vaapi",
+    "failed to initialize vaapi",
+    "failed to create a hardware device",
+    "failed to create direct3d",
+    "avhwdevicecontext",
+    "avhwframescontext",
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "h264_vaapi",
+    "hevc_vaapi",
+    "h264_qsv",
+    "hevc_qsv",
+    "h264_videotoolbox",
+    "hevc_videotoolbox",
+    "nvenc",
+    "cuda_error",
+    "cuvid",
+    "vaapi_",
+    "vaapi ",
+    " vaapi",
+    "qsv_",
+    "qsv ",
+    " qsv",
+    "libmfx",
+    "mfx_",
+    "videotoolbox",
+    "hwaccel",
+    "hwupload",
+    "hwdownload",
+    "scale_cuda",
+    "scale_vaapi",
+    "scale_qsv",
+    "vpp_qsv",
+    "impossible to convert between the formats",
+    "error while opening encoder",
+    "openencodesessionex failed",
+    "openencode session failed",
+    "incompatible client key",
+    "driver does not support",
+];
+
+/// Explicit allowlist classifying whether an FFmpeg non-zero exit stderr tail
+/// reflects a hardware init/device/encoder/hwfilter failure eligible for CPU
+/// fallback, excluding permanent input, permission, HTTP, and corrupt-media errors.
+pub(super) fn is_hardware_fallback_eligible_stderr(stderr_tail: &str) -> bool {
+    let lower = stderr_tail.to_ascii_lowercase();
+    if PERMANENT_INPUT_OR_NETWORK_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return false;
+    }
+    if OS_PATH_ERROR_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+    {
+        return HARDWARE_DEVICE_INIT_MARKERS
+            .iter()
+            .any(|marker| lower.contains(marker));
+    }
+    HARDWARE_FALLBACK_ALLOWLIST_PATTERNS
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
 fn classify_process_exit(
     session_id: &str,
     mode: &'static str,
+    uses_hardware: bool,
     status: std::io::Result<std::process::ExitStatus>,
     was_cancelled: bool,
     stderr: &StderrCapture,
@@ -134,15 +245,21 @@ fn classify_process_exit(
             ProcessOutcome::Succeeded
         }
         Ok(exit) => {
+            let hardware_fallback_eligible =
+                uses_hardware && is_hardware_fallback_eligible_stderr(&stderr.tail);
             warn!(
                 %session_id,
                 mode,
                 %exit,
+                hardware_fallback_eligible,
                 stderr_bytes = stderr.total_bytes,
                 stderr_tail = %stderr.tail,
                 "FFmpeg exited unexpectedly with non-zero status"
             );
-            ProcessOutcome::Failed(format!("FFmpeg {mode} exited with status {exit}"))
+            ProcessOutcome::Failed {
+                reason: format!("FFmpeg {mode} exited with status {exit}"),
+                hardware_fallback_eligible,
+            }
         }
         Err(error) => {
             error!(
@@ -153,7 +270,10 @@ fn classify_process_exit(
                 stderr_tail = %stderr.tail,
                 "FFmpeg process wait failed"
             );
-            ProcessOutcome::Failed(format!("FFmpeg {mode} wait failed: {error}"))
+            ProcessOutcome::Failed {
+                reason: format!("FFmpeg {mode} wait failed: {error}"),
+                hardware_fallback_eligible: false,
+            }
         }
     }
 }

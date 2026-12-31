@@ -10,11 +10,12 @@ use emby_dto::admin::{
     DirectLinkConfigView, DirectLinkNetworkPolicy, DirectLinkTestRequest,
     UpdateDirectLinkConfigPayload,
 };
+use emby_media::probe::LocalProbeRootPolicy;
 use emby_playback::{
     delivery::{DeliveryPlan, DirectPlay},
     direct_link::{
-        CONFIG_UNAVAILABLE, DirectLinkContext, DirectLinkRequestType, DirectLinkService,
-        ResolvedDirectLink,
+        CONFIG_UNAVAILABLE, DIRECT_LINK_SETTING_KEY, DirectLinkConfig, DirectLinkContext,
+        DirectLinkRequestType, DirectLinkService, ResolvedDirectLink,
     },
 };
 use serde_json::Value;
@@ -104,6 +105,8 @@ pub struct Delivery {
     cache_dir: PathBuf,
     #[cfg(test)]
     test_library_roots: Option<Vec<PathBuf>>,
+    #[cfg(test)]
+    test_other_library_roots: Vec<PathBuf>,
 }
 impl crate::runtime::ServiceFactory {
     pub fn delivery(
@@ -121,6 +124,8 @@ impl crate::runtime::ServiceFactory {
             cache_dir: self.config.cache_dir.clone(),
             #[cfg(test)]
             test_library_roots: None,
+            #[cfg(test)]
+            test_other_library_roots: Vec::new(),
         }
     }
 }
@@ -274,28 +279,36 @@ impl Delivery {
         self
     }
 
-    async fn resolve_base_library_roots(
+    #[cfg(test)]
+    pub(crate) fn with_test_other_library_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.test_other_library_roots = roots;
+        self
+    }
+
+    async fn resolve_base_library_policy(
         &self,
         library_id: i64,
         include_local_strm_roots: bool,
-    ) -> AppResult<Vec<PathBuf>> {
+    ) -> AppResult<LocalProbeRootPolicy> {
         #[cfg(test)]
         if let Some(roots) = &self.test_library_roots {
-            let mut canonical = Vec::new();
-            for root in roots {
-                push_canonical_root(&mut canonical, root).await?;
-            }
+            let mut raw = LocalProbeRootPolicy::direct_only(roots.clone());
             if include_local_strm_roots {
-                append_runtime_local_strm_roots(
-                    &mut canonical,
+                append_runtime_local_strm_roots_raw(
+                    &mut raw.shared_roots,
+                    None,
+                    library_id,
                     Some(&self.clouddrive),
                     Some(&self.direct_link),
                 )
                 .await?;
+                if !raw.shared_roots.is_empty() {
+                    raw.excluded_roots = self.test_other_library_roots.clone();
+                }
             }
-            return Ok(canonical);
+            return canonicalize_read_policy(&raw).await;
         }
-        load_library_read_roots(
+        load_library_read_policy(
             &self.accounts.db,
             library_id,
             include_local_strm_roots,
@@ -313,10 +326,10 @@ impl Delivery {
         row: &DeliverySource,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
-        let roots = self
-            .resolve_base_library_roots(row.library_id, row.is_local_strm())
+        let policy = self
+            .resolve_base_library_policy(row.library_id, row.is_local_strm())
             .await?;
-        open_verified_file_in_roots(Path::new(path), &roots)
+        open_verified_file_in_policy(Path::new(path), &policy)
             .await
             .map_err(AppError::from)
     }
@@ -343,7 +356,10 @@ impl Delivery {
         item_id: i64,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
-        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        let mut roots = self
+            .resolve_base_library_policy(library_id, false)
+            .await?
+            .direct_roots;
         push_canonical_root(
             &mut roots,
             &self.data_dir.join("subtitles").join(item_id.to_string()),
@@ -368,7 +384,10 @@ impl Delivery {
         item_id: i64,
         path: &str,
     ) -> AppResult<VerifiedLocalFile> {
-        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        let mut roots = self
+            .resolve_base_library_policy(library_id, false)
+            .await?
+            .direct_roots;
         push_canonical_root(
             &mut roots,
             &self.cache_dir.join("attachments").join(item_id.to_string()),
@@ -388,7 +407,10 @@ impl Delivery {
         item_id: i64,
         path: &Path,
     ) -> AppResult<Option<PathBuf>> {
-        let mut roots = self.resolve_base_library_roots(library_id, false).await?;
+        let mut roots = self
+            .resolve_base_library_policy(library_id, false)
+            .await?
+            .direct_roots;
         push_canonical_root(
             &mut roots,
             &self.data_dir.join("subtitles").join(item_id.to_string()),
@@ -492,13 +514,14 @@ async fn resolve_opened_file_canonical_path(
 }
 
 /// Open `path` for read and verify via the opened file descriptor that:
-/// 1. `path` is absolute and `allowed_roots` is non-empty,
+/// 1. `path` is absolute and `policy` has at least one allowed root,
 /// 2. the opened object is a regular file (rejecting directories, FIFOs, sockets),
-/// 3. the opened object's kernel-resolved canonical path lies within `allowed_roots`
-///    (blocking leaf symlink escapes, parent symlink escapes, and TOCTOU races).
-pub async fn open_verified_file_in_roots(
+/// 3. the opened object's kernel-resolved canonical path satisfies `policy.allows`
+///    (blocking leaf symlink escapes, parent symlink escapes, cross-library root
+///    escapes through shared STRM prefixes, and TOCTOU races).
+pub async fn open_verified_file_in_policy(
     path: &Path,
-    allowed_roots: &[PathBuf],
+    policy: &LocalProbeRootPolicy,
 ) -> Result<VerifiedLocalFile, LocalFileOpenError> {
     if !path.is_absolute() {
         return Err(LocalFileOpenError::OutsideAllowedRoots(
@@ -513,7 +536,7 @@ pub async fn open_verified_file_in_roots(
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if allowed_roots.is_empty() || path_known_outside_roots(path, allowed_roots).await {
+            if policy.is_empty() || path_known_outside_policy(path, policy).await {
                 return Err(LocalFileOpenError::OutsideAllowedRoots(
                     "File path is outside authorized storage roots".into(),
                 ));
@@ -525,13 +548,13 @@ pub async fn open_verified_file_in_roots(
     if !pre_meta.is_file() {
         return Err(LocalFileOpenError::NotFound);
     }
-    if allowed_roots.is_empty() {
+    if policy.is_empty() {
         return Err(LocalFileOpenError::OutsideAllowedRoots(
             "No authorized storage roots available".into(),
         ));
     }
     if let Ok(canon) = tokio::fs::canonicalize(path).await
-        && !canonical_path_in_roots(&canon, allowed_roots)
+        && !policy.allows(&canon)
     {
         tracing::warn!(
             path = %path.display(),
@@ -552,7 +575,7 @@ pub async fn open_verified_file_in_roots(
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Err(LocalFileOpenError::NotFound),
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            if path_known_outside_roots(path, allowed_roots).await {
+            if path_known_outside_policy(path, policy).await {
                 return Err(LocalFileOpenError::OutsideAllowedRoots(
                     "File path is outside authorized storage roots".into(),
                 ));
@@ -568,7 +591,7 @@ pub async fn open_verified_file_in_roots(
     }
 
     let canonical_path = resolve_opened_file_canonical_path(&file, path, &metadata).await?;
-    if !canonical_path_in_roots(&canonical_path, allowed_roots) {
+    if !policy.allows(&canonical_path) {
         tracing::warn!(
             path = %path.display(),
             resolved = %canonical_path.display(),
@@ -586,14 +609,24 @@ pub async fn open_verified_file_in_roots(
     })
 }
 
-async fn path_known_outside_roots(path: &Path, allowed_roots: &[PathBuf]) -> bool {
+/// Open `path` for read and verify via the opened file descriptor that it lies
+/// within `allowed_roots`.
+pub async fn open_verified_file_in_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<VerifiedLocalFile, LocalFileOpenError> {
+    let policy = LocalProbeRootPolicy::direct_only(allowed_roots.to_vec());
+    open_verified_file_in_policy(path, &policy).await
+}
+
+async fn path_known_outside_policy(path: &Path, policy: &LocalProbeRootPolicy) -> bool {
     if let Ok(canon) = tokio::fs::canonicalize(path).await {
-        return !canonical_path_in_roots(&canon, allowed_roots);
+        return !policy.allows(&canon);
     }
     if let Some(parent) = path.parent()
         && let Ok(canon_parent) = tokio::fs::canonicalize(parent).await
     {
-        return !canonical_path_in_roots(&canon_parent, allowed_roots);
+        return !policy.allows(&canon_parent);
     }
     false
 }
@@ -698,66 +731,175 @@ pub fn allowed_local_strm_roots_from_options(options: &Value) -> AppResult<Vec<P
     Ok(roots)
 }
 
-async fn append_runtime_local_strm_roots(
-    roots: &mut Vec<PathBuf>,
+fn push_raw_root(out: &mut Vec<PathBuf>, candidate: &Path) {
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return;
+    }
+    let path = candidate.to_path_buf();
+    if !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn append_direct_link_prefixes_for_library(
+    shared_roots: &mut Vec<PathBuf>,
+    library_id: i64,
+    cfg: &DirectLinkConfig,
+) {
+    if !cfg.enabled {
+        return;
+    }
+    if !cfg.library_ids.is_empty() && !cfg.library_ids.contains(&library_id) {
+        return;
+    }
+    for prefix in &cfg.path_prefixes {
+        push_raw_root(shared_roots, Path::new(prefix.trim()));
+    }
+}
+
+async fn append_runtime_local_strm_roots_raw(
+    shared_roots: &mut Vec<PathBuf>,
+    db: Option<&emby_db::PgPool>,
+    library_id: i64,
     clouddrive: Option<&emby_clouddrive::CloudDriveService>,
     direct_link: Option<&DirectLinkService>,
 ) -> AppResult<()> {
     let env_roots = emby_core::settings::allowed_local_strm_roots_from_env()
         .map_err(|err| AppError::InternalError(err.into()))?;
     for root in env_roots {
-        push_canonical_root(roots, &root).await?;
+        push_raw_root(shared_roots, &root);
     }
     if let Some(cloud) = clouddrive {
         for root in cloud.authorized_mount_roots().await {
-            push_canonical_root(roots, Path::new(&root)).await?;
+            push_raw_root(shared_roots, Path::new(&root));
         }
     }
     if let Some(dl) = direct_link {
-        let cfg = dl.config();
-        for prefix in &cfg.path_prefixes {
-            let trimmed = prefix.trim();
-            let candidate = Path::new(trimmed);
-            if candidate.is_absolute()
-                && !candidate
-                    .components()
-                    .any(|component| component == Component::ParentDir)
-            {
-                push_canonical_root(roots, candidate).await?;
+        if dl.load_failure().is_none() {
+            let cfg = dl.config();
+            append_direct_link_prefixes_for_library(shared_roots, library_id, &cfg);
+        }
+    } else if let Some(pool) = db
+        && let Some(raw) = emby_db::repo::settings::get(pool, DIRECT_LINK_SETTING_KEY).await?
+    {
+        match DirectLinkConfig::parse_json_str(&raw) {
+            Ok(cfg) => append_direct_link_prefixes_for_library(shared_roots, library_id, &cfg),
+            Err(error) => {
+                tracing::warn!(
+                    library_id,
+                    %error,
+                    "Ignoring malformed persisted DirectLink configuration when resolving local STRM roots"
+                );
             }
         }
     }
     Ok(())
 }
 
-/// Load canonicalized authorized read roots for a library.
+/// Load un-canonicalized authorized read root policy for `library_id` using
+/// strictly database + in-memory configuration (zero target filesystem I/O).
 ///
-/// Ordinary media uses ONLY the library's configured roots. Local STRM targets
-/// additionally authorize explicitly configured `AllowedLocalStrmRoots`,
-/// `ALLOWED_LOCAL_STRM_ROOTS`, active CloudDrive2 mount prefixes, and
-/// configured DirectLink path prefixes.
-pub async fn load_library_read_roots(
+/// Ordinary media uses ONLY the library's configured roots (`direct_roots`).
+/// Local STRM targets additionally authorize:
+/// - explicit per-library `AllowedLocalStrmRoots` (`direct_roots`),
+/// - runtime `ALLOWED_LOCAL_STRM_ROOTS`, active mounted CloudDrive2 roots, and
+///   enabled DirectLink `path_prefixes` scoped to `library_id` (`shared_roots`),
+///   while excluding any root belonging exclusively to another library
+///   (`excluded_roots`) so a shared mount prefix cannot leak across libraries.
+pub async fn load_raw_library_read_policy(
     db: &emby_db::PgPool,
     library_id: i64,
     include_local_strm_roots: bool,
     clouddrive: Option<&emby_clouddrive::CloudDriveService>,
     direct_link: Option<&DirectLinkService>,
-) -> AppResult<Vec<PathBuf>> {
+) -> AppResult<LocalProbeRootPolicy> {
     let library = emby_db::repo::libraries::get_by_id(db, library_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Library {library_id} not found")))?;
-    let raw_paths = crate::library_helpers::library_paths(&library)?;
-    let mut roots = Vec::new();
-    for raw in raw_paths {
-        push_canonical_root(&mut roots, Path::new(&raw)).await?;
+    let mut direct_roots = Vec::new();
+    for raw in crate::library_helpers::library_paths(&library)? {
+        push_raw_root(&mut direct_roots, Path::new(&raw));
     }
+    let mut shared_roots = Vec::new();
+    let mut excluded_roots = Vec::new();
     if include_local_strm_roots {
         for opt_root in allowed_local_strm_roots_from_options(&library.options)? {
-            push_canonical_root(&mut roots, &opt_root).await?;
+            push_raw_root(&mut direct_roots, &opt_root);
         }
-        append_runtime_local_strm_roots(&mut roots, clouddrive, direct_link).await?;
+        append_runtime_local_strm_roots_raw(
+            &mut shared_roots,
+            Some(db),
+            library_id,
+            clouddrive,
+            direct_link,
+        )
+        .await?;
+        if !shared_roots.is_empty() {
+            for (other_id, paths) in
+                crate::library_helpers::physical_library_paths(db, None).await?
+            {
+                if other_id == library_id {
+                    continue;
+                }
+                for raw in paths {
+                    push_raw_root(&mut excluded_roots, Path::new(&raw));
+                }
+            }
+        }
     }
-    Ok(roots)
+    Ok(LocalProbeRootPolicy {
+        direct_roots,
+        shared_roots,
+        excluded_roots,
+    })
+}
+
+/// Canonicalize a raw read root policy on disk for in-process verification.
+pub async fn canonicalize_read_policy(
+    raw: &LocalProbeRootPolicy,
+) -> AppResult<LocalProbeRootPolicy> {
+    let mut direct_roots = Vec::with_capacity(raw.direct_roots.len());
+    for root in &raw.direct_roots {
+        push_canonical_root(&mut direct_roots, root).await?;
+    }
+    let mut shared_roots = Vec::with_capacity(raw.shared_roots.len());
+    for root in &raw.shared_roots {
+        push_canonical_root(&mut shared_roots, root).await?;
+    }
+    let mut excluded_roots = Vec::with_capacity(raw.excluded_roots.len());
+    if !shared_roots.is_empty() {
+        for root in &raw.excluded_roots {
+            push_canonical_root(&mut excluded_roots, root).await?;
+        }
+    }
+    Ok(LocalProbeRootPolicy {
+        direct_roots,
+        shared_roots,
+        excluded_roots,
+    })
+}
+
+/// Load canonicalized authorized read root policy for a library.
+pub async fn load_library_read_policy(
+    db: &emby_db::PgPool,
+    library_id: i64,
+    include_local_strm_roots: bool,
+    clouddrive: Option<&emby_clouddrive::CloudDriveService>,
+    direct_link: Option<&DirectLinkService>,
+) -> AppResult<LocalProbeRootPolicy> {
+    let raw = load_raw_library_read_policy(
+        db,
+        library_id,
+        include_local_strm_roots,
+        clouddrive,
+        direct_link,
+    )
+    .await?;
+    canonicalize_read_policy(&raw).await
 }
 
 /// Shared local media/STRM path verifier for background probe and preview
@@ -770,9 +912,9 @@ pub async fn authorize_local_media_target(
     is_local_strm: bool,
     path: &str,
 ) -> AppResult<PathBuf> {
-    let roots =
-        load_library_read_roots(db, library_id, is_local_strm, clouddrive, direct_link).await?;
-    open_verified_file_in_roots(Path::new(path), &roots)
+    let policy =
+        load_library_read_policy(db, library_id, is_local_strm, clouddrive, direct_link).await?;
+    open_verified_file_in_policy(Path::new(path), &policy)
         .await
         .map(|verified| verified.canonical_path)
         .map_err(AppError::from)
@@ -929,5 +1071,150 @@ mod file_access_tests {
                 "expected invalid option to fail closed: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn local_strm_roots_enforce_direct_link_scope_and_cross_library_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib_a_root = dir.path().join("mnt/cd2/libA_private");
+        let lib_b_strm = dir.path().join("strm/libB");
+        let shared_cd2 = dir.path().join("mnt/cd2");
+        let unassigned_dir = shared_cd2.join("unassigned");
+        for d in [&lib_a_root, &lib_b_strm, &unassigned_dir] {
+            tokio::fs::create_dir_all(d).await.unwrap();
+        }
+        let lib_a_secret = lib_a_root.join("secret.mkv");
+        let unassigned_movie = unassigned_dir.join("public.mkv");
+        tokio::fs::write(&lib_a_secret, b"lib-a-secret")
+            .await
+            .unwrap();
+        tokio::fs::write(&unassigned_movie, b"public-media")
+            .await
+            .unwrap();
+
+        let config = emby_core::config::AppConfig {
+            database_url: "postgres://localhost/unused".into(),
+            database_max_connections: 1,
+            server_host: "127.0.0.1".into(),
+            server_port: 0,
+            ffmpeg_path: PathBuf::from("/nonexistent/ffmpeg"),
+            ffprobe_path: PathBuf::from("/nonexistent/ffprobe"),
+            transcode_dir: dir.path().join("transcodes"),
+            cache_dir: dir.path().join("cache"),
+            config_dir: dir.path().join("config"),
+            data_dir: dir.path().join("data"),
+            server_id: "c1-test".into(),
+            web_dir: None,
+        };
+        let pool = emby_db::PgPool::connect_lazy(&config.database_url).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (factory, _, _) = crate::runtime::ServiceFactory::new(pool, config, tx);
+        let dl = Arc::new(DirectLinkService::new());
+        let cloud = emby_clouddrive::CloudDriveService::new(Default::default());
+        let delivery = factory
+            .delivery(dl.clone(), cloud)
+            .with_test_library_roots(vec![lib_b_strm.clone()])
+            .with_test_other_library_roots(vec![lib_a_root.clone()]);
+
+        let lib_b_strm_row = |target: &Path| DeliverySource {
+            id: 20,
+            library_id: 2,
+            path: Some(lib_b_strm.join("movie.strm").to_string_lossy().into_owned()),
+            target: Some(target.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        // (a) Disabled DirectLink prefix MUST NOT authorize local STRM targets.
+        dl.apply_config(DirectLinkConfig {
+            enabled: false,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![],
+            path_prefixes: vec![shared_cd2.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            delivery
+                .open_local_media(
+                    &lib_b_strm_row(&unassigned_movie),
+                    unassigned_movie.to_str().unwrap(),
+                )
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // (b) DirectLink scoped to Library A (1) MUST NOT authorize Library B (2),
+        //     and DirectLink with a load failure MUST fail closed.
+        dl.apply_config(DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![1],
+            path_prefixes: vec![shared_cd2.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            delivery
+                .open_local_media(
+                    &lib_b_strm_row(&unassigned_movie),
+                    unassigned_movie.to_str().unwrap(),
+                )
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+        dl.mark_load_failed(emby_playback::direct_link::DirectLinkLoadFailure::MalformedJson);
+        assert!(matches!(
+            delivery
+                .open_local_media(
+                    &lib_b_strm_row(&unassigned_movie),
+                    unassigned_movie.to_str().unwrap(),
+                )
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // (c) Enabled DirectLink covering Library B authorizes unassigned paths under
+        //     `/mnt/cd2`, while STILL blocking escape into Library A's exclusive root!
+        dl.apply_config(DirectLinkConfig {
+            enabled: true,
+            resolver_url: "https://resolver.example.com/resolve".into(),
+            library_ids: vec![2],
+            path_prefixes: vec![shared_cd2.to_string_lossy().into_owned()],
+            ..Default::default()
+        });
+        assert!(matches!(
+            delivery
+                .open_local_media(
+                    &lib_b_strm_row(&lib_a_secret),
+                    lib_a_secret.to_str().unwrap()
+                )
+                .await,
+            Err(AppError::Forbidden(_))
+        ));
+
+        // (d) Legitimate `/strm/libB -> /mnt/cd2/unassigned/public.mkv` succeeds!
+        let opened = delivery
+            .open_local_media(
+                &lib_b_strm_row(&unassigned_movie),
+                unassigned_movie.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opened.canonical_path,
+            tokio::fs::canonicalize(&unassigned_movie).await.unwrap()
+        );
+
+        // (e) Explicitly listing a root in `direct_roots` (own root / AllowedLocalStrmRoots)
+        //     overrides `excluded_roots` when two libraries intentionally share storage.
+        let shared_delivery =
+            delivery.with_test_library_roots(vec![lib_b_strm.clone(), lib_a_root]);
+        assert!(
+            shared_delivery
+                .open_local_media(
+                    &lib_b_strm_row(&lib_a_secret),
+                    lib_a_secret.to_str().unwrap()
+                )
+                .await
+                .is_ok()
+        );
     }
 }

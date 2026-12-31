@@ -169,7 +169,7 @@ async fn playback_direct(
     let body = command_body(&body)?;
     let path = command_path(raw_query.as_deref(), &body);
     let direct = direct_flag(raw_query.as_deref(), &body)?;
-    Ok(Json(state.direct(&auth.session_id, &path, direct)))
+    Ok(Json(state.direct_for(&auth, &path, direct).await?))
 }
 
 async fn get_config(

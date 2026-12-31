@@ -16,20 +16,12 @@ pub(super) fn infer_stream_container(
         .to_ascii_lowercase()
 }
 
-/// Use the authenticated session's `device_id` as authoritative whenever
-/// present (`!= "unknown"`). Only fall back to `?DeviceId=` for sessionless
-/// API-key requests (`auth.device_id == "unknown"`).
-pub(super) fn effective_stream_device_id<'a>(
-    auth: &'a AuthenticatedUser,
-    requested: Option<&'a str>,
-) -> &'a str {
-    if !auth.device_id.is_empty() && auth.device_id != "unknown" {
-        return &auth.device_id;
-    }
-    requested
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .unwrap_or(&auth.device_id)
+/// Derive transcode ownership strictly from the authenticated caller (never
+/// from untrusted query `?DeviceId=`), keeping start, reuse, stop, reporting,
+/// and non-admin cancellation consistent for both normal sessions and
+/// device-less API keys.
+pub(super) fn effective_stream_device_id(auth: &AuthenticatedUser) -> &str {
+    auth.stream_owner_device_id()
 }
 
 pub(super) fn normalize_requested_video_codec(
@@ -56,46 +48,49 @@ pub(super) async fn resolve_streaming_remote_bitrate_cap(
     headers: &HeaderMap,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
 ) -> ApiResult<Option<u64>> {
-    let user_limit = permissions.remote_client_bitrate_limit();
-    let global_limit = state.execution.global_remote_bitrate_limit().await;
-    if user_limit == 0 && global_limit == 0 {
-        return Ok(None);
-    }
-    let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
-    let (_, is_lan) =
-        crate::access::resolve_client_network_checked(&state.delivery.accounts, headers, peer_ip)
-            .await?;
-    Ok(emby_app::playback_info::effective_remote_bitrate_cap(
-        !is_lan,
-        user_limit,
-        global_limit,
-    ))
+    crate::access::resolve_remote_bitrate_cap(
+        &state.delivery.accounts,
+        permissions,
+        headers,
+        connect_info,
+    )
+    .await
 }
 
 pub(super) fn remote_bitrate_forbidden_response() -> Response {
     ApiError::Forbidden("Media bitrate exceeds remote client bitrate limit".into()).into_response()
 }
 
-async fn has_reusable_hls_candidate(
+pub(super) async fn resolve_transcode_paths(
     state: &StreamState,
-    q: &StreamQuery,
-    candidate_session_id: &str,
-) -> bool {
-    if state.execution.has_hls_session(candidate_session_id) {
-        return true;
+    row: &emby_app::delivery::DeliverySource,
+) -> Result<(String, String), Response> {
+    let Some(logical_path) = row.play_path().map(str::to_owned) else {
+        return Err((StatusCode::NOT_FOUND, "Item has no file path").into_response());
+    };
+    if let Err(error) = validate_transcode_source_path(row, &logical_path) {
+        return Err(ApiError::from(error).into_response());
     }
-    let implicit_session = q
-        .play_session_id
-        .as_deref()
-        .is_none_or(|id| id.trim().is_empty());
-    implicit_session && state.execution.global_remote_bitrate_limit().await > 0
+    let execution_path = if row.remote() {
+        logical_path.clone()
+    } else {
+        match state
+            .delivery
+            .authorize_local_media_path(row, &logical_path)
+            .await
+        {
+            Ok(verified) => verified.to_string_lossy().into_owned(),
+            Err(error) => return Err(ApiError::from(error).into_response()),
+        }
+    };
+    Ok((logical_path, execution_path))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_prepare_reusable_hls(
     state: &StreamState,
     auth: &AuthenticatedUser,
-    q: &mut StreamQuery,
+    q: &StreamQuery,
     parsed_id: i64,
     media_source_id: &Option<String>,
     user_id_str: &str,
@@ -103,8 +98,9 @@ pub(super) async fn try_prepare_reusable_hls(
     connect_info: Option<&ConnectInfo<SocketAddr>>,
     head: bool,
 ) -> Result<Option<ReusedPlaylist>, Box<Response>> {
-    let initial = hls_playback(q, auth, parsed_id).map_err(|err| Box::new(err.into_response()))?;
-    if !has_reusable_hls_candidate(state, q, &initial.session_id).await {
+    let candidate =
+        hls_playback(q, auth, parsed_id).map_err(|err| Box::new(err.into_response()))?;
+    if !state.execution.has_hls_session(&candidate.session_id) {
         return Ok(None);
     }
     let request_meta = emby_core::hls::HlsRequestMetadata {
@@ -129,13 +125,10 @@ pub(super) async fn try_prepare_reusable_hls(
         resolve_streaming_remote_bitrate_cap(state, &permissions, headers, connect_info)
             .await
             .map_err(|err| Box::new(err.into_response()))?;
-    clamp_query_bitrates(q, remote_cap);
-    let candidate = if remote_cap.is_some() {
-        hls_playback(q, auth, parsed_id).map_err(|err| Box::new(err.into_response()))?
-    } else {
-        initial
-    };
-    if !state.execution.has_hls_session(&candidate.session_id) {
+    // When a remote bitrate cap is active, fall through to the slow path so
+    // `apply_remote_bitrate_budget` validates exact source track bitrates and
+    // enforces `enforce_video_bitrate_ceiling` before reusing the session.
+    if remote_cap.is_some() {
         return Ok(None);
     }
     let Some(reusable) = state
@@ -153,9 +146,6 @@ pub(super) async fn try_prepare_reusable_hls(
     else {
         return Ok(None);
     };
-    if remote_cap.is_some() && reusable.plan().copies_primary_track() {
-        return Ok(None);
-    }
     if let Some(response) =
         transcode_plan_policy_denial(&permissions, state.catalog_access(), auth, reusable.plan())
             .await

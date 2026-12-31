@@ -11,15 +11,18 @@ use emby_media::{
 };
 pub use emby_media::{
     command::TranscodeParams,
-    playback::plan::{Output as PlaybackOutput, PlaybackPlan, TrackInventory},
+    playback::plan::{
+        BitrateBudget, BitrateBudgetError, Output as PlaybackOutput, PlaybackPlan,
+        SourceBitrateFacts, TrackInventory,
+    },
     transcode::HlsFallbackTarget,
 };
 pub use params::{
-    ReusableHlsSession, ReusedPlaylist, StreamQuery, StreamState, StreamTiming, bitrate_kbps,
-    build_transcode_params, clamp_query_bitrates, exceeds_remote_copy_bitrate,
+    ReusableHlsSession, ReusedPlaylist, StreamQuery, StreamState, StreamTiming,
+    apply_remote_bitrate_budget, bitrate_kbps, build_transcode_params, plan_stream_query_bitrates,
     resolve_allowed_audio_codec, resolve_allowed_progressive_container,
-    resolve_allowed_video_codec, source_bitrate_bps, validate_and_normalize_stream_query,
-    validate_transcode_source_path,
+    resolve_allowed_video_codec, source_bitrate_bps, source_bitrate_facts,
+    validate_and_normalize_stream_query, validate_transcode_source_path,
 };
 pub use segments::{HlsSegments, SegmentLookup};
 use std::sync::Arc;
@@ -86,13 +89,23 @@ impl StreamExecution {
         session: Option<&str>,
         device: Option<&str>,
     ) -> crate::AppResult<()> {
+        let owner_device = auth.stream_owner_device_id();
+        let target_device = if !auth.is_admin
+            && auth.is_api_key
+            && auth.device_id == "unknown"
+            && device.map(str::trim) == Some("unknown")
+        {
+            Some(owner_device)
+        } else {
+            device
+        };
         emby_media::transcode::TranscodeControl::new(self.transcode_manager.clone())
             .cancel(
                 auth.user_id,
-                &auth.device_id,
+                owner_device,
                 auth.is_admin,
                 session,
-                device,
+                target_device,
             )
             .await?;
         Ok(())
@@ -133,8 +146,10 @@ impl StreamExecution {
             .await
     }
 
-    pub async fn global_remote_bitrate_limit(&self) -> u64 {
-        self.runtime_config.read().await.remote_client_bitrate_limit
+    pub async fn cached_global_remote_bitrate_limit(&self) -> Option<u64> {
+        self.runtime_config
+            .cached_remote_client_bitrate_limit()
+            .await
     }
 
     pub fn check_owner(

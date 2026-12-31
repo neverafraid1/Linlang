@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
+
 use crate::{
     ApiResult,
-    access::{emby_guid_format_error, emby_object_ref_error},
+    access::{browse_for_request, emby_guid_format_error, emby_object_ref_error},
     middleware::auth::AuthenticatedUser,
 };
 use emby_app::browse::{
@@ -19,7 +21,10 @@ pub(super) async fn get_user_item(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
     Query(detail_query): Query<UserItemDetailQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
         query::get_user_item(state, auth, (user_id_str, id_str), detail_query).await?,
@@ -31,7 +36,10 @@ pub(super) async fn get_latest_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<LatestQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         query::get_latest_items(state, auth, user_id_str, q).await?,
     ))
@@ -39,8 +47,8 @@ pub(super) async fn get_latest_items(
 
 use axum::{
     Json,
-    extract::{Extension, OriginalUri, Path, Query, State},
-    http::{Method, StatusCode, header},
+    extract::{ConnectInfo, Extension, OriginalUri, Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 pub(super) async fn get_search_hints(
@@ -106,7 +114,10 @@ pub(super) async fn query_items(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<ItemsQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(query::query_items(state, auth, q).await?))
 }
 
@@ -156,7 +167,10 @@ pub(super) async fn get_user_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<ItemsQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         query::get_user_items(state, auth, user_id_str, q).await?,
     ))
@@ -166,7 +180,10 @@ pub(super) async fn get_local_trailers(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         query::get_local_trailers(state, auth, (user_id_str, id_str)).await?,
     ))
@@ -176,7 +193,10 @@ pub(super) async fn get_special_features(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, id_str)): Path<(String, String)>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         query::get_special_features(state, auth, (user_id_str, id_str)).await?,
     ))
@@ -187,7 +207,10 @@ pub(super) async fn get_resume_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<ItemsQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         query::get_resume_items(state, auth, user_id_str, q).await?,
     ))

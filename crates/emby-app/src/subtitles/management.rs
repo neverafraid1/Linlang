@@ -253,6 +253,53 @@ impl Drop for PendingSubtitleDelete<'_> {
     }
 }
 
+/// Restore a deleted subtitle stream entry by matching its real `Path` (never
+/// merely its previous `Index`). If another stream has since claimed the
+/// previous index, allocate a fresh free index so compensation never silently
+/// drops the record.
+pub(super) fn restore_deleted_subtitle_stream(
+    streams: &mut Vec<Value>,
+    mut removed_stream: Value,
+    delete_path: &std::path::Path,
+) -> AppResult<bool> {
+    let target = delete_path.to_string_lossy();
+    let already_present = streams.iter().any(|stream| {
+        stream
+            .get("Type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Subtitle"))
+            && stream.get("Path").and_then(Value::as_str) == Some(target.as_ref())
+    });
+    if already_present {
+        return Ok(false);
+    }
+    let preferred_index = removed_stream.get("Index").and_then(Value::as_i64);
+    let preferred_in_use = preferred_index.is_none_or(|idx| {
+        streams
+            .iter()
+            .any(|stream| stream.get("Index").and_then(Value::as_i64) == Some(idx))
+    });
+    if preferred_in_use {
+        let next_index = streams
+            .iter()
+            .filter_map(|stream| stream.get("Index").and_then(Value::as_i64))
+            .max()
+            .unwrap_or(-1)
+            .checked_add(1)
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| {
+                AppError::InternalError(
+                    "No available subtitle stream index during delete rollback".into(),
+                )
+            })?;
+        if let Some(obj) = removed_stream.as_object_mut() {
+            obj.insert("Index".into(), Value::from(next_index));
+        }
+    }
+    streams.push(removed_stream);
+    Ok(true)
+}
+
 pub async fn delete_subtitle_stream(
     state: &SubtitleState,
     user_id: Uuid,
@@ -278,8 +325,11 @@ pub async fn delete_subtitle_stream(
             let path = delete_path
                 .to_str()
                 .ok_or_else(|| AppError::ValidationError("Invalid subtitle path".into()))?;
-            let _path_guard = state
-                .media_extraction_lock(format!("subtitle-path:{path}"))
+            // Strict lock hierarchy: acquire the item lock BEFORE the canonical
+            // path lock so deletes serialize cleanly with `save_managed_subtitle`
+            // without any deadlock cycle.
+            let _item_guard = state
+                .media_extraction_lock(format!("managed-subtitles:{}", selected.id))
                 .lock_owned()
                 .await;
             // Authorize parent canonical containment BEFORE mutating the
@@ -288,22 +338,41 @@ pub async fn delete_subtitle_stream(
                 .delivery
                 .authorize_subtitle_delete(selected.library_id, selected.id, &delete_path)
                 .await?;
-            let removed_stream = emby_db::repo::items::edit_media_streams(
-                &state.db,
-                &selected,
-                |streams| -> AppResult<_> {
-                    let (position, path) = external_subtitle_path(streams, index)
-                        .ok_or_else(|| AppError::MissingParameter("path".into()))?;
-                    if path != delete_path {
-                        return Err(AppError::Conflict(
-                            "Subtitle changed during deletion".into(),
-                        ));
-                    }
-                    Ok(streams.remove(position))
-                },
-            )
-            .await?;
-            if emby_db::repo::items::has_stream_path(&state.db, path).await? {
+            let lock_path = prepared
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .unwrap_or(path);
+            let _path_guard = state
+                .media_extraction_lock(format!("subtitle-path:{lock_path}"))
+                .lock_owned()
+                .await;
+            let mut check_paths = vec![path];
+            if let Some(canon_str) = prepared.as_deref().and_then(std::path::Path::to_str)
+                && canon_str != path
+            {
+                check_paths.push(canon_str);
+            }
+            // Check shared path references inside the same transaction so a DB
+            // read failure rolls back the stream edit rather than committing an
+            // orphaned deletion with unknown on-disk reference state.
+            let (removed_stream, still_referenced) =
+                emby_db::repo::items::edit_media_streams_and_check_paths(
+                    &state.db,
+                    &selected,
+                    &check_paths,
+                    |streams| -> AppResult<_> {
+                        let (position, current_path) = external_subtitle_path(streams, index)
+                            .ok_or_else(|| AppError::MissingParameter("path".into()))?;
+                        if current_path != delete_path {
+                            return Err(AppError::Conflict(
+                                "Subtitle changed during deletion".into(),
+                            ));
+                        }
+                        Ok(streams.remove(position))
+                    },
+                )
+                .await?;
+            if still_referenced {
                 state.media_cache.invalidate_media_read_cache().await;
                 return Ok(());
             }
@@ -322,30 +391,45 @@ pub async fn delete_subtitle_stream(
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         suppression.disarm();
                     }
-                    Err(error) => {
+                    Err(unlink_error) => {
                         drop(suppression);
-                        // Restore the stream record so DB and disk do not drift
-                        // on EACCES / EROFS / EIO unlink failures.
-                        let _ = emby_db::repo::items::edit_media_streams(
+                        // Restore the stream record by path so DB and disk do
+                        // not drift on EACCES / EROFS / EIO unlink failures.
+                        let compensation = emby_db::repo::items::edit_media_streams(
                             &state.db,
                             &selected,
-                            |streams| -> AppResult<_> {
-                                if !streams.iter().any(|s| {
-                                    s.get("Index").and_then(Value::as_i64) == Some(i64::from(index))
-                                }) {
-                                    streams.push(removed_stream.clone());
-                                }
-                                Ok(())
+                            |streams| {
+                                restore_deleted_subtitle_stream(
+                                    streams,
+                                    removed_stream,
+                                    &delete_path,
+                                )
                             },
                         )
                         .await;
                         state.media_cache.invalidate_media_read_cache().await;
-                        tracing::warn!(
-                            path = %prepared_path.display(),
-                            %error,
-                            "Failed to remove deleted external subtitle file from disk"
-                        );
-                        return Err(AppError::IoError(error));
+                        match compensation {
+                            Ok(_) => {
+                                tracing::warn!(
+                                    path = %prepared_path.display(),
+                                    error = %unlink_error,
+                                    "Failed to remove deleted external subtitle file from disk; restored stream metadata"
+                                );
+                                return Err(AppError::IoError(unlink_error));
+                            }
+                            Err(comp_error) => {
+                                tracing::error!(
+                                    item_id = selected.id,
+                                    path = %prepared_path.display(),
+                                    unlink_error = %unlink_error,
+                                    compensation_error = %comp_error,
+                                    "Failed to remove external subtitle file and failed to restore stream metadata"
+                                );
+                                return Err(AppError::InternalError(format!(
+                                    "Failed to remove subtitle file ({unlink_error}) and failed to restore stream metadata ({comp_error})"
+                                )));
+                            }
+                        }
                     }
                 }
             }

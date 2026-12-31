@@ -429,6 +429,7 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
                 audio_stream_index,
                 ..Default::default()
             },
+            None,
         )
         .unwrap()
     };
@@ -473,12 +474,9 @@ fn ffmpeg_container_and_codec_normalization_handles_extensions_lists_and_casing(
 }
 
 #[test]
-fn effective_stream_device_id_prefers_authenticated_device_and_falls_back_for_unknown_api_key() {
+fn effective_stream_device_id_ignores_untrusted_query_and_binds_deviceless_api_key_to_session() {
     let session_auth = hls_auth();
-    assert_eq!(
-        effective_stream_device_id(&session_auth, Some("spoofed-device")),
-        "phone"
-    );
+    assert_eq!(effective_stream_device_id(&session_auth), "phone");
     let spoofed_query: StreamQuery =
         serde_urlencoded::from_str("DeviceId=spoofed-device&VideoCodec=h264").unwrap();
     let url = hls_media_playlist_url(&spoofed_query, &session_auth, 42).unwrap();
@@ -488,16 +486,21 @@ fn effective_stream_device_id_prefers_authenticated_device_and_falls_back_for_un
     let api_key_auth = AuthenticatedUser {
         is_api_key: true,
         device_id: "unknown".into(),
+        session_id: "api-key-session-123".into(),
         ..session_auth
     };
+    // Untrusted query ?DeviceId= must NEVER alter transcode ownership.
     assert_eq!(
-        effective_stream_device_id(&api_key_auth, Some(" web-player ")),
-        "web-player"
+        effective_stream_device_id(&api_key_auth),
+        "api-key-session-123"
     );
     let api_query: StreamQuery =
         serde_urlencoded::from_str("DeviceId=web-player&VideoCodec=h264").unwrap();
     let api_url = hls_media_playlist_url(&api_query, &api_key_auth, 42).unwrap();
-    assert!(api_url.contains("DeviceId=web-player"), "url: {api_url}");
+    assert!(
+        !api_url.contains("DeviceId=web-player"),
+        "spoofed query DeviceId must not be propagated into main.m3u8 URL: {api_url}"
+    );
 }
 
 #[test]
@@ -569,14 +572,21 @@ fn stream_query_validation_normalizes_auto_indices_and_preserves_disabled_subtit
         assert!(validate_and_normalize_stream_query(&mut q).is_err());
     }
 
-    let bad_remote = emby_app::delivery::DeliverySource {
-        target: Some("ftp://evil.example/file.mkv".into()),
-        ..Default::default()
-    };
-    assert!(
-        validate_transcode_source_path(&bad_remote, "ftp://evil.example/file.mkv").is_err(),
-        "unsupported remote protocols must be rejected before spawning FFmpeg"
-    );
+    for blocked_url in [
+        "ftp://evil.example/file.mkv",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "https://user:secret@cdn.example/video.mkv",
+    ] {
+        let bad_remote = emby_app::delivery::DeliverySource {
+            target: Some(blocked_url.into()),
+            ..Default::default()
+        };
+        assert!(
+            validate_transcode_source_path(&bad_remote, blocked_url).is_err(),
+            "blocked remote URL must be rejected before spawning FFmpeg: {blocked_url}"
+        );
+    }
     let ok_remote = emby_app::delivery::DeliverySource {
         target: Some("https://cdn.example/video.mkv".into()),
         ..Default::default()
@@ -585,58 +595,303 @@ fn stream_query_validation_normalizes_auto_indices_and_preserves_disabled_subtit
 }
 
 #[test]
-fn streaming_remote_bitrate_clamping_and_copy_limit_enforcement() {
-    let mut q = StreamQuery {
+fn streaming_remote_bitrate_budget_and_mkv_missing_video_bitrate_enforcement() {
+    // I8(b): 4 Mbps cap with 12M video + 320k audio requested -> deducts 320k audio
+    // so encoded video is capped at 3680k with strict VBV ceiling enabled.
+    let q = StreamQuery {
         video_bit_rate: Some(12_000_000),
         audio_bit_rate: Some(320_000),
         ..Default::default()
     };
-    clamp_query_bitrates(&mut q, Some(4_000_000));
-    assert_eq!(q.video_bit_rate, Some(4_000_000));
-    assert_eq!(q.audio_bit_rate, Some(320_000));
-
-    let mut q_unbounded = StreamQuery::default();
-    clamp_query_bitrates(&mut q_unbounded, Some(4_000_000));
-    assert_eq!(q_unbounded.video_bit_rate, Some(4_000_000));
-
     let row = emby_app::delivery::DeliverySource {
         media_sources: json!([{"Bitrate": 20_000_000u64}]),
         ..Default::default()
     };
     assert_eq!(source_bitrate_bps(&row), Some(20_000_000));
 
-    let copy_plan = PlaybackPlan::new(
-        &emby_app::streaming::TranscodeParams {
-            video_codec: Some("copy".into()),
-            audio_codec: Some("aac".into()),
-            ..Default::default()
-        },
+    let mut encode_params = emby_app::streaming::TranscodeParams {
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        ..Default::default()
+    };
+    let budget = apply_remote_bitrate_budget(
+        &mut encode_params,
+        &row,
+        &q,
         PlaybackOutput::Hls,
-    );
-    assert!(exceeds_remote_copy_bitrate(
-        &row,
-        &copy_plan,
-        Some(4_000_000)
-    ));
-    assert!(!exceeds_remote_copy_bitrate(
-        &row,
-        &copy_plan,
-        Some(25_000_000)
-    ));
+        Some(4_000_000),
+    )
+    .unwrap();
+    assert_eq!(budget.encoded_video_bps, Some(3_680_000));
+    assert_eq!(budget.encoded_audio_bps, Some(320_000));
+    assert_eq!(encode_params.video_bitrate, Some(3_680));
+    assert_eq!(encode_params.audio_bitrate, Some(320));
+    assert!(encode_params.enforce_video_bitrate_ceiling);
 
-    let encode_plan = PlaybackPlan::new(
-        &emby_app::streaming::TranscodeParams {
-            video_codec: Some("h264".into()),
-            audio_codec: Some("aac".into()),
-            ..Default::default()
-        },
-        PlaybackOutput::Hls,
-    );
-    assert!(!exceeds_remote_copy_bitrate(
+    // Unbounded query under 4 Mbps cap deducts default 128k audio -> 3872k video.
+    let mut unbounded_params = emby_app::streaming::TranscodeParams {
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        ..Default::default()
+    };
+    apply_remote_bitrate_budget(
+        &mut unbounded_params,
         &row,
-        &encode_plan,
-        Some(4_000_000)
-    ));
+        &StreamQuery::default(),
+        PlaybackOutput::Hls,
+        Some(4_000_000),
+    )
+    .unwrap();
+    assert_eq!(unbounded_params.video_bitrate, Some(3_872));
+    assert_eq!(unbounded_params.audio_bitrate, Some(128));
+    assert!(unbounded_params.enforce_video_bitrate_ceiling);
+
+    // I8(a): 5 Mbps total / 3.5 Mbps video + 1.5 Mbps DTS under 4 Mbps cap:
+    // video copy + encoded AAC MUST succeed (3.5M + 128k <= 4M).
+    let five_mbps_row = emby_app::delivery::DeliverySource {
+        media_sources: json!([{"Bitrate": 5_000_000u64}]),
+        media_streams: json!([
+            {"Type": "Video", "Index": 0, "Codec": "h264", "BitRate": 3_500_000u64},
+            {"Type": "Audio", "Index": 1, "Codec": "dts", "BitRate": 1_500_000u64}
+        ]),
+        ..Default::default()
+    };
+    let mut copy_v_encode_a = emby_app::streaming::TranscodeParams {
+        video_codec: Some("copy".into()),
+        audio_codec: Some("aac".into()),
+        ..Default::default()
+    };
+    assert!(
+        apply_remote_bitrate_budget(
+            &mut copy_v_encode_a,
+            &five_mbps_row,
+            &StreamQuery::default(),
+            PlaybackOutput::Hls,
+            Some(4_000_000),
+        )
+        .is_ok()
+    );
+    assert_eq!(copy_v_encode_a.audio_bitrate, Some(128));
+
+    // Copying 20 Mbps video under 4 Mbps cap is rejected, allowed under 25 Mbps cap.
+    let mut copy_over = emby_app::streaming::TranscodeParams {
+        video_codec: Some("copy".into()),
+        audio_codec: Some("aac".into()),
+        ..Default::default()
+    };
+    assert!(
+        apply_remote_bitrate_budget(
+            &mut copy_over,
+            &row,
+            &StreamQuery::default(),
+            PlaybackOutput::Hls,
+            Some(4_000_000),
+        )
+        .is_err()
+    );
+    assert!(
+        apply_remote_bitrate_budget(
+            &mut copy_over,
+            &row,
+            &StreamQuery::default(),
+            PlaybackOutput::Hls,
+            Some(25_000_000),
+        )
+        .is_ok()
+    );
+
+    // I8(c): Video encode + copied 4.5 Mbps TrueHD under 4 Mbps cap is rejected.
+    let truehd_row = emby_app::delivery::DeliverySource {
+        media_sources: json!([{"Bitrate": 25_000_000u64}]),
+        media_streams: json!([
+            {"Type": "Video", "Index": 0, "Codec": "h264", "BitRate": 20_500_000u64},
+            {"Type": "Audio", "Index": 1, "Codec": "truehd", "BitRate": 4_500_000u64}
+        ]),
+        ..Default::default()
+    };
+    let mut encode_v_copy_a = emby_app::streaming::TranscodeParams {
+        video_codec: Some("h264".into()),
+        audio_codec: Some("copy".into()),
+        ..Default::default()
+    };
+    assert!(
+        apply_remote_bitrate_budget(
+            &mut encode_v_copy_a,
+            &truehd_row,
+            &StreamQuery::default(),
+            PlaybackOutput::Hls,
+            Some(4_000_000),
+        )
+        .is_err()
+    );
+
+    // C6.3a: 44 Mbps MKV omitting Video BitRate (audio-only 384 kbps tag) MUST
+    // fall through to size/duration estimate instead of summing to 384 kbps.
+    let mkv_missing_vbr = emby_app::delivery::DeliverySource {
+        size: Some(5_500_000_000),
+        run_time_ticks: Some(1_000 * 10_000_000),
+        media_streams: json!([
+            {"Type": "Video", "Index": 0, "Codec": "h264"},
+            {"Type": "Audio", "Index": 1, "Codec": "ac3", "BitRate": 384_000u64}
+        ]),
+        ..Default::default()
+    };
+    assert_eq!(source_bitrate_bps(&mkv_missing_vbr), Some(44_000_000));
+}
+
+#[tokio::test]
+async fn deviceless_api_key_transcode_start_stop_and_non_admin_cancel_share_ownership() {
+    let root =
+        std::env::temp_dir().join(format!("linlang-deviceless-key-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root).await.unwrap();
+    let config = emby_core::config::AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: "/bin/true".into(),
+        ffprobe_path: "/bin/true".into(),
+        transcode_dir: root.clone(),
+        cache_dir: root.clone(),
+        config_dir: root.clone(),
+        data_dir: root.clone(),
+        server_id: "deviceless-key-test".into(),
+        web_dir: None,
+    };
+    let app_state = emby_app::runtime::ServiceFactory::isolated(config).unwrap();
+    app_state.db.close().await;
+    let wiring = app_state.isolated_wiring();
+    let tm = wiring.transcode_manager.clone();
+    let services = wiring.finish();
+
+    let user_id = uuid::Uuid::new_v4();
+    let key_auth = AuthenticatedUser {
+        user_id,
+        user_name: Some("alice".into()),
+        is_admin: false,
+        is_api_key: true,
+        device_id: "unknown".into(),
+        client_name: None,
+        token: "k1".into(),
+        session_id: "api-key-owner-1".into(),
+    };
+    let other_key_auth = AuthenticatedUser {
+        session_id: "api-key-owner-2".into(),
+        token: "k2".into(),
+        ..key_auth.clone()
+    };
+
+    let owner_device = effective_stream_device_id(&key_auth).to_owned();
+    assert_eq!(owner_device, "api-key-owner-1");
+
+    let mut handle = tm
+        .start_hls(
+            emby_app::streaming::TranscodeParams::default(),
+            "ps-key-1".into(),
+            owner_device.clone(),
+            "42".into(),
+            user_id.to_string(),
+            emby_core::hls::HlsRequestMetadata::default(),
+        )
+        .await
+        .unwrap();
+    let _ = handle
+        .outcome_rx
+        .wait_for(|outcome| outcome.is_finished())
+        .await;
+    assert!(tm.has_hls_session("ps-key-1"));
+    assert!(
+        tm.active_play_method(
+            Some("ps-key-1"),
+            key_auth.stream_owner_device_id(),
+            Some("42")
+        )
+        .is_some()
+    );
+
+    // Another device-less API key for the same user MUST NOT cancel key 1's session.
+    assert!(
+        services
+            .streams
+            .execution
+            .cancel(&other_key_auth, Some("ps-key-1"), None)
+            .await
+            .is_err()
+    );
+    assert!(tm.has_hls_session("ps-key-1"));
+
+    // Key 1 cancels its own session cleanly as non-admin.
+    services
+        .streams
+        .execution
+        .cancel(&key_auth, Some("ps-key-1"), None)
+        .await
+        .unwrap();
+    assert!(!tm.has_hls_session("ps-key-1"));
+
+    let _ = tokio::fs::remove_dir_all(&root).await;
+}
+
+#[tokio::test]
+async fn build_transcode_params_keeps_logical_input_distinct_from_canonical_execution_path() {
+    let root = std::env::temp_dir().join(format!("linlang-symlink-i10-{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&root).await.unwrap();
+    let config = emby_core::config::AppConfig {
+        database_url: "postgres://localhost/unused".into(),
+        database_max_connections: 1,
+        server_host: "127.0.0.1".into(),
+        server_port: 0,
+        ffmpeg_path: "/bin/true".into(),
+        ffprobe_path: "/bin/true".into(),
+        transcode_dir: root.clone(),
+        cache_dir: root.clone(),
+        config_dir: root.clone(),
+        data_dir: root.clone(),
+        server_id: "i10-test".into(),
+        web_dir: None,
+    };
+    let app_state = emby_app::runtime::ServiceFactory::isolated(config).unwrap();
+    app_state.db.close().await;
+    let wiring = app_state.isolated_wiring();
+    let services = wiring.finish();
+    services
+        .encoders
+        .seed_defaults("V-E-libx264", app_state.authorization.global_cache_epoch())
+        .unwrap();
+
+    let logical = "/media/library/symlink.mkv";
+    let canonical = "/mnt/storage/real/movie.mkv";
+    let streams = json!([{"Type": "Audio", "Index": 0, "Codec": "aac"}]);
+    let row = emby_app::delivery::DeliverySource {
+        path: Some(logical.into()),
+        audio_codec: Some("aac".into()),
+        media_streams: streams.clone(),
+        media_sources: json!([{"Path": logical, "Size": 4096, "MediaStreams": streams}]),
+        ..Default::default()
+    };
+    let params = build_transcode_params(
+        &services.streams,
+        &row,
+        logical.into(),
+        canonical.into(),
+        &StreamQuery::default(),
+        "h264".into(),
+        "aac".into(),
+        "hls".into(),
+        Some(3),
+        Some("ps-symlink".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(params.input, canonical);
+    assert_eq!(params.logical_input(), logical);
+    assert_eq!(
+        params.tracks,
+        emby_app::streaming::TrackInventory::AudioOnly,
+        "logical_input must match probe Path even when execution input is canonicalized"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&root).await;
 }
 
 mod hls;

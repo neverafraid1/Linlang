@@ -449,13 +449,14 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                 },
                 legacy: false,
                 client: PlaybackClient::default(),
+                received_at: tokio::time::Instant::now(),
                 occurred_at: at_91,
                 playback_user: Some(user_id),
                 inherit: false,
             },
             runtime,
             complete_action,
-            false,
+            PublishFlags::default(),
         )
         .await;
     assert!(
@@ -493,6 +494,7 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                 },
                 legacy: false,
                 client: PlaybackClient::default(),
+                received_at: tokio::time::Instant::now(),
                 occurred_at: at_95,
                 playback_user: Some(user_id),
                 inherit: false,
@@ -508,7 +510,7 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                 store: false,
                 completed: false,
             },
-            false,
+            PublishFlags::default(),
         )
         .await;
     tokio::time::advance(emby_playback::PLAYBACK_ACTIVE_RUNTIME_TTL * 3 / 4).await;
@@ -545,6 +547,7 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                 },
                 legacy: false,
                 client: PlaybackClient::default(),
+                received_at: tokio::time::Instant::now(),
                 occurred_at: at_95 + chrono::Duration::seconds(30),
                 playback_user: Some(user_id),
                 inherit: false,
@@ -556,7 +559,7 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                 completed: true,
                 store: false,
             },
-            false,
+            PublishFlags::default(),
         )
         .await;
     assert!(
@@ -622,4 +625,284 @@ fn missing_duration_refresh_targets_stop_and_completion_eligible_progress_only()
         PlaybackReportKind::Stop,
         &zero
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn db_cleared_binding_forces_synchronous_rebind_on_next_heartbeat() {
+    let state = crate::runtime::tests::test_state();
+    state.db.close().await;
+    let tm = Arc::new(emby_media::transcode::TranscodeManager::new(
+        &state.config.ffmpeg_path,
+        &state.config.transcode_dir,
+    ));
+    let service = crate::assembly::ServiceWiring::new(&state, tm)
+        .finish()
+        .playback;
+    let user_id = Uuid::new_v4();
+    let caller = PlaybackCaller {
+        user_id,
+        session_id: "sess-i1".into(),
+        device_id: "tv".into(),
+        client_name: Some("Emby".into()),
+        is_api_key: false,
+    };
+    let mut runtime = PlaybackRuntimeSnapshot {
+        user_id,
+        item_id: 100,
+        resolved_item_id: 100,
+        play_session_id: Some("ps-i1".into()),
+        run_time_ticks: Some(10_000_000_000),
+        ..Default::default()
+    };
+    runtime.clock.start(Some(600_000_000), true, Utc::now());
+    service.playback.activate_report(
+        &caller.session_id,
+        runtime.clone(),
+        tokio::time::Instant::now(),
+        true,
+    );
+
+    // Background worker cleared `sessions.now_playing_item_id` after 2m inactivity.
+    service
+        .playback
+        .mark_db_bindings_cleared(std::slice::from_ref(&caller.session_id));
+
+    let target = service
+        .playback
+        .target(
+            &caller.session_id,
+            PlaybackReportKind::Progress,
+            Some(100),
+            Some("ps-i1"),
+        )
+        .unwrap();
+    assert_eq!(target.binding, SessionBinding::Stale);
+    let starting = target.binding != SessionBinding::Fresh;
+    assert!(starting);
+
+    // Even a stationary paused heartbeat plans `replace: true` so DB re-binds.
+    let report = PlaybackReport {
+        kind: PlaybackReportKind::Progress,
+        item_id: Some(100),
+        report: PlaybackProgressInfo {
+            play_session_id: Some("ps-i1".into()),
+            position_ticks: Some(600_000_000),
+            is_paused: Some(true),
+            ..Default::default()
+        },
+        legacy: false,
+        client: PlaybackClient::default(),
+        received_at: tokio::time::Instant::now(),
+        occurred_at: Utc::now(),
+        playback_user: Some(user_id),
+        inherit: false,
+    };
+    let action = service
+        .plan(&caller, &report, &runtime, starting)
+        .await
+        .unwrap();
+    assert!(matches!(
+        action,
+        Action::Progress {
+            starting: true,
+            replace: true,
+            ..
+        }
+    ));
+    assert!(action.writes());
+
+    // Even after 90% completion, a cleared DB binding still plans `replace: true`
+    // without re-writing watch history (`store: false`).
+    runtime.clock.complete();
+    let completed_action = service
+        .plan(&caller, &report, &runtime, starting)
+        .await
+        .unwrap();
+    assert!(matches!(
+        completed_action,
+        Action::Progress {
+            starting: true,
+            replace: true,
+            store: false,
+            ..
+        }
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn monotonic_guard_rejects_duplicate_start_retry_cross_item_stale_progress_and_allows_ntp_rollback()
+ {
+    let state = crate::runtime::tests::test_state();
+    state.db.close().await;
+    let tm = Arc::new(emby_media::transcode::TranscodeManager::new(
+        &state.config.ffmpeg_path,
+        &state.config.transcode_dir,
+    ));
+    let service = crate::assembly::ServiceWiring::new(&state, tm)
+        .finish()
+        .playback;
+    let caller = PlaybackCaller {
+        user_id: Uuid::nil(),
+        session_id: "sess-i2".into(),
+        device_id: "tv".into(),
+        client_name: Some("Emby".into()),
+        is_api_key: false,
+    };
+
+    let t1 = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    let t2 = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    let t3 = tokio::time::Instant::now();
+
+    let wall_now = Utc::now();
+    let mut active = PlaybackRuntimeSnapshot {
+        user_id: Uuid::nil(),
+        item_id: 200,
+        resolved_item_id: 200,
+        started_version: Some(200),
+        play_session_id: Some("ps-200".into()),
+        run_time_ticks: Some(10_000_000_000),
+        ..Default::default()
+    };
+    active.clock.start(Some(500_000_000), false, wall_now);
+    service
+        .playback
+        .activate_report(&caller.session_id, active, t2, true);
+
+    // 1. Earlier duplicate Start retry (received at t1 < t2) normalizes to Progress
+    // and MUST be rejected without overwriting position 500M back to 100M.
+    service
+        .clone()
+        .report(
+            PlaybackCaller {
+                user_id: caller.user_id,
+                session_id: caller.session_id.clone(),
+                device_id: caller.device_id.clone(),
+                client_name: caller.client_name.clone(),
+                is_api_key: false,
+            },
+            PlaybackReport {
+                kind: PlaybackReportKind::Start,
+                item_id: Some(200),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-200".into()),
+                    position_ticks: Some(100_000_000),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                received_at: t1,
+                occurred_at: wall_now - chrono::Duration::seconds(10),
+                playback_user: None,
+                inherit: false,
+            },
+        )
+        .await
+        .unwrap();
+    let after_dup = service
+        .playback
+        .target(
+            &caller.session_id,
+            PlaybackReportKind::Progress,
+            Some(200),
+            Some("ps-200"),
+        )
+        .unwrap()
+        .cached
+        .unwrap();
+    assert_eq!(
+        after_dup.clock.positions(None, 200, None).effective,
+        Some(500_000_000),
+        "earlier duplicate Start retry must not clobber newer Progress position"
+    );
+
+    // 2. Cross-item stale Progress for old item 100 (received at t1 < t2) hits
+    // Unbound and MUST be rejected before touching DB or hijacking item 200.
+    service
+        .clone()
+        .report(
+            PlaybackCaller {
+                user_id: caller.user_id,
+                session_id: caller.session_id.clone(),
+                device_id: caller.device_id.clone(),
+                client_name: caller.client_name.clone(),
+                is_api_key: false,
+            },
+            PlaybackReport {
+                kind: PlaybackReportKind::Progress,
+                item_id: Some(100),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-100".into()),
+                    position_ticks: Some(900_000_000),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                received_at: t1,
+                occurred_at: wall_now - chrono::Duration::seconds(10),
+                playback_user: None,
+                inherit: false,
+            },
+        )
+        .await
+        .unwrap();
+    let after_cross = service
+        .playback
+        .target(
+            &caller.session_id,
+            PlaybackReportKind::Progress,
+            Some(200),
+            Some("ps-200"),
+        )
+        .unwrap()
+        .cached
+        .unwrap();
+    assert_eq!(after_cross.item_id, 200);
+    assert_eq!(
+        after_cross.clock.positions(None, 200, None).effective,
+        Some(500_000_000),
+        "stale cross-item Progress must not hijack active item 200"
+    );
+
+    // 3. Wall-clock NTP rollback (occurred_at steps backwards 5 minutes while
+    // monotonic received_at advances to t3 > t2) MUST be accepted!
+    service
+        .clone()
+        .report(
+            caller,
+            PlaybackReport {
+                kind: PlaybackReportKind::Progress,
+                item_id: Some(200),
+                report: PlaybackProgressInfo {
+                    play_session_id: Some("ps-200".into()),
+                    position_ticks: Some(650_000_000),
+                    ..Default::default()
+                },
+                legacy: false,
+                client: PlaybackClient::default(),
+                received_at: t3,
+                occurred_at: wall_now - chrono::Duration::minutes(5),
+                playback_user: None,
+                inherit: false,
+            },
+        )
+        .await
+        .unwrap();
+    let after_ntp = service
+        .playback
+        .target(
+            "sess-i2",
+            PlaybackReportKind::Progress,
+            Some(200),
+            Some("ps-200"),
+        )
+        .unwrap()
+        .cached
+        .unwrap();
+    assert_eq!(
+        after_ntp.clock.positions(None, 200, None).effective,
+        Some(650_000_000),
+        "NTP wall-clock rollback must not reject monotonically newer progress"
+    );
 }

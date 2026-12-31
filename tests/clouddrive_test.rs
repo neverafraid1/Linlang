@@ -708,6 +708,18 @@ async fn test_clouddrive_config_all_endpoints_and_playback_prefetch_end_to_end()
         "User B PlaybackDirect must NOT close Admin's active server-streamed reader"
     );
 
+    let out_of_scope_direct = app
+        .post("/CloudDrive/PlaybackDirect?Path=/media/other-private/secret.mkv&Direct=true")
+        .header("X-Emby-Authorization", emby_auth_header(&user_b_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        out_of_scope_direct.status(),
+        403,
+        "Non-admin PlaybackDirect must reject paths outside authorized libraries"
+    );
+
     // User B's own Playing IS skipped
     let _ = app
         .post("/Sessions/Playing")

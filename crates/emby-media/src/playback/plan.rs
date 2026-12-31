@@ -244,6 +244,259 @@ impl PlaybackPlan {
     }
 }
 
+pub const DEFAULT_TRANSCODE_AUDIO_BITRATE_BPS: u64 = 128_000;
+pub const MIN_TRANSCODE_AUDIO_BITRATE_BPS: u64 = 32_000;
+pub const MIN_TRANSCODE_VIDEO_BITRATE_BPS: u64 = 64_000;
+
+/// Known source bitrates (in bps) for the selected media source and tracks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceBitrateFacts {
+    pub total_bps: Option<u64>,
+    pub video_bps: Option<u64>,
+    pub audio_bps: Option<u64>,
+}
+
+/// Unified bitrate budget shared by `PlaybackInfo`, HLS/progressive route
+/// clamping/validation, and FFmpeg command construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BitrateBudget {
+    pub copied_video_bps: u64,
+    pub copied_audio_bps: u64,
+    pub encoded_video_bps: Option<u64>,
+    pub encoded_audio_bps: Option<u64>,
+    pub cap_enforced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitrateBudgetError {
+    ExceedsCap,
+}
+
+/// Floor-convert bits per second into FFmpeg kbps (clamped to `>= 1`) so
+/// capped video + audio targets never round upward above a remote cap.
+pub fn bps_to_kbps_floor(bps: u64) -> u32 {
+    u32::try_from(bps / 1_000).unwrap_or(u32::MAX).max(1)
+}
+
+/// HLS MPEG-TS supports stream-copying only codecs muxable into MPEG-TS
+/// without transcoding.
+pub fn hls_mpegts_supports_audio_copy(codec: Option<&str>) -> bool {
+    let Some(codec) = codec.map(str::trim).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    matches!(
+        codec.to_ascii_lowercase().as_str(),
+        "aac" | "mp4a" | "ac3" | "eac3" | "ec3" | "mp3"
+    )
+}
+
+impl BitrateBudget {
+    /// Plan effective copied/encoded video and audio bitrates against an
+    /// optional bitrate cap (in bps).
+    pub fn plan(
+        video: &TrackPlan,
+        audio: &TrackPlan,
+        source: SourceBitrateFacts,
+        requested_video_bps: Option<u64>,
+        requested_audio_bps: Option<u64>,
+        cap_bps: Option<u64>,
+    ) -> Result<Self, BitrateBudgetError> {
+        let Some(cap) = cap_bps.filter(|&limit| limit > 0) else {
+            return Ok(Self::uncapped(
+                video,
+                audio,
+                source,
+                requested_video_bps,
+                requested_audio_bps,
+            ));
+        };
+        Self::plan_capped(
+            video,
+            audio,
+            source,
+            requested_video_bps,
+            requested_audio_bps,
+            cap,
+        )
+    }
+
+    fn uncapped(
+        video: &TrackPlan,
+        audio: &TrackPlan,
+        source: SourceBitrateFacts,
+        requested_video_bps: Option<u64>,
+        requested_audio_bps: Option<u64>,
+    ) -> Self {
+        Self {
+            copied_video_bps: match video {
+                TrackPlan::Copy => source.video_bps.or(source.total_bps).unwrap_or(0),
+                _ => 0,
+            },
+            copied_audio_bps: match audio {
+                TrackPlan::Copy => source.audio_bps.unwrap_or(0),
+                _ => 0,
+            },
+            encoded_video_bps: matches!(video, TrackPlan::Encode(_))
+                .then_some(requested_video_bps)
+                .flatten(),
+            encoded_audio_bps: matches!(audio, TrackPlan::Encode(_))
+                .then_some(requested_audio_bps)
+                .flatten(),
+            cap_enforced: false,
+        }
+    }
+
+    fn plan_capped(
+        video: &TrackPlan,
+        audio: &TrackPlan,
+        source: SourceBitrateFacts,
+        requested_video_bps: Option<u64>,
+        requested_audio_bps: Option<u64>,
+        cap: u64,
+    ) -> Result<Self, BitrateBudgetError> {
+        let req_v = requested_video_bps.filter(|&br| br > 0);
+        let req_a = requested_audio_bps.filter(|&br| br > 0);
+        match (video, audio) {
+            (TrackPlan::Copy, TrackPlan::Copy) => Self::plan_copy_both(source, cap),
+            (TrackPlan::Copy, TrackPlan::Absent) => {
+                let copied_video_bps = source.video_bps.or(source.total_bps).unwrap_or(0);
+                if copied_video_bps > cap {
+                    return Err(BitrateBudgetError::ExceedsCap);
+                }
+                Ok(Self {
+                    copied_video_bps,
+                    ..Default::default()
+                })
+            }
+            (TrackPlan::Absent, TrackPlan::Copy) => {
+                let copied_audio_bps = source.audio_bps.or(source.total_bps).unwrap_or(0);
+                if copied_audio_bps > cap {
+                    return Err(BitrateBudgetError::ExceedsCap);
+                }
+                Ok(Self {
+                    copied_audio_bps,
+                    ..Default::default()
+                })
+            }
+            (TrackPlan::Copy, TrackPlan::Encode(_)) => {
+                let copied_video_bps = source.video_bps.or(source.total_bps).unwrap_or(0);
+                let remaining = cap.saturating_sub(copied_video_bps);
+                if remaining < MIN_TRANSCODE_AUDIO_BITRATE_BPS {
+                    return Err(BitrateBudgetError::ExceedsCap);
+                }
+                let desired = req_a.unwrap_or(DEFAULT_TRANSCODE_AUDIO_BITRATE_BPS);
+                Ok(Self {
+                    copied_video_bps,
+                    copied_audio_bps: 0,
+                    encoded_video_bps: None,
+                    encoded_audio_bps: Some(desired.min(remaining)),
+                    cap_enforced: true,
+                })
+            }
+            (TrackPlan::Encode(_), TrackPlan::Copy) => {
+                let copied_audio_bps = source.audio_bps.unwrap_or(0);
+                let remaining_v = cap.saturating_sub(copied_audio_bps);
+                let encoded_v = fit_encoded_video(req_v, remaining_v)?;
+                Ok(Self {
+                    copied_video_bps: 0,
+                    copied_audio_bps,
+                    encoded_video_bps: Some(encoded_v),
+                    encoded_audio_bps: None,
+                    cap_enforced: true,
+                })
+            }
+            (TrackPlan::Encode(_), TrackPlan::Encode(_)) => {
+                if cap < MIN_TRANSCODE_VIDEO_BITRATE_BPS + MIN_TRANSCODE_AUDIO_BITRATE_BPS {
+                    return Err(BitrateBudgetError::ExceedsCap);
+                }
+                let max_audio = cap - MIN_TRANSCODE_VIDEO_BITRATE_BPS;
+                let desired_a = req_a.unwrap_or(DEFAULT_TRANSCODE_AUDIO_BITRATE_BPS);
+                let encoded_a = desired_a
+                    .min(max_audio)
+                    .max(MIN_TRANSCODE_AUDIO_BITRATE_BPS);
+                let encoded_v = fit_encoded_video(req_v, cap.saturating_sub(encoded_a))?;
+                Ok(Self {
+                    copied_video_bps: 0,
+                    copied_audio_bps: 0,
+                    encoded_video_bps: Some(encoded_v),
+                    encoded_audio_bps: Some(encoded_a),
+                    cap_enforced: true,
+                })
+            }
+            (TrackPlan::Encode(_), TrackPlan::Absent) => {
+                let encoded_v = fit_encoded_video(req_v, cap)?;
+                Ok(Self {
+                    copied_video_bps: 0,
+                    copied_audio_bps: 0,
+                    encoded_video_bps: Some(encoded_v),
+                    encoded_audio_bps: None,
+                    cap_enforced: true,
+                })
+            }
+            (TrackPlan::Absent, TrackPlan::Encode(_)) => {
+                if cap < MIN_TRANSCODE_AUDIO_BITRATE_BPS {
+                    return Err(BitrateBudgetError::ExceedsCap);
+                }
+                let desired_a = req_a.unwrap_or(DEFAULT_TRANSCODE_AUDIO_BITRATE_BPS);
+                Ok(Self {
+                    copied_video_bps: 0,
+                    copied_audio_bps: 0,
+                    encoded_video_bps: None,
+                    encoded_audio_bps: Some(desired_a.min(cap)),
+                    cap_enforced: true,
+                })
+            }
+            (TrackPlan::Absent, TrackPlan::Absent) => Ok(Self::default()),
+        }
+    }
+
+    fn plan_copy_both(source: SourceBitrateFacts, cap: u64) -> Result<Self, BitrateBudgetError> {
+        let (copied_video_bps, copied_audio_bps, total_copied) =
+            match (source.video_bps, source.audio_bps) {
+                (Some(v), Some(a)) => (v, a, v.saturating_add(a)),
+                _ => {
+                    let total = source.total_bps.unwrap_or(0);
+                    (
+                        source.video_bps.unwrap_or(total),
+                        source.audio_bps.unwrap_or(0),
+                        total,
+                    )
+                }
+            };
+        if total_copied > cap {
+            return Err(BitrateBudgetError::ExceedsCap);
+        }
+        Ok(Self {
+            copied_video_bps,
+            copied_audio_bps,
+            ..Default::default()
+        })
+    }
+
+    pub fn encoded_video_kbps(&self) -> Option<u32> {
+        self.encoded_video_bps.map(bps_to_kbps_floor)
+    }
+
+    pub fn encoded_audio_kbps(&self) -> Option<u32> {
+        self.encoded_audio_bps.map(bps_to_kbps_floor)
+    }
+}
+
+fn fit_encoded_video(
+    requested_video_bps: Option<u64>,
+    remaining_video_bps: u64,
+) -> Result<u64, BitrateBudgetError> {
+    if remaining_video_bps < MIN_TRANSCODE_VIDEO_BITRATE_BPS {
+        return Err(BitrateBudgetError::ExceedsCap);
+    }
+    let encoded_v =
+        requested_video_bps.map_or(remaining_video_bps, |req| req.min(remaining_video_bps));
+    if encoded_v < MIN_TRANSCODE_VIDEO_BITRATE_BPS {
+        return Err(BitrateBudgetError::ExceedsCap);
+    }
+    Ok(encoded_v)
+}
+
 /// Resolve the actual FFmpeg video encoder strictly within the supported
 /// allowlist. Never passes unvalidated arbitrary strings to FFmpeg.
 fn resolve_video_encoder(codec: &str, hw_accel: Option<HardwareAcceleration>) -> String {
@@ -452,5 +705,78 @@ mod tests {
             ),
             AudioOnly
         );
+    }
+
+    #[test]
+    fn bitrate_budget_handles_copy_and_encode_counterexamples_consistently() {
+        let copy = TrackPlan::Copy;
+        let encode_v = TrackPlan::Encode("libx264".into());
+        let encode_a = TrackPlan::Encode("aac".into());
+
+        // (a) 5 Mbps total / 3.5 Mbps video + 1.5 Mbps audio under 4 Mbps cap:
+        // video copy + encoded AAC fits (3.5M + 128k <= 4M).
+        let source_a = SourceBitrateFacts {
+            total_bps: Some(5_000_000),
+            video_bps: Some(3_500_000),
+            audio_bps: Some(1_500_000),
+        };
+        let budget_a =
+            BitrateBudget::plan(&copy, &encode_a, source_a, None, None, Some(4_000_000)).unwrap();
+        assert_eq!(budget_a.copied_video_bps, 3_500_000);
+        assert_eq!(budget_a.encoded_audio_bps, Some(128_000));
+        assert!(budget_a.cap_enforced);
+
+        // (b) 4 Mbps cap with 12M video + 320k audio requested -> video capped
+        // to 3680k so total 3680k + 320k = 4000k <= 4 Mbps.
+        let source_b = SourceBitrateFacts {
+            total_bps: Some(12_320_000),
+            video_bps: Some(12_000_000),
+            audio_bps: Some(320_000),
+        };
+        let budget_b = BitrateBudget::plan(
+            &encode_v,
+            &encode_a,
+            source_b,
+            Some(12_000_000),
+            Some(320_000),
+            Some(4_000_000),
+        )
+        .unwrap();
+        assert_eq!(budget_b.encoded_video_bps, Some(3_680_000));
+        assert_eq!(budget_b.encoded_audio_bps, Some(320_000));
+        assert_eq!(budget_b.encoded_video_kbps(), Some(3_680));
+        assert_eq!(budget_b.encoded_audio_kbps(), Some(320));
+        assert!(budget_b.cap_enforced);
+
+        // (c) Video encode + copied lossless 4.5 Mbps TrueHD under 4 Mbps cap -> rejected.
+        let source_c = SourceBitrateFacts {
+            total_bps: Some(25_000_000),
+            video_bps: Some(20_500_000),
+            audio_bps: Some(4_500_000),
+        };
+        assert_eq!(
+            BitrateBudget::plan(&encode_v, &copy, source_c, None, None, Some(4_000_000)),
+            Err(BitrateBudgetError::ExceedsCap)
+        );
+
+        // Video encode + copied 1.5 Mbps DTS under 4 Mbps cap -> video capped to 2.5 Mbps.
+        let budget_dts =
+            BitrateBudget::plan(&encode_v, &copy, source_a, None, None, Some(4_000_000)).unwrap();
+        assert_eq!(budget_dts.copied_audio_bps, 1_500_000);
+        assert_eq!(budget_dts.encoded_video_bps, Some(2_500_000));
+        assert!(budget_dts.cap_enforced);
+
+        // Unprobed remote STRM stays allowed even under remote cap.
+        let unprobed = SourceBitrateFacts::default();
+        assert!(BitrateBudget::plan(&copy, &copy, unprobed, None, None, Some(4_000_000)).is_ok());
+
+        // HLS MPEG-TS audio copy allowlist excludes opus/vorbis/flac.
+        for ok in ["aac", "AAC", "ac3", "eac3", "ec3", "mp3"] {
+            assert!(hls_mpegts_supports_audio_copy(Some(ok)), "{ok}");
+        }
+        for no in ["opus", "libopus", "vorbis", "flac", "dts", "truehd", ""] {
+            assert!(!hls_mpegts_supports_audio_copy(Some(no)), "{no}");
+        }
+        assert!(!hls_mpegts_supports_audio_copy(None));
     }
 }

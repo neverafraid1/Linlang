@@ -354,17 +354,6 @@ async fn probe_media_info_on_demand(
                 .path
                 .as_deref()
                 .is_some_and(|p| emby_core::media_info::is_strm_file(std::path::Path::new(p))));
-    if is_local_strm {
-        crate::delivery::authorize_local_media_target(
-            &state.db,
-            state.cloud.as_deref(),
-            None,
-            current.library_id,
-            true,
-            &source.as_ffmpeg_input(),
-        )
-        .await?;
-    }
     let (prefer_sidecar, persist_mode) = {
         let rt = state.runtime_config.read().await;
         (
@@ -372,7 +361,7 @@ async fn probe_media_info_on_demand(
             rt.enhancements.persist_media_info_mode,
         )
     };
-    let Some(resolved) = crate::media_probe::resolve_media_probe_with_cloud(
+    let Some(resolved) = crate::media_probe::resolve_media_probe_authorized(
         crate::media_probe::MediaProbeRequest {
             intent: crate::media_probe::ProbeIntent::Playback,
             content: (current.id, current.content_revision),
@@ -397,7 +386,13 @@ async fn probe_media_info_on_demand(
             check_central_sidecar: true,
             known_local_file_size: None,
         },
-        state.cloud.as_deref(),
+        crate::media_probe::LocalProbeAuth::Library {
+            db: &state.db,
+            library_id: current.library_id,
+            is_local_strm,
+            cloud: state.cloud.as_deref(),
+            direct_link: None,
+        },
     )
     .await?
     else {

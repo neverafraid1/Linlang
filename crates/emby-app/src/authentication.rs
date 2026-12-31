@@ -28,6 +28,21 @@ pub struct AuthenticatedUser {
     pub session_id: String,
 }
 
+impl AuthenticatedUser {
+    /// Authoritative transcode ownership identity derived strictly from the
+    /// authenticated session/token (never from untrusted query `?DeviceId=`).
+    /// Device-less API keys (`is_api_key && device_id == "unknown"`) bind
+    /// ownership to `session_id` so start, reuse, stop, play-method reporting,
+    /// and non-admin cancellation all agree.
+    pub fn stream_owner_device_id(&self) -> &str {
+        if self.is_api_key && self.device_id == "unknown" {
+            &self.session_id
+        } else {
+            &self.device_id
+        }
+    }
+}
+
 fn is_admin(policy: &Value) -> bool {
     policy.get("IsAdministrator").and_then(Value::as_bool) == Some(true)
 }

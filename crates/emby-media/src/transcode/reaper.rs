@@ -101,6 +101,22 @@ pub(super) async fn reap_hls_outputs(
         .map(|output| output.key().clone())
         .collect();
     for storage_id in expired {
+        let still_running = outputs.get(&storage_id).is_some_and(|output| {
+            controls.get(&output.session_id).is_some_and(|control| {
+                control.generation == output.generation
+                    && !control.outcome_rx.borrow().is_finished()
+            })
+        });
+        if still_running {
+            if let Some(output) = outputs.get(&storage_id)
+                && let Some(control) = controls
+                    .get(&output.session_id)
+                    .filter(|control| control.generation == output.generation)
+            {
+                let _ = control.cancel_tx.send(true);
+            }
+            continue;
+        }
         if let Some((_, output)) = outputs.remove_if(&storage_id, |_, output| {
             hls_output_is_expired(output, now_unix)
         }) {

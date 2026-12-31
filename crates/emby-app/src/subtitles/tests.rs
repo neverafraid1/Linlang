@@ -430,3 +430,60 @@ async fn external_subtitle_read_rejects_symlink_escape_outside_library_root() {
         ));
     }
 }
+
+#[test]
+fn restore_deleted_subtitle_stream_reconciles_by_path_and_allocates_fresh_index() {
+    let delete_path = std::path::Path::new("/data/subtitles/42/old.srt");
+    let removed = serde_json::json!({
+        "Index": 3,
+        "Type": "Subtitle",
+        "IsExternal": true,
+        "Path": "/data/subtitles/42/old.srt",
+    });
+
+    // 1. Original index still free -> restores with original index 3.
+    let mut free_streams = vec![
+        serde_json::json!({"Index": 0, "Type": "Video"}),
+        serde_json::json!({"Index": 1, "Type": "Audio"}),
+    ];
+    assert!(
+        management::restore_deleted_subtitle_stream(
+            &mut free_streams,
+            removed.clone(),
+            delete_path,
+        )
+        .unwrap()
+    );
+    assert_eq!(free_streams.len(), 3);
+    assert_eq!(free_streams[2]["Index"], 3);
+    assert_eq!(free_streams[2]["Path"], "/data/subtitles/42/old.srt");
+
+    // 2. Duplicate path already restored -> idempotent no-op.
+    assert!(
+        !management::restore_deleted_subtitle_stream(
+            &mut free_streams,
+            removed.clone(),
+            delete_path,
+        )
+        .unwrap()
+    );
+    assert_eq!(free_streams.len(), 3);
+
+    // 3. Another stream took index 3 -> still restores by allocating free index 4!
+    let mut reused_streams = vec![
+        serde_json::json!({"Index": 0, "Type": "Video"}),
+        serde_json::json!({
+            "Index": 3,
+            "Type": "Subtitle",
+            "IsExternal": true,
+            "Path": "/data/subtitles/42/new.srt",
+        }),
+    ];
+    assert!(
+        management::restore_deleted_subtitle_stream(&mut reused_streams, removed, delete_path)
+            .unwrap()
+    );
+    assert_eq!(reused_streams.len(), 3);
+    assert_eq!(reused_streams[2]["Index"], 4);
+    assert_eq!(reused_streams[2]["Path"], "/data/subtitles/42/old.srt");
+}

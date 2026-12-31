@@ -8,9 +8,7 @@ use super::*;
 use crate::entities::media_versions::{Column as VerCol, Entity as MediaVersions};
 use crate::orm::{orm_db, orm_err};
 
-/// The streams column is authoritative, including for subtitles shared across
-/// containers and across library roots. Do not rely on the selected version alone.
-pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
+async fn has_stream_path_on(db: &impl ConnectionTrait, path: &str) -> DbResult<bool> {
     Ok(MediaVersions::find()
         .select_only()
         .column(VerCol::Id)
@@ -20,10 +18,16 @@ pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
             [path],
         ))
         .into_tuple::<i64>()
-        .one(&orm_db(pool))
+        .one(db)
         .await
         .map_err(orm_err)?
         .is_some())
+}
+
+/// The streams column is authoritative, including for subtitles shared across
+/// containers and across library roots. Do not rely on the selected version alone.
+pub async fn has_stream_path(pool: &PgPool, path: &str) -> DbResult<bool> {
+    has_stream_path_on(&orm_db(pool), path).await
 }
 
 enum StreamWrite<'a> {
@@ -313,6 +317,39 @@ pub async fn edit_media_streams<T, E: From<DbError>>(
     save_stream_edit(&tx, version_id, sources, streams).await?;
     tx.commit().await.map_err(orm_err)?;
     Ok(result)
+}
+
+/// Run a stream edit and check whether any of `stream_paths` remain referenced
+/// anywhere in `media_versions.media_streams` within the same transaction.
+///
+/// Checking shared references before commit guarantees that a database error
+/// rolls back the stream edit instead of leaving a committed deletion with an
+/// unknown on-disk reference state.
+pub async fn edit_media_streams_and_check_paths<T, E: From<DbError>>(
+    pool: &PgPool,
+    observed: &crate::models::MediaItemRow,
+    stream_paths: &[&str],
+    edit: impl FnOnce(&mut Vec<JsonValue>) -> Result<T, E>,
+) -> Result<(T, bool), E> {
+    let tx = orm_db(pool).begin().await.map_err(orm_err)?;
+    let version_id = observed.id;
+    let (sources, mut streams, revision) = lock_media_streams(&tx, version_id, StreamWrite::Edit)
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("Item {version_id} not found")))?;
+    if revision != observed.content_revision {
+        return Err(DbError::Conflict("Media content changed during stream edit".into()).into());
+    }
+    let result = edit(&mut streams)?;
+    save_stream_edit(&tx, version_id, sources, streams).await?;
+    let mut still_referenced = false;
+    for path in stream_paths {
+        if has_stream_path_on(&tx, path).await? {
+            still_referenced = true;
+            break;
+        }
+    }
+    tx.commit().await.map_err(orm_err)?;
+    Ok((result, still_referenced))
 }
 
 pub(super) async fn sync_scanner_subtitles(

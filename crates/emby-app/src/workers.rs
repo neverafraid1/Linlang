@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use crate::indexing::IndexingService;
@@ -131,6 +131,7 @@ async fn next_maintenance_tick(
 pub fn spawn_session_maintenance_worker(
     clean_pool: emby_db::PgPool,
     sessions: crate::runtime::SessionRegistry,
+    playback: Arc<emby_playback::PlaybackRuntime>,
     active: impl Fn() -> bool + Send + 'static,
     mut session_shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -154,8 +155,10 @@ pub fn spawn_session_maintenance_worker(
                 match emby_db::repo::sessions::clear_stale_now_playing(&clean_pool, playback_cutoff)
                     .await
                 {
-                    Ok(cleared_count) => {
+                    Ok(cleared_ids) => {
+                        let cleared_count = cleared_ids.len();
                         if cleared_count > 0 {
+                            playback.mark_db_bindings_cleared(&cleared_ids);
                             info!("Cleared {cleared_count} stale now-playing sessions");
                         }
                         had_active_or_stale_playback = has_active_playback || cleared_count > 0;

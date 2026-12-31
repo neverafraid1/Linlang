@@ -137,18 +137,169 @@ pub(crate) async fn decide_local_probe_execution(
     LocalProbeExecution::InProcess
 }
 
-/// Unified media-info resolution pipeline shared by scanner ingestion,
-/// on-demand `PlaybackInfo`, and manual metadata refreshes.
-pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Option<ProbeResult>> {
-    resolve_media_probe_with_cloud(req, None).await
+/// Local file authorization context for live media probes.
+///
+/// Carried into the unified probe pipeline so:
+/// 1. Sidecar cache hits never touch the underlying media filesystem.
+/// 2. Managed/FUSE/CD2 mounts defer canonicalization and opened-FD containment
+///    into the killable `--probe-local` worker instead of blocking host threads.
+/// 3. Non-isolated local paths are opened and verified once, retaining the
+///    canonical path to re-check mount isolation and execute the probe while
+///    projecting logical paths into persisted `MediaSourceInfo`.
+pub enum LocalProbeAuth<'a> {
+    Library {
+        db: &'a emby_db::PgPool,
+        library_id: i64,
+        is_local_strm: bool,
+        cloud: Option<&'a emby_clouddrive::CloudDriveService>,
+        direct_link: Option<&'a emby_playback::direct_link::DirectLinkService>,
+    },
+    Policy {
+        policy: emby_media::probe::LocalProbeRootPolicy,
+        cloud: Option<&'a emby_clouddrive::CloudDriveService>,
+    },
 }
 
-/// Unified media-info resolution pipeline with CloudDrive2 mount awareness so
-/// playback on-demand, manual refresh, force refresh, and scan all share the
-/// same managed-mount subprocess isolation boundary.
-pub async fn resolve_media_probe_with_cloud(
+impl<'a> LocalProbeAuth<'a> {
+    fn cloud(&self) -> Option<&'a emby_clouddrive::CloudDriveService> {
+        match self {
+            Self::Library { cloud, .. } | Self::Policy { cloud, .. } => *cloud,
+        }
+    }
+
+    async fn load_raw_policy(&self) -> MediaResult<emby_media::probe::LocalProbeRootPolicy> {
+        match self {
+            Self::Library {
+                db,
+                library_id,
+                is_local_strm,
+                cloud,
+                direct_link,
+            } => crate::delivery::load_raw_library_read_policy(
+                db,
+                *library_id,
+                *is_local_strm,
+                *cloud,
+                *direct_link,
+            )
+            .await
+            .map_err(app_error_to_media_error),
+            Self::Policy { policy, .. } => Ok(policy.clone()),
+        }
+    }
+}
+
+fn app_error_to_media_error(error: crate::AppError) -> MediaError {
+    match error {
+        crate::AppError::Forbidden(msg) => MediaError::Forbidden(msg),
+        crate::AppError::NotFound(msg) => MediaError::NotFound(msg),
+        crate::AppError::ValidationError(msg) => MediaError::ValidationError(msg),
+        crate::AppError::IoError(err) => MediaError::IoError(err),
+        crate::AppError::ServiceUnavailable(msg) => MediaError::ServiceUnavailable(msg),
+        crate::AppError::GatewayTimeout(msg) => MediaError::GatewayTimeout(msg),
+        other => MediaError::InternalError(other.to_string()),
+    }
+}
+
+fn local_open_error_to_media_error(error: crate::delivery::LocalFileOpenError) -> MediaError {
+    match error {
+        crate::delivery::LocalFileOpenError::OutsideAllowedRoots(msg) => MediaError::Forbidden(msg),
+        crate::delivery::LocalFileOpenError::NotFound => {
+            MediaError::NotFound("File not found".into())
+        }
+        crate::delivery::LocalFileOpenError::Io(err) => MediaError::IoError(err),
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum PreparedLiveProbe {
+    Remote {
+        input: String,
+    },
+    Local {
+        input: String,
+        execution: Option<LocalProbeExecution>,
+        auth_policy: Option<emby_media::probe::LocalProbeRootPolicy>,
+    },
+}
+
+pub(super) async fn prepare_live_probe(
+    req: &MediaProbeRequest<'_>,
+    resolved_target: &str,
+    auth: Option<&LocalProbeAuth<'_>>,
+) -> MediaResult<PreparedLiveProbe> {
+    if req.source.is_remote() {
+        return Ok(PreparedLiveProbe::Remote {
+            input: resolved_target.to_owned(),
+        });
+    }
+    let Some(auth) = auth else {
+        return Ok(PreparedLiveProbe::Local {
+            input: resolved_target.to_owned(),
+            execution: None,
+            auth_policy: None,
+        });
+    };
+
+    let cloud = auth.cloud();
+    let initial_execution = decide_local_probe_execution(req.intent, resolved_target, cloud).await;
+    let raw_policy = auth.load_raw_policy().await?;
+    if initial_execution == LocalProbeExecution::IsolatedWorker {
+        // Never touch a managed/FUSE/CD2 path on a host thread: pass the raw
+        // policy to the killable `--probe-local` worker so canonicalization
+        // and opened-FD containment execute inside the worker.
+        return Ok(PreparedLiveProbe::Local {
+            input: resolved_target.to_owned(),
+            execution: Some(LocalProbeExecution::IsolatedWorker),
+            auth_policy: Some(raw_policy),
+        });
+    }
+
+    let canon_policy = crate::delivery::canonicalize_read_policy(&raw_policy)
+        .await
+        .map_err(app_error_to_media_error)?;
+    let verified =
+        crate::delivery::open_verified_file_in_policy(Path::new(resolved_target), &canon_policy)
+            .await
+            .map_err(local_open_error_to_media_error)?;
+    let canonical_input = verified.canonical_path.to_string_lossy().into_owned();
+    drop(verified);
+
+    // Re-evaluate managed-mount isolation on the canonical path so an
+    // intra-library symlink resolving onto a FUSE/CD2 mount still runs inside
+    // the killable worker subprocess.
+    let execution = decide_local_probe_execution(req.intent, &canonical_input, cloud).await;
+    Ok(PreparedLiveProbe::Local {
+        input: canonical_input,
+        execution: Some(execution),
+        auth_policy: Some(raw_policy),
+    })
+}
+
+/// Unified media-info resolution pipeline without library root policy
+/// (retained for isolated low-level probe tests). Production callers must use
+/// [`resolve_media_probe_authorized`].
+pub async fn resolve_media_probe(req: MediaProbeRequest<'_>) -> MediaResult<Option<ProbeResult>> {
+    resolve_media_probe_inner(req, None).await
+}
+
+/// Unified media-info resolution pipeline shared by scanner ingestion,
+/// on-demand `PlaybackInfo`, and manual/forced metadata refreshes.
+///
+/// Checks sidecar caches before touching disk, validates remote URLs against
+/// protocol and outbound SSRF rules, enforces local storage root authorization
+/// across all local files and local STRMs, and respects CloudDrive2/FUSE
+/// subprocess isolation.
+pub async fn resolve_media_probe_authorized(
     req: MediaProbeRequest<'_>,
-    cloud: Option<&emby_clouddrive::CloudDriveService>,
+    auth: LocalProbeAuth<'_>,
+) -> MediaResult<Option<ProbeResult>> {
+    resolve_media_probe_inner(req, Some(auth)).await
+}
+
+async fn resolve_media_probe_inner(
+    req: MediaProbeRequest<'_>,
+    auth: Option<LocalProbeAuth<'_>>,
 ) -> MediaResult<Option<ProbeResult>> {
     let resolved_target = req.source.as_ffmpeg_input();
 
@@ -182,22 +333,23 @@ pub async fn resolve_media_probe_with_cloud(
         return Ok(None);
     }
 
-    // Unknown schemes can have valid offline sidecars, but must not be
-    // passed to libavformat as local paths or implicitly enabled protocols.
-    if req.source.is_remote() && !emby_media::strm::is_remote_media_url(&resolved_target) {
-        return Err(MediaError::ValidationError(
-            "Unsupported remote media protocol".into(),
-        ));
+    // Unknown schemes and blocked HTTP(S) destinations (cloud metadata IPs,
+    // embedded credentials) can have offline sidecars, but must NEVER be
+    // passed to libavformat.
+    if req.source.is_remote() {
+        emby_media::strm::validate_remote_media_input(&resolved_target)
+            .map_err(MediaError::ValidationError)?;
     }
 
-    resolve_live_probe(req, resolved_target, cloud).await
+    resolve_live_probe(req, resolved_target, auth).await
 }
 
 async fn resolve_live_probe(
     req: MediaProbeRequest<'_>,
     resolved_target: String,
-    cloud: Option<&emby_clouddrive::CloudDriveService>,
+    auth: Option<LocalProbeAuth<'_>>,
 ) -> MediaResult<Option<ProbeResult>> {
+    let prepared = prepare_live_probe(&req, &resolved_target, auth.as_ref()).await?;
     if !emby_media::probe::NATIVE_PROBE_AVAILABLE {
         return Err(MediaError::NativeProbeUnavailable);
     }
@@ -237,18 +389,28 @@ async fn resolve_live_probe(
 
     // Release the budgets when FFmpeg exits, before follow-up HEAD / sidecar I/O.
     let is_remote = req.source.is_remote();
-    let execution = if is_remote {
-        LocalProbeExecution::InProcess
-    } else {
-        decide_local_probe_execution(req.intent, &resolved_target, cloud).await
-    };
     let permits = (gate_permit, probe_permit, cpu_permit);
-    let facts = if execution == LocalProbeExecution::IsolatedWorker {
-        let result = emby_media::probe::probe_local(&resolved_target).await;
-        drop(permits);
-        result?
-    } else {
-        emby_media::probe::probe_with_permits(resolved_target.clone(), is_remote, permits).await?
+    let facts = match prepared {
+        PreparedLiveProbe::Remote { input } => {
+            emby_media::probe::probe_with_permits(input, true, permits).await?
+        }
+        PreparedLiveProbe::Local {
+            input,
+            execution,
+            auth_policy,
+        } => {
+            let execution = match execution {
+                Some(mode) => mode,
+                None => decide_local_probe_execution(req.intent, &input, None).await,
+            };
+            if execution == LocalProbeExecution::IsolatedWorker {
+                let result = emby_media::probe::probe_local(&input, auth_policy.as_ref()).await;
+                drop(permits);
+                result?
+            } else {
+                emby_media::probe::probe_with_permits(input, false, permits).await?
+            }
+        }
     };
     let mut result = parse::project(facts, &resolved_target);
     complete_probe_metadata(&mut result, &resolved_target, is_remote).await;
@@ -284,6 +446,7 @@ async fn remote_content_length(url: &str) -> Option<i64> {
     let client = CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(emby_media::strm::metadata_blocking_dns_resolver())
             .redirect(emby_media::strm::strm_redirect_policy())
             .timeout(std::time::Duration::from_secs(10))
             .build()

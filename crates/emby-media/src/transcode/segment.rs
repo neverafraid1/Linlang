@@ -64,7 +64,7 @@ impl TranscodeManager {
             return false;
         };
         if session.storage_id != meta.storage_id
-            || session.params.input != input
+            || session.params.logical_input() != input
             || session.params.content_revision != content_revision
         {
             return false;
@@ -100,6 +100,7 @@ impl TranscodeManager {
             &meta.session_id,
             StopTargets {
                 active_generation: Some(meta.generation),
+                fallback_generation: None,
                 outputs: vec![target],
             },
         )

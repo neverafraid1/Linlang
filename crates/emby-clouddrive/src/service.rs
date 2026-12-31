@@ -237,6 +237,14 @@ impl CloudDriveService {
         }
     }
 
+    /// Test-only helper to populate cached mount points without live gRPC I/O.
+    #[doc(hidden)]
+    pub async fn seed_mounts_for_test(&self, mounts: Vec<crate::proto::MountPoint>) {
+        if let Ok(client) = self.snapshot().client.as_ref() {
+            client.seed_mounts_for_test(mounts).await;
+        }
+    }
+
     /// A valid but empty configuration allows local files. With a working
     /// client, unknown mounts stay guarded by the client's discovery policy.
     pub async fn is_managed_media_path(&self, path: &str) -> Result<bool, &'static str> {

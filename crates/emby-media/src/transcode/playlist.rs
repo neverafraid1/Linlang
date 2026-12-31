@@ -5,6 +5,34 @@ use super::{
 };
 pub use emby_core::hls::PlaylistOutcome;
 
+fn is_playable_hls_playlist(content: &str) -> bool {
+    content.contains("#EXTM3U") && content.contains("#EXTINF:")
+}
+
+async fn read_playable_playlist(
+    playlist_path: &std::path::Path,
+    outcome_rx: &tokio::sync::watch::Receiver<ProcessOutcome>,
+) -> Option<std::io::Result<String>> {
+    let outcome = outcome_rx.borrow().clone();
+    match tokio::fs::read_to_string(playlist_path).await {
+        Ok(content) if is_playable_hls_playlist(&content) => match outcome {
+            ProcessOutcome::Running | ProcessOutcome::Succeeded => Some(Ok(content)),
+            ProcessOutcome::Failed { .. } | ProcessOutcome::Cancelled => Some(Err(
+                std::io::Error::other("FFmpeg did not stay healthy while preparing HLS playlist"),
+            )),
+        },
+        Ok(_) if outcome.is_finished() => Some(Err(std::io::Error::other(
+            "FFmpeg exited without writing any playable HLS segment (#EXTINF)",
+        ))),
+        Ok(_) => None,
+        Err(err) if outcome.is_finished() => Some(Err(std::io::Error::new(
+            err.kind(),
+            format!("FFmpeg exited before HLS playlist became ready: {err}"),
+        ))),
+        Err(_) => None,
+    }
+}
+
 impl HlsSessionHandle {
     pub async fn playlist(mut self, retry_hw: bool) -> PlaylistOutcome {
         match wait_for_playlist(
@@ -22,8 +50,11 @@ impl HlsSessionHandle {
                     "HLS playlist did not become ready"
                 );
                 match self.outcome_rx.borrow().clone() {
-                    ProcessOutcome::Failed(reason) => {
-                        if retry_hw && self.plan.hardware.is_some() {
+                    ProcessOutcome::Failed {
+                        reason,
+                        hardware_fallback_eligible,
+                    } => {
+                        if retry_hw && self.plan.hardware.is_some() && hardware_fallback_eligible {
                             PlaylistOutcome::HardwareFailed
                         } else {
                             PlaylistOutcome::Failed(reason)
@@ -105,11 +136,10 @@ async fn wait_for_playlist(
 ) -> std::io::Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
 
-    // Fast path: playlist is already written and contains the HLS header.
-    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-        && content.contains("#EXTM3U")
-    {
-        return Ok(content);
+    // Fast path: playlist is already written with a valid segment entry (or
+    // FFmpeg has already terminated).
+    if let Some(result) = read_playable_playlist(playlist_path, outcome_rx).await {
+        return result;
     }
 
     // Watch the HLS output directory for atomic create/rename/modify events
@@ -132,32 +162,29 @@ async fn wait_for_playlist(
 
     // Re-check once after attaching the watcher so a write racing with watcher
     // setup cannot cause a lost notification.
-    if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-        && content.contains("#EXTM3U")
-    {
-        return Ok(content);
+    if let Some(result) = read_playable_playlist(playlist_path, outcome_rx).await {
+        return result;
     }
 
     loop {
-        if outcome_rx.borrow().is_finished() {
-            return match tokio::fs::read_to_string(playlist_path).await {
-                Ok(content) if content.contains("#EXTM3U") => Ok(content),
-                Ok(_) => Err(std::io::Error::other(
-                    "FFmpeg exited before HLS playlist header was written",
-                )),
-                Err(err) => Err(std::io::Error::new(
-                    err.kind(),
-                    format!("FFmpeg exited before HLS playlist became ready: {err}"),
-                )),
-            };
+        if let Some(result) = read_playable_playlist(playlist_path, outcome_rx).await {
+            return result;
         }
 
         if tokio::time::Instant::now() >= deadline {
             return match tokio::fs::read_to_string(playlist_path).await {
-                Ok(content) if content.contains("#EXTM3U") => Ok(content),
+                Ok(content)
+                    if is_playable_hls_playlist(&content)
+                        && matches!(
+                            *outcome_rx.borrow(),
+                            ProcessOutcome::Running | ProcessOutcome::Succeeded
+                        ) =>
+                {
+                    Ok(content)
+                }
                 Ok(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "Timed out waiting for valid HLS playlist header (#EXTM3U)",
+                    "Timed out waiting for playable HLS playlist (#EXTM3U with #EXTINF)",
                 )),
                 Err(err) => Err(err),
             };
@@ -167,14 +194,12 @@ async fn wait_for_playlist(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        if let Ok(content) = tokio::fs::read_to_string(playlist_path).await
-            && content.contains("#EXTM3U")
-        {
-            return Ok(content);
+        if let Some(result) = read_playable_playlist(playlist_path, outcome_rx).await {
+            return result;
         }
 
         // If the OS watcher could not be attached (e.g., inotify limit), fall
-        // back to a bounded safety wake while preserving strict deadline/header checks.
+        // back to a bounded safety wake while preserving strict deadline/segment checks.
         let wake_at = if watcher.is_some() {
             deadline
         } else {
@@ -184,22 +209,13 @@ async fn wait_for_playlist(
         tokio::select! {
             _ = notified => {}
             changed = outcome_rx.changed() => {
-                // Re-check once after process exit so a short clip that
-                // finished cleanly still serves its completed playlist.
-                match tokio::fs::read_to_string(playlist_path).await {
-                    Ok(content) if content.contains("#EXTM3U") => return Ok(content),
-                    Ok(_) => {
-                        return Err(std::io::Error::other(
-                            "FFmpeg exited before HLS playlist header was written",
-                        ));
-                    }
-                    Err(err) if changed.is_err() || outcome_rx.borrow().is_finished() => {
-                        return Err(std::io::Error::new(
-                            err.kind(),
-                            format!("FFmpeg exited before HLS playlist became ready: {err}"),
-                        ));
-                    }
-                    Err(_) => {}
+                if let Some(result) = read_playable_playlist(playlist_path, outcome_rx).await {
+                    return result;
+                }
+                if changed.is_err() {
+                    return Err(std::io::Error::other(
+                        "FFmpeg exited before HLS playlist became ready",
+                    ));
                 }
             }
             _ = tokio::time::sleep_until(wake_at) => {}
@@ -217,7 +233,11 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let (tx, mut rx) = tokio::sync::watch::channel(ProcessOutcome::Running);
-        tx.send(ProcessOutcome::Failed("exit 1".into())).unwrap();
+        tx.send(ProcessOutcome::Failed {
+            reason: "exit 1".into(),
+            hardware_fallback_eligible: false,
+        })
+        .unwrap();
         let result = wait_for_playlist(&missing, &mut rx, std::time::Duration::from_secs(12)).await;
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
@@ -231,9 +251,12 @@ mod tests {
         let (tx, mut rx) = tokio::sync::watch::channel(ProcessOutcome::Running);
         let playlist_writer = playlist.clone();
         tokio::spawn(async move {
-            tokio::fs::write(&playlist_writer, "#EXTM3U\n#EXT-X-ENDLIST\n")
-                .await
-                .unwrap();
+            tokio::fs::write(
+                &playlist_writer,
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:3.0,\nseg_00000.ts\n#EXT-X-ENDLIST\n",
+            )
+            .await
+            .unwrap();
             let _ = tx.send(ProcessOutcome::Succeeded);
         });
 
@@ -241,7 +264,62 @@ mod tests {
             .await
             .unwrap();
         assert!(content.contains("#EXTM3U"));
+        assert!(content.contains("#EXTINF:"));
         let _ = tokio::fs::remove_file(&playlist).await;
+    }
+
+    #[tokio::test]
+    async fn zero_segment_header_stub_with_failed_ffmpeg_propagates_failure_or_hw_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("stub.m3u8");
+        tokio::fs::write(&playlist, "#EXTM3U\n#EXT-X-ENDLIST\n")
+            .await
+            .unwrap();
+
+        // Hardware-eligible failure with a 0-segment stub must trigger HardwareFailed,
+        // never HTTP 200 Ready with an unplayable playlist.
+        let (_tx, outcome_rx) = tokio::sync::watch::channel(ProcessOutcome::Failed {
+            reason: "FFmpeg HLS exited with status exit status: 1".into(),
+            hardware_fallback_eligible: true,
+        });
+        let hw_handle = HlsSessionHandle {
+            plan: crate::playback::plan::PlaybackPlan {
+                video: crate::playback::plan::TrackPlan::Encode("h264_vaapi".into()),
+                audio: crate::playback::plan::TrackPlan::Copy,
+                hardware: Some(crate::hardware::HardwareAcceleration::Vaapi),
+                output: crate::playback::plan::Output::Hls,
+            },
+            generation: uuid::Uuid::new_v4(),
+            storage_id: "storage".into(),
+            playlist_path: playlist.clone(),
+            outcome_rx,
+        };
+        assert_eq!(
+            hw_handle.playlist(true).await,
+            PlaylistOutcome::HardwareFailed
+        );
+
+        // Non-hardware failure with a 0-segment stub must surface Failed.
+        let (_tx2, outcome_rx2) = tokio::sync::watch::channel(ProcessOutcome::Failed {
+            reason: "corrupt input".into(),
+            hardware_fallback_eligible: false,
+        });
+        let input_err_handle = HlsSessionHandle {
+            plan: crate::playback::plan::PlaybackPlan {
+                video: crate::playback::plan::TrackPlan::Encode("h264_vaapi".into()),
+                audio: crate::playback::plan::TrackPlan::Copy,
+                hardware: Some(crate::hardware::HardwareAcceleration::Vaapi),
+                output: crate::playback::plan::Output::Hls,
+            },
+            generation: uuid::Uuid::new_v4(),
+            storage_id: "storage".into(),
+            playlist_path: playlist,
+            outcome_rx: outcome_rx2,
+        };
+        assert_eq!(
+            input_err_handle.playlist(true).await,
+            PlaylistOutcome::Failed("corrupt input".into())
+        );
     }
 
     #[tokio::test]
@@ -254,19 +332,37 @@ mod tests {
                 PlaylistOutcome::NotReady,
             ),
             (
-                ProcessOutcome::Failed("bad input".into()),
+                ProcessOutcome::Failed {
+                    reason: "bad input".into(),
+                    hardware_fallback_eligible: false,
+                },
                 false,
                 true,
                 PlaylistOutcome::Failed("bad input".into()),
             ),
             (
-                ProcessOutcome::Failed("bad input".into()),
+                ProcessOutcome::Failed {
+                    reason: "bad input".into(),
+                    hardware_fallback_eligible: false,
+                },
                 true,
-                false,
+                true,
                 PlaylistOutcome::Failed("bad input".into()),
             ),
             (
-                ProcessOutcome::Failed("nvenc error".into()),
+                ProcessOutcome::Failed {
+                    reason: "nvenc error".into(),
+                    hardware_fallback_eligible: true,
+                },
+                true,
+                false,
+                PlaylistOutcome::Failed("nvenc error".into()),
+            ),
+            (
+                ProcessOutcome::Failed {
+                    reason: "nvenc error".into(),
+                    hardware_fallback_eligible: true,
+                },
                 true,
                 true,
                 PlaylistOutcome::HardwareFailed,

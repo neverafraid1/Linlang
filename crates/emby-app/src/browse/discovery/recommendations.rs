@@ -17,7 +17,7 @@ pub async fn get_movie_recommendations(
     let item_limit = parse_recommendation_limit(q.item_limit.as_deref())?
         .filter(|limit| *limit > 0)
         .unwrap_or(20) as i64;
-    let mut access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let mut access = state.load_access(user_id).await?;
 
     let mut allowed_versions = None;
     if let Some(parent_id) = q.parent_id.as_deref() {
@@ -302,6 +302,8 @@ mod tests {
             is_admin: false,
             can_download: false,
             stream_limited: false,
+            remote_client_bitrate_limit: 0,
+            effective_remote_bitrate_cap: None,
             visible_library_ids: vec![11],
             parental_rating_limit: Some(7),
             tag_visibility_policy: None,

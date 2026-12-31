@@ -34,9 +34,9 @@ use axum::{
     routing::{get, post},
 };
 use emby_app::streaming::{
-    HlsFallbackTarget, PlaybackOutput, PlaybackPlan, ReusedPlaylist, StreamQuery, StreamState,
-    StreamTarget, StreamTiming, bitrate_kbps, build_transcode_params, clamp_query_bitrates,
-    exceeds_remote_copy_bitrate, resolve_allowed_audio_codec,
+    BitrateBudget, HlsFallbackTarget, PlaybackOutput, PlaybackPlan, ReusedPlaylist, StreamQuery,
+    StreamState, StreamTarget, StreamTiming, TranscodeParams, apply_remote_bitrate_budget,
+    bitrate_kbps, build_transcode_params, plan_stream_query_bitrates, resolve_allowed_audio_codec,
     resolve_allowed_progressive_container, resolve_allowed_video_codec, source_bitrate_bps,
     validate_and_normalize_stream_query, validate_transcode_source_path,
 };

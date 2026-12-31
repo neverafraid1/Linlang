@@ -55,15 +55,28 @@ async fn playback_client(
         device_name: extract_request_device_name(headers),
     }
 }
-async fn handle_playback_report(
-    state: &SessionRoutes,
-    auth: &AuthenticatedUser,
+struct IncomingPlaybackReport {
     kind: PlaybackReportKind,
     query: PlaybackReportQuery,
     body: Bytes,
     legacy_path: Option<(String, String)>,
     client: PlaybackClient,
+    received_at: tokio::time::Instant,
+}
+
+async fn handle_playback_report(
+    state: &SessionRoutes,
+    auth: &AuthenticatedUser,
+    incoming: IncomingPlaybackReport,
 ) -> ApiResult<StatusCode> {
+    let IncomingPlaybackReport {
+        kind,
+        query,
+        body,
+        legacy_path,
+        client,
+        received_at,
+    } = incoming;
     let occurred_at = Utc::now();
     let Some(body) = parse_playback_body(body) else {
         return Ok(StatusCode::NO_CONTENT);
@@ -105,6 +118,7 @@ async fn handle_playback_report(
                 report,
                 legacy,
                 client,
+                received_at,
                 occurred_at,
                 playback_user,
                 inherit: auth.is_admin && !legacy && query.user_id.is_none(),
@@ -122,8 +136,21 @@ pub(super) fn playback_report(kind: PlaybackReportKind) -> MethodRouter<SessionR
               connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
               Query(query): Query<PlaybackReportQuery>,
               body: Bytes| async move {
+            let received_at = tokio::time::Instant::now();
             let client = playback_client(&state, &headers, connect_info).await;
-            handle_playback_report(&state, &auth, kind, query, body, None, client).await
+            handle_playback_report(
+                &state,
+                &auth,
+                IncomingPlaybackReport {
+                    kind,
+                    query,
+                    body,
+                    legacy_path: None,
+                    client,
+                    received_at,
+                },
+            )
+            .await
         },
     )
 }
@@ -147,14 +174,18 @@ pub(super) async fn report_playback_stopped(
     Query(query): Query<PlaybackReportQuery>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    let received_at = tokio::time::Instant::now();
     handle_playback_report(
         &state,
         &auth,
-        PlaybackReportKind::Stop,
-        query,
-        body,
-        None,
-        PlaybackClient::default(),
+        IncomingPlaybackReport {
+            kind: PlaybackReportKind::Stop,
+            query,
+            body,
+            legacy_path: None,
+            client: PlaybackClient::default(),
+            received_at,
+        },
     )
     .await
 }
@@ -209,8 +240,21 @@ pub(super) fn legacy_playback_report(kind: PlaybackReportKind) -> MethodRouter<S
               Path(path): Path<(String, String)>,
               Query(query): Query<PlaybackReportQuery>,
               body: Bytes| async move {
+            let received_at = tokio::time::Instant::now();
             let client = playback_client(&state, &headers, connect_info).await;
-            handle_playback_report(&state, &auth, kind, query, body, Some(path), client).await
+            handle_playback_report(
+                &state,
+                &auth,
+                IncomingPlaybackReport {
+                    kind,
+                    query,
+                    body,
+                    legacy_path: Some(path),
+                    client,
+                    received_at,
+                },
+            )
+            .await
         },
     )
 }
@@ -222,14 +266,18 @@ pub(super) async fn report_user_stopped(
     Query(query): Query<PlaybackReportQuery>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
+    let received_at = tokio::time::Instant::now();
     handle_playback_report(
         &state,
         &auth,
-        PlaybackReportKind::Stop,
-        query,
-        body,
-        Some(path),
-        PlaybackClient::default(),
+        IncomingPlaybackReport {
+            kind: PlaybackReportKind::Stop,
+            query,
+            body,
+            legacy_path: Some(path),
+            client: PlaybackClient::default(),
+            received_at,
+        },
     )
     .await
 }

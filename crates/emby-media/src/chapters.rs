@@ -36,10 +36,12 @@ pub struct ChapterInfo {
 async fn probe_chapters_and_hdr(
     ffprobe_path: &Path,
     media_path: &Path,
+    protocol_whitelist: &str,
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> MediaResult<Option<(Vec<ChapterInfo>, bool)>> {
     let media_input = media_path.to_string_lossy();
     let mut command = media_command(ffprobe_path);
+    command.args(["-protocol_whitelist", protocol_whitelist]);
     thumbnail::apply_remote_input_timeout(&mut command, &media_input);
     command
         .args([
@@ -129,6 +131,7 @@ async fn probe_chapters_and_hdr(
 async fn run_chapter_ffmpeg_once(
     ffmpeg_path: &Path,
     media_path: &Path,
+    protocol_whitelist: &str,
     seek_time: &str,
     filter: &str,
     use_vulkan: bool,
@@ -147,6 +150,8 @@ async fn run_chapter_ffmpeg_once(
         "1",
         "-filter_threads",
         "1",
+        "-protocol_whitelist",
+        protocol_whitelist,
     ]);
     thumbnail::configure_vulkan(&mut command, use_vulkan);
     thumbnail::apply_remote_input_timeout(&mut command, &media_input);
@@ -174,6 +179,7 @@ async fn staged_frame_is_nonempty(path: &Path) -> bool {
 async fn extract_single_chapter_frame(
     ffmpeg_path: &Path,
     media_path: &Path,
+    protocol_whitelist: &str,
     chapter_index: usize,
     start_time_secs: f64,
     is_hdr: bool,
@@ -197,6 +203,7 @@ async fn extract_single_chapter_frame(
                 let outcome = run_chapter_ffmpeg_once(
                     ffmpeg_path,
                     media_path,
+                    protocol_whitelist,
                     &seek_time,
                     &filter,
                     vulkan,
@@ -207,19 +214,27 @@ async fn extract_single_chapter_frame(
                 .await;
                 match outcome {
                     Ok(SubprocessOutcome::Exited(output)) => {
-                        if output.status.success() && staged_frame_is_nonempty(&tmp_path).await {
-                            return Ok(true);
+                        if output.status.success() {
+                            if staged_frame_is_nonempty(&tmp_path).await {
+                                return Ok(thumbnail::FilterAttempt::Succeeded);
+                            }
+                            let _ = tokio::fs::remove_file(&tmp_path).await;
+                            return Ok(thumbnail::FilterAttempt::StopWithoutFallback);
                         }
                         let _ = tokio::fs::remove_file(&tmp_path).await;
-                        if last {
-                            let detail = thumbnail::format_redacted_process_error(
-                                &format!("Chapter {chapter_index} ffmpeg"),
-                                output.status,
-                                &output.stderr,
-                            );
-                            warn!("{detail}");
+                        if !last && thumbnail::is_retryable_hdr_filter_error(&output.stderr) {
+                            return Ok(thumbnail::FilterAttempt::FallbackToNextFilter);
                         }
-                        Ok(false)
+                        let detail = thumbnail::format_redacted_process_error(
+                            &format!("Chapter {chapter_index} ffmpeg"),
+                            output.status,
+                            &output.stderr,
+                        );
+                        warn!("{detail}");
+                        if !last || thumbnail::is_permanent_media_input_error(&output.stderr) {
+                            return Err(detail);
+                        }
+                        Ok(thumbnail::FilterAttempt::StopWithoutFallback)
                     }
                     Ok(SubprocessOutcome::TimedOut) => {
                         let _ = tokio::fs::remove_file(&tmp_path).await;
@@ -324,8 +339,11 @@ async fn extract_chapter_images_with_timeout(
     cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     frame_timeout: Duration,
 ) -> MediaResult<Vec<ChapterInfo>> {
+    let media_input = media_path.to_string_lossy();
+    let protocol_whitelist =
+        crate::strm::input_protocol_whitelist(&media_input).map_err(MediaError::ValidationError)?;
     let Some((mut chapters, is_hdr)) =
-        probe_chapters_and_hdr(ffprobe_path, media_path, cancelled).await?
+        probe_chapters_and_hdr(ffprobe_path, media_path, protocol_whitelist, cancelled).await?
     else {
         info!(
             "Chapter image extraction cancelled during probe for item {item_id}; discarding partial chapter list"
@@ -377,6 +395,7 @@ async fn extract_chapter_images_with_timeout(
         match extract_single_chapter_frame(
             ffmpeg_path,
             media_path,
+            protocol_whitelist,
             chapter.index,
             chapter.start_time_secs,
             is_hdr,
@@ -474,7 +493,8 @@ printf '{{"chapters":[{{"start_time":"5.0","tags":{{"title":"Intro"}}}}],"stream
                 r#"#!/bin/sh
 echo "$@" >> "{}"
 case "$*" in
-  *libplacebo*|*zscale=*) exit 1 ;;
+  *libplacebo*) echo "Failed to configure libplacebo vulkan hwdevice" >&2; exit 1 ;;
+  *zscale=*) echo "zscale: unsupported colorspace conversion" >&2; exit 1 ;;
 esac
 for last in "$@"; do :; done
 printf 'chapter-jpeg' > "$last"
@@ -586,7 +606,7 @@ exit 0
 
         let err = extract_chapter_images(
             Path::new("/bin/true"),
-            Path::new("https://user:secret@cdn.example.com/v.mkv?token=topsecret"),
+            Path::new("https://cdn.example.com/v.mkv?token=topsecret"),
             &fail_ffprobe,
             &cache_dir,
             88,
@@ -600,6 +620,29 @@ exit 0
             !err.contains("secret") && !err.contains("topsecret"),
             "{err}"
         );
+
+        // 1b. Unsafe schemes and IMDS endpoints are rejected before spawning ffprobe.
+        for blocked in [
+            "file:///etc/passwd",
+            "concat:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:secret@cdn.example.com/v.mkv",
+        ] {
+            let res = extract_chapter_images(
+                Path::new("/bin/false"),
+                Path::new(blocked),
+                Path::new("/bin/false"),
+                &cache_dir,
+                88,
+                &HashMap::new(),
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(MediaError::ValidationError(_))),
+                "expected ValidationError for {blocked}, got {res:?}"
+            );
+        }
 
         // 2. Total chapter extraction failure returns Err (not Ok(imageless chapters))
         //    and passes -rw_timeout for HTTP(S) inputs.
@@ -628,7 +671,7 @@ printf '{{"chapters":[{{"start_time":"1.0"}},{{"start_time":"10.0"}}],"streams":
         tokio::fs::write(
             &always_fail_ffmpeg,
             format!(
-                "#!/bin/sh\necho \"ffmpeg: $@\" >> \"{}\"\nexit 1\n",
+                "#!/bin/sh\necho \"ffmpeg: $@\" >> \"{}\"\necho \"Server returned 403 Forbidden\" >&2\nexit 1\n",
                 args_log.display()
             ),
         )
@@ -651,6 +694,18 @@ printf '{{"chapters":[{{"start_time":"1.0"}},{{"start_time":"10.0"}}],"streams":
         assert!(total_fail.is_err(), "all-failed chapters must return Err");
         let logged = tokio::fs::read_to_string(&args_log).await.unwrap();
         assert!(logged.contains("-rw_timeout"), "{logged}");
+        assert!(
+            logged.contains("-protocol_whitelist http,https,tcp,tls,crypto"),
+            "{logged}"
+        );
+        let ffmpeg_attempts = logged
+            .lines()
+            .filter(|line| line.starts_with("ffmpeg: "))
+            .count();
+        assert_eq!(
+            ffmpeg_attempts, 1,
+            "permanent 403 error must abort on attempt 1 without retrying HDR filters or chapter 2: {logged}"
+        );
 
         // 3. Timeout on chapter 1 aborts immediately (does not retry remaining filters or chapter 2)
         //    and cleans up staged temp files.

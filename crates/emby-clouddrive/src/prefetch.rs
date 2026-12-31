@@ -564,10 +564,9 @@ impl PlaybackPrefetchService {
         if server_path.len() > MAX_DIRECT_PATH_BYTES {
             return Err("Path exceeds maximum allowed length.");
         }
-        let canon = PathFormat::canonical(server_path);
-        if canon.is_empty() {
+        let Some(canon) = PathFormat::canonical(server_path) else {
             return Err("Invalid path.");
-        }
+        };
         if canon.len() > MAX_DIRECT_PATH_BYTES {
             return Err("Path exceeds maximum allowed length.");
         }
@@ -603,10 +602,7 @@ impl PlaybackPrefetchService {
         if !cfg.enable_playback_prefetch || server_path.is_empty() {
             return None;
         }
-        let canon = PathFormat::canonical(server_path);
-        if canon.is_empty() {
-            return None;
-        }
+        let canon = PathFormat::canonical(server_path)?;
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -738,10 +734,7 @@ impl PlaybackPrefetchService {
         if !cfg.enable_playback_prefetch || server_path.is_empty() {
             return None;
         }
-        let canon = PathFormat::canonical(server_path);
-        if canon.is_empty() {
-            return None;
-        }
+        let canon = PathFormat::canonical(server_path)?;
 
         let past_threshold = run_time_ticks.is_some_and(|rt| {
             rt > 0
@@ -946,9 +939,7 @@ impl PlaybackPrefetchService {
         key: &PlaybackInstanceKey,
         server_path: Option<&str>,
     ) -> Vec<String> {
-        let canon = server_path
-            .map(PathFormat::canonical)
-            .filter(|p| !p.is_empty());
+        let canon = server_path.and_then(PathFormat::canonical);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.release_stopped(key, canon.as_deref())
     }

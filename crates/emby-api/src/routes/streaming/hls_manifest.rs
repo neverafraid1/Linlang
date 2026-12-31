@@ -5,12 +5,17 @@ pub(super) fn build_hls_master_playlist(
     auth: &AuthenticatedUser,
     video_transcoding_enabled: bool,
     q: &StreamQuery,
+    remote_cap_bps: Option<u64>,
 ) -> ApiResult<String> {
     let video = selected_stream(&row.media_streams, "Video", q.video_stream_index);
-    let bandwidth = q
-        .video_bit_rate
-        .map(u64::from)
-        .unwrap_or_else(|| hls_bandwidth(row, video));
+    let raw_bandwidth = match (q.video_bit_rate, q.audio_bit_rate) {
+        (Some(v), Some(a)) => u64::from(v).saturating_add(u64::from(a)),
+        (Some(v), None) => u64::from(v),
+        (None, _) => hls_bandwidth(row, video),
+    };
+    let bandwidth = remote_cap_bps
+        .filter(|&cap| cap > 0)
+        .map_or(raw_bandwidth, |cap| raw_bandwidth.min(cap));
     let average_bandwidth = (bandwidth as f64 * 0.85).round() as u64;
     let (width, height) = hls_resolution(row, video).unwrap_or((1920, 1080));
     let frame_rate = hls_frame_rate(row, video).unwrap_or(24.0);
@@ -45,11 +50,8 @@ pub(super) fn hls_media_playlist_url(
             urlencoding::encode(&playback.session_id)
         ),
     ];
-    if !playback.device_id.is_empty() && playback.device_id != "unknown" {
-        query_parts.push(format!(
-            "DeviceId={}",
-            urlencoding::encode(&playback.device_id)
-        ));
+    if !auth.device_id.is_empty() && auth.device_id != "unknown" {
+        query_parts.push(format!("DeviceId={}", urlencoding::encode(&auth.device_id)));
     }
     if let Some(value) = q.media_source_id.as_deref().filter(|v| !v.is_empty()) {
         query_parts.push(format!("MediaSourceId={}", urlencoding::encode(value)));

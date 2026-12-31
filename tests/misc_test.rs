@@ -644,7 +644,8 @@ async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subti
             "IsAdministrator": false,
             "EnableAllFolders": true,
             "EnableMediaPlayback": false,
-            "EnableSubtitleDownloading": false
+            "EnableSubtitleDownloading": false,
+            "EnableSubtitleManagement": true
         }),
         &serde_json::json!({}),
     )
@@ -761,7 +762,9 @@ async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subti
         "HEAD /Videos/{{id}}/master.m3u8 must enforce EnableMediaPlayback"
     );
 
-    // 3. GET /Providers/Subtitles/Subtitles/{id} must enforce EnableSubtitleDownloading.
+    // 3. Both GET /Providers/Subtitles/Subtitles/{id} and item-level
+    //    POST /Items/{id}/RemoteSearch/Subtitles/{subtitle_id} must enforce
+    //    EnableSubtitleDownloading even when EnableSubtitleManagement is true.
     let sub_dl = app
         .get("/Providers/Subtitles/Subtitles/12345")
         .header("X-Emby-Token", &user_token)
@@ -772,6 +775,18 @@ async fn test_encoding_admin_boundaries_streaming_head_playback_policy_and_subti
         sub_dl.status(),
         403,
         "GET /Providers/Subtitles/Subtitles/{{id}} must enforce EnableSubtitleDownloading"
+    );
+
+    let item_sub_dl = app
+        .post(&format!("/Items/{movie_pub}/RemoteSearch/Subtitles/12345"))
+        .header("X-Emby-Token", &user_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        item_sub_dl.status(),
+        403,
+        "POST /Items/{{id}}/RemoteSearch/Subtitles/{{subtitle_id}} must enforce EnableSubtitleDownloading even with EnableSubtitleManagement=true"
     );
 
     // Cleanup

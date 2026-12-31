@@ -86,10 +86,22 @@ pub fn validate_transcode_source_path(
     row: &crate::delivery::DeliverySource,
     path: &str,
 ) -> crate::AppResult<()> {
-    if row.remote() && !emby_media::strm::is_remote_media_url(path) {
-        return Err(crate::AppError::ValidationError(
-            "Unsupported remote media URL protocol for transcoding".into(),
-        ));
+    if row.remote() {
+        if !emby_media::strm::is_remote_media_url(path) {
+            return Err(crate::AppError::ValidationError(
+                "Unsupported remote media URL protocol for transcoding".into(),
+            ));
+        }
+        if matches!(
+            emby_media::strm::remote_media_protocol(path),
+            Some(emby_media::strm::RemoteProtocol::Http)
+        ) {
+            emby_core::outbound::validate_http_url(path).map_err(|reason| {
+                crate::AppError::ValidationError(format!(
+                    "Invalid remote media URL for transcoding: {reason}"
+                ))
+            })?;
+        }
     }
     Ok(())
 }
@@ -139,62 +151,137 @@ pub fn validate_and_normalize_stream_query(q: &mut StreamQuery) -> crate::AppRes
 }
 
 pub fn source_bitrate_bps(row: &crate::delivery::DeliverySource) -> Option<u64> {
-    if let Some(sources) = row.media_sources.as_array() {
-        for source in sources {
-            if let Some(br) = source
+    let explicit_bps = row.media_sources.as_array().and_then(|sources| {
+        sources.iter().find_map(|source| {
+            source
                 .get("Bitrate")
                 .and_then(|v| v.as_u64())
                 .filter(|&b| b > 0)
-            {
-                return Some(br);
-            }
-        }
-    }
-    if let Some(streams) = row.media_streams.as_array() {
-        let sum = streams
-            .iter()
-            .filter_map(|s| s.get("BitRate").and_then(|v| v.as_u64()).filter(|&b| b > 0))
-            .fold(0u64, u64::saturating_add);
-        if sum > 0 {
-            return Some(sum);
-        }
-    }
-    let size = u64::try_from(row.size?).ok().filter(|&s| s > 0)?;
-    let duration_secs = row.run_time_ticks? as f64 / 10_000_000.0;
-    if duration_secs > 0.0 && duration_secs.is_finite() {
-        let estimated = ((size as f64 * 8.0) / duration_secs).round();
-        if estimated.is_finite() && estimated > 0.0 && estimated <= u64::MAX as f64 {
-            return Some(estimated as u64);
-        }
-    }
-    None
-}
-
-pub fn clamp_query_bitrates(q: &mut StreamQuery, remote_cap_bps: Option<u64>) {
-    let Some(cap) = remote_cap_bps.filter(|&limit| limit > 0) else {
-        return;
-    };
-    let cap_u32 = u32::try_from(cap).unwrap_or(u32::MAX);
-    q.video_bit_rate = Some(match q.video_bit_rate {
-        Some(requested) => requested.min(cap_u32),
-        None => cap_u32,
+        })
     });
-    if let Some(requested_audio) = q.audio_bit_rate {
-        q.audio_bit_rate = Some(requested_audio.min(cap_u32));
-    } else if cap_u32 < 128_000 {
-        q.audio_bit_rate = Some(cap_u32);
+    let stream_iter = row.media_streams.as_array().into_iter().flatten().map(|s| {
+        let kind = s.get("Type").and_then(|v| v.as_str()).unwrap_or("");
+        let br = s.get("BitRate").and_then(|v| v.as_u64()).filter(|&b| b > 0);
+        (kind, br)
+    });
+    emby_core::media_info::resolve_total_bitrate_bps(
+        explicit_bps,
+        stream_iter,
+        row.size,
+        row.run_time_ticks,
+    )
+}
+
+pub fn source_bitrate_facts(
+    row: &crate::delivery::DeliverySource,
+    video_stream_index: Option<i32>,
+    audio_stream_index: Option<i32>,
+) -> SourceBitrateFacts {
+    let streams = row.media_streams.as_array();
+    let find_track_bps = |kind: &str, requested_index: Option<i32>| -> Option<u64> {
+        let streams = streams?;
+        let matches_kind = |s: &&serde_json::Value| {
+            s.get("Type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case(kind))
+        };
+        let selected = requested_index
+            .and_then(|idx| {
+                streams.iter().find(|s| {
+                    matches_kind(s)
+                        && s.get("Index")
+                            .and_then(|v| v.as_i64())
+                            .is_some_and(|i| i == i64::from(idx))
+                })
+            })
+            .or_else(|| streams.iter().find(matches_kind));
+        selected?
+            .get("BitRate")
+            .and_then(|v| v.as_u64())
+            .filter(|&b| b > 0)
+    };
+    SourceBitrateFacts {
+        total_bps: source_bitrate_bps(row),
+        video_bps: find_track_bps("Video", video_stream_index),
+        audio_bps: find_track_bps("Audio", audio_stream_index),
     }
 }
 
-pub fn exceeds_remote_copy_bitrate(
+/// Apply the unified `BitrateBudget` planner directly to a `StreamQuery` for
+/// manifest generation (`master.m3u8`) and implicit play session hashing.
+pub fn plan_stream_query_bitrates(
+    q: &mut StreamQuery,
     row: &crate::delivery::DeliverySource,
-    plan: &PlaybackPlan,
+    video_codec: &str,
+    audio_codec: &str,
+    output: PlaybackOutput,
     remote_cap_bps: Option<u64>,
-) -> bool {
-    let Some(cap) = remote_cap_bps.filter(|&limit| limit > 0) else {
-        return false;
+) -> Result<BitrateBudget, BitrateBudgetError> {
+    let logical_path = row.play_path().unwrap_or_default();
+    let tracks = TrackInventory::from_probe(
+        logical_path,
+        &row.media_sources,
+        &row.media_streams,
+        row.video_codec.as_deref(),
+        row.audio_codec.as_deref(),
+    );
+    let probe_params = TranscodeParams {
+        tracks,
+        video_codec: Some(video_codec.to_owned()),
+        audio_codec: Some(audio_codec.to_owned()),
+        ..Default::default()
     };
-    plan.copies_primary_track() && source_bitrate_bps(row).is_some_and(|br| br > cap)
+    let plan = PlaybackPlan::new(&probe_params, output);
+    let facts = source_bitrate_facts(row, q.video_stream_index, q.audio_stream_index);
+    let budget = BitrateBudget::plan(
+        &plan.video,
+        &plan.audio,
+        facts,
+        q.video_bit_rate.map(u64::from),
+        q.audio_bit_rate.map(u64::from),
+        remote_cap_bps,
+    )?;
+    if budget.cap_enforced {
+        if let Some(video_kbps) = budget.encoded_video_kbps() {
+            q.video_bit_rate = Some(video_kbps.saturating_mul(1_000));
+        }
+        if let Some(audio_kbps) = budget.encoded_audio_kbps() {
+            q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
+        }
+    }
+    Ok(budget)
+}
+
+/// Enforce the unified `BitrateBudget` planner on `TranscodeParams` before
+/// launching FFmpeg, updating target bitrates and activating a strict VBV
+/// video ceiling whenever a remote bitrate cap applies.
+pub fn apply_remote_bitrate_budget(
+    params: &mut TranscodeParams,
+    row: &crate::delivery::DeliverySource,
+    q: &StreamQuery,
+    output: PlaybackOutput,
+    remote_cap_bps: Option<u64>,
+) -> Result<BitrateBudget, BitrateBudgetError> {
+    let plan = PlaybackPlan::new(params, output);
+    let facts = source_bitrate_facts(row, params.video_stream_index, params.audio_stream_index);
+    let budget = BitrateBudget::plan(
+        &plan.video,
+        &plan.audio,
+        facts,
+        q.video_bit_rate.map(u64::from),
+        q.audio_bit_rate.map(u64::from),
+        remote_cap_bps,
+    )?;
+    if budget.cap_enforced {
+        if let Some(video_kbps) = budget.encoded_video_kbps() {
+            params.video_bitrate = Some(video_kbps);
+            params.enforce_video_bitrate_ceiling = true;
+        }
+        if let Some(audio_kbps) = budget.encoded_audio_kbps() {
+            params.audio_bitrate = Some(audio_kbps);
+        }
+    }
+    Ok(budget)
 }
 
 #[derive(Clone)]
@@ -289,7 +376,8 @@ pub async fn build_transcode_params_without_item(
 pub async fn build_transcode_params(
     state: &StreamState,
     row: &crate::delivery::DeliverySource,
-    input: String,
+    logical_input: String,
+    execution_input: String,
     q: &StreamQuery,
     video_codec: String,
     audio_codec: String,
@@ -308,7 +396,7 @@ pub async fn build_transcode_params(
     )
     .await?;
     params.tracks = emby_media::playback::plan::TrackInventory::from_probe(
-        &input,
+        &logical_input,
         &row.media_sources,
         &row.media_streams,
         row.video_codec.as_deref(),
@@ -318,7 +406,8 @@ pub async fn build_transcode_params(
         params.hw_accel = None;
         params.hw_gpu_scale = None;
     }
-    params.input = input;
+    params.logical_input = logical_input;
+    params.input = execution_input;
     params.content_revision = row.content_revision;
     params.source_video_codec = row.video_codec.clone();
     Ok(params)

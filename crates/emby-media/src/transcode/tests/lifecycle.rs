@@ -728,7 +728,7 @@ async fn shutdown_admission_gate_rejects_new_starts_and_drains_in_flight_launche
 
     // Releasing the in-flight launch unblocks shutdown_all immediately.
     drop(launch_guard);
-    shutdown_fut.await;
+    assert!(shutdown_fut.await.is_clean());
     assert!(manager.is_shutting_down());
 }
 
@@ -800,5 +800,289 @@ async fn superseded_hw_fallback_does_not_overwrite_newer_hls_session() {
         manager.hls_sessions.get("ps-race").unwrap().storage_id,
         newer_storage,
         "newer HLS generation must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn stop_between_progressive_hw_exit_and_sw_fallback_prevents_sw_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let count_file = dir.path().join("invocations.log");
+    let script_path = dir.path().join("fake-hw-ffmpeg.sh");
+    let script = format!(
+        "#!/bin/sh\necho invoked >> \"{}\"\necho 'Device creation failed: -19' >&2\necho 'Failed to initialise VAAPI connection' >&2\nexit 1\n",
+        count_file.display()
+    );
+    tokio::fs::write(&script_path, script).await.unwrap();
+    let mut perms = tokio::fs::metadata(&script_path)
+        .await
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    tokio::fs::set_permissions(&script_path, perms)
+        .await
+        .unwrap();
+
+    let manager = Arc::new(TranscodeManager::new(&script_path, dir.path()));
+    let user_id = Uuid::new_v4();
+    let before_fallback = Arc::new(Notify::new());
+    let resume_fallback = Arc::new(Notify::new());
+    let params = TranscodeParams {
+        input: "/media/movie.mkv".into(),
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        container: "mp4".into(),
+        hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
+        ..Default::default()
+    };
+
+    let entered = before_fallback.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    let task_manager = Arc::clone(&manager);
+    let task_before = Arc::clone(&before_fallback);
+    let task_resume = Arc::clone(&resume_fallback);
+    let handle = tokio::spawn(async move {
+        task_manager
+            .start_progressive_with_fallback_hook(
+                params,
+                "ps-stop-race".into(),
+                "dev-1".into(),
+                "42".into(),
+                Some(user_id),
+                true,
+                task_before,
+                task_resume,
+            )
+            .await
+    });
+
+    // Wait until the HW process has exited and start_progressive is about to fall back to SW.
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("HW process should exit and enter fallback handoff");
+    assert!(
+        !manager.active_tasks.contains_key("ps-stop-race"),
+        "HW task has already exited active_tasks before Stop arrives"
+    );
+
+    // Stop must still observe and cancel the pending progressive fallback reservation.
+    assert!(
+        manager
+            .stop_for_caller("ps-stop-race", user_id, "dev-1")
+            .await
+    );
+    resume_fallback.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("progressive start should finish promptly")
+        .unwrap();
+    assert!(matches!(result, Err(MediaError::TranscodeError(_))));
+
+    let log = tokio::fs::read_to_string(&count_file).await.unwrap();
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "software fallback FFmpeg must NOT spawn after Stop cancels the reservation"
+    );
+}
+
+#[tokio::test]
+async fn permanent_input_error_does_not_trigger_hw_fallback_while_hw_init_error_does() {
+    use std::os::unix::fs::PermissionsExt;
+
+    assert!(!is_hardware_fallback_eligible_stderr(
+        "/media/vaapi_demo.mkv: No such file or directory"
+    ));
+    assert!(!is_hardware_fallback_eligible_stderr(
+        "/media/movie.mkv: Permission denied"
+    ));
+    assert!(!is_hardware_fallback_eligible_stderr(
+        "Invalid data found when processing input"
+    ));
+    assert!(!is_hardware_fallback_eligible_stderr(
+        "https://cdn.example/movie.mkv: Server returned 403 Forbidden"
+    ));
+    assert!(!is_hardware_fallback_eligible_stderr("Connection refused"));
+    assert!(is_hardware_fallback_eligible_stderr(
+        "[h264_nvenc @ 0x1] Cannot load libcuda.so.1"
+    ));
+    assert!(is_hardware_fallback_eligible_stderr(
+        "[AVHWDeviceContext @ 0x1] Failed to open /dev/dri/renderD128: Permission denied\nDevice creation failed: -13"
+    ));
+    assert!(is_hardware_fallback_eligible_stderr(
+        "Impossible to convert between the formats supported by the filter"
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let count_file = dir.path().join("invocations.log");
+    let script_path = dir.path().join("bad-input-ffmpeg.sh");
+    let script = format!(
+        "#!/bin/sh\necho invoked >> \"{}\"\necho 'Invalid data found when processing input' >&2\nexit 1\n",
+        count_file.display()
+    );
+    tokio::fs::write(&script_path, script).await.unwrap();
+    let mut perms = tokio::fs::metadata(&script_path)
+        .await
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    tokio::fs::set_permissions(&script_path, perms)
+        .await
+        .unwrap();
+
+    let manager = TranscodeManager::new(&script_path, dir.path());
+    let result = manager
+        .start_progressive(
+            TranscodeParams {
+                input: "/media/corrupt.mkv".into(),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                container: "mp4".into(),
+                hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
+                ..Default::default()
+            },
+            "ps-corrupt".into(),
+            "dev-1".into(),
+            "1".into(),
+            None,
+            true,
+        )
+        .await;
+    assert!(matches!(result, Err(MediaError::TranscodeError(_))));
+    let log = tokio::fs::read_to_string(&count_file).await.unwrap();
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "permanent input error must fail immediately without software fallback retry"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn begin_generation_and_shutdown_fail_closed_when_child_exit_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/bin/true", dir.path());
+    let stuck_dir = dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    tokio::fs::create_dir_all(&stuck_dir).await.unwrap();
+
+    let task = test_task("ps-stuck");
+    let generation = task.generation;
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (_outcome_tx, outcome_rx) = watch::channel(ProcessOutcome::Running);
+    manager.process_controls.insert(
+        "ps-stuck".into(),
+        ProcessControl {
+            generation,
+            cancel_tx,
+            outcome_rx,
+        },
+    );
+    manager.active_tasks.insert("ps-stuck".into(), task);
+    manager.hls_outputs.insert(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        HlsOutputInfo {
+            session_id: "ps-stuck".into(),
+            generation,
+            access: HlsAccessContext::new(
+                "test-device".into(),
+                "test-item".into(),
+                "test-user".into(),
+                HlsRequestMetadata::default(),
+            ),
+            plan: test_plan(false),
+            output_dir: stuck_dir.clone(),
+            last_access_unix: Arc::new(AtomicI64::new(1)),
+            completed_at_unix: Arc::new(AtomicI64::new(0)),
+            completed_successfully: Arc::new(AtomicBool::new(false)),
+        },
+    );
+
+    let replace_err = manager
+        .begin_generation("ps-stuck", "test-device", None)
+        .await;
+    assert!(matches!(replace_err, Err(MediaError::TranscodeError(_))));
+    assert!(*cancel_rx.borrow());
+    assert!(
+        tokio::fs::try_exists(&stuck_dir).await.unwrap(),
+        "HLS dir must not be deleted while owning child has not confirmed exit"
+    );
+    assert!(
+        manager.process_controls.contains_key("ps-stuck"),
+        "live ProcessControl must remain tracked when replacement fails closed"
+    );
+
+    let report = manager.shutdown_all().await;
+    assert!(!report.is_clean());
+    assert_eq!(report.remaining_processes, 1);
+    assert_eq!(report.remaining_launches, 0);
+    assert!(
+        tokio::fs::try_exists(&stuck_dir).await.unwrap(),
+        "shutdown_all must not delete HLS dir for a still-live child"
+    );
+}
+
+#[tokio::test]
+async fn hls_epoch_refresh_matches_logical_input_separately_from_canonical_execution_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = TranscodeManager::new("/bin/true", dir.path());
+    let meta = HlsRequestMetadata {
+        requested_item_id: "10".into(),
+        media_source_id: None,
+        access_epoch: 1,
+        catalog_epoch: 1,
+    };
+    let mut handle = manager
+        .start_hls(
+            TranscodeParams {
+                input: "/mnt/storage/real/movie.mkv".into(),
+                logical_input: "/media/library/symlink.mkv".into(),
+                content_revision: 7,
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                container: "hls".into(),
+                ..Default::default()
+            },
+            "ps-symlink".into(),
+            "dev-1".into(),
+            "10".into(),
+            "user-1".into(),
+            meta,
+        )
+        .await
+        .unwrap();
+    let _ = handle
+        .outcome_rx
+        .wait_for(ProcessOutcome::is_finished)
+        .await;
+
+    let seg_name = format!("{}_00000.ts", handle.storage_id);
+    let owner_meta = manager
+        .hls_segment_owner_meta("user-1", &seg_name)
+        .expect("segment owner meta should exist");
+
+    assert!(
+        !manager.refresh_hls_output_epochs(
+            &owner_meta,
+            "user-1",
+            "/mnt/storage/real/movie.mkv",
+            7,
+            2,
+            2,
+        ),
+        "canonical execution path must not match logical_input"
+    );
+    assert!(
+        manager.refresh_hls_output_epochs(
+            &owner_meta,
+            "user-1",
+            "/media/library/symlink.mkv",
+            7,
+            2,
+            2,
+        ),
+        "logical catalog play_path must match logical_input for epoch refresh"
     );
 }

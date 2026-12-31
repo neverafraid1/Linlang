@@ -9,10 +9,12 @@ impl PlaybackService {
         input: PlaybackReport,
         mut runtime: PlaybackRuntimeSnapshot,
         action: Action,
-        mut changed: bool,
+        flags: PublishFlags,
     ) {
         let id = &auth.session_id;
         let at = input.occurred_at;
+        let received_at = input.received_at;
+        let mut changed = flags.changed;
         let paused = effective_is_paused(&input.report);
         let mut webhook = None;
         let mut observation = None;
@@ -98,20 +100,28 @@ impl PlaybackService {
                 );
                 changed |= starting || transition.is_some() || completed;
             }
-            Action::Progress { .. } => {
-                runtime.clock.record_received_at(at);
+            Action::Progress { starting, .. } => {
+                changed |= starting;
             }
             Action::Stop {
                 position,
                 completed,
                 ..
             } => {
-                self.playback
-                    .finish(id, runtime.item_id, runtime.play_session_id.clone());
+                self.playback.finish_report(
+                    id,
+                    runtime.item_id,
+                    runtime.play_session_id.clone(),
+                    received_at,
+                );
                 if let Some(play_session_id) = runtime.play_session_id.as_deref() {
                     // The authenticated caller owns the stream even when history is delegated.
                     self.transcode_manager
-                        .stop_for_caller(play_session_id, auth.user_id, &auth.device_id)
+                        .stop_for_caller(
+                            play_session_id,
+                            auth.user_id,
+                            auth.stream_owner_device_id(),
+                        )
                         .await;
                 }
                 trigger_clouddrive_prefetch_stopped(
@@ -168,7 +178,8 @@ impl PlaybackService {
             self.report_event(auth, input, &mut runtime, user_id, paused);
         }
         if !matches!(action, Action::Stop { .. }) {
-            self.playback.activate(id, runtime);
+            self.playback
+                .activate_report(id, runtime, received_at, flags.rebound_db);
         }
         if changed {
             self.sessions.invalidate();
@@ -197,7 +208,7 @@ impl PlaybackService {
                 self,
                 report.play_method.as_ref(),
                 play_session_id.as_deref(),
-                &auth.device_id,
+                auth.stream_owner_device_id(),
                 Some(item_id),
             )
         };

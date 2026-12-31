@@ -347,6 +347,18 @@ async fn extract_item_preview(
     if mode == PreviewMode::ChapterMarkers && chapters_already_extracted(row) {
         return Ok(false);
     }
+    if mode == PreviewMode::Bif
+        && emby_media::bif::cached_bif_asset_for_item(
+            &analysis.config.cache_dir,
+            row.id,
+            row.content_revision,
+            None,
+        )
+        .await
+        .is_some()
+    {
+        return Ok(false);
+    }
     let is_remote = emby_media::strm::is_remote_target(&input);
     let (allow_remote_strm, remote_strm_interval_ms) = {
         let rt = analysis.runtime_config.read().await;
@@ -363,6 +375,7 @@ async fn extract_item_preview(
         return Ok(false);
     }
     let input = if is_remote {
+        emby_media::strm::validate_remote_media_input(&input).map_err(|reason| anyhow!(reason))?;
         input
     } else {
         let is_local_strm = row.strm_target().is_some()
@@ -382,18 +395,6 @@ async fn extract_item_preview(
         .map_err(|error| anyhow!(error.to_string()))?;
         verified.to_string_lossy().into_owned()
     };
-    if mode == PreviewMode::Bif
-        && emby_media::bif::cached_bif_asset_for_item(
-            &analysis.config.cache_dir,
-            row.id,
-            row.content_revision,
-            None,
-        )
-        .await
-        .is_some()
-    {
-        return Ok(false);
-    }
 
     let Some(permits) = emby_media::analysis::acquire(
         &analysis.budget.analysis_gate,

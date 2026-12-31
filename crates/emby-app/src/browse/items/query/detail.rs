@@ -115,7 +115,7 @@ pub async fn get_user_item(
     // locks, and both levels of cache fills.
     let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let cache_epoch = user_cache_epoch.0;
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let access = state.load_access(user_id).await?;
     let detail = DetailContext {
         db: pool,
         media_cache: &state.media_cache,
@@ -132,6 +132,9 @@ pub async fn get_user_item(
         );
 
         local_user_cache_key.push_str(&suffix);
+    }
+    if let Some(cap) = access.effective_remote_bitrate_cap {
+        local_user_cache_key.push_str(&format!(":rcap={cap}"));
     }
     let visible_identity = || async {
         emby_db::repo::items::visible_version_identity(

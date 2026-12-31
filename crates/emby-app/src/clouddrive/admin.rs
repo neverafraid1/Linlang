@@ -1,22 +1,22 @@
 //! CloudDrive administration and protocol projections.
 use crate::{AppError, AppResult, authentication::AuthenticatedUser};
-use dashmap::DashMap;
 use emby_clouddrive::{
     CLOUDDRIVE_SETTING_KEY, ChangeMonitorStatusDto, CloudAccountsDto, CloudDriveConfig,
     CloudDriveInfoDto, CloudDriveService, DirectPlaybackResultDto, NotifyFolderResultDto,
     PathMapping, PathMappingsDto, PrefetchStatusDto, ResolveResultDto, TestConnectionResult,
     path::{PathFormat, join_canonical},
 };
-use emby_core::linlang_version;
+use emby_core::{concurrency::lock_unpoisoned, linlang_version};
 use emby_dto::admin::clouddrive::CloudDrivePathMapping;
 use emby_dto::admin::{CloudDriveConfigView, CloudDriveTestResult, UpdateCloudDriveConfigPayload};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const EMBY_SERVER_KIND: &str = "Emby";
 const NON_ADMIN_NOTIFY_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_NOTIFY_COOLDOWN_ENTRIES_PER_USER: usize = 32;
 const MAX_NOTIFY_COOLDOWN_ENTRIES: usize = 4096;
 
 /// Scoped authorization model for Emby-compatible `/CloudDrive/*` routes.
@@ -45,10 +45,9 @@ impl CloudDriveAccessScope {
             Self::Scoped {
                 authorized_roots, ..
             } => {
-                let canon = PathFormat::canonical(path);
-                if canon.is_empty() {
+                let Some(canon) = PathFormat::canonical(path) else {
                     return false;
-                }
+                };
                 authorized_roots
                     .iter()
                     .any(|root| PathFormat::is_under(&canon, root).is_some())
@@ -62,10 +61,9 @@ impl CloudDriveAccessScope {
             Self::Scoped {
                 authorized_roots, ..
             } => {
-                let canon = PathFormat::canonical(prefix);
-                if canon.is_empty() {
+                let Some(canon) = PathFormat::canonical(prefix) else {
                     return false;
-                }
+                };
                 authorized_roots.iter().any(|root| {
                     PathFormat::is_under(root, &canon).is_some()
                         || PathFormat::is_under(&canon, root).is_some()
@@ -88,7 +86,7 @@ pub struct CloudDriveAdmin {
     pool: emby_db::PgPool,
     authorization: emby_catalog::AuthorizationCache,
     service: Arc<CloudDriveService>,
-    notify_cooldowns: Arc<DashMap<(Uuid, String), Instant>>,
+    notify_cooldowns: Arc<Mutex<HashMap<(Uuid, String), Instant>>>,
 }
 
 impl crate::runtime::ServiceFactory {
@@ -98,7 +96,7 @@ impl crate::runtime::ServiceFactory {
             pool: self.db.clone(),
             authorization: self.authorization.clone(),
             service,
-            notify_cooldowns: Arc::new(DashMap::new()),
+            notify_cooldowns: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -224,8 +222,12 @@ impl CloudDriveAdmin {
         let CloudDriveAccessScope::Scoped { user_id, .. } = &scope else {
             return Ok(NotifyFolderOutcome::Completed(self.notify(path).await));
         };
-        let canon = PathFormat::canonical(path);
-        if canon.is_empty() || !scope.authorizes_path(&canon) {
+        let Some(canon) = PathFormat::canonical(path) else {
+            return Err(AppError::Forbidden(
+                "Path is outside your authorized libraries".into(),
+            ));
+        };
+        if !scope.authorizes_path(&canon) {
             return Err(AppError::Forbidden(
                 "Path is outside your authorized libraries".into(),
             ));
@@ -246,6 +248,29 @@ impl CloudDriveAdmin {
     pub fn direct(&self, id: &str, path: &str, direct: bool) -> DirectPlaybackResultDto {
         self.service.mark_direct(id, path, direct)
     }
+
+    pub async fn direct_for(
+        &self,
+        auth: &AuthenticatedUser,
+        path: &str,
+        direct: bool,
+    ) -> AppResult<DirectPlaybackResultDto> {
+        let scope = self.access_scope(auth).await?;
+        if scope.is_admin() {
+            return Ok(self.direct(&auth.session_id, path, direct));
+        }
+        let Some(canon) = PathFormat::canonical(path) else {
+            return Err(AppError::Forbidden(
+                "Path is outside your authorized libraries".into(),
+            ));
+        };
+        if !scope.authorizes_path(&canon) {
+            return Err(AppError::Forbidden(
+                "Path is outside your authorized libraries".into(),
+            ));
+        }
+        Ok(self.direct(&auth.session_id, &canon, direct))
+    }
     pub async fn config(
         &self,
         patch: Option<UpdateCloudDriveConfigPayload>,
@@ -262,29 +287,73 @@ impl CloudDriveAdmin {
 }
 
 fn check_and_record_notify_cooldown(
-    cooldowns: &DashMap<(Uuid, String), Instant>,
+    cooldowns: &Mutex<HashMap<(Uuid, String), Instant>>,
     user_id: Uuid,
     canon_path: &str,
     now: Instant,
 ) -> Result<(), u64> {
+    check_and_record_notify_cooldown_with_limits(
+        cooldowns,
+        user_id,
+        canon_path,
+        now,
+        MAX_NOTIFY_COOLDOWN_ENTRIES_PER_USER,
+        MAX_NOTIFY_COOLDOWN_ENTRIES,
+    )
+}
+
+fn check_and_record_notify_cooldown_with_limits(
+    cooldowns: &Mutex<HashMap<(Uuid, String), Instant>>,
+    user_id: Uuid,
+    canon_path: &str,
+    now: Instant,
+    max_per_user: usize,
+    max_global: usize,
+) -> Result<(), u64> {
+    let mut map = lock_unpoisoned(cooldowns);
     let key = (user_id, canon_path.to_string());
-    if let Some(last) = cooldowns.get(&key) {
-        let elapsed = now.saturating_duration_since(*last);
+    if let Some(&last) = map.get(&key) {
+        let elapsed = now.saturating_duration_since(last);
         if elapsed < NON_ADMIN_NOTIFY_COOLDOWN {
             let remaining = NON_ADMIN_NOTIFY_COOLDOWN.saturating_sub(elapsed);
             return Err(remaining.as_secs().max(1));
         }
+        map.insert(key, now);
+        return Ok(());
     }
-    if cooldowns.len() >= MAX_NOTIFY_COOLDOWN_ENTRIES {
-        cooldowns.retain(|_, recorded| {
+
+    let user_entries = map.keys().filter(|(uid, _)| *uid == user_id).count();
+    if user_entries >= max_per_user || map.len() >= max_global {
+        map.retain(|_, recorded| {
             now.saturating_duration_since(*recorded) < NON_ADMIN_NOTIFY_COOLDOWN
         });
-        if cooldowns.len() >= MAX_NOTIFY_COOLDOWN_ENTRIES {
-            cooldowns.clear();
+        let active_user_entries = map.keys().filter(|(uid, _)| *uid == user_id).count();
+        if active_user_entries >= max_per_user {
+            return Err(min_retry_after(
+                map.iter()
+                    .filter(|((uid, _), _)| *uid == user_id)
+                    .map(|(_, recorded)| *recorded),
+                now,
+            ));
+        }
+        if map.len() >= max_global {
+            return Err(min_retry_after(map.values().copied(), now));
         }
     }
-    cooldowns.insert(key, now);
+    map.insert(key, now);
     Ok(())
+}
+
+fn min_retry_after(recorded: impl Iterator<Item = Instant>, now: Instant) -> u64 {
+    recorded
+        .map(|ts| {
+            NON_ADMIN_NOTIFY_COOLDOWN
+                .saturating_sub(now.saturating_duration_since(ts))
+                .as_secs()
+                .max(1)
+        })
+        .min()
+        .unwrap_or_else(|| NON_ADMIN_NOTIFY_COOLDOWN.as_secs().max(1))
 }
 
 fn redact_info_for_non_admin(mut dto: CloudDriveInfoDto, is_configured: bool) -> CloudDriveInfoDto {
@@ -307,25 +376,35 @@ fn scope_path_mappings(dto: PathMappingsDto, scope: &CloudDriveAccessScope) -> P
     let mut seen = HashSet::new();
     let mut scoped = Vec::new();
     for mapping in dto.mappings {
-        let prefix_canon = PathFormat::canonical(&mapping.server_prefix);
-        if prefix_canon.is_empty() {
+        let Some(prefix_canon) = PathFormat::canonical(&mapping.server_prefix) else {
             continue;
-        }
+        };
+        let Some(cloud_canon) = PathFormat::canonical(&mapping.cloud_path) else {
+            continue;
+        };
         for root in authorized_roots {
-            let root_canon = PathFormat::canonical(root);
-            if root_canon.is_empty() {
+            let Some(root_canon) = PathFormat::canonical(root) else {
                 continue;
-            }
+            };
             let projected = if let Some(tail) = PathFormat::is_under(&root_canon, &prefix_canon) {
+                let Some(cloud_path) = join_canonical(&cloud_canon, &tail) else {
+                    continue;
+                };
                 PathMapping {
                     server_prefix: root_canon,
-                    cloud_path: join_canonical(&mapping.cloud_path, &tail),
+                    cloud_path,
                     is_mounted: mapping.is_mounted,
                     local_mount: mapping.local_mount,
                     read_only: mapping.read_only,
                 }
             } else if PathFormat::is_under(&prefix_canon, &root_canon).is_some() {
-                mapping.clone()
+                PathMapping {
+                    server_prefix: prefix_canon.clone(),
+                    cloud_path: cloud_canon.clone(),
+                    is_mounted: mapping.is_mounted,
+                    local_mount: mapping.local_mount,
+                    read_only: mapping.read_only,
+                }
             } else {
                 continue;
             };
@@ -989,7 +1068,7 @@ mod tests {
                 .is_some_and(|err| !err.contains("10.0.0.5"))
         );
 
-        let cooldowns = DashMap::new();
+        let cooldowns = Mutex::new(HashMap::new());
         let t0 = Instant::now();
         assert!(
             check_and_record_notify_cooldown(&cooldowns, user_id, "/media/115(10001)/TV", t0)
@@ -1013,5 +1092,110 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn notify_cooldown_enforces_per_user_and_global_caps_without_clearing_active_entries() {
+        let cooldowns = Mutex::new(HashMap::new());
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let t0 = Instant::now();
+
+        // Fill user_a up to per-user limit (2), then reject 3rd distinct path while
+        // preserving active cooldowns on the first two paths.
+        assert!(
+            check_and_record_notify_cooldown_with_limits(&cooldowns, user_a, "/lib/a1", t0, 2, 3)
+                .is_ok()
+        );
+        assert!(
+            check_and_record_notify_cooldown_with_limits(&cooldowns, user_a, "/lib/a2", t0, 2, 3)
+                .is_ok()
+        );
+        assert!(
+            check_and_record_notify_cooldown_with_limits(
+                &cooldowns,
+                user_a,
+                "/lib/a3",
+                t0 + Duration::from_secs(1),
+                2,
+                3,
+            )
+            .is_err()
+        );
+        // Active cooldown on /lib/a1 MUST still be enforced (not wiped).
+        assert!(
+            check_and_record_notify_cooldown_with_limits(
+                &cooldowns,
+                user_a,
+                "/lib/a1",
+                t0 + Duration::from_secs(2),
+                2,
+                3,
+            )
+            .is_err()
+        );
+
+        // user_b takes the last global slot (3/3); next distinct path for user_b hits
+        // the global cap and returns Err instead of clearing active entries.
+        assert!(
+            check_and_record_notify_cooldown_with_limits(&cooldowns, user_b, "/lib/b1", t0, 2, 3)
+                .is_ok()
+        );
+        assert!(
+            check_and_record_notify_cooldown_with_limits(
+                &cooldowns,
+                user_b,
+                "/lib/b2",
+                t0 + Duration::from_secs(2),
+                2,
+                3,
+            )
+            .is_err()
+        );
+        assert_eq!(lock_unpoisoned(&cooldowns).len(), 3);
+
+        // Once the cooldown window elapses, expired entries are swept cleanly.
+        assert!(
+            check_and_record_notify_cooldown_with_limits(
+                &cooldowns,
+                user_b,
+                "/lib/b2",
+                t0 + NON_ADMIN_NOTIFY_COOLDOWN,
+                2,
+                3,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn scope_path_mappings_drops_malformed_cloud_paths_instead_of_fabricating_root() {
+        let scope = CloudDriveAccessScope::Scoped {
+            user_id: Uuid::new_v4(),
+            authorized_roots: vec!["/media/Movies".into()],
+        };
+        let mappings = scope_path_mappings(
+            PathMappingsDto {
+                mappings: vec![
+                    PathMapping {
+                        server_prefix: "/media".into(),
+                        cloud_path: "/cloud/../bad".into(),
+                        is_mounted: true,
+                        local_mount: false,
+                        read_only: false,
+                    },
+                    PathMapping {
+                        server_prefix: "/media".into(),
+                        cloud_path: "".into(),
+                        is_mounted: true,
+                        local_mount: false,
+                        read_only: false,
+                    },
+                ],
+                error: None,
+            },
+            &scope,
+        );
+        assert!(mappings.mappings.is_empty());
     }
 }

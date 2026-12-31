@@ -86,9 +86,10 @@ pub(super) fn build_transcoding_url(
     resolved_subtitle_index: Option<i32>,
     video_codec: &str,
     audio_codec: &str,
-    effective_max_bitrate: Option<i64>,
+    video_bitrate: Option<u64>,
+    audio_bitrate: Option<u64>,
 ) -> String {
-    let mut params = Vec::with_capacity(10);
+    let mut params = Vec::with_capacity(11);
     if !device_id.is_empty() && device_id != "unknown" {
         params.push(format!("DeviceId={}", urlencoding::encode(device_id)));
     }
@@ -114,8 +115,15 @@ pub(super) fn build_transcoding_url(
     {
         params.push(format!("StartTimeTicks={start_ticks}"));
     }
-    if let Some(max_bitrate) = effective_max_bitrate.filter(|&br| br > 0) {
-        params.push(format!("VideoBitRate={max_bitrate}"));
+    if video_codec != "copy"
+        && let Some(br) = video_bitrate.filter(|&br| br > 0)
+    {
+        params.push(format!("VideoBitRate={br}"));
+    }
+    if audio_codec != "copy"
+        && let Some(br) = audio_bitrate.filter(|&br| br > 0)
+    {
+        params.push(format!("AudioBitRate={br}"));
     }
     if !token.is_empty() {
         params.push(format!("api_key={}", urlencoding::encode(token)));

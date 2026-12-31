@@ -169,6 +169,44 @@ pub fn remote_media_protocol(input: &str) -> Option<RemoteProtocol> {
     }
 }
 
+/// Validate a remote media URL before invoking FFmpeg, FFprobe, or libavformat.
+/// Enforces the explicit protocol allowlist (`http`, `https`, `rtmp`, `rtsp`)
+/// and validates HTTP(S) destinations against `emby_core::outbound::validate_http_url`
+/// (blocking cloud metadata endpoints and embedded credentials).
+pub fn validate_remote_media_input(input: &str) -> Result<RemoteProtocol, String> {
+    let Some(protocol) = remote_media_protocol(input) else {
+        return Err("Unsupported remote media protocol".into());
+    };
+    if protocol == RemoteProtocol::Http
+        && let Err(reason) = emby_core::outbound::validate_http_url(input)
+    {
+        return Err(format!("Remote media URL rejected: {reason}"));
+    }
+    Ok(protocol)
+}
+
+/// Strict FFmpeg/libavformat input protocol whitelist for validated remote URLs
+/// (never includes `file`, preventing remote playlists from reading local files).
+pub fn remote_protocol_whitelist(protocol: RemoteProtocol) -> &'static str {
+    match protocol {
+        RemoteProtocol::Http => "http,https,tcp,tls,crypto",
+        RemoteProtocol::Rtsp => "rtsp,rtp,tcp,udp,tls,crypto",
+        RemoteProtocol::Rtmp => "rtmp,rtmps,rtmpt,tcp,tls",
+    }
+}
+
+/// Validate an FFmpeg/FFprobe input and return the corresponding `-protocol_whitelist`
+/// value: `"file,pipe"` for local paths, or a protocol-scoped remote whitelist
+/// for validated remote URLs. Rejects non-allowlisted URI schemes (e.g. `file://`,
+/// `subfile://`, `concat://`, `data://`, `ftp://`) and blocked HTTP(S) URLs.
+pub fn input_protocol_whitelist(input: &str) -> Result<&'static str, String> {
+    if is_remote_target(input) {
+        validate_remote_media_input(input).map(remote_protocol_whitelist)
+    } else {
+        Ok("file,pipe")
+    }
+}
+
 /// Remove credentials and query values before a media URL reaches logs.
 /// Signed STRM URLs commonly carry long-lived access tokens in either place.
 pub fn redact_media_url(url: &str) -> String {
@@ -231,6 +269,58 @@ pub fn strm_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Filter resolved socket addresses for outbound server-side HTTP fetches.
+/// Fails closed with `PermissionDenied` if any resolved address targets a
+/// blocked cloud metadata IP, preserving all ordinary LAN, private, CD2, and
+/// public CDN addresses.
+pub fn filter_resolved_metadata_addrs(
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let mut allowed = Vec::new();
+    for addr in addrs {
+        if emby_core::outbound::is_blocked_metadata_ip(addr.ip()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "DNS resolution targeted a blocked cloud metadata IP address",
+            ));
+        }
+        allowed.push(addr);
+    }
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "DNS resolution returned no addresses",
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Custom `reqwest::dns::Resolve` implementation that performs standard OS DNS
+/// lookup via `tokio::net::lookup_host` and fails closed whenever a hostname
+/// resolves to a cloud metadata endpoint (defeating DNS-based SSRF in
+/// `StrmRelayHandler` and remote probe HEAD requests while keeping LAN/CD2/CDN
+/// origins intact).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetadataBlockingDnsResolver;
+
+impl reqwest::dns::Resolve for MetadataBlockingDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let allowed = filter_resolved_metadata_addrs(resolved)?;
+            let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Shared trait-object handle for attaching [`MetadataBlockingDnsResolver`] to
+/// `reqwest::ClientBuilder::dns_resolver`.
+pub fn metadata_blocking_dns_resolver() -> std::sync::Arc<dyn reqwest::dns::Resolve> {
+    std::sync::Arc::new(MetadataBlockingDnsResolver)
+}
+
 /// Handles server-side relay for remote STRM sources.
 ///
 /// STRM media URLs are user-supplied media sources and are always fetched directly.
@@ -253,6 +343,7 @@ impl StrmRelayHandler {
     pub fn try_new() -> Result<Self, reqwest::Error> {
         let builder = Client::builder()
             .no_proxy()
+            .dns_resolver(metadata_blocking_dns_resolver())
             .redirect(strm_redirect_policy())
             .connect_timeout(std::time::Duration::from_secs(10))
             // This is an inactivity timeout for each body read, not a limit on
@@ -683,6 +774,76 @@ mod tests {
         target_server.await.unwrap();
         assert_eq!(relayed.status, 200);
         assert_eq!(bytes, b"ok");
+    }
+
+    #[test]
+    fn remote_input_validation_and_protocol_whitelist_block_unsafe_schemes_and_imds() {
+        assert_eq!(
+            input_protocol_whitelist("/media/movie.mkv").ok(),
+            Some("file,pipe")
+        );
+        assert_eq!(
+            input_protocol_whitelist("https://cdn.example.com/movie.mkv?sign=1").ok(),
+            Some("http,https,tcp,tls,crypto")
+        );
+        assert_eq!(
+            input_protocol_whitelist("rtsp://camera.local/stream").ok(),
+            Some("rtsp,rtp,tcp,udp,tls,crypto")
+        );
+        assert_eq!(
+            input_protocol_whitelist("rtmp://live.example.com/app/key").ok(),
+            Some("rtmp,rtmps,rtmpt,tcp,tls")
+        );
+
+        for rejected in [
+            "file:///etc/passwd",
+            "subfile://0,100,/etc/passwd",
+            "concat://file:///etc/passwd",
+            "data://text/plain;base64,SGVsbG8=",
+            "ftp://example.com/movie.mkv",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@cdn.example.com/movie.mkv",
+        ] {
+            assert!(
+                validate_remote_media_input(rejected).is_err(),
+                "expected remote URL to be rejected: {rejected}"
+            );
+            assert!(
+                input_protocol_whitelist(rejected).is_err(),
+                "expected protocol whitelist check to reject: {rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_blocking_dns_filter_rejects_imds_and_allows_lan_and_public_addrs() {
+        let lan: std::net::SocketAddr = "192.168.1.50:0".parse().expect("valid addr");
+        let public: std::net::SocketAddr = "1.1.1.1:0".parse().expect("valid addr");
+        let imds_v4: std::net::SocketAddr = "169.254.169.254:0".parse().expect("valid addr");
+        let imds_mapped: std::net::SocketAddr =
+            "[::ffff:169.254.169.254]:0".parse().expect("valid addr");
+        let imds_v6: std::net::SocketAddr = "[fd00:ec2::254]:0".parse().expect("valid addr");
+
+        let ok = filter_resolved_metadata_addrs([lan, public]).expect("LAN/public allowed");
+        assert_eq!(ok, vec![lan, public]);
+
+        for blocked_set in [
+            vec![imds_v4],
+            vec![imds_mapped],
+            vec![imds_v6],
+            vec![public, imds_v4],
+        ] {
+            let err = filter_resolved_metadata_addrs(blocked_set)
+                .expect_err("metadata DNS resolution must fail closed");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        let empty_err = filter_resolved_metadata_addrs(std::iter::empty())
+            .expect_err("empty DNS resolution must fail");
+        assert_eq!(empty_err.kind(), std::io::ErrorKind::AddrNotAvailable);
     }
 
     fn save_proxy_env() -> Vec<(&'static str, Option<String>)> {

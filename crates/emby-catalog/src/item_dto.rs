@@ -70,16 +70,21 @@ impl crate::access::UserAccessContext {
     }
 
     pub fn apply_stream_limit(&self, items: &mut [BaseItemDto]) {
-        if !self.stream_limited {
+        if self.stream_limited {
+            for item in items {
+                if item.path.as_deref().is_some_and(is_remote_path) {
+                    item.path = None;
+                    item.file_name = None;
+                }
+                for source in &mut item.media_sources {
+                    require_server_playback(source);
+                }
+            }
             return;
         }
-        for item in items {
-            if item.path.as_deref().is_some_and(is_remote_path) {
-                item.path = None;
-                item.file_name = None;
-            }
-            for source in &mut item.media_sources {
-                require_server_playback(source);
+        if let Some(cap) = self.effective_remote_bitrate_cap {
+            for item in items {
+                apply_remote_bitrate_limit_to_item(item, cap);
             }
         }
     }
@@ -87,33 +92,177 @@ impl crate::access::UserAccessContext {
     // The shared detail cache holds serialized catalog data. Change only the
     // requesting viewer's decoded copy, leaving it usable for other viewers.
     pub fn apply_stream_limit_to_detail(&self, item: &mut Value) {
-        if !self.stream_limited {
+        if self.stream_limited {
+            redact_all_remote_detail(item);
             return;
         }
-        if let Some(fields) = item.as_object_mut()
-            && fields
-                .get("Path")
-                .and_then(Value::as_str)
-                .is_some_and(is_remote_path)
-        {
-            fields.remove("Path");
-            fields.remove("FileName");
+        if let Some(cap) = self.effective_remote_bitrate_cap {
+            apply_remote_bitrate_limit_to_detail(item, cap);
         }
-        if let Some(sources) = item.get_mut("MediaSources").and_then(Value::as_array_mut) {
-            for source in sources.iter_mut().filter_map(Value::as_object_mut) {
-                if source.get("IsRemote") == Some(&Value::Bool(true)) {
-                    for field in ["Path", "EncoderPath", "ProbePath"] {
-                        source.remove(field);
-                    }
-                    source.insert("SupportsDirectPlay".into(), Value::Bool(false));
-                    source.insert(
-                        "RequiredHttpHeaders".into(),
-                        Value::Object(Default::default()),
-                    );
-                }
+    }
+}
+
+fn apply_remote_bitrate_limit_to_item(item: &mut BaseItemDto, cap: u64) {
+    let mut any_remote_source = false;
+    let mut any_remote_redacted = false;
+    for source in &mut item.media_sources {
+        if !source.is_remote {
+            continue;
+        }
+        any_remote_source = true;
+        if !media_source_proven_within_cap(source, cap) {
+            require_server_playback(source);
+            any_remote_redacted = true;
+        }
+    }
+    if item.path.as_deref().is_some_and(is_remote_path) {
+        let should_redact = if any_remote_source {
+            any_remote_redacted
+        } else {
+            !item_proven_within_cap(item, cap)
+        };
+        if should_redact {
+            item.path = None;
+            item.file_name = None;
+        }
+    }
+}
+
+fn redact_all_remote_detail(item: &mut Value) {
+    if let Some(fields) = item.as_object_mut()
+        && fields
+            .get("Path")
+            .and_then(Value::as_str)
+            .is_some_and(is_remote_path)
+    {
+        fields.remove("Path");
+        fields.remove("FileName");
+    }
+    if let Some(sources) = item.get_mut("MediaSources").and_then(Value::as_array_mut) {
+        for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+            if source.get("IsRemote") == Some(&Value::Bool(true)) {
+                redact_remote_detail_source(source);
             }
         }
     }
+}
+
+fn apply_remote_bitrate_limit_to_detail(item: &mut Value, cap: u64) {
+    let mut any_remote_source = false;
+    let mut any_remote_redacted = false;
+    if let Some(sources) = item.get_mut("MediaSources").and_then(Value::as_array_mut) {
+        for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+            if source.get("IsRemote") != Some(&Value::Bool(true)) {
+                continue;
+            }
+            any_remote_source = true;
+            if !detail_source_proven_within_cap(source, cap) {
+                redact_remote_detail_source(source);
+                any_remote_redacted = true;
+            }
+        }
+    }
+    if let Some(fields) = item.as_object_mut()
+        && fields
+            .get("Path")
+            .and_then(Value::as_str)
+            .is_some_and(is_remote_path)
+    {
+        let should_redact = if any_remote_source {
+            any_remote_redacted
+        } else {
+            !detail_item_proven_within_cap(fields, cap)
+        };
+        if should_redact {
+            fields.remove("Path");
+            fields.remove("FileName");
+        }
+    }
+}
+
+fn redact_remote_detail_source(source: &mut serde_json::Map<String, Value>) {
+    for field in ["Path", "EncoderPath", "ProbePath"] {
+        source.remove(field);
+    }
+    source.insert("SupportsDirectPlay".into(), Value::Bool(false));
+    source.insert(
+        "RequiredHttpHeaders".into(),
+        Value::Object(Default::default()),
+    );
+}
+
+fn media_streams_safe_bitrate_bps(
+    explicit: Option<u64>,
+    media_streams: &[MediaStream],
+    size: Option<i64>,
+    run_time_ticks: Option<i64>,
+) -> Option<u64> {
+    let stream_iter = media_streams.iter().map(|s| {
+        let kind = match s.stream_type {
+            Some(MediaStreamType::Video) => "Video",
+            Some(MediaStreamType::Audio) => "Audio",
+            _ => "Other",
+        };
+        let br = s
+            .bit_rate
+            .and_then(|b| u64::try_from(b).ok())
+            .filter(|&b| b > 0);
+        (kind, br)
+    });
+    emby_core::media_info::resolve_total_bitrate_bps(explicit, stream_iter, size, run_time_ticks)
+}
+
+fn media_source_safe_bitrate_bps(source: &MediaSourceInfo) -> Option<u64> {
+    let explicit = source
+        .bitrate
+        .and_then(|b| u64::try_from(b).ok())
+        .filter(|&b| b > 0);
+    media_streams_safe_bitrate_bps(
+        explicit,
+        &source.media_streams,
+        source.size,
+        source.run_time_ticks,
+    )
+}
+
+fn media_source_proven_within_cap(source: &MediaSourceInfo, cap: u64) -> bool {
+    media_source_safe_bitrate_bps(source).is_some_and(|bps| bps <= cap)
+}
+
+fn item_proven_within_cap(item: &BaseItemDto, cap: u64) -> bool {
+    item.bitrate
+        .and_then(|b| u64::try_from(b).ok())
+        .filter(|&b| b > 0)
+        .is_some_and(|bps| bps <= cap)
+}
+
+fn detail_source_proven_within_cap(source: &serde_json::Map<String, Value>, cap: u64) -> bool {
+    let explicit = source
+        .get("Bitrate")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0);
+    let streams = source
+        .get("MediaStreams")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            let kind = s.get("Type").and_then(Value::as_str).unwrap_or("");
+            let br = s.get("BitRate").and_then(Value::as_u64).filter(|&b| b > 0);
+            (kind, br)
+        });
+    let size = source.get("Size").and_then(Value::as_i64);
+    let ticks = source.get("RunTimeTicks").and_then(Value::as_i64);
+    emby_core::media_info::resolve_total_bitrate_bps(explicit, streams, size, ticks)
+        .is_some_and(|bps| bps <= cap)
+}
+
+fn detail_item_proven_within_cap(fields: &serde_json::Map<String, Value>, cap: u64) -> bool {
+    fields
+        .get("Bitrate")
+        .and_then(Value::as_u64)
+        .filter(|&b| b > 0)
+        .is_some_and(|bps| bps <= cap)
 }
 
 fn is_remote_path(path: &str) -> bool {
@@ -219,13 +368,11 @@ pub fn row_to_dto_with_server_id(
     let bitrate = media_sources
         .iter()
         .filter_map(|s| s.bitrate)
+        .filter(|&b| b > 0)
         .max()
         .or_else(|| {
-            let sum = media_streams
-                .iter()
-                .filter_map(|s| s.bit_rate)
-                .fold(0i32, i32::saturating_add);
-            (sum > 0).then_some(sum)
+            media_streams_safe_bitrate_bps(None, &media_streams, row.size, row.run_time_ticks)
+                .and_then(|bps| i32::try_from(bps).ok())
         });
     let is_video_item = video_item_media_type(&item_type).is_some();
     let primary_image_aspect_ratio = if item_type == "Episode" {
@@ -628,10 +775,8 @@ fn media_description(row: &emby_db::models::MediaItemRow) -> MediaDescription {
 }
 
 fn fill_stream_defaults(source: &mut MediaSourceInfo, kind: SourceKind) {
+    source.bitrate = media_source_safe_bitrate_bps(source).and_then(|bps| i32::try_from(bps).ok());
     let streams = &source.media_streams;
-    source.bitrate = source
-        .bitrate
-        .or_else(|| streams.iter().filter_map(|s| s.bit_rate).max());
     source.default_audio_stream_index = source.default_audio_stream_index.or_else(|| {
         streams
             .iter()
@@ -1181,6 +1326,8 @@ mod tests {
             is_admin: false,
             can_download: false,
             stream_limited: false,
+            remote_client_bitrate_limit: 0,
+            effective_remote_bitrate_cap: None,
             visible_library_ids: vec![row.library_id],
             parental_rating_limit: None,
             tag_visibility_policy: None,
@@ -1248,5 +1395,108 @@ mod tests {
         assert_eq!(trimmed_extra_string(&extra, "AirTime"), None);
         assert!(extra_or_default::<Vec<String>>(&extra, "ProductionLocations").is_empty());
         assert!(extra_or_default::<Vec<String>>(&extra, "Missing").is_empty());
+    }
+
+    #[test]
+    fn remote_bitrate_cap_redacts_unprobed_and_over_cap_strm_while_preserving_lan_and_under_cap() {
+        let make_strm_row = |probed_container: Option<&str>,
+                             bitrate: Option<i32>,
+                             streams: Value,
+                             size: Option<i64>,
+                             ticks: Option<i64>| {
+            let mut row =
+                emby_db::sample_media_row(false, serde_json::json!([]), serde_json::json!({}));
+            row.path = Some("/media/movie.strm".into());
+            row.strm_target = Some("https://cdn.example/secret-movie.mkv?token=abc".into());
+            row.container = probed_container.map(str::to_owned);
+            row.size = size;
+            row.run_time_ticks = ticks;
+            row.media_streams = streams.clone();
+            row.media_sources = serde_json::json!([{
+                "Path": "https://cdn.example/secret-movie.mkv?token=abc",
+                "Bitrate": bitrate,
+                "Size": size,
+                "RunTimeTicks": ticks,
+                "MediaStreams": streams,
+            }]);
+            row
+        };
+
+        let lan_access = crate::access::UserAccessContext {
+            is_admin: false,
+            can_download: false,
+            stream_limited: false,
+            remote_client_bitrate_limit: 4_000_000,
+            effective_remote_bitrate_cap: None,
+            visible_library_ids: vec![1],
+            parental_rating_limit: None,
+            tag_visibility_policy: None,
+            block_unrated: Default::default(),
+        };
+        let wan_access = lan_access.clone().with_remote_bitrate_cap(Some(4_000_000));
+
+        // 1. Over-cap 20 Mbps STRM: LAN keeps URL, WAN redacts MediaSources[*].Path
+        // (and redacts item.Path too when item.Path itself is a remote URL).
+        let over_cap_row = make_strm_row(
+            Some("mkv"),
+            Some(20_000_000),
+            serde_json::json!([]),
+            None,
+            None,
+        );
+        let lan_dto = lan_access.item_dto(over_cap_row.clone(), "srv");
+        assert!(lan_dto.media_sources[0].path.is_some());
+        assert!(lan_dto.media_sources[0].supports_direct_play);
+
+        let wan_dto = wan_access.item_dto(over_cap_row.clone(), "srv");
+        assert_eq!(wan_dto.path.as_deref(), Some("/media/movie.strm"));
+        assert!(wan_dto.media_sources[0].path.is_none());
+        assert!(!wan_dto.media_sources[0].supports_direct_play);
+
+        let mut cached_detail = serde_json::json!(lan_dto);
+        wan_access.apply_stream_limit_to_detail(&mut cached_detail);
+        assert_eq!(cached_detail, serde_json::json!(wan_dto));
+
+        // Direct remote item.Path is also redacted on WAN when over cap.
+        let mut direct_remote_row = over_cap_row;
+        direct_remote_row.path = Some("https://cdn.example/secret-movie.mkv?token=abc".into());
+        direct_remote_row.strm_target = None;
+        let wan_direct = wan_access.item_dto(direct_remote_row, "srv");
+        assert!(wan_direct.path.is_none());
+        assert!(wan_direct.media_sources[0].path.is_none());
+
+        // 2. Unprobed STRM (bitrate None): WAN with remote cap MUST redact (not proven within cap).
+        let unprobed_row = make_strm_row(None, None, serde_json::json!([]), None, None);
+        let wan_unprobed = wan_access.item_dto(unprobed_row, "srv");
+        assert!(wan_unprobed.media_sources[0].path.is_none());
+        assert!(!wan_unprobed.media_sources[0].supports_direct_play);
+
+        // 3. MKV STRM missing video BitRate (audio-only 384 kbps tag + 44 Mbps size/duration):
+        //    C6.3a prevents falsely synthesizing 384 kbps, so WAN redacts it!
+        let mkv_missing_vbr = make_strm_row(
+            Some("mkv"),
+            None,
+            serde_json::json!([
+                {"Type": "Video", "Index": 0, "Codec": "h264"},
+                {"Type": "Audio", "Index": 1, "Codec": "ac3", "BitRate": 384_000}
+            ]),
+            Some(5_500_000_000),
+            Some(1_000 * 10_000_000),
+        );
+        let wan_mkv = wan_access.item_dto(mkv_missing_vbr, "srv");
+        assert_eq!(wan_mkv.media_sources[0].bitrate, Some(44_000_000));
+        assert!(wan_mkv.media_sources[0].path.is_none());
+
+        // 4. Proven under-cap 2 Mbps STRM: WAN preserves direct STRM URL.
+        let under_cap_row = make_strm_row(
+            Some("mkv"),
+            Some(2_000_000),
+            serde_json::json!([]),
+            None,
+            None,
+        );
+        let wan_under = wan_access.item_dto(under_cap_row, "srv");
+        assert!(wan_under.media_sources[0].path.is_some());
+        assert!(wan_under.media_sources[0].supports_direct_play);
     }
 }

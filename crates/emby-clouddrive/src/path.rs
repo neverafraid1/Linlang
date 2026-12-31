@@ -17,9 +17,9 @@ impl PathFormat {
             .any(|segment| segment == "." || segment == "..")
     }
 
-    pub fn canonical(path: &str) -> String {
+    pub fn canonical(path: &str) -> Option<String> {
         if path.is_empty() || Self::has_dot_segment(path) {
-            return String::new();
+            return None;
         }
         let slashed = path.replace('\\', "/");
         // Only treat `\\host\...` (Windows UNC) or `//host/...` (non-slash 3rd
@@ -45,18 +45,15 @@ impl PathFormat {
         while collapsed.len() > 1 && collapsed.ends_with('/') && !collapsed.ends_with(":/") {
             collapsed.pop();
         }
-        collapsed
+        (!collapsed.is_empty()).then_some(collapsed)
     }
 
     /// Returns `Some(tail)` when `path` equals `prefix` or sits directly beneath
     /// it on a path-separator boundary. `tail` is empty on exact match or starts
     /// with `/`.
     pub fn is_under(path: &str, prefix: &str) -> Option<String> {
-        let p = Self::canonical(path);
-        let mut q = Self::canonical(prefix);
-        if p.is_empty() || q.is_empty() {
-            return None;
-        }
+        let p = Self::canonical(path)?;
+        let mut q = Self::canonical(prefix)?;
         if p == q {
             return Some(String::new());
         }
@@ -110,11 +107,15 @@ pub fn parse_prefix_overrides(raw: &str) -> Result<Vec<PrefixOverride>, String> 
             )
         };
         let (lhs, rhs) = trimmed.split_once("=>").ok_or_else(invalid)?;
-        let from = PathFormat::canonical(lhs.trim());
-        let to = PathFormat::canonical(rhs.trim());
-        if from.is_empty() || to.is_empty() || rhs.contains("=>") {
+        if rhs.contains("=>") {
             return Err(invalid());
         }
+        let Some(from) = PathFormat::canonical(lhs.trim()) else {
+            return Err(invalid());
+        };
+        let Some(to) = PathFormat::canonical(rhs.trim()) else {
+            return Err(invalid());
+        };
         if !sources.insert(from.clone()) {
             return Err(format!("Duplicate CloudDrive path prefix on line {number}"));
         }
@@ -130,28 +131,40 @@ pub fn parse_prefix_overrides(raw: &str) -> Result<Vec<PrefixOverride>, String> 
 }
 
 /// Apply the longest boundary-matching prefix override to `path`.
-pub fn apply_prefix_overrides(path: &str, overrides: &[PrefixOverride]) -> String {
-    let canon = PathFormat::canonical(path);
-    if canon.is_empty() {
-        return canon;
-    }
+/// Returns `None` if `path` (or the matched override output) is empty or
+/// contains invalid `.`/`..` traversal segments.
+pub fn apply_prefix_overrides(path: &str, overrides: &[PrefixOverride]) -> Option<String> {
+    let canon = PathFormat::canonical(path)?;
     for rule in overrides {
         if let Some(tail) = PathFormat::is_under(&canon, &rule.from) {
             return join_canonical(&rule.to, &tail);
         }
     }
-    canon
+    Some(canon)
 }
 
-pub fn join_canonical(base: &str, tail: &str) -> String {
+/// Join a canonical base path and optional relative/leading-slash tail.
+/// Fails closed with `None` if `base` is empty/invalid or if `tail` contains
+/// invalid `.`/`..` traversal segments so an invalid base can never silently
+/// collapse into a root-relative path.
+pub fn join_canonical(base: &str, tail: &str) -> Option<String> {
+    let base_canon = PathFormat::canonical(base)?;
     if tail.is_empty() {
-        return PathFormat::canonical(base);
+        return Some(base_canon);
     }
-    let base_canon = PathFormat::canonical(base);
+    let tail_canon = PathFormat::canonical(tail)?;
     if base_canon == "/" {
-        return PathFormat::canonical(tail);
+        return Some(tail_canon);
     }
-    PathFormat::canonical(&format!("{base_canon}{tail}"))
+    if tail_canon == "/" {
+        return Some(base_canon);
+    }
+    let sep = if base_canon.ends_with('/') || tail_canon.starts_with('/') {
+        ""
+    } else {
+        "/"
+    };
+    PathFormat::canonical(&format!("{base_canon}{sep}{tail_canon}"))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -174,9 +187,8 @@ impl PathResolver {
             return None;
         }
         let tail = PathFormat::is_under(cloud_path, &mount.source_dir)?;
-        let raw_mounted = join_canonical(&mount.mount_path, &tail);
-        let mapped = apply_prefix_overrides(&raw_mounted, overrides);
-        (!mapped.is_empty()).then_some(mapped)
+        let raw_mounted = join_canonical(&mount.mount_path, &tail)?;
+        apply_prefix_overrides(&raw_mounted, overrides)
     }
 
     /// Resolve a media-server path to its CloudDrive virtual path using the
@@ -187,10 +199,7 @@ impl PathResolver {
         mounts: &[MountPoint],
         overrides: &[PrefixOverride],
     ) -> Option<String> {
-        let canon_server = PathFormat::canonical(server_path);
-        if canon_server.is_empty() {
-            return None;
-        }
+        let canon_server = PathFormat::canonical(server_path)?;
 
         // Collect candidate un-overridden CD2 mount paths ordered by descending
         // specificity of the matched override target (`rule.to`), plus raw
@@ -199,15 +208,18 @@ impl PathResolver {
         // so shadowed raw mount paths never bypass configured overrides.
         let mut candidates: Vec<(usize, String)> = Vec::new();
         for rule in overrides {
-            if let Some(tail) = PathFormat::is_under(&canon_server, &rule.to) {
-                let cd2_path = join_canonical(&rule.from, &tail);
-                if apply_prefix_overrides(&cd2_path, overrides) == canon_server {
-                    candidates.push((rule.to.len(), cd2_path));
-                }
+            if let Some(tail) = PathFormat::is_under(&canon_server, &rule.to)
+                && let Some(cd2_path) = join_canonical(&rule.from, &tail)
+                && apply_prefix_overrides(&cd2_path, overrides).as_deref()
+                    == Some(canon_server.as_str())
+            {
+                candidates.push((rule.to.len(), cd2_path));
             }
         }
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        if apply_prefix_overrides(&canon_server, overrides) == canon_server {
+        if apply_prefix_overrides(&canon_server, overrides).as_deref()
+            == Some(canon_server.as_str())
+        {
             candidates.push((0, canon_server.clone()));
         }
 
@@ -217,7 +229,9 @@ impl PathResolver {
                 if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
                     continue;
                 }
-                let mount_canon = PathFormat::canonical(&mount.mount_path);
+                let Some(mount_canon) = PathFormat::canonical(&mount.mount_path) else {
+                    continue;
+                };
                 let Some(tail) = PathFormat::is_under(&cd2_path, &mount_canon) else {
                     continue;
                 };
@@ -228,15 +242,19 @@ impl PathResolver {
                 {
                     continue;
                 }
-                let cloud_base = PathFormat::canonical(&mount.source_dir);
-                let resolved = if cloud_base == "/" {
+                let Some(cloud_base) = PathFormat::canonical(&mount.source_dir) else {
+                    continue;
+                };
+                let Some(resolved) = (if cloud_base == "/" {
                     if tail.is_empty() {
-                        "/".to_string()
+                        Some("/".to_string())
                     } else {
-                        tail
+                        Some(tail)
                     }
                 } else {
                     join_canonical(&cloud_base, &tail)
+                }) else {
+                    continue;
                 };
                 best = Some((override_len, mount_canon.len(), resolved));
             }
@@ -313,20 +331,20 @@ mod tests {
 
     #[test]
     fn canonical_handles_posix_windows_unc_and_trailing_slashes() {
-        assert_eq!(PathFormat::canonical(""), "");
-        assert_eq!(PathFormat::canonical("/"), "/");
+        assert_eq!(PathFormat::canonical(""), None);
+        assert_eq!(PathFormat::canonical("/"), Some("/".into()));
         assert_eq!(
             PathFormat::canonical("/CloudNAS//115///Movies/"),
-            "/CloudNAS/115/Movies"
+            Some("/CloudNAS/115/Movies".into())
         );
-        assert_eq!(PathFormat::canonical(r"E:\"), "E:/");
+        assert_eq!(PathFormat::canonical(r"E:\"), Some("E:/".into()));
         assert_eq!(
             PathFormat::canonical(r"E:\123云盘\Movies\"),
-            "E:/123云盘/Movies"
+            Some("E:/123云盘/Movies".into())
         );
         assert_eq!(
             PathFormat::canonical(r"\\nas\share\Movies\"),
-            "//nas/share/Movies"
+            Some("//nas/share/Movies".into())
         );
     }
 
@@ -381,18 +399,22 @@ mod tests {
         let rules = parse_prefix_overrides("/mnt/cd=>/media\n/mnt/cd/115=>/media/fast115\n")?;
         assert_eq!(
             apply_prefix_overrides("/mnt/cd/115/Movies/a.mkv", &rules),
-            "/media/fast115/Movies/a.mkv"
+            Some("/media/fast115/Movies/a.mkv".into())
         );
         // Must NOT corrupt `/mnt/cd2/Movies` into `/media2/Movies`!
         assert_eq!(
             apply_prefix_overrides("/mnt/cd2/Movies/a.mkv", &rules),
-            "/mnt/cd2/Movies/a.mkv"
+            Some("/mnt/cd2/Movies/a.mkv".into())
         );
         assert_eq!(
             apply_prefix_overrides("/mnt/cd/Movies/a.mkv", &rules),
-            "/media/Movies/a.mkv"
+            Some("/media/Movies/a.mkv".into())
         );
-        assert_eq!(apply_prefix_overrides("/mnt/cd", &rules), "/media");
+        assert_eq!(
+            apply_prefix_overrides("/mnt/cd", &rules),
+            Some("/media".into())
+        );
+        assert_eq!(apply_prefix_overrides("/mnt/cd/../etc", &rules), None);
         Ok(())
     }
 
@@ -454,10 +476,13 @@ mod tests {
 
     #[test]
     fn canonical_and_is_under_handle_triple_slash_and_non_posix_paths_safely() {
-        assert_eq!(PathFormat::canonical("///CloudNAS/115"), "/CloudNAS/115");
+        assert_eq!(
+            PathFormat::canonical("///CloudNAS/115"),
+            Some("/CloudNAS/115".into())
+        );
         assert_eq!(
             PathFormat::canonical(r"\\\nas\share\Movies\"),
-            "//nas/share/Movies"
+            Some("//nas/share/Movies".into())
         );
         assert_eq!(PathFormat::is_under("E:/Movies/a.mkv", "/"), None);
         assert_eq!(PathFormat::is_under("//nas/share/a.mkv", "/"), None);
@@ -557,7 +582,7 @@ mod tests {
             r"\CloudNAS\115\.\movie.mkv",
         ] {
             assert!(PathFormat::has_dot_segment(bad), "{bad}");
-            assert_eq!(PathFormat::canonical(bad), "", "{bad}");
+            assert_eq!(PathFormat::canonical(bad), None, "{bad}");
             assert_eq!(PathFormat::is_under(bad, "/media"), None, "{bad}");
             assert_eq!(
                 PathResolver::server_path_to_cloud_path(bad, &mounts, &overrides),
@@ -565,6 +590,33 @@ mod tests {
                 "{bad}"
             );
         }
+
+        // Invalid or empty base in join_canonical MUST return None instead of
+        // silently collapsing into a valid root-relative path like "/Movies".
+        assert_eq!(join_canonical("/cloud/../bad", "/Movies"), None);
+        assert_eq!(join_canonical("", "/Movies"), None);
+        assert_eq!(join_canonical("/cloud/.", "/Movies"), None);
+        assert_eq!(join_canonical("/cloud", "/Movies/../etc"), None);
+        assert_eq!(
+            join_canonical("/cloud", "/Movies"),
+            Some("/cloud/Movies".into())
+        );
+        assert_eq!(join_canonical("/", "/Movies"), Some("/Movies".into()));
+        assert_eq!(join_canonical("/cloud", ""), Some("/cloud".into()));
+
+        // Malformed mount entries fail closed instead of re-rooting paths.
+        let bad_mounts = vec![
+            mount("/CloudNAS/../evil", "/115/Movies", true),
+            mount("/CloudNAS", "/115/../evil", true),
+        ];
+        assert!(
+            PathResolver::cloud_path_to_server_paths("/115/Movies/a.mkv", &bad_mounts, &overrides)
+                .is_empty()
+        );
+        assert_eq!(
+            PathResolver::server_path_to_cloud_path("/media/a.mkv", &bad_mounts, &overrides),
+            None
+        );
 
         // Legitimate filenames containing dots (hidden files, double-dots in names) remain allowed.
         for ok in [
@@ -574,7 +626,7 @@ mod tests {
             r"\\nas\share\Show.S01E01.mkv",
         ] {
             assert!(!PathFormat::has_dot_segment(ok), "{ok}");
-            assert!(!PathFormat::canonical(ok).is_empty(), "{ok}");
+            assert!(PathFormat::canonical(ok).is_some(), "{ok}");
         }
         assert!(parse_prefix_overrides("/CloudNAS/../etc=>/media").is_err());
         assert!(parse_prefix_overrides("/CloudNAS=>/media/../etc").is_err());

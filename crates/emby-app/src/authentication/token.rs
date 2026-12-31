@@ -315,21 +315,19 @@ impl Accounts {
         Ok(emby_db::repo::users::get_name_by_id(&self.db, id).await?)
     }
     pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkConfig> {
-        if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
-            return Ok(cached);
-        }
-        let _update = self.runtime_config.lock_updates().await;
-        if let Some(cached) = self.runtime_config.read().await.client_network.clone() {
-            return Ok(cached);
-        }
-        let settings = emby_db::repo::settings::get_values(
-            &self.db,
-            &crate::runtime::ClientNetworkConfig::KEYS,
-        )
-        .await?;
-        let config = crate::runtime::ClientNetworkConfig::from_settings(&settings)?;
-        self.runtime_config.write().await.client_network = Some(config.clone());
-        Ok(config)
+        self.runtime_config.client_network(&self.db).await
+    }
+
+    pub async fn cached_remote_client_bitrate_limit(&self) -> Option<u64> {
+        self.runtime_config
+            .cached_remote_client_bitrate_limit()
+            .await
+    }
+
+    pub async fn remote_client_bitrate_limit(&self) -> AppResult<u64> {
+        self.runtime_config
+            .remote_client_bitrate_limit(&self.db)
+            .await
     }
 }
 

@@ -92,6 +92,7 @@ impl AvFormatInput {
         error_path: &str,
         timeout: std::time::Duration,
         caller: Option<tokio::sync::oneshot::Sender<()>>,
+        is_local: bool,
         mut options: Option<AvDictionary>,
     ) -> MediaResult<Self> {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,7 +139,7 @@ impl AvFormatInput {
                 }
                 // AVERROR(errno) is negative. Report only a missing local
                 // input at open time, never an HTTP 404 or a stream-info error.
-                if options.is_none()
+                if is_local
                     && !interrupt.timed_out.load(Ordering::Relaxed)
                     && open_rc.checked_neg().is_some_and(|code| {
                         std::io::Error::from_raw_os_error(code).kind()
@@ -290,30 +291,48 @@ pub(super) fn probe_sync_with_timeout(
 
     ensure_ffmpeg_network_initialized(&error_path)?;
 
-    // Attach an `AVIOInterruptCB` deadline to every probe (local, FUSE, SMB,
-    // and remote HTTP/RTSP) so a stalled mount or unresponsive remote endpoint
-    // aborts cleanly and releases both the blocking thread and probe permit.
+    // Attach an `AVIOInterruptCB` deadline and explicit `protocol_whitelist` to
+    // every probe (local, FUSE, SMB, and remote HTTP/RTSP/RTMP) so untrusted
+    // playlists or non-allowlisted URI schemes can never access unintended
+    // libavformat protocols and stalled reads abort cleanly.
     let options = if force_direct_http {
+        let protocol =
+            crate::strm::validate_remote_media_input(input).map_err(MediaError::ValidationError)?;
         let mut dict = AvDictionary::new();
         dict.set("http_proxy", "");
+        dict.set(
+            "protocol_whitelist",
+            crate::strm::remote_protocol_whitelist(protocol),
+        );
         // libavformat otherwise permits an infinite network read timeout.
         // A dead STRM origin would permanently occupy both a blocking thread
         // and one of the process-wide probe permits.
         if supports_rw_timeout(input) {
             dict.set("rw_timeout", REMOTE_IO_TIMEOUT_MICROS);
             dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
-        } else if matches!(
-            crate::strm::remote_media_protocol(input),
-            Some(RemoteProtocol::Rtsp)
-        ) {
+        } else if matches!(protocol, RemoteProtocol::Rtsp) {
             dict.set("timeout", REMOTE_IO_TIMEOUT_MICROS);
         }
         Some(dict)
     } else {
-        None
+        if crate::strm::is_remote_target(input) {
+            return Err(MediaError::ValidationError(
+                "Unsupported remote media protocol".into(),
+            ));
+        }
+        let mut dict = AvDictionary::new();
+        dict.set("protocol_whitelist", "file");
+        Some(dict)
     };
 
-    let format_input = AvFormatInput::open(input, &error_path, timeout, caller, options)?;
+    let format_input = AvFormatInput::open(
+        input,
+        &error_path,
+        timeout,
+        caller,
+        !force_direct_http,
+        options,
+    )?;
     let ctx = format_input.ctx;
 
     let mut streams: Vec<Track> = Vec::new();

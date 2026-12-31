@@ -2037,6 +2037,7 @@ query_result! {
     #[derive(Debug)]
     pub struct MarkerEpisodeRow {
         pub id: i64,
+        pub library_id: i64,
         pub content_revision: i64,
         pub path: Option<String>,
         pub strm_target: Option<String>,
@@ -2091,6 +2092,7 @@ pub async fn list_marker_episodes(
         .columns(
             [
                 VerCol::Id,
+                VerCol::LibraryId,
                 VerCol::ContentRevision,
                 VerCol::Path,
                 VerCol::StrmTarget,

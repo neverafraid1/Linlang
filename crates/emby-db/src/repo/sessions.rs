@@ -614,19 +614,25 @@ pub async fn update_now_playing_positions_batch(
     Ok(res.rows_affected())
 }
 
-pub async fn clear_stale_now_playing(pool: &PgPool, older_than: DateTime<Utc>) -> DbResult<u64> {
-    let res = Sessions::update_many()
-        .col_expr(Column::NowPlayingItemId, Expr::val(Option::<i64>::None))
-        .col_expr(
-            Column::NowPlayingPositionTicks,
-            Expr::val(Option::<i64>::None),
-        )
-        .filter(Column::NowPlayingItemId.is_not_null())
-        .filter(Column::LastActivityDate.lt(older_than.fixed_offset()))
-        .exec(&orm_db(pool))
+pub async fn clear_stale_now_playing(
+    pool: &PgPool,
+    older_than: DateTime<Utc>,
+) -> DbResult<Vec<String>> {
+    let update = Query::update()
+        .table(Sessions)
+        .value(Column::NowPlayingItemId, Option::<i64>::None)
+        .value(Column::NowPlayingPositionTicks, Option::<i64>::None)
+        .and_where(Column::NowPlayingItemId.is_not_null())
+        .and_where(Column::LastActivityDate.lt(older_than.fixed_offset()))
+        .returning_col(Column::Id)
+        .take();
+    orm_db(pool)
+        .query_all(&update)
         .await
-        .map_err(orm_err)?;
-    Ok(res.rows_affected)
+        .map_err(orm_err)?
+        .into_iter()
+        .map(|row| row.try_get_by_index(0).map_err(orm_err))
+        .collect()
 }
 
 /// Revoke the token and deactivate its session atomically, in login lock order.

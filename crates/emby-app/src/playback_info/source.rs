@@ -120,7 +120,8 @@ pub(super) fn configure_media_source_for_playback(
                 .and(source.default_subtitle_stream_index),
             plan.transcode_video_codec,
             plan.transcode_audio_codec,
-            ctx.effective_max_bitrate,
+            plan.transcode_video_bitrate,
+            plan.transcode_audio_bitrate,
         )
     });
     source.transcoding_sub_protocol = source.supports_transcoding.then(|| "hls".into());

@@ -5,14 +5,15 @@ use emby_db::repo::{items, libraries, tasks};
 use emby_media::markers::{LinlangMediaRunner, SeasonGroups};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 use tokio::sync::watch;
-use tracing::info;
+use tracing::{info, warn};
 struct CancellationMonitor(Option<tokio::task::JoinHandle<()>>);
 
 impl CancellationMonitor {
@@ -144,38 +145,9 @@ pub async fn detect_intro_markers_scoped(
             break;
         }
         let episodes = items::list_marker_episodes(&analysis.db, series.id).await?;
-
-        // Detection returns only the version ID. Keep the revision of the
-        // actual input so a replacement during fingerprinting wins.
-        let mut revisions = HashMap::with_capacity(episodes.len());
-        let mut groups = SeasonGroups::default();
-        for episode in episodes {
-            let Some(stream_url) = episode
-                .strm_target
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .or(episode.path)
-            else {
-                continue;
-            };
-            if !allow_remote_strm && emby_media::strm::is_remote_target(&stream_url) {
-                continue;
-            }
-
-            let has_markers =
-                episode.intro_end_ticks.is_some() || episode.credits_start_ticks.is_some();
-            revisions.insert(episode.id, episode.content_revision);
-            groups.add(
-                episode.id,
-                stream_url,
-                episode.run_time_ticks.unwrap_or(0),
-                episode.parent_index_number.unwrap_or(0),
-                episode.index_number.unwrap_or(0),
-                has_markers,
-            );
-        }
+        let (revisions, groups) =
+            collect_authorized_season_groups(analysis, episodes, allow_remote_strm, &cancelled)
+                .await;
         let results = groups
             .detect(
                 series.name,
@@ -234,6 +206,135 @@ pub async fn detect_intro_markers_scoped(
         }
     }
     Ok(())
+}
+
+struct MarkerEpisodeCandidate {
+    id: i64,
+    library_id: i64,
+    content_revision: i64,
+    raw_input: String,
+    is_local_strm: bool,
+    run_time_ticks: i64,
+    season: i32,
+    episode_number: i32,
+    has_markers: bool,
+}
+
+async fn authorize_marker_episode(
+    analysis: &Analysis,
+    candidate: &MarkerEpisodeCandidate,
+) -> Option<String> {
+    if emby_media::strm::is_remote_target(&candidate.raw_input) {
+        if let Err(reason) = emby_media::strm::validate_remote_media_input(&candidate.raw_input) {
+            warn!(
+                episode_id = candidate.id,
+                %reason,
+                "Skipping episode with invalid remote URL during intro detection"
+            );
+            return None;
+        }
+        return Some(candidate.raw_input.clone());
+    }
+    match crate::delivery::authorize_local_media_target(
+        &analysis.db,
+        analysis.cloud.as_deref(),
+        None,
+        candidate.library_id,
+        candidate.is_local_strm,
+        &candidate.raw_input,
+    )
+    .await
+    {
+        Ok(verified) => Some(verified.to_string_lossy().into_owned()),
+        Err(error) => {
+            warn!(
+                episode_id = candidate.id,
+                %error,
+                "Skipping unauthorized or inaccessible local episode during intro detection"
+            );
+            None
+        }
+    }
+}
+
+async fn collect_authorized_season_groups(
+    analysis: &Analysis,
+    episodes: Vec<items::MarkerEpisodeRow>,
+    allow_remote_strm: bool,
+    cancelled: &AtomicBool,
+) -> (HashMap<i64, i64>, SeasonGroups) {
+    let mut by_season: BTreeMap<i32, Vec<MarkerEpisodeCandidate>> = BTreeMap::new();
+    for episode in episodes {
+        let ticks = episode.run_time_ticks.unwrap_or(0);
+        if ticks / 10_000 <= 0 {
+            continue;
+        }
+        let strm_target = episode
+            .strm_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let has_strm_target = strm_target.is_some();
+        let path_is_strm = episode
+            .path
+            .as_deref()
+            .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p)));
+        let Some(raw_input) = strm_target.or(episode.path) else {
+            continue;
+        };
+        let is_remote = emby_media::strm::is_remote_target(&raw_input);
+        if !allow_remote_strm && is_remote {
+            continue;
+        }
+        let season = episode.parent_index_number.unwrap_or(0);
+        let has_markers =
+            episode.intro_end_ticks.is_some() || episode.credits_start_ticks.is_some();
+        by_season
+            .entry(season)
+            .or_default()
+            .push(MarkerEpisodeCandidate {
+                id: episode.id,
+                library_id: episode.library_id,
+                content_revision: episode.content_revision,
+                raw_input,
+                is_local_strm: !is_remote && (has_strm_target || path_is_strm),
+                run_time_ticks: ticks,
+                season,
+                episode_number: episode.index_number.unwrap_or(0),
+                has_markers,
+            });
+    }
+
+    // Detection returns only the version ID. Keep the revision of the
+    // actual input so a replacement during fingerprinting wins.
+    let mut revisions = HashMap::new();
+    let mut groups = SeasonGroups::default();
+    for candidates in by_season.into_values() {
+        // Skip seasons with fewer than 2 episodes or where every episode
+        // already has markers before touching any local media paths on disk.
+        if candidates.len() < 2 || !candidates.iter().any(|candidate| !candidate.has_markers) {
+            continue;
+        }
+        for candidate in candidates {
+            if cancelled.load(Ordering::Relaxed) {
+                return (revisions, groups);
+            }
+            let Some(verified_input) = authorize_marker_episode(analysis, &candidate).await else {
+                continue;
+            };
+            revisions.insert(candidate.id, candidate.content_revision);
+            groups.add(
+                candidate.id,
+                verified_input,
+                candidate.run_time_ticks,
+                candidate.season,
+                candidate.episode_number,
+                candidate.has_markers,
+            );
+        }
+    }
+    (revisions, groups)
 }
 
 pub(crate) async fn tasks_is_cancelling(

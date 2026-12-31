@@ -13,6 +13,51 @@ impl RuntimeConfigStore {
     pub async fn lock_updates(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.system_config_update_lock.lock().await
     }
+
+    pub async fn client_network(
+        &self,
+        db: &emby_db::PgPool,
+    ) -> crate::AppResult<ClientNetworkConfig> {
+        if let Some(cached) = self.read().await.client_network.clone() {
+            return Ok(cached);
+        }
+        let _update = self.lock_updates().await;
+        if let Some(cached) = self.read().await.client_network.clone() {
+            return Ok(cached);
+        }
+        let settings = emby_db::repo::settings::get_values(db, &ClientNetworkConfig::KEYS).await?;
+        let config = ClientNetworkConfig::from_settings(&settings)?;
+        self.write().await.client_network = Some(config.clone());
+        Ok(config)
+    }
+
+    /// Returns the cached valid global remote bitrate limit if already loaded
+    /// without error. Returns `None` when unloaded OR when the persisted value
+    /// is corrupt so callers fall through to fail-closed loading.
+    pub async fn cached_remote_client_bitrate_limit(&self) -> Option<u64> {
+        match self.read().await.remote_client_bitrate_limit {
+            Some(Ok(limit)) => Some(limit),
+            _ => None,
+        }
+    }
+
+    /// Fail-closed global remote client bitrate limit loader.
+    /// - `Some(Ok(limit))`: returns cached validated value (`0` = unlimited)
+    /// - `Some(Err(err))`: returns persisted configuration error (never degrades to 0)
+    /// - `None`: loads from PostgreSQL under update serialization lock and caches the result
+    pub async fn remote_client_bitrate_limit(&self, db: &emby_db::PgPool) -> crate::AppResult<u64> {
+        if let Some(cached) = self.read().await.remote_client_bitrate_limit.clone() {
+            return Ok(cached?);
+        }
+        let _update = self.lock_updates().await;
+        if let Some(cached) = self.read().await.remote_client_bitrate_limit.clone() {
+            return Ok(cached?);
+        }
+        let raw = emby_db::repo::settings::get(db, "remote_client_bitrate_limit").await?;
+        let parsed = persisted_remote_bitrate_limit(raw.as_deref());
+        self.write().await.remote_client_bitrate_limit = Some(parsed.clone());
+        Ok(parsed?)
+    }
 }
 
 impl std::ops::Deref for RuntimeConfigStore {
@@ -139,6 +184,7 @@ impl RuntimeConfig {
         let mut invalid = None;
         for (key, value) in settings {
             if key != "hardware_acceleration"
+                && key != "remote_client_bitrate_limit"
                 && !ScanDeleteSettings::KEYS.contains(&key.as_str())
                 && let Err(error) = self.apply_setting(key, Some(value))
             {
@@ -146,6 +192,19 @@ impl RuntimeConfig {
                 invalid.get_or_insert(error);
             }
         }
+        // Always record `remote_client_bitrate_limit` explicitly so missing
+        // becomes `Some(Ok(0))` (unlimited) and corrupt becomes `Some(Err(_))`
+        // (fail-closed for WAN callers instead of degrading to unlimited).
+        let remote_limit = persisted_remote_bitrate_limit(
+            settings
+                .get("remote_client_bitrate_limit")
+                .map(String::as_str),
+        );
+        if let Err(ref error) = remote_limit {
+            tracing::error!(%error, "Cannot load persisted remote_client_bitrate_limit");
+            invalid.get_or_insert_with(|| error.clone());
+        }
+        self.remote_client_bitrate_limit = Some(remote_limit);
         // A complete snapshot also resolves the legacy hardware toggle and
         // combines all three network keys. A patch may contain only one.
         match emby_core::config::resolved_hardware_acceleration_setting(settings) {
@@ -208,7 +267,9 @@ impl RuntimeConfig {
             }
             "local_network_addresses" | "local_network_subnets" => self.client_network = None,
             "remote_client_bitrate_limit" => {
-                self.remote_client_bitrate_limit = persisted_remote_bitrate_limit(value)?;
+                let parsed = persisted_remote_bitrate_limit(value);
+                self.remote_client_bitrate_limit = Some(parsed.clone());
+                parsed?;
             }
             "discovery_enabled" => self.discovery_enabled = persisted_flag(key, value, true)?,
             "discovery_advertise_url" => {
@@ -382,19 +443,47 @@ mod tests {
     }
 
     #[test]
-    fn remote_client_bitrate_limit_parses_strictly_on_patch_and_load() -> DomainResult<()> {
+    fn remote_client_bitrate_limit_parses_strictly_and_fails_closed_when_corrupt()
+    -> DomainResult<()> {
         let mut rt = RuntimeConfig::default();
+        assert!(rt.remote_client_bitrate_limit.is_none());
+
+        rt.load_settings(&HashMap::new())?;
+        assert!(matches!(rt.remote_client_bitrate_limit, Some(Ok(0))));
+
         rt.apply_setting("remote_client_bitrate_limit", Some("4000000"))?;
-        assert_eq!(rt.remote_client_bitrate_limit, 4_000_000);
+        assert!(matches!(
+            rt.remote_client_bitrate_limit,
+            Some(Ok(4_000_000))
+        ));
         rt.apply_setting("remote_client_bitrate_limit", None)?;
-        assert_eq!(rt.remote_client_bitrate_limit, 0);
+        assert!(matches!(rt.remote_client_bitrate_limit, Some(Ok(0))));
+
         for bad in ["-1", "abc", "", "2147483648"] {
             assert!(
                 rt.apply_setting("remote_client_bitrate_limit", Some(bad))
                     .is_err(),
                 "{bad}"
             );
+            assert!(
+                matches!(rt.remote_client_bitrate_limit, Some(Err(_))),
+                "corrupt patch must preserve Some(Err) instead of degrading to unlimited: {bad}"
+            );
+            let mut loaded = RuntimeConfig::default();
+            let stored = HashMap::from([("remote_client_bitrate_limit".into(), bad.into())]);
+            assert!(loaded.load_settings(&stored).is_err(), "{bad}");
+            assert!(
+                matches!(loaded.remote_client_bitrate_limit, Some(Err(_))),
+                "corrupt startup snapshot must preserve Some(Err): {bad}"
+            );
         }
+
+        // Saving a valid value recovers cleanly from a corrupt persisted state.
+        rt.apply_setting("remote_client_bitrate_limit", Some("2000000"))?;
+        assert!(matches!(
+            rt.remote_client_bitrate_limit,
+            Some(Ok(2_000_000))
+        ));
         Ok(())
     }
 }

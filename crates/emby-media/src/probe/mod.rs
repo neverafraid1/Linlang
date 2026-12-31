@@ -26,9 +26,62 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 #[cfg(feature = "native-probe")]
 pub use worker::{probe_local, run_local_probe_worker};
+/// Storage root policy for local media probe authorization.
+///
+/// Transferred un-canonicalized to isolated `--probe-local` workers so
+/// canonicalization and opened-FD containment run inside the killable worker
+/// process instead of blocking host threads on a wedged FUSE/CD2 mount.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProbeRootPolicy {
+    pub direct_roots: Vec<std::path::PathBuf>,
+    pub shared_roots: Vec<std::path::PathBuf>,
+    pub excluded_roots: Vec<std::path::PathBuf>,
+}
+
+impl LocalProbeRootPolicy {
+    pub fn direct_only(roots: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            direct_roots: roots,
+            shared_roots: Vec::new(),
+            excluded_roots: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.direct_roots.is_empty() && self.shared_roots.is_empty()
+    }
+
+    /// Check whether a canonicalized file path is authorized by a canonicalized
+    /// root policy:
+    /// 1. Any path under `direct_roots` (the library's own roots or explicit
+    ///    `AllowedLocalStrmRoots`) is allowed.
+    /// 2. Any path under `shared_roots` (env / active CD2 mount / scoped
+    ///    DirectLink prefix) is allowed ONLY when it does not lie within any
+    ///    other library's `excluded_roots`.
+    pub fn allows(&self, canon_path: &std::path::Path) -> bool {
+        if self
+            .direct_roots
+            .iter()
+            .any(|root| canon_path.starts_with(root))
+        {
+            return true;
+        }
+        self.shared_roots
+            .iter()
+            .any(|root| canon_path.starts_with(root))
+            && !self
+                .excluded_roots
+                .iter()
+                .any(|root| canon_path.starts_with(root))
+    }
+}
+
 pub const NATIVE_PROBE_AVAILABLE: bool = cfg!(feature = "native-probe");
 #[cfg(not(feature = "native-probe"))]
-pub async fn probe_local(_path: &str) -> MediaResult<MediaFacts> {
+pub async fn probe_local(
+    _path: &str,
+    _auth_policy: Option<&LocalProbeRootPolicy>,
+) -> MediaResult<MediaFacts> {
     Err(MediaError::NativeProbeUnavailable)
 }
 #[cfg(not(feature = "native-probe"))]

@@ -82,6 +82,22 @@ pub(super) async fn serve_item_file(
         return Err(ApiError::NotFound("Item has no downloadable file".into()));
     }
     let row = emby_app::delivery::DeliverySource::from(row);
+    if !enforce_download_policy && !permissions.allows("EnableContentDownloading") {
+        let remote_cap = crate::access::resolve_remote_bitrate_cap(
+            &state.delivery.accounts,
+            &permissions,
+            &headers,
+            connect_info.as_ref().map(|Extension(info)| info),
+        )
+        .await?;
+        if let Some(cap) = remote_cap
+            && emby_app::streaming::source_bitrate_bps(&row).is_some_and(|br| br > cap)
+        {
+            return Err(ApiError::Forbidden(
+                "Media bitrate exceeds remote client bitrate limit".into(),
+            ));
+        }
+    }
     let path = row
         .play_path()
         .ok_or_else(|| ApiError::NotFound("Item has no file path".into()))?;

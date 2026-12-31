@@ -45,7 +45,12 @@ async fn hls_playlist_refresh_and_segment_fetch_with_media_source_id_avoid_db_qu
         token: "tok".into(),
         session_id: "sess".into(),
     };
-    // Pre-populate cached user policy & software encoder settings (steady-state after first request).
+    // Pre-populate cached user policy, runtime config & software encoder settings (steady-state after first request).
+    {
+        let mut rt = state.runtime_config.write().await;
+        rt.remote_client_bitrate_limit = Some(Ok(0));
+        rt.client_network = Some(Default::default());
+    }
     state
         .authorization
         .cache_user_policy(
@@ -186,7 +191,8 @@ async fn opt_in_hw_transcode_software_fallback_recovers_direct_stream_and_hls() 
 for arg in "$@"; do
   case "$arg" in
     *vaapi*|*qsv*|*cuda*|*nvenc*)
-      echo "simulated hardware encoder failure" >&2
+      echo "Device creation failed: -19" >&2
+      echo "Failed to initialise VAAPI connection" >&2
       exit 1
       ;;
   esac
@@ -195,7 +201,7 @@ done
 for last in "$@"; do :; done
 case "$last" in
   *.m3u8)
-    printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n' > "$last"
+    printf '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:3.0,\nseg_00000.ts\n#EXT-X-ENDLIST\n' > "$last"
     exit 0
     ;;
   *)
@@ -323,6 +329,11 @@ async fn copy_copy_remux_enforces_enable_playback_remuxing_and_head_hls_never_sp
     };
 
     // 1. `copy/copy` remux must be denied with 403 when `EnablePlaybackRemuxing == false`.
+    {
+        let mut rt = state.runtime_config.write().await;
+        rt.remote_client_bitrate_limit = Some(Ok(0));
+        rt.client_network = Some(Default::default());
+    }
     state
         .authorization
         .cache_user_policy(

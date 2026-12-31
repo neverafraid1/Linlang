@@ -132,6 +132,7 @@ impl TranscodeManager {
         }
         let mut normalized = candidate_params.clone();
         normalized.input = existing.params.input.clone();
+        normalized.logical_input = existing.params.logical_input.clone();
         normalized.content_revision = existing.params.content_revision;
         normalized.source_video_codec = existing.params.source_video_codec.clone();
         normalized.tracks = existing.params.tracks;
@@ -243,7 +244,7 @@ impl TranscodeManager {
             return Ok(existing.handle(&output.plan));
         }
 
-        let permit = self.begin_generation(&session_id, &device_id).await?;
+        let permit = self.begin_generation(&session_id, &device_id, None).await?;
         // PlaySessionId is supplied by the client and is not a filesystem
         // identifier. Keep it for task tracking, but use an opaque local id
         // for every path passed to FFmpeg.
@@ -278,8 +279,12 @@ impl TranscodeManager {
         if self.shutting_down.load(Ordering::Acquire) {
             drop(registration);
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
-            let _ = tokio::fs::remove_dir_all(&output_dir).await;
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(3), child.wait()).await,
+                Ok(Ok(_))
+            ) {
+                let _ = tokio::fs::remove_dir_all(&output_dir).await;
+            }
             return Err(MediaError::ServiceUnavailable(
                 "Server is shutting down; HLS transcode cancelled".into(),
             ));

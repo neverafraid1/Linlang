@@ -32,7 +32,26 @@ fn is_blocked_metadata_ipv6(v6: std::net::Ipv6Addr) -> bool {
             return true;
         }
     }
+    // NAT64 well-known prefix (`64:ff9b::a.b.c.d`) can also route to IPv4 metadata endpoints.
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let embedded = std::net::Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        if is_blocked_metadata_ipv4(embedded) {
+            return true;
+        }
+    }
     false
+}
+
+/// Returns `true` when `ip` targets a well-known cloud instance metadata
+/// endpoint (AWS/GCP/Azure/Alibaba/Tencent IMDS, including IPv4, IPv6,
+/// IPv4-mapped IPv6, deprecated IPv4-compatible IPv6, and NAT64 well-known
+/// prefix representations). Preserves ordinary LAN, private, CGNAT, and
+/// public media origins.
+pub fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
+    }
 }
 
 fn is_blocked_metadata_host(lower_host: &str) -> bool {
@@ -70,14 +89,10 @@ pub fn validate_http_url(raw: &str) -> Result<url::Url, &'static str> {
     if is_blocked_metadata_host(&lower_host) {
         return Err("target host is not allowed");
     }
-    if let Ok(ip) = IpAddr::from_str(&lower_host) {
-        let blocked = match ip {
-            IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
-            IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
-        };
-        if blocked {
-            return Err("target metadata IP is not allowed");
-        }
+    if let Ok(ip) = IpAddr::from_str(&lower_host)
+        && is_blocked_metadata_ip(ip)
+    {
+        return Err("target metadata IP is not allowed");
     }
     Ok(parsed)
 }
@@ -170,6 +185,50 @@ mod tests {
             assert!(validate_http_redirect(&parsed, 0).is_ok());
             assert!(validate_http_redirect(&parsed, MAX_HTTP_REDIRECTS - 1).is_ok());
             assert!(validate_http_redirect(&parsed, MAX_HTTP_REDIRECTS).is_err());
+        }
+    }
+
+    #[test]
+    fn is_blocked_metadata_ip_blocks_cloud_imds_and_preserves_lan_and_public_ips() {
+        for blocked in [
+            "169.254.169.254",
+            "169.254.170.2",
+            "169.254.169.253",
+            "169.254.169.123",
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fe80::a9fe:a9fe",
+            "::ffff:169.254.169.254",
+            "::ffff:169.254.170.2",
+            "::ffff:100.100.100.200",
+            "::169.254.169.254",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let ip: IpAddr = blocked.parse().expect("valid test IP");
+            assert!(
+                is_blocked_metadata_ip(ip),
+                "expected metadata IP to be blocked: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "192.168.1.50",
+            "10.0.0.10",
+            "172.16.0.5",
+            "100.64.0.12",
+            "169.254.1.1",
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700:4700::1111",
+            "::ffff:192.168.1.50",
+        ] {
+            let ip: IpAddr = allowed.parse().expect("valid test IP");
+            assert!(
+                !is_blocked_metadata_ip(ip),
+                "expected normal LAN/public IP to be allowed: {allowed}"
+            );
         }
     }
 }

@@ -328,6 +328,7 @@ async fn load_runtime_config(
     let mut rt = config.write().await;
     if !settings_loaded {
         rt.delete_settings_ready = false;
+        rt.remote_client_bitrate_limit = None;
     } else if let Err(error) = rt.load_settings(settings) {
         error!(%error, deletion_ready=rt.delete_settings_ready, "Invalid persisted runtime settings");
     }
@@ -705,6 +706,7 @@ async fn main() {
     let sessions = spawn_session_maintenance_worker(
         pool.clone(),
         app_state.session_cache.clone(),
+        wiring.playback.clone(),
         wiring.playback_activity(),
         worker_shutdown_rx.clone(),
     );
@@ -781,13 +783,21 @@ async fn main() {
 
     // Final sweep after the HTTP listener and background jobs have stopped,
     // ensuring no FFmpeg child survives across `System/Restart` `exec()`.
-    transcode_manager.shutdown_all().await;
+    let transcode_shutdown = transcode_manager.shutdown_all().await;
 
     match *server_control_rx.borrow() {
         ServerControl::Restart => {
-            info!("Restart requested through System/Restart");
-            if let Err(error) = restart_current_process() {
-                error!("Cannot restart server process: {error}");
+            if !transcode_shutdown.is_clean() {
+                error!(
+                    remaining_processes = transcode_shutdown.remaining_processes,
+                    remaining_launches = transcode_shutdown.remaining_launches,
+                    "Refusing System/Restart exec() because transcode shutdown drain did not complete"
+                );
+            } else {
+                info!("Restart requested through System/Restart");
+                if let Err(error) = restart_current_process() {
+                    error!("Cannot restart server process: {error}");
+                }
             }
         }
         ServerControl::Shutdown => info!("Server stopped through System/Shutdown"),
@@ -803,7 +813,7 @@ async fn begin_server_shutdown(
     tasks: &emby_app::tasks::TaskService,
     task_shutdown_tx: &watch::Sender<bool>,
     cancel_drain: impl Future,
-    shutdown_media: impl Future<Output = ()>,
+    shutdown_media: impl Future,
 ) -> tokio::time::Instant {
     let started = tokio::time::Instant::now();
     // The supervisor can drop the receiver as soon as either stop signal fires.

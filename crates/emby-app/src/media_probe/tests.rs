@@ -820,3 +820,214 @@ async fn unified_probe_isolation_covers_all_intents_for_clouddrive_and_fuse_moun
         );
     }
 }
+
+#[tokio::test]
+async fn authorized_probe_checks_sidecar_before_disk_rejects_escapes_and_blocks_ssrf_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_dir = dir.path().join("library");
+    let outside_dir = dir.path().join("outside");
+    tokio::fs::create_dir_all(&lib_dir).await.unwrap();
+    tokio::fs::create_dir_all(&outside_dir).await.unwrap();
+
+    // 1. Sidecar cache hit succeeds BEFORE checking media target or library policy (I11).
+    let strm_path = lib_dir.join("cached.strm");
+    let unauthorized_target = outside_dir.join("not_allowed.mkv");
+    tokio::fs::write(&unauthorized_target, b"secret")
+        .await
+        .unwrap();
+    tokio::fs::write(&strm_path, unauthorized_target.to_string_lossy().as_bytes())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        lib_dir.join("cached-mediainfo.json"),
+        r#"{
+            "format": {"format_name": "matroska", "duration": "90.0", "size": "90000000"},
+            "streams": [
+                {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2}
+            ]
+        }"#,
+    )
+    .await
+    .unwrap();
+
+    let probe_semaphore = Arc::new(Semaphore::new(1));
+    let source = MediaSource::local(&unauthorized_target);
+    let sidecar_hit = resolve_media_probe_authorized(
+        MediaProbeRequest {
+            media_path: Some(&strm_path),
+            data_dir: dir.path(),
+            prefer_sidecar: true,
+            ..playback_request(&source, &probe_semaphore)
+        },
+        LocalProbeAuth::Policy {
+            policy: emby_media::probe::LocalProbeRootPolicy::direct_only(vec![lib_dir.clone()]),
+            cloud: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        sidecar_hit.is_some(),
+        "sidecar hit must return without touching media target"
+    );
+
+    // 2. Without sidecar, ordinary local file escaping via symlink is rejected with Forbidden (C2).
+    #[cfg(unix)]
+    {
+        let escape_link = lib_dir.join("escape.mkv");
+        std::os::unix::fs::symlink(&unauthorized_target, &escape_link).unwrap();
+        let escape_source = MediaSource::local(&escape_link);
+        let escape_res = resolve_media_probe_authorized(
+            MediaProbeRequest {
+                media_path: Some(&escape_link),
+                data_dir: dir.path(),
+                prefer_sidecar: false,
+                ..playback_request(&escape_source, &probe_semaphore)
+            },
+            LocalProbeAuth::Policy {
+                policy: emby_media::probe::LocalProbeRootPolicy::direct_only(vec![lib_dir.clone()]),
+                cloud: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(escape_res, Err(MediaError::Forbidden(_))),
+            "escaping local symlink must be rejected with Forbidden, got {escape_res:?}"
+        );
+    }
+
+    // 3. Remote non-allowlisted URI schemes and IMDS HTTP endpoints fail closed BEFORE live probe (C4a/C4b).
+    for blocked in [
+        "file:///etc/passwd",
+        "subfile://etc/passwd",
+        "concat:///etc/passwd",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "https://user:pass@cdn.example.com/movie.mkv",
+    ] {
+        let remote = MediaSource::from_resolved_strm_target(blocked);
+        let res = resolve_media_probe_authorized(
+            playback_request(&remote, &probe_semaphore),
+            LocalProbeAuth::Policy {
+                policy: emby_media::probe::LocalProbeRootPolicy::direct_only(vec![lib_dir.clone()]),
+                cloud: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(MediaError::ValidationError(_))),
+            "expected ValidationError for {blocked}, got {res:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prepare_live_probe_defers_cd2_mount_io_and_rechecks_canonical_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib_dir = dir.path().join("library");
+    let cd2_mount = dir.path().join("cd2_mount");
+    tokio::fs::create_dir_all(&lib_dir).await.unwrap();
+    tokio::fs::create_dir_all(&cd2_mount).await.unwrap();
+    let canon_cd2 = tokio::fs::canonicalize(&cd2_mount).await.unwrap();
+
+    let cloud = emby_clouddrive::CloudDriveService::new(emby_clouddrive::CloudDriveConfig {
+        cloud_drive_url: "http://127.0.0.1:19798".into(),
+        api_token: "tok".into(),
+        path_prefix_overrides: format!("/CloudNAS=>{}", canon_cd2.display()),
+        ..Default::default()
+    });
+    // Prime mount cache so non-CD2 local library paths evaluate as InProcess until
+    // canonicalization reveals a symlink target inside the CD2 mount.
+    cloud
+        .seed_mounts_for_test(vec![emby_clouddrive::proto::MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            local_mount: true,
+            read_only: true,
+            is_mounted: true,
+        }])
+        .await;
+    let policy = emby_media::probe::LocalProbeRootPolicy::direct_only(vec![
+        lib_dir.clone(),
+        canon_cd2.clone(),
+    ]);
+    let probe_semaphore = Arc::new(Semaphore::new(1));
+
+    // 1. Direct path under CD2 mount MUST skip host disk I/O (returns IsolatedWorker
+    //    even for a nonexistent path that would otherwise hit host `metadata`/`canonicalize`).
+    let wedged_path = canon_cd2.join("unopened_wedged.mkv");
+    let wedged_str = wedged_path.to_string_lossy().into_owned();
+    let wedged_source = MediaSource::local(&wedged_path);
+    let wedged_req = MediaProbeRequest {
+        intent: ProbeIntent::Scan,
+        ..playback_request(&wedged_source, &probe_semaphore)
+    };
+    let prepared = pipeline::prepare_live_probe(
+        &wedged_req,
+        &wedged_str,
+        Some(&LocalProbeAuth::Policy {
+            policy: policy.clone(),
+            cloud: Some(&cloud),
+        }),
+    )
+    .await
+    .unwrap();
+    match prepared {
+        pipeline::PreparedLiveProbe::Local {
+            input,
+            execution,
+            auth_policy,
+        } => {
+            assert_eq!(input, wedged_str);
+            assert_eq!(
+                execution,
+                Some(pipeline::LocalProbeExecution::IsolatedWorker)
+            );
+            assert_eq!(auth_policy, Some(policy.clone()));
+        }
+        other => panic!("expected IsolatedWorker local probe, got {other:?}"),
+    }
+
+    // 2. Symlink inside ordinary library resolving onto CD2 mount retains canonical_path
+    //    and re-routes execution to IsolatedWorker (I11).
+    #[cfg(unix)]
+    {
+        let cd2_movie = cd2_mount.join("film.mkv");
+        tokio::fs::write(&cd2_movie, b"cd2-film").await.unwrap();
+        let canon_cd2_movie = tokio::fs::canonicalize(&cd2_movie).await.unwrap();
+        let alias = lib_dir.join("cd2_alias.mkv");
+        std::os::unix::fs::symlink(&cd2_movie, &alias).unwrap();
+        let alias_str = alias.to_string_lossy().into_owned();
+        let alias_source = MediaSource::local(&alias);
+        let alias_req = MediaProbeRequest {
+            intent: ProbeIntent::Playback,
+            ..playback_request(&alias_source, &probe_semaphore)
+        };
+        let prepared_alias = pipeline::prepare_live_probe(
+            &alias_req,
+            &alias_str,
+            Some(&LocalProbeAuth::Policy {
+                policy: policy.clone(),
+                cloud: Some(&cloud),
+            }),
+        )
+        .await
+        .unwrap();
+        match prepared_alias {
+            pipeline::PreparedLiveProbe::Local {
+                input,
+                execution,
+                auth_policy,
+            } => {
+                assert_eq!(input, canon_cd2_movie.to_string_lossy());
+                assert_eq!(
+                    execution,
+                    Some(pipeline::LocalProbeExecution::IsolatedWorker)
+                );
+                assert_eq!(auth_policy, Some(policy));
+            }
+            other => panic!("expected canonicalized IsolatedWorker probe, got {other:?}"),
+        }
+    }
+}

@@ -11,8 +11,12 @@ use crate::playback::plan::{Output, PlaybackPlan, TrackInventory, TrackPlan};
 /// Parameters for a transcode operation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranscodeParams {
-    /// Input path or URL
+    /// Execution input path or URL passed directly to FFmpeg `-i` (canonicalized
+    /// local file path or validated remote URL).
     pub input: String,
+    /// Logical catalog source identity (`row.play_path()`), kept separate from
+    /// canonicalized symlink/execution paths for probe & HLS epoch matching.
+    pub logical_input: String,
     /// Replacing a file at the same path invalidates retained HLS output.
     pub content_revision: i64,
     /// Complete source inventory when the selected input has been probed.
@@ -27,6 +31,10 @@ pub struct TranscodeParams {
     pub max_height: Option<u32>,
     /// Target video bitrate in kbps
     pub video_bitrate: Option<u32>,
+    /// When true (e.g. an enforced remote bitrate cap), treat `video_bitrate`
+    /// as a strict VBV ceiling (`-b:v {br}k -maxrate {br}k -bufsize {2*br}k`)
+    /// rather than allowing 2x `-maxrate` bursts or uncapped CRF.
+    pub enforce_video_bitrate_ceiling: bool,
     /// Target audio bitrate in kbps
     pub audio_bitrate: Option<u32>,
     /// Number of audio channels
@@ -74,6 +82,14 @@ pub struct TranscodeParams {
 impl TranscodeParams {
     pub fn uses_gpu_scale(&self) -> bool {
         self.hw_gpu_scale.unwrap_or(true)
+    }
+
+    pub fn logical_input(&self) -> &str {
+        if self.logical_input.is_empty() {
+            &self.input
+        } else {
+            &self.logical_input
+        }
     }
 }
 
@@ -321,18 +337,25 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
                 args.extend(["-vf".into(), scale]);
             }
 
-            // Video bitrate: in software CRF mode (libx264/libx265 with CRF and
-            // ABR disabled), omit `-b:v` so x264/x265 stay in capped-CRF mode
-            // rather than switching to ABR, while retaining `-maxrate`/`-bufsize`.
+            // Video bitrate: when a remote bitrate ceiling is enforced, apply a
+            // strict VBV cap (`-b:v` + 1x `-maxrate` + 2x `-bufsize`) so output
+            // obeys the administrator's limit. Otherwise preserve capped-CRF
+            // mode for libx264/libx265 with ABR disabled.
             if let Some(br) = params.video_bitrate {
-                let software_crf_mode = matches!(encoder.as_str(), "libx264" | "libx265")
-                    && !params.video_use_abr_mode.unwrap_or(false)
-                    && params.video_constant_rate_factor.is_some();
-                if !software_crf_mode {
+                if params.enforce_video_bitrate_ceiling {
                     args.extend(["-b:v".into(), format!("{br}k")]);
+                    args.extend(["-maxrate".into(), format!("{br}k")]);
+                    args.extend(["-bufsize".into(), format!("{}k", br.saturating_mul(2))]);
+                } else {
+                    let software_crf_mode = matches!(encoder.as_str(), "libx264" | "libx265")
+                        && !params.video_use_abr_mode.unwrap_or(false)
+                        && params.video_constant_rate_factor.is_some();
+                    if !software_crf_mode {
+                        args.extend(["-b:v".into(), format!("{br}k")]);
+                    }
+                    args.extend(["-maxrate".into(), format!("{}k", br.saturating_mul(2))]);
+                    args.extend(["-bufsize".into(), format!("{}k", br.saturating_mul(4))]);
                 }
-                args.extend(["-maxrate".into(), format!("{}k", br.saturating_mul(2))]);
-                args.extend(["-bufsize".into(), format!("{}k", br.saturating_mul(4))]);
             }
         }
     }
@@ -346,11 +369,14 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
         TrackPlan::Encode(codec) => {
             args.extend(["-c:a".into(), codec.clone()]);
             if params.audio_codec.is_none() {
-                args.extend(["-b:a".into(), "128k".into()]);
+                let br = params.audio_bitrate.unwrap_or(128);
+                args.extend(["-b:a".into(), format!("{br}k")]);
                 return;
             }
             if let Some(br) = params.audio_bitrate {
                 args.extend(["-b:a".into(), format!("{br}k")]);
+            } else if params.enforce_video_bitrate_ceiling {
+                args.extend(["-b:a".into(), "128k".into()]);
             }
             if let Some(ch) = params.audio_channels {
                 args.extend(["-ac".into(), ch.to_string()]);
@@ -547,7 +573,9 @@ fn append_software_encoder_options(
     {
         args.extend(["-preset".into(), preset.into()]);
     }
-    if !params.video_use_abr_mode.unwrap_or(false)
+    let hard_ceiling = params.enforce_video_bitrate_ceiling && params.video_bitrate.is_some();
+    if !hard_ceiling
+        && !params.video_use_abr_mode.unwrap_or(false)
         && let Some(crf) = params.video_constant_rate_factor
     {
         args.extend(["-crf".into(), crf.to_string()]);
@@ -1190,6 +1218,35 @@ mod tests {
                 "Invalid start_time_secs {bad_start:?} must not emit -ss: {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn enforced_remote_bitrate_ceiling_caps_maxrate_without_2x_burst_or_crf() {
+        let args = build_stream_args(&TranscodeParams {
+            input: "/real/canonical/movie.mkv".into(),
+            logical_input: "/media/symlink/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            video_bitrate: Some(3_680),
+            enforce_video_bitrate_ceiling: true,
+            audio_bitrate: Some(320),
+            video_constant_rate_factor: Some(23),
+            video_use_abr_mode: Some(false),
+            container: "mp4".into(),
+            ..Default::default()
+        });
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["-i", "/real/canonical/movie.mkv"])
+        );
+        assert!(args.windows(2).any(|p| p == ["-b:v", "3680k"]));
+        assert!(args.windows(2).any(|p| p == ["-maxrate", "3680k"]));
+        assert!(args.windows(2).any(|p| p == ["-bufsize", "7360k"]));
+        assert!(args.windows(2).any(|p| p == ["-b:a", "320k"]));
+        assert!(
+            !args.iter().any(|a| a == "-crf"),
+            "enforced bitrate ceiling must omit -crf: {args:?}"
+        );
     }
 }
 

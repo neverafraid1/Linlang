@@ -596,15 +596,21 @@ impl PostScan {
             .sibling_sidecar_checked
             .then_some(queued.mediainfo_sidecar_path.as_deref());
         let cloud = self.scan.state.indexing.cloud.clone();
+        let is_local_strm = !source.is_remote()
+            && (stored_row.strm_target().is_some()
+                || stored_row
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| emby_core::media_info::is_strm_file(Path::new(p))));
         let isolate = !source.is_remote()
             && self.scan.extract_media_info
             && Path::new(path).is_absolute()
-            && match cloud {
+            && match cloud.as_deref() {
                 Some(service) => service.isolate_probe(path).await,
                 None => false,
             };
-        let probe =
-            crate::media_probe::resolve_media_probe(crate::media_probe::MediaProbeRequest {
+        let probe = crate::media_probe::resolve_media_probe_authorized(
+            crate::media_probe::MediaProbeRequest {
                 content: (stored_row.id, stored_row.content_revision),
                 intent: if isolate {
                     crate::media_probe::ProbeIntent::IsolatedScan
@@ -626,7 +632,15 @@ impl PostScan {
                 known_sibling_sidecar,
                 check_central_sidecar: central_mediainfo_dir_exists,
                 known_local_file_size: stored_row.size,
-            });
+            },
+            crate::media_probe::LocalProbeAuth::Library {
+                db: &state.db,
+                library_id: stored_row.library_id,
+                is_local_strm,
+                cloud: cloud.as_deref(),
+                direct_link: None,
+            },
+        );
         // Only interrupt read-only remote work. Once persistence starts it
         // must run to completion independently of scan cancellation.
         let cancel_rx = self.scan.cancel_rx.as_ref().filter(|_| source.is_remote());

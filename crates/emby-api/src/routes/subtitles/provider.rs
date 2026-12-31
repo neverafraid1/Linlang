@@ -25,26 +25,51 @@ async fn require_subtitle_downloading(state: &SubtitleState, user_id: Uuid) -> A
     Ok(())
 }
 
-async fn require_subtitle_management_or_admin(
-    state: &SubtitleState,
-    auth: &AuthenticatedUser,
+pub(super) fn evaluate_remote_subtitle_download_policy(
+    is_admin: bool,
+    denied_downloading: Option<&str>,
+    denied_management: Option<&str>,
 ) -> ApiResult<()> {
-    if auth.is_admin {
-        return Ok(());
+    if let Some(user_name) = denied_downloading {
+        return Err(ApiError::Forbidden(format!(
+            "User {user_name} does not have access to SubtitleDownloading feature."
+        )));
     }
-    if let Some(user_name) = crate::access::policy_denied_user_name(
-        state.catalog_access(),
-        auth.user_id,
-        "EnableSubtitleManagement",
-    )
-    .await
-    .map_err(emby_app::AppError::from)?
-    {
+    if !is_admin && let Some(user_name) = denied_management {
         return Err(ApiError::Forbidden(format!(
             "User {user_name} does not have access to SubtitleManagement feature."
         )));
     }
     Ok(())
+}
+
+async fn require_remote_subtitle_download_access(
+    state: &SubtitleState,
+    auth: &AuthenticatedUser,
+) -> ApiResult<()> {
+    let denied_downloading = crate::access::policy_denied_user_name(
+        state.catalog_access(),
+        auth.user_id,
+        "EnableSubtitleDownloading",
+    )
+    .await
+    .map_err(emby_app::AppError::from)?;
+    let denied_management = if auth.is_admin || denied_downloading.is_some() {
+        None
+    } else {
+        crate::access::policy_denied_user_name(
+            state.catalog_access(),
+            auth.user_id,
+            "EnableSubtitleManagement",
+        )
+        .await
+        .map_err(emby_app::AppError::from)?
+    };
+    evaluate_remote_subtitle_download_policy(
+        auth.is_admin,
+        denied_downloading.as_deref(),
+        denied_management.as_deref(),
+    )
 }
 
 pub(super) async fn download_remote_subtitle(
@@ -53,7 +78,7 @@ pub(super) async fn download_remote_subtitle(
     Path((id, subtitle_id)): Path<(String, String)>,
     Query(q): Query<RemoteSubtitleQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    require_subtitle_management_or_admin(&state, &auth).await?;
+    require_remote_subtitle_download_access(&state, &auth).await?;
     let item_id = parse_media_id(&id).ok_or_else(|| ApiError::PlainText {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "Unrecognized Guid format.".into(),

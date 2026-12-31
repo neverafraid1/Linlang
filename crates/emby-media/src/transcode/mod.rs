@@ -7,6 +7,7 @@
 
 mod hls;
 mod lifecycle;
+pub use lifecycle::ShutdownReport;
 mod playlist;
 pub use playlist::PlaylistOutcome;
 mod process;
@@ -51,7 +52,10 @@ pub enum ProcessOutcome {
     Running,
     Succeeded,
     Cancelled,
-    Failed(String),
+    Failed {
+        reason: String,
+        hardware_fallback_eligible: bool,
+    },
 }
 
 impl ProcessOutcome {
@@ -61,9 +65,19 @@ impl ProcessOutcome {
 
     pub fn failed_reason(&self) -> Option<&str> {
         match self {
-            Self::Failed(reason) => Some(reason.as_str()),
+            Self::Failed { reason, .. } => Some(reason.as_str()),
             _ => None,
         }
+    }
+
+    pub fn hardware_fallback_eligible(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                hardware_fallback_eligible: true,
+                ..
+            }
+        )
     }
 }
 
@@ -104,11 +118,33 @@ struct ProcessControl {
     outcome_rx: watch::Receiver<ProcessOutcome>,
 }
 
+#[derive(Debug, Clone)]
+struct ProgressiveFallbackReservation {
+    generation: Uuid,
+    user_id: Option<Uuid>,
+    device_id: String,
+}
+
+struct ProgressiveFallbackGuard<'a> {
+    manager: &'a TranscodeManager,
+    session_id: String,
+    generation: Uuid,
+}
+
+impl Drop for ProgressiveFallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.manager
+            .progressive_fallbacks
+            .remove_if(&self.session_id, |_, r| r.generation == self.generation);
+    }
+}
+
 /// The live process and retained HLS directories can belong to different
 /// generations of the same play session.
 #[derive(Default)]
 struct StopTargets {
     active_generation: Option<Uuid>,
+    fallback_generation: Option<Uuid>,
     outputs: Vec<HlsOutputTarget>,
 }
 
@@ -241,7 +277,10 @@ async fn wait_for_final_outcome(mut rx: watch::Receiver<ProcessOutcome>) -> Proc
     match waited {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(_)) => rx.borrow().clone(),
-        Err(_) => ProcessOutcome::Failed("Timed out waiting for FFmpeg exit status".into()),
+        Err(_) => ProcessOutcome::Failed {
+            reason: "Timed out waiting for FFmpeg exit status".into(),
+            hardware_fallback_eligible: false,
+        },
     }
 }
 
@@ -295,7 +334,7 @@ impl Stream for DirectTranscodeStream {
                     Poll::Ready(None) => {
                         let outcome = self.outcome_rx.borrow().clone();
                         match outcome {
-                            ProcessOutcome::Failed(reason) => {
+                            ProcessOutcome::Failed { reason, .. } => {
                                 self.state = DirectStreamState::Finished;
                                 return Poll::Ready(Some(Err(std::io::Error::other(reason))));
                             }
@@ -317,7 +356,7 @@ impl Stream for DirectTranscodeStream {
                     Poll::Ready(outcome) => {
                         self.state = DirectStreamState::Finished;
                         return match outcome {
-                            ProcessOutcome::Failed(reason) => {
+                            ProcessOutcome::Failed { reason, .. } => {
                                 Poll::Ready(Some(Err(std::io::Error::other(reason))))
                             }
                             ProcessOutcome::Succeeded
@@ -414,6 +453,8 @@ pub struct TranscodeManager {
     pub active_tasks: Arc<DashMap<String, TranscodeTaskInfo>>,
     /// Cancellation handles for active FFmpeg child processes.
     process_controls: Arc<DashMap<String, ProcessControl>>,
+    /// Pending progressive HW -> SW fallback reservations keyed by play session ID.
+    progressive_fallbacks: Arc<DashMap<String, ProgressiveFallbackReservation>>,
     /// Opaque HLS storage id -> output ownership and lifecycle metadata.
     hls_outputs: Arc<DashMap<String, HlsOutputInfo>>,
     /// Current HLS output per client play session.  A media playlist is
@@ -463,6 +504,7 @@ impl TranscodeManager {
         Self {
             active_tasks: Arc::new(DashMap::new()),
             process_controls: Arc::new(DashMap::new()),
+            progressive_fallbacks: Arc::new(DashMap::new()),
             hls_outputs: Arc::new(DashMap::new()),
             hls_sessions: Arc::new(DashMap::new()),
             session_locks: Arc::new(KeyedAsyncLocks::default()),
@@ -531,17 +573,32 @@ impl TranscodeManager {
     }
 
     /// Called under the session lock, after checking ownership and playlist reuse.
-    /// Both kinds of replacement must retire any retained VOD playlists.
+    /// Both kinds of replacement must retire any retained VOD playlists and
+    /// confirm the previous FFmpeg child actually exited before spawning a replacement.
     async fn begin_generation(
         &self,
         session_id: &str,
         device_id: &str,
+        preserve_fallback: Option<Uuid>,
     ) -> MediaResult<DynamicGatePermit> {
         let mut snapshot = self.stop_snapshot(Some(session_id), None, Some(device_id));
-        let Some(targets) = snapshot.remove(session_id) else {
+        let Some(mut targets) = snapshot.remove(session_id) else {
             return self.acquire_transcode_slot();
         };
-        self.stop_locked(session_id, targets).await;
+        if preserve_fallback.is_some() && targets.fallback_generation == preserve_fallback {
+            targets.fallback_generation = None;
+        }
+        if targets.active_generation.is_none()
+            && targets.fallback_generation.is_none()
+            && targets.outputs.is_empty()
+        {
+            return self.acquire_transcode_slot();
+        }
+        if !self.stop_locked(session_id, targets).await {
+            return Err(MediaError::TranscodeError(
+                "Previous transcode process did not exit in time".into(),
+            ));
+        }
         self.acquire_replacement_transcode_slot().await
     }
 

@@ -31,6 +31,7 @@ pub struct PageOptions<'a> {
     pub fields: Option<&'a str>,
     pub enable_images: Option<bool>,
     pub include_user_data: bool,
+    pub remote_bitrate_cap: Option<u64>,
 }
 
 impl<'a> ListActor<'a> {
@@ -129,6 +130,7 @@ impl Playlist<'_> {
             fields,
             enable_images,
             include_user_data,
+            remote_bitrate_cap,
         } = options;
         let pool = self.actor.service.db;
         let visibility_user_id = requested_user_id.unwrap_or(self.actor.user_id);
@@ -137,7 +139,9 @@ impl Playlist<'_> {
                 "Cannot request another user's item data",
             ));
         }
-        let access = UserAccessContext::load(self.actor.service, visibility_user_id).await?;
+        let access = UserAccessContext::load(self.actor.service, visibility_user_id)
+            .await?
+            .with_remote_bitrate_cap(remote_bitrate_cap);
         let policy = access.visibility_policy();
         let entries = playlists::get_visible_items_page_with_policy(
             pool,
@@ -213,6 +217,7 @@ impl Playlist<'_> {
         if let Some(data) = data {
             data.apply_to(&mut dtos, access.can_download);
         }
+        access.apply_stream_limit(&mut dtos);
 
         Ok(PlaylistPage {
             entries: entry_ids.into_iter().zip(dtos).collect(),

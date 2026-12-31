@@ -143,6 +143,20 @@ pub struct PlaybackTarget {
     pub item_id: i64,
     pub cached: Option<PlaybackRuntimeSnapshot>,
     pub binding: SessionBinding,
+    /// Monotonic receive timestamp of the newest accepted report on this session
+    /// (preserved across `Unbound` target switches).
+    pub session_last_received_at: Option<tokio::time::Instant>,
+}
+
+impl PlaybackTarget {
+    /// Reject out-of-order reports received before a newer accepted report on
+    /// this session. Uses a monotonic clock so NTP wall-clock rollbacks never
+    /// discard newer progress and cross-item stale `Progress` cannot hijack a
+    /// newer playback instance.
+    pub fn is_stale_report(&self, received_at: tokio::time::Instant) -> bool {
+        self.session_last_received_at
+            .is_some_and(|last| received_at < last)
+    }
 }
 
 const STOPPED_INSTANCE_LIMIT: usize = 8;
@@ -163,6 +177,12 @@ struct PlaybackSessionRuntime {
     progress_revoked: Option<Arc<AtomicBool>>,
     recently_stopped: VecDeque<StoppedInstance>,
     cached_at: Instant,
+    /// Set when background DB maintenance clears `sessions.now_playing_item_id`.
+    /// Forces the next heartbeat to synchronously re-bind the session row even
+    /// if `cached_at` was refreshed by ordinary non-writing heartbeats.
+    db_binding_cleared: bool,
+    /// Monotonic receive timestamp of the newest accepted report on this session.
+    last_received_at: Option<tokio::time::Instant>,
 }
 
 impl Default for PlaybackSessionRuntime {
@@ -172,6 +192,8 @@ impl Default for PlaybackSessionRuntime {
             progress_revoked: None,
             recently_stopped: VecDeque::new(),
             cached_at: Instant::now(),
+            db_binding_cleared: false,
+            last_received_at: None,
         }
     }
 }
@@ -202,16 +224,18 @@ impl PlaybackSessionRuntime {
             return None;
         }
         if let Some(entry) = current {
-            let binding =
-                if now.saturating_duration_since(self.cached_at) >= PLAYBACK_SESSION_STALE_TTL {
-                    SessionBinding::Stale
-                } else {
-                    SessionBinding::Fresh
-                };
+            let binding = if self.db_binding_cleared
+                || now.saturating_duration_since(self.cached_at) >= PLAYBACK_SESSION_STALE_TTL
+            {
+                SessionBinding::Stale
+            } else {
+                SessionBinding::Fresh
+            };
             return Some(PlaybackTarget {
                 item_id: entry.item_id,
                 cached: Some(entry.clone()),
                 binding,
+                session_last_received_at: self.last_received_at,
             });
         }
         let item_id = item_id?;
@@ -230,10 +254,25 @@ impl PlaybackSessionRuntime {
             item_id,
             cached: None,
             binding: SessionBinding::Unbound,
+            session_last_received_at: self.last_received_at,
         })
     }
 
+    pub fn mark_db_binding_cleared(&mut self) {
+        if self.active.is_some() {
+            self.db_binding_cleared = true;
+        }
+    }
+
+    fn record_received_at(&mut self, received_at: tokio::time::Instant) {
+        self.last_received_at = Some(
+            self.last_received_at
+                .map_or(received_at, |last| last.max(received_at)),
+        );
+    }
+
     pub fn activate(&mut self, snapshot: PlaybackRuntimeSnapshot, now: Instant) {
+        let had_active = self.active.is_some();
         if let Some(previous) = self.active.take()
             && !previous.matches(Some(snapshot.item_id), snapshot.play_session_id.as_deref())
         {
@@ -241,6 +280,23 @@ impl PlaybackSessionRuntime {
         }
         self.active = Some(snapshot);
         self.cached_at = now;
+        if !had_active {
+            self.db_binding_cleared = false;
+        }
+    }
+
+    pub fn activate_report(
+        &mut self,
+        snapshot: PlaybackRuntimeSnapshot,
+        now: Instant,
+        received_at: tokio::time::Instant,
+        rebound_db: bool,
+    ) {
+        self.activate(snapshot, now);
+        self.record_received_at(received_at);
+        if rebound_db {
+            self.db_binding_cleared = false;
+        }
     }
 
     fn supersede_progress(&mut self) {
@@ -249,19 +305,33 @@ impl PlaybackSessionRuntime {
         }
     }
 
-    pub fn finish(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
+    pub fn finish(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) -> bool {
         if self
             .active
             .as_ref()
             .is_some_and(|entry| !entry.matches(Some(item_id), play_session_id.as_deref()))
         {
-            return;
+            return false;
         }
         self.supersede_progress();
         let previous = self.active.take();
         let id = play_session_id.or_else(|| previous.and_then(|entry| entry.play_session_id));
         self.remember_stop(item_id, id, now);
+        self.db_binding_cleared = false;
         self.cached_at = now;
+        true
+    }
+
+    pub fn finish_report(
+        &mut self,
+        item_id: i64,
+        play_session_id: Option<String>,
+        now: Instant,
+        received_at: tokio::time::Instant,
+    ) {
+        if self.finish(item_id, play_session_id, now) {
+            self.record_received_at(received_at);
+        }
     }
 
     fn remember_stop(&mut self, item_id: i64, play_session_id: Option<String>, now: Instant) {
@@ -313,9 +383,21 @@ impl PlaybackRuntime {
                 item_id: item_id?,
                 cached: None,
                 binding: SessionBinding::Unbound,
+                session_last_received_at: None,
             });
         };
         runtime.target(kind, item_id, play_session_id, Instant::now())
+    }
+
+    /// Notify cached playback sessions whose `sessions.now_playing_item_id` row
+    /// was cleared in PostgreSQL by background stale-session maintenance so
+    /// their next heartbeat synchronously re-binds the DB row.
+    pub fn mark_db_bindings_cleared(&self, session_ids: &[String]) {
+        for session_id in session_ids {
+            if let Some(mut runtime) = self.playback_runtimes.get_mut(session_id) {
+                runtime.mark_db_binding_cleared();
+            }
+        }
     }
 
     /// Called under the session lifecycle lock when a synchronous write
@@ -384,9 +466,33 @@ impl PlaybackRuntime {
         });
     }
 
+    pub fn activate_report(
+        &self,
+        session_id: &str,
+        snapshot: PlaybackRuntimeSnapshot,
+        received_at: tokio::time::Instant,
+        rebound_db: bool,
+    ) {
+        self.update_playback_session(session_id, |runtime| {
+            runtime.activate_report(snapshot, Instant::now(), received_at, rebound_db);
+        });
+    }
+
     pub fn finish(&self, session_id: &str, item_id: i64, play_session_id: Option<String>) {
         self.update_playback_session(session_id, |runtime| {
-            runtime.finish(item_id, play_session_id, Instant::now());
+            let _ = runtime.finish(item_id, play_session_id, Instant::now());
+        });
+    }
+
+    pub fn finish_report(
+        &self,
+        session_id: &str,
+        item_id: i64,
+        play_session_id: Option<String>,
+        received_at: tokio::time::Instant,
+    ) {
+        self.update_playback_session(session_id, |runtime| {
+            runtime.finish_report(item_id, play_session_id, Instant::now(), received_at);
         });
     }
 
@@ -559,5 +665,71 @@ mod tests {
                 .map(|obs| obs.ticks),
             Some(500_000_000)
         );
+    }
+
+    #[test]
+    fn db_binding_cleared_forces_rebind_until_synchronous_commit_restores_it() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let t0 = tokio::time::Instant::from_std(now);
+        let runtime = PlaybackRuntime::default();
+        let mut snap = playback_snapshot(101, Some("ps-1"));
+        snap.clock.start(Some(500_000_000), false, Utc::now());
+        runtime.activate_report("sess-1", snap.clone(), t0, true);
+
+        let fresh = runtime
+            .target("sess-1", Progress, Some(101), Some("ps-1"))
+            .unwrap();
+        assert_eq!(fresh.binding, SessionBinding::Fresh);
+
+        // Background DB cleanup cleared sessions.now_playing_item_id even though
+        // ordinary heartbeats kept `cached_at` fresh (< 2 min).
+        runtime.mark_db_bindings_cleared(&["sess-1".to_string()]);
+
+        let stale = runtime
+            .target("sess-1", Progress, Some(101), Some("ps-1"))
+            .unwrap();
+        assert_eq!(stale.binding, SessionBinding::Stale);
+        assert!(stale.cached.is_some());
+
+        // Itemless Stop still resolves the cached snapshot.
+        let stop = runtime.target("sess-1", Stop, None, Some("ps-1")).unwrap();
+        assert_eq!(stop.item_id, 101);
+        assert_eq!(stop.binding, SessionBinding::Stale);
+
+        // A non-rebound publish (rebound_db = false) must NOT clear the flag.
+        runtime.activate_report("sess-1", snap.clone(), t0 + Duration::from_secs(5), false);
+        let still_stale = runtime
+            .target("sess-1", Progress, Some(101), Some("ps-1"))
+            .unwrap();
+        assert_eq!(still_stale.binding, SessionBinding::Stale);
+
+        // Only a confirmed synchronous DB re-bind (rebound_db = true) restores Fresh.
+        runtime.activate_report("sess-1", snap, t0 + Duration::from_secs(10), true);
+        let restored = runtime
+            .target("sess-1", Progress, Some(101), Some("ps-1"))
+            .unwrap();
+        assert_eq!(restored.binding, SessionBinding::Fresh);
+    }
+
+    #[test]
+    fn monotonic_receive_timestamp_survives_unbound_item_switch_targets() {
+        use PlaybackReportKind::*;
+        let now = Instant::now();
+        let t1 = tokio::time::Instant::from_std(now);
+        let t2 = t1 + Duration::from_secs(10);
+        let t3 = t1 + Duration::from_secs(20);
+        let mut session = PlaybackSessionRuntime::default();
+        session.activate_report(playback_snapshot(200, Some("ps-new")), now, t2, true);
+
+        // Delayed cross-item Progress from an older item/play-session hits Unbound,
+        // yet inherits `session_last_received_at == Some(t2)` so t1 is rejected.
+        let cross_item = session
+            .target(Progress, Some(100), Some("ps-old"), now)
+            .unwrap();
+        assert_eq!(cross_item.binding, SessionBinding::Unbound);
+        assert!(cross_item.is_stale_report(t1));
+        assert!(!cross_item.is_stale_report(t2));
+        assert!(!cross_item.is_stale_report(t3));
     }
 }

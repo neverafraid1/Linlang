@@ -93,8 +93,10 @@ impl PlaybackInfo {
         self.access.service()
     }
 
-    pub async fn global_remote_bitrate_limit(&self) -> u64 {
-        self.runtime_config.read().await.remote_client_bitrate_limit
+    pub async fn global_remote_bitrate_limit(&self) -> AppResult<u64> {
+        self.runtime_config
+            .remote_client_bitrate_limit(&self.db)
+            .await
     }
 
     async fn sources(
@@ -210,13 +212,20 @@ impl PlaybackInfo {
             None => Some(version_id),
         };
 
-        let (enable_subtitle_extraction, global_track_prefs, global_remote_bitrate_limit) = {
+        let (enable_subtitle_extraction, global_track_prefs) = {
             let rt = state.runtime_config.read().await;
             (
                 rt.enable_subtitle_extraction,
                 rt.playback_track_preferences.clone()?,
-                rt.remote_client_bitrate_limit,
             )
+        };
+        let global_remote_bitrate_limit = if q.is_remote_client {
+            state
+                .runtime_config
+                .remote_client_bitrate_limit(pool)
+                .await?
+        } else {
+            0
         };
         let effective_max_bitrate = effective_max_bitrate(
             q.max_streaming_bitrate,
@@ -350,6 +359,7 @@ impl PlaybackInfo {
     }
 }
 
+#[derive(Clone, Copy)]
 struct PlaybackSourceConfigContext<'a> {
     fallback_item_id: &'a str,
     play_session_id: &'a str,

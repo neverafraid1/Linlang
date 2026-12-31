@@ -105,24 +105,39 @@ impl CloudDriveClient {
         self.mount_cache.read().await.last_good.clone()
     }
 
-    /// Local server path prefixes known to be backed by CloudDrive2 mounts
-    /// (override targets + cached active mount prefixes), without performing
-    /// any network I/O on the file-delivery hot path.
+    pub(crate) async fn seed_mounts_for_test(&self, mounts: Vec<MountPoint>) {
+        let mut cache = self.mount_cache.write().await;
+        cache.last_good = Some(mounts);
+        cache.fresh_until = Some(std::time::Instant::now() + self.mount_cache_ttl);
+        cache.last_failure = None;
+    }
+
+    /// Local server path prefixes backed by active mounted CloudDrive2 mounts,
+    /// without performing any network I/O on the file-delivery hot path.
+    ///
+    /// Disconnected or unmounted override strings are never returned unless
+    /// backed by an active `is_mounted` mount point.
     pub async fn authorized_mount_roots(&self) -> Vec<String> {
         let mut roots = Vec::new();
-        for rule in &self.overrides {
-            if !rule.to.is_empty() && !roots.contains(&rule.to) {
-                roots.push(rule.to.clone());
-            }
-        }
         if let Some(mounts) = self.last_known_good_mounts().await {
             for mount in mounts {
                 if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
                     continue;
                 }
-                let mapped = apply_prefix_overrides(&mount.mount_path, &self.overrides);
-                if !mapped.is_empty() && !roots.contains(&mapped) {
+                if let Some(mapped) = apply_prefix_overrides(&mount.mount_path, &self.overrides)
+                    && !roots.contains(&mapped)
+                {
                     roots.push(mapped);
+                }
+                // Include subdirectory override targets that sit strictly beneath
+                // this active mounted CloudDrive2 mount point.
+                for rule in &self.overrides {
+                    if PathFormat::is_under(&rule.from, &mount.mount_path).is_some()
+                        && !rule.to.is_empty()
+                        && !roots.contains(&rule.to)
+                    {
+                        roots.push(rule.to.clone());
+                    }
                 }
             }
         }
@@ -298,11 +313,8 @@ impl CloudDriveClient {
             m.is_mounted
                 && !m.mount_path.is_empty()
                 && !m.source_dir.is_empty()
-                && PathFormat::is_under(
-                    path,
-                    &apply_prefix_overrides(&m.mount_path, &self.overrides),
-                )
-                .is_some()
+                && apply_prefix_overrides(&m.mount_path, &self.overrides)
+                    .is_some_and(|prefix| PathFormat::is_under(path, &prefix).is_some())
         })
     }
 
@@ -577,12 +589,15 @@ impl CloudDriveClient {
         mounts
             .into_iter()
             .filter(|m| !m.mount_path.is_empty() && !m.source_dir.is_empty())
-            .map(|m| PathMapping {
-                server_prefix: apply_prefix_overrides(&m.mount_path, &self.overrides),
-                cloud_path: m.source_dir,
-                is_mounted: m.is_mounted,
-                local_mount: m.local_mount,
-                read_only: m.read_only,
+            .filter_map(|m| {
+                let server_prefix = apply_prefix_overrides(&m.mount_path, &self.overrides)?;
+                Some(PathMapping {
+                    server_prefix,
+                    cloud_path: m.source_dir,
+                    is_mounted: m.is_mounted,
+                    local_mount: m.local_mount,
+                    read_only: m.read_only,
+                })
             })
             .collect()
     }
@@ -651,8 +666,13 @@ impl CloudDriveClient {
             if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
                 continue;
             }
-            let server_prefix = apply_prefix_overrides(&mount.mount_path, &self.overrides);
-            let source = PathFormat::canonical(&mount.source_dir);
+            let Some(server_prefix) = apply_prefix_overrides(&mount.mount_path, &self.overrides)
+            else {
+                continue;
+            };
+            let Some(source) = PathFormat::canonical(&mount.source_dir) else {
+                continue;
+            };
 
             if source != "/" {
                 match self.find_file_by_path(&source).await {
@@ -690,10 +710,16 @@ impl CloudDriveClient {
                     if api.user_name.is_empty() {
                         return Ok(());
                     }
-                    let raw_child_mounted =
-                        join_canonical(&mount.mount_path, &format!("/{}", child.name));
-                    let child_server_path =
-                        apply_prefix_overrides(&raw_child_mounted, &self.overrides);
+                    let Some(raw_child_mounted) =
+                        join_canonical(&mount.mount_path, &format!("/{}", child.name))
+                    else {
+                        return Ok(());
+                    };
+                    let Some(child_server_path) =
+                        apply_prefix_overrides(&raw_child_mounted, &self.overrides)
+                    else {
+                        return Ok(());
+                    };
                     let child_cloud_path = if child.full_path_name.is_empty() {
                         format!("/{}", child.name)
                     } else {
@@ -755,11 +781,12 @@ impl CloudDriveClient {
         // Shared longest-prefix resolution; if the caller passed a CloudDrive
         // virtual path directly, fall back to its canonical form (fail closed
         // on empty or dot-segment traversal paths).
-        let cloud_path = PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)
-            .unwrap_or_else(|| PathFormat::canonical(path));
-        if cloud_path.is_empty() {
+        let Some(cloud_path) =
+            PathResolver::server_path_to_cloud_path(path, &mounts, &self.overrides)
+                .or_else(|| PathFormat::canonical(path))
+        else {
             return NotifyFolderResultDto::failed("Invalid path.");
-        }
+        };
 
         self.refresh_cloud_folder(cloud_path).await
     }
@@ -1313,6 +1340,46 @@ mod tests {
             .await;
         assert!(mounted.refreshed, "{mounted:?}");
         assert_eq!(mounted.cloud_path.as_deref(), Some("/115/Movies"));
+    }
+
+    #[tokio::test]
+    async fn authorized_mount_roots_requires_active_mounted_mounts_not_bare_overrides() {
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: "http://127.0.0.1:19798".into(),
+            path_prefix_overrides: "/CloudNAS=>/media\n/CloudNAS/115=>/media/fast115\n/Other=>/etc"
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Disconnected / no cached mounts: bare override strings MUST NOT be authorized!
+        assert!(client.authorized_mount_roots().await.is_empty());
+
+        // Unmounted mount MUST NOT authorize either its mount path or overrides.
+        client.mount_cache.write().await.last_good = Some(vec![MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            is_mounted: false,
+            ..Default::default()
+        }]);
+        assert!(client.authorized_mount_roots().await.is_empty());
+
+        // Active mounted mount authorizes its overridden root AND nested subdirectory
+        // override, while keeping unmounted `/Other=>/etc` excluded!
+        client.mount_cache.write().await.last_good = Some(vec![
+            test_mount("/CloudNAS", "/"),
+            MountPoint {
+                mount_path: "/Other".into(),
+                source_dir: "/other".into(),
+                is_mounted: false,
+                ..Default::default()
+            },
+        ]);
+        let roots = client.authorized_mount_roots().await;
+        assert_eq!(
+            roots,
+            vec!["/media".to_string(), "/media/fast115".to_string()]
+        );
     }
 
     #[tokio::test]

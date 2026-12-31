@@ -153,7 +153,7 @@ fn progress(
         positions,
         starting,
         completed,
-        replace: active && (direct || starting || pause_changed),
+        replace: (active && (direct || pause_changed)) || starting,
         store: active && (completed || (direct && positions.reported.is_some())),
     }
 }

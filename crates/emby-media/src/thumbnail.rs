@@ -145,9 +145,95 @@ pub(crate) fn configure_vulkan(command: &mut tokio::process::Command, enabled: b
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterAttempt {
+    Succeeded,
+    FallbackToNextFilter,
+    StopWithoutFallback,
+}
+
+const PERMANENT_MEDIA_INPUT_ERRORS: &[&str] = &[
+    "no such file or directory",
+    "permission denied",
+    "operation not permitted",
+    "is a directory",
+    "invalid data found when processing input",
+    "moov atom not found",
+    "end of file",
+    "server returned 4",
+    "server returned 5",
+    "http error 4",
+    "http error 5",
+    "connection refused",
+    "connection reset",
+    "connection timed out",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "protocol not on whitelist",
+    "protocol not found",
+    "input/output error",
+    "no space left on device",
+    "read-only file system",
+];
+
+const RETRYABLE_HDR_FILTER_ERRORS: &[&str] = &[
+    "libplacebo",
+    "vulkan",
+    "zscale",
+    "tonemap",
+    "no such filter",
+    "failed to configure",
+    "cannot create",
+    "function not implemented",
+    "unsupported",
+    "hwdevice",
+    "init_hw_device",
+    "device creation failed",
+    "failed to set value",
+    "impossible to convert between the formats",
+    "error reinitializing filters",
+    "filtergraph",
+    "vk_",
+    "colorspace",
+    "color transfer",
+    "color primaries",
+    "color matrix",
+    "code 3074",
+];
+
+pub(crate) fn is_permanent_media_input_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    PERMANENT_MEDIA_INPUT_ERRORS
+        .iter()
+        .any(|needle| text.contains(needle))
+}
+
+/// Explicit allowlist of HDR filter/device initialization errors eligible for
+/// fallback (`vulkan/libplacebo` -> `zscale` -> plain `scale`). Fails closed on
+/// empty stderr or any permanent input/permission/HTTP/corrupt-media error so
+/// non-filter failures propagate immediately without retrying or tripping
+/// Vulkan cooldown.
+pub(crate) fn is_retryable_hdr_filter_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if PERMANENT_MEDIA_INPUT_ERRORS
+        .iter()
+        .any(|needle| trimmed.contains(needle))
+    {
+        return false;
+    }
+    RETRYABLE_HDR_FILTER_ERRORS
+        .iter()
+        .any(|needle| trimmed.contains(needle))
+}
+
 /// A failed Vulkan attempt only triggers cooldown if a fallback actually succeeds.
-/// Errors (such as timeouts, cancellation, or spawn failures) propagate
-/// immediately without retrying fallback filters or tripping Vulkan cooldown.
+/// Errors (such as timeouts, cancellation, spawn failures, or non-allowlisted
+/// permanent FFmpeg errors) propagate immediately without retrying fallback
+/// filters or tripping Vulkan cooldown.
 pub(crate) async fn extract<F, Fut>(
     hdr: bool,
     width: i32,
@@ -157,15 +243,27 @@ pub(crate) async fn extract<F, Fut>(
 ) -> crate::error::MediaResult<bool>
 where
     F: FnMut(String, bool, bool) -> Fut,
-    Fut: std::future::Future<Output = crate::error::MediaResult<bool>>,
+    Fut: std::future::Future<Output = crate::error::MediaResult<FilterAttempt>>,
 {
     let vulkan = hdr && can_attempt_vulkan_tonemap().await;
-    if vulkan && attempt(vulkan_libplacebo_tonemap_filter(width, prefix), true, false).await? {
-        return Ok(true);
+    if vulkan {
+        match attempt(vulkan_libplacebo_tonemap_filter(width, prefix), true, false).await? {
+            FilterAttempt::Succeeded => return Ok(true),
+            FilterAttempt::StopWithoutFallback => return Ok(false),
+            FilterAttempt::FallbackToNextFilter => {}
+        }
     }
-    let tonemapped =
-        hdr && attempt(software_zscale_tonemap_filter(width, prefix), false, false).await?;
-    let success = tonemapped || attempt(plain, false, true).await?;
+    let success = if hdr {
+        match attempt(software_zscale_tonemap_filter(width, prefix), false, false).await? {
+            FilterAttempt::Succeeded => true,
+            FilterAttempt::StopWithoutFallback => false,
+            FilterAttempt::FallbackToNextFilter => {
+                matches!(attempt(plain, false, true).await?, FilterAttempt::Succeeded)
+            }
+        }
+    } else {
+        matches!(attempt(plain, false, true).await?, FilterAttempt::Succeeded)
+    };
     if vulkan && success {
         mark_vulkan_tonemap_disabled();
     }
@@ -352,6 +450,62 @@ mod tests {
             attempts, 1,
             "timeout must abort immediately instead of retrying fallback filters"
         );
+    }
+
+    #[tokio::test]
+    async fn extract_stops_without_fallback_when_attempt_requests_stop() {
+        let mut attempts = 0usize;
+        let result = extract(
+            true,
+            320,
+            None,
+            "scale=320:-1".into(),
+            |_filter, _vulkan, _last| {
+                attempts += 1;
+                async { Ok(FilterAttempt::StopWithoutFallback) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!result);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn retryable_hdr_filter_error_allowlists_filter_failures_and_rejects_permanent_errors() {
+        for retryable in [
+            b"Device creation failed: -12\nFailed to set value 'vulkan=vk' for option 'init_hw_device'".as_slice(),
+            b"No such filter: 'libplacebo'".as_slice(),
+            b"[Parsed_zscale_0] code 3074: no path between colorspaces".as_slice(),
+            b"Error reinitializing filters! Function not implemented".as_slice(),
+            b"Failed to configure input pad on Parsed_tonemap_3".as_slice(),
+            b"Impossible to convert between the formats supported by the filter 'graph 0 input'".as_slice(),
+        ] {
+            assert!(
+                is_retryable_hdr_filter_error(retryable),
+                "expected HDR filter error to be retryable: {}",
+                String::from_utf8_lossy(retryable)
+            );
+        }
+
+        for permanent in [
+            b"".as_slice(),
+            b"   \n".as_slice(),
+            b"/media/vulkan_hdr.mkv: No such file or directory".as_slice(),
+            b"/media/libplacebo.mkv: Permission denied".as_slice(),
+            b"[https @ 0x1] HTTP error 403 Forbidden".as_slice(),
+            b"Server returned 404 Not Found".as_slice(),
+            b"Invalid data found when processing input".as_slice(),
+            b"moov atom not found".as_slice(),
+            b"Protocol 'file' not on whitelist 'http,https,tcp,tls,crypto'!".as_slice(),
+            b"Cannot allocate memory".as_slice(),
+        ] {
+            assert!(
+                !is_retryable_hdr_filter_error(permanent),
+                "expected permanent/unknown error NOT to retry HDR fallback: {}",
+                String::from_utf8_lossy(permanent)
+            );
+        }
     }
 
     #[test]

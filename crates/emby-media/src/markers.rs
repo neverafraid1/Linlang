@@ -138,16 +138,50 @@ pub struct LinlangMediaRunner {
     pub cancel_rx: watch::Receiver<bool>,
 }
 
-fn ffmpeg_args_have_remote_input(args: &[String]) -> bool {
-    args.windows(2)
-        .any(|pair| pair[0] == "-i" && crate::strm::is_remote_target(&pair[1]))
+fn ffmpeg_input_whitelist(args: &[String]) -> Result<(bool, &'static str), String> {
+    let mut found_input = false;
+    let mut saw_local = false;
+    let mut remote_whitelist: Option<&'static str> = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg != "-i" {
+            continue;
+        }
+        let Some(input) = iter.next() else {
+            return Err("ffmpeg -i argument is missing an input target".into());
+        };
+        found_input = true;
+        if crate::strm::is_remote_target(input) {
+            let protocol = crate::strm::validate_remote_media_input(input)?;
+            let whitelist = crate::strm::remote_protocol_whitelist(protocol);
+            if let Some(prev) = remote_whitelist
+                && prev != whitelist
+            {
+                return Err("ffmpeg invocation mixes incompatible remote protocols".into());
+            }
+            remote_whitelist = Some(whitelist);
+        } else {
+            saw_local = true;
+        }
+    }
+
+    if !found_input {
+        return Err("ffmpeg invocation is missing an -i input".into());
+    }
+    match (saw_local, remote_whitelist) {
+        (true, Some(_)) => Err("ffmpeg invocation mixes local and remote inputs".into()),
+        (true, None) => Ok((false, "file,pipe")),
+        (false, Some(whitelist)) => Ok((true, whitelist)),
+        (false, None) => Err("ffmpeg invocation has no valid input".into()),
+    }
 }
 
 #[async_trait]
 impl MediaRunner for LinlangMediaRunner {
     async fn ffmpeg(&self, args: &[String]) -> std::result::Result<CmdOutput, String> {
         let mut cancel_rx = self.cancel_rx.clone();
-        let is_remote = ffmpeg_args_have_remote_input(args);
+        let (is_remote, protocol_whitelist) = ffmpeg_input_whitelist(args)?;
         let _permits = crate::analysis::acquire(
             &self.analysis_gate,
             &self.io_semaphore,
@@ -167,7 +201,8 @@ impl MediaRunner for LinlangMediaRunner {
             .arg("-threads")
             .arg("1")
             .arg("-filter_threads")
-            .arg("1");
+            .arg("1")
+            .args(["-protocol_whitelist", protocol_whitelist]);
         if is_remote {
             command.args(["-rw_timeout", "30000000"]);
         }
@@ -336,11 +371,40 @@ fn required_arg<'a>(args: &'a [String], flag: &str) -> std::result::Result<&'a s
 
 #[cfg(test)]
 mod tests {
-    use super::{fingerprint_pcm, ms_to_ticks};
+    use super::{ffmpeg_input_whitelist, fingerprint_pcm, ms_to_ticks};
 
     #[test]
     fn marker_ticks_use_emby_timebase() {
         assert_eq!(ms_to_ticks(12_345), 123_450_000);
+    }
+
+    #[test]
+    fn ffmpeg_input_whitelist_enforces_safe_protocols() {
+        assert_eq!(
+            ffmpeg_input_whitelist(&["-i".into(), "/media/show/s01e01.mkv".into()]),
+            Ok((false, "file,pipe"))
+        );
+        assert_eq!(
+            ffmpeg_input_whitelist(&[
+                "-ss".into(),
+                "0".into(),
+                "-i".into(),
+                "https://cdn.example.com/s01e01.mkv".into(),
+            ]),
+            Ok((true, "http,https,tcp,tls,crypto"))
+        );
+        for blocked in [
+            "file:///etc/passwd",
+            "subfile://etc/passwd",
+            "concat:///etc/passwd",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://user:pass@cdn.example.com/s01e01.mkv",
+        ] {
+            assert!(
+                ffmpeg_input_whitelist(&["-i".into(), blocked.into()]).is_err(),
+                "expected blocked input to fail: {blocked}"
+            );
+        }
     }
 
     #[test]

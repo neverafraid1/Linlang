@@ -1,11 +1,14 @@
 //! BrandingService + WebAppService + OpenApiService + NotificationsService + misc route handlers.
 
+use std::net::SocketAddr;
+
+use crate::access::browse_for_request;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::AuthenticatedUser;
 use axum::{
     Json, Router,
-    extract::{Extension, Query, State},
-    http::{StatusCode, header},
+    extract::{ConnectInfo, Extension, Query, State},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -163,7 +166,10 @@ async fn find_trailers(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<TrailersQuery>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
+    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(taxonomy::find_trailers(state, auth, q).await?))
 }
 async fn list_countries(Extension(_auth): Extension<AuthenticatedUser>) -> Response {

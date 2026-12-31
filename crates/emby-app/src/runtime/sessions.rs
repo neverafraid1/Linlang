@@ -353,7 +353,9 @@ impl CacheInvalidation {
         self.session_cache.clear_local();
         self.authorization.invalidate_all();
         self.media_cache.clear_local();
-        self.runtime_config.write().await.client_network = None;
+        let mut rt = self.runtime_config.write().await;
+        rt.client_network = None;
+        rt.remote_client_bitrate_limit = None;
     }
 }
 

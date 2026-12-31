@@ -131,7 +131,7 @@ async fn visible_source(
     user_id: Uuid,
     uid: i64,
 ) -> AppResult<(UserAccessContext, emby_db::models::MediaItemRow)> {
-    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
+    let access = state.load_access(user_id).await?;
     let source_fields = emby_db::repo::items::MediaItemFields {
         images: false,
         tags: access.tag_visibility_policy.is_some(),

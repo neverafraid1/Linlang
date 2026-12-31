@@ -391,20 +391,9 @@ async fn serve_transcoded_stream(
         Ok(item) => item,
         Err(response) => return response,
     };
-    let path = match row.play_path().map(str::to_owned) {
-        Some(p) => p,
-        None => return (StatusCode::NOT_FOUND, "Item has no file path").into_response(),
-    };
-    if let Err(error) = validate_transcode_source_path(&row, &path) {
-        return ApiError::from(error).into_response();
-    }
-    let path = if row.remote() {
-        path
-    } else {
-        match state.delivery.authorize_local_media_path(&row, &path).await {
-            Ok(verified) => verified.to_string_lossy().into_owned(),
-            Err(error) => return ApiError::from(error).into_response(),
-        }
+    let (logical_path, execution_path) = match resolve_transcode_paths(state, &row).await {
+        Ok(paths) => paths,
+        Err(response) => return response,
     };
     let remote_cap = match resolve_streaming_remote_bitrate_cap(
         state,
@@ -417,12 +406,12 @@ async fn serve_transcoded_stream(
         Ok(cap) => cap,
         Err(error) => return error.into_response(),
     };
-    clamp_query_bitrates(&mut q, remote_cap);
 
-    let params = match build_transcode_params(
+    let mut params = match build_transcode_params(
         state,
         &row,
-        path,
+        logical_path,
+        execution_path,
         &q,
         video_codec,
         audio_codec,
@@ -441,7 +430,15 @@ async fn serve_transcoded_stream(
     {
         return response;
     }
-    if exceeds_remote_copy_bitrate(&row, &plan, remote_cap) {
+    if apply_remote_bitrate_budget(
+        &mut params,
+        &row,
+        &q,
+        PlaybackOutput::Progressive,
+        remote_cap,
+    )
+    .is_err()
+    {
         return remote_bitrate_forbidden_response();
     }
 
@@ -450,7 +447,7 @@ async fn serve_transcoded_stream(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let device = effective_stream_device_id(auth, q.device_id.as_deref());
+    let device = effective_stream_device_id(auth);
     if method == Method::HEAD {
         if let Some(id) = session
             && let Err(error) = state.execution.check_owner(id, auth.user_id, device)

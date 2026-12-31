@@ -99,6 +99,8 @@ pub struct UserAccessContext {
     pub is_admin: bool,
     pub can_download: bool,
     pub stream_limited: bool,
+    pub remote_client_bitrate_limit: u64,
+    pub effective_remote_bitrate_cap: Option<u64>,
     pub visible_library_ids: Vec<i64>,
     pub parental_rating_limit: Option<i32>,
     pub tag_visibility_policy: Option<TagVisibilityPolicy>,
@@ -112,6 +114,8 @@ impl UserAccessContext {
                 is_admin: false,
                 can_download: true,
                 stream_limited: false,
+                remote_client_bitrate_limit: 0,
+                effective_remote_bitrate_cap: None,
                 visible_library_ids: snapshot.visible_library_ids.to_vec(),
                 parental_rating_limit: None,
                 tag_visibility_policy: None,
@@ -123,12 +127,19 @@ impl UserAccessContext {
             is_admin: policy.is_administrator,
             can_download: policy.allows("EnableContentDownloading"),
             stream_limited: policy.simultaneous_stream_limit > 0,
+            remote_client_bitrate_limit: policy.remote_client_bitrate_limit,
+            effective_remote_bitrate_cap: None,
             visible_library_ids: snapshot.visible_library_ids.to_vec(),
             parental_rating_limit: policy.effective_parental_rating_limit(),
             tag_visibility_policy: policy.effective_tag_visibility(),
             block_unrated: policy.effective_block_unrated(),
         };
         (ctx, MediaPermissions(Some(Arc::clone(policy))))
+    }
+
+    pub fn with_remote_bitrate_cap(mut self, cap: Option<u64>) -> Self {
+        self.effective_remote_bitrate_cap = cap.filter(|&limit| limit > 0);
+        self
     }
 
     pub async fn load(service: AccessService<'_>, user_id: Uuid) -> DbResult<Self> {
@@ -777,6 +788,8 @@ mod tests {
             is_admin: false,
             can_download: true,
             stream_limited: false,
+            remote_client_bitrate_limit: 0,
+            effective_remote_bitrate_cap: None,
             visible_library_ids: vec![10, 20],
             parental_rating_limit: Some(7), // PG-13
             tag_visibility_policy: Some(TagVisibilityPolicy {

@@ -352,3 +352,26 @@ async fn read_subtitle_payload_converts_ass_to_webvtt() {
     assert!(text.contains("00:00:01.000 --> 00:00:03.500"));
     assert!(text.contains("Hello\nWorld"));
 }
+
+#[test]
+fn remote_subtitle_download_requires_both_downloading_and_management_policies() {
+    // EnableSubtitleManagement=true + EnableSubtitleDownloading=false MUST be 403 Forbidden.
+    assert!(matches!(
+        evaluate_remote_subtitle_download_policy(false, Some("alice"), None),
+        Err(ApiError::Forbidden(msg)) if msg.contains("SubtitleDownloading")
+    ));
+    // EnableSubtitleDownloading=true + EnableSubtitleManagement=false MUST be 403 Forbidden for non-admins.
+    assert!(matches!(
+        evaluate_remote_subtitle_download_policy(false, None, Some("alice")),
+        Err(ApiError::Forbidden(msg)) if msg.contains("SubtitleManagement")
+    ));
+    // Non-admin with BOTH policies enabled is allowed.
+    assert!(evaluate_remote_subtitle_download_policy(false, None, None).is_ok());
+    // Admin bypasses management check when downloading is allowed,
+    // but an explicitly denied downloading flag still denies.
+    assert!(evaluate_remote_subtitle_download_policy(true, None, Some("admin")).is_ok());
+    assert!(matches!(
+        evaluate_remote_subtitle_download_policy(true, Some("admin"), None),
+        Err(ApiError::Forbidden(msg)) if msg.contains("SubtitleDownloading")
+    ));
+}

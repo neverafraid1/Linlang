@@ -61,6 +61,7 @@ impl ServiceFactory {
                 data_dir: self.config.data_dir.clone(),
                 gate: self.budget.background_probe_gate.clone(),
                 probe_semaphore: self.budget.probe_semaphore.clone(),
+                cloud: self.indexing.cloud.clone(),
             }),
             hooks: Arc::new(Hooks {
                 runtime: self.runtime_config.clone(),

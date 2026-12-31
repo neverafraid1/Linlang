@@ -3,7 +3,11 @@ use super::*;
 const PROGRESSIVE_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(12);
 
 enum FirstChunkFailure {
-    ProcessFailed(String),
+    ProcessFailed {
+        reason: String,
+        hardware_fallback_eligible: bool,
+    },
+    IoError(String),
     EmptyOutput,
     Cancelled,
     TimedOut,
@@ -12,7 +16,9 @@ enum FirstChunkFailure {
 impl FirstChunkFailure {
     fn into_media_error(self) -> MediaError {
         match self {
-            Self::ProcessFailed(reason) => MediaError::TranscodeError(reason),
+            Self::ProcessFailed { reason, .. } | Self::IoError(reason) => {
+                MediaError::TranscodeError(reason)
+            }
             Self::EmptyOutput => {
                 MediaError::TranscodeError("FFmpeg exited without producing stream output".into())
             }
@@ -26,6 +32,13 @@ impl FirstChunkFailure {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProgressiveFallbackMode {
+    None,
+    ReserveHwFallback,
+    ConsumeHwFallback(Uuid),
+}
+
 async fn await_first_non_empty_chunk(
     stream: &mut DirectTranscodeStream,
     timeout: Duration,
@@ -34,17 +47,24 @@ async fn await_first_non_empty_chunk(
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
+        match tokio::time::timeout_at(deadline, stream.inner.next()).await {
             Err(_) => return Err(FirstChunkFailure::TimedOut),
             Ok(Some(Ok(bytes))) if bytes.is_empty() => continue,
             Ok(Some(Ok(bytes))) => {
                 stream.first = Some(Ok(bytes));
                 return Ok(());
             }
-            Ok(Some(Err(err))) => return Err(FirstChunkFailure::ProcessFailed(err.to_string())),
+            Ok(Some(Err(err))) => return Err(FirstChunkFailure::IoError(err.to_string())),
             Ok(None) => {
-                return Err(match stream.outcome_rx.borrow().clone() {
-                    ProcessOutcome::Failed(reason) => FirstChunkFailure::ProcessFailed(reason),
+                let outcome = stream.wait_for_outcome(Duration::from_secs(2)).await;
+                return Err(match outcome {
+                    ProcessOutcome::Failed {
+                        reason,
+                        hardware_fallback_eligible,
+                    } => FirstChunkFailure::ProcessFailed {
+                        reason,
+                        hardware_fallback_eligible,
+                    },
                     ProcessOutcome::Cancelled => FirstChunkFailure::Cancelled,
                     ProcessOutcome::Succeeded | ProcessOutcome::Running => {
                         FirstChunkFailure::EmptyOutput
@@ -66,9 +86,16 @@ impl TranscodeManager {
         item_id: String,
         user_id: Option<Uuid>,
     ) -> MediaResult<DirectTranscodeStream> {
-        self.start_stream_tracked(params, session_id, device_id, item_id, user_id, None)
-            .await
-            .map(|(stream, _)| stream)
+        self.start_stream_tracked(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            ProgressiveFallbackMode::None,
+        )
+        .await
+        .map(|(stream, _, _)| stream)
     }
 
     async fn start_stream_tracked(
@@ -78,8 +105,12 @@ impl TranscodeManager {
         device_id: String,
         item_id: String,
         user_id: Option<Uuid>,
-        expected_hw_generation: Option<Uuid>,
-    ) -> MediaResult<(DirectTranscodeStream, Uuid)> {
+        fallback_mode: ProgressiveFallbackMode,
+    ) -> MediaResult<(
+        DirectTranscodeStream,
+        Uuid,
+        Option<ProgressiveFallbackGuard<'_>>,
+    )> {
         let _launch = self.try_begin_launch()?;
         let session_lock = self.session_locks.lock_for(session_id.clone());
         let _gate = session_lock.lock().await;
@@ -88,20 +119,28 @@ impl TranscodeManager {
                 "Server is shutting down; new transcodes are not accepted".into(),
             ));
         }
-        if let Some(prev_generation) = expected_hw_generation
-            && self.progressive_fallback_superseded(&session_id, prev_generation)
-        {
-            return Err(MediaError::TranscodeError(
-                "Hardware transcode fallback superseded by a newer request".into(),
-            ));
-        }
+        let preserve_fallback = match fallback_mode {
+            ProgressiveFallbackMode::ConsumeHwFallback(prev_generation) => {
+                if !self.progressive_fallback_reserved(&session_id, prev_generation)
+                    || self.progressive_fallback_superseded(&session_id, prev_generation)
+                {
+                    return Err(MediaError::TranscodeError(
+                        "Hardware transcode fallback cancelled or superseded".into(),
+                    ));
+                }
+                Some(prev_generation)
+            }
+            ProgressiveFallbackMode::None | ProgressiveFallbackMode::ReserveHwFallback => None,
+        };
         let caller_uid = user_id.unwrap_or_else(Uuid::nil);
         if self.session_owned_by_other_caller(&session_id, caller_uid, &device_id) {
             return Err(MediaError::Forbidden(
                 "PlaySessionId belongs to another active session".into(),
             ));
         }
-        let permit = self.begin_generation(&session_id, &device_id).await?;
+        let permit = self
+            .begin_generation(&session_id, &device_id, preserve_fallback)
+            .await?;
         let (args, plan) = build_stream_output_args(&params);
         debug!("FFmpeg stream args: {:?}", redacted_ffmpeg_args(&args));
 
@@ -130,6 +169,35 @@ impl TranscodeManager {
                 "Server is shutting down; transcode cancelled".into(),
             ));
         }
+        if let ProgressiveFallbackMode::ConsumeHwFallback(prev_generation) = fallback_mode
+            && self
+                .progressive_fallbacks
+                .remove_if(&session_id, |_, r| r.generation == prev_generation)
+                .is_none()
+        {
+            drop(registration);
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+            return Err(MediaError::TranscodeError(
+                "Hardware transcode fallback cancelled or superseded".into(),
+            ));
+        }
+        let fallback_guard = matches!(fallback_mode, ProgressiveFallbackMode::ReserveHwFallback)
+            .then(|| {
+                self.progressive_fallbacks.insert(
+                    session_id.clone(),
+                    ProgressiveFallbackReservation {
+                        generation,
+                        user_id,
+                        device_id: device_id.clone(),
+                    },
+                );
+                ProgressiveFallbackGuard {
+                    manager: self,
+                    session_id: session_id.clone(),
+                    generation,
+                }
+            });
         let (cancel_tx, outcome_rx) = self.track_child(
             child,
             stderr,
@@ -159,7 +227,14 @@ impl TranscodeManager {
                 state: DirectStreamState::Streaming,
             },
             generation,
+            fallback_guard,
         ))
+    }
+
+    fn progressive_fallback_reserved(&self, session_id: &str, prev_generation: Uuid) -> bool {
+        self.progressive_fallbacks
+            .get(session_id)
+            .is_some_and(|r| r.generation == prev_generation)
     }
 
     fn progressive_fallback_superseded(&self, session_id: &str, prev_generation: Uuid) -> bool {
@@ -175,8 +250,8 @@ impl TranscodeManager {
     /// Await the first non-empty output chunk before committing HTTP `200 OK`
     /// across all progressive paths (software, remux, hardware, and software
     /// fallback). Retries once in software only when hardware acceleration
-    /// fails unexpectedly before the first byte and no newer request has
-    /// superseded the session.
+    /// fails with an allowlisted hardware error before the first byte and the
+    /// session's fallback reservation was neither stopped nor superseded.
     pub async fn start_progressive(
         &self,
         params: TranscodeParams,
@@ -186,21 +261,77 @@ impl TranscodeManager {
         user_id: Option<Uuid>,
         allow_hw_fallback: bool,
     ) -> MediaResult<DirectTranscodeStream> {
+        self.start_progressive_inner(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            allow_hw_fallback,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_progressive_with_fallback_hook(
+        &self,
+        params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: Option<Uuid>,
+        allow_hw_fallback: bool,
+        before_fallback: Arc<Notify>,
+        resume_fallback: Arc<Notify>,
+    ) -> MediaResult<DirectTranscodeStream> {
+        self.start_progressive_inner(
+            params,
+            session_id,
+            device_id,
+            item_id,
+            user_id,
+            allow_hw_fallback,
+            Some((before_fallback, resume_fallback)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_progressive_inner(
+        &self,
+        params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: Option<Uuid>,
+        allow_hw_fallback: bool,
+        fallback_hook: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> MediaResult<DirectTranscodeStream> {
         let can_retry_hw = allow_hw_fallback && params.hw_accel.is_some();
-        let (mut stream, generation) = self
+        let initial_mode = if can_retry_hw {
+            ProgressiveFallbackMode::ReserveHwFallback
+        } else {
+            ProgressiveFallbackMode::None
+        };
+        let (mut stream, generation, _fallback_guard) = self
             .start_stream_tracked(
                 params.clone(),
                 session_id.clone(),
                 device_id.clone(),
                 item_id.clone(),
                 user_id,
-                None,
+                initial_mode,
             )
             .await?;
 
         match await_first_non_empty_chunk(&mut stream, PROGRESSIVE_FIRST_CHUNK_TIMEOUT).await {
             Ok(()) => Ok(stream),
-            Err(FirstChunkFailure::ProcessFailed(reason)) if can_retry_hw => {
+            Err(FirstChunkFailure::ProcessFailed {
+                reason,
+                hardware_fallback_eligible: true,
+            }) if can_retry_hw => {
                 warn!(
                     %session_id,
                     %item_id,
@@ -209,17 +340,24 @@ impl TranscodeManager {
                     "Hardware transcode failed before first byte, retrying in software"
                 );
                 drop(stream);
+                if let Some((before_fallback, resume_fallback)) = fallback_hook {
+                    let resumed = resume_fallback.notified();
+                    tokio::pin!(resumed);
+                    resumed.as_mut().enable();
+                    before_fallback.notify_one();
+                    resumed.await;
+                }
                 let mut software = params;
                 software.hw_accel = None;
                 software.hw_gpu_scale = None;
-                let (mut sw_stream, _) = self
+                let (mut sw_stream, _, _) = self
                     .start_stream_tracked(
                         software,
                         session_id,
                         device_id,
                         item_id,
                         user_id,
-                        Some(generation),
+                        ProgressiveFallbackMode::ConsumeHwFallback(generation),
                     )
                     .await?;
                 await_first_non_empty_chunk(&mut sw_stream, PROGRESSIVE_FIRST_CHUNK_TIMEOUT)

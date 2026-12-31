@@ -224,7 +224,10 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
             None,
             "h264",
             "aac",
-            query.max_streaming_bitrate,
+            query
+                .max_streaming_bitrate
+                .and_then(|v| u64::try_from(v).ok()),
+            None,
         )
     };
     let url = url_for(&source);
@@ -252,6 +255,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         "h264",
         "aac",
         None,
+        None,
     );
     assert!(!disabled_sub_url.contains("SubtitleStreamIndex="));
 
@@ -271,6 +275,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         "h264",
         "aac",
         None,
+        None,
     );
     assert!(!clamped_start_url.contains("StartTimeTicks="));
 
@@ -289,6 +294,7 @@ fn transcoding_url_maps_only_audio_tracks_of_the_selected_source() {
         None,
         "h264",
         "aac",
+        None,
         None,
     );
     assert!(valid_start_url.contains("StartTimeTicks=50000000"));
@@ -477,4 +483,206 @@ fn device_profile_selects_direct_play_audio_only_transcode_or_full_transcode() {
         effective_max_bitrate(Some(2_000_000), true, 4_000_000, 3_000_000),
         Some(2_000_000)
     );
+}
+
+#[test]
+fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budgets() {
+    let browser_profile = PlaybackDeviceProfileInfo {
+        max_streaming_bitrate: None,
+        direct_play_profiles: vec![DirectPlayProfile {
+            media_type: Some("Video".into()),
+            containers: vec!["mp4".into(), "webm".into()],
+            video_codecs: vec!["h264".into()],
+            audio_codecs: vec!["aac".into(), "opus".into()],
+        }],
+    };
+    let make_source = |container: &str,
+                       vcodec: &str,
+                       acodec: &str,
+                       total_br: Option<i32>,
+                       video_br: Option<i32>,
+                       audio_br: Option<i32>,
+                       size: Option<i64>,
+                       ticks: Option<i64>| {
+        MediaSourceInfo {
+            container: Some(container.into()),
+            bitrate: total_br,
+            size,
+            run_time_ticks: ticks,
+            supports_direct_play: true,
+            supports_direct_stream: true,
+            supports_transcoding: true,
+            media_streams: vec![
+                MediaStream {
+                    stream_type: Some(MediaStreamType::Video),
+                    index: 0,
+                    codec: Some(vcodec.into()),
+                    bit_rate: video_br,
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: Some(MediaStreamType::Audio),
+                    index: 1,
+                    codec: Some(acodec.into()),
+                    bit_rate: audio_br,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    };
+    let selected = emby_playback::track_selection::SelectedTracks {
+        audio_index: Some(1),
+        subtitle_index: None,
+    };
+    let query = PlaybackInfoQuery {
+        device_profile: Some(browser_profile),
+        ..Default::default()
+    };
+
+    // I9(a): HEVC + AAC with audio transcoding DISABLED must keep AudioCodec=copy
+    // instead of forcing AAC re-encode or rejecting with NoCompatibleStream.
+    let no_audio_tx_ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "10",
+        play_session_id: "ps",
+        device_id: "browser",
+        token: "tok",
+        query: &query,
+        enable_subtitle_extraction: false,
+        allow_direct_play: true,
+        allow_direct_stream: true,
+        allow_transcoding: true,
+        video_transcoding_allowed: true,
+        audio_transcoding_allowed: false,
+        remuxing_allowed: true,
+        effective_max_bitrate: None,
+    };
+    let mut hevc_aac = make_source(
+        "mkv",
+        "hevc",
+        "aac",
+        Some(8_000_000),
+        Some(7_600_000),
+        Some(192_000),
+        None,
+        None,
+    );
+    configure_media_source_for_playback(&mut hevc_aac, &no_audio_tx_ctx, false, selected);
+    assert!(hevc_aac.supports_transcoding);
+    let url = hevc_aac.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=h264"), "{url}");
+    assert!(url.contains("AudioCodec=copy"), "{url}");
+
+    // I9(b): HEVC + Opus cannot copy Opus into HLS MPEG-TS -> denied when audio
+    // transcoding is disabled, encodes to AAC when audio transcoding is enabled.
+    let mut hevc_opus = make_source(
+        "mkv",
+        "hevc",
+        "opus",
+        Some(8_000_000),
+        Some(7_600_000),
+        Some(192_000),
+        None,
+        None,
+    );
+    configure_media_source_for_playback(&mut hevc_opus, &no_audio_tx_ctx, false, selected);
+    assert!(!hevc_opus.supports_transcoding);
+
+    let full_tx_ctx = PlaybackSourceConfigContext {
+        audio_transcoding_allowed: true,
+        ..no_audio_tx_ctx
+    };
+    let mut hevc_opus_ok = make_source(
+        "mkv",
+        "hevc",
+        "opus",
+        Some(8_000_000),
+        Some(7_600_000),
+        Some(192_000),
+        None,
+        None,
+    );
+    configure_media_source_for_playback(&mut hevc_opus_ok, &full_tx_ctx, false, selected);
+    assert!(hevc_opus_ok.supports_transcoding);
+    let url = hevc_opus_ok.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=h264"), "{url}");
+    assert!(url.contains("AudioCodec=aac"), "{url}");
+
+    // I8(a): 5 Mbps total / 3.5 Mbps H.264 video + 1.5 Mbps DTS under 4 Mbps cap
+    // with video transcoding disabled -> copies 3.5M video and encodes 128k AAC.
+    let cap_no_vtx_ctx = PlaybackSourceConfigContext {
+        video_transcoding_allowed: false,
+        audio_transcoding_allowed: true,
+        effective_max_bitrate: Some(4_000_000),
+        ..no_audio_tx_ctx
+    };
+    let mut five_mbps = make_source(
+        "mkv",
+        "h264",
+        "dts",
+        Some(5_000_000),
+        Some(3_500_000),
+        Some(1_500_000),
+        None,
+        None,
+    );
+    configure_media_source_for_playback(&mut five_mbps, &cap_no_vtx_ctx, false, selected);
+    assert!(!five_mbps.supports_direct_play);
+    assert!(five_mbps.supports_transcoding);
+    let url = five_mbps.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=copy"), "{url}");
+    assert!(url.contains("AudioCodec=aac"), "{url}");
+    assert!(url.contains("AudioBitRate=128000"), "{url}");
+    assert!(!url.contains("VideoBitRate="), "{url}");
+
+    // I8(c): 4.5 Mbps copied audio under 4 Mbps cap cannot be copied -> encodes audio
+    // and deducts 128k AAC from 4M cap (VideoBitRate=3872000).
+    let cap_full_ctx = PlaybackSourceConfigContext {
+        effective_max_bitrate: Some(4_000_000),
+        ..full_tx_ctx
+    };
+    let mut huge_audio = make_source(
+        "mkv",
+        "h264",
+        "aac",
+        Some(20_000_000),
+        Some(15_500_000),
+        Some(4_500_000),
+        None,
+        None,
+    );
+    configure_media_source_for_playback(&mut huge_audio, &cap_full_ctx, false, selected);
+    assert!(huge_audio.supports_transcoding);
+    let url = huge_audio.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=h264"), "{url}");
+    assert!(url.contains("AudioCodec=aac"), "{url}");
+    assert!(url.contains("VideoBitRate=3872000"), "{url}");
+    assert!(url.contains("AudioBitRate=128000"), "{url}");
+
+    // C6.3a: 44 Mbps MKV missing video BitRate (audio-only 384 kbps tag) MUST fall
+    // through to size/duration estimate and MUST NOT direct-play under 4 Mbps cap.
+    let empty_query = PlaybackInfoQuery::default();
+    let cap_direct_ctx = PlaybackSourceConfigContext {
+        query: &empty_query,
+        video_transcoding_allowed: false,
+        audio_transcoding_allowed: false,
+        effective_max_bitrate: Some(4_000_000),
+        ..no_audio_tx_ctx
+    };
+    let mut mkv_missing_vbr = make_source(
+        "mkv",
+        "h264",
+        "ac3",
+        None,
+        None,
+        Some(384_000),
+        Some(5_500_000_000),
+        Some(1_000 * 10_000_000),
+    );
+    let plan =
+        configure_media_source_for_playback(&mut mkv_missing_vbr, &cap_direct_ctx, false, selected);
+    assert!(!mkv_missing_vbr.supports_direct_play);
+    assert!(!mkv_missing_vbr.supports_direct_stream);
+    assert!(!mkv_missing_vbr.supports_transcoding);
+    assert!(plan.blocked_by_rate_limit);
 }

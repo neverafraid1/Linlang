@@ -1,5 +1,18 @@
 use super::*;
 
+/// Result of draining active transcodes during server shutdown/restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ShutdownReport {
+    pub remaining_processes: usize,
+    pub remaining_launches: usize,
+}
+
+impl ShutdownReport {
+    pub fn is_clean(&self) -> bool {
+        self.remaining_processes == 0 && self.remaining_launches == 0
+    }
+}
+
 impl TranscodeManager {
     /// Cancel a transcode session by session ID.
     pub fn cancel(&self, session_id: &str) -> bool {
@@ -33,6 +46,16 @@ impl TranscodeManager {
             if matches(task.key(), task.user_id, &task.device_id) {
                 let targets = snapshot.entry(task.key().clone()).or_default();
                 targets.active_generation = Some(task.generation);
+            }
+        }
+        for reservation in self.progressive_fallbacks.iter() {
+            if matches(
+                reservation.key(),
+                reservation.user_id,
+                &reservation.device_id,
+            ) {
+                let targets = snapshot.entry(reservation.key().clone()).or_default();
+                targets.fallback_generation = Some(reservation.generation);
             }
         }
         for output in self.hls_outputs.iter() {
@@ -81,13 +104,26 @@ impl TranscodeManager {
         })
     }
 
-    pub(super) async fn wait_for_process_exit(outcome_rx: Option<watch::Receiver<ProcessOutcome>>) {
-        if let Some(mut rx) = outcome_rx {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                rx.wait_for(ProcessOutcome::is_finished),
-            )
-            .await;
+    pub(super) async fn wait_for_process_exit(
+        outcome_rx: Option<watch::Receiver<ProcessOutcome>>,
+    ) -> bool {
+        let Some(mut rx) = outcome_rx else {
+            return true;
+        };
+        if rx.borrow().is_finished() {
+            return true;
+        }
+        let waited = tokio::time::timeout(Duration::from_secs(3), async {
+            rx.wait_for(ProcessOutcome::is_finished).await.map(|_| ())
+        })
+        .await;
+        match waited {
+            Ok(Ok(())) => true,
+            Ok(Err(_)) => rx.borrow().is_finished(),
+            Err(_) => {
+                warn!("Timed out waiting for FFmpeg process to exit after cancellation");
+                rx.borrow().is_finished()
+            }
         }
     }
 
@@ -107,26 +143,54 @@ impl TranscodeManager {
         Some(output.output_dir)
     }
 
-    pub(super) async fn stop_locked(&self, session_id: &str, targets: StopTargets) {
-        Self::wait_for_process_exit(
+    fn is_process_generation_alive(&self, session_id: &str, generation: Uuid) -> bool {
+        self.process_controls
+            .get(session_id)
+            .is_some_and(|control| {
+                control.generation == generation && !control.outcome_rx.borrow().is_finished()
+            })
+    }
+
+    pub(super) async fn stop_locked(&self, session_id: &str, targets: StopTargets) -> bool {
+        if let Some(fallback_gen) = targets.fallback_generation {
+            self.progressive_fallbacks
+                .remove_if(session_id, |_, r| r.generation == fallback_gen);
+        }
+        let exited = Self::wait_for_process_exit(
             self.signal_matching_process(session_id, targets.active_generation),
         )
         .await;
         for target in targets.outputs {
+            let output_still_active = (!exited
+                && Some(target.generation) == targets.active_generation)
+                || self.is_process_generation_alive(session_id, target.generation);
+            if output_still_active {
+                self.hls_sessions.remove_if(session_id, |_, session| {
+                    session.storage_id == target.storage_id
+                });
+                warn!(
+                    %session_id,
+                    storage_id = %target.storage_id,
+                    "Retaining HLS directory while FFmpeg child is still exiting"
+                );
+                continue;
+            }
             if let Some(dir) = self.detach_matching_output(session_id, target) {
                 remove_hls_dir(&dir).await;
             }
         }
+        exited
     }
 
     /// Close new transcode admission, cancel every active FFmpeg child, drain
     /// any concurrent in-flight spawns racing with shutdown (preventing
-    /// orphaned children across `System/Restart` `exec()`), and clean up all
-    /// tracked HLS temp directories.
-    pub async fn shutdown_all(&self) {
+    /// orphaned children across `System/Restart` `exec()`), and clean up HLS
+    /// temp directories whose owning processes have confirmed exit.
+    pub async fn shutdown_all(&self) -> ShutdownReport {
         {
             let _reg = self.lock_registry();
             self.shutting_down.store(true, Ordering::Release);
+            self.progressive_fallbacks.clear();
         }
         self.cancel_and_wait_registered().await;
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
@@ -144,6 +208,14 @@ impl TranscodeManager {
         // Final sweep for any launch that published right before observing `shutting_down`.
         self.cancel_and_wait_registered().await;
         self.clear_all_hls_outputs().await;
+        ShutdownReport {
+            remaining_processes: self
+                .process_controls
+                .iter()
+                .filter(|entry| !entry.value().outcome_rx.borrow().is_finished())
+                .count(),
+            remaining_launches: self.in_flight_launches.load(Ordering::Acquire),
+        }
     }
 
     async fn cancel_and_wait_registered(&self) {
@@ -164,19 +236,35 @@ impl TranscodeManager {
 
     async fn clear_all_hls_outputs(&self) {
         self.hls_sessions.clear();
-        let dirs: Vec<(String, PathBuf)> = self
+        let outputs: Vec<(String, String, Uuid, PathBuf)> = self
             .hls_outputs
             .iter()
-            .map(|o| (o.key().clone(), o.output_dir.clone()))
+            .map(|o| {
+                (
+                    o.key().clone(),
+                    o.session_id.clone(),
+                    o.generation,
+                    o.output_dir.clone(),
+                )
+            })
             .collect();
-        for (storage_id, dir) in dirs {
+        for (storage_id, session_id, generation, dir) in outputs {
+            if self.is_process_generation_alive(&session_id, generation) {
+                warn!(
+                    %session_id,
+                    %storage_id,
+                    "Skipping HLS directory removal during shutdown because owning FFmpeg process is still alive"
+                );
+                continue;
+            }
             self.hls_outputs.remove(&storage_id);
             remove_hls_dir(&dir).await;
         }
     }
 
-    /// Returns `true` when `session_id` has an active transcode or tracked HLS
-    /// session/output owned by a different `(user_id, device_id)` caller.
+    /// Returns `true` when `session_id` has an active transcode, pending
+    /// progressive fallback reservation, or tracked HLS session/output owned
+    /// by a different `(user_id, device_id)` caller.
     pub fn session_owned_by_other_caller(
         &self,
         session_id: &str,
@@ -185,6 +273,16 @@ impl TranscodeManager {
     ) -> bool {
         if let Some(task) = self.active_tasks.get(session_id)
             && caller_mismatch(task.user_id, &task.device_id, user_id, device_id)
+        {
+            return true;
+        }
+        if let Some(reservation) = self.progressive_fallbacks.get(session_id)
+            && caller_mismatch(
+                reservation.user_id,
+                &reservation.device_id,
+                user_id,
+                device_id,
+            )
         {
             return true;
         }
@@ -206,7 +304,7 @@ impl TranscodeManager {
     }
 
     /// Cancel all active transcodes and remove tracked HLS sessions and output
-    /// directories for a device.
+    /// directories for a device once their owning processes confirm exit.
     pub fn cancel_by_device(&self, device_id: &str) {
         let snapshot = self.stop_snapshot(None, None, Some(device_id));
         if snapshot.is_empty() {
@@ -215,6 +313,10 @@ impl TranscodeManager {
         let mut cleanup_work: Vec<(Option<watch::Receiver<ProcessOutcome>>, Vec<PathBuf>)> =
             Vec::new();
         for (session_id, targets) in snapshot {
+            if let Some(fallback_gen) = targets.fallback_generation {
+                self.progressive_fallbacks
+                    .remove_if(&session_id, |_, r| r.generation == fallback_gen);
+            }
             let exit_rx = self.signal_matching_process(&session_id, targets.active_generation);
             let dirs_to_remove: Vec<_> = targets
                 .outputs
@@ -230,7 +332,18 @@ impl TranscodeManager {
         {
             handle.spawn(async move {
                 for (exit_rx, dirs) in cleanup_work {
-                    Self::wait_for_process_exit(exit_rx).await;
+                    if !Self::wait_for_process_exit(exit_rx.clone()).await {
+                        // Do not delete directories while the child is still live;
+                        // wait until it actually finishes before removing them.
+                        let Some(mut rx) = exit_rx else {
+                            continue;
+                        };
+                        if rx.wait_for(ProcessOutcome::is_finished).await.is_err()
+                            && !rx.borrow().is_finished()
+                        {
+                            continue;
+                        }
+                    }
                     for dir in dirs {
                         remove_hls_dir(&dir).await;
                     }

@@ -70,6 +70,15 @@ impl PlaybackCaller {
     pub(super) fn has_persisted_session(&self) -> bool {
         !(self.is_api_key && self.device_id == "unknown")
     }
+
+    /// Authoritative transcode ownership key matching `AuthenticatedUser::stream_owner_device_id`.
+    pub(super) fn stream_owner_device_id(&self) -> &str {
+        if self.is_api_key && self.device_id == "unknown" {
+            &self.session_id
+        } else {
+            &self.device_id
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,9 +93,30 @@ pub struct PlaybackReport {
     pub report: PlaybackProgressInfo,
     pub legacy: bool,
     pub client: PlaybackClient,
+    /// Monotonic ingress timestamp captured at HTTP route entry (before any
+    /// async client IP resolution or lock wait) for out-of-order rejection.
+    pub received_at: tokio::time::Instant,
+    /// Wall-clock timestamp strictly for persisted DB rows and event logs.
     pub occurred_at: DateTime<Utc>,
     pub playback_user: Option<Uuid>,
     pub inherit: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct PublishFlags {
+    pub(super) changed: bool,
+    pub(super) rebound_db: bool,
+}
+
+pub(super) fn is_stale_monotonic_report(
+    kind: PlaybackReportKind,
+    received_at: tokio::time::Instant,
+    session_last_received_at: Option<tokio::time::Instant>,
+) -> bool {
+    matches!(
+        kind,
+        PlaybackReportKind::Progress | PlaybackReportKind::Completion
+    ) && session_last_received_at.is_some_and(|last| received_at < last)
 }
 
 struct PendingCapabilities {
@@ -174,6 +204,10 @@ impl PlaybackService {
             }
             return Ok(());
         };
+        let session_last_received_at = target.session_last_received_at;
+        if is_stale_monotonic_report(kind, input.received_at, session_last_received_at) {
+            return Ok(());
+        }
         let user = bind_playback_user(&mut target, kind, input.playback_user, input.inherit)?;
         let fresh_start = target.binding == SessionBinding::Unbound;
         let starting = target.binding != SessionBinding::Fresh;
@@ -182,15 +216,11 @@ impl PlaybackService {
             || (kind == PlaybackReportKind::Stop && input.item_id.is_some());
         let (mut runtime, resolved) =
             resolve_runtime(&self, user, target, kind, &input.report, reauthorize).await?;
-        if matches!(
-            kind,
-            PlaybackReportKind::Progress | PlaybackReportKind::Completion
-        ) && runtime.clock.is_stale_observation(input.occurred_at)
-        {
-            return Ok(());
-        }
         if kind == PlaybackReportKind::Start {
             input.kind = plan::normalize_start(&runtime, &mut input.report, input.legacy);
+            if is_stale_monotonic_report(input.kind, input.received_at, session_last_received_at) {
+                return Ok(());
+            }
         }
         let action = self.plan(&auth, &input, &runtime, starting).await?;
         let activity = match (runtime.playback_user(), action) {
@@ -215,7 +245,8 @@ impl PlaybackService {
         // A time update only publishes in memory. Once a durable change can
         // begin, keep its session guard even if the HTTP future is cancelled.
         if !action.writes() && capabilities.is_none() && tracks.is_none() {
-            self.publish(&auth, input, runtime, action, false).await;
+            self.publish(&auth, input, runtime, action, PublishFlags::default())
+                .await;
             return Ok(());
         }
         let pending = PendingReport {
@@ -303,7 +334,22 @@ impl PlaybackService {
                 .invalidate_user_media_read_cache(user)
                 .await;
         }
-        self.publish(&auth, input, runtime, action, changed).await;
+        let rebound_db = written
+            && matches!(
+                action,
+                Action::Start { .. } | Action::Progress { replace: true, .. }
+            );
+        self.publish(
+            &auth,
+            input,
+            runtime,
+            action,
+            PublishFlags {
+                changed,
+                rebound_db,
+            },
+        )
+        .await;
         Ok(())
     }
 

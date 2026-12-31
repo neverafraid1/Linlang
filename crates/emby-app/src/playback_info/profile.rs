@@ -177,7 +177,6 @@ fn candidate_allowed(
     facts: &SourceTrackFacts,
     video_copy_ok: bool,
     audio_copy_ok: bool,
-    direct_available: bool,
     policy: SourcePlanPolicy,
 ) -> bool {
     if encode_video && (facts.is_audio_only || !policy.video_transcoding_allowed) {
@@ -192,7 +191,7 @@ fn candidate_allowed(
     if !encode_audio && facts.has_audio && !audio_copy_ok {
         return false;
     }
-    if !encode_video && !encode_audio && !direct_available && !policy.remuxing_allowed {
+    if !encode_video && !encode_audio && !policy.remuxing_allowed {
         return false;
     }
     true
@@ -251,7 +250,6 @@ fn resolve_transcode_choice(
             facts,
             video_copy_ok,
             audio_copy_ok,
-            direct_available,
             policy,
         ) {
             continue;

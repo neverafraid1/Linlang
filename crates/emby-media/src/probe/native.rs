@@ -448,6 +448,11 @@ pub(super) fn probe_sync_with_timeout(
             if let Some(title) = dict_get_str(metadata_ptr, c"title") {
                 ms.title = Some(title.to_string());
             }
+            if matches!(stream_type, TrackKind::Video | TrackKind::Audio) && ms.bit_rate.is_none() {
+                ms.bit_rate = dict_get_str(metadata_ptr, c"BPS")
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .and_then(positive_bitrate_i32);
+            }
         }
 
         streams.push(ms);

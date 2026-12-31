@@ -38,7 +38,8 @@ use emby_app::streaming::{
     StreamState, StreamTarget, StreamTiming, TranscodeParams, apply_remote_bitrate_budget,
     bitrate_kbps, build_transcode_params, plan_stream_query_bitrates, resolve_allowed_audio_codec,
     resolve_allowed_progressive_container, resolve_allowed_video_codec, source_bitrate_bps,
-    validate_and_normalize_stream_query, validate_transcode_source_path,
+    validate_and_normalize_stream_query, validate_source_stream_indices,
+    validate_transcode_source_path,
 };
 use emby_core::timing::HlsClock;
 

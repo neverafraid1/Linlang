@@ -686,3 +686,66 @@ fn playback_info_preserves_audio_copy_checks_hls_mpegts_and_unifies_bitrate_budg
     assert!(!mkv_missing_vbr.supports_transcoding);
     assert!(plan.blocked_by_rate_limit);
 }
+
+#[test]
+fn remux_disabled_never_advertises_copy_only_transcoding_url_even_when_direct_available() {
+    let query = PlaybackInfoQuery::default();
+    let ctx = PlaybackSourceConfigContext {
+        fallback_item_id: "10",
+        play_session_id: "ps",
+        device_id: "browser",
+        token: "tok",
+        query: &query,
+        enable_subtitle_extraction: false,
+        allow_direct_play: true,
+        allow_direct_stream: true,
+        allow_transcoding: true,
+        video_transcoding_allowed: true,
+        audio_transcoding_allowed: false,
+        remuxing_allowed: false,
+        effective_max_bitrate: None,
+    };
+    let selected = emby_playback::track_selection::SelectedTracks {
+        audio_index: Some(0),
+        subtitle_index: None,
+    };
+
+    // Audio-only source with direct playback available, video transcoding enabled,
+    // audio transcoding disabled, and remuxing disabled: must NOT advertise a
+    // `VideoCodec=copy&AudioCodec=copy` TranscodingUrl that HLS auth rejects with 403.
+    let mut audio_only = MediaSourceInfo {
+        container: Some("m4a".into()),
+        bitrate: Some(256_000),
+        supports_direct_play: true,
+        supports_direct_stream: true,
+        supports_transcoding: true,
+        media_streams: vec![MediaStream {
+            stream_type: Some(MediaStreamType::Audio),
+            index: 0,
+            codec: Some("aac".into()),
+            bit_rate: Some(256_000),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    configure_media_source_for_playback(&mut audio_only, &ctx, false, selected);
+    assert!(audio_only.supports_direct_play);
+    assert!(audio_only.supports_direct_stream);
+    assert!(!audio_only.supports_transcoding);
+    assert!(audio_only.transcoding_url.is_none());
+
+    // Enabling remuxing restores the copy-only fallback URL cleanly.
+    let remux_ctx = PlaybackSourceConfigContext {
+        remuxing_allowed: true,
+        ..ctx
+    };
+    let mut audio_only_remux = MediaSourceInfo {
+        supports_transcoding: true,
+        ..audio_only
+    };
+    configure_media_source_for_playback(&mut audio_only_remux, &remux_ctx, false, selected);
+    assert!(audio_only_remux.supports_transcoding);
+    let url = audio_only_remux.transcoding_url.as_deref().unwrap();
+    assert!(url.contains("VideoCodec=copy"), "{url}");
+    assert!(url.contains("AudioCodec=copy"), "{url}");
+}

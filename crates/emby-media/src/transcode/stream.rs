@@ -39,6 +39,12 @@ enum ProgressiveFallbackMode {
     ConsumeHwFallback(Uuid),
 }
 
+#[derive(Default)]
+struct ProgressiveHooks {
+    before_fallback: Option<(Arc<Notify>, Arc<Notify>)>,
+    before_sw_register: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
 async fn await_first_non_empty_chunk(
     stream: &mut DirectTranscodeStream,
     timeout: Duration,
@@ -105,7 +111,7 @@ impl TranscodeManager {
         params: TranscodeParams,
         target: StreamStartTarget,
     ) -> MediaResult<DirectTranscodeStream> {
-        self.start_stream_tracked(params, target, ProgressiveFallbackMode::None)
+        self.start_stream_tracked(params, target, ProgressiveFallbackMode::None, None)
             .await
             .map(|(stream, _, _)| stream)
     }
@@ -115,6 +121,7 @@ impl TranscodeManager {
         params: TranscodeParams,
         target: StreamStartTarget,
         fallback_mode: ProgressiveFallbackMode,
+        before_register: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> MediaResult<(
         DirectTranscodeStream,
         Uuid,
@@ -176,6 +183,13 @@ impl TranscodeManager {
         let stderr = child.stderr.take();
 
         let generation = Uuid::new_v4();
+        if let Some((entered, resume)) = before_register {
+            let resumed = resume.notified();
+            tokio::pin!(resumed);
+            resumed.as_mut().enable();
+            entered.notify_one();
+            resumed.await;
+        }
         let registration = self.lock_registry();
         if self.shutting_down.load(Ordering::Acquire) {
             drop(registration);
@@ -299,8 +313,13 @@ impl TranscodeManager {
         target: StreamStartTarget,
         allow_hw_fallback: bool,
     ) -> MediaResult<DirectTranscodeStream> {
-        self.start_progressive_inner(params, target, allow_hw_fallback, None)
-            .await
+        self.start_progressive_inner(
+            params,
+            target,
+            allow_hw_fallback,
+            ProgressiveHooks::default(),
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -326,7 +345,41 @@ impl TranscodeManager {
                 user_id,
             },
             allow_hw_fallback,
-            Some((before_fallback, resume_fallback)),
+            ProgressiveHooks {
+                before_fallback: Some((before_fallback, resume_fallback)),
+                before_sw_register: None,
+            },
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_progressive_with_register_hook(
+        &self,
+        params: TranscodeParams,
+        session_id: String,
+        device_id: String,
+        item_id: String,
+        user_id: Option<Uuid>,
+        allow_hw_fallback: bool,
+        before_sw_register: Arc<Notify>,
+        resume_sw_register: Arc<Notify>,
+    ) -> MediaResult<DirectTranscodeStream> {
+        self.start_progressive_inner(
+            params,
+            StreamStartTarget {
+                session_id,
+                auth_session_id: String::new(),
+                device_id,
+                item_id,
+                user_id,
+            },
+            allow_hw_fallback,
+            ProgressiveHooks {
+                before_fallback: None,
+                before_sw_register: Some((before_sw_register, resume_sw_register)),
+            },
         )
         .await
     }
@@ -336,7 +389,7 @@ impl TranscodeManager {
         params: TranscodeParams,
         target: StreamStartTarget,
         allow_hw_fallback: bool,
-        fallback_hook: Option<(Arc<Notify>, Arc<Notify>)>,
+        hooks: ProgressiveHooks,
     ) -> MediaResult<DirectTranscodeStream> {
         let can_retry_hw = allow_hw_fallback && params.hw_accel.is_some();
         let initial_mode = if can_retry_hw {
@@ -345,7 +398,7 @@ impl TranscodeManager {
             ProgressiveFallbackMode::None
         };
         let (mut stream, generation, _fallback_guard) = self
-            .start_stream_tracked(params.clone(), target.clone(), initial_mode)
+            .start_stream_tracked(params.clone(), target.clone(), initial_mode, None)
             .await?;
 
         match await_first_non_empty_chunk(&mut stream, PROGRESSIVE_FIRST_CHUNK_TIMEOUT).await {
@@ -362,7 +415,7 @@ impl TranscodeManager {
                     "Hardware transcode failed before first byte, retrying in software"
                 );
                 drop(stream);
-                if let Some((before_fallback, resume_fallback)) = fallback_hook {
+                if let Some((before_fallback, resume_fallback)) = hooks.before_fallback {
                     let resumed = resume_fallback.notified();
                     tokio::pin!(resumed);
                     resumed.as_mut().enable();
@@ -377,6 +430,7 @@ impl TranscodeManager {
                         software,
                         target,
                         ProgressiveFallbackMode::ConsumeHwFallback(generation),
+                        hooks.before_sw_register,
                     )
                     .await?;
                 await_first_non_empty_chunk(&mut sw_stream, PROGRESSIVE_FIRST_CHUNK_TIMEOUT)

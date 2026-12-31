@@ -150,6 +150,70 @@ pub fn validate_and_normalize_stream_query(q: &mut StreamQuery) -> crate::AppRes
     Ok(())
 }
 
+fn has_stream_of_type_at_index(media_streams: &serde_json::Value, kind: &str, index: i32) -> bool {
+    media_streams.as_array().is_some_and(|streams| {
+        streams.iter().any(|s| {
+            s.get("Type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case(kind))
+                && s.get("Index")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|i| i == i64::from(index))
+        })
+    })
+}
+
+/// Validate explicit `VideoStreamIndex` / `AudioStreamIndex` against the probed
+/// track inventory without mutating `None` indices (preserving `match_reusable_hls`
+/// fast-path parameter equality).
+pub fn validate_explicit_stream_indices(
+    tracks: TrackInventory,
+    media_streams: &serde_json::Value,
+    video_stream_index: Option<i32>,
+    audio_stream_index: Option<i32>,
+) -> crate::AppResult<()> {
+    if tracks == TrackInventory::Unknown {
+        return Ok(());
+    }
+    if tracks != TrackInventory::AudioOnly
+        && let Some(vi) = video_stream_index
+        && !has_stream_of_type_at_index(media_streams, "Video", vi)
+    {
+        return Err(crate::AppError::ValidationError(format!(
+            "Invalid VideoStreamIndex: {vi}"
+        )));
+    }
+    if tracks != TrackInventory::VideoOnly
+        && let Some(ai) = audio_stream_index
+        && !has_stream_of_type_at_index(media_streams, "Audio", ai)
+    {
+        return Err(crate::AppError::ValidationError(format!(
+            "Invalid AudioStreamIndex: {ai}"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_source_stream_indices(
+    row: &crate::delivery::DeliverySource,
+    q: &StreamQuery,
+) -> crate::AppResult<()> {
+    let logical_path = row.play_path().unwrap_or_default();
+    let tracks = TrackInventory::from_probe(
+        logical_path,
+        &row.media_sources,
+        &row.media_streams,
+        row.video_codec.as_deref(),
+        row.audio_codec.as_deref(),
+    );
+    validate_explicit_stream_indices(
+        tracks,
+        &row.media_streams,
+        q.video_stream_index,
+        q.audio_stream_index,
+    )
+}
+
 pub fn source_bitrate_bps(row: &crate::delivery::DeliverySource) -> Option<u64> {
     let explicit_bps = row.media_sources.as_array().and_then(|sources| {
         sources.iter().find_map(|source| {
@@ -216,7 +280,7 @@ pub fn plan_stream_query_bitrates(
     audio_codec: &str,
     output: PlaybackOutput,
     remote_cap_bps: Option<u64>,
-) -> Result<BitrateBudget, BitrateBudgetError> {
+) -> Result<(PlaybackPlan, BitrateBudget), BitrateBudgetError> {
     let logical_path = row.play_path().unwrap_or_default();
     let tracks = TrackInventory::from_probe(
         logical_path,
@@ -249,12 +313,13 @@ pub fn plan_stream_query_bitrates(
             q.audio_bit_rate = Some(audio_kbps.saturating_mul(1_000));
         }
     }
-    Ok(budget)
+    Ok((plan, budget))
 }
 
 /// Enforce the unified `BitrateBudget` planner on `TranscodeParams` before
 /// launching FFmpeg, updating target bitrates and activating a strict VBV
-/// video ceiling whenever a remote bitrate cap applies.
+/// video ceiling (and deterministic first-track `-map` alignment) whenever a
+/// remote bitrate cap applies.
 pub fn apply_remote_bitrate_budget(
     params: &mut TranscodeParams,
     row: &crate::delivery::DeliverySource,
@@ -272,6 +337,9 @@ pub fn apply_remote_bitrate_budget(
         q.audio_bit_rate.map(u64::from),
         remote_cap_bps,
     )?;
+    if remote_cap_bps.is_some_and(|cap| cap > 0) {
+        params.enforce_video_bitrate_ceiling = true;
+    }
     if budget.cap_enforced {
         if let Some(video_kbps) = budget.encoded_video_kbps() {
             params.video_bitrate = Some(video_kbps);
@@ -402,6 +470,12 @@ pub async fn build_transcode_params(
         row.video_codec.as_deref(),
         row.audio_codec.as_deref(),
     );
+    validate_explicit_stream_indices(
+        params.tracks,
+        &row.media_streams,
+        params.video_stream_index,
+        params.audio_stream_index,
+    )?;
     if params.tracks == emby_media::playback::plan::TrackInventory::AudioOnly {
         params.hw_accel = None;
         params.hw_gpu_scale = None;

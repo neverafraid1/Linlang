@@ -209,8 +209,8 @@ impl PlaybackService {
             return Ok(());
         }
         let user = bind_playback_user(&mut target, kind, input.playback_user, input.inherit)?;
-        let fresh_start = target.binding == SessionBinding::Unbound;
-        let starting = target.binding != SessionBinding::Fresh;
+        let binding = target.binding;
+        let fresh_start = binding == SessionBinding::Unbound;
         let reauthorize = input.legacy
             || kind == PlaybackReportKind::Start
             || (kind == PlaybackReportKind::Stop && input.item_id.is_some());
@@ -222,7 +222,7 @@ impl PlaybackService {
                 return Ok(());
             }
         }
-        let action = self.plan(&auth, &input, &runtime, starting).await?;
+        let action = self.plan(&auth, &input, &runtime, binding).await?;
         let activity = match (runtime.playback_user(), action) {
             (Some(user_id), Action::Start { .. } | Action::Stop { .. }) => {
                 crate::activity::ActivityLog::new(&self.db, &self.runtime_config)

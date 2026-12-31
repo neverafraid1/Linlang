@@ -936,7 +936,8 @@ pub async fn find_trailers(
     use emby_dto::query::QueryResult;
 
     let user_id = requested_user_id(&auth, q.user_id.as_deref())?;
-    let access = state.load_access(user_id).await?;
+    let access =
+        emby_catalog::access::UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         item_type: Some("Trailer".into()),
         start_index: q.start_index.unwrap_or(0),

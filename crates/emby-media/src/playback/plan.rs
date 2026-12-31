@@ -247,6 +247,9 @@ impl PlaybackPlan {
 pub const DEFAULT_TRANSCODE_AUDIO_BITRATE_BPS: u64 = 128_000;
 pub const MIN_TRANSCODE_AUDIO_BITRATE_BPS: u64 = 32_000;
 pub const MIN_TRANSCODE_VIDEO_BITRATE_BPS: u64 = 64_000;
+/// Conservative reserve for copied lossy audio (MPEG-TS copyable codecs:
+/// aac/ac3/eac3/mp3) when per-track audio bitrate metadata is absent under a cap.
+pub const UNKNOWN_COPIED_AUDIO_RESERVE_BPS: u64 = 192_000;
 
 /// Known source bitrates (in bps) for the selected media source and tracks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -394,7 +397,7 @@ impl BitrateBudget {
                 })
             }
             (TrackPlan::Encode(_), TrackPlan::Copy) => {
-                let copied_audio_bps = source.audio_bps.unwrap_or(0);
+                let copied_audio_bps = source.audio_bps.unwrap_or(UNKNOWN_COPIED_AUDIO_RESERVE_BPS);
                 let remaining_v = cap.saturating_sub(copied_audio_bps);
                 let encoded_v = fit_encoded_video(req_v, remaining_v)?;
                 Ok(Self {
@@ -479,6 +482,28 @@ impl BitrateBudget {
 
     pub fn encoded_audio_kbps(&self) -> Option<u32> {
         self.encoded_audio_bps.map(bps_to_kbps_floor)
+    }
+
+    /// Total planned stream bitrate (copied + encoded tracks) in bps when the
+    /// primary track's bitrate is known, or `None` when callers should fall
+    /// back to source-level bitrate heuristics.
+    pub fn total_planned_bps(&self, plan: &PlaybackPlan) -> Option<u64> {
+        let audio_bps = match &plan.audio {
+            TrackPlan::Absent => 0,
+            TrackPlan::Copy => self.copied_audio_bps,
+            TrackPlan::Encode(_) => self.encoded_audio_bps.unwrap_or(0),
+        };
+        match &plan.video {
+            TrackPlan::Absent => match &plan.audio {
+                TrackPlan::Absent => None,
+                TrackPlan::Copy => (self.copied_audio_bps > 0).then_some(self.copied_audio_bps),
+                TrackPlan::Encode(_) => self.encoded_audio_bps,
+            },
+            TrackPlan::Copy => {
+                (self.copied_video_bps > 0).then(|| self.copied_video_bps.saturating_add(audio_bps))
+            }
+            TrackPlan::Encode(_) => self.encoded_video_bps.map(|v| v.saturating_add(audio_bps)),
+        }
     }
 }
 
@@ -765,6 +790,38 @@ mod tests {
         assert_eq!(budget_dts.copied_audio_bps, 1_500_000);
         assert_eq!(budget_dts.encoded_video_bps, Some(2_500_000));
         assert!(budget_dts.cap_enforced);
+
+        // Video encode + copied audio with unknown per-track audio bitrate under a cap:
+        // reserve 192 kbps for the copied lossy audio track so video + audio stays within cap,
+        // and return ExceedsCap when remaining video drops below the minimum threshold.
+        let unknown_audio = SourceBitrateFacts {
+            total_bps: Some(12_000_000),
+            video_bps: Some(11_800_000),
+            audio_bps: None,
+        };
+        let reserved =
+            BitrateBudget::plan(&encode_v, &copy, unknown_audio, None, None, Some(4_000_000))
+                .unwrap();
+        assert_eq!(reserved.copied_audio_bps, UNKNOWN_COPIED_AUDIO_RESERVE_BPS);
+        assert_eq!(
+            reserved.encoded_video_bps,
+            Some(4_000_000 - UNKNOWN_COPIED_AUDIO_RESERVE_BPS)
+        );
+        assert!(reserved.cap_enforced);
+        let encode_copy_plan = PlaybackPlan {
+            video: encode_v.clone(),
+            audio: copy.clone(),
+            hardware: None,
+            output: Output::Hls,
+        };
+        assert_eq!(
+            reserved.total_planned_bps(&encode_copy_plan),
+            Some(4_000_000)
+        );
+        assert_eq!(
+            BitrateBudget::plan(&encode_v, &copy, unknown_audio, None, None, Some(200_000)),
+            Err(BitrateBudgetError::ExceedsCap)
+        );
 
         // Unprobed remote STRM stays allowed even under remote cap.
         let unprobed = SourceBitrateFacts::default();

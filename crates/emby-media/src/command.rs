@@ -101,9 +101,7 @@ use emby_core::timing::HlsClock;
 /// or non-allowlisted URI schemes from accessing unintended FFmpeg protocols.
 pub fn ffmpeg_protocol_whitelist(input: &str) -> &'static str {
     match crate::strm::remote_media_protocol(input) {
-        Some(crate::strm::RemoteProtocol::Http) => "file,http,https,tcp,tls,crypto",
-        Some(crate::strm::RemoteProtocol::Rtsp) => "file,rtsp,rtp,tcp,udp,tls,crypto",
-        Some(crate::strm::RemoteProtocol::Rtmp) => "file,rtmp,rtmps,rtmpt,tcp,tls",
+        Some(protocol) => crate::strm::remote_protocol_whitelist(protocol),
         None => "file,pipe",
     }
 }
@@ -310,14 +308,14 @@ fn append_track_args(args: &mut Vec<String>, params: &TranscodeParams, plan: &Pl
     if plan.video != TrackPlan::Absent {
         if let Some(vi) = video_index {
             args.extend(["-map".into(), format!("0:{vi}")]);
-        } else if audio_index.is_some() {
+        } else if audio_index.is_some() || params.enforce_video_bitrate_ceiling {
             args.extend(["-map".into(), "0:v:0?".into()]);
         }
     }
     if plan.audio != TrackPlan::Absent {
         if let Some(ai) = audio_index {
             args.extend(["-map".into(), format!("0:{ai}")]);
-        } else if video_index.is_some() {
+        } else if video_index.is_some() || params.enforce_video_bitrate_ceiling {
             args.extend(["-map".into(), "0:a:0?".into()]);
         }
     }
@@ -972,15 +970,9 @@ mod tests {
     fn protocol_whitelist_matches_source_type_and_negative_indices_never_map() {
         for (input, expected) in [
             ("/media/movie.mkv", "file,pipe"),
-            (
-                "https://cdn.example/live.m3u8",
-                "file,http,https,tcp,tls,crypto",
-            ),
-            (
-                "rtsp://cam.local/stream",
-                "file,rtsp,rtp,tcp,udp,tls,crypto",
-            ),
-            ("rtmp://ingest.local/live", "file,rtmp,rtmps,rtmpt,tcp,tls"),
+            ("https://cdn.example/live.m3u8", "http,https,tcp,tls,crypto"),
+            ("rtsp://cam.local/stream", "rtsp,rtp,tcp,udp,tls,crypto"),
+            ("rtmp://ingest.local/live", "rtmp,rtmps,rtmpt,tcp,tls"),
             ("ftp://legacy.invalid/movie.mkv", "file,pipe"),
         ] {
             let args = build_stream_args(&TranscodeParams {
@@ -1247,6 +1239,42 @@ mod tests {
             !args.iter().any(|a| a == "-crf"),
             "enforced bitrate ceiling must omit -crf: {args:?}"
         );
+        // Under an enforced remote cap with omitted stream indices, explicitly
+        // map the first video & audio tracks to match `source_bitrate_facts`.
+        assert!(
+            args.windows(2).any(|p| p == ["-map", "0:v:0?"]),
+            "expected -map 0:v:0? under enforced cap: {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|p| p == ["-map", "0:a:0?"]),
+            "expected -map 0:a:0? under enforced cap: {args:?}"
+        );
+
+        // Explicit stream indices remain honored under an enforced cap.
+        let explicit_args = build_stream_args(&TranscodeParams {
+            input: "/real/canonical/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("copy".into()),
+            video_bitrate: Some(3_800),
+            enforce_video_bitrate_ceiling: true,
+            video_stream_index: Some(0),
+            audio_stream_index: Some(2),
+            container: "mp4".into(),
+            ..Default::default()
+        });
+        assert!(explicit_args.windows(2).any(|p| p == ["-map", "0:0"]));
+        assert!(explicit_args.windows(2).any(|p| p == ["-map", "0:2"]));
+        assert!(!explicit_args.iter().any(|a| a == "0:v:0?" || a == "0:a:0?"));
+
+        // Uncapped omitted indices retain default FFmpeg mapping (no extra -map).
+        let uncapped_args = build_stream_args(&TranscodeParams {
+            input: "/real/canonical/movie.mkv".into(),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            container: "mp4".into(),
+            ..Default::default()
+        });
+        assert!(!uncapped_args.iter().any(|a| a == "-map"));
     }
 }
 

@@ -46,6 +46,7 @@ impl PlaybackService {
                 completed,
                 store,
                 replace,
+                ..
             } if !runtime.clock.completed() => {
                 let pos = positions.reported.unwrap_or(0);
                 if !store && pos > 0 {

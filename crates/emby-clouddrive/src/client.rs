@@ -112,32 +112,42 @@ impl CloudDriveClient {
         cache.last_failure = None;
     }
 
-    /// Local server path prefixes backed by active mounted CloudDrive2 mounts,
-    /// without performing any network I/O on the file-delivery hot path.
+    /// Local server path prefixes backed by active mounted CloudDrive2 mounts.
+    ///
+    /// Uses the TTL-cached mount list on the hot path (0 RPCs during TTL) and
+    /// performs a single-flight bounded refresh (500ms) on cold start or expiry
+    /// so local STRM playback works even when background refresh and playback
+    /// prefetch are disabled, while unmounted mounts expire cleanly.
     ///
     /// Disconnected or unmounted override strings are never returned unless
     /// backed by an active `is_mounted` mount point.
     pub async fn authorized_mount_roots(&self) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mounts = match self.cached_mounts(Some(deadline)).await {
+            Ok(mounts) => mounts,
+            Err(_) => match self.last_known_good_mounts().await {
+                Some(mounts) => mounts,
+                None => return Vec::new(),
+            },
+        };
         let mut roots = Vec::new();
-        if let Some(mounts) = self.last_known_good_mounts().await {
-            for mount in mounts {
-                if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
-                    continue;
-                }
-                if let Some(mapped) = apply_prefix_overrides(&mount.mount_path, &self.overrides)
-                    && !roots.contains(&mapped)
+        for mount in mounts {
+            if !mount.is_mounted || mount.mount_path.is_empty() || mount.source_dir.is_empty() {
+                continue;
+            }
+            if let Some(mapped) = apply_prefix_overrides(&mount.mount_path, &self.overrides)
+                && !roots.contains(&mapped)
+            {
+                roots.push(mapped);
+            }
+            // Include subdirectory override targets that sit strictly beneath
+            // this active mounted CloudDrive2 mount point.
+            for rule in &self.overrides {
+                if PathFormat::is_under(&rule.from, &mount.mount_path).is_some()
+                    && !rule.to.is_empty()
+                    && !roots.contains(&rule.to)
                 {
-                    roots.push(mapped);
-                }
-                // Include subdirectory override targets that sit strictly beneath
-                // this active mounted CloudDrive2 mount point.
-                for rule in &self.overrides {
-                    if PathFormat::is_under(&rule.from, &mount.mount_path).is_some()
-                        && !rule.to.is_empty()
-                        && !roots.contains(&rule.to)
-                    {
-                        roots.push(rule.to.clone());
-                    }
+                    roots.push(rule.to.clone());
                 }
             }
         }
@@ -1356,30 +1366,76 @@ mod tests {
         assert!(client.authorized_mount_roots().await.is_empty());
 
         // Unmounted mount MUST NOT authorize either its mount path or overrides.
-        client.mount_cache.write().await.last_good = Some(vec![MountPoint {
-            mount_path: "/CloudNAS".into(),
-            source_dir: "/".into(),
-            is_mounted: false,
-            ..Default::default()
-        }]);
+        client
+            .seed_mounts_for_test(vec![MountPoint {
+                mount_path: "/CloudNAS".into(),
+                source_dir: "/".into(),
+                is_mounted: false,
+                ..Default::default()
+            }])
+            .await;
         assert!(client.authorized_mount_roots().await.is_empty());
 
         // Active mounted mount authorizes its overridden root AND nested subdirectory
         // override, while keeping unmounted `/Other=>/etc` excluded!
-        client.mount_cache.write().await.last_good = Some(vec![
-            test_mount("/CloudNAS", "/"),
-            MountPoint {
-                mount_path: "/Other".into(),
-                source_dir: "/other".into(),
-                is_mounted: false,
-                ..Default::default()
-            },
-        ]);
+        client
+            .seed_mounts_for_test(vec![
+                test_mount("/CloudNAS", "/"),
+                MountPoint {
+                    mount_path: "/Other".into(),
+                    source_dir: "/other".into(),
+                    is_mounted: false,
+                    ..Default::default()
+                },
+            ])
+            .await;
         let roots = client.authorized_mount_roots().await;
         assert_eq!(
             roots,
             vec!["/media".to_string(), "/media/fast115".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn authorized_mount_roots_populates_on_cold_start_caches_in_ttl_and_expires_unmounted() {
+        let state = MockState::new();
+        *state.mounts.lock().unwrap() = vec![test_mount("/CloudNAS", "/")];
+        let server = MockServer::start(state.clone()).await;
+
+        let client = CloudDriveClient::new(CloudDriveConfig {
+            cloud_drive_url: server.url.clone(),
+            api_token: "valid-api-token".into(),
+            path_prefix_overrides: "/CloudNAS=>/media".into(),
+            enable_library_refresh: false,
+            enable_playback_prefetch: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Cold start populates mounts in a single bounded RPC even with monitor & prefetch off.
+        assert_eq!(
+            client.authorized_mount_roots().await,
+            vec!["/media".to_string()]
+        );
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
+
+        // Hot path within TTL serves cached roots with 0 additional RPCs.
+        assert_eq!(
+            client.authorized_mount_roots().await,
+            vec!["/media".to_string()]
+        );
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 1);
+
+        // Once freshness expires and the mount is unmounted upstream, stale roots expire cleanly.
+        *state.mounts.lock().unwrap() = vec![MountPoint {
+            mount_path: "/CloudNAS".into(),
+            source_dir: "/".into(),
+            is_mounted: false,
+            ..Default::default()
+        }];
+        client.mark_mount_cache_stale().await;
+        assert!(client.authorized_mount_roots().await.is_empty());
+        assert_eq!(state.get_mount_points_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

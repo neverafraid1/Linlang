@@ -431,6 +431,8 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
     let pos_91 = runtime.clock.positions(Some(9_100_000_000), 100, None);
     let complete_action = Action::Progress {
         positions: pos_91,
+        active: true,
+        fresh_start: false,
         starting: false,
         replace: false,
         store: true,
@@ -505,6 +507,8 @@ async fn crossing_90_percent_keeps_stream_slot_alive_until_real_stop() {
                     reported: Some(9_500_000_000),
                     effective: Some(9_500_000_000),
                 },
+                active: false,
+                fresh_start: false,
                 starting: false,
                 replace: false,
                 store: false,
@@ -677,10 +681,9 @@ async fn db_cleared_binding_forces_synchronous_rebind_on_next_heartbeat() {
         )
         .unwrap();
     assert_eq!(target.binding, SessionBinding::Stale);
-    let starting = target.binding != SessionBinding::Fresh;
-    assert!(starting);
 
-    // Even a stationary paused heartbeat plans `replace: true` so DB re-binds.
+    // Even a stationary paused heartbeat plans `replace: true` so DB re-binds,
+    // yet MUST NOT revoke an unpersisted queued seek (`replaces_progress() == false`).
     let report = PlaybackReport {
         kind: PlaybackReportKind::Progress,
         item_id: Some(100),
@@ -698,35 +701,78 @@ async fn db_cleared_binding_forces_synchronous_rebind_on_next_heartbeat() {
         inherit: false,
     };
     let action = service
-        .plan(&caller, &report, &runtime, starting)
+        .plan(&caller, &report, &runtime, target.binding)
         .await
         .unwrap();
     assert!(matches!(
         action,
         Action::Progress {
+            fresh_start: false,
             starting: true,
             replace: true,
             ..
         }
     ));
     assert!(action.writes());
+    assert!(
+        !action.replaces_progress(),
+        "stationary paused Stale rebind must not supersede an unpersisted queued seek"
+    );
+
+    // A Stale rebind carrying a NEW seek position replaces progress (and queues the new position).
+    let sought_report = PlaybackReport {
+        report: PlaybackProgressInfo {
+            position_ticks: Some(750_000_000),
+            ..report.report.clone()
+        },
+        ..report
+    };
+    let sought_action = service
+        .plan(&caller, &sought_report, &runtime, target.binding)
+        .await
+        .unwrap();
+    assert!(sought_action.replaces_progress());
+
+    // Even on an identical stationary paused heartbeat, a fresh Unbound session
+    // still supersedes any stale progress token (`fresh_start: true`).
+    let paused_report = PlaybackReport {
+        report: PlaybackProgressInfo {
+            position_ticks: Some(600_000_000),
+            ..sought_report.report
+        },
+        ..sought_report
+    };
+    let unbound_action = service
+        .plan(&caller, &paused_report, &runtime, SessionBinding::Unbound)
+        .await
+        .unwrap();
+    assert!(matches!(
+        unbound_action,
+        Action::Progress {
+            fresh_start: true,
+            ..
+        }
+    ));
+    assert!(unbound_action.replaces_progress());
 
     // Even after 90% completion, a cleared DB binding still plans `replace: true`
     // without re-writing watch history (`store: false`).
     runtime.clock.complete();
     let completed_action = service
-        .plan(&caller, &report, &runtime, starting)
+        .plan(&caller, &paused_report, &runtime, target.binding)
         .await
         .unwrap();
     assert!(matches!(
         completed_action,
         Action::Progress {
+            fresh_start: false,
             starting: true,
             replace: true,
             store: false,
             ..
         }
     ));
+    assert!(!completed_action.replaces_progress());
 }
 
 #[tokio::test(start_paused = true)]

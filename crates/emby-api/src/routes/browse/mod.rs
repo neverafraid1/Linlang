@@ -1,10 +1,8 @@
-use std::net::SocketAddr;
-
-use crate::{ApiResult, access::browse_for_request, middleware::auth::AuthenticatedUser};
-use axum::http::{HeaderMap, header};
+use crate::{ApiResult, middleware::auth::AuthenticatedUser};
+use axum::http::header;
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Path, Query, RawQuery, State},
+    extract::{Extension, Path, Query, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -81,10 +79,7 @@ async fn get_item_ancestors(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         discovery::get_item_ancestors(state, auth, id, q).await?,
     ))
@@ -95,10 +90,7 @@ async fn get_video_additional_parts(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         discovery::get_video_additional_parts(state, auth, id, q).await?,
     ))
@@ -109,10 +101,7 @@ async fn get_similar_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         discovery::get_similar_items(state, auth, id, q).await?,
     ))
@@ -143,10 +132,7 @@ async fn get_theme_media(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(discovery::get_theme_media(state, auth, id, q).await?))
 }
 
@@ -155,10 +141,7 @@ async fn get_theme_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(discovery::get_theme_items(state, auth, id, q).await?))
 }
 
@@ -166,10 +149,7 @@ async fn get_next_up(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(discovery::get_next_up(state, auth, q).await?))
 }
 
@@ -194,10 +174,7 @@ async fn get_seasons(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(discovery::get_seasons(state, auth, id, q).await?))
 }
 
@@ -206,10 +183,7 @@ async fn get_episodes(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
         discovery::get_episodes(state, auth, id, q).await?,
@@ -220,10 +194,7 @@ async fn get_movie_recommendations(
     State(state): State<Browse>,
     Extension(auth): Extension<AuthenticatedUser>,
     Query(q): Query<BrowseQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         discovery::get_movie_recommendations(state, auth, q).await?,
     ))

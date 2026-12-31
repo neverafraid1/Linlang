@@ -18,7 +18,7 @@ pub async fn get_resume_items(
         return Ok(empty_items_value());
     }
     let include_types_opt = (!include_types.is_empty()).then_some(include_types);
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let (effective_library_ids, effective_parent_id, scoped_entity_ids) =
         match emby_catalog::virtual_libraries::resolve_virtual_library_matched_scope(
             &state.db, parent_id, &access, user_id, None,

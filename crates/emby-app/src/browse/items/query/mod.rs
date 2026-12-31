@@ -567,7 +567,7 @@ async fn execute_items_query(
     };
     apply_metadata_item_filters(q, &mut query)?;
 
-    let access = state.load_access(ctx.visibility_user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), ctx.visibility_user_id).await?;
     access.apply_to_item_query(&mut query);
 
     if ctx.is_user_scoped {
@@ -1097,7 +1097,7 @@ async fn get_child_items_by_type(
     let user_id = authorized_item_path_user_id(auth, user_id_str)?;
     let item_id = parse_item_resource_id(id_str)?;
     require_item_access(state.catalog_access(), user_id, item_id).await?;
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         parent_id: Some(item_id),
         item_type: Some(item_type.into()),

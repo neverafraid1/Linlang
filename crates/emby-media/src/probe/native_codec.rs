@@ -182,6 +182,10 @@ unsafe fn known_color_label(ptr: *const std::ffi::c_char) -> Option<String> {
     .then(|| name.to_string())
 }
 
+pub(super) fn positive_bitrate_i32(raw: i64) -> Option<i32> {
+    (raw > 0).then(|| i32::try_from(raw).unwrap_or(i32::MAX))
+}
+
 pub(super) unsafe fn populate_video_stream_params(
     ms: &mut Track,
     params: *const ffmpeg_sys_next::AVCodecParameters,
@@ -209,6 +213,7 @@ pub(super) unsafe fn populate_video_stream_params(
         let profile = (*params).profile;
         let level = (*params).level;
         let format = (*params).format;
+        let bit_rate = (*params).bit_rate;
         let bits_per_raw_sample = (*params).bits_per_raw_sample;
         let color_trc = read_c_enum_as_int(std::ptr::addr_of!((*params).color_trc));
         let color_primaries = read_c_enum_as_int(std::ptr::addr_of!((*params).color_primaries));
@@ -219,6 +224,7 @@ pub(super) unsafe fn populate_video_stream_params(
         ms.height = (height > 0).then_some(height);
         ms.profile = video_profile_name_raw(codec_id, profile).map(str::to_string);
         ms.level = codec_level(level);
+        ms.bit_rate = positive_bitrate_i32(bit_rate);
         ms.bit_depth = pixel_format_bit_depth(format)
             .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));
         ms.color_transfer = known_color_label(av_color_transfer_name_raw(color_trc));
@@ -242,12 +248,14 @@ pub(super) unsafe fn populate_audio_stream_params(
         let sample_rate = (*params).sample_rate;
         let codec_id = read_c_enum_as_int(std::ptr::addr_of!((*params).codec_id));
         let profile = (*params).profile;
+        let bit_rate = (*params).bit_rate;
         let bits_per_raw_sample = (*params).bits_per_raw_sample;
 
         ms.channels = (nb_channels > 0).then_some(nb_channels);
         ms.sample_rate = (sample_rate > 0).then_some(sample_rate);
         ms.channel_layout = channel_layout_label(ms.channels);
         ms.profile = audio_profile_name_raw(codec_id, profile).map(str::to_string);
+        ms.bit_rate = positive_bitrate_i32(bit_rate);
         ms.bit_depth = audio_bit_depth_raw(codec_id, profile)
             .or_else(|| (bits_per_raw_sample > 0).then_some(bits_per_raw_sample));
     }

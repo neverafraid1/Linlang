@@ -420,18 +420,17 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
         ..Default::default()
     };
     let playlist = |video_stream_index, audio_stream_index| {
-        build_hls_master_playlist(
-            &row,
-            &hls_auth(),
-            false,
-            &StreamQuery {
-                video_stream_index,
-                audio_stream_index,
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap()
+        let mut q = StreamQuery {
+            video_codec: Some("copy".into()),
+            audio_codec: Some("copy".into()),
+            video_stream_index,
+            audio_stream_index,
+            ..Default::default()
+        };
+        let (plan, budget) =
+            plan_stream_query_bitrates(&mut q, &row, "copy", "copy", PlaybackOutput::Hls, None)
+                .unwrap();
+        build_hls_master_playlist(&row, &hls_auth(), &q, &plan, &budget, None).unwrap()
     };
     let primary = playlist(None, None);
     assert!(primary.contains(r#",VIDEO-RANGE=PQ,CODECS="hvc1.2.4.L150.B0,mp4a.40.2""#));
@@ -443,6 +442,196 @@ fn hls_direct_stream_attributes_only_emit_complete_supported_codec_sets() {
     assert!(selected.contains("RESOLUTION=1280x720,FRAME-RATE=30.000"));
     assert!(selected.contains("BANDWIDTH=2500000,"));
     assert!(selected.contains("VideoStreamIndex=5&AudioStreamIndex=1"));
+}
+
+#[test]
+fn hls_master_playlist_uses_planned_track_bandwidth_and_copy_plan_for_pq_and_codecs() {
+    let row = emby_app::delivery::DeliverySource {
+        id: 42,
+        width: Some(3840),
+        height: Some(2160),
+        average_frame_rate: Some(24.0),
+        media_sources: json!([{"Bitrate": 5_000_000u64}]),
+        media_streams: json!([
+            {
+                "Index": 0, "Type": "Video", "Codec": "hevc", "Profile": "Main 10",
+                "ColorTransfer": "smpte2084", "BitRate": 3_500_000u64
+            },
+            {
+                "Index": 1, "Type": "Audio", "Codec": "aac", "Profile": "LC",
+                "BitRate": 192_000u64
+            },
+            {
+                "Index": 2, "Type": "Audio", "Codec": "dts", "Profile": "DTS-HD MA",
+                "BitRate": 1_500_000u64
+            }
+        ]),
+        ..Default::default()
+    };
+
+    // 1. Copy video + encode audio (3.5M HEVC HDR10 + 128k AAC under 4M cap):
+    //    preserves VIDEO-RANGE=PQ, omits source CODECS (audio is encoded), and
+    //    sums copied video + encoded audio into BANDWIDTH=3628000.
+    let mut copy_v_q = StreamQuery {
+        video_codec: Some("copy".into()),
+        audio_codec: Some("aac".into()),
+        audio_stream_index: Some(2),
+        ..Default::default()
+    };
+    let (copy_v_plan, copy_v_budget) = plan_stream_query_bitrates(
+        &mut copy_v_q,
+        &row,
+        "copy",
+        "aac",
+        PlaybackOutput::Hls,
+        Some(4_000_000),
+    )
+    .unwrap();
+    let copy_v_manifest = build_hls_master_playlist(
+        &row,
+        &hls_auth(),
+        &copy_v_q,
+        &copy_v_plan,
+        &copy_v_budget,
+        Some(4_000_000),
+    )
+    .unwrap();
+    assert!(
+        copy_v_manifest.contains("BANDWIDTH=3628000,"),
+        "{copy_v_manifest}"
+    );
+    assert!(
+        copy_v_manifest.contains(",VIDEO-RANGE=PQ"),
+        "{copy_v_manifest}"
+    );
+    assert!(!copy_v_manifest.contains("CODECS="), "{copy_v_manifest}");
+
+    // 2. Encode video + copy audio (192k AAC copied under 4M cap -> 3.808M video):
+    //    omits VIDEO-RANGE=PQ and CODECS (video is re-encoded), sums 3.808M + 192k = 4M.
+    let mut encode_v_q = StreamQuery {
+        video_codec: Some("h264".into()),
+        audio_codec: Some("copy".into()),
+        audio_stream_index: Some(1),
+        ..Default::default()
+    };
+    let (encode_v_plan, encode_v_budget) = plan_stream_query_bitrates(
+        &mut encode_v_q,
+        &row,
+        "h264",
+        "copy",
+        PlaybackOutput::Hls,
+        Some(4_000_000),
+    )
+    .unwrap();
+    let encode_v_manifest = build_hls_master_playlist(
+        &row,
+        &hls_auth(),
+        &encode_v_q,
+        &encode_v_plan,
+        &encode_v_budget,
+        Some(4_000_000),
+    )
+    .unwrap();
+    assert!(
+        encode_v_manifest.contains("BANDWIDTH=4000000,"),
+        "{encode_v_manifest}"
+    );
+    assert!(
+        !encode_v_manifest.contains("VIDEO-RANGE=PQ"),
+        "{encode_v_manifest}"
+    );
+    assert!(
+        !encode_v_manifest.contains("CODECS="),
+        "{encode_v_manifest}"
+    );
+}
+
+#[test]
+fn explicit_stream_index_validation_checks_probed_inventory_and_preserves_none() {
+    use emby_app::streaming::{TrackInventory, validate_explicit_stream_indices};
+
+    let streams = json!([
+        {"Index": 0, "Type": "Video", "Codec": "h264"},
+        {"Index": 1, "Type": "Audio", "Codec": "aac"},
+        {"Index": 2, "Type": "Subtitle", "Codec": "srt"}
+    ]);
+    let probed_row = emby_app::delivery::DeliverySource {
+        path: Some("/media/movie.mkv".into()),
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        media_streams: streams.clone(),
+        media_sources: json!([{
+            "Path": "/media/movie.mkv",
+            "Size": 1024,
+            "MediaStreams": streams,
+        }]),
+        ..Default::default()
+    };
+
+    // Valid explicit indices and omitted (None) indices succeed.
+    assert!(validate_source_stream_indices(&probed_row, &StreamQuery::default()).is_ok());
+    assert!(
+        validate_source_stream_indices(
+            &probed_row,
+            &StreamQuery {
+                video_stream_index: Some(0),
+                audio_stream_index: Some(1),
+                ..Default::default()
+            }
+        )
+        .is_ok()
+    );
+
+    // Mismatched type or out-of-range explicit index fails with ValidationError.
+    for (vi, ai) in [
+        (Some(1), None),
+        (Some(99), None),
+        (None, Some(0)),
+        (None, Some(2)),
+        (None, Some(99)),
+    ] {
+        assert!(
+            matches!(
+                validate_explicit_stream_indices(
+                    TrackInventory::AudioVideo,
+                    &probed_row.media_streams,
+                    vi,
+                    ai,
+                ),
+                Err(emby_app::AppError::ValidationError(_))
+            ),
+            "expected ValidationError for video={vi:?}, audio={ai:?}"
+        );
+    }
+
+    // Absent track class and Unknown inventory stay permissive.
+    assert!(
+        validate_explicit_stream_indices(
+            TrackInventory::AudioOnly,
+            &probed_row.media_streams,
+            Some(99),
+            Some(1),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_explicit_stream_indices(
+            TrackInventory::VideoOnly,
+            &probed_row.media_streams,
+            Some(0),
+            Some(99),
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_explicit_stream_indices(
+            TrackInventory::Unknown,
+            &probed_row.media_streams,
+            Some(99),
+            Some(99),
+        )
+        .is_ok()
+    );
 }
 
 #[test]

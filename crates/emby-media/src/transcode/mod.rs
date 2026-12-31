@@ -616,11 +616,14 @@ impl TranscodeManager {
         device_id: &str,
         preserve_fallback: Option<Uuid>,
     ) -> MediaResult<DynamicGatePermit> {
-        let mut snapshot = self.stop_snapshot(lifecycle::StopFilter {
-            play_session_id: Some(session_id),
-            device_id: Some(device_id),
-            ..Default::default()
-        });
+        let mut snapshot = self.stop_snapshot(
+            lifecycle::StopFilter {
+                play_session_id: Some(session_id),
+                device_id: Some(device_id),
+                ..Default::default()
+            },
+            false,
+        );
         let Some(mut targets) = snapshot.remove(session_id) else {
             return self.acquire_transcode_slot();
         };

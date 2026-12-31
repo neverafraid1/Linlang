@@ -3,28 +3,23 @@ use super::*;
 pub(super) fn build_hls_master_playlist(
     row: &emby_app::delivery::DeliverySource,
     auth: &AuthenticatedUser,
-    video_transcoding_enabled: bool,
     q: &StreamQuery,
+    plan: &PlaybackPlan,
+    budget: &BitrateBudget,
     remote_cap_bps: Option<u64>,
 ) -> ApiResult<String> {
     let video = selected_stream(&row.media_streams, "Video", q.video_stream_index);
-    let raw_bandwidth = match (q.video_bit_rate, q.audio_bit_rate) {
-        (Some(v), Some(a)) => u64::from(v).saturating_add(u64::from(a)),
-        (Some(v), None) => u64::from(v),
-        (None, _) => hls_bandwidth(row, video),
-    };
+    let raw_bandwidth = budget
+        .total_planned_bps(plan)
+        .unwrap_or_else(|| hls_bandwidth(row, video));
     let bandwidth = remote_cap_bps
         .filter(|&cap| cap > 0)
         .map_or(raw_bandwidth, |cap| raw_bandwidth.min(cap));
     let average_bandwidth = (bandwidth as f64 * 0.85).round() as u64;
     let (width, height) = hls_resolution(row, video).unwrap_or((1920, 1080));
     let frame_rate = hls_frame_rate(row, video).unwrap_or(24.0);
-    let direct_stream_attributes = if !video_transcoding_enabled {
-        let audio = selected_stream(&row.media_streams, "Audio", q.audio_stream_index);
-        hls_direct_stream_attributes(video, audio)
-    } else {
-        Default::default()
-    };
+    let audio = selected_stream(&row.media_streams, "Audio", q.audio_stream_index);
+    let direct_stream_attributes = hls_direct_stream_attributes(plan, video, audio);
 
     let media_url = hls_media_playlist_url(q, auth, row.id)?;
     Ok(format!(
@@ -122,19 +117,27 @@ fn selected_stream<'a>(streams: &'a Value, kind: &str, index: Option<i32>) -> Op
     })
 }
 
-fn hls_direct_stream_attributes(video: Option<&Value>, audio: Option<&Value>) -> String {
+fn hls_direct_stream_attributes(
+    plan: &PlaybackPlan,
+    video: Option<&Value>,
+    audio: Option<&Value>,
+) -> String {
     let mut attributes = String::new();
-    if video
-        .and_then(|stream| stream.get("ColorTransfer"))
-        .and_then(Value::as_str)
-        .is_some_and(|transfer| transfer.eq_ignore_ascii_case("smpte2084"))
+    if plan.video.is_copy()
+        && video
+            .and_then(|stream| stream.get("ColorTransfer"))
+            .and_then(Value::as_str)
+            .is_some_and(|transfer| transfer.eq_ignore_ascii_case("smpte2084"))
     {
         attributes.push_str(",VIDEO-RANGE=PQ");
     }
-    if let (Some(video_codec), Some(audio_codec)) = (
-        video.and_then(hls_video_codec),
-        audio.and_then(hls_audio_codec),
-    ) {
+    if plan.video.is_copy()
+        && plan.audio.is_copy()
+        && let (Some(video_codec), Some(audio_codec)) = (
+            video.and_then(hls_video_codec),
+            audio.and_then(hls_audio_codec),
+        )
+    {
         attributes.push_str(&format!(",CODECS=\"{video_codec},{audio_codec}\""));
     }
     attributes

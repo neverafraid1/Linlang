@@ -1,10 +1,8 @@
-use std::net::SocketAddr;
-
-use crate::{ApiResult, access::browse_for_request, middleware::auth::AuthenticatedUser};
+use crate::{ApiResult, middleware::auth::AuthenticatedUser};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Extension, Path, Query, State},
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
 };
@@ -73,10 +71,7 @@ async fn get_section_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path((user_id_str, section_id)): Path<(String, String)>,
     Query(q): Query<SectionItemsQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         views::get_section_items(state, auth, (user_id_str, section_id), q).await?,
     ))
@@ -87,10 +82,7 @@ async fn get_user_suggestions(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(user_id_str): Path<String>,
     Query(q): Query<SuggestionsQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
-    let state = browse_for_request(state, &headers, connect_info).await?;
     Ok(Json(
         views::get_user_suggestions(state, auth, user_id_str, q).await?,
     ))

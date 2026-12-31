@@ -8,7 +8,7 @@ pub async fn get_item_ancestors(
     q: BrowseQuery,
 ) -> AppResult<Vec<Value>> {
     let uid = parse_browse_resource_id(&id, "Invalid item ID")?;
-    let access = state.load_access(auth.user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), auth.user_id).await?;
     let policy = access.visibility_policy();
     let item = emby_db::repo::items::get_visible_by_ids_projected(
         &state.db,

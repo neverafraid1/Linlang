@@ -217,8 +217,9 @@ impl CloudDriveService {
         }
     }
 
-    /// Return known mounted CloudDrive2 local server path prefixes for local
-    /// STRM target root authorization without performing any network I/O.
+    /// Return active mounted CloudDrive2 local server path prefixes for local
+    /// STRM target root authorization using the TTL-cached mount list (with a
+    /// bounded single-flight discovery RPC on cold start or cache expiry).
     pub async fn authorized_mount_roots(&self) -> Vec<String> {
         let snap = self.snapshot();
         match &snap.client {

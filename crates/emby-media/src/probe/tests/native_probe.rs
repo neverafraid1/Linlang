@@ -115,6 +115,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
         (*p).height = 1080;
         (*p).profile = AV_PROFILE_H264_HIGH;
         (*p).level = 41;
+        (*p).bit_rate = 12_500_000;
         (*p).format = ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as std::ffi::c_int;
         (*p).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
         (*p).color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
@@ -127,6 +128,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
     assert_eq!(ms.height, Some(1080));
     assert_eq!(ms.profile.as_deref(), Some("High"));
     assert_eq!(ms.level, Some(41.0));
+    assert_eq!(ms.bit_rate, Some(12_500_000));
     assert_eq!(ms.bit_depth, Some(8));
     assert_eq!(ms.color_transfer.as_deref(), Some("bt709"));
     assert_eq!(ms.color_primaries.as_deref(), Some("bt709"));
@@ -184,6 +186,7 @@ fn extracts_video_stream_params_directly_from_codecpar() {
     assert_eq!(unknown_ms.width, None);
     assert_eq!(unknown_ms.height, None);
     assert_eq!(unknown_ms.level, None);
+    assert_eq!(unknown_ms.bit_rate, None);
     assert_eq!(unknown_ms.bit_depth, Some(12));
     assert_eq!(unknown_ms.color_transfer, None);
     assert_eq!(unknown_ms.color_primaries, None);
@@ -259,6 +262,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
         (*p).profile = AV_PROFILE_AAC_LOW;
         (*p).ch_layout.nb_channels = 2;
         (*p).sample_rate = 48_000;
+        (*p).bit_rate = 192_000;
         (*p).bits_per_raw_sample = 0;
     }
     let mut aac_ms = Track::default();
@@ -267,6 +271,7 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
     assert_eq!(aac_ms.sample_rate, Some(48_000));
     assert_eq!(aac_ms.channel_layout.as_deref(), Some("stereo"));
     assert_eq!(aac_ms.profile.as_deref(), Some("LC"));
+    assert_eq!(aac_ms.bit_rate, Some(192_000));
     assert_eq!(aac_ms.bit_depth, None);
 
     // 2. DTS-HD MA 5.1 preserves profile-derived 24-bit depth
@@ -314,7 +319,16 @@ fn extracts_audio_stream_params_directly_from_codecpar() {
     assert_eq!(empty_ms.sample_rate, None);
     assert_eq!(empty_ms.channel_layout, None);
     assert_eq!(empty_ms.profile, None);
+    assert_eq!(empty_ms.bit_rate, None);
     assert_eq!(empty_ms.bit_depth, None);
+
+    assert_eq!(positive_bitrate_i32(0), None);
+    assert_eq!(positive_bitrate_i32(-1), None);
+    assert_eq!(positive_bitrate_i32(384_000), Some(384_000));
+    assert_eq!(
+        positive_bitrate_i32(i64::from(i32::MAX) + 1),
+        Some(i32::MAX)
+    );
 }
 
 #[cfg(test)]

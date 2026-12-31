@@ -365,7 +365,7 @@ async fn ordered_user_view_libraries(
     {
         libraries = emby_db::repo::libraries::list_views(&state.db, load_primary).await?;
     }
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let allowed: HashSet<i64> = access.visible_library_ids.iter().copied().collect();
     let (mut result, mut shown) =
         order_user_view_libraries(libraries, &allowed, &order, include_hidden);
@@ -707,7 +707,7 @@ pub async fn get_user_suggestions(
     } else {
         (None, Some(include_types), None)
     };
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let mut query = ItemQuery {
         force_empty,
         user_id: Some(user_id),

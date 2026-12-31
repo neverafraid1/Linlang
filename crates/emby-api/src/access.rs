@@ -375,29 +375,6 @@ pub(crate) async fn resolve_remote_bitrate_cap(
     ))
 }
 
-/// Resolve caller WAN/LAN network scope for browse/detail routes using the
-/// cached `client_network` configuration in `Browse`.
-pub(crate) async fn browse_for_request(
-    state: emby_app::browse::Browse,
-    headers: &HeaderMap,
-    connect_info: Option<
-        axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>,
-    >,
-) -> ApiResult<emby_app::browse::Browse> {
-    let config = state.network_settings().await?;
-    let peer_ip =
-        connect_info.map(|axum::extract::Extension(axum::extract::ConnectInfo(addr))| addr.ip());
-    let client_ip = resolve_client_ip_with_networks(
-        headers,
-        peer_ip,
-        config.is_behind_proxy,
-        &config.local_networks,
-    )
-    .map(|ip| ip.to_canonical());
-    let is_remote = !is_in_local_network(client_ip, &config.local_networks);
-    Ok(state.with_remote_client(is_remote))
-}
-
 /// Emby treats IPv4-mapped addresses as IPv6 for both built-in and configured ranges.
 pub(super) fn is_in_endpoint_network(client_ip: Option<IpAddr>, local_networks: &[String]) -> bool {
     matches_local_networks(client_ip, local_networks, NetworkMatch::SameFamily)

@@ -63,7 +63,11 @@ impl TranscodeManager {
         .await
     }
 
-    pub(super) fn stop_snapshot(&self, filter: StopFilter<'_>) -> HashMap<String, StopTargets> {
+    pub(super) fn stop_snapshot(
+        &self,
+        filter: StopFilter<'_>,
+        revoke_fallbacks: bool,
+    ) -> HashMap<String, StopTargets> {
         let _registration = self.lock_registry();
         let mut snapshot = HashMap::<String, StopTargets>::new();
         for task in self.active_tasks.iter() {
@@ -77,6 +81,7 @@ impl TranscodeManager {
                 targets.active_generation = Some(task.generation);
             }
         }
+        let mut revoked_fallbacks = Vec::new();
         for reservation in self.progressive_fallbacks.iter() {
             if filter.matches(
                 reservation.key(),
@@ -86,7 +91,14 @@ impl TranscodeManager {
             ) {
                 let targets = snapshot.entry(reservation.key().clone()).or_default();
                 targets.fallback_generation = Some(reservation.generation);
+                if revoke_fallbacks {
+                    revoked_fallbacks.push((reservation.key().clone(), reservation.generation));
+                }
             }
+        }
+        for (session_id, generation) in revoked_fallbacks {
+            self.progressive_fallbacks
+                .remove_if(&session_id, |_, r| r.generation == generation);
         }
         for output in self.hls_outputs.iter() {
             let owner_uid = Uuid::parse_str(&output.access.user_id).ok();
@@ -108,9 +120,12 @@ impl TranscodeManager {
     }
 
     pub(super) async fn stop_matching(&self, filter: StopFilter<'_>) -> bool {
-        // Capture every session before waiting for the first lock or child.
-        // A replacement published during either wait belongs to a later start.
-        let snapshot = self.stop_snapshot(filter);
+        // Capture every session (and atomically revoke pending progressive
+        // fallback reservations under `registry_lock`) before waiting for the
+        // first session lock or child. Any racing software fallback holding
+        // `session_lock` deterministically observes cancellation when it
+        // acquires `registry_lock` to publish its child.
+        let snapshot = self.stop_snapshot(filter, true);
         let stopped = !snapshot.is_empty();
         for (id, targets) in snapshot {
             let session_lock = self.session_locks.lock_for(id.clone());
@@ -334,7 +349,7 @@ impl TranscodeManager {
     }
 
     fn cancel_matching(&self, filter: StopFilter<'_>) {
-        let snapshot = self.stop_snapshot(filter);
+        let snapshot = self.stop_snapshot(filter, true);
         if snapshot.is_empty() {
             return;
         }

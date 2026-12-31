@@ -233,12 +233,6 @@ impl PlaybackInfo {
             user_remote_bitrate_limit,
             global_remote_bitrate_limit,
         );
-        let remote_bitrate_limited = effective_remote_bitrate_cap(
-            q.is_remote_client,
-            user_remote_bitrate_limit,
-            global_remote_bitrate_limit,
-        )
-        .is_some();
 
         use emby_playback::track_selection::{
             ClassifiedTracks, EffectiveTrackPreferences, RememberedTracks, SelectedTracks,
@@ -327,10 +321,7 @@ impl PlaybackInfo {
                     write.save(pool).await?;
                 }
             }
-            if stream_limited
-                || (remote_bitrate_limited
-                    && (!source.supports_direct_play || source.bitrate.is_none()))
-            {
+            if stream_limited {
                 require_server_playback(&mut source);
             }
             any_playable |= source.supports_direct_play

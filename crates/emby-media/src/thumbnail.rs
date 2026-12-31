@@ -153,10 +153,6 @@ pub(crate) enum FilterAttempt {
 }
 
 const PERMANENT_MEDIA_INPUT_ERRORS: &[&str] = &[
-    "no such file or directory",
-    "permission denied",
-    "operation not permitted",
-    "is a directory",
     "invalid data found when processing input",
     "moov atom not found",
     "end of file",
@@ -176,6 +172,28 @@ const PERMANENT_MEDIA_INPUT_ERRORS: &[&str] = &[
     "read-only file system",
 ];
 
+const OS_PATH_OR_PERMISSION_ERRORS: &[&str] = &[
+    "no such file or directory",
+    "permission denied",
+    "operation not permitted",
+    "is a directory",
+];
+
+/// Unambiguous GPU / Vulkan hardware device initialization markers that remain
+/// retryable even when the underlying OS message contains `Permission denied`
+/// or `No such file or directory` (e.g. Docker `/dev/dri/renderD128: Permission
+/// denied`). Deliberately omits bare `"vulkan"` / `"libplacebo"` so media paths
+/// like `/media/vulkan_hdr.mkv: No such file or directory` stay permanent errors.
+const GPU_DEVICE_INIT_MARKERS: &[&str] = &[
+    "avhwdevicecontext",
+    "device creation failed",
+    "init_hw_device",
+    "/dev/dri/",
+    "failed to create a hardware device",
+    "cannot load libvulkan",
+    "vk_error_",
+];
+
 const RETRYABLE_HDR_FILTER_ERRORS: &[&str] = &[
     "libplacebo",
     "vulkan",
@@ -183,12 +201,17 @@ const RETRYABLE_HDR_FILTER_ERRORS: &[&str] = &[
     "tonemap",
     "no such filter",
     "failed to configure",
-    "cannot create",
+    "cannot create filter",
+    "cannot create buffer",
     "function not implemented",
-    "unsupported",
+    "unsupported pixel format",
+    "unsupported color",
+    "unsupported transfer",
+    "unsupported format",
     "hwdevice",
     "init_hw_device",
     "device creation failed",
+    "failed to create a hardware device",
     "failed to set value",
     "impossible to convert between the formats",
     "error reinitializing filters",
@@ -206,6 +229,12 @@ pub(crate) fn is_permanent_media_input_error(stderr: &[u8]) -> bool {
     PERMANENT_MEDIA_INPUT_ERRORS
         .iter()
         .any(|needle| text.contains(needle))
+        || (OS_PATH_OR_PERMISSION_ERRORS
+            .iter()
+            .any(|needle| text.contains(needle))
+            && !GPU_DEVICE_INIT_MARKERS
+                .iter()
+                .any(|marker| text.contains(marker)))
 }
 
 /// Explicit allowlist of HDR filter/device initialization errors eligible for
@@ -224,6 +253,14 @@ pub(crate) fn is_retryable_hdr_filter_error(stderr: &[u8]) -> bool {
         .any(|needle| trimmed.contains(needle))
     {
         return false;
+    }
+    if OS_PATH_OR_PERMISSION_ERRORS
+        .iter()
+        .any(|needle| trimmed.contains(needle))
+    {
+        return GPU_DEVICE_INIT_MARKERS
+            .iter()
+            .any(|marker| trimmed.contains(marker));
     }
     RETRYABLE_HDR_FILTER_ERRORS
         .iter()
@@ -475,6 +512,9 @@ mod tests {
     fn retryable_hdr_filter_error_allowlists_filter_failures_and_rejects_permanent_errors() {
         for retryable in [
             b"Device creation failed: -12\nFailed to set value 'vulkan=vk' for option 'init_hw_device'".as_slice(),
+            b"/dev/dri/renderD128: Permission denied".as_slice(),
+            b"[AVHWDeviceContext @ 0x1] Failed to open /dev/dri/renderD128: Permission denied\nDevice creation failed: -13".as_slice(),
+            b"Cannot load libvulkan.so.1: No such file or directory".as_slice(),
             b"No such filter: 'libplacebo'".as_slice(),
             b"[Parsed_zscale_0] code 3074: no path between colorspaces".as_slice(),
             b"Error reinitializing filters! Function not implemented".as_slice(),
@@ -488,6 +528,16 @@ mod tests {
             );
         }
 
+        assert!(!is_permanent_media_input_error(
+            b"/dev/dri/renderD128: Permission denied"
+        ));
+        assert!(is_permanent_media_input_error(
+            b"/media/vulkan_hdr.mkv: No such file or directory"
+        ));
+        assert!(is_permanent_media_input_error(
+            b"/media/libplacebo.mkv: Permission denied"
+        ));
+
         for permanent in [
             b"".as_slice(),
             b"   \n".as_slice(),
@@ -499,6 +549,8 @@ mod tests {
             b"moov atom not found".as_slice(),
             b"Protocol 'file' not on whitelist 'http,https,tcp,tls,crypto'!".as_slice(),
             b"Cannot allocate memory".as_slice(),
+            b"Cannot create thread: Resource temporarily unavailable".as_slice(),
+            b"Unsupported codec id 999".as_slice(),
         ] {
             assert!(
                 !is_retryable_hdr_filter_error(permanent),

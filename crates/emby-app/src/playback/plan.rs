@@ -17,6 +17,8 @@ pub(super) enum Action {
     },
     Progress {
         positions: HeartbeatPositions,
+        active: bool,
+        fresh_start: bool,
         starting: bool,
         replace: bool,
         store: bool,
@@ -36,7 +38,7 @@ impl PlaybackService {
         auth: &PlaybackCaller,
         input: &PlaybackReport,
         runtime: &PlaybackRuntimeSnapshot,
-        starting: bool,
+        binding: SessionBinding,
     ) -> AppResult<Action> {
         let report = &input.report;
         match input.kind {
@@ -60,7 +62,7 @@ impl PlaybackService {
                     positions,
                     runtime,
                     report,
-                    starting,
+                    binding,
                     input.legacy,
                     auth.user_id,
                     auth.has_persisted_session(),
@@ -110,11 +112,13 @@ fn progress(
     mut positions: HeartbeatPositions,
     runtime: &PlaybackRuntimeSnapshot,
     report: &PlaybackProgressInfo,
-    starting: bool,
+    binding: SessionBinding,
     legacy: bool,
     caller: Uuid,
     has_persisted_session: bool,
 ) -> Action {
+    let fresh_start = binding == SessionBinding::Unbound;
+    let starting = binding != SessionBinding::Fresh;
     let active = !runtime.clock.completed();
     // A fallback preserves NowPlaying, but cannot advance the timestamp of
     // a resume point or independently indicate completion.
@@ -151,6 +155,8 @@ fn progress(
 
     Action::Progress {
         positions,
+        active,
+        fresh_start,
         starting,
         completed,
         replace: (active && (direct || pause_changed)) || starting,
@@ -225,15 +231,18 @@ impl Action {
         match self {
             Self::Start { .. } => true,
             Self::Stop { .. } => false,
-            // A pause without a position displays the previous observation.
-            // Keep that observation queued for the resume writer.
+            // A pause without a position (or a stationary paused Stale rebind)
+            // displays the previous observation. Keep any queued seek pending
+            // for the resume writer unless this is a fresh unbound start,
+            // completion, or a durable replacement carrying a new position.
             Self::Progress {
                 positions,
-                starting,
+                active,
+                fresh_start,
                 replace,
                 completed,
                 ..
-            } => starting || completed || (replace && positions.reported.is_some()),
+            } => fresh_start || completed || (active && replace && positions.reported.is_some()),
         }
     }
 
@@ -309,7 +318,7 @@ mod tests {
                 positions,
                 &runtime,
                 &paused,
-                false,
+                SessionBinding::Fresh,
                 false,
                 runtime.user_id,
                 true,
@@ -327,7 +336,7 @@ mod tests {
                 positions,
                 &runtime,
                 &paused,
-                false,
+                SessionBinding::Fresh,
                 legacy,
                 runtime.user_id,
                 true,
@@ -376,7 +385,7 @@ mod tests {
                 positions,
                 &runtime,
                 &report,
-                false,
+                SessionBinding::Fresh,
                 false,
                 runtime.user_id,
                 true,
@@ -435,17 +444,19 @@ mod tests {
         };
         let input = PlaybackProgressInfo::default();
         let position = runtime.clock.positions(Some(900_000_000), 1, None);
-        let plan = |start, legacy, caller, persisted| {
-            progress(position, &runtime, &input, start, legacy, caller, persisted)
+        let plan = |binding, legacy, caller, persisted| {
+            progress(
+                position, &runtime, &input, binding, legacy, caller, persisted,
+            )
         };
-        assert!(!plan(false, false, runtime.user_id, true).writes());
-        for (start, legacy, caller, persisted) in [
-            (true, false, runtime.user_id, true),
-            (false, true, runtime.user_id, true),
-            (false, false, Uuid::new_v4(), true),
-            (false, false, runtime.user_id, false),
+        assert!(!plan(SessionBinding::Fresh, false, runtime.user_id, true).writes());
+        for (binding, legacy, caller, persisted) in [
+            (SessionBinding::Unbound, false, runtime.user_id, true),
+            (SessionBinding::Fresh, true, runtime.user_id, true),
+            (SessionBinding::Fresh, false, Uuid::new_v4(), true),
+            (SessionBinding::Fresh, false, runtime.user_id, false),
         ] {
-            let action = plan(start, legacy, caller, persisted);
+            let action = plan(binding, legacy, caller, persisted);
             assert!(action.writes() && action.replaces_progress());
         }
         let ending = runtime.clock.positions(Some(23_900_000_000), 1, None);
@@ -453,7 +464,7 @@ mod tests {
             ending,
             &runtime,
             &input,
-            false,
+            SessionBinding::Fresh,
             false,
             runtime.user_id,
             true,

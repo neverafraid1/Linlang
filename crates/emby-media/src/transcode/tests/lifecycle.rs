@@ -896,6 +896,110 @@ async fn stop_between_progressive_hw_exit_and_sw_fallback_prevents_sw_spawn() {
 }
 
 #[tokio::test]
+async fn stop_during_sw_fallback_spawn_revokes_reservation_and_kills_racing_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = dir.path().join("fake-race-ffmpeg.sh");
+    // Hardware pass fails with allowlisted VAAPI init error; software fallback
+    // emits bytes and stays alive until killed so we verify cancellation reaps it.
+    let script = r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *vaapi*)
+      echo 'Device creation failed: -19' >&2
+      echo 'Failed to initialise VAAPI connection' >&2
+      exit 1
+      ;;
+  esac
+done
+printf 'sw-stream'
+exec tail -f /dev/null
+"#;
+    tokio::fs::write(&script_path, script).await.unwrap();
+    let mut perms = tokio::fs::metadata(&script_path)
+        .await
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    tokio::fs::set_permissions(&script_path, perms)
+        .await
+        .unwrap();
+
+    let manager = Arc::new(TranscodeManager::new(&script_path, dir.path()));
+    let user_id = Uuid::new_v4();
+    let before_register = Arc::new(Notify::new());
+    let resume_register = Arc::new(Notify::new());
+    let params = TranscodeParams {
+        input: "/media/movie.mkv".into(),
+        video_codec: Some("h264".into()),
+        audio_codec: Some("aac".into()),
+        container: "mp4".into(),
+        hw_accel: Some(crate::hardware::HardwareAcceleration::Vaapi),
+        ..Default::default()
+    };
+
+    let entered = before_register.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    let task_manager = Arc::clone(&manager);
+    let task_before = Arc::clone(&before_register);
+    let task_resume = Arc::clone(&resume_register);
+    let handle = tokio::spawn(async move {
+        task_manager
+            .start_progressive_with_register_hook(
+                params,
+                "ps-register-race".into(),
+                "dev-1".into(),
+                "42".into(),
+                Some(user_id),
+                true,
+                task_before,
+                task_resume,
+            )
+            .await
+    });
+
+    // Wait until SW fallback holds `session_lock` and has spawned its child,
+    // right before acquiring `registry_lock` to publish it.
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("SW fallback should spawn and pause before registry publication");
+
+    // Start Stop while SW fallback still holds `session_lock`: `stop_snapshot(..., true)`
+    // must atomically revoke the reservation under `registry_lock` before awaiting `session_lock`.
+    let mut stop_fut = Box::pin(manager.stop_for_caller("ps-register-race", user_id, "dev-1"));
+    assert!(
+        futures_util::poll!(&mut stop_fut).is_pending(),
+        "Stop must block on session_lock while SW fallback holds it"
+    );
+    assert!(
+        !manager
+            .progressive_fallbacks
+            .contains_key("ps-register-race"),
+        "stop_snapshot must revoke matching progressive fallback reservation immediately under registry_lock"
+    );
+
+    // Release SW fallback: it must observe the revoked reservation under `registry_lock`,
+    // kill the newly spawned child, and return TranscodeError without publishing an active task.
+    resume_register.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("SW fallback should abort promptly")
+        .unwrap();
+    assert!(matches!(result, Err(MediaError::TranscodeError(_))));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), stop_fut)
+            .await
+            .expect("Stop should finish once SW fallback releases session_lock")
+    );
+    assert!(manager.active_tasks.is_empty());
+    assert!(manager.process_controls.is_empty());
+    assert!(manager.progressive_fallbacks.is_empty());
+}
+
+#[tokio::test]
 async fn permanent_input_error_does_not_trigger_hw_fallback_while_hw_init_error_does() {
     use std::os::unix::fs::PermissionsExt;
 

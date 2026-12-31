@@ -16,6 +16,20 @@ fn nonempty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a 
     obj.get(key)?.as_str().filter(|s| !s.is_empty())
 }
 
+fn stream_bit_rate(obj: &Map<String, Value>) -> Option<i32> {
+    obj.get("bit_rate")
+        .and_then(json_as_i64)
+        .filter(|&bps| bps > 0)
+        .or_else(|| {
+            let tags = obj.get("tags").and_then(Value::as_object)?;
+            tags.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("BPS"))
+                .and_then(|(_, val)| json_as_i64(val))
+                .filter(|&bps| bps > 0)
+        })
+        .map(|bps| i32::try_from(bps).unwrap_or(i32::MAX))
+}
+
 pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
     let raw_streams = value
         .get("streams")
@@ -60,6 +74,7 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
                 ms.height = strict_i32_field(obj, "height");
                 ms.profile = nonempty_str_field(obj, "profile").map(str::to_string);
                 ms.level = strict_i32_field(obj, "level").and_then(codec_level);
+                ms.bit_rate = stream_bit_rate(obj);
                 ms.bit_depth = obj
                     .get("bits_per_raw_sample")
                     .and_then(json_as_i32)
@@ -115,7 +130,7 @@ pub fn parse_ffprobe(value: &Value) -> Result<MediaFacts, String> {
                     .map(str::to_string)
                     .or_else(|| channel_layout_label(ms.channels));
                 ms.profile = nonempty_str_field(obj, "profile").map(str::to_string);
-                ms.bit_rate = obj.get("bit_rate").and_then(json_as_i32);
+                ms.bit_rate = stream_bit_rate(obj);
             }
             TrackKind::Subtitle => {
                 set_embedded_subtitle_delivery(&mut ms);
@@ -197,4 +212,55 @@ fn json_as_f64(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_ffprobe_extracts_video_and_audio_bit_rates_and_mkv_bps_fallback() {
+        let payload = json!({
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "bit_rate": "8500000"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "dts",
+                    "channels": 6,
+                    "tags": {
+                        "BPS": "1536000"
+                    }
+                },
+                {
+                    "index": 2,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "tags": {
+                        "bps": "18200000"
+                    }
+                }
+            ],
+            "format": {
+                "format_name": "matroska,webm",
+                "duration": "120.0",
+                "size": "150000000"
+            }
+        });
+        let facts = parse_ffprobe(&payload).unwrap();
+        assert_eq!(facts.tracks.len(), 3);
+        assert_eq!(facts.tracks[0].bit_rate, Some(8_500_000));
+        assert_eq!(facts.tracks[1].bit_rate, Some(1_536_000));
+        assert_eq!(facts.tracks[2].bit_rate, Some(18_200_000));
+    }
 }

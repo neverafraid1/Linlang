@@ -226,7 +226,6 @@ pub struct Browse {
     media_cache: emby_catalog::MediaReadCache,
     pub probes: crate::media_probe::PlaybackProbes,
     item_dto_gate: Arc<DynamicGate>,
-    remote_client: bool,
 }
 impl crate::runtime::ServiceFactory {
     pub fn browse(&self) -> Browse {
@@ -242,37 +241,10 @@ impl crate::runtime::ServiceFactory {
             item_dto_gate: Arc::new(DynamicGate::new(
                 emby_core::config::default_item_dto_concurrency(),
             )),
-            remote_client: false,
         }
     }
 }
 impl Browse {
-    pub fn with_remote_client(mut self, is_remote: bool) -> Self {
-        self.remote_client = is_remote;
-        self
-    }
-
-    pub async fn network_settings(&self) -> AppResult<crate::runtime::ClientNetworkConfig> {
-        self.libraries.runtime_config.client_network(&self.db).await
-    }
-
-    pub async fn load_access(&self, user_id: Uuid) -> AppResult<UserAccessContext> {
-        let mut access = UserAccessContext::load(self.catalog_access(), user_id).await?;
-        if self.remote_client {
-            let global_limit = self
-                .libraries
-                .runtime_config
-                .remote_client_bitrate_limit(&self.db)
-                .await?;
-            let cap = emby_core::media_info::effective_remote_bitrate_cap(
-                access.remote_client_bitrate_limit,
-                global_limit,
-            );
-            access = access.with_remote_bitrate_cap(cap);
-        }
-        Ok(access)
-    }
-
     pub fn set_item_dto_concurrency(&self, limit: usize) {
         self.item_dto_gate
             .set_limit(limit.clamp(1, emby_core::config::MAX_ITEM_DTO_CONCURRENCY));

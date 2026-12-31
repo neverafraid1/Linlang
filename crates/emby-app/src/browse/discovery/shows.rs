@@ -34,7 +34,7 @@ pub async fn get_next_up(
         None => None,
     };
 
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let (effective_library_ids, allowed_series_ids) = if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -167,7 +167,7 @@ async fn virtual_episode_response(
     kind: VirtualEpisodeKind,
 ) -> AppResult<Value> {
     let user_id = user_id_from_query(auth, q.user_id.as_deref())?;
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let series_id = if let Some(parent_id) = q
         .parent_id
         .as_deref()
@@ -258,7 +258,7 @@ pub async fn get_seasons(
     q: BrowseQuery,
 ) -> AppResult<Value> {
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let list_options = q.list_options(ItemProjection::ShowBrowse, true);
     let series_row = require_show_series(&state, &id, &access, list_options.load_images()).await?;
     let series_id = series_row.id;
@@ -353,7 +353,6 @@ pub(super) fn show_episodes_cache_key(
         scope,
         access.can_download,
         access.stream_limited,
-        access.effective_remote_bitrate_cap,
         enable_pinyin_sort,
         q,
     ))
@@ -376,7 +375,7 @@ pub async fn get_episodes(
     let user_id = user_id_from_query(&auth, q.user_id.as_deref())?;
     let user_cache_epoch = state.media_cache.user_media_read_cache_epoch(user_id);
     let sort_flags = state.search_sort_flags().await;
-    let access = state.load_access(user_id).await?;
+    let access = UserAccessContext::load(state.catalog_access(), user_id).await?;
     let cache_key = show_episodes_cache_key(
         user_id,
         path_item_id,

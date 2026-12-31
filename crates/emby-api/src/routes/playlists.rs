@@ -1,12 +1,10 @@
 //! PlaylistService route handlers.
 
-use std::net::SocketAddr;
-
 use crate::error::{ApiError, ApiResult};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Extension, Path, Query, State},
-    http::{HeaderMap, Method, StatusCode},
+    extract::{Extension, Path, Query, State},
+    http::{Method, StatusCode},
     response::IntoResponse,
     routing::{get, post},
 };
@@ -132,8 +130,6 @@ async fn get_playlist_items(
     Extension(auth): Extension<AuthenticatedUser>,
     Path(id): Path<String>,
     Query(q): Query<PlaylistItemsQuery>,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> ApiResult<impl IntoResponse> {
     let playlist = state.actor(&auth).playlist(parse_playlist_id(&id)?).await?;
     let user_id = q
@@ -142,20 +138,6 @@ async fn get_playlist_items(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| ApiError::ValidationError("Invalid user ID".into()))?;
-    let net = state.network_settings().await?;
-    let peer_ip = connect_info.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let client_ip = crate::access::resolve_client_ip_with_networks(
-        &headers,
-        peer_ip,
-        net.is_behind_proxy,
-        &net.local_networks,
-    )
-    .map(|ip| ip.to_canonical());
-    let is_remote = !crate::access::is_in_local_network(client_ip, &net.local_networks);
-    let visibility_user_id = user_id.unwrap_or(auth.user_id);
-    let remote_bitrate_cap = state
-        .remote_bitrate_cap_for_user(visibility_user_id, is_remote)
-        .await?;
     let page = playlist
         .page(emby_catalog::playlists::PageOptions {
             user_id,
@@ -165,7 +147,6 @@ async fn get_playlist_items(
             fields: q.fields.as_deref(),
             enable_images: q.enable_images,
             include_user_data: q.enable_user_data != Some(false),
-            remote_bitrate_cap,
         })
         .await?;
     let mut project = item_projector(

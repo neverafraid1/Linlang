@@ -40,26 +40,27 @@ pub(super) async fn hls_master(
         Ok(playback) => playback,
         Err(error) => return error.into_response(),
     };
-    if plan_stream_query_bitrates(
+    if let Err(error) = validate_source_stream_indices(&row, &q) {
+        return ApiError::from(error).into_response();
+    }
+    let (plan, budget) = match plan_stream_query_bitrates(
         &mut q,
         &row,
         &playback.video_codec,
         &playback.audio_codec,
         PlaybackOutput::Hls,
         remote_cap,
-    )
-    .is_err()
-    {
-        return remote_bitrate_forbidden_response();
-    }
+    ) {
+        Ok(planned) => planned,
+        Err(_) => return remote_bitrate_forbidden_response(),
+    };
     if method != Method::HEAD && row.play_path().is_none_or(|path| path.trim().is_empty()) {
         return (StatusCode::NOT_FOUND, "Item has no file path").into_response();
     }
-    let video_transcoding_enabled = permissions.allows("EnableVideoPlaybackTranscoding");
     let content = if method == Method::HEAD {
         Body::empty()
     } else {
-        match build_hls_master_playlist(&row, &auth, video_transcoding_enabled, &q, remote_cap) {
+        match build_hls_master_playlist(&row, &auth, &q, &plan, &budget, remote_cap) {
             Ok(manifest) => Body::from(manifest),
             Err(error) => return error.into_response(),
         }

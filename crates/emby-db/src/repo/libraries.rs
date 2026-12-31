@@ -9,6 +9,7 @@ pub(super) use deletion::{delete_checked_on, delete_unbound_target, lock_library
 
 use crate::error::DbResult;
 use chrono::Utc;
+use emby_core::library_options::canonicalize_collection_type;
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, ExprTrait, JoinType, Order, QueryFilter,
@@ -512,7 +513,11 @@ pub(super) async fn insert_on(
     let model = ActiveModel {
         kind: Set(kind.to_owned()),
         name: Set(name.to_owned()),
-        r#type: Set(library_type.to_owned()),
+        r#type: Set(if kind == "physical" {
+            canonicalize_collection_type(library_type)
+        } else {
+            library_type.to_owned()
+        }),
         paths: Set(paths.clone()),
         options: Set(options.clone()),
         ..Default::default()
@@ -582,7 +587,8 @@ where
             || current.kind != expected.kind
             || current.external_list_id.is_some()
             || is_system_boxsets_library(&current)
-            || current.r#type != library_type
+            || canonicalize_collection_type(&current.r#type)
+                != canonicalize_collection_type(library_type)
             || current.paths != expected.paths
             || current.name != expected.name
             || current.options.get("LinlangEmbyImport") != expected.options.get("LinlangEmbyImport")
@@ -590,12 +596,17 @@ where
             return Err(conflict().into());
         }
         let merged = merge(&current)?;
-        let changed = current.name != name || current.paths != *paths || current.options != merged;
+        let canonical = canonicalize_collection_type(library_type);
+        let changed = current.name != name
+            || current.r#type != canonical
+            || current.paths != *paths
+            || current.options != merged;
         if changed {
             Libraries::update_many()
                 .filter(Column::Id.eq(current.id))
                 .col_expr(Column::Name, Expr::val(name.to_owned()))
                 .col_expr(Column::Paths, Expr::val(paths.clone()))
+                .col_expr(Column::Type, Expr::val(canonical))
                 .col_expr(Column::Options, Expr::val(merged))
                 .exec(&tx)
                 .await

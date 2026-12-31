@@ -1,7 +1,20 @@
-use super::source::*;
-use super::*;
+use super::scan::{LibraryScan, existing_item_needs_metadata_refresh, remove_deleted_media_cache};
+use super::source::{
+    media_info_requires_background_probe, media_target_for_log, read_resolved_strm_source,
+};
+use crate::artifacts::remove_version_caches;
+use emby_db::repo::items;
+use emby_library::hierarchy::HierarchyItem;
 use emby_library::ingestion::{Added, Existing, Folder, IndexBatchSink};
+use emby_library::mount::ScanReadError;
 use emby_library::source::SourceResolverPort;
+use emby_scraping::queue::{
+    MetadataPlan, MetadataWorkQueue, ProbePlan, QueuedMetadataItem,
+    item_needs_image_scrape_with_backdrops, item_needs_tvdb_crosswalk,
+};
+use std::path::{Path, PathBuf};
+use tracing::debug;
+
 pub fn needs_metadata_or_artwork(
     item: &HierarchyItem,
     item_type: &str,
@@ -57,6 +70,65 @@ async fn enqueue_folder(
     item.replace_local_image_paths = images;
     queue.push(item).await?;
     Ok(())
+}
+
+fn existing_item_plan(
+    scan: &LibraryScan,
+    existing: &items::ScannerMediaItemRow,
+    discovered: &emby_scanner::scanner::DiscoveredItem,
+    content_changed: bool,
+    episode_identity_reset: bool,
+) -> (ProbePlan, bool) {
+    let opts = &scan.opts;
+    // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
+    // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
+    let has_sibling_sidecar = scan.enhancements.prefer_strm_mediainfo_sidecar
+        && discovered.mediainfo_sidecar_path.is_some();
+    let has_central_sidecar =
+        scan.enhancements.prefer_strm_mediainfo_sidecar && scan.central_mediainfo_dir_exists;
+    let has_offline_sidecar = has_sibling_sidecar || has_central_sidecar;
+    let not_scraped = episode_identity_reset || existing.provider_ids == serde_json::json!({});
+    let not_probed = media_info_requires_background_probe(
+        &existing.media_streams,
+        existing.strm_target.as_deref(),
+        scan.enhancements.extract_remote_strm_media_info,
+        has_offline_sidecar,
+    );
+    let missing_images = episode_identity_reset
+        || item_needs_image_scrape_with_backdrops(
+            &existing.r#type,
+            Some(discovered.media_path.as_path()),
+            &existing.image_tags,
+            &existing.backdrop_image_tags,
+            opts,
+            &discovered.image_paths,
+        );
+    let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
+        &existing.r#type,
+        &existing.provider_ids,
+        opts,
+        scan.tvdb_available,
+    );
+    // A replacement cannot reuse its old sidecar. For unchanged media,
+    // both sibling and central offline mediainfo sidecars remain usable
+    // under `ProbePlan::Resolve` even when live stream probing is disabled.
+    let probe = match (content_changed, scan.extract_media_info) {
+        (true, true) => ProbePlan::Live,
+        (false, _) if not_probed && (scan.extract_media_info || has_offline_sidecar) => {
+            ProbePlan::Resolve
+        }
+        _ => ProbePlan::Skip,
+    };
+    let needs_metadata = episode_identity_reset
+        || existing_item_needs_metadata_refresh(
+            scan.is_incremental_scan && !scan.manual_metadata_refresh,
+            not_scraped,
+            missing_images,
+            missing_tvdb_crosswalk,
+            discovered.nfo_path.is_some(),
+            !discovered.image_paths.is_empty(),
+        );
+    (probe, needs_metadata)
 }
 
 pub struct Planner<'a> {
@@ -122,55 +194,13 @@ impl IndexBatchSink for Planner<'_> {
             item_type: requeue_type,
         } = facts;
         let scan = self.scan;
-        let opts = &scan.opts;
-        // 未刮削、未探测、集号/父剧变更拆分，或配置要求的封面仍缺失时重新入队。
-        // ProviderIds 只能说明识别成功，不能说明图片下载也已完成。
-        let has_sibling_sidecar = scan.enhancements.prefer_strm_mediainfo_sidecar
-            && discovered.mediainfo_sidecar_path.is_some();
-        let has_central_sidecar =
-            scan.enhancements.prefer_strm_mediainfo_sidecar && scan.central_mediainfo_dir_exists;
-        let has_offline_sidecar = has_sibling_sidecar || has_central_sidecar;
-        let not_scraped = episode_identity_reset || existing.provider_ids == serde_json::json!({});
-        let not_probed = media_info_requires_background_probe(
-            &existing.media_streams,
-            existing.strm_target.as_deref(),
-            scan.enhancements.extract_remote_strm_media_info,
-            has_offline_sidecar,
+        let (probe, needs_metadata) = existing_item_plan(
+            scan,
+            &existing,
+            discovered,
+            content_changed,
+            episode_identity_reset,
         );
-        let missing_images = episode_identity_reset
-            || item_needs_image_scrape_with_backdrops(
-                &existing.r#type,
-                Some(discovered.media_path.as_path()),
-                &existing.image_tags,
-                &existing.backdrop_image_tags,
-                opts,
-                &discovered.image_paths,
-            );
-        let missing_tvdb_crosswalk = item_needs_tvdb_crosswalk(
-            &existing.r#type,
-            &existing.provider_ids,
-            opts,
-            scan.tvdb_available,
-        );
-        // A replacement cannot reuse its old sidecar. For unchanged media,
-        // both sibling and central offline mediainfo sidecars remain usable
-        // under `ProbePlan::Resolve` even when live stream probing is disabled.
-        let probe = match (content_changed, scan.extract_media_info) {
-            (true, true) => ProbePlan::Live,
-            (false, _) if not_probed && (scan.extract_media_info || has_offline_sidecar) => {
-                ProbePlan::Resolve
-            }
-            _ => ProbePlan::Skip,
-        };
-        let needs_metadata = episode_identity_reset
-            || existing_item_needs_metadata_refresh(
-                scan.is_incremental_scan && !scan.manual_metadata_refresh,
-                not_scraped,
-                missing_images,
-                missing_tvdb_crosswalk,
-                discovered.nfo_path.is_some(),
-                !discovered.image_paths.is_empty(),
-            );
         let (changed_nfo, changed_images) =
             changed_assets(scan, discovered.nfo_path.as_ref(), &discovered.image_paths);
         let metadata = match (scan.refresh_metadata, needs_metadata) {

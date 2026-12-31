@@ -161,6 +161,8 @@ pub use versions::{
     remove_alternate_media_sources, visible_version_identity,
 };
 pub(crate) use write::decode_locked_fields;
+pub use write::migrate_renamed_directory_paths_in_roots;
+pub use write::migrate_renamed_file_path_in_roots;
 pub use write::{
     DeletedMediaCleanup, EpisodeStructureUpdate, ManualIdentificationOutcome, MediaItemInsert,
     MediaItemUpdate, MigrationArtwork, MigrationMetadata, MigrationOutcome, MigrationWrite,

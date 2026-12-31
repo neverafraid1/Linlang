@@ -815,16 +815,22 @@ fn coalesce_queue_entries(
     for entry in entries {
         coalesced.force_title_search |= entry.force_title_search;
         coalesced.is_new |= entry.is_new;
+        if entry_observed_moved(entry, live_path, is_synthetic) {
+            if coalesced.name.trim().is_empty() && !entry.name.trim().is_empty() {
+                coalesced.name.clone_from(&entry.name);
+            }
+            if coalesced.production_year.is_none() && entry.production_year.is_some() {
+                coalesced.production_year = entry.production_year;
+            }
+            continue;
+        }
+        any_unmoved = true;
         if !entry.name.trim().is_empty() {
             coalesced.name.clone_from(&entry.name);
         }
         if entry.production_year.is_some() {
             coalesced.production_year = entry.production_year;
         }
-        if entry_observed_moved(entry, live_path, is_synthetic) {
-            continue;
-        }
-        any_unmoved = true;
         if let Some(media) = entry.media_path.as_deref().filter(|p| !p.trim().is_empty()) {
             coalesced.media_path = Some(media.to_owned());
         }

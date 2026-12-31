@@ -18,10 +18,12 @@ use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
+use super::scan::{LibraryScan, scan_is_cancelled};
 use super::source::media_info_requires_background_probe;
-use super::{LibraryScan, ScanChanges, scan_is_cancelled};
 use crate::analysis::{intro as intro_detection, previews as video_previews};
 use emby_core::library_options::library_option_bool;
+use emby_library::mount::{check_probe_mount, path_backed_off};
+use emby_library::reconcile::ScanChanges;
 use emby_scraping::queue::{MetadataPlan, MetadataWork, ProbePlan, QueuedMetadataItem};
 
 const POST_SCAN_LOAD_CHUNK: usize = 256;
@@ -417,8 +419,9 @@ impl LibraryScan {
             }
             return Ok(HashSet::new());
         };
-        let defer_movie_collection_sync = self.lib.r#type == "movies"
-            && library_option_bool(&self.opts, "ImportCollections", false);
+        let defer_movie_collection_sync =
+            emby_core::library_options::is_movie_collection_type(&self.lib.r#type)
+                && library_option_bool(&self.opts, "ImportCollections", false);
         let base_scrape_options =
             BaseScrapeOptions::for_scan(&self.opts, &self.lib.name, defer_movie_collection_sync);
         let post = Arc::new(PostScan {
@@ -725,7 +728,7 @@ impl PostScan {
             return;
         }
         let source = emby_media::strm::MediaSource::from_resolved_strm_target(path.to_owned());
-        if !source.is_remote() && super::path_backed_off(&self.scan.protection, Path::new(path)) {
+        if !source.is_remote() && path_backed_off(&self.scan.protection, Path::new(path)) {
             debug!(
                 "Skipping media probe for '{}' during mount probe backoff",
                 queued.name
@@ -787,11 +790,23 @@ impl PostScan {
         let Some(outcome) = until_cancelled(cancel_rx, probe).await else {
             return;
         };
+        self.track_missing_parent(stored_row, path, source.is_remote(), outcome.as_ref().err());
+        self.record_probe_outcome(stored_row, &queued.name, path, source.is_remote(), outcome)
+            .await;
+    }
+
+    fn track_missing_parent(
+        &self,
+        stored_row: &MediaItemRow,
+        path: &str,
+        is_remote: bool,
+        error: Option<&emby_media::MediaError>,
+    ) {
         if let Some(parent) = super::recovery::missing_parent(
             path,
-            source.is_remote(),
+            is_remote,
             stored_row.strm_target().is_some(),
-            outcome.as_ref().err(),
+            error,
         ) && stored_row.path.as_deref() == Some(path)
         {
             let mut tracking = lock_unpoisoned(&self.tracking);
@@ -799,8 +814,6 @@ impl PostScan {
                 tracking.missing_parents.insert(parent.to_owned());
             }
         }
-        self.record_probe_outcome(stored_row, &queued.name, path, source.is_remote(), outcome)
-            .await;
     }
 
     async fn record_probe_outcome(
@@ -820,7 +833,7 @@ impl PostScan {
             Ok(None) => {}
             Err(e) => {
                 if !is_remote && emby_media::probe::is_probe_timeout_error(&e) {
-                    super::check_probe_mount(
+                    check_probe_mount(
                         &self.scan.library_paths,
                         Path::new(path),
                         self.scan.delete_policy.sentinel.as_deref(),

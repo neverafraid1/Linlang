@@ -1,8 +1,25 @@
 //! A recursive walk triggered by a single file is only a discovery hint.
 //! Deletion requires an explicit, fully enumerated non-root directory.
-use super::*;
+use super::IndexingService;
+use super::dispatcher::InterruptedScans;
+use super::scan::{IncrementalScan, scan_is_cancelled, scan_single_library};
+use super::scan_queue::{
+    MAX_TRACKED_CHANGED_SIDECARS, PendingScanQueue, extend_changed_sidecars_bounded,
+    is_trackable_changed_sidecar, queue_incremental_scan_request, queue_scan_request,
+};
+use emby_db::repo::libraries;
 use emby_db::repo::settings;
+use emby_library::mount::{
+    SharedMountProtection, configured_library_root_paths, probe_metadata, probe_with_backoff,
+    scan_root_for_path, with_mount_protection,
+};
+use emby_scanner::scanner::ScanTarget;
 use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tracing::{error, warn};
 
 // A full scan alone cannot replace an existing image or refresh an edited
 // NFO. Retain only the bounded sidecar hints, never replay destructive events.
@@ -246,6 +263,7 @@ pub(super) async fn rescan_missing(
             }),
             &HashSet::new(),
             false,
+            false,
             cancel_rx,
             protection,
             &rt,
@@ -258,6 +276,8 @@ pub(super) async fn rescan_missing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use emby_library::mount::MountProtectionState;
+    use std::sync::Arc;
 
     #[test]
     fn interrupted_libraries_require_valid_ids_and_sidecars() {

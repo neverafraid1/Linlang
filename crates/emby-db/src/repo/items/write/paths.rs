@@ -1,5 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use emby_core::library_options::{
+    enable_multi_version_by_files,
+    file_grouping::{automatic_source_group, movie_folder_context, strm_display_file_stem},
+    physical_library_roots, valid_library_path,
+};
 
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
@@ -12,14 +18,14 @@ use super::{DbError, DbResult, JsonValue, PgPool, Uuid};
 use crate::{
     entities::{
         images::{Column as ImgCol, Entity as Images},
-        libraries::{Column as LibCol, Entity as Libraries},
+        libraries::{Entity as Libraries, Model as Library},
         media_entities::{Column as EntCol, Entity as MediaEntities},
         media_presentations::{Column as PresCol, Entity as MediaPresentations},
         media_versions::{Column as VerCol, Entity as MediaVersions},
         metadata_scrape_queue::{Column as QueueCol, Entity as MetadataScrapeQueue},
     },
     orm::{col_eq_any, col_in_scope, col_ne_all, orm_db, orm_err},
-    repo::{directory_like_pattern, locks},
+    repo::{directory_like_pattern, items::version_locks, lock_ordered_texts, locks},
 };
 
 const RENAME_BATCH_SIZE: usize = 256;
@@ -117,46 +123,122 @@ pub(crate) fn rewrite_directory_child_path(
     }
 }
 
-/// Update a single renamed media file's path in place, preserving its identity
-/// and the user state associated with it.
+#[derive(Clone, Copy)]
+enum RootAuthorization {
+    EnforceConfiguredRoots,
+    Unchecked,
+}
+
+impl RootAuthorization {
+    // Low-level catalog moves can refer to paths outside the current mounts.
+    // Both modes use the same persisted grouping policy and transaction locks.
+    fn policy(
+        self,
+        library: &Library,
+        old: &str,
+        new: &str,
+    ) -> DbResult<Option<(Vec<PathBuf>, bool)>> {
+        let roots = match self {
+            Self::EnforceConfiguredRoots => {
+                let Some(roots) = authorized_roots(library, old, new)? else {
+                    return Ok(None);
+                };
+                roots
+            }
+            Self::Unchecked => {
+                physical_library_roots(&library.paths).map_err(DbError::ValidationError)?
+            }
+        };
+        let enabled =
+            enable_multi_version_by_files(&library.options).map_err(DbError::ValidationError)?;
+        Ok(Some((roots, enabled)))
+    }
+}
+
+/// Move a catalog file without authorizing filesystem event endpoints.
 pub async fn migrate_renamed_file_path(
     pool: &PgPool,
     library_id: i64,
-    old_path: &str,
-    new_path: &str,
+    old: &str,
+    new: &str,
 ) -> DbResult<RenamedPathOutcome> {
-    if old_path == new_path {
-        return Ok(RenamedPathOutcome::default());
-    }
-    let rename = Rename::File {
-        old: old_path,
-        new: new_path,
-    };
-    run_rename(&orm_db(pool), library_id, rename).await
+    run_rename(
+        &orm_db(pool),
+        library_id,
+        Rename::File { old, new },
+        RootAuthorization::Unchecked,
+    )
+    .await
 }
 
-/// Batch-update paths at or beneath the old directory within one library.
+/// Authorize both endpoints against the locked library for realtime migration.
+pub async fn migrate_renamed_file_path_in_roots(
+    pool: &PgPool,
+    library_id: i64,
+    old: &str,
+    new: &str,
+) -> DbResult<RenamedPathOutcome> {
+    run_rename(
+        &orm_db(pool),
+        library_id,
+        Rename::File { old, new },
+        RootAuthorization::EnforceConfiguredRoots,
+    )
+    .await
+}
+
+/// Move a catalog subtree without authorizing filesystem event endpoints.
 pub async fn migrate_renamed_directory_paths(
     pool: &PgPool,
     library_id: i64,
-    old_dir: &str,
-    new_dir: &str,
+    old: &str,
+    new: &str,
 ) -> DbResult<RenamedPathOutcome> {
-    let old = old_dir.trim_end_matches('/');
-    let new = new_dir.trim_end_matches('/');
-    if old.is_empty() || new.is_empty() || old == new {
-        return Ok(RenamedPathOutcome::default());
-    }
-    run_rename(&orm_db(pool), library_id, Rename::Directory { old, new }).await
+    run_rename(
+        &orm_db(pool),
+        library_id,
+        Rename::Directory { old, new },
+        RootAuthorization::Unchecked,
+    )
+    .await
+}
+
+/// Authorize both endpoints before changing any directory assets or versions.
+pub async fn migrate_renamed_directory_paths_in_roots(
+    pool: &PgPool,
+    library_id: i64,
+    old: &str,
+    new: &str,
+) -> DbResult<RenamedPathOutcome> {
+    run_rename(
+        &orm_db(pool),
+        library_id,
+        Rename::Directory { old, new },
+        RootAuthorization::EnforceConfiguredRoots,
+    )
+    .await
 }
 
 async fn run_rename(
     db: &DatabaseConnection,
     library_id: i64,
     rename: Rename<'_>,
+    authorization: RootAuthorization,
 ) -> DbResult<RenamedPathOutcome> {
+    let rename = match rename {
+        Rename::File { old, new } if old == new => return Ok(RenamedPathOutcome::default()),
+        Rename::Directory { old, new } => {
+            let old = old.trim_end_matches('/');
+            let new = new.trim_end_matches('/');
+            if old.is_empty() || new.is_empty() || old == new {
+                return Ok(RenamedPathOutcome::default());
+            }
+            Rename::Directory { old, new }
+        }
+        file => file,
+    };
     let tx = db.begin().await.map_err(orm_err)?;
-    let outcome = apply_rename(&tx, library_id, rename).await?;
+    let outcome = apply_rename(&tx, library_id, rename, authorization).await?;
     if outcome.conflicted {
         tx.rollback().await.map_err(orm_err)?;
     } else {
@@ -181,36 +263,262 @@ struct VersionPathQueryRow {
     path: Option<String>,
 }
 
+// FOR KEY SHARE allows a paths update. FOR SHARE serializes with folder
+// detachment while still allowing independent migrations in the same library.
+async fn locked_library(tx: &DatabaseTransaction, id: i64) -> DbResult<Option<Library>> {
+    Libraries::find_by_id(id)
+        .lock_shared()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+}
+
+fn authorized_roots(library: &Library, old: &str, new: &str) -> DbResult<Option<Vec<PathBuf>>> {
+    if library.kind != "physical" || library.r#type.trim().eq_ignore_ascii_case("boxsets") {
+        return Ok(None);
+    }
+    let roots = physical_library_roots(&library.paths).map_err(DbError::ValidationError)?;
+    let inside =
+        |path: &Path| valid_library_path(path) && roots.iter().any(|root| path.starts_with(root));
+    Ok((inside(Path::new(old)) && inside(Path::new(new))).then_some(roots))
+}
+
+#[derive(PartialEq, Eq, sea_orm::FromQueryResult)]
+struct FileOwner {
+    id: i64,
+    entity_id: i64,
+    presentation_id: i64,
+    item_type: String,
+    grouping_mode: String,
+    source_group: Option<String>,
+}
+
+async fn file_owner(
+    tx: &DatabaseTransaction,
+    library: i64,
+    old: &str,
+) -> DbResult<Option<FileOwner>> {
+    MediaVersions::find()
+        .select_only()
+        .columns([VerCol::Id, VerCol::EntityId, VerCol::PresentationId])
+        .column_as(EntCol::Type, "item_type")
+        .columns([PresCol::GroupingMode, PresCol::SourceGroup])
+        .inner_join(MediaEntities)
+        .inner_join(MediaPresentations)
+        .filter(VerCol::LibraryId.eq(library))
+        .filter(VerCol::Path.eq(old))
+        .filter(VerCol::IsSynthetic.eq(false))
+        .into_model::<FileOwner>()
+        .one(tx)
+        .await
+        .map_err(orm_err)
+}
+
+impl FileOwner {
+    fn destination_group(&self, roots: &[PathBuf], new: &Path, enabled: bool) -> Option<String> {
+        if self.grouping_mode != "auto" || !matches!(self.item_type.as_str(), "Movie" | "Episode") {
+            return self.source_group.clone();
+        }
+        if !enabled {
+            return None;
+        }
+        let raw = new.file_stem()?.to_str()?;
+        let stem = strm_display_file_stem(raw, emby_core::media_info::is_strm_file(new));
+        let folder = (self.item_type == "Movie")
+            .then(|| movie_folder_context(new, roots, &stem))
+            .flatten();
+        automatic_source_group(enabled, &self.item_type, new, &stem, folder)
+    }
+
+    async fn lock_groups(
+        &self,
+        tx: &DatabaseTransaction,
+        library: i64,
+        destination: Option<&str>,
+    ) -> DbResult<()> {
+        if self.source_group.as_deref() == destination {
+            return Ok(());
+        }
+        let mut keys: Vec<_> = [self.source_group.as_deref(), destination]
+            .into_iter()
+            .flatten()
+            .map(|group| version_locks::source_group_key(library, &self.item_type, group))
+            .collect();
+        keys.sort_unstable();
+        lock_ordered_texts(tx, keys).await
+    }
+
+    async fn lock_membership(&self, tx: &DatabaseTransaction) -> DbResult<bool> {
+        // Only membership writers holding this owner can add/remove siblings.
+        // NO KEY UPDATE still permits the queue's foreign key checks.
+        if !locks::lock_id_exists(
+            tx,
+            MediaEntities,
+            EntCol::Id,
+            self.entity_id,
+            LockType::NoKeyUpdate,
+        )
+        .await?
+            || !locks::lock_id_exists(
+                tx,
+                MediaPresentations,
+                PresCol::Id,
+                self.presentation_id,
+                LockType::NoKeyUpdate,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        locks::lock_id_exists(
+            tx,
+            MediaVersions,
+            VerCol::Id,
+            self.id,
+            LockType::NoKeyUpdate,
+        )
+        .await
+    }
+
+    async fn regroup(
+        &self,
+        tx: &DatabaseTransaction,
+        library: i64,
+        destination: Option<String>,
+    ) -> DbResult<()> {
+        use sea_orm::ActiveValue::Set;
+        if self.grouping_mode != "auto" || self.source_group == destination {
+            return Ok(());
+        }
+        let sibling = MediaVersions::find()
+            .select_only()
+            .column(VerCol::Id)
+            .filter(VerCol::PresentationId.eq(self.presentation_id))
+            .filter(VerCol::Id.ne(self.id))
+            .into_tuple::<i64>()
+            .one(tx)
+            .await
+            .map_err(orm_err)?;
+        if sibling.is_none() {
+            MediaPresentations::update_many()
+                .col_expr(PresCol::SourceGroup, Expr::val(destination))
+                .col_expr(PresCol::DateModified, Expr::current_timestamp())
+                .filter(PresCol::Id.eq(self.presentation_id))
+                .exec(tx)
+                .await
+                .map_err(orm_err)?;
+            return Ok(());
+        }
+        // source_group is a non-unique hint. Never transfer provider ownership
+        // or content identity just because a destination release has that hint.
+        // A new presentation under the same entity keeps the composite FK valid.
+        let group = MediaPresentations::insert(crate::entities::media_presentations::ActiveModel {
+            entity_id: Set(self.entity_id),
+            library_id: Set(library),
+            source_group: Set(destination),
+            grouping_mode: Set("auto".to_owned()),
+            ..Default::default()
+        })
+        .exec(tx)
+        .await
+        .map_err(orm_err)?
+        .last_insert_id;
+        MediaVersions::update_many()
+            .col_expr(VerCol::PresentationId, Expr::val(group))
+            .filter(VerCol::Id.eq(self.id))
+            .exec(tx)
+            .await
+            .map_err(orm_err)?;
+        Ok(())
+    }
+}
+
+/// Plan the old/new advisory keys optimistically. Match insertion's lock
+/// order, then re-read membership and policy before publishing either change.
+async fn prepare_file_move(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    old: &str,
+    new: &str,
+    authorization: RootAuthorization,
+) -> DbResult<Option<Vec<VersionPathQueryRow>>> {
+    let Some(observed) = Libraries::find_by_id(library_id)
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+    else {
+        return Ok(None);
+    };
+    let Some((roots, enabled)) = authorization.policy(&observed, old, new)? else {
+        return Ok(None);
+    };
+    let Some(owner) = file_owner(tx, library_id, old).await? else {
+        let Some(current) = locked_library(tx, library_id).await? else {
+            return Ok(None);
+        };
+        return Ok(authorization
+            .policy(&current, old, new)?
+            .map(|_| Vec::new()));
+    };
+    let destination = owner.destination_group(&roots, Path::new(new), enabled);
+    owner
+        .lock_groups(tx, library_id, destination.as_deref())
+        .await?;
+    let Some(current) = locked_library(tx, library_id).await? else {
+        return Ok(None);
+    };
+    // The first read determines the group locks. Authorize the move again
+    // under FOR SHARE before using those locks to change membership.
+    if authorization.policy(&current, old, new)? != Some((roots, enabled))
+        || current.kind != observed.kind
+        || current.r#type != observed.r#type
+        || !owner.lock_membership(tx).await?
+        || file_owner(tx, library_id, old).await?.as_ref() != Some(&owner)
+    {
+        return Ok(None);
+    }
+    owner.regroup(tx, library_id, destination).await?;
+    Ok(Some(vec![VersionPathQueryRow {
+        id: owner.id,
+        path: Some(old.to_owned()),
+    }]))
+}
+
 async fn apply_rename(
     tx: &DatabaseTransaction,
     library_id: i64,
     rename: Rename<'_>,
+    authorization: RootAuthorization,
 ) -> DbResult<RenamedPathOutcome> {
-    // Pin the library before taking version and presentation locks so a
-    // cascading library deletion cannot pass us in the opposite order.
-    if !locks::lock_id_exists(tx, Libraries, LibCol::Id, library_id, LockType::KeyShare).await? {
-        return Ok(RenamedPathOutcome::default());
-    }
-
-    let candidates = match rename {
-        Rename::File { old, .. } => Condition::all().add(VerCol::Path.eq(old)),
+    let versions = match rename {
+        Rename::File { old, new } => {
+            let Some(versions) = prepare_file_move(tx, library_id, old, new, authorization).await?
+            else {
+                return Ok(RenamedPathOutcome::conflict());
+            };
+            versions
+        }
         Rename::Directory { old, new } => {
+            let Some(library) = locked_library(tx, library_id).await? else {
+                return Ok(RenamedPathOutcome::conflict());
+            };
+            if authorization.policy(&library, old, new)?.is_none() {
+                return Ok(RenamedPathOutcome::conflict());
+            }
             rename_directory_images(tx, library_id, old, new).await?;
             rename_presentations(tx, library_id, old, new).await?;
-            in_directory(VerCol::Path, old)
+            // Permit concurrent scrape queue FK checks against these versions.
+            MediaVersions::find()
+                .filter(VerCol::LibraryId.eq(library_id))
+                .filter(in_directory(VerCol::Path, old))
+                .order_by_asc(VerCol::Id)
+                .lock(LockType::NoKeyUpdate)
+                .into_partial_model::<VersionPathQueryRow>()
+                .all(tx)
+                .await
+                .map_err(orm_err)?
         }
     };
-    // Allow a batch enqueue holding a queue row to take KEY SHARE on
-    // another version for its foreign key check.
-    let versions = MediaVersions::find()
-        .filter(VerCol::LibraryId.eq(library_id))
-        .filter(candidates)
-        .order_by_asc(VerCol::Id)
-        .lock(LockType::NoKeyUpdate)
-        .into_partial_model::<VersionPathQueryRow>()
-        .all(tx)
-        .await
-        .map_err(orm_err)?;
     let mut affected_ids = Vec::new();
     let mut old_paths = HashSet::new();
     let mut new_paths = HashSet::new();
@@ -505,6 +813,7 @@ async fn rename_presentations(
         .select_only()
         .columns([PresCol::Id, PresCol::SourceGroup])
         .filter(PresCol::LibraryId.eq(library_id))
+        .filter(PresCol::GroupingMode.eq("auto"))
         .filter(in_directory(PresCol::SourceGroup, old))
         .order_by_asc(PresCol::Id)
         .lock(LockType::NoKeyUpdate)
@@ -737,6 +1046,83 @@ pub async fn update_version_path(pool: &PgPool, id: i64, path: &str) -> DbResult
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn migrations_require_both_endpoints_in_current_physical_roots() -> DbResult<()> {
+        let mut library = Library {
+            id: 1,
+            name: "Movies".into(),
+            r#type: "Movies".into(),
+            kind: "physical".into(),
+            paths: json!(["/media/A", "/media/B"]),
+            options: json!({}),
+            created_at: chrono::Utc::now().fixed_offset(),
+            last_scan_at: None,
+        };
+        let old = "/media/A/Film.mkv";
+        let new = "/media/B/Film.mkv";
+        assert!(authorized_roots(&library, old, new)?.is_some());
+        library.paths = json!(["/media/A"]);
+        assert!(authorized_roots(&library, old, new)?.is_none());
+        assert!(authorized_roots(&library, new, old)?.is_none());
+        assert!(authorized_roots(&library, old, "/media/A/../B")?.is_none());
+        assert!(authorized_roots(&library, old, "/media/AB")?.is_none());
+        assert!(
+            RootAuthorization::Unchecked
+                .policy(&library, "/before", "/after")?
+                .is_some()
+        );
+        assert!(
+            RootAuthorization::EnforceConfiguredRoots
+                .policy(&library, "/before", "/after")?
+                .is_none()
+        );
+        library.options = json!({"EnableMultiVersionByFiles": "bad"});
+        assert!(
+            RootAuthorization::EnforceConfiguredRoots
+                .policy(&library, old, old)
+                .is_err()
+        );
+        library.paths = json!(["/media/A", null]);
+        assert!(authorized_roots(&library, old, old).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn file_moves_share_discovery_keys_and_respect_manual_groups() {
+        let mut file = FileOwner {
+            id: 1,
+            entity_id: 2,
+            presentation_id: 3,
+            item_type: "Movie".into(),
+            grouping_mode: "auto".into(),
+            source_group: Some("/media/A/file:film".into()),
+        };
+        let roots = [PathBuf::from("/media")];
+        let new = Path::new("/media/B/Film.mkv");
+        assert_eq!(
+            file.destination_group(&roots, new, true).as_deref(),
+            Some("/media/B/file:film")
+        );
+        assert_eq!(file.destination_group(&roots, new, false), None);
+        assert_eq!(
+            file.destination_group(&roots, Path::new("/media/Film (2021)/Film.mkv"), true)
+                .as_deref(),
+            Some("/media/Film (2021)")
+        );
+        assert_eq!(
+            file.destination_group(&roots, Path::new("/media/B/New%20Film.strm"), true)
+                .as_deref(),
+            Some("/media/B/file:new film")
+        );
+        file.grouping_mode = "manual".into();
+        for enabled in [true, false] {
+            assert_eq!(
+                file.destination_group(&roots, new, enabled),
+                file.source_group
+            );
+        }
+    }
 
     #[test]
     fn cross_type_strm_local_rename_detection_and_payload_reset_preserve_external_subtitles() {

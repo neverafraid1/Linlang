@@ -346,31 +346,26 @@ pub fn normalize_and_validate_delete_policy_options(options: &mut Value) -> AppR
     let opts = options
         .as_object_mut()
         .ok_or_else(|| AppError::ValidationError("LibraryOptions must be an object".into()))?;
-    match opts.get("LinlangAllowMassDelete") {
-        None | Some(Value::Bool(_)) => {}
-        Some(Value::Null) => {
-            opts.remove("LinlangAllowMassDelete");
-        }
-        Some(_) => {
-            return Err(AppError::ValidationError(
-                "LinlangAllowMassDelete must be a boolean or null".into(),
-            ));
+    emby_core::library_options::validate_library_option_keys(opts)
+        .map_err(AppError::ValidationError)?;
+    for key in [
+        "LinlangAllowMassDelete",
+        "EnableMultiVersionByFiles",
+        "enableMultiVersionByFiles",
+    ] {
+        if opts
+            .get(key)
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+        {
+            return Err(AppError::ValidationError(format!(
+                "{key} must be a boolean or null"
+            )));
         }
     }
     match opts.get("LinlangMountSentinelFile") {
-        None => {}
-        Some(Value::Null) => {
-            opts.remove("LinlangMountSentinelFile");
-        }
-        Some(Value::String(value)) if value.is_empty() => {
-            opts.remove("LinlangMountSentinelFile");
-        }
+        None | Some(Value::Null) => {}
+        Some(Value::String(value)) if value.is_empty() => {}
         Some(Value::String(value)) => {
-            if value.trim() != value || value.contains(['/', '\\', '\0']) {
-                return Err(AppError::ValidationError(format!(
-                    "Invalid LinlangMountSentinelFile '{value}': must be a single file name without leading/trailing whitespace or path separators"
-                )));
-            }
             validate_sentinel_file_name(value).map_err(AppError::ValidationError)?;
         }
         Some(_) => {
@@ -379,10 +374,24 @@ pub fn normalize_and_validate_delete_policy_options(options: &mut Value) -> AppR
             ));
         }
     }
+    // Apply explicit clears only after the whole policy has passed validation.
+    for key in [
+        "LinlangAllowMassDelete",
+        "EnableMultiVersionByFiles",
+        "enableMultiVersionByFiles",
+        "LinlangMountSentinelFile",
+    ] {
+        if opts
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_str() == Some(""))
+        {
+            opts.remove(key);
+        }
+    }
     Ok(())
 }
 
-pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
+pub(crate) fn validate_library_root_paths(paths: &[String]) -> AppResult<()> {
     for path in paths {
         validate_physical_library_path(path)?;
     }
@@ -391,6 +400,11 @@ pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
     if paths.iter().any(|path| !seen.insert(Path::new(path))) {
         return Err(AppError::ValidationError("Duplicate library path".into()));
     }
+    Ok(())
+}
+
+pub async fn validate_library_paths(paths: &[String]) -> AppResult<()> {
+    validate_library_root_paths(paths)?;
     for path in paths {
         validate_library_directory(path, create_path_error).await?;
     }
@@ -649,6 +663,83 @@ mod tests {
                 "expected ValidationError for {invalid:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn library_policy_keys_are_strict_on_write_and_read() -> AppResult<()> {
+        use emby_library::mount::LibraryDeletePolicy;
+        let paths = json!(["/media"]);
+        for key in [
+            "LinlangMountSentinelFile ",
+            "linlangmountsentinelfile",
+            "LinlangMountSentinel",
+            "LinlangMountSentinellFile",
+            "LinlangAllowMassDelete ",
+            "linlangallowmassdelete",
+            "LinlangAllowMassDelet",
+            "AllowMassDelete",
+            "MountSentinelFile",
+            "DeepDelete",
+            " mount_sentinel-file ",
+            "Lin-lang_AllowMassDelete",
+            "LinlangUnknown",
+            "LinlangSystemBoxSets",
+            "AllowMassDeletionOnScan",
+        ] {
+            let mut value = json!({"LinlangAllowMassDelete": true, (key): false});
+            assert!(LibraryDeletePolicy::parse(&value, &paths).is_err(), "{key}");
+            assert!(
+                normalize_and_validate_delete_policy_options(&mut value).is_err(),
+                "{key}"
+            );
+        }
+        let mut valid = json!({
+            "LinlangAllowMassDelete": true, "LinlangMountSentinelFile": ".mounted",
+            "LinlangEmbyImport": {}, "LinlangSystemBoxsets": true, "LinlangVirtualLibrary": {},
+            "LinlangDeepDelete": false, "LinlangExtractMediaInfoDuringLibraryScan": false,
+            "LinlangRefreshMetadataDuringLibraryScan": true, "EnablePhotos": true, "Plugin": 7,
+            "EnableMultiVersionByFiles": false
+        });
+        let original = valid.clone();
+        normalize_and_validate_delete_policy_options(&mut valid)?;
+        assert_eq!(original, valid);
+        assert!(LibraryDeletePolicy::parse(&valid, &paths).is_ok());
+        let mut clear = json!({"EnableMultiVersionByFiles": null});
+        assert!(LibraryDeletePolicy::parse(&clear, &paths).is_err());
+        normalize_and_validate_delete_policy_options(&mut clear)?;
+        assert_eq!(clear, json!({}));
+        let mut corrupt =
+            json!({"EnableMultiVersionByFiles": "true", "LinlangAllowMassDelete": null});
+        assert!(normalize_and_validate_delete_policy_options(&mut corrupt).is_err());
+        assert!(corrupt.get("LinlangAllowMassDelete").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn camel_case_grouping_option_survives_create_update_and_read() -> AppResult<()> {
+        use emby_core::library_options::enable_multi_version_by_files;
+        use emby_library::mount::LibraryDeletePolicy;
+
+        let mut options = json!({
+            "enableMultiVersionByFiles": false,
+            "enablePhotos": true,
+            "PluginSetting": "kept"
+        });
+        normalize_and_validate_delete_policy_options(&mut options)?;
+        for persisted in [
+            create_library_options(Some(&options), "movies"),
+            updated_library_options(&options, "movies"),
+        ] {
+            assert_eq!(enable_multi_version_by_files(&persisted), Ok(false));
+            assert!(LibraryDeletePolicy::parse(&persisted, &json!(["/movies"])).is_ok());
+            assert_eq!(persisted["enableMultiVersionByFiles"], false);
+            assert_eq!(persisted["enablePhotos"], true);
+            assert_eq!(persisted["PluginSetting"], "kept");
+        }
+        options["EnableMultiVersionByFiles"] = json!(true);
+        assert!(normalize_and_validate_delete_policy_options(&mut options).is_err());
+        assert!(LibraryDeletePolicy::parse(&options, &json!([])).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Bounded batch ingestion and metadata scheduling during a library scan.
 
 use emby_db::repo::items::{self, MediaItemInsert, ScannerMediaItemRow};
-use emby_scanner::scanner::DiscoveredItem;
 use serde_json::json;
 use tracing::{debug, info, warn};
 
@@ -13,12 +12,16 @@ use crate::{
     source::*,
     targets::discovery_options,
 };
-use emby_core::library_options::library_option_bool;
+use emby_core::library_options::{
+    enable_multi_version_by_files, is_movie_collection_type, is_tv_collection_type,
+    library_option_bool,
+};
 use emby_scanner::{
+    ScannerResult,
     naming::*,
     scanner::{
-        ScanEvent, ScanTarget, scan_targets_stream_with_assets_cancelable,
-        scan_targets_stream_with_options_cancelable,
+        DiscoveredItem, ScanEvent, ScanOptions, ScanResult, ScanTarget,
+        scan_targets_stream_with_assets_cancelable, scan_targets_stream_with_options_cancelable,
     },
 };
 use std::{
@@ -28,12 +31,12 @@ use std::{
     sync::{Arc, LazyLock, Mutex, Weak},
     task::Poll,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 
 const SCAN_PREFETCH_CONCURRENCY: usize = 8;
 
-fn mount_prefetch_semaphore(root: &Path) -> Arc<tokio::sync::Semaphore> {
-    static MOUNT_SEMAPHORES: LazyLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Semaphore>>>> =
+fn mount_prefetch_semaphore(root: &Path) -> Arc<Semaphore> {
+    static MOUNT_SEMAPHORES: LazyLock<Mutex<HashMap<PathBuf, Weak<Semaphore>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
 
     let mut guard = MOUNT_SEMAPHORES
@@ -43,14 +46,14 @@ fn mount_prefetch_semaphore(root: &Path) -> Arc<tokio::sync::Semaphore> {
     if let Some(existing) = guard.get(root).and_then(Weak::upgrade) {
         return existing;
     }
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(SCAN_PREFETCH_CONCURRENCY));
+    let semaphore = Arc::new(Semaphore::new(SCAN_PREFETCH_CONCURRENCY));
     guard.insert(root.to_path_buf(), Arc::downgrade(&semaphore));
     semaphore
 }
 
 /// Run up to `concurrency` futures concurrently while yielding their outputs
 /// strictly in input order, borrowing cleanly from the caller's stack.
-async fn run_ordered_bounded<T, F>(
+pub(crate) async fn run_ordered_bounded<T, F>(
     futures: impl IntoIterator<Item = F>,
     concurrency: usize,
 ) -> Vec<T>
@@ -148,7 +151,7 @@ fn prefetch_plan_for_item(
     }
     match existing {
         None => PrefetchPlan::ProbeNewLocalSize,
-        Some(row) if scan.lib.r#type == "tvshows" && row.r#type != "Episode" => {
+        Some(row) if is_tv_collection_type(&scan.lib.r#type) && row.r#type != "Episode" => {
             if scan.delete_settings_ready {
                 PrefetchPlan::ProbeNewLocalSize
             } else {
@@ -284,6 +287,7 @@ pub struct ScanIngestion<S> {
     pub errors: Vec<String>,
     skipped_roots: std::collections::HashSet<std::path::PathBuf>,
     tv_cache: TvScanHierarchyCache,
+    enable_multi_version_by_files: bool,
 }
 
 fn pending_batch_items<'a>(
@@ -300,7 +304,7 @@ fn pending_batch_items<'a>(
 }
 
 impl<S: IndexBatchSink> ScanIngestion<S> {
-    fn new(sink: S) -> Self {
+    fn new(sink: S, enable_multi_version_by_files: bool) -> Self {
         Self {
             scanned_paths: Vec::new(),
             changes: ScanChanges::default(),
@@ -308,6 +312,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             errors: Vec::new(),
             skipped_roots: std::collections::HashSet::new(),
             tv_cache: TvScanHierarchyCache::default(),
+            enable_multi_version_by_files,
         }
     }
 
@@ -451,7 +456,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         scan: &LibraryIndexer<'_>,
         file: &mut NewFile,
     ) -> anyhow::Result<()> {
-        if scan.lib.r#type != "tvshows" || file.row.item_type != "Episode" {
+        if !is_tv_collection_type(&scan.lib.r#type) || file.row.item_type != "Episode" {
             return Ok(());
         }
         let tv = resolve_tv_episode_hierarchy(
@@ -483,7 +488,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         let result = match items::insert_with_status(scan.db, &file.row).await {
             Ok(result) => result,
             Err(error) => {
-                let stale_id = (scan.lib.r#type == "tvshows")
+                let stale_id = is_tv_collection_type(&scan.lib.r#type)
                     .then(|| missing_tv_parent_id(&error, file.row.series_id, file.row.season_id))
                     .flatten();
                 let Some(stale_id) = stale_id else {
@@ -515,7 +520,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
         match batch_result {
             Ok(outcomes) => Ok(outcomes),
             Err(error) => {
-                let stale_id = (scan.lib.r#type == "tvshows")
+                let stale_id = is_tv_collection_type(&scan.lib.r#type)
                     .then(|| {
                         pending.first().and_then(|first| {
                             missing_tv_parent_id(&error, first.row.series_id, first.row.season_id)
@@ -583,7 +588,7 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             match items::replace_scanned_version(scan.db, scan.lib, observed, &file.row).await {
                 Ok(result) => result,
                 Err(error) => {
-                    let stale_id = (scan.lib.r#type == "tvshows")
+                    let stale_id = is_tv_collection_type(&scan.lib.r#type)
                         .then(|| {
                             missing_tv_parent_id(&error, file.row.series_id, file.row.season_id)
                         })
@@ -604,6 +609,36 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             };
         self.sink.replaced(&cleanup).await;
         self.record_insert(scan, file, (id, entity, created)).await
+    }
+
+    async fn resolve_hierarchy(
+        &mut self,
+        scan: &LibraryIndexer<'_>,
+        file_stem: &str,
+        path: &Path,
+        existing: Option<&ScannerMediaItemRow>,
+    ) -> anyhow::Result<Option<ResolvedTvHierarchy>> {
+        if !is_tv_collection_type(&scan.lib.r#type) {
+            return Ok(None);
+        }
+        let indexed = existing.is_some_and(|row| row.r#type == "Episode");
+        let enqueue = if indexed {
+            scan.refresh_metadata
+        } else {
+            !scan.skip_enrichment
+        };
+        let tv = resolve_tv_episode_hierarchy(
+            scan,
+            file_stem,
+            path,
+            enqueue,
+            indexed,
+            &mut self.tv_cache,
+            &mut self.sink,
+        )
+        .await?;
+        self.changes.hierarchy_changed |= tv.series.catalog_changed || tv.season.catalog_changed;
+        Ok(Some(tv))
     }
 
     async fn ingest_item(
@@ -644,33 +679,9 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             };
         // Finish filesystem-dependent identity checks before changing streams,
         // invalidating a source or replacing a row with the wrong type.
-        let tv = if scan.lib.r#type == "tvshows" {
-            let indexed = existing.as_ref().is_some_and(|row| row.r#type == "Episode");
-            let enqueue = if indexed {
-                scan.refresh_metadata
-            } else {
-                !scan.skip_enrichment
-            };
-            Some(
-                resolve_tv_episode_hierarchy(
-                    scan,
-                    &file_stem,
-                    &discovered.media_path,
-                    enqueue,
-                    indexed,
-                    &mut self.tv_cache,
-                    &mut self.sink,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-
-        if let Some(tv) = &tv {
-            self.changes.hierarchy_changed |=
-                tv.series.catalog_changed || tv.season.catalog_changed;
-        }
+        let tv = self
+            .resolve_hierarchy(scan, &file_stem, &discovered.media_path, existing.as_ref())
+            .await?;
         let replacement = match existing {
             Some(existing) if tv.is_none() || existing.r#type == "Episode" => {
                 return self
@@ -703,9 +714,9 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             None => None,
         };
         let row = Self::new_row(
+            self.enable_multi_version_by_files,
             scan,
             &discovered,
-            raw_file_stem,
             &file_stem,
             tv,
             resolved_strm_target,
@@ -946,17 +957,22 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
     }
 
     async fn new_row(
+        enable_multi_version_by_files: bool,
         scan: &LibraryIndexer<'_>,
         discovered: &DiscoveredItem,
-        raw_file_stem: &str,
         file_stem: &str,
         tv: Option<ResolvedTvHierarchy>,
         resolved_strm_target: Option<String>,
         prefetched_local_size: Option<Result<i64, ScanReadError>>,
     ) -> anyhow::Result<MediaItemInsert> {
         let lib = scan.lib;
+        let raw_file_stem = discovered
+            .media_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown");
         let parsed_file_name = parse_media_name(file_stem);
-        let movie_folder = (lib.r#type == "movies")
+        let movie_folder = is_movie_collection_type(&lib.r#type)
             .then(|| movie_folder_context(&discovered.media_path, scan.library_paths, file_stem))
             .flatten();
         // Keep the STRM file path for reconciliation and the resolved target for playback.
@@ -996,19 +1012,20 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
                     .episode_title
                     .unwrap_or_else(|| file_stem.to_string()),
                 tv.episode.year,
-                "Episode".to_string(),
+                "Episode",
                 tv_display_names(&tv.series_display_name, &tv.season_display_name),
             )
         } else {
-            let item_type = match lib.r#type.as_str() {
-                "movies" => "Movie",
-                _ => "Video",
+            let item_type = if is_movie_collection_type(&lib.r#type) {
+                "Movie"
+            } else {
+                "Video"
             };
             let (name, year) = movie_folder
                 .as_ref()
                 .map(|context| (context.name.clone(), context.year))
                 .unwrap_or(parsed_file_name);
-            (name, year, item_type.to_string(), json!({}))
+            (name, year, item_type, json!({}))
         };
 
         let external_subtitle_streams =
@@ -1035,13 +1052,13 @@ impl<S: IndexBatchSink> ScanIngestion<S> {
             media_streams: serde_json::Value::Array(external_subtitle_streams),
             // strm 的真实路径/URL 存入强类型 strm_target 列，播放时读取
             strm_target,
-            source_group: match (movie_folder, item_type.as_str()) {
-                (Some(folder), "Movie") => Some(folder.source_group),
-                (None, "Movie" | "Episode") => {
-                    loose_release_group(&discovered.media_path, file_stem)
-                }
-                _ => None,
-            },
+            source_group: automatic_source_group(
+                enable_multi_version_by_files,
+                item_type,
+                &discovered.media_path,
+                file_stem,
+                movie_folder,
+            ),
             extra_data,
             ..MediaItemInsert::default()
         })
@@ -1208,7 +1225,7 @@ impl LibraryIndexer<'_> {
     pub async fn discover<S: IndexBatchSink>(
         &self,
         scan_targets: Vec<ScanTarget>,
-        scan_semaphore: Arc<tokio::sync::Semaphore>,
+        scan_semaphore: Arc<Semaphore>,
         sink: S,
     ) -> anyhow::Result<ScanIngestion<S>> {
         let lib = self.lib;
@@ -1224,7 +1241,7 @@ impl LibraryIndexer<'_> {
             info!("Scanning library: {} ({})", lib.name, lib.id);
         }
 
-        let scan_opts = discovery_options(opts);
+        let grouping = enable_multi_version_by_files(&lib.options).map_err(anyhow::Error::msg)?;
 
         // EnableRealtimeMonitor — 已在 watcher 里处理，这里只记录
         let realtime = library_option_bool(opts, "EnableRealtimeMonitor", false);
@@ -1235,98 +1252,13 @@ impl LibraryIndexer<'_> {
         // Stream discovered entries into a bounded queue. This lets a large
         // library scan overlap directory traversal with database ingestion
         // without retaining every DiscoveredItem in memory.
-        let mut ingestion = ScanIngestion::new(sink);
-        let cancel_rx_for_walk = self.cancel_rx.clone();
-        let roots = self.library_paths.to_vec();
-        let protection = Arc::clone(self.protection);
-
-        let (mut errors, mut excluded_prefixes) = if lib.r#type == "tvshows" {
-            let (scan_tx, mut scan_rx) = mpsc::channel(512);
-            let scan_task = tokio::spawn(async move {
-                walk_scan_targets(
-                    scan_targets,
-                    roots,
-                    protection,
-                    cancel_rx_for_walk,
-                    |target, cancel| {
-                        let scan_semaphore = Arc::clone(&scan_semaphore);
-                        let scan_opts = scan_opts.clone();
-                        let scan_tx = scan_tx.clone();
-                        async move {
-                            scan_targets_stream_with_assets_cancelable(
-                                std::slice::from_ref(&target),
-                                scan_semaphore,
-                                &scan_opts,
-                                &scan_tx,
-                                cancel,
-                            )
-                            .await
-                        }
-                    },
-                    || scan_tx.is_closed(),
-                )
-                .await
-            });
-            let mut events = Vec::with_capacity(256);
-            let mut batch = Vec::with_capacity(256);
-            while scan_rx.recv_many(&mut events, 256).await > 0 {
-                if scan_is_cancelled(self.cancel_rx) {
-                    break;
-                }
-                for event in events.drain(..) {
-                    match event {
-                        ScanEvent::DirAssets(assets) => {
-                            ingestion.tv_cache.record_dir_assets(assets)
-                        }
-                        ScanEvent::Item(item) => batch.push(item),
-                    }
-                }
-                if !batch.is_empty() {
-                    ingestion.ingest_discovered_batch(self, &mut batch).await?;
-                }
-            }
-            drop(scan_rx);
-            scan_task
-                .await
-                .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??
+        let mut ingestion = ScanIngestion::new(sink, grouping);
+        let (mut errors, mut excluded_prefixes) = if is_tv_collection_type(&lib.r#type) {
+            self.discover_stream::<ScanEvent, _>(scan_targets, scan_semaphore, &mut ingestion)
+                .await?
         } else {
-            let (scan_tx, mut scan_rx) = mpsc::channel(512);
-            let scan_task = tokio::spawn(async move {
-                walk_scan_targets(
-                    scan_targets,
-                    roots,
-                    protection,
-                    cancel_rx_for_walk,
-                    |target, cancel| {
-                        let scan_semaphore = Arc::clone(&scan_semaphore);
-                        let scan_opts = scan_opts.clone();
-                        let scan_tx = scan_tx.clone();
-                        async move {
-                            scan_targets_stream_with_options_cancelable(
-                                std::slice::from_ref(&target),
-                                scan_semaphore,
-                                &scan_opts,
-                                &scan_tx,
-                                cancel,
-                            )
-                            .await
-                        }
-                    },
-                    || scan_tx.is_closed(),
-                )
-                .await
-            });
-            let mut batch = Vec::with_capacity(256);
-            while scan_rx.recv_many(&mut batch, 256).await > 0 {
-                if scan_is_cancelled(self.cancel_rx) {
-                    break;
-                }
-                ingestion.ingest_discovered_batch(self, &mut batch).await?;
-            }
-            drop(scan_rx);
-            scan_task
-                .await
-                .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))??
+            self.discover_stream::<DiscoveredItem, _>(scan_targets, scan_semaphore, &mut ingestion)
+                .await?
         };
         excluded_prefixes.sort_unstable();
         excluded_prefixes.dedup();
@@ -1334,6 +1266,113 @@ impl LibraryIndexer<'_> {
         errors.append(&mut ingestion.errors);
         ingestion.errors = errors;
         Ok(ingestion)
+    }
+
+    async fn discover_stream<E: DiscoveryEvent, S: IndexBatchSink>(
+        &self,
+        targets: Vec<ScanTarget>,
+        semaphore: Arc<Semaphore>,
+        ingestion: &mut ScanIngestion<S>,
+    ) -> anyhow::Result<(Vec<String>, Vec<PathBuf>)> {
+        let (tx, mut rx) = mpsc::channel::<E>(512);
+        let roots = self.library_paths.to_vec();
+        let protection = Arc::clone(self.protection);
+        let cancel = self.cancel_rx.clone();
+        let options = discovery_options(self.opts);
+        let walker = tokio::spawn(async move {
+            walk_scan_targets(
+                targets,
+                roots,
+                protection,
+                cancel,
+                |target, cancel| E::scan(target, Arc::clone(&semaphore), &options, &tx, cancel),
+                || tx.is_closed(),
+            )
+            .await
+        });
+        let mut events = Vec::with_capacity(256);
+        let mut batch = Vec::with_capacity(256);
+        let mut ingestion_result = Ok(());
+        while rx.recv_many(&mut events, 256).await > 0 {
+            if scan_is_cancelled(self.cancel_rx) {
+                break;
+            }
+            E::collect_batch(&mut events, &mut batch, &mut ingestion.tv_cache);
+            if !batch.is_empty() {
+                ingestion_result = ingestion.ingest_discovered_batch(self, &mut batch).await;
+                if ingestion_result.is_err() {
+                    break;
+                }
+            }
+        }
+        // Always close the bounded channel before joining, including on DB errors.
+        drop(rx);
+        let walked = walker
+            .await
+            .map_err(|error| anyhow::anyhow!("Scanner task failed: {error}"))?;
+        ingestion_result?;
+        Ok(walked?)
+    }
+}
+
+trait DiscoveryEvent: Sized + Send + 'static {
+    fn scan(
+        target: ScanTarget,
+        semaphore: Arc<Semaphore>,
+        options: &ScanOptions,
+        tx: &mpsc::Sender<Self>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> impl Future<Output = ScannerResult<ScanResult>> + Send;
+
+    fn collect_batch(
+        events: &mut Vec<Self>,
+        batch: &mut Vec<DiscoveredItem>,
+        cache: &mut TvScanHierarchyCache,
+    );
+}
+
+impl DiscoveryEvent for DiscoveredItem {
+    async fn scan(
+        target: ScanTarget,
+        semaphore: Arc<Semaphore>,
+        options: &ScanOptions,
+        tx: &mpsc::Sender<Self>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> ScannerResult<ScanResult> {
+        scan_targets_stream_with_options_cancelable(&[target], semaphore, options, tx, cancel).await
+    }
+
+    fn collect_batch(
+        events: &mut Vec<Self>,
+        batch: &mut Vec<DiscoveredItem>,
+        _: &mut TvScanHierarchyCache,
+    ) {
+        std::mem::swap(events, batch);
+    }
+}
+
+impl DiscoveryEvent for ScanEvent {
+    async fn scan(
+        target: ScanTarget,
+        semaphore: Arc<Semaphore>,
+        options: &ScanOptions,
+        tx: &mpsc::Sender<Self>,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> ScannerResult<ScanResult> {
+        scan_targets_stream_with_assets_cancelable(&[target], semaphore, options, tx, cancel).await
+    }
+
+    fn collect_batch(
+        events: &mut Vec<Self>,
+        batch: &mut Vec<DiscoveredItem>,
+        cache: &mut TvScanHierarchyCache,
+    ) {
+        for event in events.drain(..) {
+            match event {
+                ScanEvent::DirAssets(assets) => cache.record_dir_assets(assets),
+                ScanEvent::Item(item) => batch.push(item),
+            }
+        }
     }
 }
 
@@ -1347,7 +1386,7 @@ async fn walk_scan_targets<F, Fut>(
 ) -> Result<(Vec<String>, Vec<PathBuf>), emby_scanner::ScannerError>
 where
     F: Fn(ScanTarget, Option<watch::Receiver<bool>>) -> Fut,
-    Fut: Future<Output = emby_scanner::ScannerResult<emby_scanner::scanner::ScanResult>>,
+    Fut: Future<Output = ScannerResult<ScanResult>>,
 {
     let mut errors = Vec::new();
     let mut excluded_prefixes = Vec::new();

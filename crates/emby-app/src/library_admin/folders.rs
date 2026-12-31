@@ -341,6 +341,8 @@ pub async fn create_virtual_folder(
                 .map(String::from)
         })
         .unwrap_or_else(|| "movies".into());
+    let collection_type =
+        emby_core::library_options::canonicalize_collection_type(&collection_type);
     let paths: Vec<String> = match body.get("Paths") {
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => serde_json::from_value(raw.clone())
@@ -503,6 +505,10 @@ impl PathAction {
                 update_path_info(&mut infos[index], patch);
             }
         }
+        // Path-only edits retain the stored policy. Check it before publishing
+        // the new roots, while still allowing removal of a legacy path alias.
+        emby_library::mount::LibraryDeletePolicy::parse(&library.options, &json!(paths))
+            .map_err(|error| AppError::ValidationError(error.to_string()))?;
         Ok(Some((
             (!matches!(self, Self::Update(_))).then_some(paths),
             options_with_path_infos(&library.options, infos),
@@ -879,6 +885,15 @@ mod tests {
         }
         assert!(!library_options_snapshot_matches(&with_null, &expected));
         Ok(())
+    }
+
+    #[test]
+    fn path_edits_do_not_republish_corrupt_safety_options() {
+        let mut row = library(1, json!(["/a", "/b"]));
+        row.options = json!({"LinlangMountSentinelFile ": ".mounted"});
+        assert!(PathAction::Remove.apply(&row, "/a").is_err());
+        row.options = json!({"EnableMultiVersionByFiles": null});
+        assert!(PathAction::Add(None).apply(&row, "/c").is_err());
     }
 
     #[test]

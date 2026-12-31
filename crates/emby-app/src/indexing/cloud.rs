@@ -12,7 +12,9 @@ struct CloudEvents {
     indexing: IndexingState,
     shutdown: watch::Receiver<bool>,
 }
-use crate::library_helpers::{decode_library_paths, libraries_for_media_path};
+use crate::library_helpers::{
+    decode_library_paths, libraries_for_media_path, validate_library_root_paths,
+};
 use emby_clouddrive::{CloudDriveService, CloudFsChange, CloudFsChangeKind};
 use emby_core::state::{FsEvent, FsEventKind};
 use emby_scanner::formats::is_media_file;
@@ -318,7 +320,11 @@ impl CloudRoots {
         let mut valid = Vec::with_capacity(rows.len());
         let mut incomplete = false;
         for (id, raw) in rows {
-            match decode_library_paths(id, &raw) {
+            let decoded = decode_library_paths(id, &raw).and_then(|paths| {
+                validate_library_root_paths(&paths)?;
+                Ok(paths)
+            });
+            match decoded {
                 Ok(paths) => valid.push((id, paths)),
                 Err(error) => {
                     incomplete = true;
@@ -454,38 +460,14 @@ async fn dispatch_cloud_change(bridge: &CloudEvents, roots: &CloudRoots, change:
             for (raw_old, raw_new) in &change.rename_pairs {
                 paired_old.insert(raw_old.as_str());
                 paired_new.insert(raw_new.as_str());
-                let old_path = Path::new(raw_old);
-                let new_path = Path::new(raw_new);
-                let destinations = libraries_for_media_path(libraries, new_path);
-                if roots.incomplete && destinations.is_empty() {
-                    warn!(
-                        "Skipping CloudDrive rename with unresolved destination and invalid roots"
-                    );
-                    continue;
-                }
-                for &lib in &destinations {
-                    bridge.indexing.unmark_recently_deleted_path(lib, new_path);
-                }
-                let sources = libraries_for_media_path(libraries, old_path);
-                let events = plan_rename_events(
-                    &sources,
-                    &destinations,
-                    old_path,
-                    new_path,
+                dispatch_rename_pair(
+                    bridge,
+                    roots,
+                    Path::new(raw_old),
+                    Path::new(raw_new),
                     change.is_directory,
-                );
-                for event in events {
-                    if matches!(event.kind, FsEventKind::Deleted)
-                        && let Some(library_id) = event.library_id
-                        && !change.is_directory
-                        && bridge
-                            .indexing
-                            .was_recently_deleted_by_app(library_id, &event.path)
-                    {
-                        continue;
-                    }
-                    send_fs_event(bridge, event).await;
-                }
+                )
+                .await;
             }
             for raw_path in &change.server_paths {
                 if !paired_old.contains(raw_path.as_str()) && !roots.incomplete {
@@ -506,6 +488,44 @@ async fn dispatch_cloud_change(bridge: &CloudEvents, roots: &CloudRoots, change:
                 }
             }
         }
+    }
+}
+
+async fn dispatch_rename_pair(
+    bridge: &CloudEvents,
+    roots: &CloudRoots,
+    old_path: &Path,
+    new_path: &Path,
+    is_directory: bool,
+) {
+    let libraries = &roots.valid;
+    let destinations = libraries_for_media_path(libraries, new_path);
+    if roots.incomplete && destinations.is_empty() {
+        warn!("Skipping CloudDrive rename with unresolved destination and invalid roots");
+        return;
+    }
+    let sources = libraries_for_media_path(libraries, old_path);
+    let events = plan_rename_events(&sources, &destinations, old_path, new_path, is_directory);
+    for event in events {
+        // Paired moves clear suppression only after the worker
+        // reclassifies their endpoints against the attached roots.
+        if matches!(event.kind, FsEventKind::Created)
+            && let Some(id) = event.library_id
+        {
+            bridge
+                .indexing
+                .unmark_recently_deleted_path(id, &event.path);
+        }
+        if matches!(event.kind, FsEventKind::Deleted)
+            && let Some(library_id) = event.library_id
+            && !is_directory
+            && bridge
+                .indexing
+                .was_recently_deleted_by_app(library_id, &event.path)
+        {
+            continue;
+        }
+        send_fs_event(bridge, event).await;
     }
 }
 
@@ -614,7 +634,10 @@ mod tests {
             (1, serde_json::json!(["/bad", null])),
             (2, serde_json::json!(["/movies"])),
             (3, serde_json::json!(["/archive"])),
+            (4, serde_json::json!(["relative"])),
+            (5, serde_json::json!(["/movies", "/movies/"])),
         ]);
+        assert_eq!(roots.valid.len(), 2);
         let mut change = CloudFsChange {
             kind: CloudFsChangeKind::Create,
             is_directory: false,

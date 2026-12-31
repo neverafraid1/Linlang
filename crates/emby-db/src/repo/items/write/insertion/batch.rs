@@ -246,7 +246,8 @@ async fn run_scan_batch_insert(
             .filter_map(user_data_key::cross_library_key_lock_scope)
             .collect::<Vec<_>>();
         lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
-        pin_library_key_share(&tx, library).await?;
+        let enable_multi_version_by_files =
+            pin_insert_grouping(&tx, library, !candidate_groups.is_empty()).await?;
         locks::lock_catalog(&tx, &[], &parent_versions(anchor), &[], &[]).await?;
 
         // Re-plan cleanly if a concurrent Series scrape updated provider IDs
@@ -258,8 +259,11 @@ async fn run_scan_batch_insert(
 
         // Under the ordered source, UDK, and parent locks, split out only
         // occupied auto-presentations and shared existing content identities.
-        let occupied_groups =
-            load_occupied_source_groups(&tx, library, rows, &plan_indices).await?;
+        let occupied_groups = if enable_multi_version_by_files {
+            load_occupied_source_groups(&tx, library, rows, &plan_indices).await?
+        } else {
+            HashSet::new()
+        };
         let existing_key_owners = load_existing_content_key_owners(&tx, &all_aliases).await?;
         let final_indices = filter_db_collisions(
             &plan_indices,
@@ -290,7 +294,14 @@ async fn run_scan_batch_insert(
             .collect();
         let contents =
             user_data_key::for_scan_batch(&tx, &anchor.item_type, &batch_aliases).await?;
-        let inserted = publish(&tx, &batch_rows, &parents, contents).await?;
+        let inserted = publish(
+            &tx,
+            &batch_rows,
+            &parents,
+            contents,
+            enable_multi_version_by_files,
+        )
+        .await?;
         tx.commit().await.map_err(orm_err)?;
         return Ok(scatter_batch_results(rows.len(), &final_indices, inserted));
     }
@@ -329,6 +340,7 @@ async fn publish(
     rows: &[&MediaItemInsert],
     parents: &Parents,
     contents: Vec<i64>,
+    enable_multi_version_by_files: bool,
 ) -> DbResult<Vec<(i64, i64)>> {
     // Allocate related IDs as tuples. Neither RETURNING order nor contiguous
     // sequences are guaranteed when other libraries are inserting concurrently.
@@ -361,7 +373,8 @@ async fn publish(
         // commit, and the representative trigger need not rewrite the entity.
         item.primary_version_id = Set(Some(version));
         entities.push(item);
-        let mut group = presentation_model(row, InsertMode::Scan(source_group(row)), entity);
+        let hint = source_group(row).filter(|_| enable_multi_version_by_files);
+        let mut group = presentation_model(row, InsertMode::Scan(hint), entity);
         group.id = Set(presentation);
         presentations.push(group);
         let mut file = version_model(

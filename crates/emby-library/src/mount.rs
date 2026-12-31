@@ -437,16 +437,12 @@ pub struct LibraryDeletePolicy {
 
 impl LibraryDeletePolicy {
     pub fn parse(options: &serde_json::Value, paths: &serde_json::Value) -> anyhow::Result<Self> {
+        emby_core::library_options::enable_multi_version_by_files(options)
+            .map_err(anyhow::Error::msg)?;
         let Some(options) = options.as_object() else {
             anyhow::bail!("Invalid library options");
         };
-        let valid = paths.as_array().is_some_and(|paths| {
-            paths.iter().all(|p| {
-                p.as_str()
-                    .is_some_and(|path| !path.trim().is_empty() && path.trim() == path)
-            })
-        });
-        anyhow::ensure!(valid, "Invalid library mount paths");
+        emby_core::library_options::physical_library_roots(paths).map_err(anyhow::Error::msg)?;
         let allow_mass_delete = match options.get("LinlangAllowMassDelete") {
             None => false,
             Some(serde_json::Value::Bool(value)) => *value,
@@ -494,7 +490,11 @@ pub fn validate_sentinel_file_name(name: &str) -> Result<&Path, String> {
     let path = Path::new(name);
     let mut components = path.components();
     match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(file)), None) if file == name => Ok(path),
+        (Some(std::path::Component::Normal(file)), None)
+            if file == name && name.trim() == name && !name.contains(['/', '\\', '\0']) =>
+        {
+            Ok(path)
+        }
         _ => Err(format!(
             "Invalid LinlangMountSentinelFile '{name}': must be a single file name without path separators"
         )),
@@ -755,6 +755,9 @@ pub fn with_mount_protection<T>(
 // Configured roots are sorted shallowest first. Backoff belongs to the
 // most specific mount, including a nested root covered by a parent walk.
 pub fn containing_library_root<'a>(roots: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
+    if !emby_core::library_options::valid_library_path(path) {
+        return None;
+    }
     roots
         .iter()
         .rev()

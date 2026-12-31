@@ -109,26 +109,37 @@ impl ScanOptions {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
-        if !is_media_file(path)
-            || relative
+        is_media_file(path)
+            && !relative
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
-            || (self.ignore_hidden && relative.ancestors().any(is_hidden))
-            || (self.sample_ignore_size > 0 && !is_strm_file(path) && is_sample_media_path(path))
-        {
-            return false;
-        }
-        !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                self.ignore_extensions.iter().any(|ignored| {
-                    ignored
-                        .trim()
-                        .trim_start_matches('.')
-                        .eq_ignore_ascii_case(ext)
+            && !self.excludes_by_name(root, path)
+            && !self.requires_sample_size(path)
+    }
+
+    /// Only explicit name filters authorize eviction of a still-present file.
+    pub fn excludes_by_name(&self, root: &Path, path: &Path) -> bool {
+        let hidden = self.ignore_hidden
+            && path
+                .strip_prefix(root)
+                .is_ok_and(|relative| relative.ancestors().any(is_hidden));
+        hidden
+            || path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|ext| !ext.is_empty())
+                .is_some_and(|ext| {
+                    self.ignore_extensions.iter().any(|ignored| {
+                        ignored
+                            .trim()
+                            .trim_start_matches('.')
+                            .eq_ignore_ascii_case(ext)
+                    })
                 })
-            })
+    }
+
+    pub fn requires_sample_size(&self, path: &Path) -> bool {
+        self.sample_ignore_size > 0 && !is_strm_file(path) && is_sample_media_path(path)
     }
 }
 
@@ -371,7 +382,7 @@ async fn classify_file(
         }
     }
     if is_media_file(&path) {
-        if options.sample_ignore_size > 0 && !is_strm_file(&path) && is_sample_media_path(&path) {
+        if options.requires_sample_size(&path) {
             let meta = traversal_io(timeout, tokio::fs::metadata(&path)).await?;
             if meta.len() < options.sample_ignore_size {
                 debug!(

@@ -6,21 +6,9 @@ pub trait SourceResolverPort {
         path: &Path,
     ) -> impl Future<Output = Result<Option<String>, ScanReadError>> + Send;
 }
-pub fn strm_display_file_stem(raw_stem: &str, is_strm: bool) -> String {
-    if !is_strm {
-        return raw_stem.to_string();
-    }
-    decode_percent_encoded_display_text(raw_stem).unwrap_or_else(|| raw_stem.to_string())
-}
-
-pub fn decode_percent_encoded_display_text(value: &str) -> Option<String> {
-    if !value.contains('%') {
-        return None;
-    }
-
-    let decoded = urlencoding::decode(value).ok()?.into_owned();
-    (decoded != value && !decoded.contains('\0')).then_some(decoded)
-}
+pub use emby_core::library_options::file_grouping::{
+    decode_percent_encoded_display_text, strm_display_file_stem,
+};
 
 /// Rotating a URL signature must not invalidate codecs and preview caches.
 /// Local filenames may contain literal '?' and '#' characters.

@@ -2,7 +2,7 @@ use sea_orm::{
     ActiveValue::{NotSet, Set},
     ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, ExprTrait,
     QueryFilter, QuerySelect, TransactionTrait,
-    sea_query::{Expr, Query},
+    sea_query::{Expr, LockType, Query},
 };
 
 use super::*;
@@ -224,6 +224,31 @@ fn source_group(row: &MediaItemInsert) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// A disabled scan supplies no hint. If a caller did supply one, pin the
+/// persisted option so a concurrent settings edit cannot enable a stale match.
+async fn pin_insert_grouping(
+    tx: &DatabaseTransaction,
+    library_id: i64,
+    has_hint: bool,
+) -> DbResult<bool> {
+    if !has_hint {
+        pin_library_key_share(tx, library_id).await?;
+        return Ok(false);
+    }
+    use crate::entities::libraries::{Column, Entity};
+    let options = Entity::find_by_id(library_id)
+        .select_only()
+        .column(Column::Options)
+        .lock(LockType::KeyShare)
+        .into_tuple::<JsonValue>()
+        .one(tx)
+        .await
+        .map_err(orm_err)?
+        .ok_or_else(|| DbError::NotFound(format!("Library {library_id} not found")))?;
+    emby_core::library_options::enable_multi_version_by_files(&options)
+        .map_err(DbError::ValidationError)
+}
+
 async fn insert_or_replace(
     db: &DatabaseConnection,
     replace_id: Option<i64>,
@@ -260,13 +285,21 @@ async fn insert_or_replace(
             .collect();
         lock_udk_scopes_advisory_orm(&tx, &scopes).await?;
         let to_replace = replace_id.as_slice();
-        if let Some((library, _)) = scan {
+        let enable_multi_version_by_files = if let Some((library, _)) = scan {
             deletion::verify_library_snapshot(&tx, library).await?;
-        } else if replace_id.is_some() {
-            pin_version_libraries(&tx, to_replace, Some(row.library_id)).await?;
+            emby_core::library_options::enable_multi_version_by_files(&library.options)
+                .map_err(DbError::ValidationError)?
         } else {
-            pin_library_key_share(&tx, row.library_id).await?;
-        }
+            if replace_id.is_some() {
+                pin_version_libraries(&tx, to_replace, Some(row.library_id)).await?;
+            }
+            if replace_id.is_some() && group.is_none() {
+                false
+            } else {
+                pin_insert_grouping(&tx, row.library_id, group.is_some()).await?
+            }
+        };
+        let group = group.filter(|_| enable_multi_version_by_files);
         let destination = insert_destination(&tx, row, group, replace_id).await?;
         let versions = locks::lock_catalog(
             &tx,
@@ -283,27 +316,7 @@ async fn insert_or_replace(
             continue;
         }
         if let Some(id) = replace_id {
-            let current = versions
-                .iter()
-                .find(|version| version.id == id)
-                .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
-            if current.path != row.path || current.library_id != row.library_id {
-                return Err(DbError::Conflict("Media moved during replacement".into()));
-            }
-            if let Some((_, seen)) = scan
-                && (!seen.matches_source(&tx, current.entity_id).await?
-                    || MediaEntities::find_by_id(current.entity_id)
-                        .select_only()
-                        .column(EntCol::Type)
-                        .into_tuple::<String>()
-                        .one(&tx)
-                        .await
-                        .map_err(orm_err)?
-                        .as_deref()
-                        != Some(seen.r#type.as_str()))
-            {
-                return Err(DbError::Conflict("Media changed during scan".into()));
-            }
+            verify_replacement(&tx, &versions, id, row, scan.map(|(_, seen)| seen)).await?;
         }
         let deletion = LockedDeletion::from_versions(versions, to_replace, None);
         let cleanup = deletion.execute(&tx).await?;
@@ -338,6 +351,37 @@ async fn insert_or_replace(
     Err(DbError::Conflict(
         "Version ownership changed while inserting".into(),
     ))
+}
+
+async fn verify_replacement(
+    tx: &DatabaseTransaction,
+    versions: &[locks::LockedVersion],
+    id: i64,
+    row: &MediaItemInsert,
+    observed: Option<&super::super::ScannerMediaItemRow>,
+) -> DbResult<()> {
+    let current = versions
+        .iter()
+        .find(|version| version.id == id)
+        .ok_or_else(|| DbError::NotFound(format!("Item {id} not found")))?;
+    if current.path != row.path || current.library_id != row.library_id {
+        return Err(DbError::Conflict("Media moved during replacement".into()));
+    }
+    if let Some(seen) = observed
+        && (!seen.matches_source(tx, current.entity_id).await?
+            || MediaEntities::find_by_id(current.entity_id)
+                .select_only()
+                .column(EntCol::Type)
+                .into_tuple::<String>()
+                .one(tx)
+                .await
+                .map_err(orm_err)?
+                .as_deref()
+                != Some(seen.r#type.as_str()))
+    {
+        return Err(DbError::Conflict("Media changed during scan".into()));
+    }
+    Ok(())
 }
 
 fn insert_search_keys(

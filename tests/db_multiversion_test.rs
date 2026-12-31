@@ -1974,17 +1974,26 @@ async fn title_rebind_is_atomic_and_identification_respects_field_locks() -> any
         .bind_scraped(&pool, first, true)
         .await?;
     let new = json!({"Tmdb": unique_tmdb_id().to_string()});
-    // A PG check constraint fails after the provisional split and binding.
-    let invalid = MediaItemUpdate {
+    // Malformed field locks fail closed at validation before touching the entity.
+    let invalid_locks = MediaItemUpdate {
         locked_fields: Some(json!([42])),
+        ..binding(new.clone())
+    };
+    assert!(matches!(
+        invalid_locks.bind_scraped(&pool, first, true).await,
+        Err(emby_db::DbError::ValidationError(_))
+    ));
+    // A PostgreSQL write error fails after the provisional split and binding.
+    let invalid = MediaItemUpdate {
+        name: Some("bad\0name".into()),
         ..binding(new.clone())
     };
     let error = invalid
         .bind_scraped(&pool, first, true)
         .await
         .err()
-        .context("invalid field locks")?;
-    assert_eq!(error.sqlstate_code().as_deref(), Some("23514"));
+        .context("invalid utf8 nul byte in title")?;
+    assert_eq!(error.sqlstate_code().as_deref(), Some("22021"));
     let before = items::get_by_id(&pool, first).await?.context("source")?;
     assert_eq!(before.entity_id, original);
     assert_eq!(before.provider_ids, old);

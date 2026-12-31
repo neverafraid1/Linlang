@@ -3,7 +3,10 @@ use crate::{
     mount::*,
     targets::{discovery_options, is_sidecar_file},
 };
-use emby_core::library_options::effective_library_options;
+use emby_core::{
+    library_options::{effective_library_options, physical_library_roots, valid_library_path},
+    path_protection::PathProtectionHandle,
+};
 use emby_db::{PgPool, models::LibraryRow, repo::items};
 use emby_scanner::scanner::ScanOptions;
 use std::{
@@ -13,6 +16,38 @@ use std::{
     time::Instant,
 };
 use tracing::{debug, info, warn};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameScope {
+    SameLibrary,
+    MoveOut,
+    MoveIn,
+    Outside,
+}
+
+/// Call under the mutation gate with the freshly loaded library, before probing
+/// either endpoint. A malformed path must never be interpreted as a move out.
+pub fn classify_rename(
+    library: &LibraryRow,
+    from: &Path,
+    to: &Path,
+) -> anyhow::Result<RenameScope> {
+    if library.kind != "physical" || library.r#type.trim().eq_ignore_ascii_case("boxsets") {
+        return Ok(RenameScope::Outside);
+    }
+    anyhow::ensure!(
+        valid_library_path(from) && valid_library_path(to),
+        "Invalid rename endpoint"
+    );
+    let roots = physical_library_roots(&library.paths).map_err(anyhow::Error::msg)?;
+    let inside = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+    Ok(match (inside(from), inside(to)) {
+        (true, true) => RenameScope::SameLibrary,
+        (true, false) => RenameScope::MoveOut,
+        (false, true) => RenameScope::MoveIn,
+        (false, false) => RenameScope::Outside,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathMissingOutcome {
     Present,
@@ -130,6 +165,20 @@ impl<'a> RealtimeDeleteProtection<'a> {
         })
     }
 
+    /// Re-evaluate before reserving a budget and immediately before deleting.
+    /// Ordinary deletes use None and an empty slice. Only the fallback for the
+    /// current rename may exclude its own registrations.
+    pub fn rename_blocks_deletion(
+        &self,
+        path: &Path,
+        own: Option<&PendingRename<'_>>,
+        handles: &[PathProtectionHandle],
+    ) -> bool {
+        with_mount_protection(self.mount_protection, |guard| {
+            guard.rename_blocks_deletion(self.library_id, path, own, handles)
+        })
+    }
+
     pub fn contains_path(&self, path: &Path) -> bool {
         containing_library_root(&self.roots, path).is_some()
     }
@@ -223,12 +272,15 @@ impl<'a> RealtimeDeleteProtection<'a> {
         path: &Path,
         probe: impl Future<Output = std::io::Result<T>>,
     ) -> PathMissingOutcome {
-        let root = containing_library_root(&self.roots, path).map(Path::to_path_buf);
-        if let Some(root_path) = root.as_deref()
-            && self.is_root_backed_off(root_path)
-        {
+        let Some(root_path) = self.root_for_path(path) else {
             return PathMissingOutcome::Unconfirmed {
-                root,
+                root: None,
+                timed_out: false,
+            };
+        };
+        if self.is_root_backed_off(root_path) {
+            return PathMissingOutcome::Unconfirmed {
+                root: Some(root_path.to_owned()),
                 timed_out: false,
             };
         }
@@ -236,11 +288,14 @@ impl<'a> RealtimeDeleteProtection<'a> {
             Err(error) if error.kind() == ErrorKind::NotFound => PathMissingOutcome::Missing,
             Err(error) => {
                 let timed_out = error.kind() == ErrorKind::TimedOut;
-                if timed_out && let Some(root_path) = root.as_deref() {
+                if timed_out {
                     record_mount_failure(self.mount_protection, root_path);
                 }
                 warn!(path = %path.display(), %error, "Cannot confirm realtime deletion");
-                PathMissingOutcome::Unconfirmed { root, timed_out }
+                PathMissingOutcome::Unconfirmed {
+                    root: Some(root_path.to_owned()),
+                    timed_out,
+                }
             }
             Ok(_) => {
                 debug!(path = %path.display(), "Skipping deletion of a path still on disk");
@@ -413,6 +468,48 @@ impl<'a> RealtimeDeleteProtection<'a> {
     }
 }
 
+impl MountProtectionState {
+    /// Check a file or an enclosing subtree. Exclude by guard identity only,
+    /// so a second move covering an identical endpoint still wins.
+    pub fn rename_blocks_deletion(
+        &self,
+        library_id: i64,
+        path: &Path,
+        own: Option<&PendingRename<'_>>,
+        handles: &[PathProtectionHandle],
+    ) -> bool {
+        // An owner's fallback may retire its own source subtree only. An
+        // enclosing directory or the destination still requires protection.
+        let own = own
+            .filter(|owner| owner.library_id == library_id && path.starts_with(&owner.paths.from));
+        let handles = if own.is_some() { handles } else { &[] };
+        if self.pending_renames.get(&library_id).is_some_and(|moves| {
+            moves.iter().any(|pair| {
+                own.is_none_or(|owner| !Arc::ptr_eq(&owner.paths, pair))
+                    && (pair.covers(path)
+                        || pair.from.starts_with(path)
+                        || pair.to.starts_with(path))
+            })
+        }) {
+            return true;
+        }
+        let registry = &self.path_protection;
+        registry
+            .protected_paths_for_library(library_id)
+            .iter()
+            .flatten()
+            .any(|endpoint| {
+                (endpoint.starts_with(path) || path.starts_with(endpoint))
+                    && (handles.is_empty()
+                        || registry.has_other_protection_excluding(
+                            Some(library_id),
+                            endpoint,
+                            handles,
+                        ))
+            })
+    }
+}
+
 /// Publish both endpoints before waiting on a scan. The scan holds the
 /// library mutex, so these paths stay protected until it releases the lock.
 pub struct PendingRename<'a> {
@@ -485,15 +582,20 @@ pub async fn migrate(
     to: &Path,
     directory: bool,
 ) -> RenameAction {
-    let from_str = from.to_string_lossy();
-    let to_str = to.to_string_lossy();
+    let (Some(from_str), Some(to_str)) = (from.to_str(), to.to_str()) else {
+        warn!(library_id, "Skipping rename with a non-UTF-8 endpoint");
+        return RenameAction::Skip;
+    };
     let cross_type_strm_switch = !directory && is_cross_type_strm_rename(from, to);
 
     let migration_result = if directory {
-        emby_db::repo::items::migrate_renamed_directory_paths(db, library_id, &from_str, &to_str)
-            .await
+        emby_db::repo::items::migrate_renamed_directory_paths_in_roots(
+            db, library_id, from_str, to_str,
+        )
+        .await
     } else if emby_scanner::formats::is_media_file(to) {
-        emby_db::repo::items::migrate_renamed_file_path(db, library_id, &from_str, &to_str).await
+        emby_db::repo::items::migrate_renamed_file_path_in_roots(db, library_id, from_str, to_str)
+            .await
     } else if emby_scanner::formats::is_media_file(from) {
         return if is_sidecar_file(to) {
             RenameAction::DeleteAndRescan
@@ -507,7 +609,7 @@ pub async fn migrate(
         Ok(outcome) if outcome.conflicted => {
             warn!(
                 library_id, from = %from_str, to = %to_str,
-                "Rename conflicted with existing catalog path; preserving source row without destructive fallback"
+                "Rename conflicted with current roots or catalog state, preserving the source row"
             );
             RenameAction::Conflict
         }
@@ -584,6 +686,19 @@ mod tests {
 
         assert!(guard.contains_path(&deleted));
         assert!(!guard.contains_path(Path::new("/other/deleted.mkv")));
+        let outside = root.join("../deleted.mkv");
+        assert!(!guard.contains_path(&outside));
+        assert!(matches!(
+            guard
+                .probe_path_missing_with(&outside, async {
+                    Err::<(), _>(std::io::Error::from(ErrorKind::NotFound))
+                })
+                .await,
+            PathMissingOutcome::Unconfirmed {
+                root: None,
+                timed_out: false
+            }
+        ));
         assert!(guard.check_chunk_health().await);
 
         // Removing the witness media blocks chunk health when allow_mass_delete is false.
@@ -595,6 +710,59 @@ mod tests {
         assert!(guard.check_chunk_health().await);
         tokio::fs::remove_file(&sentinel).await.unwrap();
         assert!(!guard.check_chunk_health().await);
+    }
+
+    #[test]
+    fn rename_scope_uses_current_roots_and_whole_components() -> anyhow::Result<()> {
+        let a = Path::new("/media/A/Film.mkv");
+        let b = Path::new("/media/B/Film.mkv");
+        let mut library = test_library(1, &["/media/A".into(), "/media/B".into()], json!({}));
+        assert_eq!(classify_rename(&library, a, b)?, RenameScope::SameLibrary);
+        library.paths = json!(["/media/A"]);
+        assert_eq!(classify_rename(&library, a, b)?, RenameScope::MoveOut);
+        assert_eq!(classify_rename(&library, b, a)?, RenameScope::MoveIn);
+        assert_eq!(
+            classify_rename(&library, b, Path::new("/media/AB/file"))?,
+            RenameScope::Outside
+        );
+        assert!(classify_rename(&library, a, Path::new("/media/A/../B/file")).is_err());
+        library.paths = json!(["/media/A", null]);
+        assert!(classify_rename(&library, a, b).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn enclosing_deletes_respect_peer_and_unresolved_rename_ownership() {
+        let state = SharedMountProtection::default();
+        let registry = with_mount_protection(&state, |guard| guard.path_protection());
+        let dir = Path::new("/media/staging");
+        let a = dir.join("Film.mkv");
+        let b = Path::new("/media/movies/Film.mkv");
+        let own = PendingRename::register(&state, 1, &a, b);
+        let handle =
+            PathProtectionHandle::from(registry.protect_pair(Some(1), a.clone(), b.to_owned()));
+        let blocked = |path: &Path, fallback: bool| {
+            with_mount_protection(&state, |guard| {
+                if fallback {
+                    guard.rename_blocks_deletion(1, path, Some(&own), std::slice::from_ref(&handle))
+                } else {
+                    guard.rename_blocks_deletion(1, path, None, &[])
+                }
+            })
+        };
+        assert!(blocked(dir, false));
+        assert!(blocked(&a, false));
+        assert!(!blocked(Path::new("/media/stage"), false));
+        assert!(blocked(dir, true));
+        assert!(blocked(b, true));
+        assert!(!blocked(&a, true));
+        let peer = registry.protect_path(None, a.clone());
+        assert!(blocked(dir, true));
+        assert!(blocked(&a, true));
+        drop(peer);
+        assert!(!blocked(&a, true));
+        let _other = PendingRename::register(&state, 1, &a, b);
+        assert!(blocked(&a, true));
     }
 
     #[test]
